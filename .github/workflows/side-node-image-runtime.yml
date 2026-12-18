@@ -28,6 +28,7 @@ on:
       - packages/llm-provider-attempt-contract/**
       - packages/llm-providers/**
       - packages/reply-text-guard/**
+      - packages/session-catalog-contract/**
       - mcp-servers/playwright/**
       - mcp-servers/playwright/.dockerignore
       - mcp-servers/playwright/Dockerfile.dockerignore

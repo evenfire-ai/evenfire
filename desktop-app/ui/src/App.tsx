@@ -1,5 +1,6 @@
 import React from 'react'
 import { flushSync } from 'react-dom'
+import { HostWakeProvider } from '@contexts/HostWakeContext'
 import { ShellOverlayProvider } from '@contexts/ShellOverlayContext'
 import { TabReferenceSuggestionContext } from '@contexts/TabReferenceSuggestionContext'
 import type { TabReferenceSuggestionValue } from '@contexts/TabReferenceSuggestionContext.types'
@@ -152,6 +153,7 @@ import {
 } from '@lib/workspaceTabs'
 import type { WorkspaceTab, WorkspaceTabsState } from '@lib/workspaceTabs.types'
 import { AgentsPage } from '@pages/AgentsPage'
+import { AllSessionsPage } from '@pages/AllSessionsPage'
 import { AuthPage } from '@pages/AuthPage'
 import { ChatPage } from '@pages/ChatPage'
 import { EditorWorkspacePage } from '@pages/EditorWorkspacePage'
@@ -1098,11 +1100,16 @@ export function App() {
   // pending-selection machine, §4 — never reimplemented); app tabs are launched
   // by the seam from the committed store, not here; DOM tabs (files/settings)
   // render from the derived `navItem`, so this only drops the app chrome.
+  // `clicked`: the user picked this very tab. Only then is a blank chat tab's
+  // agent a choice to wake its host; a reveal that follows a close, a keyboard
+  // tab command or a composer shortcut shows a tab the implicit default may
+  // have seeded, so it does not wake.
   const revealWorkspaceTab = React.useCallback(
     (
       tab: WorkspaceTab | undefined,
       inDrawer = chatDrawerVisibleRef.current,
-      navigationIntentAlreadyStarted = false
+      navigationIntentAlreadyStarted = false,
+      clicked = false
     ) => {
       if (
         !tab ||
@@ -1114,12 +1121,23 @@ export function App() {
         if (!inDrawer) leaveSandboxForChat()
         return
       }
+      if (tab.kind === 'sessions') {
+        // All sessions has no chat drawer, so revealing it from the strip, a
+        // neighbor close or a tab shortcut closes the drawer intent the same way
+        // a full-screen chat reveal does below. A surviving intent would make the
+        // next row opened from the list land in a drawer that is not there, and
+        // leave an empty drawer with a blank chat when the user returns to Files.
+        setChatDrawerOpen(false)
+        if (!inDrawer) leaveSandboxForChat()
+        return
+      }
       if (tab.kind === 'app') return
       const agentRef = tab.chat?.agentRef ?? null
       const chatId = tab.chat?.chatId ?? null
       const navigationIntentOption = navigationIntentAlreadyStarted
         ? { navigationIntentAlreadyStarted: true }
         : {}
+      const blankWakeOption = clicked ? {} : { wake: false }
       if (inDrawer) {
         // Swap the shared <ChatPage>'s conversation in place, keeping the live
         // app mounted and the `apps` route active. A blank tab with no agent
@@ -1140,6 +1158,7 @@ export function App() {
                   keepNavItem: true,
                   workspaceTabId: tab.id,
                   ...navigationIntentOption,
+                  ...blankWakeOption,
                 }
           )
         }
@@ -1163,7 +1182,7 @@ export function App() {
                 selectLatest: false,
                 ...navigationIntentOption,
               }
-            : { selectLatest: false, ...navigationIntentOption }
+            : { selectLatest: false, ...navigationIntentOption, ...blankWakeOption }
         )
       } else {
         vm.handleNavSelect(DESKTOP_ROUTES.chat)
@@ -1184,7 +1203,7 @@ export function App() {
       // a live view is left as it is (Refresh is the explicit reload).
       activateAndLaunch(
         state => selectWorkspaceTab(state, id),
-        () => revealWorkspaceTab(tab, false, true),
+        () => revealWorkspaceTab(tab, false, true, true),
         ACTIVE_TAB_LAUNCH
       )
     },
@@ -1201,7 +1220,7 @@ export function App() {
       const tab = vm.getWorkspaceTabs().tabs.find(candidate => candidate.id === id)
       if (visible && tab && isSameWorkspaceTabForGesture(visible, tab)) {
         vm.beginUserNavigationIntent()
-        revealWorkspaceTab(tab, true, true)
+        revealWorkspaceTab(tab, true, true, true)
       }
     },
     [revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
@@ -1702,8 +1721,8 @@ export function App() {
       options: {
         selectLatest?: boolean
         chatId?: string
-        isRemote?: boolean
         title?: string
+        wake?: boolean
         workspaceTabId?: string
       } = {}
     ) => {
@@ -1746,8 +1765,12 @@ export function App() {
   // maps to the chat home, so it is not available there either. It is an
   // orthogonal boolean axis over the universal store's chat sub-slice /
   // <ChatPage> — never a second tab store, never a foreground/background module.
+  // All sessions is excluded like a chat tab: a row opens its chat full screen,
+  // and a drawer over the list would show a chat that the list does not own.
   const drawerAvailable =
-    vm.activeWorkspaceTab !== undefined && vm.activeWorkspaceTab.kind !== 'chat'
+    vm.activeWorkspaceTab !== undefined &&
+    vm.activeWorkspaceTab.kind !== 'chat' &&
+    vm.activeWorkspaceTab.kind !== 'sessions'
   // The drawer coexists with a NATIVE app embed only on the live `apps` route.
   // This narrower predicate keeps the embed-specific machinery (anti-flash
   // bounds gate, embed-measured top, wider content floor) scoped to app tabs; on
@@ -1818,22 +1841,10 @@ export function App() {
     return {
       agentName: vm.selectedAgent,
       chatId: vm.activeChatId,
-      title: openConversationTitle(
-        vm.chatList,
-        vm.latestChatSessions,
-        vm.selectedAgent,
-        vm.activeChatId
-      ),
+      title: openConversationTitle(vm.sessionUnion, vm.selectedAgent, vm.activeChatId),
       teamId: vm.currentTeamId || undefined,
     }
-  }, [
-    vm.activeChatId,
-    vm.chatList,
-    vm.currentTeamId,
-    vm.latestChatSessions,
-    vm.navItem,
-    vm.selectedAgent,
-  ])
+  }, [vm.activeChatId, vm.currentTeamId, vm.navItem, vm.selectedAgent, vm.sessionUnion])
   activeConversationOriginRef.current = activeConversationOrigin
 
   /**
@@ -1944,6 +1955,8 @@ export function App() {
   // at activation (keyed by tab id via a ref) so the live location updates the
   // page reports back don't re-arm FilesPage's open-once seed effect.
   const activeFilesTab = vm.activeWorkspaceTab?.kind === 'files' ? vm.activeWorkspaceTab : undefined
+  const activeSessionsTab =
+    vm.activeWorkspaceTab?.kind === 'sessions' ? vm.activeWorkspaceTab : undefined
   const activeFilesTabId = activeFilesTab?.id ?? null
   const activeGfsDeepLinkForFiles =
     activeGfsDeepLink?.ownerTabId === activeFilesTabId &&
@@ -3253,6 +3266,26 @@ export function App() {
     [activeConversationOrigin, sandboxUiConversationOrigin, vm.handleNavSelect]
   )
 
+  // Entering All sessions behaves like revealing a chat full screen: the list has
+  // no drawer, so the drawer intent and the app conversation origin are dropped
+  // here. If the intent survived, a chat opened from the list would leave an
+  // empty drawer and a blank chat on the next Files tab. The origin is cleared
+  // the same way every non-apps route clears it in
+  // getConversationOriginForNavigation; it is only read when no chat is active.
+  // The cost: Files (drawer open) → All sessions → Files no longer reopens it.
+  const handleOpenSessionsSection = React.useCallback(
+    (agentFilter: string | null) => {
+      setSandboxUiConversationOrigin(null)
+      setChatDrawerOpen(false)
+      vm.openSessionsSection(agentFilter)
+    },
+    [vm.openSessionsSection]
+  )
+
+  const handleShowAllSessions = React.useCallback(() => {
+    handleOpenSessionsSection(null)
+  }, [handleOpenSessionsSection])
+
   const handleOpenSandboxUiApp = React.useCallback(
     (app: ActiveSandboxUiApp) => {
       const conversationOrigin = getConversationOriginForAppLaunch(
@@ -4238,12 +4271,7 @@ export function App() {
     const active = {
       agentRef: vm.selectedAgent as string,
       chatId: vm.activeChatId ?? null,
-      title: findConversationEntry(
-        vm.chatList,
-        vm.latestChatSessions,
-        vm.selectedAgent,
-        vm.activeChatId
-      )?.title,
+      title: findConversationEntry(vm.sessionUnion, vm.selectedAgent, vm.activeChatId)?.title,
     }
     const previous = lastChatReconciliationRef.current
     if (
@@ -4325,14 +4353,13 @@ export function App() {
     setWorkspaceTabs,
     workspaceTabs,
     vm.activeChatId,
-    vm.chatList,
-    vm.latestChatSessions,
     vm.navItem,
     vm.navigationIntentSequence,
     vm.isNavigationIntentCurrent,
     vm.isChatProjectionCurrent,
     vm.lastActiveChatTabId,
     vm.selectedAgent,
+    vm.sessionUnion,
   ])
 
   // Reset ephemeral UI + the workspace store when the authenticated principal
@@ -4600,10 +4627,14 @@ export function App() {
           // belongs to the drawer's chat (selectedAgent, activeChatId). Reveal it
           // in place so focus lands on the drawer's live composer.
           if (vm.selectedAgent) {
+            // A keyboard shortcut on the agent already selected is not a choice
+            // to wake its host: without a chat it does not wake (sending handles
+            // a cold host), and with one it reuses the open chat's switch.
             vm.handleSelectChatAgent(vm.selectedAgent, {
               ...(vm.activeChatId ? { chatId: vm.activeChatId } : {}),
               selectLatest: false,
               keepNavItem: true,
+              wake: false,
             })
           }
         } else {
@@ -4969,11 +5000,15 @@ export function App() {
       handleOpenAgentWorkspace: vm.handleOpenAgentWorkspace,
       handleSelectChatAgent: handleSelectChatAgentWithTabs,
       handleBackToAgents: vm.handleBackToAgents,
+      // The wrapper, not vm.openSessionsSection: entering the list must also drop
+      // the drawer intent and the app conversation origin.
+      openSessionsSection: handleOpenSessionsSection,
     }),
     [
       vm.handleBackToAgents,
       vm.handleNavSelect,
       vm.handleOpenAgentWorkspace,
+      handleOpenSessionsSection,
       handleSelectChatAgentWithTabs,
       vm.navItem,
       vm.selectedAgent,
@@ -5050,11 +5085,13 @@ export function App() {
       activeChatId: vm.activeChatId,
       chatList: vm.chatList,
       chatListLoading: vm.chatListLoading,
-      chatListMoreLoading: vm.chatListMoreLoading,
       chatListHasMoreRemoteSessions: vm.chatListHasMoreRemoteSessions,
       latestChatSessions: vm.latestChatSessions,
       latestChatSessionsLoading: vm.latestChatSessionsLoading,
-      loadMoreChatSessions: vm.loadMoreChatSessions,
+      sessionUnion: vm.sessionUnion,
+      sessionsTableFeed: vm.sessionsTableFeed,
+      heldAgentRefs: vm.heldAgentRefs,
+      mountSessionsTableFeed: vm.mountSessionsTableFeed,
       sessionStateByChatId: vm.sessionStateByChatId,
       sessionStateByChatKey: vm.sessionStateByChatKey,
     }),
@@ -5062,11 +5099,13 @@ export function App() {
       vm.activeChatId,
       vm.chatList,
       vm.chatListLoading,
-      vm.chatListMoreLoading,
       vm.chatListHasMoreRemoteSessions,
       vm.latestChatSessions,
       vm.latestChatSessionsLoading,
-      vm.loadMoreChatSessions,
+      vm.sessionUnion,
+      vm.sessionsTableFeed,
+      vm.heldAgentRefs,
+      vm.mountSessionsTableFeed,
       vm.sessionStateByChatId,
       vm.sessionStateByChatKey,
     ]
@@ -5472,382 +5511,405 @@ export function App() {
                           composerState={chatComposerStateValue}
                           threadState={chatThreadStateValue}
                         >
-                          <McpRuntimeProvider value={mcpRuntimeValue}>
-                            <DesktopStateProvider value={desktopStateValue}>
-                              <GfsDragSessionProvider>
-                                <GfsActionHost
-                                  pushToast={vm.pushToast}
-                                  refreshFilesLocation={refreshFilesLocation}
-                                  onActionOpenChange={gfsActionOverlay.onActionOpenChange}
-                                >
-                                  <main className="app-shell">
-                                    <SidebarNav
-                                      navItem={vm.navItem}
-                                      activeSandboxUiApp={activeSandboxUiApp}
-                                      availableSandboxUiApps={availableSandboxUiApps}
-                                      collapsed={sidebarCollapsed}
-                                      compactMode={compactNavigation}
-                                      compactMenuOpen={compactSidebarOpen}
-                                      onCompactMenuOpenChange={handleCompactSidebarOpenChange}
-                                      resize={sidebarResize}
-                                      onCollapsedChange={handleSidebarCollapsedChange}
-                                      onGfsMenuOpenChange={gfsActionOverlay.onGfsMenuOpenChange}
-                                      onNewChat={handleNewWorkspaceChatTab}
-                                      onOpenSandboxUiApp={handleOpenSandboxUiApp}
-                                      onSettingsMenuOpenChange={setSidebarSettingsMenuOpen}
-                                      onSelect={handleSidebarNavSelect}
-                                      onOpenFilesSection={vm.openFilesSection}
-                                      onOpenPreviewSection={vm.openPreviewSection}
-                                      onEditFile={handleEditGfsResource}
-                                      onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
-                                      pushToast={vm.pushToast}
-                                      toggleRequestId={sidebarToggleRequestId}
-                                    />
-                                    <section
-                                      className="workspace-layout"
-                                      inert={compactSidebarOpen || undefined}
-                                    >
+                          <HostWakeProvider store={vm.hostWakeStore}>
+                            <McpRuntimeProvider value={mcpRuntimeValue}>
+                              <DesktopStateProvider value={desktopStateValue}>
+                                <GfsDragSessionProvider>
+                                  <GfsActionHost
+                                    pushToast={vm.pushToast}
+                                    refreshFilesLocation={refreshFilesLocation}
+                                    onActionOpenChange={gfsActionOverlay.onActionOpenChange}
+                                  >
+                                    <main className="app-shell">
+                                      <SidebarNav
+                                        navItem={vm.navItem}
+                                        activeSandboxUiApp={activeSandboxUiApp}
+                                        availableSandboxUiApps={availableSandboxUiApps}
+                                        collapsed={sidebarCollapsed}
+                                        compactMode={compactNavigation}
+                                        compactMenuOpen={compactSidebarOpen}
+                                        onCompactMenuOpenChange={handleCompactSidebarOpenChange}
+                                        resize={sidebarResize}
+                                        onCollapsedChange={handleSidebarCollapsedChange}
+                                        onGfsMenuOpenChange={gfsActionOverlay.onGfsMenuOpenChange}
+                                        onNewChat={handleNewWorkspaceChatTab}
+                                        onOpenSandboxUiApp={handleOpenSandboxUiApp}
+                                        onSettingsMenuOpenChange={setSidebarSettingsMenuOpen}
+                                        onSelect={handleSidebarNavSelect}
+                                        onShowAllSessions={handleShowAllSessions}
+                                        onOpenFilesSection={vm.openFilesSection}
+                                        onOpenPreviewSection={vm.openPreviewSection}
+                                        onEditFile={handleEditGfsResource}
+                                        onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
+                                        pushToast={vm.pushToast}
+                                        toggleRequestId={sidebarToggleRequestId}
+                                      />
                                       <section
-                                        ref={contentPanelRef}
-                                        className={`content-panel glass-card${
-                                          isAgentChatView ? ' content-panel--agent-chat' : ''
-                                        }${vm.navItem === DESKTOP_ROUTES.settings ? ' content-panel--settings' : ''} content-panel--titlebar-actions${
-                                          appNotificationDrawerOpen
-                                            ? ' content-panel--app-notification-drawer-open'
-                                            : ''
-                                        }${chatDrawerVisible ? ' content-panel--chat-drawer-open' : ''}`}
-                                        style={
-                                          chatDrawerVisible
-                                            ? // Only `--chat-drawer-width` lives here now: it feeds the
-                                              // universal tab-area gutter (`--app-header-utilities-width`).
-                                              // The rail's top/width are published by the RightRailShell
-                                              // itself (`--rail-*`), not inherited from the panel.
-                                              {
-                                                '--chat-drawer-width': `${chatDrawerResize.width}px`,
-                                              }
-                                            : undefined
-                                        }
+                                        className="workspace-layout"
+                                        inert={compactSidebarOpen || undefined}
                                       >
-                                        {/* Every route mounts the command-center header in the
+                                        <section
+                                          ref={contentPanelRef}
+                                          className={`content-panel glass-card${
+                                            isAgentChatView ? ' content-panel--agent-chat' : ''
+                                          }${vm.navItem === DESKTOP_ROUTES.settings ? ' content-panel--settings' : ''} content-panel--titlebar-actions${
+                                            appNotificationDrawerOpen
+                                              ? ' content-panel--app-notification-drawer-open'
+                                              : ''
+                                          }${chatDrawerVisible ? ' content-panel--chat-drawer-open' : ''}`}
+                                          style={
+                                            chatDrawerVisible
+                                              ? // Only `--chat-drawer-width` lives here now: it feeds the
+                                                // universal tab-area gutter (`--app-header-utilities-width`).
+                                                // The rail's top/width are published by the RightRailShell
+                                                // itself (`--rail-*`), not inherited from the panel.
+                                                {
+                                                  '--chat-drawer-width': `${chatDrawerResize.width}px`,
+                                                }
+                                              : undefined
+                                          }
+                                        >
+                                          {/* Every route mounts the command-center header in the
                                     window title bar via the same portal — the search
                                     pill and notification bell live in the title bar on
                                     all routes, never floating inline over the panel. */}
-                                        <TitlebarActionsPortal container={titlebarLeadingRoot}>
-                                          <CompactNavigationToggle
-                                            ref={compactSidebarTriggerRef}
-                                            expanded={compactSidebarOpen}
-                                            onClick={() =>
-                                              handleCompactSidebarOpenChange(!compactSidebarOpen)
-                                            }
-                                          />
-                                        </TitlebarActionsPortal>
-                                        <TitlebarActionsPortal container={titlebarActionsRoot}>
-                                          <AppHeader
-                                            placement="titlebar"
-                                            searchFocusRequestId={globalSearchFocusRequestId}
-                                            notificationOpenRequestId={notificationOpenRequestId}
-                                            notificationTrayMode={
-                                              notificationTrayUsesDrawer ? 'drawer' : 'overlay'
-                                            }
-                                            notificationTrayReady={notificationDrawerReady}
-                                            notificationTrayLeft={
-                                              notificationTrayUsesDrawer
-                                                ? notificationTrayLeft
-                                                : null
-                                            }
-                                            onNotificationTrayOpenChange={
-                                              setHeaderNotificationTrayOpen
-                                            }
-                                            onShellOverlayOpenChange={setHeaderShellOverlayOpen}
-                                            drawerAvailable={drawerAvailable}
-                                            chatDrawerOpen={chatDrawerVisible}
-                                            onToggleChatDrawer={toggleChatDrawer}
-                                          />
-                                        </TitlebarActionsPortal>
-                                        <ToastStack items={vm.toasts} onDismiss={vm.dismissToast} />
-                                        {sessionInvalidation && sessionInvalidationReadFailed ? (
-                                          <div
-                                            data-testid="sandbox-ui-session-revalidation-pending"
-                                            role="status"
-                                            aria-live="polite"
-                                          >
-                                            <StatusBanner tone="warn">
-                                              <span>
-                                                Could not verify pending links. Retry to check this
-                                                session.
-                                              </span>
-                                              <Button
-                                                color="neutral"
-                                                onClick={() => {
-                                                  setSessionInvalidationReadFailed(false)
-                                                  setSessionInvalidationRetryTick(
-                                                    value => value + 1
-                                                  )
-                                                }}
-                                                size="xs"
-                                                variant="outline"
-                                              >
-                                                Retry verification
-                                              </Button>
-                                            </StatusBanner>
-                                          </div>
-                                        ) : null}
-                                        {pendingSandboxUiDeepLinkRollback ? (
-                                          <div
-                                            className="app-link-rollback-pending"
-                                            data-testid="sandbox-ui-deep-link-rollback-pending"
-                                            role="status"
-                                            aria-live="polite"
-                                          >
-                                            <StatusBanner
-                                              tone="info"
-                                              text="This app link is waiting for the previous team restore to finish. It remains queued and cannot be retried yet."
+                                          <TitlebarActionsPortal container={titlebarLeadingRoot}>
+                                            <CompactNavigationToggle
+                                              ref={compactSidebarTriggerRef}
+                                              expanded={compactSidebarOpen}
+                                              onClick={() =>
+                                                handleCompactSidebarOpenChange(!compactSidebarOpen)
+                                              }
                                             />
-                                          </div>
-                                        ) : null}
-                                        {/* Single global strip: driven by the universal
+                                          </TitlebarActionsPortal>
+                                          <TitlebarActionsPortal container={titlebarActionsRoot}>
+                                            <AppHeader
+                                              placement="titlebar"
+                                              searchFocusRequestId={globalSearchFocusRequestId}
+                                              notificationOpenRequestId={notificationOpenRequestId}
+                                              notificationTrayMode={
+                                                notificationTrayUsesDrawer ? 'drawer' : 'overlay'
+                                              }
+                                              notificationTrayReady={notificationDrawerReady}
+                                              notificationTrayLeft={
+                                                notificationTrayUsesDrawer
+                                                  ? notificationTrayLeft
+                                                  : null
+                                              }
+                                              onNotificationTrayOpenChange={
+                                                setHeaderNotificationTrayOpen
+                                              }
+                                              onShellOverlayOpenChange={setHeaderShellOverlayOpen}
+                                              drawerAvailable={drawerAvailable}
+                                              chatDrawerOpen={chatDrawerVisible}
+                                              onToggleChatDrawer={toggleChatDrawer}
+                                            />
+                                          </TitlebarActionsPortal>
+                                          <ToastStack
+                                            items={vm.toasts}
+                                            onDismiss={vm.dismissToast}
+                                          />
+                                          {sessionInvalidation && sessionInvalidationReadFailed ? (
+                                            <div
+                                              data-testid="sandbox-ui-session-revalidation-pending"
+                                              role="status"
+                                              aria-live="polite"
+                                            >
+                                              <StatusBanner tone="warn">
+                                                <span>
+                                                  Could not verify pending links. Retry to check
+                                                  this session.
+                                                </span>
+                                                <Button
+                                                  color="neutral"
+                                                  onClick={() => {
+                                                    setSessionInvalidationReadFailed(false)
+                                                    setSessionInvalidationRetryTick(
+                                                      value => value + 1
+                                                    )
+                                                  }}
+                                                  size="xs"
+                                                  variant="outline"
+                                                >
+                                                  Retry verification
+                                                </Button>
+                                              </StatusBanner>
+                                            </div>
+                                          ) : null}
+                                          {pendingSandboxUiDeepLinkRollback ? (
+                                            <div
+                                              className="app-link-rollback-pending"
+                                              data-testid="sandbox-ui-deep-link-rollback-pending"
+                                              role="status"
+                                              aria-live="polite"
+                                            >
+                                              <StatusBanner
+                                                tone="info"
+                                                text="This app link is waiting for the previous team restore to finish. It remains queued and cannot be retried yet."
+                                              />
+                                            </div>
+                                          ) : null}
+                                          {/* Single global strip: driven by the universal
                                     store, visible on every route above the
                                     per-kind seam so any tab is reachable from any
                                     tab. Hidden only when the workspace is empty. */}
-                                        {workspaceTabs.tabs.length > 0 && (
-                                          <WorkspaceTabStrip
-                                            tabs={visibleWorkspaceTabs}
-                                            activeTabId={
-                                              vm.appsPickerActive ? null : workspaceTabs.activeTabId
-                                            }
-                                            onClose={handleCloseWorkspaceTab}
-                                            canClose={canCloseWorkspaceTab}
-                                            onReorder={handleReorderWorkspaceTab}
-                                            onSelect={handleSelectWorkspaceTab}
-                                            panelId={
-                                              vm.navItem === DESKTOP_ROUTES.chat
-                                                ? 'chat-view-panel'
-                                                : undefined
-                                            }
-                                          />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.chat &&
-                                          (workspaceTabs.tabs.length === 0 ? (
-                                            <section
-                                              className="chat-view-workspace"
-                                              aria-label="Home"
-                                            >
-                                              <div className="chat-view-surface">
-                                                <div className="workspace-home-empty">
-                                                  <h2>Nothing open</h2>
-                                                  <Button onClick={handleNewWorkspaceChatTab}>
-                                                    New chat
-                                                  </Button>
-                                                  <p className="muted">
-                                                    or open something from the sidebar
-                                                  </p>
-                                                </div>
-                                              </div>
-                                            </section>
-                                          ) : (
-                                            <ChatViewWorkspace
-                                              localSearch={
-                                                chatLocalSearchOpen ? (
-                                                  <ChatLocalSearch
-                                                    models={chatSemanticModels}
-                                                    onClose={closeChatLocalSearch}
-                                                    onSearchStateChange={
-                                                      handleChatLocalSearchStateChange
-                                                    }
-                                                  />
-                                                ) : null
+                                          {workspaceTabs.tabs.length > 0 && (
+                                            <WorkspaceTabStrip
+                                              tabs={visibleWorkspaceTabs}
+                                              activeTabId={
+                                                vm.appsPickerActive
+                                                  ? null
+                                                  : workspaceTabs.activeTabId
                                               }
-                                              surfaceId="chat-view-panel"
-                                            >
-                                              <ChatPage scrollContainerRef={contentPanelRef} />
-                                            </ChatViewWorkspace>
-                                          ))}
-                                        {vm.navItem === DESKTOP_ROUTES.agents && (
-                                          <AgentsPage scrollContainerRef={contentPanelRef} />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.files && (
-                                          <FilesPage
-                                            key={activeFilesTabId ?? 'files'}
-                                            pushToast={vm.pushToast}
-                                            onEdit={handleEditGfsResource}
-                                            titlebarLeadingTarget={titlebarLeadingRoot}
-                                            workspaceTabId={activeFilesTabId ?? undefined}
-                                            pendingGfsUri={filesSeedPath}
-                                            pendingGfsDeepLink={
-                                              activeGfsDeepLinkForFiles
-                                                ? {
-                                                    id: activeGfsDeepLinkForFiles.id,
-                                                    uri: activeGfsDeepLinkForFiles.uri,
-                                                  }
-                                                : null
-                                            }
-                                            pendingGfsDeepLinkOwnerTabId={
-                                              activeGfsDeepLinkForFiles?.ownerTabId
-                                            }
-                                            isPendingGfsDeepLinkCurrent={isActiveGfsDeepLinkCurrent}
-                                            onExplicitNavigationIntent={
-                                              vm.beginUserNavigationIntent
-                                            }
-                                            onPendingGfsDeepLinkOutcome={handleGfsDeepLinkOutcome}
-                                            registerLocationRefresh={registerFilesLocationRefresh}
-                                            onResolvedLocationChange={setFilesResolvedLocation}
-                                            onLocationChange={handleActiveFilesLocationChange}
-                                            onOpenPreview={vm.openPreviewSection}
-                                            onOpenPendingGfsPreview={openActiveGfsDeepLinkPreview}
-                                            routeDialogRequestId={gfsRouteDialogRequestId}
-                                            onRouteDialogRequestHandled={
-                                              handleGfsRouteDialogRequestHandled
-                                            }
-                                          />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.preview &&
-                                          activePreviewPayload && (
-                                            <FilePreviewPage
-                                              key={activePreviewTabId ?? 'preview'}
-                                              gfsUri={activePreviewPayload.gfsUri}
-                                              fileName={activePreviewTab?.title ?? 'Preview'}
-                                              fileKind={activePreviewPayload.fileKind}
-                                              mimeType={activePreviewPayload.mimeType}
-                                              byteLength={activePreviewPayload.byteLength}
-                                              reloadVersion={activePreviewPayload.reloadVersion}
-                                              unavailable={activePreviewPayload.unavailable}
+                                              onClose={handleCloseWorkspaceTab}
+                                              canClose={canCloseWorkspaceTab}
+                                              onReorder={handleReorderWorkspaceTab}
+                                              onSelect={handleSelectWorkspaceTab}
+                                              panelId={
+                                                vm.navItem === DESKTOP_ROUTES.chat
+                                                  ? 'chat-view-panel'
+                                                  : undefined
+                                              }
+                                            />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.chat &&
+                                            (workspaceTabs.tabs.length === 0 ? (
+                                              <section
+                                                className="chat-view-workspace"
+                                                aria-label="Home"
+                                              >
+                                                <div className="chat-view-surface">
+                                                  <div className="workspace-home-empty">
+                                                    <h2>Nothing open</h2>
+                                                    <Button onClick={handleNewWorkspaceChatTab}>
+                                                      New chat
+                                                    </Button>
+                                                    <p className="muted">
+                                                      or open something from the sidebar
+                                                    </p>
+                                                  </div>
+                                                </div>
+                                              </section>
+                                            ) : (
+                                              <ChatViewWorkspace
+                                                localSearch={
+                                                  chatLocalSearchOpen ? (
+                                                    <ChatLocalSearch
+                                                      models={chatSemanticModels}
+                                                      onClose={closeChatLocalSearch}
+                                                      onSearchStateChange={
+                                                        handleChatLocalSearchStateChange
+                                                      }
+                                                    />
+                                                  ) : null
+                                                }
+                                                surfaceId="chat-view-panel"
+                                              >
+                                                <ChatPage scrollContainerRef={contentPanelRef} />
+                                              </ChatViewWorkspace>
+                                            ))}
+                                          {vm.navItem === DESKTOP_ROUTES.agents && (
+                                            <AgentsPage scrollContainerRef={contentPanelRef} />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.files && (
+                                            <FilesPage
+                                              key={activeFilesTabId ?? 'files'}
                                               pushToast={vm.pushToast}
                                               onEdit={handleEditGfsResource}
-                                              onOpenRoute={handleOpenGfsRoute}
-                                              onRenameCommitted={renamedUri => {
-                                                void refreshOpenPreview(renamedUri)
-                                              }}
                                               titlebarLeadingTarget={titlebarLeadingRoot}
+                                              workspaceTabId={activeFilesTabId ?? undefined}
+                                              pendingGfsUri={filesSeedPath}
+                                              pendingGfsDeepLink={
+                                                activeGfsDeepLinkForFiles
+                                                  ? {
+                                                      id: activeGfsDeepLinkForFiles.id,
+                                                      uri: activeGfsDeepLinkForFiles.uri,
+                                                    }
+                                                  : null
+                                              }
+                                              pendingGfsDeepLinkOwnerTabId={
+                                                activeGfsDeepLinkForFiles?.ownerTabId
+                                              }
+                                              isPendingGfsDeepLinkCurrent={
+                                                isActiveGfsDeepLinkCurrent
+                                              }
+                                              onExplicitNavigationIntent={
+                                                vm.beginUserNavigationIntent
+                                              }
+                                              onPendingGfsDeepLinkOutcome={handleGfsDeepLinkOutcome}
+                                              registerLocationRefresh={registerFilesLocationRefresh}
+                                              onResolvedLocationChange={setFilesResolvedLocation}
+                                              onLocationChange={handleActiveFilesLocationChange}
+                                              onOpenPreview={vm.openPreviewSection}
+                                              onOpenPendingGfsPreview={openActiveGfsDeepLinkPreview}
+                                              routeDialogRequestId={gfsRouteDialogRequestId}
+                                              onRouteDialogRequestHandled={
+                                                handleGfsRouteDialogRequestHandled
+                                              }
                                             />
                                           )}
-                                        {vm.navItem === DESKTOP_ROUTES.editor &&
-                                          activeEditorTab &&
-                                          activeEditorEntry &&
-                                          activeEditorBinding &&
-                                          activeEditorVisible && (
-                                            <div
-                                              ref={setEditorPresentationHostRef}
-                                              className="editor-presentation-host"
-                                            />
-                                          )}
-                                        {vm.navItem === DESKTOP_ROUTES.editor &&
-                                          activeEditorTab &&
-                                          (!activeEditorTab.editor ||
-                                            !activeEditorEntry ||
-                                            !activeEditorBinding ||
-                                            !activeEditorVisible) &&
-                                          (activeEditorEntry &&
-                                          activeEditorBinding?.isCurrent() &&
-                                          activeEditorEntry.value.reader.status() === 'loading' ? (
-                                            <EditorLoadingSkeleton
-                                              name={activeEditorBinding.name}
-                                            />
-                                          ) : (
-                                            <section
-                                              className="page"
-                                              aria-label="Editor unavailable"
-                                            >
-                                              <h2>Editor unavailable</h2>
-                                              {activeEditorEntry && activeEditorBinding ? (
-                                                <>
-                                                  <p role="status">
-                                                    The file is unavailable until current access can
-                                                    be confirmed.
-                                                  </p>
+                                          {vm.navItem === DESKTOP_ROUTES.preview &&
+                                            activePreviewPayload && (
+                                              <FilePreviewPage
+                                                key={activePreviewTabId ?? 'preview'}
+                                                appearance={themeMode}
+                                                gfsUri={activePreviewPayload.gfsUri}
+                                                fileName={activePreviewTab?.title ?? 'Preview'}
+                                                fileKind={activePreviewPayload.fileKind}
+                                                mimeType={activePreviewPayload.mimeType}
+                                                byteLength={activePreviewPayload.byteLength}
+                                                reloadVersion={activePreviewPayload.reloadVersion}
+                                                unavailable={activePreviewPayload.unavailable}
+                                                pushToast={vm.pushToast}
+                                                onEdit={handleEditGfsResource}
+                                                onOpenRoute={handleOpenGfsRoute}
+                                                onRenameCommitted={renamedUri => {
+                                                  void refreshOpenPreview(renamedUri)
+                                                }}
+                                                titlebarLeadingTarget={titlebarLeadingRoot}
+                                              />
+                                            )}
+                                          {vm.navItem === DESKTOP_ROUTES.editor &&
+                                            activeEditorTab &&
+                                            activeEditorEntry &&
+                                            activeEditorBinding &&
+                                            activeEditorVisible && (
+                                              <div
+                                                ref={setEditorPresentationHostRef}
+                                                className="editor-presentation-host"
+                                              />
+                                            )}
+                                          {vm.navItem === DESKTOP_ROUTES.editor &&
+                                            activeEditorTab &&
+                                            (!activeEditorTab.editor ||
+                                              !activeEditorEntry ||
+                                              !activeEditorBinding ||
+                                              !activeEditorVisible) &&
+                                            (activeEditorEntry &&
+                                            activeEditorBinding?.isCurrent() &&
+                                            activeEditorEntry.value.reader.status() ===
+                                              'loading' ? (
+                                              <EditorLoadingSkeleton
+                                                name={activeEditorBinding.name}
+                                              />
+                                            ) : (
+                                              <section
+                                                className="page"
+                                                aria-label="Editor unavailable"
+                                              >
+                                                <h2>Editor unavailable</h2>
+                                                {activeEditorEntry && activeEditorBinding ? (
+                                                  <>
+                                                    <p role="status">
+                                                      The file is unavailable until current access
+                                                      can be confirmed.
+                                                    </p>
+                                                    <Button
+                                                      onClick={() =>
+                                                        activeEditorEntry.value.reader.start()
+                                                      }
+                                                      disabled={!activeEditorBinding.isCurrent()}
+                                                    >
+                                                      Retry
+                                                    </Button>
+                                                  </>
+                                                ) : !activeEditorTab.editor ||
+                                                  editorOwner.classifyEntry(
+                                                    activeEditorTab.editor.workspaceIncarnation,
+                                                    activeEditorTab.editor.entryIncarnation
+                                                  ) === 'absent' ? (
                                                   <Button
                                                     onClick={() =>
-                                                      activeEditorEntry.value.reader.start()
+                                                      handleCloseWorkspaceTab(activeEditorTab.id)
                                                     }
-                                                    disabled={!activeEditorBinding.isCurrent()}
                                                   >
-                                                    Retry
+                                                    Close
                                                   </Button>
-                                                </>
-                                              ) : !activeEditorTab.editor ||
-                                                editorOwner.classifyEntry(
-                                                  activeEditorTab.editor.workspaceIncarnation,
-                                                  activeEditorTab.editor.entryIncarnation
-                                                ) === 'absent' ? (
-                                                <Button
-                                                  onClick={() =>
-                                                    handleCloseWorkspaceTab(activeEditorTab.id)
-                                                  }
-                                                >
-                                                  Close
-                                                </Button>
-                                              ) : null}
-                                            </section>
-                                          ))}
-                                        {vm.navItem === DESKTOP_ROUTES.connectors && (
-                                          <McpServersPage />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.plugins && <WorkflowsPage />}
-                                        {vm.navItem === DESKTOP_ROUTES.apps && (
-                                          <SandboxUiPage
-                                            embed={embed}
-                                            activeAppRef={activeTabAppRef}
-                                            refreshError={embedRefreshError}
-                                            boundsRefreshKey={sandboxUiBoundsRefreshKey}
-                                            currentTeamId={vm.currentTeamId}
-                                            headerShellOverlayOpen={
-                                              headerShellOverlayOpen || commandPaletteOpen
-                                            }
-                                            sidebarShellOverlayOpen={
-                                              sidebarSettingsMenuOpen ||
-                                              compactSidebarOpen ||
-                                              gfsActionOverlay.overlayOpen
-                                            }
-                                            toastShellOverlayOpen={vm.toasts.length > 0}
-                                            deepLinkShellOverlayOpen={
-                                              sandboxUiDeepLinkDialog !== null ||
-                                              gfsDeepLinkDialog !== null
-                                            }
-                                            appRootOverlayOpen={appRootOverlayOpen}
-                                            chatShellOverlayOpen={chatShellOverlayOpen}
-                                            localSearchRequestId={sandboxLocalSearchRequestId}
-                                            titlebarLeadingContainer={titlebarLeadingRoot}
-                                            onLaunchApp={handleOpenSandboxUiApp}
-                                            onRefresh={refreshActiveApp}
-                                            onRelaunch={relaunchActiveApp}
-                                            onEmbedBoundsApplied={handleSandboxUiBoundsApplied}
-                                            onEmbedSlotTopChange={setChatDrawerEmbedTop}
-                                            onEmbedSlotRightChange={setNotificationTrayLeft}
-                                            onNotify={vm.pushToast}
-                                          />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.settings && (
-                                          <SettingsPage
-                                            shortcutsFocusRequestId={settingsShortcutsRequestId}
-                                            notificationSettings={vm.notificationSettings}
-                                            desktopNotificationPermission={
-                                              vm.desktopNotificationPermission
-                                            }
-                                            themeMode={themeMode}
-                                            onNotify={vm.pushToast}
-                                            onThemeModeChange={setThemeMode}
-                                            onNotificationSoundVolumeChange={
-                                              vm.setNotificationSoundVolume
-                                            }
-                                            onPlayNotificationSoundPreview={
-                                              vm.playNotificationSoundPreview
-                                            }
-                                            onSaveNotificationSettings={vm.saveNotificationSettings}
-                                            channelNotificationPreferences={
-                                              vm.channelNotificationPreferences
-                                            }
-                                            channelNotificationPreferencesLoading={
-                                              vm.channelNotificationPreferencesLoading
-                                            }
-                                            channelNotificationPreferencesSaving={
-                                              vm.channelNotificationPreferencesSaving
-                                            }
-                                            onSaveChannelNotificationPreferences={
-                                              vm.saveChannelNotificationPreferences
-                                            }
-                                          />
-                                        )}
-                                      </section>
-                                      {/* Universal chat drawer (mini-spec 04a §B/§D):
+                                                ) : null}
+                                              </section>
+                                            ))}
+                                          {vm.navItem === DESKTOP_ROUTES.sessions && (
+                                            <AllSessionsPage
+                                              agentFilter={
+                                                activeSessionsTab?.sessions?.agentFilter ?? null
+                                              }
+                                              onAgentFilterChange={vm.setSessionsFilter}
+                                            />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.connectors && (
+                                            <McpServersPage />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.plugins && (
+                                            <WorkflowsPage />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.apps && (
+                                            <SandboxUiPage
+                                              embed={embed}
+                                              activeAppRef={activeTabAppRef}
+                                              refreshError={embedRefreshError}
+                                              boundsRefreshKey={sandboxUiBoundsRefreshKey}
+                                              currentTeamId={vm.currentTeamId}
+                                              headerShellOverlayOpen={
+                                                headerShellOverlayOpen || commandPaletteOpen
+                                              }
+                                              sidebarShellOverlayOpen={
+                                                sidebarSettingsMenuOpen ||
+                                                compactSidebarOpen ||
+                                                gfsActionOverlay.overlayOpen
+                                              }
+                                              toastShellOverlayOpen={vm.toasts.length > 0}
+                                              deepLinkShellOverlayOpen={
+                                                sandboxUiDeepLinkDialog !== null ||
+                                                gfsDeepLinkDialog !== null
+                                              }
+                                              appRootOverlayOpen={appRootOverlayOpen}
+                                              chatShellOverlayOpen={chatShellOverlayOpen}
+                                              localSearchRequestId={sandboxLocalSearchRequestId}
+                                              titlebarLeadingContainer={titlebarLeadingRoot}
+                                              onLaunchApp={handleOpenSandboxUiApp}
+                                              onRefresh={refreshActiveApp}
+                                              onRelaunch={relaunchActiveApp}
+                                              onEmbedBoundsApplied={handleSandboxUiBoundsApplied}
+                                              onEmbedSlotTopChange={setChatDrawerEmbedTop}
+                                              onEmbedSlotRightChange={setNotificationTrayLeft}
+                                              onNotify={vm.pushToast}
+                                            />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.settings && (
+                                            <SettingsPage
+                                              shortcutsFocusRequestId={settingsShortcutsRequestId}
+                                              notificationSettings={vm.notificationSettings}
+                                              desktopNotificationPermission={
+                                                vm.desktopNotificationPermission
+                                              }
+                                              themeMode={themeMode}
+                                              onNotify={vm.pushToast}
+                                              onThemeModeChange={setThemeMode}
+                                              onNotificationSoundVolumeChange={
+                                                vm.setNotificationSoundVolume
+                                              }
+                                              onPlayNotificationSoundPreview={
+                                                vm.playNotificationSoundPreview
+                                              }
+                                              onSaveNotificationSettings={
+                                                vm.saveNotificationSettings
+                                              }
+                                              channelNotificationPreferences={
+                                                vm.channelNotificationPreferences
+                                              }
+                                              channelNotificationPreferencesLoading={
+                                                vm.channelNotificationPreferencesLoading
+                                              }
+                                              channelNotificationPreferencesSaving={
+                                                vm.channelNotificationPreferencesSaving
+                                              }
+                                              onSaveChannelNotificationPreferences={
+                                                vm.saveChannelNotificationPreferences
+                                              }
+                                            />
+                                          )}
+                                        </section>
+                                        {/* Universal chat drawer (mini-spec 04a §B/§D):
                                   mounted at the workspace-layout level (a sibling
                                   of the content panel), not inside the apps block,
                                   so it persists across ANY non-chat tab (R5). It
@@ -5856,86 +5918,87 @@ export function App() {
                                   universal gutter. Single global <ChatPage>/
                                   ChatSwitcher — no duplicated tab state or
                                   streams. */}
-                                      {chatDrawerVisible && (
-                                        <RightRailShell
-                                          occupant="chat-drawer"
-                                          width={chatDrawerResize.width}
-                                          top={drawerRailTop}
-                                        >
-                                          <ChatDrawer
-                                            header={
-                                              <ChatSwitcher
-                                                tabs={chatWorkspaceTabs}
-                                                activeTabId={drawerActiveChatTabId}
-                                                onSelect={handleSelectDrawerChatTab}
-                                                onNewChat={handleNewWorkspaceChatTab}
-                                                focusRequestId={chatSwitcherFocusRequestId}
-                                              />
-                                            }
-                                            onNewChat={handleNewWorkspaceChatTab}
-                                            onExpandFullScreen={expandChatDrawerToFullScreen}
-                                            onToggle={toggleChatDrawer}
-                                            containerRef={chatDrawerRef}
-                                            ready={drawerReady}
-                                            onResizeHandleMouseDown={
-                                              chatDrawerResize.onResizeHandleMouseDown
-                                            }
-                                            onResizeHandleKeyDown={
-                                              chatDrawerResize.onResizeHandleKeyDown
-                                            }
+                                        {chatDrawerVisible && (
+                                          <RightRailShell
+                                            occupant="chat-drawer"
                                             width={chatDrawerResize.width}
-                                            resizing={chatDrawerResize.isResizing}
+                                            top={drawerRailTop}
                                           >
-                                            <TabReferenceSuggestionContext.Provider
-                                              value={tabReferenceSuggestionValue}
+                                            <ChatDrawer
+                                              header={
+                                                <ChatSwitcher
+                                                  tabs={chatWorkspaceTabs}
+                                                  activeTabId={drawerActiveChatTabId}
+                                                  onSelect={handleSelectDrawerChatTab}
+                                                  onNewChat={handleNewWorkspaceChatTab}
+                                                  focusRequestId={chatSwitcherFocusRequestId}
+                                                />
+                                              }
+                                              onNewChat={handleNewWorkspaceChatTab}
+                                              onExpandFullScreen={expandChatDrawerToFullScreen}
+                                              onToggle={toggleChatDrawer}
+                                              containerRef={chatDrawerRef}
+                                              ready={drawerReady}
+                                              onResizeHandleMouseDown={
+                                                chatDrawerResize.onResizeHandleMouseDown
+                                              }
+                                              onResizeHandleKeyDown={
+                                                chatDrawerResize.onResizeHandleKeyDown
+                                              }
+                                              width={chatDrawerResize.width}
+                                              resizing={chatDrawerResize.isResizing}
                                             >
-                                              <ChatPage scrollContainerRef={chatDrawerRef} />
-                                            </TabReferenceSuggestionContext.Provider>
-                                          </ChatDrawer>
-                                        </RightRailShell>
-                                      )}
-                                    </section>
-                                  </main>
-                                  {commandPaletteOpen ? (
-                                    <CommandPalette
-                                      platform={platformFromNavigator(navigator.platform)}
-                                      isEligible={isCommandEligible}
-                                      onClose={closeCommandPalette}
-                                      onExecute={commandId =>
-                                        executeDesktopCommand(commandId, 'palette')
-                                      }
-                                      restorePreviousFocus={!commandPaletteReturnToSandbox}
-                                    />
-                                  ) : null}
-                                  {desktopUpdateRequiredDialog}
-                                  {environmentSetupConfirmationDialog}
-                                  {environmentSwitchConfirmationDialog}
-                                  {environmentSetupSuccessDialog}
-                                  {sandboxUiDeepLinkDialog}
-                                  {gfsDeepLinkDialog}
-                                  {editorCloseDialog}
-                                  {pluginConsentPrompt ? (
-                                    <PluginConsentModal
-                                      request={pluginConsentPrompt}
-                                      onResolve={resolvePluginConsent}
-                                    />
-                                  ) : null}
-                                  {pluginGfsPreview ? (
-                                    <GfsImagePreview
-                                      key={pluginGfsPreview.gfsUri}
-                                      byteLength={pluginGfsPreview.bytes}
-                                      fileName={pluginGfsPreview.name}
-                                      gfsUri={pluginGfsPreview.gfsUri}
-                                      mimeType={pluginGfsPreview.mimeType}
-                                      reloadVersion={pluginGfsPreview.reloadVersion}
-                                      unavailable={pluginGfsPreview.unavailable}
-                                      onClose={closePluginGfsPreview}
-                                    />
-                                  ) : null}
-                                </GfsActionHost>
-                              </GfsDragSessionProvider>
-                            </DesktopStateProvider>
-                          </McpRuntimeProvider>
+                                              <TabReferenceSuggestionContext.Provider
+                                                value={tabReferenceSuggestionValue}
+                                              >
+                                                <ChatPage scrollContainerRef={chatDrawerRef} />
+                                              </TabReferenceSuggestionContext.Provider>
+                                            </ChatDrawer>
+                                          </RightRailShell>
+                                        )}
+                                      </section>
+                                    </main>
+                                    {commandPaletteOpen ? (
+                                      <CommandPalette
+                                        platform={platformFromNavigator(navigator.platform)}
+                                        isEligible={isCommandEligible}
+                                        onClose={closeCommandPalette}
+                                        onExecute={commandId =>
+                                          executeDesktopCommand(commandId, 'palette')
+                                        }
+                                        restorePreviousFocus={!commandPaletteReturnToSandbox}
+                                      />
+                                    ) : null}
+                                    {desktopUpdateRequiredDialog}
+                                    {environmentSetupConfirmationDialog}
+                                    {environmentSwitchConfirmationDialog}
+                                    {environmentSetupSuccessDialog}
+                                    {sandboxUiDeepLinkDialog}
+                                    {gfsDeepLinkDialog}
+                                    {editorCloseDialog}
+                                    {pluginConsentPrompt ? (
+                                      <PluginConsentModal
+                                        request={pluginConsentPrompt}
+                                        onResolve={resolvePluginConsent}
+                                      />
+                                    ) : null}
+                                    {pluginGfsPreview ? (
+                                      <GfsImagePreview
+                                        key={pluginGfsPreview.gfsUri}
+                                        byteLength={pluginGfsPreview.bytes}
+                                        fileName={pluginGfsPreview.name}
+                                        gfsUri={pluginGfsPreview.gfsUri}
+                                        mimeType={pluginGfsPreview.mimeType}
+                                        reloadVersion={pluginGfsPreview.reloadVersion}
+                                        unavailable={pluginGfsPreview.unavailable}
+                                        onClose={closePluginGfsPreview}
+                                      />
+                                    ) : null}
+                                  </GfsActionHost>
+                                </GfsDragSessionProvider>
+                              </DesktopStateProvider>
+                            </McpRuntimeProvider>
+                          </HostWakeProvider>
                         </AgentChatProviders>
                       </AgentActivityProvider>
                     </WorkspaceActionsProvider>

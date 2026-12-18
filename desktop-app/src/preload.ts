@@ -578,10 +578,19 @@ const clerum = Object.freeze({
     ) => ipcRenderer.invoke('rpc:invokeHostMessage', { hostRef, payload, hostRefs, options }),
     getTaskResult: (hostRef: string, taskId: string, hostRefs?: string[]) =>
       ipcRenderer.invoke('rpc:getTaskResult', { hostRef, taskId, hostRefs }),
-    getHostStatus: (hostRef: string, hostRefs?: string[]) =>
-      ipcRenderer.invoke('rpc:getHostStatus', { hostRef, hostRefs }),
-    prewarmHost: (hostRef: string, hostRefs?: string[]) =>
-      ipcRenderer.invoke('rpc:prewarmHost', { hostRef, hostRefs }),
+    getHostStatus: (hostRef: string, hostRefs?: string[], options?: { timeoutMs?: number }) =>
+      ipcRenderer.invoke('rpc:getHostStatus', {
+        hostRef,
+        hostRefs,
+        timeoutMs: options?.timeoutMs,
+      }),
+    wakeHost: (hostRef: string, options?: { fresh?: boolean; hostRefs?: string[] }) =>
+      ipcRenderer.invoke('rpc:wakeHost', {
+        hostRef,
+        hostRefs: options?.hostRefs,
+        fresh: options?.fresh === true,
+      }),
+    invalidateWake: (hostRef: string) => ipcRenderer.invoke('rpc:invalidateWake', { hostRef }),
     getHostActivity: (
       hostRef: string,
       limit?: number,
@@ -862,8 +871,8 @@ const clerum = Object.freeze({
   },
   chat: {
     list: (agentRef: string) => ipcRenderer.invoke('chat:list', { agentRef }),
-    create: (agentRef: string, chatId: string) =>
-      ipcRenderer.invoke('chat:create', { agentRef, chatId }),
+    create: (agentRef: string, chatId: string, options?: import('./types.js').ChatCreateOptions) =>
+      ipcRenderer.invoke('chat:create', { agentRef, chatId, options }),
     rename: (agentRef: string, chatId: string, title: string, bindingGeneration: number) =>
       ipcRenderer.invoke('chat:rename', { agentRef, chatId, title, bindingGeneration }),
     getBindingGeneration: () => ipcRenderer.invoke('chat:bindingGeneration'),
@@ -895,12 +904,25 @@ const clerum = Object.freeze({
     setLastActive: (agentRef: string, chatId: string) =>
       ipcRenderer.invoke('chat:setLastActive', { agentRef, chatId }),
     getIndex: (agentRef: string) => ipcRenderer.invoke('chat:getIndex', { agentRef }),
-    reconcileServerSessions: (
-      agentRef: string,
-      sessions: Array<{ chatId: string; lastActivityAt?: string; title?: string }>
-    ) => ipcRenderer.invoke('chat:reconcileSessions', { agentRef, sessions }),
-    dismissOnboarding: (agentRef: string) =>
-      ipcRenderer.invoke('chat:dismissOnboarding', { agentRef }),
+    listTombstones: () => ipcRenderer.invoke('chat:listTombstones'),
+    listUnackedTombstones: (scope: import('./types.js').ChatAuthorityScope) =>
+      ipcRenderer.invoke('chat:listUnackedTombstones', { scope }),
+    ackTombstones: (
+      scope: import('./types.js').ChatAuthorityScope,
+      acks: import('./types.js').ChatTombstoneAck[]
+    ) => ipcRenderer.invoke('chat:ackTombstones', { scope, acks }),
+    markServerAcknowledged: (
+      scope: import('./types.js').ChatAuthorityScope,
+      marks: import('./types.js').ChatServerAcknowledgement[]
+    ) => ipcRenderer.invoke('chat:markServerAcknowledged', { scope, marks }),
+  },
+  catalog: {
+    listSessions: (query?: import('./types.js').CatalogSessionsQuery) =>
+      ipcRenderer.invoke('catalog:listSessions', { query }),
+    hideSessions: (
+      scope: import('./types.js').ChatAuthorityScope,
+      items: import('./types.js').CatalogHideItem[]
+    ) => ipcRenderer.invoke('catalog:hideSessions', { scope, items }),
   },
   sandboxUi: {
     listApps: () => ipcRenderer.invoke('sandboxUi:listApps'),

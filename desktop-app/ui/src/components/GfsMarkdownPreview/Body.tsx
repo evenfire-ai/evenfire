@@ -19,8 +19,10 @@
 // GfsMarkdownPreview, GfsMarkdownPreviewBody and GfsMermaid suites.
 import {
   Children,
+  createContext,
   isValidElement,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -37,10 +39,15 @@ import { GFS_MERMAID_LANGUAGE_CLASS } from '@constants/gfsMermaid'
 import { GFS_PREVIEW_UPDATE_FAILED_MESSAGE } from '@constants/gfsPreview'
 import { describeGfsReadError, isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
 import { assertGfsMarkdownPreviewSize } from '@lib/gfsMarkdownPreview'
+import type { ThemeMode } from '@/uiTypes'
 import { GfsMarkdownContent } from './GfsMarkdownContent'
 import { MermaidDiagram } from './MermaidDiagram'
 import { MermaidViewer } from './MermaidViewer'
-import type { GfsMarkdownPreviewBodyProps, GfsMermaidViewerSelection } from './types'
+import type {
+  GfsMarkdownPreviewBodyProps,
+  GfsMermaidDiagramProps,
+  GfsMermaidViewerSelection,
+} from './types'
 
 function isPlainTextName(fileName: string): boolean {
   return fileName.toLowerCase().endsWith('.txt')
@@ -59,37 +66,48 @@ function mermaidFenceSource(children: ReactNode): string | null {
   return className.split(/\s+/).includes(GFS_MERMAID_LANGUAGE_CLASS) ? text : null
 }
 
-function RenderedMarkdown({ source }: { source: string }) {
+const MermaidFenceContext = createContext<Omit<GfsMermaidDiagramProps, 'source'>>({})
+
+function MarkdownPre({ children, node, ...props }: ComponentProps<'pre'> & { node?: unknown }) {
+  void node
+  const context = useContext(MermaidFenceContext)
+  const mermaidSource = mermaidFenceSource(children)
+  return mermaidSource === null ? (
+    <pre {...props}>{children}</pre>
+  ) : (
+    <MermaidDiagram {...context} source={mermaidSource} />
+  )
+}
+
+const MARKDOWN_COMPONENTS = { pre: MarkdownPre } satisfies Components
+
+function RenderedMarkdown({ appearance, source }: { appearance: ThemeMode; source: string }) {
   const [selection, setSelection] = useState<GfsMermaidViewerSelection | null>(null)
   const selectionRef = useRef<GfsMermaidViewerSelection | null>(null)
   const focusRestoreRef = useRef<{ opener: HTMLButtonElement; focusStayed: boolean } | null>(null)
   const viewerRef = useRef<HTMLElement | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement | null>(null)
 
-  const openViewer = useCallback(
-    (diagramSource: string, image: HTMLImageElement, opener: HTMLButtonElement) => {
-      if (selectionRef.current) return
-      const covered = opener.closest<HTMLElement>('.da-gfs-preview-content')
-      const pane = opener.closest<HTMLElement>('.da-gfs-preview-page')
-      if (
-        !covered?.isConnected ||
-        !pane?.isConnected ||
-        !pane.contains(covered) ||
-        !covered.contains(opener)
-      )
-        return
-      const next = {
-        source: diagramSource,
-        src: image.currentSrc || image.src,
-        opener,
-        covered,
-        pane,
-      }
-      selectionRef.current = next
-      setSelection(next)
-    },
-    []
-  )
+  const openViewer = useCallback((fenceId: string, opener: HTMLButtonElement) => {
+    if (selectionRef.current || opener.disabled) return
+    const covered = opener.closest<HTMLElement>('.da-gfs-preview-content')
+    const pane = opener.closest<HTMLElement>('.da-gfs-preview-page')
+    if (
+      !covered?.isConnected ||
+      !pane?.isConnected ||
+      !pane.contains(covered) ||
+      !covered.contains(opener)
+    )
+      return
+    const next = {
+      fenceId,
+      opener,
+      covered,
+      pane,
+    }
+    selectionRef.current = next
+    setSelection(next)
+  }, [])
 
   const closeViewer = useCallback(() => {
     const current = selectionRef.current
@@ -138,31 +156,28 @@ function RenderedMarkdown({ source }: { source: string }) {
       request.opener.focus({ preventScroll: true })
   }, [selection])
 
-  const renderPre = useCallback(
-    ({ children, node, ...props }: ComponentProps<'pre'> & { node?: unknown }) => {
-      void node
-      const mermaidSource = mermaidFenceSource(children)
-      return mermaidSource === null ? (
-        <pre {...props}>{children}</pre>
-      ) : (
-        <MermaidDiagram source={mermaidSource} onOpenViewer={openViewer} />
-      )
-    },
-    [openViewer]
-  )
-  const components = useMemo(() => ({ pre: renderPre }) satisfies Components, [renderPre])
-  return (
-    <>
-      <GfsMarkdownContent source={source} components={components} />
-      {selection ? (
+  const renderViewer = useCallback(
+    (fenceId: string, src: string | undefined, fallback: ReactNode) =>
+      selection?.fenceId === fenceId ? (
         <MermaidViewer
           closeButtonRef={closeButtonRef}
+          fallback={fallback}
           onClose={closeViewer}
-          selection={selection}
+          pane={selection.pane}
+          src={src}
           viewerRef={viewerRef}
         />
-      ) : null}
-    </>
+      ) : null,
+    [closeViewer, selection]
+  )
+  const fenceContext = useMemo(
+    () => ({ appearance, onOpenViewer: openViewer, renderViewer }),
+    [appearance, openViewer, renderViewer]
+  )
+  return (
+    <MermaidFenceContext value={fenceContext}>
+      <GfsMarkdownContent source={source} components={MARKDOWN_COMPONENTS} />
+    </MermaidFenceContext>
   )
 }
 
@@ -174,6 +189,7 @@ function RenderedMarkdown({ source }: { source: string }) {
  * `onDownloadError`.
  */
 export function GfsMarkdownPreviewBody({
+  appearance = 'light',
   byteLength,
   contentVersion,
   manualRefreshToken,
@@ -333,7 +349,7 @@ export function GfsMarkdownPreviewBody({
               active={!isPlainText && Boolean(source.trim())}
             >
               {!isPlainText && source.trim() ? (
-                <RenderedMarkdown key={source} source={source} />
+                <RenderedMarkdown key={source} appearance={appearance} source={source} />
               ) : null}
             </MarkdownFailureBoundary>
             {!isPlainText && !source.trim() ? (

@@ -143,6 +143,13 @@ export type WorkflowCompletionNotificationTarget = {
   completedAt: string
 }
 
+/**
+ * How an approval notification was resolved. `already_decided` is the Host
+ * refusing a request another surface or device decided first: it does not say
+ * which way, so the notification only stops offering a decision.
+ */
+export type ApprovalNotificationState = 'approved' | 'denied' | 'already_decided'
+
 export type AppNotification = {
   id: string
   kind: AppNotificationKind
@@ -158,7 +165,7 @@ export type AppNotification = {
     requestId: string
     displayName?: string
   }
-  approvalState?: 'approved' | 'denied'
+  approvalState?: ApprovalNotificationState
   workflow?: WorkflowCompletionNotificationTarget
   sdk?: SdkNotificationTarget
   dedupeKey?: string

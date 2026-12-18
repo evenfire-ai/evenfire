@@ -185,7 +185,7 @@ function checkAtQuiescence(m: Model, container: HTMLElement, importer: ReturnTyp
     }
   }
 
-  // C1: one load and one initialize per successful load; at most one render
+  // C1: one successful import and one initialize per admitted native render; at most one render
   // per diagram start; a failed load is retried only by a new start.
   if (m.importFails) {
     expect(fakeMermaid.initialize).not.toHaveBeenCalled()
@@ -193,7 +193,7 @@ function checkAtQuiescence(m: Model, container: HTMLElement, importer: ReturnTyp
     expect(importer.mock.calls.length).toBeLessThanOrEqual(m.diagramStarts)
   } else {
     expect(importer.mock.calls.length).toBeLessThanOrEqual(1)
-    expect(fakeMermaid.initialize.mock.calls.length).toBe(importer.mock.calls.length)
+    expect(fakeMermaid.initialize.mock.calls.length).toBe(fakeMermaid.render.mock.calls.length)
     expect(fakeMermaid.render.mock.calls.length).toBeLessThanOrEqual(m.diagramStarts)
   }
   // R12: a directive fence never reaches Mermaid.

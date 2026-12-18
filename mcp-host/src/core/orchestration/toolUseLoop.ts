@@ -1,4 +1,4 @@
-import { evaluateTaskBrake } from '../../budget/taskBrake'
+import { TaskBrakeTripError, evaluateTaskBrake } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { projectGfsApproval } from '../../visualInput/suspension'
 import { copyPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
@@ -158,6 +158,12 @@ export async function runToolUseLoop(
       )
       if (continuingFromToolResults) lastToolResults = null
       if (config.abortSignal?.aborted) return { type: 'cancelled', reason: 'signal_aborted' }
+      // The brake can also refuse the call at dispatch: a helper's model port
+      // checks again once its model slot is granted. That ends the loop as the
+      // check above does, never as a model error.
+      if (result.type === 'error' && result.error instanceof TaskBrakeTripError) {
+        return taskBrakeResult(config, iteration, result.error.trip, collectedAttachments)
+      }
 
       if (result.type !== 'truncated_tool_calls' && result.type !== 'error') {
         consecutiveTruncations = 0
@@ -205,6 +211,7 @@ export async function runToolUseLoop(
             Array.isArray(lastCompletedToolResultsForFallback) &&
             lastCompletedToolResultsForFallback.some(result => result.name === 'workflow_list')
           if (
+            config.workflowTriggerRecovery !== false &&
             continuingFromToolResults &&
             !workflowTriggerAfterListTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -250,6 +257,7 @@ export async function runToolUseLoop(
           }
 
           if (
+            config.workflowTriggerRecovery !== false &&
             !continuingFromToolResults &&
             !workflowTriggerTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -559,6 +567,7 @@ export async function runToolUseLoop(
             messages,
             iteration,
             userRequestText,
+            workflowTriggerRecovery: config.workflowTriggerRecovery,
           })
 
           if (recovery.type === 'continue') {

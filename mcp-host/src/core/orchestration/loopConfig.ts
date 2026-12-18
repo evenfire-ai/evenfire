@@ -105,6 +105,13 @@ export interface LoopConfig {
   /** Retain trusted artifacts at tool completion and loop exit; consumers deduplicate. */
   onAttachments?: (attachments: Attachment[]) => void
   toolTimeout: number // ms per tool execution
+  /**
+   * Turns off the workflow-trigger recovery prompts (text-only trigger, after
+   * `workflow_list`, and error recovery). Default true; only `false` disables.
+   */
+  workflowTriggerRecovery?: boolean
+  /** Prepended to the call id in spillover keys only. */
+  spilloverKeyPrefix?: string
   toolProgressInterval: number // ms between tool_progress snapshots; 0 disables streaming
 
   /** Optional abort signal. When aborted, the loop exits at the next checkpoint. */

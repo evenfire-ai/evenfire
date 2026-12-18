@@ -45,6 +45,7 @@ import {
   Tool,
   ToolRegistry,
 } from '../interfaces'
+import { SPAWN_AGENT_TOOL_NAME } from '../orchestration/toolUseLoopMessages'
 import { BasicSafety } from '../safety/safety'
 import type { SessionSearchService } from '../sessionSearch'
 import type { SpilloverStorage } from '../spillover'
@@ -245,6 +246,12 @@ class InternalToolAdapter implements Tool {
  */
 export class NativeToolRegistry implements ToolRegistry {
   private readonly tools = new Map<string, Tool>()
+  private readonly toolNameFilter: ((name: string) => boolean) | undefined
+  /**
+   * The root `file_read` and `file_write` are bound to, or undefined when no
+   * file tools are registered. A helper's write guard is bound to the same root.
+   */
+  readonly fileToolsRoot: string | undefined
 
   constructor(
     config: NativeToolConfig,
@@ -314,8 +321,14 @@ export class NativeToolRegistry implements ToolRegistry {
     // generators write under its reserved outputs directory; without it they
     // refuse to write, never falling back to a folder shared by the Host.
     // Trailing optional; only taskExecutor passes it.
-    callerOutputRoot?: string
+    callerOutputRoot?: string,
+    // Helper sub-agents: a name filter applied at `register`, so a refused
+    // tool is absent from get(), listDefinitions() and the discovery catalog,
+    // including tools registered after construction (desktop tools).
+    // `knownNativeToolNames` passes none, so it stays unfiltered.
+    toolNameFilter?: (name: string) => boolean
   ) {
+    this.toolNameFilter = toolNameFilter
     // A Host-owned GFS store establishes a trusted caller binding even when
     // memory is disabled. In that mode file tools never fall back to the shared
     // Host root; if the caller root cannot be verified they are omitted.
@@ -326,6 +339,7 @@ export class NativeToolRegistry implements ToolRegistry {
         : workspace instanceof ScopedWorkspace
           ? workspace.userRootPath
           : config.workspacePath
+    this.fileToolsRoot = fileToolsRoot
     if (fileToolsRoot !== undefined) this.register(new FileReadTool(fileToolsRoot))
     // NOTE (residual): FileWriteTool writes via raw fs and bypasses
     // WorkspaceService.write → scanWriteContent. So a `file_write` to
@@ -715,6 +729,7 @@ export class NativeToolRegistry implements ToolRegistry {
   }
 
   register(tool: Tool): void {
+    if (this.toolNameFilter && !this.toolNameFilter(tool.name())) return
     this.tools.set(tool.name(), tool)
   }
 }
@@ -723,7 +738,9 @@ export class NativeToolRegistry implements ToolRegistry {
  * Native tool names an approval config may name (`tools.<name>`): the tools a
  * registry built from `config` alone registers, plus `git_read`, which a task
  * registers only when the probe passed and its roots are equal, plus the GFS
- * uploads whenever the inline write is there. A task registers the uploads
+ * uploads whenever the inline write is there, plus `clerum__spawn_agent`, which
+ * an interactive channel task registers only with the Host helper switch on.
+ * A task registers the uploads
  * only with the Host's GFS store and the caller's roots and secrets, so on a
  * Host without the store they are named here and never registered: an
  * override on them is not flagged there, and has nothing to apply to.
@@ -733,5 +750,5 @@ export function knownNativeToolNames(config: NativeToolConfig): Set<string> {
   const uploads = names.includes('clerum__gfs_write')
     ? [GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, GFS_WRITE_FROM_WORKSPACE_TOOL]
     : []
-  return new Set([...names, GIT_READ_TOOL_NAME, ...uploads])
+  return new Set([...names, GIT_READ_TOOL_NAME, SPAWN_AGENT_TOOL_NAME, ...uploads])
 }

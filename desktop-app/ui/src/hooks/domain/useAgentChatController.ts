@@ -99,10 +99,12 @@ import {
   extractAssistantReply,
   isAuthorizationError,
   isConfirmedHostAccessRevoked,
+  isHostAvailabilityError,
   isHttp403,
   isHttp404,
   isNetworkError,
 } from '../../lib/format'
+import { type HostWakeStore, PROBE_TIMEOUT_MS } from '../../lib/hostWakeStore'
 import type {
   AgentApprovalNotificationTarget,
   AgentChatMessage,
@@ -120,12 +122,13 @@ import type {
   Tone,
 } from '../../uiTypes'
 import { turnsToChatMessages } from '../sessionAdapter'
-import { useChatStore } from '../useChatStore'
+import { currentCatalogSequence, useChatStore } from '../useChatStore'
 import {
   type ReconcileChat,
   type ReconcileChatArgs,
   type ReconcileChatDeps,
   createReconcileChat,
+  createReconcileWakeDeps,
 } from './reconcileChat'
 import {
   type SessionFsmEffect,
@@ -134,6 +137,7 @@ import {
   type SessionStateProjection,
   createSessionFsmStore,
   projectSessionState,
+  settleIdleSnapshot,
 } from './sessionFsm'
 import {
   mapTrackerStatusToProgress,
@@ -146,6 +150,7 @@ import {
   type ChatListControllerHost,
   type LatestSidebarChatEntry,
   type PendingChatSelection,
+  type SessionsTableFeed,
   type SidebarChatEntry,
   useChatListController,
 } from './useChatListController'
@@ -156,11 +161,11 @@ import type { PushToastOptions } from './useToastController'
 
 // Re-exported from `useChatListController` (§4.4) so external importers
 // (useWorkspaceController, useActivityController) keep their import site.
-export type { SidebarChatEntry, LatestSidebarChatEntry }
+export type { SidebarChatEntry, LatestSidebarChatEntry, SessionsTableFeed }
 
 /**
  * Per-chat session lifecycle snapshot, keyed by `makeTaskKey(agentRef, chatId)`.
- * Populated from the server (D.1 fields via listSessions / loadSessionMessages)
+ * Populated from the server (D.1 fields via the session catalog / loadSessionMessages)
  * and consumed by the UI (D.5 badges/syncing/offline indicators). `syncing` is
  * true while a Phase-2 reconcile is in flight for that chat.
  *
@@ -475,6 +480,34 @@ interface UseAgentChatControllerParams {
    * same value AppService's `getChatDeletionFenceAuthority` uses.
    */
   chatAuthorityTeamId: string
+  /**
+   * Per-host wake state. Opening a chat asks its host to wake, the reconcile
+   * reads the phase, and every answer from a host is recorded as a proof of
+   * life. Without it the chat keeps the plain offline behaviour.
+   */
+  hostWakeStore?: HostWakeStore
+}
+
+/** Backoff of a wake-aware opening's retry while its host wakes. */
+const WAKE_RETRY_BACKOFF_MS = [3_000, 6_000, 12_000] as const
+const WAKE_RETRY_MAX_BACKOFF_MS = 15_000
+
+/**
+ * When a hydrated session was last active: the catalog's activity for it when a
+ * feed lists it, else its newest returned turn, else the epoch (no known
+ * activity; the list shows it without a time and it does not rise).
+ */
+function hydratedActivityAt(
+  serverActivityAt: number | null,
+  turns: SessionMessagesResult['turns']
+): string {
+  if (serverActivityAt !== null) return new Date(serverActivityAt).toISOString()
+  const newest = turns.reduce<SessionMessagesResult['turns'][number] | null>(
+    (best, turn) => (best === null || turn.number > best.number ? turn : best),
+    null
+  )
+  const instant = newest ? Date.parse(newest.completed_at ?? newest.started_at) : Number.NaN
+  return new Date(Number.isFinite(instant) ? instant : 0).toISOString()
 }
 
 export function useAgentChatController({
@@ -507,8 +540,25 @@ export function useAgentChatController({
   isCurrentBlankDraftOwner,
   publishFirstSendChat,
   chatAuthorityTeamId,
+  hostWakeStore,
 }: UseAgentChatControllerParams) {
   const chatStore = useChatStore()
+  const hostWakeRef = useRef(hostWakeStore)
+  useEffect(() => {
+    hostWakeRef.current = hostWakeStore
+  }, [hostWakeStore])
+  // Every successful transcript read is a proof of life for its host, also a
+  // read the caller then discards. The scope is captured before the request.
+  const readSessionMessages = useCallback(
+    async (...args: Parameters<typeof chatStore.loadSessionMessages>) => {
+      const store = hostWakeRef.current
+      const scope = store?.scopeGeneration()
+      const response = await chatStore.loadSessionMessages(...args)
+      if (store && scope !== undefined) store.noteHostAlive(args[0], scope)
+      return response
+    },
+    [chatStore.loadSessionMessages]
+  )
   const userScopeKey = currentUserId ?? 'unknown-user'
   const normalizedTeamId = String(currentTeamId || '').trim() || null
   const fenceTeamId = chatAuthorityTeamId.trim() || null
@@ -553,7 +603,7 @@ export function useAgentChatController({
   // The store instance is stable for the hook's lifetime (per-mount, so test
   // renders stay isolated).
   const fsmStore = useRef<SessionFsmStore | null>(null)
-  if (!fsmStore.current) fsmStore.current = createSessionFsmStore()
+  if (!fsmStore.current) fsmStore.current = createSessionFsmStore({ currentCatalogSequence })
   const fsm = fsmStore.current
   const fsmMap = useSyncExternalStore(fsm.subscribe, fsm.getSnapshot)
   // §4.4 / §5d: the whole sidebar chat-list subsystem — the per-agent `chatList`
@@ -594,6 +644,7 @@ export function useAgentChatController({
     hostAuthorityRevision,
     onHostAccessRevoked: onCatalogHostAccessRevoked,
     onHostAuthorityUncertain: onCatalogHostAuthorityUncertain,
+    hostWakeStore,
   })
   const resolvedComposerOwnerId =
     resolveComposerOwnerId?.(selectedAgent, activeChatId) ?? composerOwnerId
@@ -603,26 +654,24 @@ export function useAgentChatController({
   const {
     chatList,
     chatListLoading,
-    chatListMoreLoading,
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
+    sessionUnion,
+    sessionsTableFeed,
+    heldAgentRefs,
+    mountSessionsTableFeed,
     hideAgent,
     loadChatList,
-    loadMoreChatSessions,
-    setChatListLoading,
     clearList,
     markUnreadInList,
     clearUnreadInList,
-    beginLatestUnreadAcknowledgment,
-    markUnreadInLatestWindow,
     upsertProvisionalEntry,
-    applyEntryTitle,
-    applyLatestTitle,
     upsertHydratedEntry,
-    removeFromList,
     bumpActivity,
     appendNewEntry,
+    noteOwnTerminal,
+    catalogEntryFor,
     readPendingSelection,
     writePendingSelection,
     clearPendingSelection,
@@ -935,7 +984,18 @@ export function useAgentChatController({
     holdAccess: ReconcileChatDeps['holdAccess']
   } | null>(null)
   const reconcileChatRef = useRef<ReconcileChat | null>(null)
+  // V20: openings (chat switch requests) that spent their one availability
+  // wake. A settled reconcile of the opening, or Retry, gives it back.
+  const spentAvailabilityWakesRef = useRef(new Set<symbol>())
   if (!reconcileChatRef.current) {
+    const wakeDeps = hostWakeStore
+      ? createReconcileWakeDeps({
+          store: () => hostWakeRef.current,
+          getHostStatus: (agentRef, options) =>
+            window.clerum.rpc.getHostStatus(agentRef, undefined, options),
+          spentOpenings: spentAvailabilityWakesRef.current,
+        })
+      : undefined
     reconcileChatRef.current = createReconcileChat({
       fsm,
       loadSessionMessages: (agentRef, chatId, query, stillRelevant) =>
@@ -953,15 +1013,96 @@ export function useAgentChatController({
       revokeAccess: chatKey => reconcileBranchesRef.current!.revokeAccess(chatKey),
       holdAccess: chatKey => reconcileBranchesRef.current!.holdAccess(chatKey),
       isNetworkError,
+      isHostAvailabilityError,
       isHttp404,
       isAuthorizationError,
       isConfirmedHostAccessRevoked,
       telemetry: (event, data) => console.log(`[telemetry] ${event}`, data),
+      wake: wakeDeps,
     })
   }
   const reconcileChat = useCallback(
     (chatKey: string, args: ReconcileChatArgs) => reconcileChatRef.current!(chatKey, args),
     []
+  )
+
+  // An opening (switch request) stays relevant while it is the active chat's
+  // current request and its host is not held.
+  const isOpeningActive = useCallback(
+    (agentRef: string, chatId: string, opening: symbol) => {
+      const visible = activeChatVisibilityRef.current
+      return (
+        !isHostAccessBlocked(agentRef) &&
+        activeChatSwitchRequestRef.current === opening &&
+        visible.selectedAgent === agentRef &&
+        visible.activeChatId === chatId
+      )
+    },
+    [isHostAccessBlocked]
+  )
+
+  // V15: one pending retry per chat while its host wakes, owned by the
+  // wake-aware caller (never by the reconcile run).
+  const wakeRetryTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const cancelWakeRetries = useCallback(() => {
+    for (const timer of wakeRetryTimersRef.current.values()) clearTimeout(timer)
+    wakeRetryTimersRef.current.clear()
+  }, [])
+  useEffect(() => cancelWakeRetries, [cancelWakeRetries])
+
+  /**
+   * The wake-aware reconcile of one opening. A run another opening started
+   * (resume, stream loss, an approval) keeps its own relevance and mode; if it
+   * did not settle a host answer and this opening is still active, this caller
+   * runs its own reconcile once. A `waking` outcome schedules the next retry,
+   * which runs even if the host turned idle meanwhile, and stops on `failed`
+   * (the banner offers Retry) or when the opening is no longer active.
+   */
+  const reconcileOpening = useCallback(
+    async (
+      agentRef: string,
+      chatId: string,
+      opening: symbol,
+      args: Pick<ReconcileChatArgs, 'reason' | 'taskIdHint' | 'messagesQuery'>,
+      retryIndex = 0,
+      chained = false
+    ): Promise<void> => {
+      const key = makeTaskKey(agentRef, chatId)
+      const isStillActive = () => isOpeningActive(agentRef, chatId, opening)
+      const result = await reconcileChatRef.current!.detailed(key, {
+        ...args,
+        isRelevant: isStillActive,
+        wakeAware: true,
+        opening,
+      })
+      if (result.settled) {
+        spentAvailabilityWakesRef.current.delete(opening)
+      } else if (result.joined && !result.sameOpening && !chained && isStillActive()) {
+        await reconcileOpening(agentRef, chatId, opening, args, retryIndex, true)
+        return
+      }
+      if (result.outcome !== 'waking' || !isStillActive()) return
+      const timers = wakeRetryTimersRef.current
+      const previous = timers.get(key)
+      if (previous) clearTimeout(previous)
+      const timer = setTimeout(() => {
+        if (timers.get(key) === timer) timers.delete(key)
+        if (!isStillActive() || hostWakeRef.current?.hostWakePhase(agentRef) === 'failed') return
+        void reconcileOpening(
+          agentRef,
+          chatId,
+          opening,
+          {
+            reason: 'wake_retry',
+            taskIdHint: tracker.get(key)?.taskId,
+            messagesQuery: { limit: SERVER_TURN_PAGE_SIZE },
+          },
+          retryIndex + 1
+        )
+      }, WAKE_RETRY_BACKOFF_MS[retryIndex] ?? WAKE_RETRY_MAX_BACKOFF_MS)
+      timers.set(key, timer)
+    },
+    [isOpeningActive, tracker]
   )
 
   // GAP-D1 (§4.5-4): OS sleep/resume or screen-unlock leaves SSE sockets dead
@@ -978,6 +1119,9 @@ export function useAgentChatController({
       const snapshot = fsm.getSnapshot()
       for (const [chatKey, entry] of Object.entries(snapshot)) {
         if (entry.phase === 'idle') continue
+        // A badge only the session catalog set was never live on this device:
+        // reconciling it would wake its Host on every resume.
+        if (entry.source === 'catalog') continue
         void reconcileChatRef.current?.(chatKey, {
           reason: 'system_resume',
           taskIdHint: entry.activeTaskId,
@@ -1183,26 +1327,17 @@ export function useAgentChatController({
   // effect descriptors — unread mirror to disk (GAP-N2), approval-notification
   // emission with (taskId,requestId) dedupe (GAP-N3), coordinator release (R5).
   const runSessionEffects = useCallback(
-    (
-      chatKey: string,
-      effects: SessionFsmEffect[],
-      observeUnreadClear?: (operation: Promise<void>) => void
-    ) => {
+    (chatKey: string, effects: SessionFsmEffect[]) => {
       for (const effect of effects) {
         switch (effect.type) {
           case 'mark_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            void chatStore.markUnreadTerminal(agentRef, chatId)
-            markUnreadInList(chatId)
-            markUnreadInLatestWindow(agentRef, chatId)
+            markUnreadInList(agentRef, chatId, chatStore.markUnreadTerminal(agentRef, chatId))
             break
           }
           case 'clear_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            const operation = chatStore.clearUnreadTerminal(agentRef, chatId)
-            observeUnreadClear?.(operation)
-            void operation
-            clearUnreadInList(chatId)
+            clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
             break
           }
           case 'emit_approval_notification': {
@@ -1235,7 +1370,6 @@ export function useAgentChatController({
       chatStore.markUnreadTerminal,
       chatStore.clearUnreadTerminal,
       markUnreadInList,
-      markUnreadInLatestWindow,
       clearUnreadInList,
       pushApprovalNotification,
       tracker,
@@ -1243,13 +1377,9 @@ export function useAgentChatController({
   )
 
   const dispatchSession = useCallback(
-    (
-      chatKey: string,
-      event: SessionFsmEvent,
-      observeUnreadClear?: (operation: Promise<void>) => void
-    ) => {
+    (chatKey: string, event: SessionFsmEvent) => {
       const effects = fsm.dispatch(chatKey, event)
-      if (effects.length) runSessionEffects(chatKey, effects, observeUnreadClear)
+      if (effects.length) runSessionEffects(chatKey, effects)
       // B14 (§4.1 cleanup): a task terminal is the natural GC point — prune the
       // agent's per-message activity/progress maps back under the cap.
       if (event.type === 'STREAM_TERMINAL') {
@@ -1356,6 +1486,8 @@ export function useAgentChatController({
       tracker.releaseAll()
       fsm.reset()
       reconcileChatRef.current?.reset()
+      cancelWakeRetries()
+      spentAvailabilityWakesRef.current.clear()
       resetReplyNotificationDedupe()
       retainedSends.resetRetainedSendStore()
       withdrawnTurnIdsRef.current.clear()
@@ -1374,6 +1506,7 @@ export function useAgentChatController({
       dropTeamScopedPendingSelections()
     }
   }, [
+    cancelWakeRetries,
     dropTeamScopedPendingSelections,
     fsm,
     resetReplyNotificationDedupe,
@@ -1411,13 +1544,14 @@ export function useAgentChatController({
     // Abort any in-flight reconcile so a run mid-backoff can't resurrect a
     // just-cleared tracker/FSM entry after this teardown (security review).
     reconcileChatRef.current?.reset()
+    cancelWakeRetries()
+    spentAvailabilityWakesRef.current.clear()
     // Drop per-chat session lifecycle so the badge map can't accumulate dead
     // agent/chat keys across login/logout cycles.
     fsm.reset()
     // Clear the reply-notification dedupe set so taskIds don't accumulate across
     // login/logout / team-switch cycles (security review, hygiene).
     resetReplyNotificationDedupe()
-    chatStore.clearCachedRemoteData()
     transcriptMemo.clear()
     setChatMessages([])
     setHasOlderMessages(false)
@@ -1428,13 +1562,13 @@ export function useAgentChatController({
     setAgentError(null)
     setFailedAgentSend(null)
   }, [
+    cancelWakeRetries,
     resetComposerAttachments,
     beginSelectionIntent,
     clearList,
     tracker,
     fsm,
     resetReplyNotificationDedupe,
-    chatStore.clearCachedRemoteData,
     cancelOlderMessagesLoad,
     transcriptMemo,
   ])
@@ -1470,6 +1604,14 @@ export function useAgentChatController({
         activeChatSwitchRequestRef.current = switchRequest
         activeChatSwitchKeyRef.current = switchKey
         activeChatLocalPageRequestRef.current = null
+        // Every earlier opening is closed now: its runs stop at their relevance
+        // check before they could spend a wake, so their marks can go.
+        spentAvailabilityWakesRef.current.clear()
+        // Opening a chat asks its host to wake while Phase 1 paints the local
+        // history. Not awaited and never rejects. A reused switch (a click on
+        // the open chat, composer focus) is not an opening and must not move
+        // the wake deadline.
+        void hostWakeRef.current?.requestWake(agentRef, { reason: 'intent' })
       }
       // A same-chat click must coalesce onto an already-running loud recovery.
       // Superseding it would discard the stream-loss caller that owns the Resend
@@ -1529,15 +1671,7 @@ export function useAgentChatController({
       // `reconcileChat` as a per-call `isRelevant` (replaces the Phase-2
       // AbortController) so a background reconcile — system:resume, or a bell
       // approval on a NON-visible chat — is never subject to an active-chat guard.
-      const isStillActive = () => {
-        const visible = activeChatVisibilityRef.current
-        return (
-          !isHostAccessBlocked(agentRef) &&
-          activeChatSwitchRequestRef.current === switchRequest &&
-          visible.selectedAgent === agentRef &&
-          visible.activeChatId === chatId
-        )
-      }
+      const isStillActive = () => isOpeningActive(agentRef, chatId, switchRequest)
 
       // PHASE 1 — render only the newest local page. The authoritative reconcile
       // below requests a delta after the newest cached server turn. A reused
@@ -1613,16 +1747,8 @@ export function useAgentChatController({
       // unconditional clear below ALSO runs because on a cold reload the FSM flag
       // is fresh-`false` while the persisted disk badge is `true` — CHAT_OPENED's
       // flag-gated effect wouldn't fire, so the badge must still be cleared here.
-      const acknowledgment = beginLatestUnreadAcknowledgment(agentRef, chatId)
-      try {
-        dispatchSession(key, { type: 'CHAT_OPENED' }, acknowledgment.observeUnreadClear)
-        const fallbackClear = chatStore.clearUnreadTerminal(agentRef, chatId)
-        acknowledgment.observeUnreadClear(fallbackClear)
-        void fallbackClear
-      } finally {
-        acknowledgment.close()
-      }
-      clearUnreadInList(chatId)
+      dispatchSession(key, { type: 'CHAT_OPENED' })
+      clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
       scrollChatToBottom()
 
       // A deliberate user re-open grants a fresh re-rejoin quota — the cap only
@@ -1650,10 +1776,9 @@ export function useAgentChatController({
       const latestCachedTurn = latestServerTurnNumber(cached as AgentChatMessage[])
       const reconcileFromTurn =
         latestCachedTurn === undefined ? undefined : Math.max(0, latestCachedTurn - 1)
-      await reconcileChat(key, {
+      await reconcileOpening(agentRef, chatId, switchRequest, {
         reason: 'switch_to_chat',
         taskIdHint: zombieBefore?.taskId,
-        isRelevant: isStillActive,
         messagesQuery: {
           limit: SERVER_TURN_PAGE_SIZE,
           ...(reconcileFromTurn !== undefined ? { afterTurn: reconcileFromTurn } : {}),
@@ -1663,11 +1788,11 @@ export function useAgentChatController({
     [
       currentTeamId,
       isHostAccessBlocked,
+      isOpeningActive,
+      reconcileOpening,
       isChatDeleted,
       dispatchSession,
-      beginLatestUnreadAcknowledgment,
       tracker,
-      reconcileChat,
       scrollChatToBottom,
       clearUnreadInList,
       rememberedTranscript,
@@ -1706,6 +1831,36 @@ export function useAgentChatController({
     },
     [settleChatMessagesLoading, switchToChatForIntent]
   )
+
+  /**
+   * E14 — Retry on the wake banner or the offline indicator of the active
+   * chat. Not a new opening: it reuses the current switch request (so an
+   * in-flight retry of the same opening is joined, not dropped, and the loaded
+   * pages stay), gives that opening back its availability wake and its
+   * re-rejoin quota, waits for a fresh wake and then reconciles.
+   */
+  const handleRetryActiveChatWake = useCallback(async () => {
+    const visible = activeChatVisibilityRef.current
+    const agentRef = visible.selectedAgent
+    const chatId = visible.activeChatId
+    if (!agentRef || !chatId) return
+    const key = makeTaskKey(agentRef, chatId)
+    let opening = activeChatSwitchRequestRef.current
+    if (!opening) {
+      opening = Symbol(`${agentRef}:${chatId}`)
+      activeChatSwitchRequestRef.current = opening
+      activeChatSwitchKeyRef.current = `${currentTeamId}\u0000${key}`
+    }
+    spentAvailabilityWakesRef.current.delete(opening)
+    tracker.resetRejoinAttempts(key)
+    await hostWakeRef.current?.requestWake(agentRef, { fresh: true, reason: 'intent' })
+    if (!isOpeningActive(agentRef, chatId, opening)) return
+    await reconcileOpening(agentRef, chatId, opening, {
+      reason: 'wake_retry_user',
+      taskIdHint: tracker.get(key)?.taskId,
+      messagesQuery: { limit: SERVER_TURN_PAGE_SIZE },
+    })
+  }, [currentTeamId, isOpeningActive, reconcileOpening, tracker])
 
   const switchToChat = useCallback(
     async (
@@ -1769,6 +1924,10 @@ export function useAgentChatController({
     handleRenameChat,
     handleRenameChatForAgent,
     applyLocalTitleOnly,
+    persistEntryTitle,
+    refreshLocalIndex,
+    localIndexEntry,
+    userTitledChat,
     captureChatDeleteFence,
     handleDeleteChat,
     handleDeleteChatForAgent,
@@ -1784,6 +1943,12 @@ export function useAgentChatController({
       dispatchSession,
       discardComposerDraft,
       getActiveChatId: () => activeChatVisibilityRef.current.activeChatId,
+      getActiveChatKey: () => {
+        const view = activeChatVisibilityRef.current
+        return view.selectedAgent && view.activeChatId
+          ? `${view.selectedAgent}:${view.activeChatId}`
+          : null
+      },
       getChatSwitchInFlight: () => {
         const view = activeChatVisibilityRef.current
         return (
@@ -1797,7 +1962,6 @@ export function useAgentChatController({
       },
       shouldAutoSelectLatest: () => navItem === DESKTOP_ROUTES.chat,
       pushToast,
-      agentDisplayName,
     }
   })
 
@@ -1887,12 +2051,10 @@ export function useAgentChatController({
         return
       }
 
-      const response = await chatStore.loadSessionMessages(
-        requestAgent,
-        requestAgent,
-        requestChatId,
-        { limit: SERVER_TURN_PAGE_SIZE, beforeTurn }
-      )
+      const response = await readSessionMessages(requestAgent, requestAgent, requestChatId, {
+        limit: SERVER_TURN_PAGE_SIZE,
+        beforeTurn,
+      })
       if (!isStillRelevant()) return
       const older = turnsToChatMessages(response.turns) as AgentChatMessage[]
       const activeTaskId = tracker.get(makeTaskKey(requestAgent, requestChatId))?.taskId
@@ -1958,7 +2120,7 @@ export function useAgentChatController({
     activeChatId,
     chatMessages,
     chatStore.loadMessages,
-    chatStore.loadSessionMessages,
+    readSessionMessages,
     chatStore.replaceMessages,
     ignoredServerGapUpperBounds,
     markServerGapUnfillable,
@@ -1986,7 +2148,6 @@ export function useAgentChatController({
       })
       setActiveChatId(null)
       clearList()
-      setChatListLoading(false)
       activeChatLocalPageRequestRef.current = null
       setChatMessages([])
       setHasOlderMessages(false)
@@ -2037,11 +2198,7 @@ export function useAgentChatController({
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
       if (requestedSelection.title) {
-        upsertProvisionalEntry(
-          requestedSelection.chatId,
-          requestedSelection.title,
-          requestedSelection.isRemote === true
-        )
+        upsertProvisionalEntry(selectedAgent, requestedSelection.chatId, requestedSelection.title)
       }
     } else if (requestedSelection?.mode !== 'specific') {
       setActiveChatVisibility({
@@ -2058,74 +2215,82 @@ export function useAgentChatController({
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
     }
-    setChatListLoading(true)
+    // A `none` written while the list loaded (a notification that keeps the
+    // route, so the revision did not move) is a request this run never read:
+    // it must stay for the facade to judge.
+    const clearServedPendingSelection = () => {
+      if (readPendingSelection(selectedAgent) === requestedSelection) {
+        clearPendingSelection(selectedAgent)
+      }
+    }
     ;(async () => {
-      const result = await loadChatList(selectedAgent, selectionIntentRevision)
-      if (cancelled || isHostAccessBlocked(selectedAgent)) return
-      setChatListLoading(false)
-      // A newer selection intent, including an explicit blank New chat, owns
-      // the active chat even when its chatId is null. Do not consume its pending
-      // selection or replay this older request after the list load completes.
-      if (selectionIntentRevisionRef.current !== selectionIntentRevision) return
-      if (!result) {
-        settleChatMessagesLoading(selectionIntentRevision)
-        return
-      }
-      const { merged } = result
-      const visibleChatId = activeChatVisibilityRef.current.activeChatId
-      const visibleAgent = activeChatVisibilityRef.current.selectedAgent
-      const staleSpecificSelection =
-        requestedSelection?.mode === 'specific' && visibleChatId !== requestedSelection.chatId
-      const staleLatestSelection = requestedSelection?.mode === 'latest' && Boolean(visibleChatId)
-      const staleImplicitLoad = !requestedSelection
-      if (
-        visibleAgent === selectedAgent &&
-        visibleChatId &&
-        (staleSpecificSelection || staleLatestSelection || staleImplicitLoad)
-      ) {
-        if (requestedSelection) {
-          clearPendingSelection(selectedAgent)
+      const result = await loadChatList(selectedAgent, selectionIntentRevision, {
+        servesNone: requestedSelection?.mode === 'none' ? requestedSelection : undefined,
+      })
+      try {
+        if (cancelled || isHostAccessBlocked(selectedAgent)) return
+        // A newer selection intent, including an explicit blank New chat, owns
+        // the active chat even when its chatId is null. Do not consume its pending
+        // selection or replay this older request after the list load completes.
+        if (selectionIntentRevisionRef.current !== selectionIntentRevision) return
+        if (!result) {
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
         }
-        settleChatMessagesLoading(selectionIntentRevision)
-        return
-      }
+        const { merged } = result
+        const visibleChatId = activeChatVisibilityRef.current.activeChatId
+        const visibleAgent = activeChatVisibilityRef.current.selectedAgent
+        const staleSpecificSelection =
+          requestedSelection?.mode === 'specific' && visibleChatId !== requestedSelection.chatId
+        const staleLatestSelection = requestedSelection?.mode === 'latest' && Boolean(visibleChatId)
+        const staleImplicitLoad = !requestedSelection
+        if (
+          visibleAgent === selectedAgent &&
+          visibleChatId &&
+          (staleSpecificSelection || staleLatestSelection || staleImplicitLoad)
+        ) {
+          if (requestedSelection) clearServedPendingSelection()
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
+        }
 
-      if (requestedSelection?.mode === 'specific' && requestedSelection.title) {
-        applyEntryTitle(requestedSelection.chatId, requestedSelection.title)
-      }
-
-      clearPendingSelection(selectedAgent)
-      if (requestedSelection?.mode === 'none') {
-        settleChatMessagesLoading(selectionIntentRevision)
-        return
-      }
-      if (requestedSelection?.mode === 'latest') {
-        const latest = merged[0]
-        if (latest) {
-          autoSelectedChatIdRef.current = latest.id
-          await switchForEffect(latest.id)
+        clearServedPendingSelection()
+        if (requestedSelection?.mode === 'none') {
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
+        }
+        if (requestedSelection?.mode === 'latest') {
+          const latest = merged[0]
+          if (latest) {
+            autoSelectedChatIdRef.current = latest.id
+            await switchForEffect(latest.id)
+          }
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
+        }
+        if (requestedSelection?.mode === 'specific') {
+          autoSelectedChatIdRef.current = null
+          // Server-only chats may not appear in the local index or first server
+          // catalog page yet. `switchToChat` already owns the cache-first →
+          // server-hydrate path, so open the requested id directly.
+          await switchForEffect(requestedSelection.chatId)
+          return
+        }
+        if (isChatRoute) {
+          const latest = merged[0]
+          if (latest) {
+            autoSelectedChatIdRef.current = latest.id
+            await switchForEffect(latest.id)
+          }
         }
         settleChatMessagesLoading(selectionIntentRevision)
-        return
+        // List failures are normalized by loadChatList; switch failures are reported
+        // by their request. This continuation observes rejection without a second owner.
+      } finally {
+        // The list's cooldown auto-select judges the selection made above, so
+        // it waits for this point. A cleaned-up effect has no say any more.
+        if (!cancelled) result?.releaseFacade()
       }
-      if (requestedSelection?.mode === 'specific') {
-        autoSelectedChatIdRef.current = null
-        // Server-only chats may not appear in the local index or first server
-        // catalog page yet. `switchToChat` already owns the cache-first →
-        // server-hydrate path, so open the requested id directly.
-        await switchForEffect(requestedSelection.chatId)
-        return
-      }
-      if (isChatRoute) {
-        const latest = merged[0]
-        if (latest) {
-          autoSelectedChatIdRef.current = latest.id
-          await switchForEffect(latest.id)
-        }
-      }
-      settleChatMessagesLoading(selectionIntentRevision)
-      // List failures are normalized by loadChatList; switch failures are reported
-      // by their request. This continuation observes rejection without a second owner.
     })().catch(() => undefined)
 
     return () => {
@@ -2251,12 +2416,19 @@ export function useAgentChatController({
     async (agentName: string) => {
       if (activityUnsubByAgentRef.current[agentName]) return
       const streamGeneration = activityStreamGenerationRef.current
+      const wakeScope = hostWakeRef.current?.scopeGeneration()
       const unsubscribe = await window.clerum.rpc.subscribeHostActivity(
         agentName,
         [agentName],
         event => {
           if (activityStreamGenerationRef.current !== streamGeneration) return
           const typed = event as HostActivityStreamEvent
+          // rpc-proxy writes the activity `open` only after the host answered
+          // upstream, so it and every activity event prove the host alive.
+          // Its earlier `error` and `closed` do not.
+          if ((typed.type === 'open' || typed.type === 'activity') && wakeScope !== undefined) {
+            hostWakeRef.current?.noteHostAlive(agentName, wakeScope)
+          }
           const inFlight = activityInFlightByAgentRef.current[agentName] || []
           if (typed.type === 'open') {
             for (const messageId of inFlight) {
@@ -2463,7 +2635,28 @@ export function useAgentChatController({
       if (!mayHydrate()) return staleResult(rendered)
       chatMessagesRef.current = rendered
       setChatMessages(rendered)
-      const meta = await chatStore.createChat(agentRef, chatId)
+      // The index entry starts with the catalog's title and the session's real
+      // activity, never the moment it was opened here: a merge takes the max of
+      // local and server activity, so an old session would otherwise sit at the
+      // top for good. Only a first hydration writes these (an existing entry is
+      // returned untouched).
+      //
+      // A fresh hydration (empty cache) of a session the catalog has no title
+      // for starts the entry with its first user turn, so the chat has a name on
+      // disk, which the lists read from the index. The server's own title wins
+      // over it as soon as a page reports one.
+      const catalogEntry = catalogEntryFor(agentRef, chatId)
+      const firstTurnTitle =
+        !catalogEntry.title &&
+        localMessages.length === 0 &&
+        (resp.oldestTurnNumber ?? resp.turns[0]?.number) === 1
+          ? truncateTitle(resp.turns.find(t => t.user_input?.trim())?.user_input?.trim() || '')
+          : ''
+      const entryTitle = catalogEntry.title || firstTurnTitle
+      const meta = await chatStore.createChat(agentRef, chatId, {
+        ...(entryTitle ? { title: entryTitle } : {}),
+        updatedAt: hydratedActivityAt(catalogEntry.serverActivityAt, resp.turns),
+      })
       if (!mayHydrate()) return staleResult(rendered)
       // A send that ended during that await may have withdrawn its turn after
       // `rendered` was computed: filter again so neither the store, the loaded
@@ -2481,32 +2674,9 @@ export function useAgentChatController({
         return { rendered, replaced: true, cached: localMessages, stale: false }
       }
       loadedLocalMessageCountRef.current = rendered.length
-      // Auto-title a fresh hydration (empty cache) from the first user turn, so a
-      // server-only chat shows a meaningful name at open instead of "New Chat".
-      // spec 15 §2.2/A19: this is EPHEMERAL (sidebar state only) — NOT persisted
-      // via renameChat. The server title is authoritative (case C), so persisting
-      // a client-derived title would only (a) diverge from the server's own
-      // auto-title and (b) linger as a stale case-D fallback. On the next catalog
-      // load the §2.2 merge shows the server title when the host reports one.
-      // The index holds the server's title when one was reported
-      // (`ChatStore.upsertServerSessions`), so the first user turn names the
-      // chat only while it has no title yet.
-      let title = meta.title
-      if (
-        title === 'New Chat' &&
-        localMessages.length === 0 &&
-        (resp.oldestTurnNumber ?? resp.turns[0]?.number) === 1
-      ) {
-        const firstUserInput = resp.turns.find(t => t.user_input?.trim())?.user_input?.trim() || ''
-        const hydratedTitle = truncateTitle(firstUserInput)
-        if (hydratedTitle) {
-          title = hydratedTitle
-          applyLatestTitle(agentRef, chatId, hydratedTitle)
-        }
-      }
       // S4: upsert into the sidebar. A chat opened via a notification for the
       // already-selected agent may not be in chatList yet; a bare `.map` drops it.
-      upsertHydratedEntry(meta, title)
+      upsertHydratedEntry(agentRef, meta)
       return { rendered, replaced: true, cached: localMessages, stale: false }
     },
     [
@@ -2516,8 +2686,8 @@ export function useAgentChatController({
       chatStore.loadMessages,
       chatStore.createChat,
       chatStore.replaceMessages,
-      applyLatestTitle,
       upsertHydratedEntry,
+      catalogEntryFor,
     ]
   )
 
@@ -2595,12 +2765,7 @@ export function useAgentChatController({
 
   const reconcileSettleIdle = useCallback<ReconcileChatDeps['settleIdle']>(
     async (chatKey, resp, snapshotEpoch, taskIdHint, stillRelevant) => {
-      fsm.dispatch(chatKey, {
-        type: 'SERVER_SNAPSHOT',
-        state: 'idle',
-        tokens: resp.tokens,
-        snapshotEpoch,
-      })
+      fsm.dispatch(chatKey, settleIdleSnapshot(resp, snapshotEpoch))
       const { agentRef, chatId } = parseTaskKey(chatKey)
       // Zombie-ack (epoch-anchored — correction > healing): the server reports
       // idle, so any residual tracker entry is a zombie (a stream-loss reconcile
@@ -2727,7 +2892,6 @@ export function useAgentChatController({
           setAgentSending(false)
         }
         if (view.selectedAgent === agentRef) {
-          chatStore.clearCachedRemoteData()
           clearList()
           resetComposerAttachments()
           setActiveChatVisibility({ ...view, selectedAgent: null, activeChatId: null })
@@ -2746,7 +2910,6 @@ export function useAgentChatController({
       fsm,
       transcriptMemo,
       hideAgent,
-      chatStore.clearCachedRemoteData,
       clearList,
       resetComposerAttachments,
       cancelOlderMessagesLoad,
@@ -2812,12 +2975,7 @@ export function useAgentChatController({
             noteHostApprovalModeFromSession(agentRef, chatId, approval, approvalReadSeq)
           }
         }
-        let response = await chatStore.loadSessionMessages(
-          agentRef,
-          agentRef,
-          chatId,
-          requestedQuery
-        )
+        let response = await readSessionMessages(agentRef, agentRef, chatId, requestedQuery)
         if (!stillRelevant()) return undefined
         noteOpenedChat(response)
         if (requestedQuery.afterTurn === undefined || !response.hasMoreAfter) {
@@ -2852,7 +3010,7 @@ export function useAgentChatController({
         ) {
           seenCursors.add(cursor)
           const previousCursor = cursor
-          response = await chatStore.loadSessionMessages(agentRef, agentRef, chatId, {
+          response = await readSessionMessages(agentRef, agentRef, chatId, {
             limit: requestedQuery.limit ?? SERVER_TURN_PAGE_SIZE,
             afterTurn: cursor,
           })
@@ -2875,7 +3033,7 @@ export function useAgentChatController({
         }
         if (!stillRelevant()) return undefined
         if (response.hasMoreAfter) {
-          const latest = await chatStore.loadSessionMessages(agentRef, agentRef, chatId, {
+          const latest = await readSessionMessages(agentRef, agentRef, chatId, {
             limit: requestedQuery.limit ?? SERVER_TURN_PAGE_SIZE,
           })
           if (!stillRelevant()) return undefined
@@ -2904,7 +3062,7 @@ export function useAgentChatController({
       holdAccess: reconcileHoldAccess,
     }
   }, [
-    chatStore.loadSessionMessages,
+    readSessionMessages,
     chatStore.loadMessages,
     reconcileAttachLiveTask,
     reconcileSettleIdle,
@@ -3388,10 +3546,14 @@ export function useAgentChatController({
               : 'failed',
         chatVisible,
       })
+      // The catalog lists a task's activity once its outbox publishes, so the
+      // feeds that show this chat reload without waiting for their cooldown.
+      noteOwnTerminal(agentRef)
       tracker.ack(key)
     },
     [
       appendAssistantMessage,
+      noteOwnTerminal,
       maybeStopAgentActivityStream,
       dispatchSession,
       tracker,
@@ -3771,6 +3933,9 @@ export function useAgentChatController({
       // list response cannot replace the chat created by this send. Capture this
       // intent only after validation has accepted the exact request.
       let sendChatId = currentChatId
+      // Whether the chat this send targets already showed messages: the
+      // auto-title is for the first send only.
+      const sendChatHadMessages = currentChatId !== null && chatMessagesRef.current.length > 0
       let movedBlankDraft = false
       let shouldPreserveComposerAttachmentHandoff = false
       let preserveComposerAttachmentHandoff = false
@@ -3790,16 +3955,14 @@ export function useAgentChatController({
       // asked for (issue #654), readable from the catch below.
       let requestModelForRetention: string | undefined
       let keepAttachmentHandoff = false
-      // B10: when a chat is auto-created by this send, the `chatList` captured in
-      // this closure predates it, so the auto-title lookup below would miss it and
-      // never title the chat on message 1 (then mis-title it on message 2). Keep
-      // the freshly-created meta so the lookup can fall back to it.
+      // A chat this send creates is not in the index mask until the creation's
+      // re-read lands, so the auto-title below decides on the created meta.
       let autoCreatedMeta: Awaited<ReturnType<typeof chatStore.createChat>> | undefined
       if (!sendChatId) {
         const wasSendChatVisible = sendChatIsVisible()
         try {
           const chatId = crypto.randomUUID()
-          const meta = await chatStore.createChat(sendAgent, chatId)
+          const meta = await chatStore.createChat(sendAgent, chatId, { origin: 'local' })
           sendChatId = chatId
           if (!sendStillAuthorized()) {
             releaseSendSetup()
@@ -3830,7 +3993,6 @@ export function useAgentChatController({
             releaseMovedReturn = () =>
               releaseMovedComposerDraftReturn(originWorkspaceTabId, sendAgent, chatId)
           }
-          chatStore.clearCachedRemoteData()
           autoCreatedMeta = meta
           appendNewEntry(sendAgent, meta)
           // R2 new-chat composer: a per-session model picked BEFORE this chat
@@ -3923,39 +4085,61 @@ export function useAgentChatController({
       if (sendChatIsVisible()) {
         setChatMessages(prev => [...prev, userMessage])
       }
-      // Auto-title on first message
+      // Auto-title on the first send. Judged without IPC on the entry this send
+      // created, else on the index as last read for the lists, never on the
+      // title a list shows: a new chat's row may show a placeholder until then.
       if (selectedAgent && sendChatId) {
-        // B10: fall back to the meta just returned by createChat — the closure's
-        // `chatList` doesn't yet include a chat auto-created by this very send.
-        const chat =
-          chatList.find(c => c.id === sendChatId) ??
-          (autoCreatedMeta && autoCreatedMeta.id === sendChatId ? autoCreatedMeta : undefined)
-        if (chat && chat.title === 'New Chat') {
-          // Without text, the title names every kind of attachment the send
-          // carried: images and documents together, else the context references.
-          const attachmentTitleParts = [
-            effectiveAttachments.length > 0
-              ? `Images: ${effectiveAttachments.map(att => att.name).join(', ')}`
-              : '',
-            effectiveFiles.length > 0
-              ? `Files: ${effectiveFiles.map(file => file.filename).join(', ')}`
-              : '',
-          ].filter(Boolean)
-          const autoTitleSeed =
-            trimmedContent ||
-            (attachmentTitleParts.length > 0
-              ? attachmentTitleParts.join('; ')
-              : effectiveReferences.length > 0
-                ? `Context: ${effectiveReferences.map(ref => ref.label).join(', ')}`
-                : '')
-          const autoTitle = truncateTitle(autoTitleSeed)
-          if (autoTitle) {
-            // spec 15 §2.5/B19: the client-derived auto-title stays LOCAL only —
-            // it must not be pushed by RPC (un-redacted, and it would race the
-            // server's own COALESCE auto-title). Only an explicit user rename
-            // syncs. The server materializes the authoritative title on turn 1.
-            void applyLocalTitleOnly(selectedAgent, sendChatId, autoTitle)
-          }
+        // Without text, the title names every kind of attachment the send
+        // carried: images and documents together, else the context references.
+        const attachmentTitleParts = [
+          effectiveAttachments.length > 0
+            ? `Images: ${effectiveAttachments.map(att => att.name).join(', ')}`
+            : '',
+          effectiveFiles.length > 0
+            ? `Files: ${effectiveFiles.map(file => file.filename).join(', ')}`
+            : '',
+        ].filter(Boolean)
+        const autoTitleSeed =
+          trimmedContent ||
+          (attachmentTitleParts.length > 0
+            ? attachmentTitleParts.join('; ')
+            : effectiveReferences.length > 0
+              ? `Context: ${effectiveReferences.map(ref => ref.label).join(', ')}`
+              : '')
+        const autoTitle = truncateTitle(autoTitleSeed)
+        if (autoTitle) {
+          // The client-derived auto-title stays LOCAL only —
+          // it must not be pushed by RPC (un-redacted, and it would race the
+          // server's own COALESCE auto-title). Only an explicit user rename
+          // syncs. It goes to the index, where the lists read it; it is not
+          // the chat's local title (only a rename writes that).
+          const titleAgent = selectedAgent
+          const titleChatId = sendChatId
+          const created =
+            autoCreatedMeta && autoCreatedMeta.id === titleChatId ? autoCreatedMeta : undefined
+          const entry = created ?? localIndexEntry(titleAgent, titleChatId)
+          // A title the user gave the chat (pending, confirmed or applied) is never
+          // replaced: the index the lists read may predate that rename.
+          const untitled = entry?.title === 'New Chat' && !userTitledChat(titleAgent, titleChatId)
+          const firstSend =
+            created !== undefined || (!sendChatHadMessages && entry?.messageCount === 0)
+          void (async () => {
+            if (untitled && firstSend) {
+              // The write asks for the index re-read the lists need.
+              await persistEntryTitle(titleAgent, titleChatId, autoTitle)
+            } else if (untitled && entry?.messageCount === 0) {
+              // The index as the lists read it predates this chat's first send
+              // (the auto-title's re-read did not land): this send asks again.
+              // It stops once a read lands with the chat's messages.
+              refreshLocalIndex(titleAgent)
+            }
+          })().catch(error => {
+            console.warn('[chat-history] failed to save the first-message title', {
+              agentRef: titleAgent,
+              chatId: titleChatId,
+              error,
+            })
+          })
         }
       }
       setActivityByAgentMessage(previous => ({
@@ -4282,6 +4466,7 @@ export function useAgentChatController({
 
         // Handed to main from here, even if main refuses it before the POST.
         postIssued = true
+        const wakeScopeAtSend = hostWakeRef.current?.scopeGeneration()
         const response = await window.clerum.rpc.invokeHostMessage(
           sendAgent,
           request,
@@ -4290,9 +4475,11 @@ export function useAgentChatController({
             async: true,
           }
         )
-        // A successful send creates or updates the durable server session. Do not
-        // let the short-lived sidebar cache hide that new catalog state.
-        chatStore.clearCachedRemoteData()
+        // An accepted send is the host answering, whether or not this view
+        // still owns the send.
+        if (wakeScopeAtSend !== undefined) {
+          hostWakeRef.current?.noteHostAlive(sendAgent, wakeScopeAtSend)
+        }
         if (!sendStillAuthorized()) return
         const responseRecord = response as Record<string, unknown>
         const ackOk = !responseRecord.error && responseRecord.success !== false
@@ -4304,8 +4491,7 @@ export function useAgentChatController({
         // first, and a scope change drops it on arrival.
         if (ackOk && sendChatId && heldApprovalMode) {
           const approvalReadEpoch = hostApprovalModeEpoch(sendAgent, sendChatId)
-          void chatStore
-            .loadSessionMessages(sendAgent, sendAgent, sendChatId, { limit: 1 })
+          void readSessionMessages(sendAgent, sendAgent, sendChatId, { limit: 1 })
             .then(session => {
               if (!sendAuthScopeIsCurrent()) return
               const approval = snapshotFromSessionRead(session)
@@ -4610,12 +4796,12 @@ export function useAgentChatController({
             ? 'revoked'
             : null
           if (!lossOfAccess && isHttp403(error)) {
+            // Wake-free probe: rpc-proxy resolves host access before forwarding,
+            // so a denial answers 403 even when the host is asleep.
             try {
-              await chatStore.listSessions(
-                sendAgent,
-                { agent: sendAgent, limit: 1 },
-                { force: true }
-              )
+              await window.clerum.rpc.getHostStatus(sendAgent, undefined, {
+                timeoutMs: PROBE_TIMEOUT_MS,
+              })
             } catch (readError) {
               if (isAuthorizationError(readError)) {
                 lossOfAccess = isConfirmedHostAccessRevoked(readError) ? 'revoked' : 'uncertain'
@@ -4730,12 +4916,14 @@ export function useAgentChatController({
       consumeComposerAttachments,
       hasPendingComposerAttachments,
       getComposerAttachmentRevision,
-      chatList,
       chatStore,
       resetComposerAttachments,
       markRetainedSendReason,
       fsm,
-      applyLocalTitleOnly,
+      persistEntryTitle,
+      refreshLocalIndex,
+      localIndexEntry,
+      userTitledChat,
       pushToast,
       tracker,
       ensureAgentActivityStream,
@@ -5111,7 +5299,6 @@ export function useAgentChatController({
         suppressAutoSelect?: boolean
         deferSwitch?: boolean
         title?: string
-        isRemote?: boolean
       } = {}
     ) => {
       if (isHostAccessBlocked(agentName) || (chatId && isChatDeleted(agentName, chatId))) return
@@ -5135,7 +5322,7 @@ export function useAgentChatController({
       ) {
         clearPendingSelection(agentName)
         if (options.title) {
-          upsertProvisionalEntry(chatId!, options.title, options.isRemote === true)
+          upsertProvisionalEntry(agentName, chatId!, options.title)
         }
         void switchToChat(agentName, chatId!, {
           onCurrentError: error => {
@@ -5166,7 +5353,6 @@ export function useAgentChatController({
         chatId: chatId!,
       }
       if (options.title) specificSelection.title = options.title
-      if (options.isRemote !== undefined) specificSelection.isRemote = options.isRemote
       writePendingSelection(agentName, specificSelection)
       setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
@@ -5182,7 +5368,7 @@ export function useAgentChatController({
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
       if (options.title) {
-        upsertProvisionalEntry(chatId!, options.title, options.isRemote === true)
+        upsertProvisionalEntry(agentName, chatId!, options.title)
       }
     },
     [
@@ -5249,10 +5435,13 @@ export function useAgentChatController({
     isChatPresentationCurrent,
     chatList,
     chatListLoading,
-    chatListMoreLoading,
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
+    sessionUnion,
+    sessionsTableFeed,
+    heldAgentRefs,
+    mountSessionsTableFeed,
     chatMessages,
     chatMessagesLoading,
     hasOlderMessages,
@@ -5297,9 +5486,9 @@ export function useAgentChatController({
     handleDeleteChatForAgent,
     handleSelectChat,
     handleLoadOlderMessages,
-    loadMoreChatSessions,
     handleSendAgentMessage,
     handleRetryFailedAgentSend,
+    handleRetryActiveChatWake,
     handleRecoverFailedAgentSend,
     handleDiscardFailedAgentSend,
     clearComposerSendError,

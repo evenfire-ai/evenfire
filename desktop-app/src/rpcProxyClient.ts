@@ -600,6 +600,39 @@ function hostAccessDenialError(status: number, body: string): ApiError | null {
   return message ? new ApiError(message, status, body) : null
 }
 
+/** The `error` the rpc-proxy wake handler writes on its own 429. */
+const WAKE_RATE_LIMITED_ERROR = 'Host wake rate limited'
+
+export type WakeRouteAnswer =
+  | { status: 'active' | 'wake-requested' | 'not-stateless' }
+  | { status: 'rate-limited'; retryAfterMs: number }
+
+function wakeStatusFromBody(body: string): 'active' | 'wake-requested' | 'not-stateless' | null {
+  try {
+    const status = (JSON.parse(body) as { status?: unknown })?.status
+    return status === 'active' || status === 'wake-requested' || status === 'not-stateless'
+      ? status
+      : null
+  } catch {
+    return null
+  }
+}
+
+/** `Retry-After` in delta-seconds, else the body's `retryAfterSeconds`, else 0. */
+function wakeRetryAfterMs(header: string | null, body: string): number {
+  const trimmed = String(header || '').trim()
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000
+  try {
+    const seconds = (JSON.parse(body) as { retryAfterSeconds?: unknown })?.retryAfterSeconds
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
+      return Math.ceil(seconds * 1000)
+    }
+  } catch {
+    // Not JSON: no hint.
+  }
+  return 0
+}
+
 export class RpcProxyClient {
   constructor(private readonly getRpcProxyBaseUrl: () => string = () => config.rpcProxyBaseUrl) {}
 
@@ -691,50 +724,73 @@ export class RpcProxyClient {
     )
   }
 
-  async getHostStatus(rpcAccessToken: string, hostRef: string): Promise<HostRuntimeStatus> {
+  async getHostStatus(
+    rpcAccessToken: string,
+    hostRef: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {}
+  ): Promise<HostRuntimeStatus> {
     return requestJson<HostRuntimeStatus>(
       'GET',
       this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/status`),
       {
         token: rpcAccessToken,
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
       }
     )
   }
 
   /**
-   * Pre-warms a stateless host: asks rpc-proxy to scale the suspended pod
-   * back up so it is Ready before the user's first message. Every response on
-   * the wake contract is terminal — no polling, no retry:
-   *   200 {status:'active'}          host already running
+   * Asks rpc-proxy to wake a (possibly suspended) stateless host. The wake
+   * route answers without holding the request:
+   *   200 {status:'active'}          the host CR is active (not proof the pod answers)
    *   202 {status:'wake-requested'}  scale-up triggered
    *   409 {status:'not-stateless'}   always-on host; nothing to wake
-   * Anything else (401/403/404/5xx) is an error for the caller to log.
+   *   429 {error:'Host wake rate limited'}  the per-host wake bucket is spent
+   * A 429 with any other body comes from a layer in front of the wake handler
+   * (action-authority admission) and says nothing about the host, so it is
+   * thrown like any other failure. 401/403 carry the host-access projection
+   * shared with `requestJson`.
    */
-  async prewarmHost(rpcAccessToken: string, hostRef: string): Promise<{ status: string }> {
+  async wakeHost(
+    rpcAccessToken: string,
+    hostRef: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<WakeRouteAnswer> {
     const response = await fetch(
       this.url(`/api/v1/rpc/hosts/${encodeURIComponent(hostRef)}/wake`),
       {
         method: 'POST',
         headers: { authorization: `Bearer ${rpcAccessToken}` },
+        signal: options.signal,
       }
     )
     if (response.status === 200 || response.status === 202 || response.status === 409) {
-      const payload = (await response.json()) as { status?: string }
-      const status = payload?.status
-      if (status !== 'active' && status !== 'wake-requested' && status !== 'not-stateless') {
+      const body = await response.text()
+      const status = wakeStatusFromBody(body)
+      if (!status) {
         throw new ApiError(
-          `Prewarm returned a contract-violating body (${response.status}): status=${String(status)}`,
+          `Wake returned a contract-violating body (${response.status}): ${boundedErrorExcerpt(body)}`,
           response.status,
-          JSON.stringify(payload)
+          body
         )
       }
       return { status }
     }
     const body = await readErrorBody(response)
+    if (response.status === 429 && errorCodeFromBody(body) === WAKE_RATE_LIMITED_ERROR) {
+      return {
+        status: 'rate-limited',
+        retryAfterMs: wakeRetryAfterMs(response.headers.get('retry-after'), body),
+      }
+    }
+    const hostAccessDenial = hostAccessDenialError(response.status, body)
+    if (hostAccessDenial) throw hostAccessDenial
     throw new ApiError(
-      `Prewarm failed (${response.status}): ${boundedErrorExcerpt(body)}`,
+      `Wake failed (${response.status}): ${boundedErrorExcerpt(body)}`,
       response.status,
-      body
+      body,
+      response.headers.get('retry-after')
     )
   }
 

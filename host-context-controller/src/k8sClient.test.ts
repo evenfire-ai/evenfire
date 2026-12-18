@@ -20,6 +20,10 @@ import {
   type NetworkPolicyReconciler,
 } from './networkPolicyReconciler'
 import { ContextMapperServer } from './server'
+import {
+  SESSION_CATALOG_REBUILDS_PATH,
+  SessionCatalogRebuildRegistrar,
+} from './sessionCatalogRebuildRegistrar'
 import type { HostCRD, McpServerCRD } from './types'
 
 function deferred<T = void>(): {
@@ -425,6 +429,11 @@ vi.mock('./hostReconciler', () => ({
     }
   },
   HostReconciler: class {
+    // The deps McpServerWatcher builds for the reconciler, for wiring tests.
+    readonly constructedDeps: unknown
+    constructor(_kc: unknown, deps?: unknown) {
+      this.constructedDeps = deps
+    }
     fullReconcile = mocks.hostFullReconcile
     reconcileHosts = mocks.hostReconcileHosts
     reconcile = vi.fn()
@@ -7372,6 +7381,47 @@ describe('McpServerWatcher wires CC counter into HostReconciler', () => {
     // Same private field access pattern the hostReconciler tests use.
     expect((hostReconciler as any).countCommunicationChannels('alpha-host')).toBe(2)
     expect((hostReconciler as any).countCommunicationChannels('beta-host')).toBe(0)
+  })
+})
+
+describe('McpServerWatcher wires the session catalog rebuild registrar', () => {
+  type RegistrarInternals = {
+    url: string
+    getCachedHost: (name: string) => HostCRD | undefined
+  }
+  const observerOf = (watcher: McpServerWatcher) =>
+    (
+      watcher.getHostReconciler() as unknown as {
+        constructedDeps: { sessionCatalogRebuildObserver?: unknown }
+      }
+    ).constructedDeps.sessionCatalogRebuildObserver
+
+  it('hands HostReconciler a registrar that posts to control-api and reads the live Host cache', () => {
+    const watcher = new McpServerWatcher()
+    const observer = observerOf(watcher)
+    expect(observer).toBeInstanceOf(SessionCatalogRebuildRegistrar)
+    const internals = observer as unknown as RegistrarInternals
+    expect(internals.url).toBe(`${mockConfig.controlApiBaseUrl}${SESSION_CATALOG_REBUILDS_PATH}`)
+    // The closure reads the cache as it is at call time: a terminal rebuild
+    // stops being read only once the cached Host carries its result.
+    expect(internals.getCachedHost('rebuild-host')).toBeUndefined()
+    const entry = {
+      name: 'rebuild-host',
+      namespace: 'mcp-host',
+      spec: { host: 'rebuild-host', contextRef: 'c', secretRef: 's' },
+    } as unknown as HostCRD
+    ;(watcher as unknown as { hosts: Map<string, HostCRD> }).hosts.set('rebuild-host', entry)
+    expect(internals.getCachedHost('rebuild-host')).toBe(entry)
+  })
+
+  it('wires no registrar without a control-api URL', () => {
+    const baseUrl = mockConfig.controlApiBaseUrl
+    mockConfig.controlApiBaseUrl = ''
+    try {
+      expect(observerOf(new McpServerWatcher())).toBeUndefined()
+    } finally {
+      mockConfig.controlApiBaseUrl = baseUrl
+    }
   })
 })
 
