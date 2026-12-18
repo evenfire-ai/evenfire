@@ -1324,8 +1324,9 @@ until you rebuild the catalog once. Do these steps in order:
    it cannot read the Secret or generate the key. If the patch fails with a
    conflict, the Secret changed between the read and the write: run the block
    again, and it leaves a key that is now set alone. `$KEY` is set only
-   when the patch succeeded: store it where you
-   keep your other cluster secrets, then `unset KEY`; do not read it back with
+   when the patch succeeded, and the block clears it each time it runs: store
+   it where you keep your other cluster secrets before you run anything else,
+   this block included, then `unset KEY`. Do not read it back with
    `kubectl get secret`. The key is not
    needed for disaster recovery: if it is lost, set a new key and change
    `SESSION_CATALOG_TITLE_KEY_VERSION`, then restart control-api and rebuild
