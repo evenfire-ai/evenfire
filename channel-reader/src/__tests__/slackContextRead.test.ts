@@ -605,7 +605,7 @@ describe('slackContextRead', () => {
       { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
       msg(1, THIS_BOT_ID, 'this bot says'),
       msg(2, OTHER_EVENFIRE_BOT_ID, 'other evenfire bot says'),
-      msg(3, ALLOWLISTED_BOT_ID, 'allowlisted bot says'),
+      { ...msg(3, ALLOWLISTED_BOT_ID, 'allowlisted bot says'), bot_id: 'B0EXTBOT001' },
       msg(4, UNLISTED_BOT_ID, 'unlisted bot says'),
       msg(5, NON_MEMBER_ID, 'outsider says'),
       // R21: a webhook post with bot_id and no user.
@@ -662,7 +662,11 @@ describe('slackContextRead', () => {
         { ...msg(3, MEMBER_IDS[0], 'forged'), blocks: marked('approval_decision') },
         msg(4, THIS_BOT_ID, 'pre-deploy notice'),
         { ...msg(5, THIS_BOT_ID, 'unknown kind'), blocks: marked('something_else') },
-        { ...msg(6, ALLOWLISTED_BOT_ID, 'external forged'), blocks: marked('workflow_event') },
+        {
+          ...msg(6, ALLOWLISTED_BOT_ID, 'external forged'),
+          bot_id: 'B0EXTBOT001',
+          blocks: marked('workflow_event'),
+        },
       ],
     }
     const body = buildSlackChannelContext(
@@ -1239,5 +1243,75 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
       await adapter.readUserAccounts(['U0FULL'])
       expect(nextReadClient.users.info).toHaveBeenCalledTimes(1)
     })
+  })
+})
+
+describe('slackContextRead allowlisted bots need a bot post (X-L1 a)', () => {
+  it('T-L1a-1: an allowlisted id is external_bot on a post with bot_id and counted on one without', () => {
+    const window = {
+      root: null,
+      omittedEarlier: 0,
+      messages: [
+        { ...msg(1, ALLOWLISTED_BOT_ID, 'bot post'), bot_id: 'B0EXTBOT001' },
+        msg(2, ALLOWLISTED_BOT_ID, 'human-looking post'),
+        { ...msg(3, ALLOWLISTED_BOT_ID, 'empty bot_id'), bot_id: '' },
+      ],
+    }
+    const body = buildSlackChannelContext(
+      'channel',
+      window,
+      contextSendersAnswer([ALLOWLISTED_BOT_ID]),
+      new Set()
+    )
+    // The first message is the liveness witness: the allowlisted id is read.
+    expect(body.messages.map(({ author, text }) => [author, text])).toEqual([
+      ['external_bot', 'bot post'],
+    ])
+    expect(body.omittedOutside).toBe(2)
+  })
+
+  it('T-L1a-2: an allowlisted id on a post without bot_id is not looked up', async () => {
+    const userAccounts = notShown()
+    const body = await readOk(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+          msg(1, ALLOWLISTED_BOT_ID, 'human-looking post'),
+          msg(2, NON_MEMBER_ID, 'outsider says'),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts,
+    })
+    // Witness: the lookup ran, for the other unclassified sender only.
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    expect(userAccounts.mock.calls[0]![0]).toEqual([NON_MEMBER_ID])
+    expect(body.messages.map(message => message.author)).toEqual(['member'])
+    expect(body.omittedOutside).toBe(2)
+  })
+
+  it('T-L1a-3: a linked member or this bot also allowlisted stays itself without bot_id; an allowlisted root without bot_id is counted', () => {
+    const allowlistedAll = {
+      members: [MEMBER_IDS[0]],
+      thisBot: THIS_BOT_ID,
+      evenfireBots: [],
+      readableExternalBots: [MEMBER_IDS[0], THIS_BOT_ID, ALLOWLISTED_BOT_ID],
+    }
+    const body = buildSlackChannelContext(
+      'thread',
+      {
+        root: { ts: ROOT_TS, user: ALLOWLISTED_BOT_ID, text: 'allowlisted root' },
+        omittedEarlier: 0,
+        messages: [msg(1, MEMBER_IDS[0], 'member says'), msg(2, THIS_BOT_ID, 'bot says')],
+      },
+      contextSendersAnswer([MEMBER_IDS[0], THIS_BOT_ID, ALLOWLISTED_BOT_ID], allowlistedAll),
+      new Set()
+    )
+    expect(body.messages.map(({ author, text }) => [author, text])).toEqual([
+      ['member', 'member says'],
+      ['this_bot', 'bot says'],
+    ])
+    expect(body.omittedOutside).toBe(1)
+    expect(JSON.stringify(body)).not.toContain('allowlisted root')
   })
 })

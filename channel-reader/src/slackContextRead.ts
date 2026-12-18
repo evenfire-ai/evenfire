@@ -71,7 +71,8 @@ export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
 
 /**
  * `member` is a sender linked to an active Evenfire user; `workspace_member` a
- * full member of the receiving Slack workspace who is not linked.
+ * full member of the receiving Slack workspace who is not linked;
+ * `external_bot` an allowlisted bot user id on a post that carries a `bot_id`.
  */
 export type SlackContextAuthor =
   | 'member'
@@ -395,15 +396,22 @@ function classifier(
   const members = new Set(answer.members)
   const evenfireBots = new Set(answer.evenfireBots)
   const external = new Set(answer.readableExternalBots)
-  return (_message, sender) => {
+  return (message, sender) => {
     if (!sender) return null
     if (members.has(sender)) return 'member'
     if (answer.thisBot === sender) return 'this_bot'
     if (evenfireBots.has(sender)) return 'evenfire_bot'
-    if (external.has(sender)) return 'external_bot'
+    // An allowlisted id is read as a bot only on a bot post: a message
+    // without `bot_id` from that id is counted, not kept (X-L1 a).
+    if (external.has(sender)) return isBotPost(message) ? 'external_bot' : null
     if (workspaceMembers.has(sender)) return 'workspace_member'
     return null
   }
+}
+
+/** True when Slack marks the message as a bot post: a non-empty string `bot_id`. */
+function isBotPost(message: SlackContextRawMessage): boolean {
+  return typeof message.bot_id === 'string' && message.bot_id.length > 0
 }
 
 /** The notice kind of a message's `evenfire_notice:<kind>` block, or null. */
