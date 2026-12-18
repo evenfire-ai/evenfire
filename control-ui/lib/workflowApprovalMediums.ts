@@ -10,10 +10,11 @@ export type WorkflowApprovalMediumAccount = {
   isPreferred?: boolean
 }
 
-/** An active external channel identity of the user that has no active approval DM of its key. */
+/** An active Slack or Teams identity of the user that has no active approval DM of its key. */
 export type ExternalChannelIdentityWithoutConversation = {
   id: string
-  medium: 'slack'
+  medium: 'slack' | 'teams'
+  /** The scope of the identity's key: the Slack workspace or the Teams tenant. */
   providerWorkspaceId: string
   createdAt: string
 }

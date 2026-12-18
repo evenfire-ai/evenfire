@@ -1,6 +1,7 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { ExternalChannelIdentityWithoutConversation } from '../../lib/workflowApprovalMediums'
 import { UserApprovalMediumsPanel } from '../UserApprovalMediumsPanel'
 
 const mocks = vi.hoisted(() => ({
@@ -33,13 +34,20 @@ const slackIdentity = {
   providerWorkspaceId: 'TFIXTURE01',
   createdAt: '2026-01-02T10:00:00.000Z',
 }
-// The only identity writer inserts Slack identities with UUID ids; the second identity is a
-// Slack identity of another workspace.
+// Identities have UUID ids; the second identity is a Slack identity of another workspace.
 const otherWorkspaceIdentity = {
   id: '00000000-0000-4000-8000-000000000002',
   medium: 'slack' as const,
   providerWorkspaceId: 'TFIXTURE02',
   createdAt: '2026-02-03T10:00:00.000Z',
+}
+// The field set of control-api's ExternalChannelIdentityWithoutAccount for a Teams identity:
+// providerWorkspaceId holds the Teams tenant id, createdAt is an ISO 8601 string.
+const teamsIdentity: ExternalChannelIdentityWithoutConversation = {
+  id: '00000000-0000-4000-8000-000000000003',
+  medium: 'teams',
+  providerWorkspaceId: '3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f',
+  createdAt: '2026-03-04T10:00:00.000Z',
 }
 
 function renderPanel() {
@@ -96,6 +104,43 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
       expect(row.getByRole('button', { name: actionsLabel(identity) })).toBeEnabled()
       expect(row.queryByRole('button', { name: /^Remove/ })).not.toBeInTheDocument()
     }
+  })
+
+  it('lists a Teams identity with its tenant and removes it through the identity delete', async () => {
+    mocks.apiGet
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, teamsIdentity] })
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity] })
+    mocks.apiSend.mockResolvedValue(undefined)
+    mocks.confirm.mockResolvedValue(true)
+
+    renderPanel()
+
+    expect(await screen.findByText(teamsIdentity.providerWorkspaceId)).toBeInTheDocument()
+    const row = within(rowOf(teamsIdentity.providerWorkspaceId))
+    expect(row.getByText('teams')).toBeInTheDocument()
+    expect(
+      row.getByText(new Date(teamsIdentity.createdAt).toLocaleDateString())
+    ).toBeInTheDocument()
+
+    await chooseRemove(teamsIdentity)
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+    expect(mocks.confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: `Remove the teams identity in workspace ${teamsIdentity.providerWorkspaceId}?`,
+      })
+    )
+    expect(mocks.apiSend).toHaveBeenCalledTimes(1)
+    expect(mocks.apiSend).toHaveBeenCalledWith(
+      'DELETE',
+      `${LIST_PATH}/identities/${teamsIdentity.id}`,
+      {}
+    )
+    await waitFor(() =>
+      expect(screen.queryByText(teamsIdentity.providerWorkspaceId)).not.toBeInTheDocument()
+    )
+    expect(screen.getByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
+    expect(mocks.showToast).toHaveBeenCalledWith('Identity removed.', { tone: 'success' })
   })
 
   it('removes an identity through the identity delete of the user in the path and reloads', async () => {
