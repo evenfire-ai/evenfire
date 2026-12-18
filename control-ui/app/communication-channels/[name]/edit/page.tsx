@@ -37,6 +37,7 @@ import {
   hasSlackProviderConfig,
   hasSlackSpecConfig,
   hasTeamsConfigForRequestUrl,
+  slackReadableExternalBotsError,
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
@@ -438,6 +439,12 @@ export default function EditCommunicationChannelPage() {
     const teamsAppName = spec.teamsSettings?.appName
     const nameError = teamsAppName === undefined ? null : teamsAppNameError(teamsAppName)
     if (nameError) return nameError
+    // Read from the spec a save would write, not from the open tab: the list
+    // travels in slackSettings whichever provider tab is showing.
+    if (spec.slackSettings) {
+      const botsError = slackReadableExternalBotsError(nextDraft.slackReadableExternalBots)
+      if (botsError) return botsError
+    }
 
     // Legacy email-only/providerless records remain editable through their URL.
     // Once a record has a supported provider, an edit must not remove its last
