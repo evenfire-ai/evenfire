@@ -1,0 +1,607 @@
+/**
+ * PR11 X1/X2: the Slack context read of one mention, from the Slack pages to
+ * the `channelContext` body. The pure parts run on hand-built pages; the paging
+ * rows run through a real SlackAdapter whose WebClient is a stub.
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { SLACK_CONTEXT_PAGE_LIMIT, SlackAdapter } from '../channels/slack'
+import {
+  SLACK_CONTEXT_MAX_TEXT_CHARS,
+  type SlackChannelContextV1,
+  type SlackContextRawMessage,
+  SlackContextReadError,
+  type SlackContextReadInput,
+  type SlackContextReadSources,
+  type SlackContextSendersRequest,
+  SlackThreadWindow,
+  buildSlackChannelContext,
+  readSlackContext,
+  slackChannelWindow,
+  slackContextFailureReplyText,
+  slackContextReadFailureReason,
+  slackContextReadKind,
+} from '../slackContextRead'
+import {
+  ALLOWLISTED_BOT_ID,
+  MEMBER_IDS,
+  NON_MEMBER_ID,
+  OTHER_EVENFIRE_BOT_ID,
+  THIS_BOT_ID,
+  UNLISTED_BOT_ID,
+  answerWithForeignId,
+  answerWithMissingField,
+  answerWithWrongFieldType,
+  contextSendersAnswer,
+} from './fixtures/contextSendersAnswers'
+
+const slackState = vi.hoisted(() => ({
+  instances: [] as Array<{
+    auth: { test: ReturnType<typeof vi.fn> }
+    conversations: {
+      history: ReturnType<typeof vi.fn>
+      replies: ReturnType<typeof vi.fn>
+    }
+  }>,
+}))
+
+vi.mock('@slack/web-api', () => ({
+  WebClient: vi.fn().mockImplementation(function () {
+    const instance = {
+      auth: {
+        test: vi.fn().mockResolvedValue({ ok: true, user: 'bot', user_id: 'U_BOT', team_id: 'T1' }),
+      },
+      conversations: {
+        history: vi.fn().mockResolvedValue({ ok: true, messages: [] }),
+        replies: vi.fn().mockResolvedValue({ ok: true, messages: [] }),
+      },
+    }
+    slackState.instances.push(instance)
+    return instance
+  }),
+}))
+
+vi.hoisted(() => {
+  process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
+})
+
+beforeEach(() => {
+  slackState.instances.length = 0
+})
+
+const PROVIDER_TARGET = {
+  hostRef: 'test-host',
+  communicationChannelNamespace: 'channels',
+  communicationChannelName: 'slack-a',
+}
+const CHANNEL_ID = 'C0FIXTURE'
+const ROOT_TS = '1764500000.000000'
+
+/** A Slack message `ts`: seconds of `index`, so a larger index is newer. */
+function ts(index: number): string {
+  return `${1764500000 + index}.000000`
+}
+
+function msg(index: number, user: string | null, text: unknown = `text ${index}`) {
+  const message: SlackContextRawMessage = { ts: ts(index), text }
+  if (user) message.user = user
+  return message
+}
+
+function input(overrides: Partial<SlackContextReadInput> = {}): SlackContextReadInput {
+  return {
+    kind: 'thread',
+    channelId: CHANNEL_ID,
+    inboundThreadTs: ROOT_TS,
+    messageTs: ts(9_999),
+    maxMessages: 1000,
+    providerTarget: PROVIDER_TARGET,
+    providerWorkspaceId: 'T0FIXTURE',
+    ...overrides,
+  }
+}
+
+/** A classification stub that answers as the control-api route does, and records each request. */
+function classifier(answerFor = contextSendersAnswer as (ids: readonly string[]) => unknown) {
+  const requests: SlackContextSendersRequest[] = []
+  const contextSenders = vi.fn(async (request: SlackContextSendersRequest) => {
+    requests.push(request)
+    return { ok: true as const, answer: answerFor(request.senderIds) }
+  })
+  return { requests, contextSenders }
+}
+
+/** A thread source that serves `pages` (oldest first) in order. */
+function threadPages(pages: SlackContextRawMessage[][]) {
+  const readThread = vi.fn<NonNullable<SlackContextReadSources['readThread']>>(
+    async (_channel, _threadTs, onPage) => {
+      for (const page of pages) onPage(page)
+    }
+  )
+  return readThread
+}
+
+async function readOk(
+  readInput: SlackContextReadInput,
+  sources: SlackContextReadSources
+): Promise<SlackChannelContextV1> {
+  const result = await readSlackContext(readInput, sources)
+  if (!result.ok) throw new Error(`read failed: ${result.reason}`)
+  return result.channelContext
+}
+
+/** A connected adapter whose context-read client is the stub returned. */
+async function connectedAdapter() {
+  const adapter = new SlackAdapter()
+  await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+  expect(slackState.instances).toHaveLength(4)
+  return { adapter, readClient: slackState.instances[3]! }
+}
+
+/** `messages` newest first, served by a history stub in pages of 200 with cursors. */
+function serveHistory(
+  history: ReturnType<typeof vi.fn>,
+  messagesNewestFirst: SlackContextRawMessage[]
+): void {
+  history.mockImplementation(async (args: { cursor?: string }) => {
+    const start = args.cursor ? Number(args.cursor) : 0
+    const end = start + SLACK_CONTEXT_PAGE_LIMIT
+    return {
+      ok: true,
+      messages: messagesNewestFirst.slice(start, end),
+      ...(end < messagesNewestFirst.length
+        ? { response_metadata: { next_cursor: String(end) } }
+        : {}),
+    }
+  })
+}
+
+describe('slackContextReadKind', () => {
+  it('a D channel reads nothing whatever its thread ts; a reply reads its thread; otherwise the channel', () => {
+    expect(
+      slackContextReadKind({ channelId: 'D0DM', inboundThreadTs: null, messageTs: ts(1) })
+    ).toBe('none')
+    expect(
+      slackContextReadKind({ channelId: 'D0DM', inboundThreadTs: ROOT_TS, messageTs: ts(1) })
+    ).toBe('none')
+    expect(
+      slackContextReadKind({ channelId: 'C0C', inboundThreadTs: ROOT_TS, messageTs: ts(1) })
+    ).toBe('thread')
+    expect(
+      slackContextReadKind({ channelId: 'G0G', inboundThreadTs: ROOT_TS, messageTs: ts(1) })
+    ).toBe('thread')
+    // A root message carries its own ts as thread ts: it is a channel read.
+    expect(
+      slackContextReadKind({ channelId: 'C0C', inboundThreadTs: ts(1), messageTs: ts(1) })
+    ).toBe('channel')
+    expect(
+      slackContextReadKind({ channelId: 'C0C', inboundThreadTs: null, messageTs: ts(1) })
+    ).toBe('channel')
+  })
+})
+
+describe('slackContextRead', () => {
+  it.each([
+    { name: 'included root', rootSender: MEMBER_IDS[0], rootKept: true, omittedOutside: 0 },
+    { name: 'excluded root (R10)', rootSender: NON_MEMBER_ID, rootKept: false, omittedOutside: 1 },
+  ])(
+    'window ($name): the newest N other replies, the oldest counted in omittedEarlier and never classified',
+    async ({ rootSender, rootKept, omittedOutside }) => {
+      const n = 3
+      const triggerTs = ts(50)
+      // R9: root, the triggering reply and N + 1 other replies; the oldest other
+      // reply has a sender no other message has.
+      const oldestSender = 'U0OLDEST001'
+      const thread = [
+        { ts: ROOT_TS, user: rootSender, text: 'root text' },
+        msg(1, oldestSender, 'oldest reply'),
+        msg(2, MEMBER_IDS[1]),
+        msg(3, MEMBER_IDS[2]),
+        { ts: triggerTs, user: MEMBER_IDS[1], text: 'the mention' },
+        msg(60, MEMBER_IDS[1]),
+      ]
+      const { requests, contextSenders } = classifier()
+      const body = await readOk(input({ maxMessages: n, messageTs: triggerTs }), {
+        readThread: threadPages([thread]),
+        contextSenders,
+      })
+
+      expect(requests).toHaveLength(1)
+      expect(requests[0]!.senderIds).not.toContain(oldestSender)
+      expect(requests[0]!.senderIds.sort()).toEqual(
+        [rootSender, MEMBER_IDS[1], MEMBER_IDS[2]].sort()
+      )
+      expect(body.omittedEarlier).toBe(1)
+      expect(body.omittedOutside).toBe(omittedOutside)
+      expect(body.scope).toBe('thread')
+      const replies = body.messages.filter(message => !message.root)
+      expect(replies.map(message => message.ts)).toEqual([ts(2), ts(3), ts(60)])
+      expect(body.messages.some(message => message.ts === triggerTs)).toBe(false)
+      expect(body.messages.some(message => message.text === 'oldest reply')).toBe(false)
+      if (rootKept) {
+        expect(body.messages[0]).toEqual({
+          ts: ROOT_TS,
+          author: 'member',
+          authorId: rootSender,
+          text: 'root text',
+          root: true,
+        })
+      } else {
+        expect(body.messages.some(message => message.root)).toBe(false)
+        expect(body.messages.some(message => message.text === 'root text')).toBe(false)
+      }
+    }
+  )
+
+  it('root repeated on every page: the window, the counts and the body equal the one-page thread (R72)', async () => {
+    const root = { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'root text' }
+    const replies = [1, 2, 3, 4, 5].map(index => msg(index, MEMBER_IDS[index % 3]))
+    const onePage = await readOk(input({ maxMessages: 3 }), {
+      readThread: threadPages([[root, ...replies]]),
+      contextSenders: classifier().contextSenders,
+    })
+    const twoPagesRead = threadPages([
+      [root, ...replies.slice(0, 3)],
+      [root, ...replies.slice(3)],
+    ])
+    const twoPages = await readOk(input({ maxMessages: 3 }), {
+      readThread: twoPagesRead,
+      contextSenders: classifier().contextSenders,
+    })
+
+    expect(twoPagesRead).toHaveBeenCalledTimes(1)
+    expect(twoPages).toEqual(onePage)
+    expect(twoPages.messages.filter(message => message.ts === ROOT_TS)).toHaveLength(1)
+    expect(twoPages.omittedEarlier).toBe(2)
+    expect(twoPages.messages.map(message => message.ts)).toEqual([ROOT_TS, ts(3), ts(4), ts(5)])
+  })
+
+  it('window at read time (R73): (a) messages after the trigger are read; (b) an old edited mention reads the newest N only', () => {
+    const trigger = ts(10)
+    // (a) thread: two replies posted after the trigger and before the read.
+    const thread = new SlackThreadWindow(ROOT_TS, trigger, 1000)
+    thread.addPage([
+      { ts: ROOT_TS, user: MEMBER_IDS[0] },
+      msg(9, MEMBER_IDS[1]),
+      { ts: trigger, user: MEMBER_IDS[1] },
+      msg(11, MEMBER_IDS[2]),
+      msg(12, MEMBER_IDS[0]),
+    ])
+    expect(thread.result().messages.map(message => message.ts)).toEqual([ts(9), ts(11), ts(12)])
+    // (a) channel: history is newest first.
+    const channel = slackChannelWindow(
+      [msg(12, 'U1'), msg(11, 'U1'), { ts: trigger }, msg(9, 'U1')],
+      trigger,
+      1000
+    )
+    expect(channel.messages.map(message => message.ts)).toEqual([ts(9), ts(11), ts(12)])
+    // (b) the edited mention is older than N newer messages: the newest N only,
+    // and the mention itself is not among them.
+    const newer = Array.from({ length: 5 }, (_, index) => msg(100 - index, 'U1'))
+    const old = slackChannelWindow([...newer, { ts: trigger }, msg(1, 'U1')], trigger, 3)
+    expect(old.messages.map(message => message.ts)).toEqual([ts(98), ts(99), ts(100)])
+    expect(old.omittedEarlier).toBe(0)
+  })
+
+  it('channel of non-members (R11): 6 history calls at N = 1000, omittedOutside 1000, empty selection', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
+    // 1,200 posts from non-members, newest first, then the mention on top.
+    const posts = Array.from({ length: 1200 }, (_, index) =>
+      msg(4000 - index, `U0OUT${String(index % 7).padStart(5, '0')}`, `outside ${index}`)
+    )
+    serveHistory(readClient.conversations.history, [mention, ...posts])
+    const { requests, contextSenders } = classifier()
+
+    const body = await readOk(
+      input({ kind: 'channel', inboundThreadTs: null, messageTs: mention.ts }),
+      {
+        readHistory: adapter.readHistory.bind(adapter),
+        contextSenders,
+      }
+    )
+
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(6)
+    expect(readClient.conversations.history.mock.calls[0]![0]).toEqual({
+      channel: CHANNEL_ID,
+      limit: 200,
+    })
+    expect(readClient.conversations.replies).not.toHaveBeenCalled()
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.senderIds).toHaveLength(7)
+    expect(body).toEqual({
+      kind: 'slack.context.v1',
+      scope: 'channel',
+      messages: [],
+      omittedOutside: 1000,
+      omittedEarlier: 0,
+    })
+  })
+
+  it('character stop (R12): paging is unchanged and the newest included messages are kept up to 256,000', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
+    const posts = Array.from({ length: 1200 }, (_, index) =>
+      msg(4000 - index, MEMBER_IDS[0], 'x'.repeat(300))
+    )
+    serveHistory(readClient.conversations.history, [mention, ...posts])
+
+    const body = await readOk(
+      input({ kind: 'channel', inboundThreadTs: null, messageTs: mention.ts }),
+      {
+        readHistory: adapter.readHistory.bind(adapter),
+        contextSenders: classifier().contextSenders,
+      }
+    )
+
+    // The same 6 calls as R11: the stop runs after paging and classification.
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(6)
+    const kept = Math.floor(SLACK_CONTEXT_MAX_TEXT_CHARS / 300)
+    expect(body.messages).toHaveLength(kept)
+    expect(body.omittedEarlier).toBe(1000 - kept)
+    expect(body.omittedOutside).toBe(0)
+    // The kept ones are the newest, oldest first.
+    expect(body.messages.at(-1)!.ts).toBe(ts(4000))
+    expect(body.messages[0]!.ts).toBe(ts(4000 - kept + 1))
+  })
+
+  it('character stop at the byte bound (R70): root plus five 40,000-unit messages kept; exactly 256,000 is kept', async () => {
+    const unit = '€' // one UTF-16 code unit, three UTF-8 bytes
+    const big = unit.repeat(40_000)
+    const root = { ts: ROOT_TS, user: MEMBER_IDS[0], text: big }
+    const replies = Array.from({ length: 7 }, (_, index) => msg(index + 1, MEMBER_IDS[1], big))
+    const body = await readOk(input(), {
+      readThread: threadPages([[root, ...replies]]),
+      contextSenders: classifier().contextSenders,
+    })
+
+    expect(body.messages.map(message => message.ts)).toEqual([
+      ROOT_TS,
+      ts(3),
+      ts(4),
+      ts(5),
+      ts(6),
+      ts(7),
+    ])
+    expect(body.omittedEarlier).toBe(2)
+    const units = body.messages.reduce((sum, message) => sum + message.text.length, 0)
+    const bytes = body.messages.reduce(
+      (sum, message) => sum + Buffer.byteLength(message.text, 'utf8'),
+      0
+    )
+    expect(units).toBe(240_000)
+    expect(bytes).toBe(720_000)
+    // X7's local bounds (its validator is the integrator's half): at most
+    // 10,001 messages and 1,100,000 UTF-8 bytes of text.
+    expect(body.messages.length).toBeLessThanOrEqual(10_001)
+    expect(bytes).toBeLessThanOrEqual(1_100_000)
+
+    // A message that brings the kept text to exactly 256,000 is kept; the next
+    // older included one is left out.
+    const exact = await readOk(input(), {
+      readThread: threadPages([
+        [
+          root,
+          msg(1, MEMBER_IDS[1], 'y'),
+          msg(2, MEMBER_IDS[1], unit.repeat(16_000)),
+          ...[3, 4, 5, 6, 7].map(index => msg(index, MEMBER_IDS[1], big)),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+    })
+    expect(exact.messages.reduce((sum, message) => sum + message.text.length, 0)).toBe(
+      SLACK_CONTEXT_MAX_TEXT_CHARS
+    )
+    expect(exact.messages.map(message => message.ts)).toContain(ts(2))
+    expect(exact.messages.map(message => message.ts)).not.toContain(ts(1))
+    expect(exact.omittedEarlier).toBe(1)
+    const exactBytes = exact.messages.reduce(
+      (sum, message) => sum + Buffer.byteLength(message.text, 'utf8'),
+      0
+    )
+    expect(exactBytes).toBe(SLACK_CONTEXT_MAX_TEXT_CHARS * 3)
+    expect(exactBytes).toBeLessThanOrEqual(1_100_000)
+  })
+
+  it('classification (R20-R23): included texts kept, excluded texts dropped, a bad answer refuses the read', async () => {
+    const thread = [
+      { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+      msg(1, THIS_BOT_ID, 'this bot says'),
+      msg(2, OTHER_EVENFIRE_BOT_ID, 'other evenfire bot says'),
+      msg(3, ALLOWLISTED_BOT_ID, 'allowlisted bot says'),
+      msg(4, UNLISTED_BOT_ID, 'unlisted bot says'),
+      msg(5, NON_MEMBER_ID, 'outsider says'),
+      // R21: a webhook post with bot_id and no user.
+      { ts: ts(6), bot_id: 'B0WEBHOOK01', text: 'webhook says' },
+      msg(7, MEMBER_IDS[1], 'member says'),
+    ]
+    const { requests, contextSenders } = classifier()
+    const body = await readOk(input(), { readThread: threadPages([thread]), contextSenders })
+
+    expect(requests[0]!.senderIds).not.toContain('B0WEBHOOK01')
+    expect(requests[0]!.senderIds).toHaveLength(7)
+    expect(body.messages.map(message => [message.author, message.text])).toEqual([
+      ['member', 'member root'],
+      ['this_bot', 'this bot says'],
+      ['evenfire_bot', 'other evenfire bot says'],
+      ['external_bot', 'allowlisted bot says'],
+      ['member', 'member says'],
+    ])
+    // Unlisted bot, outsider and webhook: excluded and counted.
+    expect(body.omittedOutside).toBe(3)
+    const texts = JSON.stringify(body)
+    for (const dropped of ['unlisted bot says', 'outsider says', 'webhook says']) {
+      expect(texts).not.toContain(dropped)
+    }
+
+    for (const [answerFor, detail] of [
+      [answerWithForeignId, 'answer_id_not_sent'],
+      [answerWithWrongFieldType, 'answer_shape_invalid'],
+      [answerWithMissingField, 'answer_shape_invalid'],
+    ] as const) {
+      const refused = classifier(answerFor)
+      const result = await readSlackContext(input(), {
+        readThread: threadPages([thread]),
+        contextSenders: refused.contextSenders,
+      })
+      expect(refused.contextSenders).toHaveBeenCalledTimes(1)
+      expect(result).toMatchObject({ ok: false, reason: 'sender_check_unavailable', detail })
+      expect(JSON.stringify(result)).not.toContain('member says')
+    }
+  })
+
+  it('notice relabel (R27-R29): only a marked Evenfire bot post becomes a notice', () => {
+    const marked = (kind: string) => [{ type: 'section', block_id: `evenfire_notice:${kind}` }]
+    const window = {
+      root: null,
+      omittedEarlier: 0,
+      messages: [
+        { ...msg(1, THIS_BOT_ID, 'approval card'), blocks: marked('approval_requested') },
+        { ...msg(2, OTHER_EVENFIRE_BOT_ID, 'run done'), blocks: marked('workflow_run_completed') },
+        { ...msg(3, MEMBER_IDS[0], 'forged'), blocks: marked('approval_decision') },
+        msg(4, THIS_BOT_ID, 'pre-deploy notice'),
+        { ...msg(5, THIS_BOT_ID, 'unknown kind'), blocks: marked('something_else') },
+        { ...msg(6, ALLOWLISTED_BOT_ID, 'external forged'), blocks: marked('workflow_event') },
+      ],
+    }
+    const body = buildSlackChannelContext(
+      'channel',
+      window,
+      contextSendersAnswer([THIS_BOT_ID, OTHER_EVENFIRE_BOT_ID, MEMBER_IDS[0], ALLOWLISTED_BOT_ID])
+    )
+    expect(body.messages.map(({ author, noticeKind }) => ({ author, noticeKind }))).toEqual([
+      { author: 'evenfire_notice', noticeKind: 'approval_requested' },
+      { author: 'evenfire_notice', noticeKind: 'workflow_run_completed' },
+      { author: 'member', noticeKind: undefined },
+      { author: 'this_bot', noticeKind: undefined },
+      { author: 'this_bot', noticeKind: undefined },
+      { author: 'external_bot', noticeKind: undefined },
+    ])
+    expect(body.messages[0]!.authorId).toBe(THIS_BOT_ID)
+  })
+
+  it('missing fields (R71): (a) absent or non-string text reads as empty; (b) no messages array and (c) no string ts refuse the read', async () => {
+    // (a): a textless message stays in the window, is classified and counts 0
+    // characters: with it, a message filling the whole budget is still kept.
+    const body = await readOk(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0] },
+          msg(1, MEMBER_IDS[1], 'z'.repeat(SLACK_CONTEXT_MAX_TEXT_CHARS)),
+          { ts: ts(2), user: MEMBER_IDS[2], text: 42 },
+          { ts: ts(3), user: MEMBER_IDS[1], blocks: [] },
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+    })
+    expect(body.messages.map(message => [message.ts, message.text.length])).toEqual([
+      [ROOT_TS, 0],
+      [ts(1), SLACK_CONTEXT_MAX_TEXT_CHARS],
+      [ts(2), 0],
+      [ts(3), 0],
+    ])
+    expect(body.omittedEarlier).toBe(0)
+
+    // (b) and (c), on both Slack methods of the adapter.
+    const { adapter, readClient } = await connectedAdapter()
+    const cases = [
+      { ok: true },
+      { ok: true, messages: [{ user: MEMBER_IDS[0], text: 'no ts' }] },
+      { ok: true, messages: [{ ts: 17, user: MEMBER_IDS[0] }] },
+    ]
+    for (const page of cases) {
+      readClient.conversations.history.mockResolvedValueOnce(page)
+      readClient.conversations.replies.mockResolvedValueOnce(page)
+      const channel = await readSlackContext(input({ kind: 'channel', inboundThreadTs: null }), {
+        readHistory: adapter.readHistory.bind(adapter),
+        contextSenders: classifier().contextSenders,
+      })
+      const thread = await readSlackContext(input(), {
+        readThread: adapter.readThread.bind(adapter),
+        contextSenders: classifier().contextSenders,
+      })
+      expect(channel).toMatchObject({ ok: false, reason: 'slack_unavailable' })
+      expect(thread).toMatchObject({ ok: false, reason: 'slack_unavailable' })
+    }
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(cases.length)
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(cases.length)
+  })
+
+  it('reason mapping: Slack error codes keep their names, a rate limit is rate_limited, anything else slack_unavailable', () => {
+    const platform = (error: string) =>
+      Object.assign(new Error(`An API error occurred: ${error}`), {
+        code: 'slack_webapi_platform_error',
+        data: { ok: false, error },
+      })
+    expect(slackContextReadFailureReason(platform('missing_scope'))).toBe('missing_scope')
+    expect(slackContextReadFailureReason(platform('not_in_channel'))).toBe('not_in_channel')
+    expect(slackContextReadFailureReason(platform('channel_not_found'))).toBe('channel_not_found')
+    expect(slackContextReadFailureReason(platform('ratelimited'))).toBe('rate_limited')
+    expect(slackContextReadFailureReason(platform('internal_error'))).toBe('slack_unavailable')
+    expect(
+      slackContextReadFailureReason(
+        Object.assign(new Error('rate limited'), { code: 'slack_webapi_rate_limited_error' })
+      )
+    ).toBe('rate_limited')
+    expect(
+      slackContextReadFailureReason(
+        Object.assign(new Error('timeout of 15000ms exceeded'), {
+          code: 'slack_webapi_request_error',
+        })
+      )
+    ).toBe('slack_unavailable')
+    expect(slackContextReadFailureReason(new SlackContextReadError('host_upgrading'))).toBe(
+      'host_upgrading'
+    )
+    expect(slackContextFailureReplyText('rate_limited')).toBe(
+      'I could not read this conversation (rate_limited). Mention me again.'
+    )
+  })
+
+  it('a page that fails after an earlier page succeeded fails the whole read (R16)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    readClient.conversations.replies
+      .mockResolvedValueOnce({
+        ok: true,
+        messages: [{ ts: ROOT_TS, user: MEMBER_IDS[0], text: 'root' }],
+        response_metadata: { next_cursor: 'page-2' },
+      })
+      .mockRejectedValueOnce(
+        Object.assign(new Error('An API error occurred: ratelimited'), {
+          code: 'slack_webapi_rate_limited_error',
+        })
+      )
+    const { contextSenders } = classifier()
+    const result = await readSlackContext(input(), {
+      readThread: adapter.readThread.bind(adapter),
+      contextSenders,
+    })
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(2)
+    expect(readClient.conversations.replies.mock.calls[1]![0]).toMatchObject({ cursor: 'page-2' })
+    expect(result).toMatchObject({ ok: false, reason: 'rate_limited' })
+    expect(contextSenders).not.toHaveBeenCalled()
+  })
+
+  it('over 1000 distinct senders makes no classification call (R19)', async () => {
+    const replies = Array.from({ length: 1000 }, (_, index) =>
+      msg(index + 1, `U0S${String(index).padStart(6, '0')}`)
+    )
+    const { contextSenders } = classifier()
+    const result = await readSlackContext(input(), {
+      readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
+      contextSenders,
+    })
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'sender_check_unavailable',
+      detail: 'distinct_senders_over_bound',
+    })
+    expect(contextSenders).not.toHaveBeenCalled()
+    // Witness: the same thread with one sender fewer is classified.
+    const fewer = await readSlackContext(input(), {
+      readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies.slice(1)]]),
+      contextSenders,
+    })
+    expect(fewer.ok).toBe(true)
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+  })
+})

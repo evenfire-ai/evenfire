@@ -1,6 +1,7 @@
 /**
  * Shared types for the channel reader.
  */
+import type { SlackChannelContextV1, SlackContextRawMessage } from './slackContextRead'
 
 /**
  * Telegram channel configuration.
@@ -315,6 +316,20 @@ export interface Message {
    */
   mentionedTargetBot?: boolean
   /**
+   * Slack hand-offs only: the hand-off's `threadTs` as Slack sent it, before
+   * `threadId` is derived; null when it had none. Decides the read kind of a
+   * Slack context read. channel-reader-local, never sent to mcp-host.
+   */
+  slackInboundThreadTs?: string | null
+  /**
+   * Slack hand-offs only: the hand-off message ts (`providerMessageTs`); for an
+   * edit, the original message's ts, while `messageId` is the edit identity.
+   * channel-reader-local, never sent to mcp-host.
+   */
+  slackMessageTs?: string
+  /** The Slack context read's body, sent to mcp-host as `channelContext`. */
+  channelContext?: SlackChannelContextV1
+  /**
    * Telegram only: the forum topic the message was sent in, which is its
    * `message_thread_id` when `is_topic_message` is true. Absent for every
    * other message, including replies that carry a reply-chain
@@ -510,6 +525,22 @@ export interface ChannelAdapter {
     descriptor: ProviderAttachmentDescriptorV1,
     options?: DownloadAttachmentOptions
   ): Promise<ChannelAttachmentDownloadResult>
+
+  /**
+   * Slack only: page `conversations.replies` of one thread to its end for a
+   * context read, handing every page to `onPage`. Rejects when a page fails.
+   */
+  readThread?(
+    channelId: string,
+    threadTs: string,
+    onPage: (messages: readonly SlackContextRawMessage[]) => void
+  ): Promise<void>
+
+  /**
+   * Slack only: page `conversations.history` until `maxMessages + 1` messages
+   * are held or no cursor is left, for a context read. Rejects when a page fails.
+   */
+  readHistory?(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]>
 
   /**
    * Whether the adapter can send: a synchronous read of its own connection
