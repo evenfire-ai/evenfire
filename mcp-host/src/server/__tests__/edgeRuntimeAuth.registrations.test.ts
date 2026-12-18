@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { HOST_EDGE_RPC_PROXY_ROUTE_SCOPES } from '@clerum/action-context-contracts'
+import { READER_ROUTES } from './readerRoutes'
 
 // Every runtimeEdgeGuard call made while the Host modules load and the server
 // registers its routes, with the middleware each call returned.
@@ -75,67 +76,8 @@ describe('runtime route registrations that admit caller rpc-proxy', () => {
   })
 })
 
-// What a reader caller (any caller other than rpc-proxy) can do on a route:
-// - 'decides': decide an approval-map entry. A reader caller must name a
-//   non-empty channel type other than rpc (handleApprovalRoute).
-// - 'reads-task': read a task's result or progress stream. The same refusal
-//   applies (runtimeCallerCanReadTask in main.ts).
-// - 'other': neither.
-type ReaderRouteKind = 'decides' | 'reads-task' | 'other'
-
-const READER_ROUTES: Record<string, { callers: string[]; kind: ReaderRouteKind }> = {
-  'POST /v1/runtime/messages': {
-    callers: ['rpc-proxy', 'channel-reader', 'workflow-approval-request-reader'],
-    kind: 'other',
-  },
-  'POST /v1/runtime/channel-attachments/ingest': { callers: ['channel-reader'], kind: 'other' },
-  'POST /v1/runtime/approvals/approve': {
-    callers: ['rpc-proxy', 'channel-reader'],
-    kind: 'decides',
-  },
-  'POST /v1/runtime/approvals/deny': { callers: ['rpc-proxy', 'channel-reader'], kind: 'decides' },
-  'POST /v1/runtime/provider-messages/authorize': {
-    callers: ['channel-reader', 'workflow-approval-request-reader'],
-    kind: 'other',
-  },
-  // A workflow approval is decided by control-api, not in the Host approval map.
-  'POST /v1/runtime/workflow-approvals/decide': {
-    callers: ['channel-reader', 'workflow-approval-request-reader'],
-    kind: 'other',
-  },
-  'POST /v1/runtime/workflow-approval-mediums/link-sessions/confirm': {
-    callers: ['channel-reader', 'workflow-approval-request-reader'],
-    kind: 'other',
-  },
-  'POST /v1/runtime/workflow-approvals/resolve': { callers: ['channel-reader'], kind: 'other' },
-  'POST /v1/runtime/workflow-results/latest': { callers: ['channel-reader'], kind: 'other' },
-  'POST /v1/runtime/workflow-approval-notifications/claim': {
-    callers: ['channel-reader'],
-    kind: 'other',
-  },
-  'POST /v1/runtime/workflow-approval-notifications/deliveries/:id/:action': {
-    callers: ['channel-reader'],
-    kind: 'other',
-  },
-  'POST /v1/runtime/workflow-approval-mediums/telegram/challenges/confirm-provider-event': {
-    callers: ['channel-reader'],
-    kind: 'other',
-  },
-  'GET /v1/runtime/tasks/:taskId/result': {
-    callers: ['rpc-proxy', 'channel-reader', 'workflow-approval-request-reader'],
-    kind: 'reads-task',
-  },
-  // Cron result routes do not read tasks.
-  'GET /v1/runtime/cron/results': { callers: ['channel-reader'], kind: 'other' },
-  'DELETE /v1/runtime/cron/results/:taskId': { callers: ['channel-reader'], kind: 'other' },
-  'GET /v1/runtime/tasks/:taskId/progress/stream': {
-    callers: ['rpc-proxy', 'channel-reader', 'workflow-approval-request-reader'],
-    kind: 'reads-task',
-  },
-}
-
 describe('runtime route registrations that admit a caller other than rpc-proxy', () => {
-  it('guard: every route whose guard admits a caller other than rpc-proxy is pinned and classified', async () => {
+  it('guard: every route whose guard admits a caller other than rpc-proxy is listed in READER_ROUTES with its callers', async () => {
     const { RPCServer } = await import('../../server')
     // Only the guards this server registers: an earlier test may have built another.
     const first = guardCalls.length
@@ -152,8 +94,9 @@ describe('runtime route registrations that admit a caller other than rpc-proxy',
       nonRpcProxyRoutes[keys[0]!] = call.callers
     }
 
-    // A new route that admits a reader caller fails here until it is pinned
-    // with its kind.
+    // A new route that admits a reader caller fails here until READER_ROUTES
+    // lists it with its callers and kind. main.readerChannel.test.ts sends
+    // each listed route a request and pins the kind to the route's answer.
     expect(nonRpcProxyRoutes).toEqual(
       Object.fromEntries(Object.entries(READER_ROUTES).map(([key, route]) => [key, route.callers]))
     )
