@@ -2746,34 +2746,6 @@ describe('EditCommunicationChannelPage combined save order', () => {
     await expectUnknownOutcome(server, variant, firstBody, `409 Conflict - ${CRD_OUTDATED_TEXT}`)
   })
 
-  it('case 18: the 503 Slack app check after a stored token, and after a failed one', async () => {
-    const server = await loadPage()
-    changeSetting()
-    replaceSlackToken()
-    server.faults.push({ request: 'PUT spec', error: slackAppCheckUnavailable() })
-    await save(server)
-    expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
-    expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT} Retry Save to apply the channel settings.`
-    )
-    expect(saveMessage()).toContain('This request saved nothing. Try again. Retry Save')
-
-    cleanup()
-    vi.clearAllMocks()
-    const failed = await loadPage()
-    changeSetting()
-    replaceSlackToken()
-    failed.faults.push(
-      { request: 'PUT key slack-bot-token', error: new Error('write failed') },
-      { request: 'PUT spec', error: slackAppCheckUnavailable() }
-    )
-    await save(failed)
-    expect(requests(failed, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
-    expect(saveMessage()).toBe(
-      `Some credential changes failed: Slack Bot User OAuth Token, and channel settings were not saved: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT} Retry Save to apply the remaining changes.`
-    )
-  })
-
   it('case 19: after a refused spec the stored key list is read again, and a failed read shows in the panel', async () => {
     const server = await loadPage(BASE_SPEC, ['slack-signing-secret', 'slack-bot-token'])
     selectProvider('Telegram')

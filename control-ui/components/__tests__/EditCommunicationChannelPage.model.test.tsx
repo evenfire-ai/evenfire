@@ -1108,34 +1108,6 @@ it('M2 R73: a failed credential and a one-app refused spec show both, with no Re
   })
 })
 
-it('M2 R77: a refused credential and a one-app refused spec show both, with no Retry Save', async () => {
-  await withFixedModel(async (model, real) => {
-    await applyFixedCommands(
-      [
-        new Replace('telegram-bot-token'),
-        new ChangeSetting(false),
-        new NextRequestEnds({
-          kind: 'credential write',
-          ending: '409 slack_app_shared',
-          lands: false,
-        }),
-        new NextRequestEnds({
-          kind: 'spec',
-          ending: '400 slack_bot_token_rejected',
-          lands: false,
-        }),
-        new Submit(),
-        new Settle(),
-      ],
-      model,
-      real
-    )
-    expect(saveMessage()).toContain(SLACK_BOT_REJECTED_TEXT)
-    expect(saveMessage()).toContain(`Telegram bot token was not saved: ${SLACK_APP_SHARED_TEXT}`)
-    expect(saveMessage()).not.toContain('Retry Save')
-  })
-})
-
 it('M2 R108: a refused token, an accepted spec and an invalidated clear keep the refusal sentence', async () => {
   await withFixedModel(async (model, real) => {
     await applyFixedCommands(

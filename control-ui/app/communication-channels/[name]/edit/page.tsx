@@ -125,11 +125,10 @@ function credentialChannelTypesOfSpec(
  * What one Save learned about its channel spec `PUT`.
  * - `accepted`: a 2xx answer.
  * - `refused`: an answer the route gives before it writes the channel: any 4xx
- *   other than `communication_channel_crd_outdated`, and the 503
- *   `slack_app_check_unavailable` of the Slack app check.
+ *   other than `communication_channel_crd_outdated`.
  * - `unknown`: no answer arrived (a timeout or a network error throws without
- *   a `status`), a 5xx other than that 503, or the 409
- *   `communication_channel_crd_outdated`, which the route sends after the write.
+ *   a `status`), a 5xx, or the 409 `communication_channel_crd_outdated`, which
+ *   the route sends after the write.
  * - `notSent`: the spec was not dirty.
  */
 type SpecOutcome = 'accepted' | 'refused' | 'unknown' | 'notSent'
@@ -145,7 +144,6 @@ function specPutFailureOutcome(error: unknown): 'refused' | 'unknown' {
   ) {
     return 'refused'
   }
-  if (answer.status === 503 && answer.code === 'slack_app_check_unavailable') return 'refused'
   return 'unknown'
 }
 
