@@ -1,7 +1,13 @@
 import {
+  GFS_RESOURCE_DEEP_LINK_HOST,
   SANDBOX_UI_DEEP_LINK_HOST,
   SANDBOX_UI_DEEP_LINK_PROTOCOL,
+  buildDesktopEnvironmentDeepLink,
+  buildGfsResourceDeepLink,
   buildSandboxUiDeepLink,
+  normalizeGfsResourceUri,
+  parseDesktopLoginLink,
+  parseGfsResourceDeepLink,
 } from '@clerum/desktop-app-links'
 import type { DesktopEnvironmentResponse } from '@/app/types/api'
 
@@ -15,11 +21,10 @@ export function buildDesktopEnvironmentLink(
   environment: DesktopEnvironmentResponse | null | undefined
 ): string | null {
   if (!isDesktopEnvironmentHandoffEnabled() || !environment?.externalRestApiBaseUrl) return null
-  const params = new URLSearchParams({
+  return buildDesktopEnvironmentDeepLink({
     externalRestApiBaseUrl: environment.externalRestApiBaseUrl,
     tenantName: environment.appName || 'Evenfire',
   })
-  return `evenfire://desktop-environment?${params.toString()}`
 }
 
 export function navigateToDesktopApp(
@@ -37,6 +42,16 @@ export function buildEvenfireDesktopAppLink(parts: {
 }): string | null {
   try {
     return buildSandboxUiDeepLink(parts)
+  } catch {
+    return null
+  }
+}
+
+export function buildEvenfireDesktopGfsResourceLink(uri: string): string | null {
+  const canonicalUri = normalizeGfsResourceUri(uri)
+  if (!canonicalUri) return null
+  try {
+    return buildGfsResourceDeepLink(canonicalUri)
   } catch {
     return null
   }
@@ -74,20 +89,117 @@ export function buildEvenfireDesktopAppRedirectDocument(
   const parsed = new URL(deepLink)
   if (
     parsed.protocol !== SANDBOX_UI_DEEP_LINK_PROTOCOL ||
-    parsed.hostname !== SANDBOX_UI_DEEP_LINK_HOST
+    parsed.hostname !== SANDBOX_UI_DEEP_LINK_HOST ||
+    parsed.port ||
+    parsed.username ||
+    parsed.password
   ) {
     throw new Error('Cannot redirect to an invalid desktop app link')
   }
 
-  const nonce = normalizeScriptNonce(scriptNonce)
+  return buildDesktopHandoffDocument(deepLink, scriptNonce, {
+    title: 'Open app in Evenfire',
+    description:
+      'Evenfire should open this app automatically. Use the button if your browser asks for confirmation.',
+  })
+}
+
+export function buildEvenfireDesktopGfsResourceRedirectDocument(
+  uri: string,
+  scriptNonce: string
+): string {
+  const deepLink = buildEvenfireDesktopGfsResourceLink(uri)
+  if (!deepLink || !parseGfsResourceDeepLink(deepLink)) {
+    throw new Error('Cannot redirect to an invalid EvenDrive resource link')
+  }
+  return buildDesktopHandoffDocument(deepLink, scriptNonce, {
+    title: 'Open resource in Evenfire',
+    description:
+      'Evenfire should open this EvenDrive resource automatically. Use the button if your browser asks for confirmation.',
+  })
+}
+
+function buildDesktopHandoffDocument(
+  deepLink: string,
+  scriptNonce: string,
+  copy: { title: string; description: string }
+): string {
+  const parsed = new URL(deepLink)
+  const isValidAppLink =
+    parsed.protocol === SANDBOX_UI_DEEP_LINK_PROTOCOL &&
+    parsed.hostname === SANDBOX_UI_DEEP_LINK_HOST &&
+    !parsed.port &&
+    !parsed.username &&
+    !parsed.password
+  const isValidResourceLink =
+    parsed.protocol === SANDBOX_UI_DEEP_LINK_PROTOCOL &&
+    parsed.hostname === GFS_RESOURCE_DEEP_LINK_HOST &&
+    Boolean(parseGfsResourceDeepLink(deepLink))
+  if (!isValidAppLink && !isValidResourceLink) {
+    throw new Error('Cannot redirect to an invalid desktop app link')
+  }
+
   const escapedLink = escapeHtml(deepLink)
-  const scriptLink = JSON.stringify(deepLink).replaceAll('<', '\\u003c')
+  return buildDesktopHandoffShell(
+    scriptNonce,
+    copy,
+    `      <a class="open-button" href="${escapedLink}">Open in Evenfire</a>
+      <p class="body-copy">
+        If nothing happens, install or update to the latest Evenfire Desktop, then try again.
+      </p>`,
+    `window.location.replace(${scriptString(deepLink)})`
+  )
+}
+
+/**
+ * The page that hands a Desktop sign-in result to Evenfire Desktop. It fires `link` once on load,
+ * and its button fires it again by script, for a browser that asked first. A code link carries a
+ * one-time sign-in code, so the link is written once, inside the nonce script, and never as an
+ * anchor or as text. Throws unless the package parses `link` as a Desktop sign-in link.
+ */
+export function buildDesktopLoginHandoffDocument(
+  link: string,
+  scriptNonce: string,
+  copy: Readonly<{ title: string; message: string }>
+): string {
+  if (!parseDesktopLoginLink(link)) {
+    throw new Error('Cannot hand off an invalid Desktop sign-in link')
+  }
+  return buildDesktopHandoffShell(
+    scriptNonce,
+    { title: copy.title, description: copy.message },
+    '      <button type="button" id="open-evenfire-desktop" class="open-button">' +
+      'Open Evenfire Desktop</button>',
+    `const link = ${scriptString(link)}; ` +
+      "document.getElementById('open-evenfire-desktop')" +
+      ".addEventListener('click', () => { window.location.href = link }); " +
+      'window.location.replace(link)'
+  )
+}
+
+/** A string as a script literal that cannot close its `<script>` element. */
+function scriptString(value: string): string {
+  return JSON.stringify(value).replaceAll('<', '\\u003c')
+}
+
+/**
+ * The page every Desktop handoff document shares: the nonce style block, a card with the title
+ * and description, the caller's actions and one nonce script. `actionsHtml` and `script` go in
+ * as given, so the caller escapes every value it puts in them.
+ */
+function buildDesktopHandoffShell(
+  scriptNonce: string,
+  copy: Readonly<{ title: string; description: string }>,
+  actionsHtml: string,
+  script: string
+): string {
+  const nonce = normalizeScriptNonce(scriptNonce)
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Open app in Evenfire</title>
+  <title>${escapeHtml(copy.title)}</title>
   <style nonce="${nonce}">
     :root {
       color-scheme: dark;
@@ -177,19 +289,13 @@ export function buildEvenfireDesktopAppRedirectDocument(
     <section class="page-card">
       <div class="stack-tight">
         <p class="eyebrow">Evenfire Desktop</p>
-        <h1>Open app in Evenfire</h1>
-        <p class="body-copy">
-          Evenfire should open this app automatically. Use the button if your browser asks for
-          confirmation.
-        </p>
+        <h1>${escapeHtml(copy.title)}</h1>
+        <p class="body-copy">${escapeHtml(copy.description)}</p>
       </div>
-      <a class="open-button" href="${escapedLink}">Open in Evenfire</a>
-      <p class="body-copy">
-        If nothing happens, install or update to the latest Evenfire Desktop, then try again.
-      </p>
+${actionsHtml}
     </section>
   </main>
-  <script nonce="${nonce}">window.location.replace(${scriptLink})</script>
+  <script nonce="${nonce}">${script}</script>
 </body>
 </html>`
 }

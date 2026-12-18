@@ -1941,6 +1941,17 @@ describe('extractInputPreview', () => {
   it('returns undefined for unknown native tools', () => {
     expect(extractInputPreview('unknown_tool', { data: 42 })).toBeUndefined()
   })
+
+  it.each([
+    ['null', null],
+    ['an array', ['git status']],
+    ['a string', 'git status'],
+  ])('returns undefined, without throwing, when the arguments are %s', (_label, args) => {
+    // Each preview shape: a keyed native tool, a memory tool, an MCP tool.
+    for (const name of ['shell_exec', 'memory_write', 'mongodb__find']) {
+      expect(extractInputPreview(name, args), name).toBeUndefined()
+    }
+  })
 })
 
 // ─── buildOutputPreview Tests ─────────────────────────────

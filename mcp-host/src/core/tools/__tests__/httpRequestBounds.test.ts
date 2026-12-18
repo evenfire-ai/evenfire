@@ -33,4 +33,17 @@ describe('http_request transport bounds (finding 3)', () => {
     expect(opts.maxBytes as number).toBeGreaterThan(50000) // above the display-truncation threshold
     expect(opts.timeoutMs).toBe(30000)
   })
+
+  it('aborts the signal passed to requestPinned when context.signal aborts', async () => {
+    requestPinnedSpy.mockClear()
+    const controller = new AbortController()
+    const tool = new HttpRequestTool(['example.com'])
+    await tool.execute({ url: 'https://example.com/' }, { signal: controller.signal } as never)
+
+    expect(requestPinnedSpy).toHaveBeenCalledTimes(1)
+    const opts = requestPinnedSpy.mock.calls[0][0] as { signal: AbortSignal }
+    expect(opts.signal.aborted).toBe(false)
+    controller.abort()
+    expect(opts.signal.aborted).toBe(true)
+  })
 })

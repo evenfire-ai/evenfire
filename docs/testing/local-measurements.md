@@ -31,11 +31,23 @@ relax the normal T2 intake or certify runtime evidence. Start benchmarks
 through this gate; calling one directly skips the base check.
 
 `make test-service-matrix` compares the expanded `TEST_SERVICES` list with the
-literal service matrix of the `test` job in `.github/workflows/ci-public.yml`
-(`strategy.matrix.service`). It rejects omissions, extra entries, duplicates
-and unsupported matrix shapes, and runs before `make test-unit-all` executes
-packages. Each package keeps its `npm test` semantics; real PostgreSQL tests
-remain opt-in and are not T1 evidence in this unit lane.
+services that `.github/workflows/ci-public.yml` tests. These are the literal
+service matrix of the `test` job (`strategy.matrix.service`) plus each service
+covered by a gate job and a shard job instead (`desktop-app`, `mcp-host` and
+`control-api`). Those jobs are found by their names:
+`Build / test / typecheck (<svc>)` and
+`Test shard (<svc> ${{ matrix.shard }}/${{ strategy.job-total }})`.
+
+The check rejects:
+
+- omissions, extra entries and duplicates;
+- unsupported matrix shapes;
+- a gate job without its shard job, or a shard job without its gate;
+- a sharded service that is still in the matrix.
+
+It runs before `make test-unit-all` executes packages. Each package keeps its
+`npm test` semantics; real PostgreSQL tests remain opt-in and are not T1
+evidence in this unit lane.
 
 ## AutoResearch hard-gate entrypoints
 
@@ -57,8 +69,8 @@ refs. They do not fetch, push, create commits, change Minikube/Kubernetes
 state, or publish AutoResearch session files; the ignored `autoresearch.*`
 files remain local unless deliberately copied elsewhere.
 
-CI runs these contract checks in the `shell-syntax` job; locally (no cluster
-required):
+CI runs these contract checks in the `Shell script syntax` part jobs; locally
+(no cluster required):
 
 ```bash
 node scripts/tests/run-node-test-files.mjs scripts/tests/test-test-services.cjs scripts/tests/test-measurement-base.cjs

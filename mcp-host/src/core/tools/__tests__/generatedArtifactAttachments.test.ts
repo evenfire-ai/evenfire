@@ -829,6 +829,39 @@ describe('generated internal artifact attachments', () => {
         'probe-redaction-value'
       )
     })
+
+    it('attaches markdown that holds a secret with a line break only escaped, redacted', async () => {
+      const secret = 'fixture-probe\nvalue-7781'
+      const content = JSON.stringify({ key: secret })
+      expect(content).not.toContain(secret)
+      const md = toolWith('clerum__generate_markdown', [secret])
+      const result = await md.execute({ filename: 'escaped.md', content })
+      expect(result.attachments).toHaveLength(1)
+      const [attachment] = result.attachments!
+      expect(decoded(attachment!).toString('utf8').trim()).toBe('{"key":"[REDACTED:PROBE_0]"}')
+      expect(attachment!.redactionState).toBe('applied')
+    })
+
+    it.each([
+      ['a line break', 'fixture-probe\nvalue-7781'],
+      ['a quote and a backslash', 'fixture"pro\\be-7781'],
+    ])(
+      'attaches markdown that holds a secret with %s plain and escaped, without either',
+      async (_label, secret) => {
+        const escaped = JSON.stringify({ key: secret })
+        const md = toolWith('clerum__generate_markdown', [secret])
+        const result = await md.execute({
+          filename: 'both.md',
+          content: `${escaped}\n\n${secret}`,
+        })
+        expect(result.attachments).toHaveLength(1)
+        const [attachment] = result.attachments!
+        expect(decoded(attachment!).toString('utf8').trim()).toBe(
+          '{"key":"[REDACTED:PROBE_0]"}\n\n[REDACTED:PROBE_0]'
+        )
+        expect(attachment!.redactionState).toBe('applied')
+      }
+    )
   })
 
   it.skipIf(process.getuid?.() === 0)(

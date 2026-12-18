@@ -33,6 +33,44 @@ assert_contains() {
   fi
 }
 
+# assert_in_order <target> <needle>... : each needle appears in `make -n`
+# output, and after the previous one.
+assert_in_order() {
+  local target="$1" out rest needle prev=""
+  shift
+  out="$(make -n MAKE=: "$target" 2>&1 || true)"
+  rest="$out"
+  for needle in "$@"; do
+    if [[ "$rest" != *"$needle"* ]]; then
+      echo "FAIL: make -n $target lacks '$needle'${prev:+ after '$prev'}"
+      echo "---"
+      echo "$out"
+      echo "---"
+      FAIL=1
+      return
+    fi
+    rest="${rest#*"$needle"}"
+    prev="$needle"
+  done
+  echo "PASS: make -n $target runs in order: $*"
+}
+
+assert_electron_materialized_before_lock() {
+  local target="$1"
+  local out before_lock
+  out="$(make -n "$target" 2>&1 || true)"
+  before_lock="${out%%with-t2-mutation-lock.sh*}"
+  if [[ "$out" == *"with-t2-mutation-lock.sh"* && "$before_lock" == *"npm --prefix desktop-app run verify:electron"* ]]; then
+    echo "PASS: make -n $target materializes Electron before the mutation lock"
+  else
+    echo "FAIL: make -n $target does not materialize Electron before the mutation lock"
+    echo "---"
+    echo "$out"
+    echo "---"
+    FAIL=1
+  fi
+}
+
 assert_file_contains() {
   local path="$1" needle="$2"
   if grep -Fq -- "$needle" "$REPO_ROOT/$path"; then
@@ -141,9 +179,19 @@ assert_deploy_runs_expected_fake_commands() {
 
   [ "$(<"$lock_log")" = 'lock-check' ] || problem+="unexpected lock sequence; "
   calls="$(<"$mutation_log")"
-  printf -v expected_calls \
-    'build --only=%s\nkubectl --context=clerum-test -n %s rollout restart deployment/%s\nkubectl --context=clerum-test -n %s rollout status deployment/%s --timeout=180s' \
-    "$selector" "$namespace" "$deployment" "$namespace" "$deployment"
+  if [[ "$selector" == "rpc-proxy" ]]; then
+    printf -v expected_calls \
+      'build --only=%s\nedge-rollout restart-targets --context clerum-test --restart-proxy' \
+      "$selector"
+  elif [[ "$selector" == "mcp-host" ]]; then
+    printf -v expected_calls \
+      'build --only=%s\nedge-rollout restart-targets --context clerum-test --restart-host %s' \
+      "$selector" "$deployment"
+  else
+    printf -v expected_calls \
+      'build --only=%s\nkubectl --context=clerum-test -n %s rollout restart deployment/%s\nkubectl --context=clerum-test -n %s rollout status deployment/%s --timeout=180s' \
+      "$selector" "$namespace" "$deployment" "$namespace" "$deployment"
+  fi
   [ "$calls" = "$expected_calls" ] || problem+="unexpected mutation sequence; "
 
   if [ -z "$problem" ]; then
@@ -175,6 +223,11 @@ STUB
 #!/usr/bin/env bash
 set -eu
 printf 'build %s\n' "$*" >> "${FAKE_MUTATION_LOG:?}"
+STUB
+  cat > "$stub_root/scripts/minikube/rollout-rpc-proxy-edge-protocol.sh" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+printf 'edge-rollout %s\n' "$*" >> "${FAKE_MUTATION_LOG:?}"
 STUB
   cat > "$stub_root/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
@@ -258,6 +311,43 @@ assert_contains minikube-start 'open -a "Docker Desktop"'
 assert_not_contains minikube-start "docker info"
 assert_contains minikube-deploy-all "with-t2-mutation-lock.sh"
 assert_contains minikube-deploy-all-body "minikube-sync-auth-key"
+assert_contains minikube-deploy-all-body "assert-rpc-proxy-edge-apply-safe.rb"
+assert_contains minikube-deploy-all-body "scripts/minikube/sync-external-rest-api-cors-origin.sh"
+assert_contains minikube-sync-external-rest-api-cors-origin "scripts/minikube/sync-external-rest-api-cors-origin.sh"
+assert_not_contains minikube-sync-external-rest-api-cors-origin "--write-era-only"
+assert_not_contains minikube-sync-external-rest-api-cors-origin "--verify-cluster-origin"
+# The Profile UI origin rides in the render: the generated patch is written for
+# this profile before image-mode.sh copies deploy/, checked on the copy right
+# before the apply, external-rest-api (reset to the overlay literal by that
+# apply) is rewritten immediately after it, and the read-only verification runs
+# last, after GFS, so it can never skip the DSN reconciliation.
+assert_in_order minikube-deploy-all-body \
+  "render-profile-ui-origin-patch.sh ensure" \
+  "--overlay-dir deploy/overlays/minikube" \
+  "image-mode.sh --render-dir" \
+  "render-profile-ui-origin-patch.sh check" \
+  '--overlay-dir "$render_dir/../minikube"' \
+  "apply -f" \
+  "sync-external-rest-api-cors-origin.sh --context=clerum-test --write-era-only" \
+  "apply-inter-service-tokens.sh" \
+  "reconcile-gfs-deploy-credentials.sh" \
+  "skipping post-overlay GFS credential reconciliation" \
+  "sync-external-rest-api-cors-origin.sh --context=clerum-test" \
+  "--verify-cluster-origin --overlay-dir deploy/overlays/minikube"
+# The worktree branch renders the overlay, which needs the generated origin
+# patch for this profile; write it first instead of failing on a missing file
+# until the next deploy.
+assert_in_order minikube-verify-networkpolicies \
+  "Using worktree overlay: deploy" \
+  "render-profile-ui-origin-patch.sh ensure" \
+  "--context clerum-test --overlay-dir deploy/overlays/minikube" \
+  "deploy/scripts/verify-networkpolicies.sh --overlay minikube"
+# The DB reset resolves the origin before it deletes anything.
+assert_in_order minikube-db-reset-body \
+  "render-profile-ui-origin-patch.sh ensure" \
+  "--overlay-dir deploy/overlays/minikube" \
+  "reset-control-db-storage.sh" \
+  "apply -k deploy/overlays/minikube"
 assert_contains minikube-build-images "with-t2-mutation-lock.sh"
 assert_contains minikube-build-images-body "require-t2-mutation-lock.sh"
 assert_contains minikube-build-custom-coordinator-fixture "with-t2-mutation-lock.sh"
@@ -272,10 +362,12 @@ assert_contains minikube-deploy-service "unsupported SVC selector"
 assert_contains minikube-deploy-service-body "unsupported SVC selector"
 assert_contains minikube-deploy-service "effective DEPLOYMENT could not be resolved from SVC"
 assert_contains minikube-deploy-service-body "effective DEPLOYMENT could not be resolved from SVC"
+assert_contains minikube-deploy-service-body "rollout-rpc-proxy-edge-protocol.sh restart-targets"
 assert_contains minikube-restart-deploy "with-t2-mutation-lock.sh"
 assert_contains minikube-restart-deploy-body "require-t2-mutation-lock.sh"
 assert_contains minikube-restart-deploy "unsupported SVC selector"
 assert_contains minikube-restart-deploy-body "unsupported SVC selector"
+assert_contains minikube-restart-deploy-body "rollout-rpc-proxy-edge-protocol.sh restart-targets"
 assert_contains minikube-sync-auth-key "with-t2-mutation-lock.sh"
 assert_contains minikube-sync-auth-key-body "--context=clerum-test"
 assert_contains minikube-sync-auth-key-body "scripts/minikube/sync-auth-key.sh"
@@ -283,6 +375,11 @@ assert_succeeds_dry minikube-sync-codex-subscription-url
 assert_contains minikube-sync-codex-subscription-url "scripts/minikube/sync-codex-subscription-control-ui-url.sh"
 assert_contains minikube-verify-networkpolicies "verify-networkpolicies.sh --overlay minikube"
 assert_contains minikube-sync-auth-key-if-present "rpc-proxy-secrets"
+assert_electron_materialized_before_lock minikube-run-image-capabilities
+assert_electron_materialized_before_lock minikube-run-document-upload
+assert_electron_materialized_before_lock minikube-run-attachment-gfs-save
+assert_electron_materialized_before_lock minikube-prepare-codex-approved-tools
+assert_electron_materialized_before_lock minikube-run-codex-approved-tools
 assert_file_contains Makefile "T2_MUTATION_LOCK_WRAPPED"
 # Literal Make syntax, not shell expansion.
 # shellcheck disable=SC2016

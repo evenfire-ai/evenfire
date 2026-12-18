@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ControlApiError,
+  ControlApiNonJsonResponseError,
+  ControlApiTransportError,
   controlApiBinaryRequestWithStatus,
   controlApiRequest,
   controlApiRequestWithStatus,
   controlApiStreamRequest,
+  isControlApiServiceCredentialRejection,
 } from '../src/controlApiClient.js'
 import { withExternalRequestContext } from '../src/requestContext.js'
 
@@ -38,6 +41,18 @@ async function captureError(work: () => Promise<unknown>): Promise<ControlApiErr
   throw new Error('expected control-api request to reject')
 }
 
+async function captureTransportError(
+  work: () => Promise<unknown>
+): Promise<ControlApiTransportError> {
+  try {
+    await work()
+  } catch (error) {
+    expect(error).toBeInstanceOf(ControlApiTransportError)
+    return error as ControlApiTransportError
+  }
+  throw new Error('expected control-api transport request to reject')
+}
+
 describe('controlApiClient error headers', () => {
   afterEach(() => vi.unstubAllGlobals())
 
@@ -58,6 +73,137 @@ describe('controlApiClient error headers', () => {
     expect(error.headers).not.toHaveProperty('set-cookie')
     expect(error.headers).not.toHaveProperty('server')
     expect(error.headers).not.toHaveProperty('x-internal-debug')
+  })
+})
+
+describe("controlApiClient: control-api's service-credential refusal header", () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  const REFUSAL_HEADER = 'x-internal-service-auth-refusal'
+
+  /** control-api's bare 401 body with the gate's refusal header, at `status` and `value`. */
+  function answersWithRefusalHeader(status: number, value: string) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status,
+          headers: { 'content-type': 'application/json', [REFUSAL_HEADER]: value },
+        })
+      )
+    )
+  }
+
+  const request = () =>
+    controlApiRequest('POST', '/external/invitations/desktop-authorization', { body: {} })
+
+  it('keeps it on a 401 with its one value, and reads that 401 as a credential refusal', async () => {
+    answersWithRefusalHeader(401, 'service_credential_rejected')
+
+    const error = await captureError(request)
+
+    expect(error.status).toBe(401)
+    expect(error.headers).toEqual({ [REFUSAL_HEADER]: 'service_credential_rejected' })
+    expect(isControlApiServiceCredentialRejection(error)).toBe(true)
+  })
+
+  it.each([
+    ['a 403', 403, 'service_credential_rejected'],
+    ['a 503', 503, 'service_credential_rejected'],
+    ['a 401 with another value', 401, 'session_rejected'],
+    ['a 401 with the value in another case', 401, 'Service_Credential_Rejected'],
+  ])('drops it on %s', async (_label, status, value) => {
+    answersWithRefusalHeader(status, value)
+
+    const error = await captureError(request)
+
+    expect(error.status).toBe(status)
+    expect(error.headers).not.toHaveProperty(REFUSAL_HEADER)
+    expect(isControlApiServiceCredentialRejection(error)).toBe(false)
+  })
+})
+
+describe('ControlApiError.code', () => {
+  it.each([
+    [{ error: 'invalid_password' }, 'invalid_password'],
+    [null, null],
+    [undefined, null],
+    [{ error: 400 }, null],
+    [{ message: 'invalid_password' }, null],
+    [['invalid_password'], null],
+  ])('exposes only a string structured error code from %j', (body, code) => {
+    expect(new ControlApiError('private', 400, body).code).toBe(code)
+  })
+})
+
+describe('controlApiClient transport classification', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('classifies rejected GET dispatch as a read without exposing the transport error', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('private URL and token')))
+
+    const error = await captureTransportError(() =>
+      controlApiRequestWithStatus('GET', '/external/invitations/token/proof')
+    )
+
+    expect(error.operation).toBe('read')
+    expect(error.phase).toBe('dispatch')
+    expect(error.message).not.toContain('private URL')
+    expect(error.message).not.toContain('token')
+  })
+
+  it('classifies a rejected mutation response read without exposing its body error', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        text: vi.fn().mockRejectedValue(new Error('private proof body')),
+      })
+    )
+
+    const error = await captureTransportError(() =>
+      controlApiRequestWithStatus('POST', '/external/invitations/password-token', {
+        body: { token: 'synthetic-proof' },
+      })
+    )
+
+    expect(error.operation).toBe('mutation')
+    expect(error.phase).toBe('response')
+    expect(error.message).not.toContain('private proof')
+  })
+})
+
+describe('controlApiClient non-JSON bodies', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  // Callers that give a meaning to a status (the GFS watch among them) tell a
+  // body control-api never wrote apart by this class, so it must not be the
+  // plain error with the upstream status, whatever that status is.
+  it.each([
+    ['a 4xx HTML page', 413, 'text/html', '<html>Too Large</html>'],
+    ['a 5xx HTML page', 503, 'text/html', '<html>Unavailable</html>'],
+    ['a 2xx text body', 200, 'text/plain', 'ok'],
+  ])('answers %s with the synthetic 502', async (_name, status, contentType, body) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(body, {
+          status,
+          headers: { 'content-type': contentType, 'x-request-id': 'req-1' },
+        })
+      )
+    )
+
+    const error = await captureError(() =>
+      controlApiRequestWithStatus('PUT', '/external/gfs/watch', { body: {} })
+    )
+
+    expect(error).toBeInstanceOf(ControlApiNonJsonResponseError)
+    expect(error.status).toBe(502)
+    expect((error as ControlApiNonJsonResponseError).upstreamStatus).toBe(status)
+    expect(error.body).toEqual({ error: 'Upstream returned non-JSON body', status })
+    expect(error.headers).toEqual({ 'x-request-id': 'req-1' })
   })
 })
 

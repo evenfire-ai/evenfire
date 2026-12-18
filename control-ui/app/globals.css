@@ -351,6 +351,154 @@ body.cu-body {
   gap: var(--cu-space-3);
 }
 
+.cu-connector-credentials-status {
+  display: grid;
+  gap: var(--cu-space-3);
+  width: 100%;
+}
+
+.cu-connector-credentials-status:empty {
+  display: none;
+}
+
+.cu-existing-secret-control {
+  --cu-existing-secret-control-height: 2.85rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--cu-space-2);
+}
+
+.cu-existing-secret-control > .cu-field {
+  flex: 1 1 40%;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.cu-existing-secret-control > .cu-btn {
+  flex: 0 0 auto;
+  min-height: var(--cu-existing-secret-control-height);
+}
+
+.cu-existing-secret-control > .cu-btn--icon {
+  width: var(--cu-existing-secret-control-height);
+}
+
+.cu-existing-secret-control .cu-selection-dropdown__button {
+  min-height: var(--cu-existing-secret-control-height);
+}
+
+.cu-secret-assignment-form {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}
+
+.cu-assigned-secret-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--cu-space-4);
+  width: 100%;
+}
+
+.cu-assigned-secret-field {
+  display: grid;
+  gap: var(--cu-space-2);
+  min-width: 0;
+  flex: 1 1 50%;
+}
+
+.cu-assigned-secret-field__label {
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-xs);
+  font-weight: var(--cu-font-weight-semibold);
+  text-transform: uppercase;
+}
+
+.cu-assigned-secret-field__value {
+  display: flex;
+  align-items: center;
+  min-height: calc(var(--cu-space-7) + var(--cu-space-3));
+  padding: var(--cu-space-2) var(--cu-space-3);
+  border: 1px solid var(--cu-border-subtle);
+  border-radius: var(--cu-radius-sm);
+  background: var(--cu-bg-elevated);
+  color: var(--cu-text);
+  font-size: var(--cu-font-size-lg);
+  overflow-wrap: anywhere;
+}
+
+.cu-assigned-secret-row > .cu-btn {
+  margin-left: auto;
+}
+
+.cu-secret-keys {
+  min-width: 0;
+  display: grid;
+  gap: var(--cu-space-3);
+  padding: var(--cu-space-4);
+  border: 1px solid var(--cu-border);
+  border-radius: var(--cu-radius-sm);
+  background: var(--cu-bg-elevated);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cu-secret-keys .cu-table-panel__head {
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+
+.cu-secret-keys > .cu-table-wrap {
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.cu-credential-key-table {
+  table-layout: fixed;
+  min-width: 0;
+}
+
+.cu-body .cu-credential-key-table thead th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.cu-credential-key-table .cu-table__cell-actions {
+  width: calc(var(--cu-space-7) * 3);
+  min-width: 0;
+  max-width: none;
+  text-align: right;
+}
+
+.cu-credential-key-table td:not(:last-child) {
+  overflow-wrap: anywhere;
+}
+
+.cu-credential-key-table td code + code {
+  margin-left: var(--cu-space-2);
+}
+
+.cu-secret-keys__note {
+  margin: 0;
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-sm);
+}
+
+.cu-connector-edit-form .cu-form-section {
+  min-width: 0;
+  align-content: start;
+  justify-items: start;
+}
+
+.cu-connector-edit-form .cu-form-section > .cu-form-section__header,
+.cu-connector-edit-form .cu-form-section > .cu-table-wrap {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
 .cu-form-grid {
   display: grid;
   gap: var(--cu-space-3);
@@ -2074,6 +2222,7 @@ textarea.cu-input {
   container-type: inline-size;
 }
 
+/* Name, description, authentication, managed, enabled, status, actions. */
 .cu-connectors-table {
   min-width: 62rem;
   table-layout: fixed;
@@ -2092,21 +2241,23 @@ textarea.cu-input {
 
 .cu-connectors-table th:nth-child(3),
 .cu-connectors-table td:nth-child(3) {
-  width: 6rem;
+  width: 10rem;
 }
 
 .cu-connectors-table th:nth-child(4),
-.cu-connectors-table td:nth-child(4) {
-  width: 6rem;
-}
-
+.cu-connectors-table td:nth-child(4),
 .cu-connectors-table th:nth-child(5),
 .cu-connectors-table td:nth-child(5) {
-  width: 7rem;
+  width: 6rem;
 }
 
 .cu-connectors-table th:nth-child(6),
 .cu-connectors-table td:nth-child(6) {
+  width: 7rem;
+}
+
+.cu-connectors-table th:nth-child(7),
+.cu-connectors-table td:nth-child(7) {
   width: 3.5rem;
   text-align: right;
 }
@@ -4763,33 +4914,57 @@ td.cu-registry-description {
   margin-top: var(--cu-space-1);
 }
 
-/* Catalog-attention banner (stale-but-referenced models) on /llm-models. */
+/* Remote wizard: the exact scopes an Entra install asks the operator to confirm. */
+.cu-unverified-scopes {
+  margin: var(--cu-space-1) 0;
+  padding-left: var(--cu-space-4);
+  font-family: var(--cu-font-mono);
+  overflow-wrap: anywhere;
+}
+
+/* Sections of the catalog-attention review dialog on /llm-models. */
 .cu-model-attention__lede {
   margin: 0 0 var(--cu-space-2);
 }
 
-.cu-model-attention__list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+.cu-model-attention__group + .cu-model-attention__group {
+  margin-top: var(--cu-space-4);
+}
+
+.cu-model-attention__actions {
   display: flex;
-  flex-direction: column;
-  gap: var(--cu-space-3);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--cu-space-2);
 }
 
-.cu-model-attention__head {
+.cu-model-attention__error {
+  margin: var(--cu-space-1) 0 0;
+  color: var(--cu-danger);
+  font-size: var(--cu-font-size-xs);
+  text-align: right;
+}
+
+.cu-model-attention__reviewed summary:focus-visible {
+  outline: 2px solid rgba(var(--cu-focus-rgb), 0.8);
+  outline-offset: 2px;
+  border-radius: var(--cu-radius-xs);
+}
+
+.cu-model-attention__reviewed > .cu-model-attention__lede {
+  margin-top: var(--cu-space-2);
+}
+
+/* Catalog row the sync turned off for having no consumers. */
+.cu-llm-model-row__auto-off {
   display: block;
-}
-
-.cu-model-attention__name {
-  font-weight: 600;
-}
-
-.cu-model-attention__meta {
+  margin-top: var(--cu-space-05);
   color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-xs);
 }
 
-/* Shared Host/grant reference list (attention banner + 409 impact confirm). */
+/* Shared Host/grant reference list (attention dialog + 409 impact confirm). */
 .cu-model-refs {
   display: flex;
   flex-direction: column;
@@ -4862,6 +5037,11 @@ td.cu-registry-description {
 .cu-toast--error {
   color: var(--cu-danger);
   border-color: rgba(var(--cu-danger-rgb), 0.42);
+}
+
+.cu-toast--warning {
+  color: var(--cu-warning);
+  border-color: rgba(var(--cu-warning-rgb), 0.42);
 }
 
 .cu-toast__text {
@@ -5389,31 +5569,329 @@ td.cu-registry-description {
   margin-top: var(--cu-space-4);
 }
 
-.cu-agent-detail-scroll:has(> .cu-host-approval-section) {
-  overflow: hidden;
+/* The Approvals tab (HostApprovalsTab): the read views of the approval
+   settings above the per-tool section. The whole tab scrolls in the agent
+   page's scroll area. */
+.cu-host-approvals-tab {
+  display: grid;
+  gap: var(--cu-space-5);
+}
+
+.cu-host-approvals-tab > .cu-banner {
+  margin-bottom: 0;
+}
+
+.cu-host-approvals-tab__error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cu-space-2) var(--cu-space-3);
+}
+
+/* Retry while a load runs: disabled with aria-disabled, so it keeps the focus. */
+.cu-host-approvals-tab__error .cu-btn[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cu-host-approvals-tab__banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cu-space-2);
+}
+
+.cu-host-approvals-tab__banner > svg {
+  flex: none;
+  margin-top: var(--cu-space-0);
+}
+
+.cu-host-approvals-tab__skeleton {
+  display: grid;
+  gap: var(--cu-space-3);
+}
+
+.cu-host-approvals-tab__group {
+  display: grid;
+  gap: var(--cu-space-2);
+}
+
+.cu-host-approvals-tab__title {
+  margin: 0;
+  font-size: var(--cu-font-size-xl);
+  font-weight: var(--cu-font-weight-semibold);
+  line-height: var(--cu-line-height-tight);
+}
+
+/* The Approval modes heading takes the focus after a Retry that loads, so keyboard users
+   are not dropped to the page body. */
+.cu-host-approvals-tab__title:focus-visible {
+  outline: 2px solid var(--cu-focus);
+  outline-offset: 2px;
+}
+
+.cu-host-approvals-tab__rows {
+  display: grid;
+  margin: 0;
+}
+
+.cu-host-approvals-tab__row {
+  display: grid;
+  grid-template-columns: minmax(11rem, 16rem) minmax(0, 1fr);
+  gap: var(--cu-space-3);
+  padding: var(--cu-space-2) 0;
+  border-bottom: 1px solid var(--cu-border-subtle);
+}
+
+.cu-host-approvals-tab__row:last-child {
+  border-bottom: none;
+}
+
+.cu-host-approvals-tab__label {
+  color: var(--cu-text-muted);
+  font-size: var(--cu-font-size-sm);
+}
+
+.cu-host-approvals-tab__detail {
+  display: grid;
+  gap: var(--cu-space-1);
+  min-width: 0;
+  margin: 0;
+}
+
+.cu-host-approvals-tab__value {
+  font-weight: var(--cu-font-weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.cu-host-approvals-tab__note {
+  margin: 0;
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-sm);
+  line-height: var(--cu-line-height-normal);
+  overflow-wrap: anywhere;
+}
+
+.cu-host-approvals-tab__never-ask summary:focus-visible {
+  outline: 2px solid var(--cu-focus);
+  outline-offset: 2px;
+}
+
+.cu-host-approvals-tab__tools {
+  display: grid;
+  gap: var(--cu-space-1);
+  margin: var(--cu-space-2) 0 0;
+  padding-left: var(--cu-space-5);
+}
+
+.cu-host-approvals-tab__tool {
+  margin-right: var(--cu-space-2);
+  font-family: var(--cu-font-mono);
+}
+
+.cu-host-approvals-tab__tool-conditions {
+  color: var(--cu-text-soft);
+}
+
+/* "Set to Manual now": the button with its static line beside it, and the
+   outcome of the last run the tab showed below them. No gap: the
+   box of the message's live region is in the page before any result, and
+   takes no space until it shows one; each result brings its own margin. */
+.cu-host-approvals-tab__switch {
+  display: grid;
+}
+
+.cu-host-approvals-tab__switch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cu-space-2) var(--cu-space-3);
+}
+
+/* While a run goes on: disabled with aria-disabled, so it keeps the focus. */
+.cu-host-approvals-tab__switch-bar .cu-btn[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cu-host-approvals-tab__switch-note {
+  margin: 0;
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-sm);
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approvals-tab__switch-result {
+  display: grid;
+  gap: var(--cu-space-2);
+  margin: var(--cu-space-2) 0 0;
+}
+
+.cu-host-approvals-tab__switch-result p {
+  margin: 0;
+  line-height: var(--cu-line-height-normal);
+  overflow-wrap: anywhere;
+}
+
+.cu-host-approvals-tab__switch-manifest {
+  color: var(--cu-warning);
+}
+
+@media (max-width: 640px) {
+  .cu-host-approvals-tab__row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--cu-space-1);
+  }
 }
 
 .cu-host-approval-section {
   display: flex;
   flex-direction: column;
-  height: 100%;
-  min-height: 0;
+}
+
+.cu-host-approval-section__header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cu-space-3);
+  padding-bottom: var(--cu-space-2);
+}
+
+.cu-host-approval-section__title {
+  margin: 0;
+  font-size: var(--cu-font-size-xl);
+  font-weight: var(--cu-font-weight-semibold);
+  line-height: var(--cu-line-height-tight);
 }
 
 .cu-host-approval-section__description {
   flex: 0 0 auto;
   margin: 0;
   padding-bottom: var(--cu-space-3);
-  font-size: 0.8125rem;
+  font-size: var(--cu-font-size-sm);
 }
 
-.cu-host-approval-section__content {
+.cu-host-approval-section__message {
+  flex: 0 0 auto;
+  display: grid;
+  gap: var(--cu-space-2);
+  justify-items: start;
+}
+
+.cu-host-approval-section__message:focus-visible {
+  outline: 2px solid var(--cu-focus);
+  outline-offset: 2px;
+}
+
+.cu-host-approval-section__message-text {
+  margin: 0;
+}
+
+.cu-host-approval-section__message-list {
+  margin: 0;
+  padding-left: var(--cu-space-5);
+}
+
+.cu-host-approval-section__dirty {
+  margin-right: auto;
+  color: var(--cu-warning);
+  font-size: var(--cu-font-size-sm);
+}
+
+.cu-host-approval-section__custom {
+  margin-top: var(--cu-space-3);
+}
+
+.cu-host-approval-section__add {
+  display: grid;
+  gap: var(--cu-space-2);
+  justify-items: start;
+  margin-top: var(--cu-space-4);
+}
+
+.cu-host-approval-section__add-form {
+  display: grid;
+  gap: var(--cu-space-2);
+  width: 100%;
+}
+
+.cu-host-approval-section__add-row {
+  display: flex;
+  align-items: center;
+  gap: var(--cu-space-2);
+}
+
+.cu-host-approval-row__copy {
+  display: grid;
   flex: 1;
-  min-height: 0;
-  overflow-y: auto;
+  gap: var(--cu-space-05);
+  min-width: 0;
 }
 
+.cu-host-approval-row__heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cu-space-2);
+}
+
+.cu-host-approval-row__name {
+  font-weight: var(--cu-font-weight-medium);
+  overflow-wrap: anywhere;
+}
+
+.cu-host-approval-row__description {
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-sm);
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approval-row__state {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--cu-space-2);
+}
+
+.cu-host-approval-row__mark {
+  display: inline-flex;
+  color: var(--cu-warning);
+}
+
+.cu-host-approval-row__select {
+  flex: none;
+}
+
+/* A warning in the first-save dialog's description, in body text rather than the description's muted tone. */
+.cu-host-approval-dialog__note {
+  margin: var(--cu-space-2) 0 0;
+  color: var(--cu-text);
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approval-dialog__items {
+  display: grid;
+  gap: var(--cu-space-2);
+  margin: 0;
+  padding-left: var(--cu-space-5);
+}
+
+.cu-host-approval-dialog__item {
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approval-dialog__item-name {
+  margin-right: var(--cu-space-2);
+  font-family: var(--cu-font-mono);
+  font-weight: var(--cu-font-weight-medium);
+}
+
+/* Save and Cancel stay in view at the bottom of the scroll area while a long
+   tool list is edited. */
 .cu-host-approval-section__actions {
+  position: sticky;
+  bottom: 0;
   display: flex;
   flex: 0 0 auto;
   align-items: center;
@@ -7633,7 +8111,7 @@ td.cu-registry-description {
   }
 
   .cu-channel-create-panel .cu-agent-step-rail {
-    grid-template-columns: repeat(2, minmax(2.25rem, 1fr));
+    grid-template-columns: repeat(3, minmax(2.25rem, 1fr));
   }
 
   .cu-create-step-flow--2 .cu-agent-step-rail {
@@ -7848,17 +8326,30 @@ td.cu-registry-description {
   flex-shrink: 0;
 }
 
-.cu-host-overview-identity__description {
-  max-width: 100%;
-  color: var(--cu-text-muted);
-  font-size: 0.875rem;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
 .cu-host-overview-identity__slug {
   font-size: 0.875rem;
   color: var(--cu-text-muted);
+}
+
+/* Badge row (type chip + status). Not __meta: that class is the Created
+ * <dl> further down, whose left-aligned grid would override this one. */
+.cu-host-overview-identity__badges {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+}
+
+.cu-host-overview-identity__type {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.55rem;
+  border: 1px solid var(--cu-border);
+  border-radius: var(--cu-radius-pill);
+  background: var(--cu-bg-elevated);
+  color: var(--cu-text-muted);
+  font-size: var(--cu-font-size-xs);
+  cursor: default;
 }
 
 .cu-host-overview-identity__status {
@@ -9066,6 +9557,17 @@ td.cu-registry-description {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--cu-space-2);
+  margin: var(--cu-space-4) 0 var(--cu-space-6);
+  /* Match the tab rail gutter plus the existing tab button's inline padding. */
+  padding-inline-start: calc(var(--cu-space-5) + 10px);
+}
+
+.cu-identity-panel__intro:has(+ .cu-banner--error) {
+  margin-bottom: 0;
+}
+
+.cu-identity-panel > .cu-banner--error {
+  margin: var(--cu-space-4) 0;
 }
 
 .cu-identity-dirty {
@@ -9223,6 +9725,14 @@ td.cu-registry-description {
   transition:
     border-color 0.15s,
     box-shadow 0.15s;
+}
+
+.cu-markdown-editor[data-color-mode='dark'] {
+  color-scheme: dark;
+}
+
+.cu-markdown-editor[data-color-mode='light'] {
+  color-scheme: light;
 }
 
 .cu-markdown-editor--invalid {
@@ -9831,6 +10341,44 @@ td.cu-registry-description {
 .cu-table__cell-muted {
   color: var(--cu-text-muted);
   font-size: 0.8125rem;
+}
+
+/* Agent lifecycle Type cell — the tooltip card itself renders in a portal
+ * (components/HoverTooltip.tsx), so nothing here needs overflow tricks. */
+.cu-table__cell-type {
+  display: inline-flex;
+  align-items: center;
+  color: var(--cu-text-soft);
+  font-size: 0.8125rem;
+  cursor: default;
+}
+
+/* Portal hover tooltip card (HoverTooltip). Fixed near the trigger,
+ * horizontally centered by the component; no fade — it appears at once. */
+.cu-hover-tooltip-card {
+  position: fixed;
+  transform: translateX(-50%);
+  z-index: 1000;
+  width: max-content;
+  max-width: min(18rem, 72vw);
+  max-height: calc(100dvh - 16px);
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: var(--cu-space-2) var(--cu-space-3);
+  color: var(--cu-text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  /* Hoverable per WCAG 2.2 SC 1.4.13: the pointer may move onto the card
+   * (HoverTooltip keeps it open there); that also makes its text selectable. */
+  pointer-events: auto;
+  background: var(--cu-surface);
+  border: 1px solid var(--cu-border);
+  border-radius: var(--cu-radius-sm);
+  box-shadow: var(--cu-shadow);
 }
 
 /* Secondary identity line under a primary display name (e.g. the immutable
@@ -10642,6 +11190,13 @@ td.cu-registry-description {
   background-size: 200% 100%;
   animation: cu-shimmer 1.8s ease-in-out infinite;
   border-radius: 6px;
+}
+
+/* The page's own load failure, shown in the header where the page banner gives
+ * way to the tab's own banner (Approvals). */
+.cu-agent-detail-load-error {
+  color: var(--cu-danger);
+  font-weight: var(--cu-font-weight-medium);
 }
 
 /* Detail-page header title skeleton: bounded inline block so it reads as a
@@ -11636,6 +12191,11 @@ td.cu-registry-description {
   padding: 0;
 }
 
+/* Programmatic focus target only (tabIndex=-1), not a control: a ring around the whole surface is noise. */
+.cu-llm-models-layout:focus-visible {
+  outline: none;
+}
+
 .cu-llm-models-layout > .cu-section-card {
   flex: 1;
   min-height: 0;
@@ -11661,8 +12221,13 @@ td.cu-registry-description {
   line-height: 1.2;
 }
 
-.cu-llm-models-error {
+.cu-llm-models-banner {
   flex: 0 0 auto;
+}
+
+/* Only reviewed attention items left: informational, not a warning. */
+.cu-llm-models-banner--quiet {
+  color: var(--cu-text-soft);
 }
 
 .cu-agent-create-panel__header > .cu-tabs {
@@ -11954,6 +12519,26 @@ td.cu-registry-description {
   align-items: center;
   flex-wrap: wrap;
   gap: var(--cu-space-2);
+}
+
+/* Discovery: per-provider catalog auto-enable dialog. */
+.cu-llm-auto-enable__provider {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cu-space-2);
+  font-weight: var(--cu-font-weight-semibold);
+}
+
+.cu-llm-auto-enable__setting {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--cu-space-2);
+}
+
+.cu-llm-auto-enable__hint {
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-xs);
 }
 
 /* Discovery: bulk-enable toolbar shown when review rows are selected. */
@@ -12692,6 +13277,56 @@ button.cu-gfs-tree__button:focus-visible,
   height: 100%;
 }
 
+/* Drop-move verdicts on breadcrumb crumbs (plan §3.3): only an allowed
+   target paints the blue affordance; checking stays neutral; ordinary
+   denials read as error; unavailable reads as warning; the same-parent
+   no-op reads neutral/info. The reason rides along on data-drop-reason. */
+.cu-gfs-breadcrumb__button[data-drop-state='allowed'] {
+  outline: 2px solid rgba(var(--cu-accent-rgb), 0.72);
+  outline-offset: -2px;
+  background: rgba(var(--cu-accent-rgb), 0.14);
+}
+
+.cu-gfs-breadcrumb__button[data-drop-state='checking'] {
+  outline: 2px dashed rgba(var(--cu-accent-rgb), 0.4);
+  outline-offset: -2px;
+  background: var(--cu-surface-hover);
+}
+
+.cu-gfs-breadcrumb__button[data-drop-state='denied'] {
+  outline: 2px solid rgba(var(--cu-danger-rgb), 0.6);
+  outline-offset: -2px;
+  background: rgba(var(--cu-danger-rgb), 0.12);
+}
+
+.cu-gfs-breadcrumb__button[data-drop-state='unavailable'] {
+  outline: 2px solid rgba(var(--cu-warning-rgb), 0.6);
+  outline-offset: -2px;
+  background: rgba(var(--cu-warning-rgb), 0.12);
+}
+
+.cu-gfs-breadcrumb__button[data-drop-state='same-parent'] {
+  outline: 2px solid rgba(var(--cu-accent-rgb), 0.35);
+  outline-offset: -2px;
+  background: var(--cu-surface-hover);
+}
+
+/* Visually-hidden live region carrying the hover verdict sentence (RP-026):
+   painted verdicts are invisible to screen readers, so the same wording is
+   spoken here when it changes. */
+.cu-gfs-drop-announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 .cu-gfs-list-frame {
   --cu-gfs-list-columns: 2.25rem minmax(0, 1fr) minmax(4.5rem, auto) 9.5rem;
 
@@ -12836,6 +13471,33 @@ button.cu-gfs-tree__button:focus-visible,
 
 .cu-gfs-list__row[data-drop-target='true']:hover {
   background: rgba(var(--cu-accent-rgb), 0.18);
+}
+
+/* Reason-aware row verdicts share the crumb tone contract: denied = error,
+   unavailable = warning, checking = neutral, same-parent = neutral/info.
+   Only the allowed verdict keeps the blue data-drop-target affordance. */
+.cu-gfs-list__row[data-drop-state='denied'] {
+  outline: 2px solid rgba(var(--cu-danger-rgb), 0.6);
+  outline-offset: -2px;
+  background: rgba(var(--cu-danger-rgb), 0.12);
+}
+
+.cu-gfs-list__row[data-drop-state='unavailable'] {
+  outline: 2px solid rgba(var(--cu-warning-rgb), 0.6);
+  outline-offset: -2px;
+  background: rgba(var(--cu-warning-rgb), 0.12);
+}
+
+.cu-gfs-list__row[data-drop-state='checking'] {
+  outline: 2px dashed rgba(var(--cu-accent-rgb), 0.4);
+  outline-offset: -2px;
+  background: var(--cu-surface-hover);
+}
+
+.cu-gfs-list__row[data-drop-state='same-parent'] {
+  outline: 2px solid rgba(var(--cu-accent-rgb), 0.35);
+  outline-offset: -2px;
+  background: var(--cu-surface-hover);
 }
 
 .cu-gfs-list__row--clickable {
@@ -13338,6 +14000,10 @@ button.cu-gfs-tree__button:focus-visible,
 .cu-gfs-markdown-preview__content a {
   color: var(--cu-accent);
   text-underline-offset: 2px;
+}
+
+:root[data-theme='light'] .cu-identity-preview__document .cu-gfs-markdown-preview__content a {
+  color: var(--cu-link);
 }
 
 .cu-gfs-markdown-preview__content code {
@@ -14385,6 +15051,14 @@ button.cu-gfs-tree__button:focus-visible,
   color: var(--cu-text);
 }
 
+/* R1-M5: the confirmation states the surviving Editor shares BEFORE the
+   operator approves, not only in the post-change toast. */
+.cu-gfs-parent-update__residual {
+  margin: 0;
+  color: var(--cu-text-muted);
+  font-size: var(--cu-font-size-sm);
+}
+
 .cu-gfs-parent-update__help {
   display: grid;
   gap: var(--cu-space-2);
@@ -14732,4 +15406,209 @@ button.cu-gfs-tree__button:focus-visible,
       height: calc(100dvh - 2 * var(--cu-space-4));
     }
   }
+}
+
+/* ── GfsMoveConfirmDialog (rev-2 drag-and-drop D2) ─────────────────────────
+   One confirmation for folder drag moves: impact + naming policy. Reuses the
+   established move-dialog action/token vocabulary. */
+.cu-gfs-move-confirm {
+  max-width: 30rem;
+}
+
+.cu-gfs-move-confirm__header h3 {
+  margin: 0;
+}
+
+.cu-gfs-move-confirm__body {
+  display: grid;
+  gap: var(--cu-space-3);
+  padding: var(--cu-space-3) 0;
+}
+
+.cu-gfs-move-confirm__impact {
+  margin: 0;
+  color: var(--cu-text-muted, var(--cu-text-dim));
+}
+
+.cu-gfs-move-confirm__rename-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--cu-space-1);
+  cursor: pointer;
+}
+
+.cu-gfs-move-confirm__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--cu-space-1);
+}
+
+.cu-channel-provider-tabs {
+  padding-top: var(--cu-space-3);
+  padding-bottom: var(--cu-space-2);
+}
+
+.cu-channel-provider-tabs__label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cu-space-2);
+}
+
+.cu-channel-create-panel .eft-secret-field__label,
+.cu-channel-create-panel .cu-field > label,
+.cu-channel-create-panel .cu-field__label,
+.cu-channel-create-panel .cu-section-title {
+  color: var(--cu-text);
+  font-size: var(--cu-font-size-md);
+  font-weight: var(--cu-font-weight-semibold);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.cu-channel-create-panel .cu-agent-step-rail__copy {
+  align-content: start;
+}
+
+.cu-teams-setup--inline {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.cu-channel-create-panel .cu-channel-credentials--inline > .cu-form-stack {
+  max-width: none;
+}
+
+.cu-channel-create-panel .cu-channel-credentials--inline .cu-credential-field {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cu-channel-access .cu-selection-dropdown--inline .cu-selection-dropdown__list {
+  min-height: 0;
+  max-height: min(22rem, 40vh);
+  grid-auto-rows: max-content;
+  align-content: start;
+  overflow-y: scroll;
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
+  scrollbar-color: var(--cu-border-hover) var(--cu-surface);
+}
+
+/* Catalog-linked connector names use local, decorative SVGs beside the label. */
+.cu-connector-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cu-space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cu-connector-icon {
+  width: var(--cu-space-6);
+  height: var(--cu-space-6);
+  flex: none;
+  object-fit: contain;
+}
+
+.cu-connector-identity .cu-registry-name {
+  overflow-wrap: anywhere;
+}
+
+.cu-connector-icon img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.cu-connector-icon .cu-connector-icon__base--themed,
+:root[data-theme='light'] .cu-connector-icon .cu-connector-icon__on-dark {
+  display: none;
+}
+
+:root[data-theme='light'] .cu-connector-icon .cu-connector-icon__base--themed {
+  display: block;
+}
+
+.cu-connector-identity__text {
+  display: grid;
+  min-width: 0;
+}
+
+.cu-connector-identity__instance {
+  /* Reserve space so revealing identity never moves row controls. */
+  visibility: hidden;
+  color: var(--cu-text-muted);
+  font-size: var(--cu-font-size-xs);
+  font-weight: var(--cu-font-weight-regular);
+  overflow-wrap: anywhere;
+}
+
+.cu-connector-identity:hover .cu-connector-identity__instance,
+.cu-connectors-table tr:hover .cu-connector-identity__instance,
+.cu-connectors-table tr:focus-within .cu-connector-identity__instance {
+  visibility: visible;
+}
+
+/* Touch users must be able to distinguish instances before opening a row. */
+@media (hover: none), (pointer: coarse) {
+  .cu-connector-identity__instance {
+    visibility: visible;
+  }
+}
+
+.cu-settings-menu {
+  position: relative;
+  min-width: 0;
+}
+
+.cu-settings-menu__popover {
+  position: absolute;
+  bottom: calc(100% + var(--cu-space-2));
+  left: 0;
+  right: 0;
+  display: grid;
+  gap: var(--cu-space-05);
+  padding: var(--cu-space-1);
+  border: 1px solid var(--cu-border);
+  border-radius: var(--cu-radius);
+  background: var(--cu-surface);
+  box-shadow: var(--cu-shadow);
+  z-index: 1;
+}
+
+.cu-settings-menu__popover .cu-sidebar__item {
+  width: 100%;
+  font-size: var(--cu-font-size-md);
+}
+
+.cu-settings-menu__logout,
+.cu-settings-menu__logout .cu-sidebar__icon,
+.cu-settings-menu__logout:hover,
+.cu-settings-menu__logout:hover .cu-sidebar__icon {
+  color: var(--cu-danger);
+}
+
+.cu-settings-menu--compact .cu-settings-menu__popover {
+  top: calc(100% + var(--cu-space-2));
+  bottom: auto;
+  left: auto;
+  min-width: 230px;
+}
+
+.cu-settings-menu__chevron {
+  width: var(--cu-space-4);
+  height: var(--cu-space-4);
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.cu-settings-menu .cu-sidebar__item:focus-visible {
+  outline: 2px solid var(--cu-accent);
+  outline-offset: var(--cu-space-0);
 }

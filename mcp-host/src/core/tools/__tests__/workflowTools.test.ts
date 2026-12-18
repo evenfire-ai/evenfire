@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { logger } from '../../../logger'
 import { gateStep } from '../../../workflow/userApprovalRequester'
 import {
   WorkflowHealthTool,
@@ -12,6 +13,7 @@ import {
   WorkflowTriggerTool,
   createWorkflowTools,
 } from '../workflow'
+import { approvalAuth } from '../workflowShared'
 
 vi.mock('../../../workflow/userApprovalRequester', () => ({
   gateStep: vi.fn(),
@@ -2119,5 +2121,37 @@ describe('workflow native tools', () => {
     expect(result.content).toContain('caller bindings must match')
     expect(mockedGateStep).not.toHaveBeenCalled()
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('approvalAuth logs only the error code when the workflow-control token file cannot be read', async () => {
+    // An empty state dir: no persisted auth state can add a token or log its own read failure.
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'workflow-auth-state-'))
+    tempDirs.push(stateDir)
+    const tokenDir = await fs.mkdtemp(path.join(os.tmpdir(), 'workflow-control-token-'))
+    tempDirs.push(tokenDir)
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined)
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    vi.stubEnv('MCP_HOST_RUNTIME_AUTH_STATE_DIR', stateDir)
+    try {
+      const auth = approvalAuth(
+        env({
+          MCP_HOST_WORKFLOW_CONTROL_TOKEN: '',
+          MCP_HOST_WORKFLOW_CONTROL_TOKEN_FILE: path.join(tokenDir, 'missing-token'),
+        })
+      )
+
+      expect(auth).not.toHaveProperty('mcpHostControlToken')
+      expect(warn).toHaveBeenCalledTimes(1)
+      // Exact equality keeps the error message and the token file path out of the line.
+      expect(warn).toHaveBeenCalledWith(
+        { component: 'WorkflowTools', errorCode: 'ENOENT' },
+        'Could not read MCP_HOST_WORKFLOW_CONTROL_TOKEN_FILE; continuing without a persisted workflow-control token'
+      )
+      expect(consoleWarn).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+      warn.mockRestore()
+      consoleWarn.mockRestore()
+    }
   })
 })
