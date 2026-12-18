@@ -1296,6 +1296,7 @@ until you rebuild the catalog once. Do these steps in order:
 
    ```bash
    KCTX=<your-context>
+   unset KEY
    if ! STATE=$(kubectl --context "$KCTX" -n control-plane get secret control-api-secrets \
          -o jsonpath='{.metadata.resourceVersion} {.data.SESSION_CATALOG_TITLE_ENCRYPTION_KEY}') \
        || [ -z "${STATE%% *}" ]; then
@@ -1311,7 +1312,8 @@ until you rebuild the catalog once. Do these steps in order:
      printf '{"metadata":{"resourceVersion":"%s"},"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' \
          "${STATE%% *}" "$KEY" \
        | kubectl --context "$KCTX" -n control-plane patch secret control-api-secrets \
-           --type merge --patch-file /dev/stdin
+           --type merge --patch-file /dev/stdin \
+       || unset KEY
    fi
    ```
 
@@ -1319,7 +1321,8 @@ until you rebuild the catalog once. Do these steps in order:
    rotation that makes every stored title unreadable. It writes nothing when
    it cannot read the Secret or generate the key. If the patch fails with a
    conflict, the Secret changed between the read and the write: run the block
-   again, and it leaves a key that is now set alone. Store `$KEY` where you
+   again, and it leaves a key that is now set alone. `$KEY` is set only
+   when the patch succeeded: store it where you
    keep your other cluster secrets, then `unset KEY`; do not read it back with
    `kubectl get secret`. The key is not
    needed for disaster recovery: if it is lost, set a new key and change
