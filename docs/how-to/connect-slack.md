@@ -663,7 +663,9 @@ model along with the message, as context only.
   1:1 DM is never read: only the message itself reaches the agent. A read covers
   at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
   `channel-reader` (default 1000, at most 1000; any other value stops the
-  service at startup). The mention itself is not counted. Of the messages kept,
+  service at startup). The mention itself is not counted. A thread read covers
+  at most 10,000 replies (10 pages of 1000); a longer thread is not read (see
+  `thread_too_long` below). Of the messages kept,
   the newest are passed up to 256,000 characters in all; the older ones are
   replaced by a line that counts them. The read uses the `*:history` scopes the
   manifest already requests. Nothing it reads is stored.
@@ -708,7 +710,7 @@ model along with the message, as context only.
   refuses the save with 409 `communication_channel_crd_outdated` and rolls it
   back. Apply the current CRD first (see [Upgrade order](#upgrade-order)).
 - **When the read fails.** The model is not called. The app replies once in the
-  conversation with
+  conversation. For every reason except `thread_too_long` the reply is
   `I could not read this conversation (<reason>). Mention me again.`, where
   `<reason>` is one of:
 
@@ -721,6 +723,7 @@ model along with the message, as context only.
   | `slack_unavailable` | Slack returned another error, timed out or returned a page that cannot be read, or `channel-reader` lost its Slack connection during the read. |
   | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, or the channel's bot token belongs to another workspace). |
   | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
+  | `thread_too_long` | The thread has more than 10,000 replies. The app replies "This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel." instead of the line above. |
 
   Files attached to the message that were already uploaded before the read
   failed are not used; they expire on their own.
