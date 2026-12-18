@@ -681,9 +681,10 @@ model along with the message, as context only.
   a notice marker (a Block Kit block whose `block_id` is
   `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
   events and results, plugin notifications) are shown to the model as notices,
-  not as requests. Since this release every notice the apps post carries that
-  marker. A person's message never counts as a notice, even when it carries the
-  same `block_id`.
+  not as requests. The marker is added from this release on, to those five kinds
+  only: notices posted before the upgrade, the app's replies and its tool
+  approval prompts are shown as the app's own messages. A person's message never
+  counts as a notice, even when it carries the same `block_id`.
 - **The allowlist of other bots.** To let the app read another bot's posts (a
   CI bot, an alerting bot), add that bot's **member ID** to **Other bots the app
   may read** on the channel's Slack settings in the Control UI, one per line. In
