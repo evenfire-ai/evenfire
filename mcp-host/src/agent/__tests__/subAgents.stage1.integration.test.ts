@@ -922,6 +922,8 @@ describe('helper sub-agents stage 1', () => {
           channelType: 'rpc',
           mode: 'auto',
           provider: 'codex-subscription',
+          // Two broker slots, so helpers 3 and 4 queue behind the classifier calls.
+          helperModelSlots: { oauthBroker: 2, other: 4 },
           dedicatedClassifier: true,
           classify: async () => {
             await classifierGate
@@ -1238,6 +1240,8 @@ describe('helper sub-agents stage 1', () => {
         channelType: 'rpc',
         mode: 'allow_all',
         provider: 'codex-subscription',
+        // Two broker slots, so the third holder waits behind the gate.
+        helperModelSlots: { oauthBroker: 2, other: 4 },
         subAgents: { enabled: true, helperTimeoutMs: HELPER_LIMIT_MS, helperApprovalCards: false },
         script: {
           parent: [

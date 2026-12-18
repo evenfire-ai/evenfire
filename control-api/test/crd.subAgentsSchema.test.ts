@@ -37,7 +37,7 @@ describe('host.yaml spec.subAgents schema', () => {
       expect.objectContaining({ type: 'boolean', default: false })
     )
     expect(props?.helperTimeoutSeconds).toEqual(
-      expect.objectContaining({ type: 'integer', minimum: 30, maximum: 900, default: 300 })
+      expect.objectContaining({ type: 'integer', minimum: 30, maximum: 900, default: 900 })
     )
   })
 })
