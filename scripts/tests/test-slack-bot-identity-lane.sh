@@ -8,9 +8,11 @@
 #     scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which plays the profile
 #     in a state file and answers signals as the probed kubectl does
 #     (scripts/tests/fixtures/kubectl-signal-probe.txt);
-#   - the log wait, the read after its settle sleep and the verdict's exit
-#     code (S43, S44), with the stub's mode C: it replays results and
-#     channel-reader logs that the lane's own producers build once per run;
+#   - the log wait, the context wait, the read after its settle sleep and the
+#     verdict's exit code (S43, S44), and a context-read failure reply in the
+#     identity scenarios' channel (S56), with the stub's mode C: it replays
+#     results, channel-reader logs and the fake provider's log that the lane's
+#     own producers build once per run;
 #   - the email link and the access of the lane channels (S53) and the
 #     control-postgres preconditions (S54): the stub answers the lane's psql
 #     reads, the fixture user's id included, and its cleanup delete.
@@ -36,9 +38,9 @@ fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
 # (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43
-# S44 S45 S46 S47 S49 S50 S53 S54 S55); the other checks always run. An unknown name
+# S44 S45 S46 S47 S49 S50 S53 S54 S55 S56); the other checks always run. An unknown name
 # is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 '
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -72,20 +74,26 @@ chmod +x "$WORK/bin/kubectl"
 cp "$STUB_SRC" "$WORK/sbin/kubectl"
 chmod +x "$WORK/sbin/kubectl"
 
-# The stub's mode C files for S43, S44 and S53, built once by the lane's own
+# The stub's mode C files for S43, S44, S53 and S56, built once by the lane's own
 # producers: replay.json is `server.cjs replay` output over the apps config that
 # lane-objects.cjs writes, with a reader stand-in that answers each delivery as
 # the fixture expects (as headRun in slack-bot-identity-lane.test.mjs does), so
 # no request leaves the host. channel-reader.log has one `Provider Event:` line
 # (channel-reader/src/main.ts) per distinct Key of the expected hand-offs (the
 # receiving channel's namespace/name and the provider event id): every one for
-# S43 and S53, every one but the last (scenario 7's) for S44. All of them also
+# S43, S53 and S56, every one but the last (M4's) for S44. All of them also
 # hold one `Duplicate provider message ignored: accepted:<Key>` line per further
-# hand-off of a Key (a twin channel-reader already accepted), so S43 and S44 are
-# red only for their Provider Event count. S43's channel-reader-late.log repeats
-# the first Provider Event line (scenario 1's) and no duplicate line. Built only
-# when S43, S44 or S53 is selected.
-if want_case S43 || want_case S44 || want_case S53; then
+# hand-off of a Key (a twin channel-reader already accepted), and the lane
+# witness lines (`[lane-witness]`, slack-api-redirect.mjs) of a green run's
+# context reads. Every directory has fake-slack-provider.log, the fake
+# provider's log of that green run (its reads, users.info lookups and chat
+# posts); both come from scripts/tests/fixtures/slack-lane-green-run.cjs, which
+# builds them from the fixture's expectations. So S43 and S44 are red only for
+# their Provider Event count. S43's channel-reader-late.log repeats the first
+# Provider Event line (scenario 1's) and no duplicate line. S56's fake log adds
+# one context-read failure reply in the identity scenarios' channel. Built only
+# when S43, S44, S53 or S56 is selected.
+if want_case S43 || want_case S44 || want_case S53 || want_case S56; then
   reader_service="$(awk -F= '$1 == "READER_SERVICE" { print $2; exit }' "$LANE")"
   reader_ns="$(awk -F= '$1 == "CHANNELS_NS" { print $2; exit }' "$LANE")"
   reader_port="$(awk -F= '$1 == "READER_PORT" { print $2; exit }' "$LANE")"
@@ -97,7 +105,7 @@ if want_case S43 || want_case S44 || want_case S53; then
 (async () => {
   const fs = require("node:fs")
   const path = require("node:path")
-  const [laneDir, outDir, readerOrigin] = process.argv.slice(1)
+  const [laneDir, outDir, readerOrigin, greenRun] = process.argv.slice(1)
   const fixture = JSON.parse(fs.readFileSync(path.join(laneDir, "envelopes.json"), "utf8"))
   const { buildLaneObjects } = require(path.join(laneDir, "lane-objects.cjs"))
   const server = require(path.join(laneDir, "server.cjs"))
@@ -129,24 +137,31 @@ if want_case S43 || want_case S44 || want_case S53; then
   if (scenarioOf[0] !== first || scenarioOf[scenarioOf.length - 1] !== last || !accepted.length) {
     throw new Error(`mode C lines do not start with ${first}, end with ${last} and carry accepted: lines`)
   }
+  const { witness, fake } = require(greenRun).greenRunEvidence(fixture, results, apps)
+  const witnessLines = witness.map(line => `${line}\n`)
+  const failureReply = `${JSON.stringify({ event: "chat.postMessage", app: "A", ok: true, channel: fixture.workspace.channelId, replyClass: "context_read_failed:slack_unavailable" })}\n`
   const replay = `${JSON.stringify(results)}\n`
-  for (const name of ["S43", "S44", "S53a", "S53b"]) fs.mkdirSync(path.join(outDir, name))
-  fs.writeFileSync(path.join(outDir, "S43", "replay.json"), replay)
-  fs.writeFileSync(path.join(outDir, "S43", "channel-reader.log"), [...lines, ...accepted].join(""))
-  fs.writeFileSync(path.join(outDir, "S43", "channel-reader-late.log"), lines[0])
-  fs.writeFileSync(path.join(outDir, "S44", "replay.json"), replay)
-  fs.writeFileSync(path.join(outDir, "S44", "channel-reader.log"), [...lines.slice(0, -1), ...accepted].join(""))
-  for (const name of ["S53a", "S53b"]) {
+  for (const name of ["S43", "S44", "S53a", "S53b", "S56"]) {
+    fs.mkdirSync(path.join(outDir, name))
     fs.writeFileSync(path.join(outDir, name, "replay.json"), replay)
-    fs.writeFileSync(path.join(outDir, name, "channel-reader.log"), [...lines, ...accepted].join(""))
+    fs.writeFileSync(path.join(outDir, name, "fake-slack-provider.log"), name === "S56" ? `${fake}${failureReply}` : fake)
+  }
+  fs.writeFileSync(path.join(outDir, "S43", "channel-reader.log"), [...lines, ...accepted, ...witnessLines].join(""))
+  fs.writeFileSync(path.join(outDir, "S43", "channel-reader-late.log"), lines[0])
+  fs.writeFileSync(path.join(outDir, "S44", "channel-reader.log"), [...lines.slice(0, -1), ...accepted, ...witnessLines].join(""))
+  for (const name of ["S53a", "S53b", "S56"]) {
+    fs.writeFileSync(path.join(outDir, name, "channel-reader.log"), [...lines, ...accepted, ...witnessLines].join(""))
   }
 })().catch(err => { console.error(err); process.exit(1) })
-' "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/mode-c" "$reader_origin" || build_rc=$?
-  for built in S43/replay.json S43/channel-reader.log S43/channel-reader-late.log S44/replay.json \
-    S44/channel-reader.log S53a/replay.json S53a/channel-reader.log S53b/replay.json \
-    S53b/channel-reader.log; do
+' "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/mode-c" "$reader_origin" \
+    "$ROOT/scripts/tests/fixtures/slack-lane-green-run.cjs" || build_rc=$?
+  for built in S43/replay.json S43/channel-reader.log S43/channel-reader-late.log \
+    S43/fake-slack-provider.log S44/replay.json S44/channel-reader.log S44/fake-slack-provider.log \
+    S53a/replay.json S53a/channel-reader.log S53a/fake-slack-provider.log S53b/replay.json \
+    S53b/channel-reader.log S53b/fake-slack-provider.log S56/replay.json S56/channel-reader.log \
+    S56/fake-slack-provider.log; do
     if [ "$build_rc" -ne 0 ] || [ ! -s "$WORK/mode-c/$built" ]; then
-      echo "FAIL: the mode C file $built for S43, S44 and S53 was not built (node exit $build_rc)" >&2
+      echo "FAIL: the mode C file $built for S43, S44, S53 and S56 was not built (node exit $build_rc)" >&2
       exit 1
     fi
   done
@@ -213,8 +228,8 @@ for shell in $shells; do
     run_case "$shell" 2 'SLACK_LANE_EVIDENCE_DIR does not exist' 0 \
       KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
       SLACK_LANE_EVIDENCE_DIR="$WORK/missing" -- --dry-run
-    run_case "$shell" 0 'replay 19 deliveries in 7 scenarios' 0 $GOOD_ENV -- --dry-run
-    run_case "$shell" 0 'expect 7 Provider Event line(s) in channel-reader-chatllm' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'replay 31 deliveries in 11 scenarios' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'expect 11 Provider Event line(s) in channel-reader-chatllm' 0 $GOOD_ENV -- --dry-run
     run_case "$shell" 0 'dry run: no cluster call made' 0 $GOOD_ENV -- --dry-run
     # S51: the plan names the ConfigMap change, and a missing preload file is
     # refused before any call. The whole copy passes first, so each refusal comes
@@ -1068,12 +1083,14 @@ for shell in $shells; do
 
   # S43: mode C. channel-reader's log holds every expected Provider Event line
   # and every expected accepted: duplicate line from the first read after the
-  # replay, so the log wait ends at once. One more Provider Event line (scenario
-  # 1's) lands LATE_AFTER seconds after that read: after the loop's 5 s sleep
-  # would end, before the settle sleep does. The read after the settle sleep is
-  # the one the verdict uses, so scenario 1, and only it, is red for its
-  # Provider Event count and the lane exits 1. Cleanup restores the profile
-  # (revision read occurrence 5, as in S39a).
+  # replay, so the log wait ends at once, and the fake provider's log holds
+  # every context scenario's terminal line, so the context wait's one read ends
+  # it too. One more Provider Event line (scenario 1's) lands LATE_AFTER
+  # seconds after the first read: after the loop's 5 s sleep would end, before
+  # the settle sleep does. The read after the settle sleep is the one the
+  # verdict uses, so scenario 1, and only it, is red for its Provider Event
+  # count and the lane exits 1. Cleanup restores the profile (revision read
+  # occurrence 5, as in S39a).
   if want_case S43; then
     stub_case "$shell" S43 C \
       "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"nodeOptions\":\"\",$BOTS,\"counters\":{},\"windowLateAfterSeconds\":$LATE_AFTER}" \
@@ -1082,10 +1099,11 @@ for shell in $shells; do
     check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S43 scenario 1 is red for the late Provider Event line only' count_is 1 "$CASE/out.txt" \
       'SCENARIO FAIL: a mention of bot A reaches both apps, B first: expected 1 Provider Event line(s), saw 2'
-    check 'S43 one red scenario' has "$CASE/out.txt" 'scenarios: 6 passed, 1 failed'
+    check 'S43 one red scenario' has "$CASE/out.txt" 'scenarios: 10 passed, 1 failed'
     check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S43 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
-    check 'S43 witness: the log is read exactly twice after the replay' window_reads_is 2
+    check 'S43 witness: the log is read exactly three times after the replay (log wait, context wait, settle)' \
+      window_reads_is 3
     check 'S43 witness: the replay is done once' \
       prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
     check 'S43 RESTORED' restored yes
@@ -1094,11 +1112,12 @@ for shell in $shells; do
     case_end
   fi
 
-  # S44: mode C. channel-reader's log stays one Provider Event line (scenario
-  # 7's) short after the replay, with every expected accepted: duplicate line,
-  # so the log wait runs to its bound, sleeps the settle and reads again; the
-  # verdict is red for scenario 7's Provider Event count only. A correct wait
-  # reads the log about 20 times after
+  # S44: mode C. channel-reader's log stays one Provider Event line (M4's, the
+  # last scenario's) short after the replay, with every expected accepted:
+  # duplicate line, so the log wait runs to its bound; the context wait reads
+  # once (M4's failure reply is in the fake provider's log), the lane sleeps the
+  # settle and reads again; the verdict is red for M4's Provider Event count
+  # only. A correct wait reads the log about 21 times after
   # the replay; the 31st read of the pod log (the settle wait's read comes
   # first, so it is the 30th after the replay) fails, so a wait without its
   # bound ends the lane instead of hanging the suite. The time check covers the
@@ -1110,9 +1129,9 @@ for shell in $shells; do
       'fail=97 31 logs channel-reader-pod'
     check 'S44 exit 1' exit_is 1
     check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
-    check 'S44 scenario 7 is red for the missing Provider Event line only' count_is 1 "$CASE/out.txt" \
-      'SCENARIO FAIL: /approve with a mention of bot A: expected 1 Provider Event line(s), saw 0'
-    check 'S44 one red scenario' has "$CASE/out.txt" 'scenarios: 6 passed, 1 failed'
+    check 'S44 M4 is red for the missing Provider Event line only' count_is 1 "$CASE/out.txt" \
+      'SCENARIO FAIL: M4 a history read refused with missing_scope fails closed: expected 1 Provider Event line(s), saw 0'
+    check 'S44 one red scenario' has "$CASE/out.txt" 'scenarios: 10 passed, 1 failed'
     check 'S44 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S44 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check "S44 window reads span at least $((LOG_WAIT + LOG_SETTLE - 2))s" \
@@ -1335,6 +1354,11 @@ for shell in $shells; do
       "revision=rev-before 5 $REV_READ_SUB"
     check 'S53a exit 0' exit_is 0
     check 'S53a no red scenario' lacks "$CASE/out.txt" 'SCENARIO FAIL'
+    check 'S53a every scenario green' has "$CASE/out.txt" 'scenarios: 11 passed, 0 failed'
+    check 'S53a every users.info lookup expected' has "$CASE/out.txt" \
+      'CHECK PASS: every users.info (POST) lookup is expected (58 ids)'
+    check "S53a witness: the fake provider's log is read by the context wait and after the settle" \
+      count_is 2 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
     check 'S53a EMAIL LINK OK' has "$CASE/out.txt" \
       'EMAIL LINK OK: Slack account U00000001 of T00000001 is linked to admin@evenfire.local by email'
     check 'S53a LANE_EXIT=0' has "$CASE/out.txt" 'LANE_EXIT=0'
@@ -1420,6 +1444,32 @@ for shell in $shells; do
     check 'S54 user id: witness: the id read ran once' count_is 1 "$CALLS" "done $L_DB_USER_ID"
     check 'S54 user id: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     check 'S54 user id: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  # S56: mode C, as S53a, but the fake provider's log also holds one
+  # context-read failure reply (`I could not read this conversation (...)`,
+  # logged as its reply class) in the identity scenarios' channel. Each of the
+  # three mention scenarios there is red for it and the lane exits 1: a mention
+  # whose context read failed is not forwarded, so a lane that sees such a
+  # reply cannot be green.
+  if want_case S56; then
+    stub_case "$shell" S56 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
+    check 'S56 exit 1' exit_is 1
+    check 'S56 three red scenarios' has "$CASE/out.txt" 'scenarios: 8 passed, 3 failed'
+    for name in 'a mention of bot A reaches both apps, B first' 'a human mention leads, then a mention of bot A' \
+      'a message that mentions both bots'; do
+      check "S56 $name is red" prefix_count_is 1 "$CASE/out.txt" "SCENARIO FAIL: $name: "
+    done
+    check 'S56 the red scenarios name the failure reply' has "$CASE/out.txt" 'context_read_failed:slack_unavailable'
+    check 'S56 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
+    check 'S56 witness: the M scenarios stay green' prefix_count_is 4 "$CASE/out.txt" 'SCENARIO PASS: M'
+    check 'S56 witness: the context wait read the fake log' \
+      count_at_least 1 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
+    check 'S56 RESTORED' restored yes
+    check 'S56 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S56 the stub modelled every call' no_unknown_calls
     case_end
   fi
 
