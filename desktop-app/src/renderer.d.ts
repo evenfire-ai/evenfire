@@ -1,5 +1,17 @@
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
 import type {
+  EditorCandidateInput,
+  EditorReadInput,
+  EditorSaveInput,
+  EditorWorkspaceFence,
+} from './gfs/editorAuthority.js'
+import type {
+  EditorPreviewResolveResult,
+  EditorReadResult,
+  EditorResolveResult,
+  EditorSaveResult,
+} from './gfs/editorOutcome.js'
+import type {
   PluginAuditEntryView,
   PluginConsentRequest,
   PluginGrantView,
@@ -10,12 +22,21 @@ import {
   ApprovalDecisionResult,
   BrowserSignInSnapshot,
   BrowserSignInStartResult,
+  CatalogHideItem,
+  CatalogHideResult,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteFence,
   ChatDeleteResult,
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatServerAcknowledgement,
+  ChatTombstoneAck,
+  ChatTombstoneKey,
+  ChatTombstoneListing,
   ContextBreakdownResult,
   DeepLinkAcknowledgmentAuthority,
   DesktopAppInfo,
@@ -39,7 +60,6 @@ import {
   MessageToolStep,
   PasswordLoginResult,
   PendingWorkflowApproval,
-  PrewarmHostResult,
   ProfileSettingsOpenOptions,
   ReplaceChatMessagesOptions,
   RpcAllowedServersResult,
@@ -59,6 +79,7 @@ import {
   TeamMember,
   TeamSummary,
   TokenMetadata,
+  WakeHostResult,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
   WorkflowRecipeListResult,
@@ -137,6 +158,13 @@ declare global {
         switch: (teamId: string) => Promise<SessionState>
       }
       gfs: {
+        editorSave: (input: EditorSaveInput) => Promise<EditorSaveResult>
+        editorResolve: (input: EditorCandidateInput) => Promise<EditorResolveResult>
+        editorRead: (input: EditorReadInput) => Promise<EditorReadResult>
+        resolveWithEditorEvidence: (
+          uri: string,
+          workspace: EditorWorkspaceFence
+        ) => Promise<EditorPreviewResolveResult>
         getUserNavigationGeneration?: () => number | null
         advanceUserNavigationGeneration?: () => number | null
         copyDeepLink?: (uri: string) => Promise<{ url: string }>
@@ -614,8 +642,17 @@ declare global {
           taskId: string,
           hostRefs?: string[]
         ) => Promise<HostMessageResponse>
-        getHostStatus: (hostRef: string, hostRefs?: string[]) => Promise<HostRuntimeStatus>
-        prewarmHost: (hostRef: string, hostRefs?: string[]) => Promise<PrewarmHostResult>
+        getHostStatus: (
+          hostRef: string,
+          hostRefs?: string[],
+          options?: { timeoutMs?: number }
+        ) => Promise<HostRuntimeStatus>
+        /** 401/403 reject with the host-access message; every other failure resolves `unavailable`. */
+        wakeHost: (
+          hostRef: string,
+          options?: { fresh?: boolean; hostRefs?: string[] }
+        ) => Promise<WakeHostResult>
+        invalidateWake: (hostRef: string) => Promise<void>
         getHostActivity: (
           hostRef: string,
           limit?: number,
@@ -775,6 +812,8 @@ declare global {
         minimize: () => Promise<void>
         toggleMaximize: () => Promise<void>
         close: () => Promise<void>
+        showEditorClosePrompt: (promptId: string) => Promise<{ kind: 'resolve' | 'cancelled' }>
+        cancelEditorClosePrompt: (promptId: string) => Promise<boolean>
         onVisibilityChange: (
           callback: (state: { visible: boolean; focused: boolean }) => void
         ) => () => void
@@ -819,7 +858,11 @@ declare global {
       }
       chat: {
         list: (agentRef: string) => Promise<ChatMetadata[]>
-        create: (agentRef: string, chatId: string) => Promise<ChatMetadata>
+        create: (
+          agentRef: string,
+          chatId: string,
+          options?: ChatCreateOptions
+        ) => Promise<ChatMetadata>
         rename: (
           agentRef: string,
           chatId: string,
@@ -857,13 +900,23 @@ declare global {
         getLastActive: (agentRef: string) => Promise<string | null>
         setLastActive: (agentRef: string, chatId: string) => Promise<void>
         getIndex: (agentRef: string) => Promise<ChatIndex>
-        reconcileServerSessions: (
-          agentRef: string,
-          sessions: Array<{ chatId: string; lastActivityAt?: string; title?: string }>
-        ) => Promise<number>
-        dismissOnboarding: (agentRef: string) => Promise<void>
         markUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
         clearUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
+        listTombstones: () => Promise<ChatTombstoneListing>
+        listUnackedTombstones: (scope: ChatAuthorityScope) => Promise<ChatTombstoneKey[]>
+        ackTombstones: (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) => Promise<void>
+        markServerAcknowledged: (
+          scope: ChatAuthorityScope,
+          marks: ChatServerAcknowledgement[]
+        ) => Promise<void>
+      }
+      catalog: {
+        /** Both reject on HTTP failure; a 429 message ends in ` catalogRetryAfterMs=<n>`. */
+        listSessions: (query?: CatalogSessionsQuery) => Promise<CatalogSessionsPage>
+        hideSessions: (
+          scope: ChatAuthorityScope,
+          items: CatalogHideItem[]
+        ) => Promise<CatalogHideResult>
       }
       sandboxUi: {
         listApps: () => Promise<{

@@ -36,7 +36,7 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { workspaceOrTargetKeyForIdentity } from '../workflow/channelIdentity'
 import {
   PRE020_CAPTURED_AT,
@@ -118,11 +118,16 @@ function identity(idx: SenderIdx): ProviderIdentity {
 }
 
 function chatKey(idx: SenderIdx): string {
-  return resolveCanonicalSessionKey({
-    sender: SENDERS[idx].sender,
-    channelType: 'telegram',
-    channelId: SENDERS[idx].chat,
-  })
+  // The session of the turn's CommunicationChannel (channels/telegram-bot).
+  return `${SENDERS[idx].sender}:telegram:${SENDERS[idx].chat}|cc=channels/telegram-bot:default`
+}
+
+/**
+ * The base key of a sender's chat: the pre-020 session's key, and the session of a
+ * cron job whose origin carries no CommunicationChannel target.
+ */
+function baseKey(idx: SenderIdx): string {
+  return `${SENDERS[idx].sender}:telegram:${SENDERS[idx].chat}:default`
 }
 
 function senderIndex(sender: string): SenderIdx {
@@ -429,11 +434,22 @@ async function checkInvariants(m: Model, real: Real): Promise<void> {
         expect(inMemory.id).toBe(s.id)
       }
     }
+  }
+  // A sender's approvals wait in its per-CC session or, for the pre-020 one, in
+  // its base-key session.
+  for (const idx of [0, 1] as const) {
+    const expected = [chatKey(idx), baseKey(idx)]
+      .flatMap(key => {
+        const pending = m.sessions.get(key)?.pending
+        return pending ? [pending.requestId] : []
+      })
+      .sort()
     const pendingIds = real.rt.agent
       .getPendingApprovals()
-      .filter(a => chatKey(senderIndex(a.userId)) === key)
+      .filter(a => senderIndex(a.userId) === idx)
       .map(a => a.requestId)
-    expect(pendingIds).toEqual(s.pending ? [s.pending.requestId] : [])
+      .sort()
+    expect(pendingIds).toEqual(expected)
   }
   if (real.kind !== 'memory' && m.fixtureSessionId !== null) {
     // L-1: the pre-020 approval row exists exactly while the model holds it pending.
@@ -503,9 +519,10 @@ class MessageCmd implements fc.AsyncCommand<Model, Real> {
     expect(calls).toHaveLength(1)
     await observeTurn(m, real, key)
     if (this.suspend) {
+      // The pre-020 approval, if any, waits in the base-key session.
       const pending = real.rt.agent
         .getPendingApprovals()
-        .filter(a => a.userId === SENDERS[this.idx].sender)
+        .filter(a => a.userId === SENDERS[this.idx].sender && a.requestId !== PRE020_REQUEST_ID)
       expect(pending).toHaveLength(1)
       modelSession(m, key).pending = { requestId: pending[0]!.requestId, bound: admitted }
     }
@@ -638,7 +655,9 @@ class RestartCmd implements fc.AsyncCommand<Model, Real> {
 class CronFireCmd implements fc.AsyncCommand<Model, Real> {
   constructor(readonly idx: SenderIdx) {}
   check(m: Model): boolean {
-    return modelSession(m, chatKey(this.idx)).pending === null
+    // The origin below carries no CommunicationChannel target: the job runs in
+    // the base-key session.
+    return modelSession(m, baseKey(this.idx)).pending === null
   }
   async run(m: Model, real: Real): Promise<void> {
     const n = real.counter++
@@ -648,6 +667,7 @@ class CronFireCmd implements fc.AsyncCommand<Model, Real> {
       sender: SENDERS[this.idx].sender,
     } as never)
     const key = resolveTaskSessionKey(task)
+    expect(key).toBe(baseKey(this.idx))
     expect(modelSession(m, key).pending).toBeNull()
     const start = real.log.length
     expect(real.rt.queue.enqueue(task)).toBe(true)
@@ -700,7 +720,10 @@ async function createReal(
     buildPre020Db(dbPath, rows)
     const id = rows.sessions![0]!.id as string
     model.fixtureSessionId = id
-    expect(chatKey(0)).toBe(PRE020_SESSION_KEY)
+    // The pre-020 session keeps its base key; channel turns run in
+    // the per-CC session.
+    expect(baseKey(0)).toBe(PRE020_SESSION_KEY)
+    expect(chatKey(0)).not.toBe(PRE020_SESSION_KEY)
     model.sessions.set(PRE020_SESSION_KEY, {
       id,
       seen: new Set([id]),

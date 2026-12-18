@@ -28,7 +28,17 @@ const RENDERER_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 
 function AuthContextTestWrapper({ children }: PropsWithChildren) {
   return (
-    <AuthContext.Provider value={{ me: null } as AuthContextValue}>{children}</AuthContext.Provider>
+    <AuthContext.Provider
+      value={
+        {
+          isAuthenticated: true,
+          me: null,
+          presentationLifetimeId: 'notification-test-lifetime',
+        } as unknown as AuthContextValue
+      }
+    >
+      {children}
+    </AuthContext.Provider>
   )
 }
 
@@ -566,13 +576,15 @@ describe('AppHeader notification tray presentation', () => {
     notificationMocks.notifications.push(
       pending,
       { ...pending, id: 'approved', approvalState: 'approved' },
-      { ...pending, id: 'denied', approvalState: 'denied' }
+      { ...pending, id: 'denied', approvalState: 'denied' },
+      { ...pending, id: 'decided-elsewhere', approvalState: 'already_decided' }
     )
 
     render(<AppHeader />)
     fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
-    const [pendingCard, approvedCard, deniedCard] = screen.getAllByTestId('notification-menu-item')
-    assert(pendingCard && approvedCard && deniedCard)
+    const [pendingCard, approvedCard, deniedCard, neutralCard] =
+      screen.getAllByTestId('notification-menu-item')
+    assert(pendingCard && approvedCard && deniedCard && neutralCard)
     const approve = within(pendingCard).getByRole('button', { name: 'Approve' })
     const deny = within(pendingCard).getByRole('button', { name: 'Deny' })
     const remove = within(pendingCard).getByRole('button', { name: 'Delete notification' })
@@ -589,6 +601,10 @@ describe('AppHeader notification tray presentation', () => {
     expect(within(approvedCard).queryByText('Approved', { exact: true })).toBeNull()
     expect(within(approvedCard).queryByRole('button', { name: 'Approve' })).toBeNull()
     expect(within(deniedCard).getByText('Denied', { exact: true })).toBeTruthy()
+    // A request the Host says was decided elsewhere offers no decision and claims none.
+    expect(within(neutralCard).queryByRole('button', { name: 'Approve' })).toBeNull()
+    expect(within(neutralCard).queryByRole('button', { name: 'Deny' })).toBeNull()
+    expect(within(neutralCard).queryByText('Denied', { exact: true })).toBeNull()
   })
 
   it('renders a plugin alert without a target as a non-interactive card', () => {

@@ -247,10 +247,16 @@ describe('TelegramAdapter verification command', () => {
     getHandler()(makeCtx('/verify 654321'))
     await tick()
 
-    expect(logSpy.mock.calls.map(call => String(call[0])).join('\n')).not.toContain('654321')
-    expect(logSpy.mock.calls.map(call => String(call[0])).join('\n')).toContain(
-      '/verify [redacted]'
-    )
+    const lines = logSpy.mock.calls.map(call => String(call[0]))
+    expect(lines.join('\n')).not.toContain('654321')
+    // Witness: the receive log line was written for this message, with its length only.
+    expect(
+      lines
+        .filter(line => line.startsWith('{'))
+        .map(line => JSON.parse(line) as { msg?: string; textLength?: number })
+        .filter(entry => entry.msg === 'telegram_message_received')
+        .map(entry => entry.textLength)
+    ).toEqual(['/verify 654321'.length])
     logSpy.mockRestore()
   })
 })

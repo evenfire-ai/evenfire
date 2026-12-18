@@ -441,6 +441,10 @@ export interface ConversationStore {
   shutdown?(): Promise<void>
 }
 
+function refusedRpcEnd(): EndObsoleteApprovalSessionResult {
+  return { ended: false, sessionId: null, refused: 'rpc_session' }
+}
+
 export class InMemoryConversationStore implements ConversationStore {
   private readonly map = new Map<string, Conversation>()
   private readonly evictCallbacks: EvictCallback[] = []
@@ -665,9 +669,12 @@ export class InMemoryConversationStore implements ConversationStore {
     // (`selectSessionById` first, dispatcher `end_obsolete_approval_session`).
     // An end addressed to an older id never removes the newer session now under
     // the same key; only a key-only call ends whatever is under the key.
+    // A desktop (rpc) session never ends, on every store: the SQLite worker
+    // refuses it, and the dual store must not drop here what SQLite keeps.
     if (params.sessionId) {
       for (const [key, conv] of this.map) {
         if (conv.id === params.sessionId) {
+          if (conv.channel_type === 'rpc') return refusedRpcEnd()
           this.map.delete(key)
           return { ended: true, sessionId: conv.id }
         }
@@ -677,6 +684,7 @@ export class InMemoryConversationStore implements ConversationStore {
     if (params.sessionKey) {
       const existing = this.map.get(params.sessionKey)
       if (!existing) return { ended: false, sessionId: null }
+      if (existing.channel_type === 'rpc') return refusedRpcEnd()
       this.map.delete(params.sessionKey)
       return { ended: true, sessionId: existing.id }
     }
