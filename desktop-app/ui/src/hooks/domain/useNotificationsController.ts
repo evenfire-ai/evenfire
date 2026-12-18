@@ -8,11 +8,12 @@ import type {
 } from '../../../../src/types'
 import type {
   AppNotification,
+  ApprovalNotificationState,
   DesktopNotificationPayload,
   DesktopNotificationPermission,
   Tone,
 } from '../../uiTypes'
-import type { ApprovalDecisionTarget } from './approvalDecision'
+import type { ApprovalDecisionSettlement, ApprovalDecisionTarget } from './approvalDecision'
 import type { PushNotificationInput, SetStatusFn } from './types'
 
 type WorkflowApprovalDecisionCallbackInput = {
@@ -44,7 +45,7 @@ interface UseNotificationsControllerParams {
   ) => Promise<void> | void
   /** §4.7.4: the central approval decider — the in-app bell funnels through it so
    *  the chat FSM badge converges when deciding from the notification panel. */
-  decideApproval: (target: ApprovalDecisionTarget) => Promise<void>
+  decideApproval: (target: ApprovalDecisionTarget) => Promise<ApprovalDecisionSettlement>
   pushToast: (msg: string, tone: Tone) => void
   setStatus: SetStatusFn
 }
@@ -128,6 +129,20 @@ function isSdkNotificationStreamEvent(
   event: WorkflowNotificationStreamEvent
 ): event is Extract<WorkflowNotificationStreamEvent, { type: 'sdk.notification' }> {
   return event.type === 'sdk.notification'
+}
+
+/**
+ * The state a resolution leaves on an approval notification. A decision the
+ * Host applied outranks the neutral `already_decided`, whichever surface's
+ * answer lands last: the neutral never hides it, and a decision replaces it.
+ */
+export function nextApprovalState(
+  current: ApprovalNotificationState | undefined,
+  incoming: ApprovalNotificationState
+): ApprovalNotificationState {
+  const keepsDecision =
+    incoming === 'already_decided' && (current === 'approved' || current === 'denied')
+  return keepsDecision ? current : incoming
 }
 
 export function useNotificationsController({
@@ -287,8 +302,10 @@ export function useNotificationsController({
       agentName: string
       taskId: string
       requestId: string
-      state: 'approved' | 'denied'
+      state: ApprovalNotificationState
     }) => {
+      // Read on `previous`, never on a closed-over list: two resolutions in one
+      // batch must see each other.
       setNotifications(previous =>
         previous.map(notification => {
           const approval = notification.approval
@@ -297,9 +314,12 @@ export function useNotificationsController({
             notification.agentName === agentName &&
             approval?.taskId === taskId &&
             approval.requestId === requestId
-          return matchesApproval
-            ? { ...notification, read: true, approvalState: state }
-            : notification
+          if (!matchesApproval) return notification
+          return {
+            ...notification,
+            read: true,
+            approvalState: nextApprovalState(notification.approvalState, state),
+          }
         })
       )
     },

@@ -58,12 +58,12 @@ export async function exerciseGfsBulkOperatorJourney(page: Page): Promise<void> 
     const workflowRecipe = seedGfsWorkflowRecipeFixture(workflowName)
     const grantPanel = () =>
       page.getByRole('dialog', { name: `Share folder ${fixture.name}`, exact: true })
+    // Openable rows (folders, previewable files) render as role="button"
+    // labelled "Open <name>", so they no longer expose the listitem role.
     const folderRow = (name: string) =>
       page
         .getByRole('list', { name: 'Current folder resources' })
-        .getByRole('listitem')
-        .filter({ has: page.getByRole('button', { name, exact: true }) })
-        .first()
+        .getByRole('button', { name: `Open ${name}`, exact: true })
 
     await test.step('operator logs in and navigates to Global File System through the sidebar', async () => {
       await loginControlUi(page)

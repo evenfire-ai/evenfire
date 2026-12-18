@@ -14,8 +14,9 @@ named `chatllm` you can message immediately.
   (the cluster is started with `--memory=10240 --cpus=6` and Calico CNI)
 - **minikube** v1.30+ (`brew install minikube`)
 - **kubectl**
+- **jq**
 - **python3** (used by the JWT key sync)
-- **Node.js 24.22.1 or later** (use the Node 24 version pinned in `.nvmrc` for Desktop and the validation harness)
+- **Node.js 24.22.3 or later** (use the Node 24 version pinned in `.nvmrc` for Desktop and the validation harness)
 - **git**, **make**, and **ruby** (ruby renders the control-api DB migration
   overlay; ships with macOS, `apt-get install ruby` on Debian/Ubuntu)
 - One LLM API key. Setup picks the agent's provider automatically from
@@ -130,7 +131,9 @@ Useful re-runs (setup rebuilds the database by default, so keep it with
 cold-start crash; see the troubleshooting table) ·
 `ARGS="--force-keys"` (regenerate the JWT chain) ·
 `ARGS="--seed-profile=e2e"` or `make minikube-setup-e2e` (adds the E2E fixture
-set: test user, `e2e-*` recipes, demo MCP servers).
+set: test user, `e2e-*` recipes, demo MCP servers). Demo connectors are
+selected when `context1` is first created; a rerun preserves its existing
+selection. Use Control UI to add demo connectors to an existing context.
 
 ## 3. Say hello — desktop app
 
@@ -207,8 +210,12 @@ curl -s -X POST "$RPC/api/v1/rpc/hosts/$HOST/approvals/approve" \
 Setup does not read Telegram values from `.env`; channel credentials are set
 only through the Control UI (or the admin API).
 
-Approval requests arrive on Telegram with inline **Approve / Deny** buttons.
-Details: [Connect Telegram](../how-to/connect-telegram.md).
+A Telegram session runs at `allow_all` on a Host with no approval ceiling, so
+its tool calls run with no approval message, and a guardrail `ask` is refused.
+When the Host's `spec.approval.modeCeiling` or the Telegram cap keeps the
+session below `allow_all`, tool approvals arrive on Telegram with inline
+**Approve / Deny** buttons. Details: [Connect Telegram](../how-to/connect-telegram.md)
+and [Configure approvals](../how-to/configure-approvals.md#approval-modes).
 
 ## Troubleshooting
 

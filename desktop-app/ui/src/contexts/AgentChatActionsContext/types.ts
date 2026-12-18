@@ -1,6 +1,13 @@
 import type { ReactNode, RefObject } from 'react'
 import type { ChatDeleteFence } from '../../../../src/types'
-import type { ComposerImageAttachment, ComposerReferenceAttachment } from '../../uiTypes'
+import type {
+  ComposerImageAttachment,
+  ComposerImageReadOwner,
+  ComposerReferenceAttachment,
+} from '../../uiTypes'
+
+/** Outcome of the fenced storage mutation, independent of navigation. */
+export type ChatDeleteOutcome = 'deleted' | 'retryable-failure' | 'stale-authority'
 
 export interface QueuedChatDelete {
   agentRef: string
@@ -25,10 +32,14 @@ export interface AgentChatActionsContextValue {
     agentRef: string,
     chatId: string,
     deletion: QueuedChatDelete
-  ) => Promise<void>
+  ) => Promise<ChatDeleteOutcome>
   handleSelectChat: (chatId: string) => Promise<void>
   clearComposerSendError: () => void
-  handleAddComposerImageAttachments: (attachments: ComposerImageAttachment[]) => void
+  captureComposerImageReadOwner: () => ComposerImageReadOwner
+  handleAddComposerImageAttachments: (
+    attachments: ComposerImageAttachment[],
+    owner?: ComposerImageReadOwner
+  ) => void
   handleUpdateComposerImageAttachment: (attachment: ComposerImageAttachment) => void
   handleRemoveComposerImageAttachment: (attachmentId: string) => void
   handleAddComposerFiles: (files: File[], draft: string) => void
@@ -38,6 +49,8 @@ export interface AgentChatActionsContextValue {
   handleClearComposerAttachments: () => void
   handleSendAgentMessage: (text: string, workspaceTabId?: string | null) => Promise<void>
   handleRetryFailedAgentSend: () => Promise<void>
+  /** Retry on the active chat's wake banner or offline indicator (E14). */
+  handleRetryActiveChatWake: () => Promise<void>
   handleRecoverFailedAgentSend: (workspaceTabId?: string | null) => void
   handleDiscardFailedAgentSend: () => void
 }

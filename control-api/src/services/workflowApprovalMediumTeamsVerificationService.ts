@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { K8sGateway } from '../k8s.js'
 import { decodeTeamsTargetId, encodeTeamsTargetId } from '../utils/teamsTargetId.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
@@ -257,10 +258,15 @@ export async function resolveTeamsCommunicationChannelTarget(params: {
   return target
 }
 
+/**
+ * Stores the confirmed conversation on the channel. `confirmedAt` is the date of
+ * the first confirmation: a later one keeps it, and writes nothing when it would
+ * change nothing else, because every write reaches the watchers of the channel.
+ */
 export async function addTeamsTargetAssociation(
   gateway: K8sGateway,
   target: TeamsApprovalTarget,
-  identity: TeamsIdentity & { userId: string; replyInThreads?: boolean }
+  identity: TeamsIdentity & { userId: string }
 ): Promise<void> {
   if (target.providerWorkspaceId && identity.providerWorkspaceId !== target.providerWorkspaceId) {
     throw new Error('teams_tenant_mismatch')
@@ -289,12 +295,9 @@ export async function addTeamsTargetAssociation(
       const existing = existingIndex >= 0 ? nextGroups[existingIndex]! : null
       const userIds = new Set(normalizeStringArray(existing?.userIds))
       userIds.add(identity.providerUserId)
+      // A conversation keeps its stored choice; a new one replies in the thread.
       const replyInThreads =
-        identity.replyInThreads !== undefined
-          ? identity.replyInThreads
-          : typeof existing?.replyInThreads === 'boolean'
-            ? existing.replyInThreads
-            : true
+        typeof existing?.replyInThreads === 'boolean' ? existing.replyInThreads : true
       const nextGroup: TeamsGroup = {
         ...(existing ?? {}),
         channelId: identity.providerChannelId,
@@ -308,8 +311,22 @@ export async function addTeamsTargetAssociation(
         ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
         userIds: [...userIds],
         confirmedByUserId: identity.userId,
-        confirmedAt,
+        confirmedAt: existing?.confirmedAt ?? confirmedAt,
         replyInThreads,
+      }
+      const nextSettings = {
+        ...settings,
+        tenantId: optionalString(settings.tenantId) ?? identity.providerWorkspaceId,
+      }
+      if (
+        existing &&
+        isDeepStrictEqual(
+          { ...nextGroup, confirmedAt: undefined },
+          { ...existing, confirmedAt: undefined }
+        ) &&
+        isDeepStrictEqual(nextSettings, settings)
+      ) {
+        return null
       }
       if (existingIndex >= 0) {
         nextGroups[existingIndex] = nextGroup
@@ -319,10 +336,7 @@ export async function addTeamsTargetAssociation(
       return {
         spec: {
           ...spec,
-          teamsSettings: {
-            ...settings,
-            tenantId: optionalString(settings.tenantId) ?? identity.providerWorkspaceId,
-          },
+          teamsSettings: nextSettings,
           teams: nextGroups,
         },
       }

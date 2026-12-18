@@ -43,13 +43,34 @@ export class ControlApiError extends Error {
 }
 
 /**
+ * The 502 this client answers when an upstream body does not parse as JSON. A
+ * 502 control-api itself sends parses, so callers that give a meaning to the
+ * status can tell the two apart; `upstreamStatus` is the status that came back.
+ */
+export class ControlApiNonJsonResponseError extends ControlApiError {
+  constructor(
+    message: string,
+    readonly upstreamStatus: number,
+    responseHeaders: Record<string, string>
+  ) {
+    super(
+      message,
+      502,
+      { error: 'Upstream returned non-JSON body', status: upstreamStatus },
+      responseHeaders
+    )
+  }
+}
+
+/**
  * control-api sends the public `401 {error:{code:'invalid_session'}}` envelope from
  * `/external/users/:id/me` and the `/external/auth/*` session routes; `/external/auth/verify`
  * is the exception and answers a bare 401. Every route behind
  * its `requireValidExternalSessionToken` (`/external/users/*` except `/me`,
  * `/external/teams/*`, `/external/members/*` and the other session-plane routes) answers
  * an ended session with a bare 401, the same body its service-credential guard sends when
- * it refuses this edge's credential; the two cannot be told apart.
+ * it refuses this edge's credential. Only the guard's refusal header tells the two apart
+ * (isControlApiServiceCredentialRejection).
  */
 export function isControlApiInvalidSession(error: unknown): error is ControlApiError {
   if (!(error instanceof ControlApiError) || error.status !== 401) return false
@@ -61,6 +82,26 @@ export function isControlApiInvalidSession(error: unknown): error is ControlApiE
     envelope !== null &&
     'code' in envelope &&
     envelope.code === 'invalid_session'
+  )
+}
+
+/**
+ * control-api's internal-service gate (control-api/src/middleware/internalServiceAuth.ts) marks
+ * every refusal of a caller's own service credential with this header and value, beside the bare
+ * `401 {"error":"Unauthorized"}` a route also sends for an ended session or a missing account.
+ */
+const INTERNAL_SERVICE_AUTH_REFUSAL_HEADER = 'x-internal-service-auth-refusal'
+const INTERNAL_SERVICE_CREDENTIAL_REJECTED = 'service_credential_rejected'
+
+/**
+ * A 401 in which control-api refused this edge's own service credential, not the member's
+ * session: an outage of the edge, which signing in again cannot fix.
+ */
+export function isControlApiServiceCredentialRejection(error: unknown): error is ControlApiError {
+  return (
+    error instanceof ControlApiError &&
+    error.status === 401 &&
+    error.headers[INTERNAL_SERVICE_AUTH_REFUSAL_HEADER] === INTERNAL_SERVICE_CREDENTIAL_REJECTED
   )
 }
 
@@ -95,6 +136,30 @@ export class ControlApiPathError extends ControlApiError {
     super('Control API request path is not allowed', 400, { error: 'invalid_request' })
     this.name = 'ControlApiPathError'
   }
+}
+
+export type ControlApiFailureLogFields = Readonly<{ error: string; upstreamStatus?: number }>
+
+/**
+ * The `error` a route logs for a control-api answer it could not use. Such an answer carries
+ * no error object, so it has no class to name.
+ */
+export const UNUSABLE_CONTROL_API_ANSWER = 'unusable_answer'
+
+/**
+ * What an edge route may log about a failed control-api call: the error's class and, when
+ * control-api answered, the status it answered (for a non-JSON body, the status that came back,
+ * not the 502 this client turns it into). Never the message, which embeds the control-api path
+ * and upstream error text, and never the body.
+ */
+export function controlApiFailureLogFields(error: unknown): ControlApiFailureLogFields {
+  // `constructor.name`, not `name`: ControlApiNonJsonResponseError inherits ControlApiError's.
+  const errorClass = error instanceof Error ? error.constructor.name : typeof error
+  if (error instanceof ControlApiNonJsonResponseError) {
+    return { error: errorClass, upstreamStatus: error.upstreamStatus }
+  }
+  if (error instanceof ControlApiError) return { error: errorClass, upstreamStatus: error.status }
+  return { error: errorClass }
 }
 
 const DOT_SEGMENT = /^(?:\.|\.\.)$/
@@ -153,6 +218,9 @@ const FORWARDABLE_RESPONSE_HEADERS = [
   'x-ratelimit-remaining',
   'x-ratelimit-reset',
   'x-request-id',
+  // Only the GFS watch routes emit it; their client picks its reaction from it
+  // without reading the body.
+  'x-watch-error',
 ] as const
 
 function forwardableResponseHeaders(headers: Headers, status: number): Record<string, string> {
@@ -167,14 +235,24 @@ function forwardableResponseHeaders(headers: Headers, status: number): Record<st
   if (status === 503 && headers.get('cache-control')?.trim().toLowerCase() === 'no-store') {
     result['cache-control'] = 'no-store'
   }
+  // Kept for isControlApiServiceCredentialRejection, and only as its one literal value. No
+  // relay allowlist names it, so it never reaches a public response.
+  if (
+    status === 401 &&
+    headers.get(INTERNAL_SERVICE_AUTH_REFUSAL_HEADER) === INTERNAL_SERVICE_CREDENTIAL_REJECTED
+  ) {
+    result[INTERNAL_SERVICE_AUTH_REFUSAL_HEADER] = INTERNAL_SERVICE_CREDENTIAL_REJECTED
+  }
   return result
 }
 
-function buildUrl(
-  path: string,
-  query?: Record<string, string | undefined>,
-  rawQueryString?: string
-): string {
+/**
+ * A list value is sent as one parameter per element, in order, so a repeated
+ * query key reaches control-api with every value.
+ */
+export type ControlApiQuery = Record<string, string | readonly string[] | undefined>
+
+function buildUrl(path: string, query?: ControlApiQuery, rawQueryString?: string): string {
   assertControlApiPathAllowed(path)
   if (rawQueryString !== undefined) assertControlApiRawQueryAllowed(rawQueryString)
   if (query !== undefined && rawQueryString !== undefined) {
@@ -185,8 +263,10 @@ function buildUrl(
   const url = new URL(`${base}${normalizedPath}`)
   if (query) {
     for (const [key, value] of Object.entries(query)) {
-      if (value !== undefined && value !== '') {
-        url.searchParams.set(key, value)
+      if (Array.isArray(value)) {
+        for (const item of value) url.searchParams.append(key, String(item))
+      } else if (value !== undefined && value !== '') {
+        url.searchParams.set(key, String(value))
       }
     }
   }
@@ -214,10 +294,12 @@ export async function controlApiRequestWithStatus<T>(
   method: RequestMethod,
   path: string,
   options?: {
-    query?: Record<string, string | undefined>
+    query?: ControlApiQuery
     body?: unknown
     userSessionToken?: string
     extraHeaders?: Record<string, string>
+    signal?: AbortSignal
+    redirect?: RequestRedirect
   }
 ): Promise<ControlApiResponse<T>> {
   // Build and validate the URL before any credential enters a request object.
@@ -240,7 +322,13 @@ export async function controlApiRequestWithStatus<T>(
     method === 'GET' || method === 'HEAD' ? 'read' : 'mutation'
   let response: Response
   try {
-    response = await fetch(url, { method, headers, body })
+    response = await fetch(url, {
+      method,
+      headers,
+      body,
+      signal: options?.signal,
+      ...(options?.redirect ? { redirect: options.redirect } : {}),
+    })
   } catch {
     throw new ControlApiTransportError(operation, 'dispatch')
   }
@@ -267,10 +355,9 @@ export async function controlApiRequestWithStatus<T>(
   }
 
   if (parseError) {
-    throw new ControlApiError(
+    throw new ControlApiNonJsonResponseError(
       `Control API ${method} ${path} returned non-JSON body (status=${response.status})`,
-      502,
-      { error: 'Upstream returned non-JSON body', status: response.status },
+      response.status,
       forwardableResponseHeaders(response.headers, 502)
     )
   }
@@ -295,7 +382,7 @@ export async function controlApiRequest<T>(
   method: RequestMethod,
   path: string,
   options?: {
-    query?: Record<string, string | undefined>
+    query?: ControlApiQuery
     body?: unknown
     userSessionToken?: string
     extraHeaders?: Record<string, string>
@@ -309,7 +396,7 @@ export async function controlApiBinaryRequestWithStatus(
   method: 'GET',
   path: string,
   options?: {
-    query?: Record<string, string | undefined>
+    query?: ControlApiQuery
     userSessionToken?: string
     extraHeaders?: Record<string, string>
   }
@@ -364,13 +451,14 @@ export async function controlApiStreamRequest(
   method: RequestMethod,
   path: string,
   options?: {
-    query?: Record<string, string | undefined>
+    query?: ControlApiQuery
     rawQueryString?: string
     userSessionToken?: string
     extraHeaders?: Record<string, string>
     signal?: AbortSignal
     body?: unknown
     throwOnHttpError?: boolean
+    redirect?: RequestRedirect
   }
 ): Promise<Response> {
   // Build and validate the URL before any credential enters a request object.
@@ -392,6 +480,7 @@ export async function controlApiStreamRequest(
     headers,
     signal: options?.signal,
     body: options?.body as BodyInit | null | undefined,
+    ...(options?.redirect ? { redirect: options.redirect } : {}),
   }
   if (options?.body && typeof options.body === 'object' && Symbol.asyncIterator in options.body) {
     fetchInit.duplex = 'half'

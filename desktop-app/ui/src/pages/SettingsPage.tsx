@@ -34,6 +34,7 @@ import type {
   DesktopAppInfo,
   DesktopReleaseStatus,
   ExternalChannelsSummary,
+  NotificationPreferenceMedium,
   ProfileSettingsOpenOptions,
 } from '../../../src/types'
 import type { SettingsPageProps } from './SettingsPage.types'
@@ -318,9 +319,8 @@ export function SettingsPage({
     checkedAt: null,
     loading: false,
   })
-  const [draftPreferredMedium, setDraftPreferredMedium] = useState<'telegram' | 'slack' | null>(
-    channelNotificationPreferences.preferredMedium
-  )
+  const [draftPreferredMedium, setDraftPreferredMedium] =
+    useState<NotificationPreferenceMedium | null>(channelNotificationPreferences.preferredMedium)
   const [draftChannelFallbackEnabled, setDraftChannelFallbackEnabled] = useState(
     channelNotificationPreferences.channelFallbackEnabled
   )
@@ -449,9 +449,11 @@ export function SettingsPage({
 
   const hasInAppChanges = draftSettings.inApp !== notificationSettings.inApp
   const hasDesktopChanges = draftSettings.desktop !== notificationSettings.desktop
-  const hasChannelPreferenceChanges =
-    draftPreferredMedium !== channelNotificationPreferences.preferredMedium ||
+  const preferredMediumChanged =
+    draftPreferredMedium !== channelNotificationPreferences.preferredMedium
+  const channelFallbackChanged =
     draftChannelFallbackEnabled !== channelNotificationPreferences.channelFallbackEnabled
+  const hasChannelPreferenceChanges = preferredMediumChanged || channelFallbackChanged
 
   useEffect(() => {
     setDraftPreferredMedium(channelNotificationPreferences.preferredMedium)
@@ -834,8 +836,8 @@ export function SettingsPage({
                     <h3 id="settings-channel-fallback-heading">Channel fallback</h3>
                     <p className="muted">
                       SDK workflow notifications are delivered to the desktop app first. Choose
-                      whether Telegram or Slack should receive them if the desktop app does not
-                      acknowledge in time.
+                      whether Telegram, Slack or Teams should receive them if the desktop app does
+                      not acknowledge in time.
                     </p>
                   </div>
                 </div>
@@ -851,8 +853,12 @@ export function SettingsPage({
                     }
                     onChange={event => {
                       const value = event.target.value
+                      // The picked value is one of the options rendered below; the
+                      // empty option is the only other value and means automatic.
                       setDraftPreferredMedium(
-                        value === 'telegram' || value === 'slack' ? value : null
+                        channelNotificationPreferences.verifiedMedia.find(
+                          medium => medium === value
+                        ) ?? null
                       )
                     }}
                   >
@@ -863,7 +869,7 @@ export function SettingsPage({
                     </option>
                     {channelNotificationPreferences.verifiedMedia.map(medium => (
                       <option key={medium} value={medium}>
-                        {medium === 'telegram' ? 'Telegram' : 'Slack'}
+                        {socialChannelLabel(medium)}
                       </option>
                     ))}
                   </SelectInput>
@@ -875,7 +881,9 @@ export function SettingsPage({
                     disabled={channelNotificationPreferencesLoading}
                     onChange={event => setDraftChannelFallbackEnabled(event.target.checked)}
                   />
-                  <span>Allow Telegram/Slack fallback when desktop delivery is unavailable</span>
+                  <span>
+                    Allow Telegram, Slack or Teams fallback when desktop delivery is unavailable
+                  </span>
                 </label>
                 {hasChannelPreferenceChanges ? (
                   <div className="settings-actions">
@@ -884,8 +892,19 @@ export function SettingsPage({
                       disabled={channelNotificationPreferencesSaving}
                       onClick={() =>
                         void onSaveChannelNotificationPreferences({
-                          preferredMedium: draftPreferredMedium,
-                          channelFallbackEnabled: draftChannelFallbackEnabled,
+                          // Only the fields the user changed are sent; an absent field
+                          // keeps its stored value, so a held copy that another surface
+                          // has since changed is not written back.
+                          ...(preferredMediumChanged
+                            ? { preferredMedium: draftPreferredMedium }
+                            : {}),
+                          // The server turns the fallback on only with the opt-in
+                          // marker, so turning it on always carries it.
+                          ...(channelFallbackChanged
+                            ? draftChannelFallbackEnabled
+                              ? { channelFallbackEnabled: true, channelFallbackOptIn: true }
+                              : { channelFallbackEnabled: false }
+                            : {}),
                         })
                       }
                     >

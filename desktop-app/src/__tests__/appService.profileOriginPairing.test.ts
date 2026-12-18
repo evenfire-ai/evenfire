@@ -4,6 +4,14 @@ import {
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 
+// AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
+// are placeholders, so the real request would go out to the network: no server has published one.
+vi.mock('../profileOriginDiscovery.js', () => ({
+  getDiscoveredProfileUiOrigin: () => null,
+  refreshProfileOrigin: vi.fn(async () => undefined),
+  retainProfileOriginsForRestUrls: vi.fn(),
+}))
+
 afterEach(async () => {
   await cleanupNativeCommitTestHarness()
   vi.restoreAllMocks()
@@ -17,7 +25,6 @@ type LinkService = {
   createGfsResourceDeepLink: (uri: string) => Promise<{ url: string }>
   suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
   stopAllStreams: () => void
-  ensureEntityChangeConnection: () => void
 }
 
 const appLocation = {
@@ -32,7 +39,6 @@ async function useRealAppServiceLocation(service: LinkService): Promise<void> {
   vi.spyOn(driver, 'getActiveSandboxUiLocation').mockReturnValue(appLocation)
   service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn().mockResolvedValue(undefined)
   service.stopAllStreams = vi.fn()
-  service.ensureEntityChangeConnection = vi.fn()
 }
 
 function authenticate(service: LinkService, suffix: string): void {
@@ -62,7 +68,7 @@ describe('AppService active Profile origin pairing', () => {
     const service = harness.service as LinkService
     await useRealAppServiceLocation(service)
 
-    expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl()).toBe(
+    expect(harness.runtimeConfig.getActiveDeploymentProfileUiBaseUrl(null)).toBe(
       'https://profile.dev.example.test'
     )
     authenticate(service, 'development')

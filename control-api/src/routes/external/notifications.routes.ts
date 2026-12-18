@@ -30,6 +30,7 @@ import {
   getUserNotificationPreferences,
   upsertUserNotificationPreferences,
 } from '../../services/userNotificationPreferencesService.js'
+import { setStreamHeaders } from '../streamHeaders.js'
 
 const logger = rootLogger.child({ module: 'external-notification-stream' })
 
@@ -81,15 +82,6 @@ type StreamMessage =
 
 function writeStreamMessage(res: Response, message: StreamMessage): boolean {
   return res.write(`${JSON.stringify(message)}\n`)
-}
-
-function setStreamHeaders(res: Response): void {
-  res.status(200)
-  res.setHeader('content-type', 'application/x-ndjson; charset=utf-8')
-  res.setHeader('cache-control', 'no-cache, no-transform')
-  res.setHeader('connection', 'keep-alive')
-  res.setHeader('x-accel-buffering', 'no')
-  res.flushHeaders?.()
 }
 
 export function createExternalNotificationsRouter(): Router {
@@ -487,6 +479,7 @@ export function createExternalNotificationsRouter(): Router {
             preferredMedium: body.preferredMedium,
             preferredAccountId: body.preferredAccountId,
             channelFallbackEnabled: body.channelFallbackEnabled,
+            channelFallbackOptIn: body.channelFallbackOptIn,
           })
         )
       } catch (error) {
@@ -494,10 +487,17 @@ export function createExternalNotificationsRouter(): Router {
         if (
           message === 'invalid_preferred_medium' ||
           message === 'invalid_channel_fallback_enabled' ||
+          message === 'invalid_channel_fallback_opt_in' ||
           message === 'preferred_medium_not_verified' ||
           message === 'preferred_account_not_found'
         ) {
           res.status(400).json({ error: message })
+          return
+        }
+        // The client's view of the fallback is stale: it sent true without the
+        // opt-in marker over a stored false (or no row). Nothing was written.
+        if (message === 'channel_fallback_opt_in_required') {
+          res.status(409).json({ error: message })
           return
         }
         throw error

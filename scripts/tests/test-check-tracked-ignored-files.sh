@@ -151,7 +151,7 @@ if [ "$not_repo_exit" -ne 0 ]; then pass; else fail 'outside a git repository: e
 # in that job only, once, with no key (if, continue-on-error, shell, env, working-directory)
 # that could skip or soften them. The job's own keys and the workflow's top-level defaults and
 # env are pinned by scripts/tests/test-validate-release-version-bumps.sh, which runs in this job
-# on pull requests into dev.
+# on pull requests into dev and in dev's merge queue.
 for step in 'bash scripts/ci/check-tracked-ignored-files.sh' \
   'bash scripts/tests/test-check-tracked-ignored-files.sh'; do
   # shellcheck disable=SC2016 # Ruby source.

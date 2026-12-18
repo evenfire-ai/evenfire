@@ -9,6 +9,7 @@ import {
   createMockCoreApi,
   createMockNetworkingApi,
   createMockRbacApi,
+  signedAssertionRpcProxyDeployment,
 } from '../test/__fixtures__/testMocks'
 import {
   HostFleetReconcileError,
@@ -59,6 +60,7 @@ vi.mock('./config', () => ({
     gfscPort: 8087,
     desktopPort: 3000,
     rpcProxyNamespace: 'rpc-proxy',
+    hostRpcProxyEdgeProtocol: 'signed-assertion-v1',
     channelsNamespace: 'channels',
     hostK8sRequestTimeoutMs: 30_000,
     hostFullReconcileConcurrency: 2,
@@ -1499,8 +1501,11 @@ describe('HostReconciler Host inventory mutation authority', () => {
     })
     vi.spyOn(reconciler as any, 'hasChannelIngress').mockReturnValue(false)
     appsApi.createNamespacedDeployment.mockRejectedValueOnce({ code: 409 })
-    appsApi.readNamespacedDeployment.mockRejectedValueOnce({ code: 404 })
-    appsApi.readNamespacedDeployment.mockImplementationOnce(async () => {
+    let hostDeploymentReads = 0
+    appsApi.readNamespacedDeployment.mockImplementation(async ({ name }: { name: string }) => {
+      if (name === 'rpc-proxy') return signedAssertionRpcProxyDeployment()
+      hostDeploymentReads += 1
+      if (hostDeploymentReads === 1) throw { code: 404 }
       current = {
         ...host,
         generation: 4,
@@ -1519,7 +1524,12 @@ describe('HostReconciler Host inventory mutation authority', () => {
     await expect(reconciler.reconcile(host)).rejects.toThrow(/Host spec generation/)
 
     expect(appsApi.createNamespacedDeployment).toHaveBeenCalledTimes(1)
-    expect(appsApi.readNamespacedDeployment).toHaveBeenCalledTimes(2)
+    // Two Host reads, plus the RPC Proxy cohort read the create waited on.
+    expect(hostDeploymentReads).toBe(2)
+    expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+      name: 'rpc-proxy',
+      namespace: 'rpc-proxy',
+    })
     expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
   })
 
@@ -1547,7 +1557,8 @@ describe('HostReconciler Host inventory mutation authority', () => {
     })
     vi.spyOn(reconciler as any, 'hasChannelIngress').mockReturnValue(false)
     appsApi.createNamespacedDeployment.mockRejectedValueOnce({ code: 409 })
-    appsApi.readNamespacedDeployment.mockImplementation(async () => {
+    appsApi.readNamespacedDeployment.mockImplementation(async ({ name }: { name: string }) => {
+      if (name === 'rpc-proxy') return signedAssertionRpcProxyDeployment()
       deploymentReads += 1
       if (deploymentReads === 2) {
         current = {
@@ -1575,7 +1586,13 @@ describe('HostReconciler Host inventory mutation authority', () => {
     }
 
     expect(appsApi.createNamespacedDeployment).not.toHaveBeenCalled()
-    expect(appsApi.readNamespacedDeployment).toHaveBeenCalledTimes(2)
+    // Two Host reads; the unlabelled existing Deployment also made the replace
+    // read the RPC Proxy cohort.
+    expect(deploymentReads).toBe(2)
+    expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+      name: 'rpc-proxy',
+      namespace: 'rpc-proxy',
+    })
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledTimes(1)
   })
 
@@ -1612,8 +1629,9 @@ describe('HostReconciler Host inventory mutation authority', () => {
     }
     const authority = { current: { known: true, generation: 9 } }
     wireAuthoritativeHost(reconciler, host, authority)
+    reconciler.setIsCommunicationChannelCacheSynced(() => true)
     const revisionStarted = deferred()
-    const releaseRevision = deferred<string>()
+    const releaseRevision = deferred<{ revision: string; notFoundSecretNames: Set<string> }>()
     vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockImplementation(
       async () => {
         revisionStarted.resolve(undefined)
@@ -1627,7 +1645,7 @@ describe('HostReconciler Host inventory mutation authority', () => {
     const pending = reconciler.patchChannelReaderRevisionAnnotation(host.name)
     await revisionStarted.promise
     authority.current = { known: false, generation: 10 }
-    releaseRevision.resolve('resolved-revision')
+    releaseRevision.resolve({ revision: 'resolved-revision', notFoundSecretNames: new Set() })
     await pending
 
     expect(patchDeployment).not.toHaveBeenCalled()
@@ -1655,8 +1673,9 @@ describe('HostReconciler Host inventory mutation authority', () => {
       let current: HostCRD = host
       reconciler.setResolveCurrentHost(name => (name === host.name ? current : undefined))
       reconciler.setHostWatchAuthority(() => ({ known: true, generation: 9 }))
+      reconciler.setIsCommunicationChannelCacheSynced(() => true)
       const revisionStarted = deferred()
-      const releaseRevision = deferred<string>()
+      const releaseRevision = deferred<{ revision: string; notFoundSecretNames: Set<string> }>()
       vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockImplementation(
         async () => {
           revisionStarted.resolve(undefined)
@@ -1670,7 +1689,7 @@ describe('HostReconciler Host inventory mutation authority', () => {
       const pending = reconciler.patchChannelReaderRevisionAnnotation(host.name)
       await revisionStarted.promise
       current = replaceCurrent(host)
-      releaseRevision.resolve('resolved-revision')
+      releaseRevision.resolve({ revision: 'resolved-revision', notFoundSecretNames: new Set() })
       await pending
 
       expect(patchDeployment).not.toHaveBeenCalled()
@@ -1698,9 +1717,11 @@ describe('HostReconciler Host inventory mutation authority', () => {
       liveRevision = 'revision-a'
       order.push('reconcile-a:write')
     })
-    vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockResolvedValue(
-      'revision-b'
-    )
+    reconciler.setIsCommunicationChannelCacheSynced(() => true)
+    vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockResolvedValue({
+      revision: 'revision-b',
+      notFoundSecretNames: new Set<string>(),
+    })
     const patchDeployment = vi
       .spyOn((reconciler as any).appsApi, 'patchNamespacedDeployment')
       .mockImplementation(async (request: any) => {

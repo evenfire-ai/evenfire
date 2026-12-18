@@ -259,16 +259,16 @@ run_build() {
     "DESCENDANT_PID_FILE=$DESCENDANT_PID_FILE" \
     "FAKE_RUNTIME_LIB=$BIN_DIR/fake-runtime-lib.sh" \
     "MINIKUBE_DOCKER_BUILDX_PLUGIN=$BIN_DIR/docker-buildx" \
-    MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS=1 \
-    MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=2 \
-    MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS=2 \
+    MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS=30 \
+    MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=30 \
+    MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS=30 \
     MINIKUBE_DOCKER_HEARTBEAT_SECONDS=1 \
     MINIKUBE_DOCKER_KILL_GRACE_SECONDS=1 \
-    MINIKUBE_STATUS_TIMEOUT_SECONDS=1 \
-    MINIKUBE_DOCKER_ENV_TIMEOUT_SECONDS=1 \
-    MINIKUBE_KUBECTL_TIMEOUT_SECONDS=1 \
+    MINIKUBE_STATUS_TIMEOUT_SECONDS=30 \
+    MINIKUBE_DOCKER_ENV_TIMEOUT_SECONDS=30 \
+    MINIKUBE_KUBECTL_TIMEOUT_SECONDS=30 \
     MINIKUBE_KUBECTL_REQUEST_TIMEOUT_SECONDS=1 \
-    MINIKUBE_IMAGE_INVENTORY_TIMEOUT_SECONDS=1 \
+    MINIKUBE_IMAGE_INVENTORY_TIMEOUT_SECONDS=30 \
     MINIKUBE_BASE_IMAGE_PULL_RETRIES=1 \
     MINIKUBE_BASE_IMAGE_PULL_DELAY_SECS=0 \
     MINIKUBE_PRELOAD_BASE_IMAGES=false \
@@ -440,18 +440,20 @@ assert_bounded_operation() {
   local operation="$1" status=0 label
   local output="$TMP_DIR/timeout-${operation}.out"
   local -a mode_env=()
+  # Only the probe under test gets a short deadline. run_build gives every
+  # other probe 30 s, so a success stub never races a scheduling stall.
   case "$operation" in
     status)
       label=minikube-status
-      mode_env=(FAKE_MINIKUBE_STATUS_MODE=hang)
+      mode_env=(FAKE_MINIKUBE_STATUS_MODE=hang MINIKUBE_STATUS_TIMEOUT_SECONDS=3)
       ;;
     nodes)
       label=minikube-get-nodes
-      mode_env=(FAKE_KUBECTL_NODES_MODE=hang)
+      mode_env=(FAKE_KUBECTL_NODES_MODE=hang MINIKUBE_KUBECTL_TIMEOUT_SECONDS=3)
       ;;
     docker-env)
       label=minikube-docker-env
-      mode_env=(FAKE_MINIKUBE_DOCKER_ENV_MODE=hang)
+      mode_env=(FAKE_MINIKUBE_DOCKER_ENV_MODE=hang MINIKUBE_DOCKER_ENV_TIMEOUT_SECONDS=3)
       ;;
   esac
   clear_runtime_state
@@ -524,9 +526,9 @@ run_build "$query_failure_output" valid \
   FAKE_DOCKER_QUERY_STATUS=1 \
   bash "$BUILD_SCRIPT" --only=control-api || query_failure_status=$?
 if [[ "$query_failure_status" -eq 1 ]] \
-  && grep -Fq 'images -q node:24.22.1-alpine' "$DOCKER_LOG" \
-  && ! grep -Fq 'pull node:24.22.1-alpine' "$DOCKER_LOG" \
-  && ! grep -Fq 'image inspect node:24.22.1-alpine' "$DOCKER_LOG" \
+  && grep -Fq 'images -q node:24.22.3-alpine' "$DOCKER_LOG" \
+  && ! grep -Fq 'pull node:24.22.3-alpine' "$DOCKER_LOG" \
+  && ! grep -Fq 'image inspect node:24.22.3-alpine' "$DOCKER_LOG" \
   && ! grep -Fq 'Manifest:' "$query_failure_output" \
   && [[ "$(<"$manifest")" == known-good-manifest ]]; then
   pass 'daemon inventory status 1 hard-fails without pull or manifest success'
@@ -565,8 +567,8 @@ run_build "$empty_query_output" valid \
   FAKE_DOCKER_PULL_STATUS=55 \
   bash "$BUILD_SCRIPT" --only=control-api || empty_query_status=$?
 if [[ "$empty_query_status" -eq 55 ]] \
-  && grep -Fq 'images -q node:24.22.1-alpine' "$DOCKER_LOG" \
-  && grep -Fq 'pull node:24.22.1-alpine' "$DOCKER_LOG" \
+  && grep -Fq 'images -q node:24.22.3-alpine' "$DOCKER_LOG" \
+  && grep -Fq 'pull node:24.22.3-alpine' "$DOCKER_LOG" \
   && ! grep -Fq 'Manifest:' "$empty_query_output" \
   && [[ "$(<"$manifest")" == known-good-manifest ]]; then
   pass 'only a successful empty daemon inventory is treated as image absence'

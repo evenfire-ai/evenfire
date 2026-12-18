@@ -184,8 +184,8 @@ else
   # ── B1: per-channel two-bot delivery (each delivery uses ITS channel's bot) ──
   fd_fake 'const h=require("http");const r=h.request({host:"127.0.0.1",port:8080,path:"/reset",method:"POST"},x=>x.resume());r.end()' >/dev/null 2>&1
   B1_TOKA="botA${TSX}"; B1_TOKB="botB${TSX}"; B1_CHATA="71${TSX}"; B1_CHATB="72${TSX}"
-  mkchan "figd-bota-${TSX}" "figd-seca-${TSX}" "$B1_TOKA" "$B1_CHATA" "uidA${TSX}"
-  mkchan "figd-botb-${TSX}" "figd-secb-${TSX}" "$B1_TOKB" "$B1_CHATB" "uidB${TSX}"
+  mkchan "figd-bota-${TSX}" "cc-figd-bota-${TSX}-credentials" "$B1_TOKA" "$B1_CHATA" "uidA${TSX}"
+  mkchan "figd-botb-${TSX}" "cc-figd-botb-${TSX}-credentials" "$B1_TOKB" "$B1_CHATB" "uidB${TSX}"
   B1_UA=$(seed_delivery "figd-b1a-${TSX}@clerum.io" "uidA${TSX}" "$B1_CHATA" "channels/figd-bota-${TSX}" "idmA${TSX}" "ddA${TSX}")
   B1_UB=$(seed_delivery "figd-b1b-${TSX}@clerum.io" "uidB${TSX}" "$B1_CHATB" "channels/figd-botb-${TSX}" "idmB${TSX}" "ddB${TSX}")
   B1_SA=$(wait_status "$B1_UA" sent); B1_SB=$(wait_status "$B1_UB" sent)
@@ -207,7 +207,7 @@ print('OK' if ok else 'BAD')
     no "B1 per-channel delivery (A=$B1_SA B=$B1_SB verdict=$B1_VERDICT)"
   fi
   cleanup_user "$B1_UA"; cleanup_user "$B1_UB"
-  del_chan "figd-bota-${TSX}" "figd-seca-${TSX}"; del_chan "figd-botb-${TSX}" "figd-secb-${TSX}"
+  del_chan "figd-bota-${TSX}" "cc-figd-bota-${TSX}-credentials"; del_chan "figd-botb-${TSX}" "cc-figd-botb-${TSX}-credentials"
 
   # ── B2: cross-bot identity block (D1 STRICT) at the control-api CONSULTA ──
   # Scope note: this exercises the consulta endpoint DIRECTLY (the reader's
@@ -276,7 +276,7 @@ console.log(JSON.stringify({ alias: (r && r.channelAlias) || null, match: !!(r &
 
   # ── B3: skipped_no_bot — channel whose Secret has no telegram-bot-token ──
   B3_M0=$(fd_metric); B3_M0=${B3_M0:-0}
-  mkchan "figd-nobot-${TSX}" "figd-secnb-${TSX}" "" "74${TSX}" "uidNB${TSX}"
+  mkchan "figd-nobot-${TSX}" "cc-figd-nobot-${TSX}-credentials" "" "74${TSX}" "uidNB${TSX}"
   B3_U=$(seed_delivery "figd-b3-${TSX}@clerum.io" "uidNB${TSX}" "74${TSX}" "channels/figd-nobot-${TSX}" "idmNB${TSX}" "ddNB${TSX}")
   B3_ST=$(wait_status "$B3_U" skipped_no_bot)
   B3_M1=$(fd_metric); B3_M1=${B3_M1:-0}
@@ -285,7 +285,7 @@ console.log(JSON.stringify({ alias: (r && r.channelAlias) || null, match: !!(r &
   else
     no "B3 skipped_no_bot (status=$B3_ST metric=$B3_M0→$B3_M1)"
   fi
-  cleanup_user "$B3_U"; del_chan "figd-nobot-${TSX}" "figd-secnb-${TSX}"
+  cleanup_user "$B3_U"; del_chan "figd-nobot-${TSX}" "cc-figd-nobot-${TSX}-credentials"
 fi
 
 # ─── B5/B6 pointers ────────────────────────────────────────────────────

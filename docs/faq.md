@@ -16,6 +16,13 @@ on it; changes to MPL-licensed files must stay under MPL when distributed,
 while larger works that combine with this code may carry their own licenses.
 See [LICENSE](../LICENSE).
 
+### Will contributions be relicensed?
+
+No. Files in this repository, including contributions, stay under MPL-2.0.
+Keyper Labs does not relicense those files under proprietary terms. A larger
+work in separate files may carry its own license, and the hosted service
+includes components that are not in this repository. See [CLA.md](../CLA.md).
+
 ### Is multi-tenancy or hosting included?
 
 No. This repo is the full **single-tenant** platform — one organization per

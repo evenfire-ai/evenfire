@@ -3,17 +3,20 @@ import { Fragment, type ReactNode, StrictMode, createElement, useLayoutEffect } 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
 import { buildGfsResourceDeepLink, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
 import { DESKTOP_ROUTES } from '@constants/navigation'
+import { THEME_STORAGE_KEY } from '@constants/theme'
 import { useAppController } from '@hooks/useAppController'
+import { resetGfsMermaidForTests } from '@lib/gfsMermaid'
 import type { GfsResourceNavigationRequest } from '@lib/gfsResourceNavigationIntent'
 import { activeWorkspaceTab } from '@lib/workspaceTabs'
 import type { FilesPageProps } from '@pages/FilesPage.types'
 import { App } from '@/App'
 import type { GfsResourceDeepLinkEnvelope } from '@/App.types'
 import {
+  downloadResult,
   resolveDeniedMessage,
   resolvedDirectory,
   resolvedFile,
@@ -231,7 +234,14 @@ vi.mock('@pages/SandboxUiPage', () => ({
     return null
   },
 }))
-vi.mock('@pages/SettingsPage', () => ({ SettingsPage: () => null }))
+const settingsHarness = vi.hoisted(() => ({ renderActual: false }))
+vi.mock('@pages/SettingsPage', async () => {
+  const actual = await vi.importActual<typeof import('@pages/SettingsPage')>('@pages/SettingsPage')
+  return {
+    SettingsPage: (props: Parameters<typeof actual.SettingsPage>[0]) =>
+      settingsHarness.renderActual ? createElement(actual.SettingsPage, props) : null,
+  }
+})
 vi.mock('@pages/UnavailablePage', () => ({ UnavailablePage: () => null }))
 vi.mock('@pages/WorkflowsPage', () => ({ WorkflowsPage: () => null }))
 
@@ -262,12 +272,6 @@ type Fixture = {
   resourceReadIdentities: Array<string | null>
   appList: ReturnType<typeof vi.fn>
   appLinkList: ReturnType<typeof vi.fn>
-  beginTrace: Array<{
-    id: number
-    intent: number
-    accepted: boolean
-    sessionGeneration: number | null
-  }>
   confirmedTrace: GfsResourceNavigationRequest[]
   activationTrace: Array<Record<string, unknown>>
   navTrace: Array<Record<string, unknown>>
@@ -499,7 +503,6 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
 
     const actual =
       await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
-    const beginTrace: Fixture['beginTrace'] = []
     const confirmedTrace: Fixture['confirmedTrace'] = []
     const activationTrace: Fixture['activationTrace'] = []
     const navTrace: Fixture['navTrace'] = []
@@ -515,17 +518,6 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
           intentAfter: realController?.navigationIntentSequence,
         })
         return result
-      }
-      const begin = realController.beginGfsResourceNavigation
-      realController.beginGfsResourceNavigation = (...args) => {
-        const request = begin(...args)
-        beginTrace.push({
-          id: args[0],
-          intent: request?.intentSequence ?? -1,
-          accepted: request !== null,
-          sessionGeneration: realController?.sessionGeneration ?? null,
-        })
-        return request
       }
       const beginConfirmed = realController.beginConfirmedGfsResourceNavigation
       realController.beginConfirmedGfsResourceNavigation = (...args) => {
@@ -573,7 +565,6 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
       resourceReadIdentities,
       appList,
       appLinkList,
-      beginTrace,
       confirmedTrace,
       activationTrace,
       navTrace,
@@ -1259,6 +1250,128 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
     const ackResult = await fixture.gfsAck.mock.results.at(-1)?.value
     transition(model, { kind: 'ack', id: link.id, applied: ackResult === true })
     assertObservation(model, await observe(fixture, link), true)
+  })
+
+  it('renders a reopened Mermaid preview and its expanded diagram in the appearance selected in Settings', async () => {
+    settingsHarness.renderActual = true
+    const priorTheme = window.localStorage.getItem(THEME_STORAGE_KEY)
+    const priorAttribute = document.documentElement.getAttribute('data-theme')
+    window.localStorage.setItem(THEME_STORAGE_KEY, 'light')
+    const earlierStarted = deferred<void>()
+    const earlierResult = deferred<void>()
+    const mermaid = (await import('mermaid')).default
+    const rect = { x: 0, y: 0, width: 100, height: 30 }
+    vi.stubGlobal('CSSStyleSheet', window.CSSStyleSheet)
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      }
+    )
+    const svgPrototype = SVGElement.prototype
+    const svgMethods = {
+      getBBox: () => rect,
+      getComputedTextLength: () => 100,
+    }
+    const priorDescriptors = Object.entries(svgMethods).map(([name, implementation]) => {
+      const prior = Object.getOwnPropertyDescriptor(svgPrototype, name)
+      Object.defineProperty(svgPrototype, name, { configurable: true, value: implementation })
+      return { name, prior }
+    })
+    let renderCount = 0
+    resetGfsMermaidForTests(async () => ({
+      default: {
+        ...mermaid,
+        render: async (...args: Parameters<typeof mermaid.render>) => {
+          const first = ++renderCount === 1
+          if (first) earlierStarted.resolve()
+          const rendered = await mermaid.render(...args)
+          if (first) await earlierResult.promise
+          return rendered
+        },
+      },
+    }))
+    const fence = String.fromCharCode(96).repeat(3)
+    const markdown = [fence + 'mermaid', 'flowchart LR', 'A[Start] --> B[Finish]', fence].join('\n')
+    const bytes = new TextEncoder().encode(markdown).buffer
+    const resource = resolvedFile('mermaid-appearance', 'Diagram.md')
+    const downloadPreview = vi.fn(async () => {
+      const downloaded = await downloadResult(resource, bytes)
+      return {
+        bytes: downloaded.bytes,
+        resource: { ...downloaded.resource, pathCache: downloaded.resource.pathCache ?? null },
+      }
+    })
+    const preview = {
+      gfsUri: resource.gfsUri,
+      name: resource.name,
+      bytes: bytes.byteLength,
+      kind: 'markdown' as const,
+    }
+    try {
+      const fixture = await mountWithHeldRealSession(null)
+      window.clerum.gfs.downloadPreview = downloadPreview
+      Object.assign(window.clerum, {
+        socialChannels: { getSummary: vi.fn(async () => ({ targets: [], accounts: [] })) },
+      })
+      await fixture.sessionStarted
+      fixture.releaseSession()
+      await waitFor(() => expect(fixture.getController().isAuthenticated).toBe(true))
+      await waitFor(() => expect(fixture.getController().initialExperienceLoading).toBe(false))
+      await act(async () => fixture.getController().openPreviewSection(preview))
+      await earlierStarted.promise
+      expect(document.documentElement.dataset.theme).toBe('light')
+      expect(screen.queryByRole('img', { name: 'Mermaid diagram' })).toBeNull()
+
+      await act(async () => fixture.getController().handleNavSelect(DESKTOP_ROUTES.settings))
+      expect(screen.queryByRole('article', { name: /Markdown preview/ })).toBeNull()
+      fireEvent.click(await screen.findByRole('tab', { name: 'Appearance' }))
+      fireEvent.click(await screen.findByRole('radio', { name: /Theme Dark/i }))
+      await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'))
+
+      await act(async () => fixture.getController().openPreviewSection(preview))
+      await waitFor(() => expect(downloadPreview).toHaveBeenCalledTimes(2))
+      await act(async () => earlierResult.resolve())
+      const inline = await screen.findByRole('img', { name: 'Mermaid diagram' })
+      fireEvent.click(screen.getByRole('button', { name: 'Open Mermaid diagram preview' }))
+      const expanded = within(screen.getByRole('region', { name: 'Mermaid diagram' })).getByRole(
+        'img'
+      )
+      expect(expanded.getAttribute('src')).toBe(inline.getAttribute('src'))
+      const uri = inline.getAttribute('src') ?? ''
+      const svg = new DOMParser().parseFromString(
+        decodeURIComponent(uri.slice(uri.indexOf(',') + 1)),
+        'image/svg+xml'
+      )
+      expect(svg.documentElement.textContent).toContain('Finish')
+      const styles = [...svg.querySelectorAll('style')].map(style => style.textContent).join('')
+      const fill = styles.match(
+        /\.node rect[^{]*\{[^}]*?\bfill\s*:\s*#([\da-f]{6}|[\da-f]{3})\b/i
+      )?.[1]
+      expect(fill, 'default flowchart node fill').toBeDefined()
+      const channels =
+        fill!.length === 3 ? [...fill!].map(digit => digit.repeat(2)) : fill!.match(/../g)!
+      const brightness = channels.reduce(
+        (sum, channel, index) =>
+          sum + parseInt(channel, 16) * ([0.2126, 0.7152, 0.0722][index] ?? 0),
+        0
+      )
+      expect(brightness, 'dark appearance of the remounted diagram').toBeLessThan(128)
+    } finally {
+      earlierResult.resolve()
+      resetGfsMermaidForTests()
+      settingsHarness.renderActual = false
+      if (priorTheme === null) window.localStorage.removeItem(THEME_STORAGE_KEY)
+      else window.localStorage.setItem(THEME_STORAGE_KEY, priorTheme)
+      if (priorAttribute === null) document.documentElement.removeAttribute('data-theme')
+      else document.documentElement.setAttribute('data-theme', priorAttribute)
+      for (const { name, prior } of priorDescriptors) {
+        if (prior) Object.defineProperty(svgPrototype, name, prior)
+        else Reflect.deleteProperty(svgPrototype, name)
+      }
+    }
   })
 
   it('does not let a later settings navigation be stolen by an in-flight GFS resolve', async () => {
@@ -1951,7 +2064,6 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
     expect(observationBeforeOpen.resourceReadCountById.get(link.id)).toBe(0)
     expect(observationBeforeOpen.actualResolverEntriesById.get(link.id)).toBe(0)
     expect(observationBeforeOpen.previewFetchesById.get(link.id)).toBe(0)
-    expect(fixture.beginTrace).toEqual([])
     expect(fixture.confirmedTrace).toEqual([])
     expect(filesHarness.props?.pendingGfsDeepLink ?? null).toBeNull()
 
@@ -1995,6 +2107,13 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
     expect(ackResult).toBe(true)
     expect(fixture.gfsQueue.list()).toEqual([])
     transition(model, { kind: 'ack', id: link.id, applied: true })
+    if (!uri.endsWith('f'.repeat(32))) {
+      await waitFor(() =>
+        expect(
+          fixture.gfsResolveStacks.filter(stack => stack.includes('useFilePreviewResourceActions'))
+        ).toHaveLength(1)
+      )
+    }
     const finalObservation = await observe(fixture, link)
     expect(finalObservation.actualResolverEntriesById.get(link.id)).toBe(
       uri.endsWith('f'.repeat(32)) ? 1 : 2

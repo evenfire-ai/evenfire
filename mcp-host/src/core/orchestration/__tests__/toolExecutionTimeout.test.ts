@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { tmpdir } from 'node:os'
 import type { Tool } from '../../interfaces'
+import { BasicSafety } from '../../safety/safety'
+import { DefaultToolOutputProcessor } from '../../safety/toolOutputProcessor'
 import { ShellTool } from '../../tools/shell'
+import { SimpleEventEmitter } from '../eventEmitter'
 import { executeWithTimeout } from '../toolExecutionTimeout'
+import { executeSingleTool } from '../toolUseLoopSingleTool'
 
 const context = { onOutput: () => {} }
 function tool(overrides: Partial<Tool> = {}): Tool {
@@ -150,5 +154,37 @@ describe('tool execution deadline', () => {
     )
     expect(result.content).toContain('100ms timeout')
     expect(result.duration_ms).toBeLessThan(6100)
+  })
+})
+
+describe('per-tool executionTimeoutMs', () => {
+  const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+  async function runSingle(t: Tool, toolTimeout: number) {
+    const safety = new BasicSafety()
+    return executeSingleTool(
+      { id: 'c1', name: 'test', arguments: {} },
+      {
+        toolRegistry: { get: () => t, listDefinitions: () => [], register: vi.fn() },
+        toolOutputProcessor: new DefaultToolOutputProcessor(safety),
+        safety,
+        events: new SimpleEventEmitter(),
+        toolTimeout,
+        toolProgressInterval: 0,
+      }
+    )
+  }
+  it('a tool that declares executionTimeoutMs outlives a lower loop toolTimeout', async () => {
+    const t = tool({
+      requiresSanitization: () => false,
+      executionTimeoutMs: () => 400,
+      execute: () => sleep(150).then(() => ({ content: 'done', is_error: false, duration_ms: 0 })),
+    })
+    await expect(runSingle(t, 50)).resolves.toMatchObject({ is_error: false, content: 'done' })
+  })
+  it('a tool without executionTimeoutMs still uses the loop toolTimeout', async () => {
+    const t = tool({
+      execute: () => sleep(300).then(() => ({ content: 'done', is_error: false, duration_ms: 0 })),
+    })
+    await expect(runSingle(t, 50)).resolves.toMatchObject({ is_error: true })
   })
 })

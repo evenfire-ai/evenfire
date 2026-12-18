@@ -28,8 +28,18 @@ function claimUrl(auth: McpHostRuntimeAuth, input: WorkflowApprovalNotificationC
   const url = new URL('/api/v1/workflow-approval-notifications/deliveries', auth.baseUrl)
   url.searchParams.set('medium', input.medium)
   url.searchParams.set('limit', String(input.limit))
-  for (const channelId of input.providerChannelIds) {
-    url.searchParams.append('providerChannelId', channelId)
+  if (input.medium === 'slack') {
+    // Slack claims by the polling CommunicationChannel's ref in its workspace;
+    // the conversation comes from each request's binding, so none is sent.
+    const communicationChannelRef = input.communicationChannelRef?.trim()
+    if (!communicationChannelRef) {
+      throw new Error('communicationChannelRef is required for a Slack claim')
+    }
+    url.searchParams.set('communicationChannelRef', communicationChannelRef)
+  } else {
+    for (const channelId of input.providerChannelIds) {
+      url.searchParams.append('providerChannelId', channelId)
+    }
   }
   if (input.providerWorkspaceId) {
     url.searchParams.set('providerWorkspaceId', input.providerWorkspaceId)

@@ -13,8 +13,11 @@
  * the warning when the assignment is new. Live references are never revalidated.
  *
  * The shape is shared by the Host and grant write paths so it cannot drift; the
- * success response gains an additive `warnings: StaleModelWarning[]` field (older
- * clients ignore it).
+ * success response gains an additive `warnings` field (older clients ignore it).
+ * On a Host write that list can also carry the capping check's
+ * `approval_ceiling_lowered`, `approval_policy_restricted`,
+ * `approval_channel_capped` or `approval_channels_unchecked` warnings
+ * (hostSpecValidation.ts `HostWriteWarning`); a client tells them apart by `code`.
  */
 export const STALE_MODEL_ASSIGNED = 'stale_model_assigned' as const
 

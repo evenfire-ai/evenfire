@@ -25,6 +25,7 @@ import {
   isGfsSessionAuthorityFailure,
 } from '@lib/gfsGrantErrors'
 import { hasGfsMoveSourcePermissions } from '@lib/gfsMovePermissions'
+import type { GfsResourceKind } from '@lib/gfsResourceActions'
 import { GfsGrantList } from '@/gfs/GfsGrantList'
 import type { GfsAccessRole } from '@/gfs/GfsGrantList'
 import {
@@ -208,6 +209,8 @@ export function useFilePreviewResourceActions({
       ? undefined
       : affordancesQuery.data
   const sourceParentId = resource?.parentResourceId ?? null
+  const resolvedKind: GfsResourceKind | null =
+    resource?.kind === 'file' ? 'file' : resource?.kind === 'directory' ? 'directory' : null
   const moveContextRef = useRef({
     gfsUri,
     sessionScope,
@@ -1738,11 +1741,29 @@ export function useFilePreviewResourceActions({
     handlers,
     dialogs,
     permissionNotices,
+    pendingPermissionLabel:
+      affordancesQuery.isEnabled && affordancesQuery.isFetching
+        ? 'Checking file permissions'
+        : sourceParentAffordancesQuery.isEnabled && sourceParentAffordancesQuery.isFetching
+          ? 'Checking move permissions'
+          : null,
     canShare,
     canRename,
+    editorResource:
+      canResolve &&
+      resource?.kind === 'file' &&
+      resourceQuery.isSuccess &&
+      !resourceQuery.isFetching &&
+      affordancesQuery.isSuccess &&
+      !affordancesQuery.isFetching &&
+      affordances?.held.includes('write')
+        ? resource
+        : undefined,
     canMove,
     canDownload: Boolean(resource?.kind === 'file' && canResolve),
     canDelete,
+    resourceKind: resolvedKind,
+    parentResourceId: sourceParentId,
     mutating: mutationPending,
   }
 }

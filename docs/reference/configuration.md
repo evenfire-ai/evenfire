@@ -58,6 +58,7 @@ Set boolean switches to the lowercase string `true`. Some services also accept
 | `TRACING_APPROVAL_PROMPT_HISTORY_ENABLED` | control-api, mcp-host   | Keep prompt history in approval traces                                                     |
 | `CLERUM_PERSONALIZATION_ENABLED`          | mcp-host                | Identity files from `CLERUM_IDENTITY_SEED` at startup when the Host has no personalization |
 | `MCP_PROXY_ENABLED`                       | mcp-host                | Route MCP traffic through mcp-proxy                                                        |
+| `spec.subAgents.enabled`                  | Host CRD (mcp-host)     | Helper sub-agents (`clerum__spawn_agent`) on interactive chats, see [Helpers](../how-to/configure-approvals.md#helpers) |
 
 ## On by default
 
@@ -80,6 +81,12 @@ releases of a provider go first, and the total is handed out in the fixed
 provider order of `PROVIDER_IDS`, so the providers further down wait for the
 ones ahead. See
 [the model allowlist](../deploy/llm-providers.md#5-the-model-allowlist).
+
+After each live, plausible run the sync disables catalog-managed models that
+have been stale for longer than `LLM_CATALOG_PRUNE_STALE_GRACE_MS` (default
+7 days, in milliseconds, at least 1 hour and at most 10 years) and that no Host, grant or
+WorkflowRecipe uses, at most `LLM_CATALOG_PRUNE_MAX_PER_RUN` per run (default
+50, 1–1000).
 
 Every replica syncs once at start: as the cron's first tick, or, with the cron
 off, on its own unless `LLM_CATALOG_BOOT_SYNC_ENABLED=false` (code default

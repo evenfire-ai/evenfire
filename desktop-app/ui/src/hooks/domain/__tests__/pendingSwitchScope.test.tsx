@@ -6,7 +6,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { useAgentChatController } from '../useAgentChatController'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { useHarnessHostAuthority } from './__fixtures__/hostAuthorityHarness'
 import { installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -54,7 +54,7 @@ it('suppresses old-team switch feedback when rejection occurs in the new render 
     },
     { wrapper: ({ children }) => <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider> }
   )
-  await waitFor(() => expect(app.result.current.controller.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   clerum.chat.setLastActive.mockImplementationOnce(async () => {
     entered.resolve()
     await gate.promise
@@ -90,7 +90,7 @@ it('starts new scoped history instead of joining the old-team pending switch', a
     { id: 'real-history', role: 'user', content: 'real chat-b history', timestamp: 1 },
   ])
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const gate = deferred<void>()
   const entered = deferred<void>()
   const setLastActive = clerum.chat.setLastActive.getMockImplementation()!

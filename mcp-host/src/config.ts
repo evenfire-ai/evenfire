@@ -14,6 +14,7 @@ import {
   parseNativeToolPresentation,
 } from './core/orchestration/toolPresentationPolicy'
 import { SHELL_TIMEOUT_CLEANUP_MS } from './core/tools/shellTimeouts'
+import { resolveProfileUiLinkBase } from './internalTools/gfsWebLinks'
 import { ALL_PROVIDERS, type LlmProvider, descriptorFor, isLlmProvider } from './llm/registryCore'
 import { logger } from './logger'
 import type { McpCatalogBootstrapConfig } from './mcp/grantProbe'
@@ -221,6 +222,18 @@ export interface Config {
    *  (CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS, default 30000). An explicitly
    *  set non-positive-integer value fails config load loudly. */
   statelessHeartbeatIntervalMs: number
+  /** Session catalog drain hold ceiling in ms (MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS,
+   *  default 120000): the longest a backlog of unpublished catalog changes keeps a
+   *  stateless host from reporting drained. */
+  sessionCatalogDrainHoldMs: number
+  /** Session catalog rebuild hold ceiling in ms (MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS,
+   *  default 900000): the longest a running rebuild keeps the host from draining,
+   *  counted from the first start of its nonce, and how long it retries transient
+   *  failures. */
+  sessionCatalogRebuildHoldMs: number
+  /** Session catalog rebuild poll cadence in ms (MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS,
+   *  default 60000). */
+  sessionCatalogRebuildPollMs: number
   /** Stage 3 — pod UID from the Kubernetes downward API (CLERUM_POD_UID).
    *  HCC injects it via `fieldRef: metadata.uid` on stateless Hosts; empty
    *  when not injected (StatelessHeartbeat fails loud at construction). */
@@ -247,6 +260,14 @@ export interface Config {
   // Native tool configuration
   nativeTool: NativeToolConfig
 
+  /**
+   * profile-ui origin for EvenDrive web links (MCP_HOST_PROFILE_UI_BASE_URL).
+   * Null when unset, invalid, or local-only without
+   * MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI=true: then no tool result carries a
+   * webLink and the turn context has no link instruction.
+   */
+  profileUiBaseUrl: string | null
+
   // Attachment delivery configuration
   enableResponseAttachments: boolean
   attachmentMaxCount: number
@@ -257,6 +278,17 @@ export interface Config {
    * `server.ts` and rpc-proxy (issue #678).
    */
   attachmentFileMaxBytes: number
+  /**
+   * Issue #1640 — maximum raw bytes accepted on
+   * `POST /v1/runtime/channel-attachments/ingest`. Defaults to
+   * `attachmentFileMaxBytes` (11 MiB) and is configurable up to 20 MiB.
+   */
+  channelAttachmentMaxBytes: number
+  /**
+   * Issue #1640 — retention TTL in hours for PVC-backed channel attachments.
+   * Default 168h (7 days).
+   */
+  channelAttachmentTtlHours: number
   /** Bytes one `clerum__attachment_read` call may return (issue #666). */
   attachmentTextReadMaxBytes: number
   /**
@@ -406,19 +438,28 @@ function getEnvBool(key: string, defaultValue: boolean): boolean {
   return value.toLowerCase() === 'true' || value === '1'
 }
 
-function getEnvNumber(key: string, defaultValue: number): number {
-  const value = process.env[key]
-  if (!value) return defaultValue
-  const parsed = parseInt(value, 10)
-  // Guard against NaN and non-positive values — fall back to the default.
-  // Warn only when the value was actually set but invalid, so a typo'd env var
-  // is visible in logs rather than silently ignored.
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    logger.warn(
-      { component: 'Config', configurationKey: key, defaultValue },
-      'Invalid positive integer configuration; using its default'
+/**
+ * #1493: unset or "" means the default; anything else must be plain decimal
+ * digits. Number() and parseInt() also read '3e4', '0x7530', '+30000',
+ * '030000', '30000.0', '60abc' and padded values, which the range checks
+ * cannot see. A refused value returns NaN so the caller's check throws.
+ */
+function plainPositiveIntegerOrDefault(raw: string | undefined, defaultValue: number): number {
+  if (raw === undefined || raw === '') return defaultValue
+  return /^[1-9]\d*$/.test(raw) ? Number(raw) : Number.NaN
+}
+
+/**
+ * CLERUM_DYNAMIC_TOOLS_THRESHOLD — minimum deferrable (MCP) tool count above
+ * which the dynamic-tools bridge activates. A set value that is not a positive
+ * integer in plain digits stops the Host at startup.
+ */
+export function parseDynamicToolsThreshold(raw: string | undefined): number {
+  const parsed = plainPositiveIntegerOrDefault(raw, 60)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `[Config] CLERUM_DYNAMIC_TOOLS_THRESHOLD='${raw}' is not a positive integer in plain digits`
     )
-    return defaultValue
   }
   return parsed
 }
@@ -456,19 +497,55 @@ export function resolveMcpHostRuntimeKind(input: {
 }
 
 /**
+ * Parse MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS, the longest a backlog of
+ * unpublished session catalog changes keeps a stateless host from reporting
+ * drained. Unset or "" is 120 s; anything else must be plain positive digits
+ * that fit a Node timer, or config load fails.
+ */
+export function parseSessionCatalogDrainHoldMs(raw: string | undefined): number {
+  return parseSessionCatalogTimerMs('MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS', raw, 120_000)
+}
+
+/**
+ * Parse a session catalog timer setting (drain hold, rebuild hold, rebuild
+ * poll). Unset or "" is the default; anything else must be plain positive
+ * digits that fit a Node timer, or config load fails.
+ */
+export function parseSessionCatalogTimerMs(
+  name: string,
+  raw: string | undefined,
+  defaultMs: number
+): number {
+  const parsed = plainPositiveIntegerOrDefault(raw, defaultMs)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `[Config] ${name}='${raw}' is not a positive integer ` +
+        `in plain digits of at most ${MAX_TIMER_DELAY_MS}`
+    )
+  }
+  return parsed
+}
+
+/**
  * Stage 3 (stateless-agents) — parse CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS.
  *
- * Fail loud: an explicitly-set but non-positive-integer value THROWS at
- * config load time (same posture as CLERUM_DB_BARRIER_MODE). A silent
- * getEnvNumber-style fallback would let a typo'd cadence drive HCC's
- * suspend decisions. Unset / empty returns the 30s default.
+ * Fail loud: a set value that is not a positive integer in plain digits
+ * THROWS at config load time (same posture as CLERUM_DB_BARRIER_MODE). A
+ * silent fallback to the default would let a typo'd cadence drive HCC's
+ * suspend decisions. Unset or "" returns the 30s default. The value drives a
+ * timer, so it must be at most 2147483647 ms: a larger delay makes the
+ * heartbeat fire after about 1 ms.
  */
 export function parseStatelessHeartbeatIntervalMs(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return 30_000
-  const parsed = Number(raw)
-  if (!Number.isInteger(parsed) || parsed <= 0) {
+  const parsed = plainPositiveIntegerOrDefault(raw, 30_000)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(
-      `[Config] CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS='${raw}' is not a positive integer`
+      `[Config] CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS='${raw}' is not a positive integer in plain digits`
+    )
+  }
+  if (parsed > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `[Config] CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS='${raw}' must be at most ${MAX_TIMER_DELAY_MS}`
     )
   }
   return parsed
@@ -591,6 +668,9 @@ function buildDevHostConfig(provider?: LlmProvider, modelName?: string): HostSpe
 }
 
 const devMode = getEnvBool('CLERUM_DEV_MODE', false)
+// Read once: the top-level field feeds the turn context, `nativeTool` carries
+// it to the GFS tools.
+const profileUiBaseUrl = resolveProfileUiLinkBase(process.env)
 // Read once: the top-level field documents the limit, `nativeTool` carries it
 // to `clerum__attachment_read` (#666). A page is shipped inline (the tool is
 // spillover-exempt). Its byte ceiling is separate from the measured page and
@@ -606,6 +686,18 @@ const attachmentFileMaxBytes = getExecutionLimit(
   11_534_336,
   false,
   11_534_336
+)
+const channelAttachmentMaxBytes = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_MAX_BYTES',
+  attachmentFileMaxBytes,
+  false,
+  20_971_520
+)
+const channelAttachmentTtlHours = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_TTL_HOURS',
+  168,
+  false,
+  8_760
 )
 const configuredWorkflowEnabled = getEnvBool('CLERUM_WORKFLOW_ENABLED', false)
 const configuredRuntimeKind = resolveMcpHostRuntimeKind({
@@ -701,7 +793,10 @@ function assertPositiveSafeIntegerMs(name: string, value: number): void {
  * - J also absorbs the setInterval drift over the N + 1 ticks (about 0.5 ms per
  *   tick measured, so about 1.5 ms at N = 2);
  * - cold start before the first success: no deadline is armed until then, so S
- *   does not govern it.
+ *   does not govern it;
+ * - a poll whose pollServers() answers and whose reconciliation then fails:
+ *   each server's getAuthToken has its own request timeout T, so that poll
+ *   lasts longer than T (R1-L11).
  *
  * Every argument must be a positive safe integer, so a value that did not come
  * through the strict parsers in this file still fails closed: setInterval(fn, NaN)
@@ -744,12 +839,19 @@ export function validateHccAuthorityTiming(
  * Parse one positive-integer knob, failing startup closed on a set-but-invalid
  * value rather than silently falling back — a mistyped probe budget must be
  * visible at boot, not degrade the shared rate-limit bucket in production.
+ * Unset or "" means the default; anything else must be plain digits, at most
+ * `maximum`. A value used as a request or wait timeout passes
+ * MAX_TIMER_DELAY_MS, so a larger one stops the Host at boot instead of
+ * failing or ending its wait at runtime.
  */
-function parseBootstrapNumber(key: string, defaultValue: number, min = 1): number {
+function parseBootstrapNumber(key: string, defaultValue: number, maximum: number): number {
   const raw = process.env[key]
-  const value = raw === undefined ? defaultValue : Number(raw)
-  if (!Number.isFinite(value) || value < min) {
-    throw new Error(`${key} must be a finite number >= ${min} (got '${raw}')`)
+  const value = plainPositiveIntegerOrDefault(raw, defaultValue)
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${key} must be a positive integer in plain digits (got '${raw}')`)
+  }
+  if (value > maximum) {
+    throw new Error(`${key} must be at most ${maximum} (got '${raw}')`)
   }
   return value
 }
@@ -770,13 +872,44 @@ const OAUTH_BROKER_SHARED_BUCKET_PER_MIN = 60
 export function buildMcpCatalogBootstrapConfig(): McpCatalogBootstrapConfig {
   const cfg: McpCatalogBootstrapConfig = {
     enabled: getEnvBool('MCP_CATALOG_BOOTSTRAP_ENABLED', true),
-    waitBudgetMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_WAIT_BUDGET_MS', 4000),
-    probeTimeoutMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_PROBE_TIMEOUT_MS', 2000),
-    connectTimeoutMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_CONNECT_TIMEOUT_MS', 8000),
-    negativeTtlMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_NEGATIVE_TTL_MS', 15000),
-    failureTtlMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_FAILURE_TTL_MS', 60000),
-    probesPerMin: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_PROBES_PER_MIN', 20),
-    backoffMs: parseBootstrapNumber('MCP_CATALOG_BOOTSTRAP_BACKOFF_MS', 30000),
+    // Timeouts: the wait budget and the probe timeout arm timers, and an MCP
+    // request rejects a connect timeout above the timer range.
+    waitBudgetMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_WAIT_BUDGET_MS',
+      4000,
+      MAX_TIMER_DELAY_MS
+    ),
+    probeTimeoutMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_PROBE_TIMEOUT_MS',
+      2000,
+      MAX_TIMER_DELAY_MS
+    ),
+    connectTimeoutMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_CONNECT_TIMEOUT_MS',
+      8000,
+      MAX_TIMER_DELAY_MS
+    ),
+    // TTLs and back-off are added to the current time, never armed as timers.
+    negativeTtlMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_NEGATIVE_TTL_MS',
+      15000,
+      Number.MAX_SAFE_INTEGER
+    ),
+    failureTtlMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_FAILURE_TTL_MS',
+      60000,
+      Number.MAX_SAFE_INTEGER
+    ),
+    probesPerMin: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_PROBES_PER_MIN',
+      20,
+      Number.MAX_SAFE_INTEGER
+    ),
+    backoffMs: parseBootstrapNumber(
+      'MCP_CATALOG_BOOTSTRAP_BACKOFF_MS',
+      30000,
+      Number.MAX_SAFE_INTEGER
+    ),
   }
   if (cfg.probeTimeoutMs >= cfg.waitBudgetMs) {
     throw new Error(
@@ -1035,7 +1168,9 @@ export const config: Config = {
   // suspended session only blocks its OWN session's next tasks (it frees the
   // global concurrency slot in SessionProcessor), and the durable pending row is
   // still bounded by `pendingApprovalTtlMs` (7d) + the boot-time reaper.
-  agentApprovalTimeout: parseInt(getEnv('CLERUM_APPROVAL_TIMEOUT', '0')!, 10),
+  // Whole ms from 0 to the Node.js timer range; anything else stops the Host at
+  // config load.
+  agentApprovalTimeout: getExecutionLimit('CLERUM_APPROVAL_TIMEOUT', 0, true),
   pendingApprovalTtlMs:
     parseInt(getEnv('CLERUM_PENDING_APPROVAL_TTL_HOURS', '168')!, 10) * 3600 * 1000, // 7d default
 
@@ -1154,7 +1289,7 @@ export const config: Config = {
   dynamicToolsEnabled: getEnvBool('CLERUM_DYNAMIC_TOOLS_ENABLED', false),
   // F1 (dynamic-tool-loading) — Minimum deferrable (MCP) tool count above which
   // the bridge activates when enabled; small hosts stay on passthrough.
-  dynamicToolsThreshold: getEnvNumber('CLERUM_DYNAMIC_TOOLS_THRESHOLD', 60),
+  dynamicToolsThreshold: parseDynamicToolsThreshold(process.env.CLERUM_DYNAMIC_TOOLS_THRESHOLD),
 
   // T2.1 — Conversation store backend selector.
   //
@@ -1184,6 +1319,19 @@ export const config: Config = {
   statelessLifecycle: getEnvBool('CLERUM_STATELESS_LIFECYCLE', false),
   statelessHeartbeatIntervalMs: parseStatelessHeartbeatIntervalMs(
     getEnv('CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS')
+  ),
+  sessionCatalogDrainHoldMs: parseSessionCatalogDrainHoldMs(
+    getEnv('MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS')
+  ),
+  sessionCatalogRebuildHoldMs: parseSessionCatalogTimerMs(
+    'MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS',
+    getEnv('MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS'),
+    900_000
+  ),
+  sessionCatalogRebuildPollMs: parseSessionCatalogTimerMs(
+    'MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS',
+    getEnv('MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS'),
+    60_000
   ),
   // Stage 3 — Kubernetes downward API pod UID. Empty when the operator has
   // not injected it; StatelessHeartbeat fails loud at construction when the
@@ -1251,13 +1399,17 @@ export const config: Config = {
     // the cron_manage stateless notice.
     statelessLifecycle: getEnvBool('CLERUM_STATELESS_LIFECYCLE', false),
     attachmentTextReadMaxBytes,
+    profileUiBaseUrl,
   },
+  profileUiBaseUrl,
 
   // Attachment delivery
   enableResponseAttachments: getEnvBool('CLERUM_ENABLE_RESPONSE_ATTACHMENTS', true),
   attachmentMaxCount: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_COUNT', '3')!, 10),
   attachmentMaxBytes: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_BYTES', '52428800')!, 10),
   attachmentFileMaxBytes,
+  channelAttachmentMaxBytes,
+  channelAttachmentTtlHours,
   attachmentTextReadMaxBytes,
   fileReferenceMaxCount: FILE_REFERENCE_MAX_COUNT,
   activityBufferSize: parseInt(getEnv('MCP_HOST_ACTIVITY_BUFFER_SIZE', '1000')!, 10),
