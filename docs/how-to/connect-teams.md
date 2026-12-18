@@ -263,11 +263,17 @@ spec:
 
 ## Confirm your Teams identity
 
-**Do this before trying to chat.** Until a conversation is confirmed, the agent
-will not act on it.
+**Teams recognizes most organization accounts automatically.** When you message
+the bot, it looks you up in the conversation. If you are a member of the
+channel's tenant (not a guest account) and the email of your Teams account
+matches the email of your Evenfire profile, the bot recognizes you on your
+first message and no code is needed.
+
+**Otherwise, link the account with a code before trying to chat.** Until the
+account is linked, the agent will not act on your messages.
 
 1. Open **Profile UI > Settings > Social channels > Teams** and choose
-   **Connect Microsoft Teams**. This is a tab under **Settings**, not the
+   **Connect Teams**. This is a tab under **Settings**, not the
    **Approval Channels** page in the sidebar, which is a different screen.
 2. Start a connection and pick the Teams channel.
 3. Copy the code it shows.
@@ -281,8 +287,9 @@ The bot replies `Teams identity confirmed.` and the account shows as connected.
 The code expires, so if it lapses, start the connection again rather than
 resending the old one.
 
-If you message the bot before connecting, it replies once explaining that it
-cannot accept messages from that account and pointing you here. That reply is
+If the bot cannot recognize or find a link for your account, it replies once
+explaining that it cannot accept messages from that account and pointing you to
+**Connect Teams**. That reply is
 threaded under your message, and you get it at most once per conversation per
 day.
 
