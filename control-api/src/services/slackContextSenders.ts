@@ -227,7 +227,11 @@ export async function classifySlackContextSenders(
     answer: {
       members: input.senderIds.filter(id => members.has(id)),
       thisBot: input.senderIds.includes(receivingBot.userId) ? receivingBot.userId : null,
-      evenfireBots: input.senderIds.filter(id => evenfireBotIds.has(id)),
+      // A channel sharing the receiving channel's token adds the receiving
+      // bot to `evenfireBotIds`; that bot is `thisBot`, never another one.
+      evenfireBots: input.senderIds.filter(
+        id => id !== receivingBot.userId && evenfireBotIds.has(id)
+      ),
       readableExternalBots: input.senderIds.filter(id => readable.has(id)),
     },
   }

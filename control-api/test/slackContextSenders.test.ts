@@ -166,6 +166,37 @@ describe('classifySlackContextSenders', () => {
     expect(callsFor(failingToken)).toBe(3)
   })
 
+  it('a channel that shares the receiving channel token: its bot is thisBot only, not also an Evenfire bot (R1-L14)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    const receivingToken = addSlackChannel(cluster, 'receiving', identity(WORKSPACE, 'U0THISBOT'))
+    // `twin` holds the same bot token: one Slack app, the same bot user.
+    cluster.addChannel('twin', slackSpec({ flag: true, secret: 'twin-credentials' }))
+    cluster.addSlackSecret('twin-credentials', receivingToken)
+    addSlackChannel(cluster, 'other', identity(WORKSPACE, 'U0OTHERBOT'))
+    const db = membersDb([])
+    const input = {
+      receivingChannelRef: 'channels/receiving',
+      providerWorkspaceId: WORKSPACE,
+      senderIds: ['U0THISBOT', 'U0OTHERBOT', 'U0NOBODY'],
+    }
+
+    const result = await classifySlackContextSenders(input, { gateway: gatewayOf(cluster), db })
+
+    expect(result).toEqual({
+      ok: true,
+      answer: {
+        members: [],
+        thisBot: 'U0THISBOT',
+        // Witness: a distinct Evenfire bot of the same workspace is still listed.
+        evenfireBots: ['U0OTHERBOT'],
+        readableExternalBots: [],
+      },
+    })
+    // Witness: the twin's Secret was read, so its bot entered the classification.
+    expect(cluster.gateway.getSecret).toHaveBeenCalledWith('twin-credentials', 'channels')
+    expect(cluster.gateway.getSecret).toHaveBeenCalledTimes(3)
+  })
+
   it('cost per call: two channels whose auth.test waits 3000 ms end the call in about 3000 ms', async () => {
     vi.useFakeTimers()
     const cluster = fakeSlackChannelCluster()
