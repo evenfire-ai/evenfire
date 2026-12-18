@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
 import { GFS_LOCAL_PROCESSING_GUIDANCE } from '../../internalTools/gfsReadTypes'
 import { logger } from '../../logger'
+import { SPAWN_MAX_TASKS } from '../../subAgents/limits'
 import { PromptBuilder } from '../interfaces'
 import type { NativeToolPresentation } from '../orchestration/toolPresentationPolicy'
+import { SPAWN_AGENT_TOOL_NAME } from '../orchestration/toolUseLoopMessages'
 import { ChatMessage, ToolDefinition } from '../types'
 import type { BuilderInput, SystemPromptParts } from './systemPrompt'
 
@@ -163,6 +165,20 @@ export function toolDiscoveryText(nativeToolPresentation: NativeToolPresentation
 }
 
 /**
+ * When to start helpers. Emitted only when the spawn tool is in the turn's
+ * tool list: a parent channel turn with the Host helper switch on. Cron,
+ * internal and helper turns never register spawn, so they never get it.
+ * Same single-source-of-truth invariant as `WORKFLOW_RECIPES_TEXT`: shared by
+ * the legacy and tiered paths, lives in the `context` tier.
+ */
+export const HELPERS_TEXT =
+  `Helpers: ${SPAWN_AGENT_TOOL_NAME} runs up to ${SPAWN_MAX_TASKS} helpers at once. ` +
+  'When a request covers several independent subjects that each need their own research ' +
+  'or several tool calls (for example a list of companies, products, repositories or ' +
+  'sources), start one helper per subject in a single spawn call, then combine their ' +
+  'answers. Do short, single-lookup or step-by-step work yourself.'
+
+/**
  * Default prompt builder.
  *
  * Extracted from stateMachine.ts:373-409. Produces system prompts
@@ -261,6 +277,11 @@ export class DefaultPromptBuilder implements PromptBuilder {
       sections.push(MEMORY_GUIDANCE_TEXT)
     }
 
+    // 2d. Helpers guidance (only emitted when the spawn tool is registered).
+    if (tools.some(t => t.name === SPAWN_AGENT_TOOL_NAME)) {
+      sections.push(HELPERS_TEXT)
+    }
+
     // 3. Date/time context
     sections.push(`Current date and time: ${new Date().toISOString()}`)
 
@@ -308,7 +329,8 @@ export class DefaultPromptBuilder implements PromptBuilder {
    * Tier ordering matches `T2.2-prompt-cache.md` §4.1:
    *   stable  = identity files + daily-log snapshot + runtime metadata
    *   context = capabilities contract + workflow-recipe guidance +
-   *             MCP server-selection guidance + memory guidance
+   *             MCP server-selection guidance + memory guidance +
+   *             helpers guidance
    *
    * Empty contributions are filtered out so the resulting string never carries
    * dangling separators. PR1 only exposes the builder — the call sites still
@@ -357,6 +379,7 @@ export class DefaultPromptBuilder implements PromptBuilder {
     if (input.toolDiscoveryGuidance.trim()) parts.push(input.toolDiscoveryGuidance.trim())
     if (input.gfsWorkspaceGuidance?.trim()) parts.push(input.gfsWorkspaceGuidance.trim())
     if (input.memoryGuidance.trim()) parts.push(input.memoryGuidance.trim())
+    if (input.helpersGuidance?.trim()) parts.push(input.helpersGuidance.trim())
     return parts.join('\n\n')
   }
 

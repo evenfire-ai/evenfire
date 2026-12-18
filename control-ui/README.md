@@ -5,7 +5,7 @@ Admin dashboard for the control plane. A Next.js (App Router) React app that man
 ## How It Works
 
 - The browser only talks to same-origin paths: all API calls go to `/control-api/*` (base overridable via `NEXT_PUBLIC_CONTROL_API_BASE_URL`).
-- A Next.js route handler (`app/control-api/[...path]/route.ts`) proxies those requests server-side to `CONTROL_API_INTERNAL_URL` (default `http://127.0.0.1:8090`), stripping hop-by-hop headers, with a 30 s upstream timeout.
+- A Next.js route handler (`app/control-api/[...path]/route.ts`) proxies those requests server-side to `CONTROL_API_INTERNAL_URL` (default `http://127.0.0.1:8090`), stripping hop-by-hop headers. Requests other than GET and HEAD get an upstream timeout set by `CONTROL_API_PROXY_TIMEOUT_MS` (default 300 s); GFS upload-v2 part requests use `CONTROL_UI_GFS_UPLOAD_PROXY_TIMEOUT_MS` (default 600 s).
 - Dashboard pages redirect unauthenticated visitors to the login page — most via `<AuthGate>` (`components/AuthGate`), either directly or through a section shell (e.g. `/cost/*` via `CostShell`); the rest use an equivalent `useAuth` redirect.
 
 ## Authentication
@@ -45,7 +45,7 @@ Routes not in the sidebar: `/users-and-teams/admins/new` (invite a control admin
 - **UsageDashboard** (`components/UsageDashboard`) — recharts stacked-area chart of input/output tokens over time, with breakdowns including team, model, agent (host), and desktop user (8 group-by dimensions in all — also recipe, provider, LLM secret, and source kind).
 - **LlmPriceTable / TokenBudgetTable** — per-1M-token model prices (input, output, cache read/write) and token budgets with scope and progress. Budgets are cost control, not a security boundary.
 - **RegistryCatalog** (`components/RegistryCatalog.tsx`) — marketplace entries with trust levels (high/mid/low), a guided install flow, and org-scoped publish API keys (create/reveal/revoke) under `/registry/keys`.
-- **HostApprovalSection** (`components/HostApprovalSection`) — per-tool approval editor (Default/Required/Skip) for a host's native tools, with risk hints whenever a setting loosens a required-by-default approval.
+- **HostApprovalsTab** (`components/HostApprovalsTab`) — the agent page's Approvals tab: read views of the approval settings, the "Set to Manual now" off switch, and a banner for manifest-managed agents. It embeds **HostApprovalSection** (`components/HostApprovalSection`), the per-tool editor (Default/Required/Skip) for a host's native tools, which confirms every change that loosens approval before it saves.
 - **EgressEditor** (`components/EgressEditor.tsx`) — egress policy editor with closed-by-default, exact-host, exact-CIDR/IP, and public-web modes; private, metadata, link-local, and reserved IPv4 ranges are rejected (`lib/egressModel.ts`).
 
 ## Configuration
@@ -60,7 +60,7 @@ Routes not in the sidebar: `/users-and-teams/admins/new` (invite a control admin
 
 ## Ports
 
-- `3000` — Next.js HTTP server (`npm run start` binds `-p 3000`; the in-cluster Service exposes the same port).
+- `3000` — Next.js HTTP server (the Docker `CMD` runs `next start -p 3000` with `node`; the in-cluster Service exposes the same port).
 
 ## Local Development
 

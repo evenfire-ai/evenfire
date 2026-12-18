@@ -4,7 +4,7 @@ metadata:
   name: external-rest-api-config
   namespace: profiles
 data:
-  EXTERNAL_REST_API_JSON_BODY_LIMIT: 150mb
+  EXTERNAL_REST_API_JSON_BODY_LIMIT: 1mb
   # Coarse edge backstop capacity for GFS traffic behind one trusted proxy.
   # Authoritative per-session/actor budgets remain in control-api.
   EXTERNAL_REST_API_GFS_EDGE_AGGREGATE_RL_PER_MIN: '1800'

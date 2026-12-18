@@ -26,6 +26,7 @@ T2_HEALTHCHECK_TIMEOUT_SECONDS="${T2_HEALTHCHECK_TIMEOUT_SECONDS:-120}"
 T2_HEALTHCHECK_KILL_GRACE_SECONDS="${T2_HEALTHCHECK_KILL_GRACE_SECONDS:-5}"
 T2_DEADLINE_RUNNER="${T2_DEADLINE_RUNNER:-$SCRIPT_DIR/run-with-deadline.mjs}"
 T2_PLAN_TMP=""
+T2_MCP_UNIT_RECEIPT=""
 T2_T0_STATUS=NOT_RUN
 T2_T1_STATUS=NOT_RUN
 T2_T2_STATUS=NOT_RUN
@@ -51,6 +52,9 @@ cleanup_plan() {
   trap - EXIT
   if [ -n "$T2_PLAN_TMP" ] && [ -f "$T2_PLAN_TMP" ]; then
     rm -f "$T2_PLAN_TMP" || cleanup_status=1
+  fi
+  if [ -n "$T2_MCP_UNIT_RECEIPT" ]; then
+    rm -f -- "$T2_MCP_UNIT_RECEIPT" || cleanup_status=1
   fi
   if [ -f "$T2_FINAL_PREFLIGHT_OUTPUT" ]; then
     rm -f "$T2_FINAL_PREFLIGHT_OUTPUT" || cleanup_status=1
@@ -81,6 +85,24 @@ run_t1_local_preflight() {
     "Node/package/Docker prerequisites passed in ${REAL_PG_PREFLIGHT_DURATION_SECONDS}s; T1 workers=1"
 }
 
+run_certification_inputs_preflight() {
+  local scope
+  if [ "$T2_RUN_T1" = true ]; then
+    scope=t2
+  elif [ "$T2_RUN_T0" = true ]; then
+    scope=t0
+  else
+    return 0
+  fi
+  if ! node "$SCRIPT_DIR/../ci/certification-inputs.mjs" check \
+    --root "$T2_PROJECT_DIR" --scope "$scope" --base "$T2_ORIGIN_DEV" --head "$T2_HEAD"; then
+    T2_NEXT_COMMAND='prepare the reported local inputs explicitly (pinned producers: docs/testing/minikube-t2-runbook.md "Pinned producer inputs"), then re-run the canonical gate'
+    t2_evidence_write local-preflight FAIL 'certification inputs are incomplete'
+    t2_fail LOCAL_DEPENDENCY_MISSING 'certification input preflight failed before T0'
+    return 1
+  fi
+}
+
 run_t0() {
   local phase_started_seconds="$SECONDS"
   if [ "$T2_RUN_T0" != true ]; then
@@ -95,8 +117,10 @@ run_t0() {
     "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh"
   # T0 does not hold the lease, so its children must not inherit the pinned
   # origin/dev (see t2_run_outside_lease); T0 receives it as T0_ORIGIN_DEV.
+  T2_MCP_UNIT_RECEIPT="$(mktemp "$T2_TMP_ROOT/evenfire-t0-units.XXXXXX")"
   t2_run_outside_lease T0_PROJECT_DIR="$T2_PROJECT_DIR" T0_ORIGIN_DEV="$T2_ORIGIN_DEV" T0_HEAD="$T2_HEAD" \
-    bash "$T2_PROJECT_DIR/scripts/minikube/t0.sh"
+    MINIKUBE_PROFILE="$T2_PROFILE" CONTROL_API_REAL_PG_CONTEXT="$T2_CONTEXT" \
+    T0_RECORD_MCP_UNITS=true bash "$T2_PROJECT_DIR/scripts/minikube/t0.sh" 3>"$T2_MCP_UNIT_RECEIPT"
   if [ -n "$T2_T0_COMMAND" ]; then
     t2_run_outside_lease bash -c "$T2_T0_COMMAND"
   fi
@@ -247,11 +271,15 @@ run_pre_gate() {
     return 0
   fi
   printf '[minikube-t2] pre-gate-sync after bootstrap/reconcile\n'
-  local setup_handoff_expected=false
+  local setup_handoff_expected=false mcp_unit_inputs=""
   case "$T2_PLAN_STATE" in
     full-bootstrap|full-reconcile) setup_handoff_expected=true ;;
   esac
+  if [ "$T2_T0_STATUS" = PASS ] && [ -s "$T2_MCP_UNIT_RECEIPT" ]; then
+    mcp_unit_inputs="$(cat "$T2_MCP_UNIT_RECEIPT")"
+  fi
   T2_SKIP_LOCK=true T2_LOCK_TOKEN="$T2_LOCK_TOKEN" \
+    T2_MCP_UNIT_INPUTS="$mcp_unit_inputs" \
     T2_RUN_ID="$T2_RUN_ID" T2_SETUP_HANDOFF_EXPECTED="$setup_handoff_expected" \
     T2_SETUP_HANDOFF_TRANSITION="$T2_PLAN_STATE" \
     T2_SETUP_HANDOFF_ROOT="$T2_SETUP_HANDOFF_ROOT" \
@@ -306,7 +334,7 @@ run_t1() {
     fi
     T2_T1_STATUS=PASS
     T2_T1_COUNTS="$(awk -F= '/^T1_TESTS=|^T1_PASSED_TESTS=|^T1_PENDING_TESTS=|^T1_EXPECTED_FILES=|^T1_REPORTED_FILES=/{printf "%s%s", (n++ ? "," : ""), $0}' "$T2_T1_OUTPUT")"
-    t2_evidence_write T1 PASS "Real PostgreSQL suites executed with exact file identity and no skips; $T2_T1_COUNTS; duration=${t1_duration}s; orchestratorDuration=$((SECONDS - phase_started_seconds))s"
+    t2_evidence_write T1 PASS "Real PostgreSQL suites executed with exact file identity and no skips; $T2_T1_COUNTS; duration=${t1_duration}s; orchestratorDuration=$((SECONDS - phase_started_seconds))s; t1Evidence=${t1_evidence}"
   else
     cat "$T2_T1_OUTPUT" >&2 || true
     T2_T1_STATUS=FAIL
@@ -551,6 +579,7 @@ main() {
   t2_evidence_init
 
   run_t1_local_preflight
+  run_certification_inputs_preflight
   run_t0
   if [ "$T2_RUN_T0" = true ] && ! t2_lane_completed "$T2_T0_STATUS"; then
     T2_NEXT_COMMAND='re-run make minikube-t2 with T2_RUN_T0=true so the static lane is executed'
