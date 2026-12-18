@@ -1016,5 +1016,41 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect([...logged.channels].sort()).toEqual(
       ['channels/saved', `${config.namespace}/outside`].sort()
     )
+    error.mockRestore()
+
+    // The same on a credentials PUT, on a second cluster: a stored Slack
+    // channel without a Secret yet gets one, and the outside channel is not asked.
+    const second = fakeSlackChannelCluster()
+    const secondOutsideToken = fixtureBotToken('outside-put')
+    second.addSlackSecret('cc-outside-credentials', secondOutsideToken, config.namespace)
+    second.addChannel(
+      'outside',
+      slackSpec({ flag: true, secret: 'cc-outside-credentials' }),
+      config.namespace
+    )
+    fake.identity(secondOutsideToken, T1, BOT_B)
+    second.addChannel('own', slackSpec({ flag: true }))
+    const putToken = fixtureBotToken('own-put')
+    fake.identity(putToken, T1, BOT_B)
+    fake.requests.length = 0
+
+    const put = await request(second.app())
+      .put('/admin/communication-channels/own/credentials')
+      .send({ 'slack-bot-token': putToken })
+
+    expect(put.status).toBe(200)
+    expect(second.gateway.createSecret).toHaveBeenCalledOnce()
+    expect(second.gateway.updateResource).toHaveBeenCalledOnce()
+    expect(fake.requests.map(entry => entry.token)).toEqual([putToken])
+    expect(second.gateway.listResource).toHaveBeenCalledWith('communicationchannels', 'channels')
+
+    const secondError = vi.spyOn(slackSharedWorkspaceLogger, 'error')
+    await runSlackSharedWorkspaceStartupCheck(second.gateway as unknown as K8sGateway)
+    expect(secondError).toHaveBeenCalledOnce()
+    const secondLogged = secondError.mock.calls[0]![0] as { event: string; channels: string[] }
+    expect(secondLogged.event).toBe('slack_shared_app')
+    expect([...secondLogged.channels].sort()).toEqual(
+      ['channels/own', `${config.namespace}/outside`].sort()
+    )
   })
 })
