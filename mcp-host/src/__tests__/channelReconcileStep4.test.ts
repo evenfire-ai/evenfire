@@ -22,10 +22,14 @@ import { type ChatMessage, FinishReason } from '../core/types'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
+import type { Task } from '../queue/types'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
 import { SessionProcessor } from '../session'
-import { workspaceOrTargetKeyForIdentity } from '../workflow/channelIdentity'
+import {
+  directoryUserKeyForIdentity,
+  workspaceOrTargetKeyForIdentity,
+} from '../workflow/channelIdentity'
 
 const SENDER = 'tg-rec-700400'
 const CHAT = 'chat-rec-700400'
@@ -199,6 +203,7 @@ describe('S110: Step 4 with no session id ends the session only on revocation', 
         medium: 'telegram',
         workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity()) ?? null,
         providerUserId: SENDER,
+        providerDirectoryUserId: null,
         channelScope: null,
         liveLinkedUserId,
       })
@@ -277,8 +282,80 @@ function wFilter(sender: string, liveLinkedUserId: string | null) {
     medium: 'telegram' as const,
     workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(wIdentity(sender, W_A1)) ?? null,
     providerUserId: sender,
+    providerDirectoryUserId: null,
     channelScope: null,
     liveLinkedUserId,
+  }
+}
+
+// Teams: one person (directory id T_DIR_D) reaches the Host through two bots of
+// one tenant, each with its own CommunicationChannel and its own bot-scoped
+// `29:` id. Shaped like the identity channel-reader emits for a Teams message.
+const T_TENANT = 'teams-tenant-fixture-1'
+// The default `aadObjectId` of workflow-approval-request-reader/test/fixtures/teamsActivity.ts.
+const T_DIR_D = 'A1B2C3D4-e5f6-4a7b-8C9D-0e1f2a3b4c5d'
+const T_DIR_E = '00000000-0000-4000-8000-0000000000e1'
+const T_A_USER = '29:bot-a-user'
+const T_B_USER = '29:bot-b-user'
+const T_X_USER = '29:other'
+type TeamsBot = 'teams-a' | 'teams-b'
+
+function tIdentity(
+  bot: TeamsBot,
+  user29: string,
+  chat: string,
+  dir: string | null
+): ProviderIdentity {
+  return {
+    medium: 'teams',
+    providerUserId: user29,
+    providerWorkspaceId: T_TENANT,
+    ...(dir === null ? {} : { providerDirectoryUserId: dir }),
+    providerChannelId: chat,
+    providerChannelType: 'personal',
+    providerTarget: {
+      hostRef: 'ns/host-rec',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: bot,
+    },
+  }
+}
+
+function tMessage(
+  bot: TeamsBot,
+  user29: string,
+  chat: string,
+  dir: string | null,
+  content: string,
+  messageId: string,
+  linked: string
+): IncomingMessage {
+  return {
+    content,
+    channelType: 'teams',
+    channelId: chat,
+    sender: user29,
+    timestamp: new Date().toISOString(),
+    messageId,
+    hostRef: 'ns/host-rec',
+    admittedLinkedUserId: linked,
+    providerIdentity: tIdentity(bot, user29, chat, dir),
+  }
+}
+
+function tKey(bot: TeamsBot, user29: string, chat: string): string {
+  return `${user29}:teams:${chat}|cc=channels/${bot}:default`
+}
+
+/** The filter main.ts builds from a live identity on a revoke (`liveLinkedUserId: null`). */
+function tRevokeFilter(identity: ProviderIdentity) {
+  return {
+    medium: 'teams' as const,
+    workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity) ?? null,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: directoryUserKeyForIdentity(identity),
+    channelScope: null,
+    liveLinkedUserId: null,
   }
 }
 
@@ -430,6 +507,7 @@ function buildApprovalPod(
     storeHandle,
     agent,
     lifecycle,
+    pendingTaskResults,
     sessionProcessor,
     store,
     llm,
@@ -849,6 +927,194 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
       })
     } finally {
       await pod.shutdown()
+    }
+  })
+
+  it("S110-W7 a Teams revoke from one bot ends the same person's waiting approval on another bot", async () => {
+    const live = new Map<string, string | null>([
+      [T_A_USER, 'linked-a'],
+      [T_X_USER, 'linked-x'],
+    ])
+    // The revoke filter is built from the same person's message through bot B.
+    const botB = tIdentity('teams-b', T_B_USER, 'a:w7-b1', T_DIR_D)
+    let pod = buildApprovalPod(dbPath, live)
+    let shut = false
+    try {
+      // Step 1: D's waiting approval and queued turn on bot A, and an unrelated
+      // person's (E) waiting approval on bot A.
+      const keyD = tKey('teams-a', T_A_USER, 'a:w7-d1')
+      const keyE = tKey('teams-a', T_X_USER, 'a:w7-e1')
+      const d = await pod.send(
+        tMessage('teams-a', T_A_USER, 'a:w7-d1', T_DIR_D, 'SUSPEND w7d', 'm-w7-d', 'linked-a')
+      )
+      const e = await pod.send(
+        tMessage('teams-a', T_X_USER, 'a:w7-e1', T_DIR_E, 'SUSPEND w7e', 'm-w7-e', 'linked-x')
+      )
+      expect(d.status).toBe('waiting_approval')
+      expect(e.status).toBe('waiting_approval')
+      const eId = e.approval!.requestId
+      await pod.waitSuspended(keyD)
+      await pod.waitSuspended(keyE)
+      const queued = pod.send(
+        tMessage('teams-a', T_A_USER, 'a:w7-d1', T_DIR_D, 'w7 queued', 'm-w7-q', 'linked-a')
+      )
+      await vi.waitFor(() =>
+        expect(
+          (
+            pod.sessionProcessor as unknown as { sessionQueues: Map<string, unknown[]> }
+          ).sessionQueues.get(keyD)
+        ).toHaveLength(1)
+      )
+      const [rowD] = (await pod.rows(keyD)).filter(r => r.state !== 'ended')
+      const [rowE] = (await pod.rows(keyE)).filter(r => r.state !== 'ended')
+      expect(rowD).toBeDefined()
+      expect(rowE).toBeDefined()
+
+      const endOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+      const purgeQueued = vi.spyOn(pod.sessionProcessor, 'purgeMatchingTasks')
+      await pod.agent.reconcileChannelIdentity(tRevokeFilter(botB))
+
+      // Step 1 itself takes D's queued turn out of the session queue. The lifecycle
+      // purge also cancels its pending record, so the cancelled result below does
+      // not show which step matched it.
+      expect(purgeQueued).toHaveBeenCalledTimes(1)
+      expect(
+        (purgeQueued.mock.results[0]!.value as Task[]).map(t => t.sourceMessage?.messageId)
+      ).toEqual(['m-w7-q'])
+      purgeQueued.mockRestore()
+      // D's waiting approval ends with its session; E's stays (the reconcile ran and selected).
+      expect(endOp.mock.calls.map(([arg]) => arg.sessionId)).toEqual([rowD!.id])
+      expect((await pod.rows(keyD))[0]).toMatchObject({
+        id: rowD!.id,
+        state: 'ended',
+        end_reason: 'identity_revoked',
+      })
+      expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual([eId])
+      expect(await pod.rows(keyE)).toEqual([rowE])
+      // D's queued turn is purged, not run on the released key.
+      expect(await queued).toMatchObject({ success: false, error: { code: 'TASK_CANCELLED' } })
+      endOp.mockRestore()
+
+      // Step 2: D's terminal lifecycle record and D's pending results through bot A.
+      // The second pending result outlives its lifecycle record, as it does once
+      // the terminal record TTL (5 min) has evicted it and the result TTL has not.
+      const pendingIdFor = (chat: string) => {
+        const found = pod.pendingTaskResults
+          .entries()
+          .find(([, entry]) => entry.source.channelId === chat)
+        expect(found).toBeDefined()
+        return found![0]
+      }
+      for (const [user, chat, dir, linked] of [
+        [T_A_USER, 'a:w7-d2', T_DIR_D, 'linked-a'],
+        [T_A_USER, 'a:w7-d3', T_DIR_D, 'linked-a'],
+        [T_X_USER, 'a:w7-e2', T_DIR_E, 'linked-x'],
+      ] as const) {
+        expect(
+          await pod.send(
+            tMessage('teams-a', user, chat, dir, `w7 done ${chat}`, `m-${chat}`, linked)
+          )
+        ).toMatchObject({ success: true })
+      }
+      const doneD = pendingIdFor('a:w7-d2')
+      const resultOnlyD = pendingIdFor('a:w7-d3')
+      const doneE = pendingIdFor('a:w7-e2')
+      // The response resolves before the executor's terminal transition lands.
+      await vi.waitFor(() => {
+        for (const id of [doneD, resultOnlyD, doneE]) {
+          expect(pod.lifecycle.getStatus(id)).toBe('completed')
+        }
+      })
+      expect(pod.lifecycle.purgeRecord(resultOnlyD)).toBe(true)
+
+      await pod.agent.reconcileChannelIdentity(tRevokeFilter(botB))
+
+      expect(pod.lifecycle.get(doneD)).toBeNull()
+      expect(pod.pendingTaskResults.get(doneD)).toBeUndefined()
+      expect(pod.pendingTaskResults.get(resultOnlyD)).toBeUndefined()
+      // Witness: E's records are kept.
+      expect(pod.lifecycle.getStatus(doneE)).toBe('completed')
+      expect(pod.pendingTaskResults.get(doneE)).toBeDefined()
+
+      // Step 3: a D approval persisted without a directory id (the base-image
+      // shape) keeps the bot-scoped match after a restart.
+      const keyL = tKey('teams-a', T_A_USER, 'a:w7-d4')
+      const keyC = tKey('teams-a', T_A_USER, 'a:w7-d5')
+      const legacy = await pod.send(
+        tMessage('teams-a', T_A_USER, 'a:w7-d4', T_DIR_D, 'SUSPEND w7l', 'm-w7-l', 'linked-a')
+      )
+      const current = await pod.send(
+        tMessage('teams-a', T_A_USER, 'a:w7-d5', T_DIR_D, 'SUSPEND w7c', 'm-w7-c', 'linked-a')
+      )
+      expect(legacy.status).toBe('waiting_approval')
+      expect(current.status).toBe('waiting_approval')
+      const legacyId = legacy.approval!.requestId
+      await pod.waitSuspended(keyL)
+      await pod.waitSuspended(keyC)
+      await pod.crash()
+      shut = true
+
+      const raw = new Database(dbPath)
+      try {
+        const row = raw
+          .prepare('SELECT source_message FROM pending_approvals WHERE request_id = ?')
+          .get(legacyId) as { source_message: string }
+        const source = JSON.parse(row.source_message) as {
+          providerIdentity: Record<string, unknown>
+        }
+        expect(source.providerIdentity).toMatchObject({
+          medium: 'teams',
+          providerUserId: T_A_USER,
+          providerDirectoryUserId: T_DIR_D,
+        })
+        delete source.providerIdentity.providerDirectoryUserId
+        raw
+          .prepare('UPDATE pending_approvals SET source_message = ? WHERE request_id = ?')
+          .run(JSON.stringify(source), legacyId)
+      } finally {
+        raw.close()
+      }
+
+      pod = buildApprovalPod(dbPath, live)
+      shut = false
+      await pod.agent.bootstrap()
+      const [rowL] = (await pod.rows(keyL)).filter(r => r.state !== 'ended')
+      const [rowC] = (await pod.rows(keyC)).filter(r => r.state !== 'ended')
+      expect(rowL).toBeDefined()
+      expect(rowC).toBeDefined()
+
+      const coldEndOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+      await pod.agent.reconcileChannelIdentity(tRevokeFilter(botB))
+      // Witness: the bot-B revoke ends D's approval that carries the directory id.
+      expect(coldEndOp.mock.calls.map(([arg]) => arg.sessionId)).toEqual([rowC!.id])
+      expect(
+        pod.agent
+          .getPendingApprovals()
+          .map(p => p.requestId)
+          .sort()
+      ).toEqual([legacyId, eId].sort())
+      expect(await pod.rows(keyL)).toEqual([rowL])
+
+      // A bot-A revoke without a directory id (an activity without `aadObjectId`) ends it.
+      await pod.agent.reconcileChannelIdentity(
+        tRevokeFilter(tIdentity('teams-a', T_A_USER, 'a:w7-d6', null))
+      )
+      expect(coldEndOp.mock.calls.map(([arg]) => arg.sessionId)).toEqual([rowC!.id, rowL!.id])
+      expect((await pod.rows(keyL))[0]).toMatchObject({
+        id: rowL!.id,
+        state: 'ended',
+        end_reason: 'identity_revoked',
+      })
+      expect(pod.agent.getPendingApprovals().map(p => p.requestId)).toEqual([eId])
+
+      // E's own revoke ends E's rehydrated approval, so no waiting executor
+      // holds the shutdown grace period.
+      await pod.agent.reconcileChannelIdentity(
+        tRevokeFilter(tIdentity('teams-a', T_X_USER, 'a:w7-e1', T_DIR_E))
+      )
+      expect(pod.agent.getPendingApprovals()).toEqual([])
+    } finally {
+      if (!shut) await pod.shutdown()
     }
   })
 })

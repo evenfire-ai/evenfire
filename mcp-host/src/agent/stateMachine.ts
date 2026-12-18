@@ -79,6 +79,7 @@ import {
   type ChannelReconcileFilter,
   allowlistProviderIdentity,
   communicationChannelRefForIdentity,
+  directoryUserKeyForIdentity,
   matchesChannelReconcileTarget,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
@@ -1301,6 +1302,7 @@ export class AgentStateMachine extends EventEmitter {
           {
             medium: identity?.medium ?? msg.channelType,
             providerUserId: identity?.providerUserId ?? msg.sender,
+            providerDirectoryUserId: directoryUserKeyForIdentity(identity),
             linkedUserId: task.admittedLinkedUserId ?? msg.admittedLinkedUserId,
             workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
             providerChannelId: identity?.providerChannelId ?? msg.channelId,
@@ -1327,6 +1329,7 @@ export class AgentStateMachine extends EventEmitter {
           {
             medium: record.providerIdentity?.medium ?? record.submittedChannelType,
             providerUserId: record.providerIdentity?.providerUserId ?? record.submittedBy,
+            providerDirectoryUserId: directoryUserKeyForIdentity(record.providerIdentity),
             linkedUserId: record.linkedUserId,
             workspaceOrTargetKey: record.workspaceOrTargetKey,
             providerChannelId: record.providerChannelId ?? record.submittedChannelId,
@@ -1349,6 +1352,7 @@ export class AgentStateMachine extends EventEmitter {
             {
               medium: entry.providerIdentity?.medium ?? entry.source.channelType,
               providerUserId: entry.providerIdentity?.providerUserId ?? entry.source.sender,
+              providerDirectoryUserId: directoryUserKeyForIdentity(entry.providerIdentity),
               linkedUserId: entry.linkedUserId,
               workspaceOrTargetKey: entry.workspaceOrTargetKey,
               providerChannelId: entry.providerChannelId ?? entry.source.channelId,

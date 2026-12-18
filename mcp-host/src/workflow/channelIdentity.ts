@@ -93,6 +93,21 @@ export function workspaceOrTargetKeyForIdentity(
   return hostRef || undefined
 }
 
+/**
+ * Tenant-wide Teams person key: the lower-cased Entra object id, or null.
+ * Returns a value only for a Teams identity whose `providerDirectoryUserId`
+ * is a GUID; Slack and Telegram identities always yield `null`. Lower-cased
+ * because control-api keys a Teams person by the lower-cased object id.
+ */
+export function directoryUserKeyForIdentity(
+  identity: ProviderIdentity | undefined | null
+): string | null {
+  if (!identity || identity.medium !== 'teams') return null
+  const directoryUserId = identity.providerDirectoryUserId
+  if (typeof directoryUserId !== 'string' || !GUID_RE.test(directoryUserId)) return null
+  return directoryUserId.toLowerCase()
+}
+
 export type DetailedAuthorizationFailure =
   | 'account_unresolved'
   | 'channel_access_denied'
@@ -157,6 +172,13 @@ export interface ChannelReconcileFilter {
   medium: ExternalChannelType
   workspaceOrTargetKey?: string | null
   providerUserId: string
+  /**
+   * Tenant-wide Teams person key (`directoryUserKeyForIdentity`), or `null`
+   * when the identity carries none (Slack, Telegram, or a Teams activity
+   * without an object id). When both the filter and a record carry it, it
+   * decides "same person" in place of `providerUserId`.
+   */
+  providerDirectoryUserId: string | null
   /** `null` = workspace/target-wide (`resolved` or `404`); string = single denied channel (`403`). */
   channelScope: string | null
   /** `null` = revoked (matches all in scope); string = resolved live user (matches `linkedUserId !== liveLinkedUserId`). */
@@ -175,6 +197,12 @@ export interface ChannelIdentityScopedRecord {
   medium?: string | null
   workspaceOrTargetKey?: string | null
   providerUserId?: string | null
+  /**
+   * Tenant-wide Teams person key of the record (`directoryUserKeyForIdentity`),
+   * or `null` when its identity carries none (Slack, Telegram, or a Teams
+   * record written without an object id).
+   */
+  providerDirectoryUserId: string | null
   providerChannelId?: string | null
   linkedUserId?: string | null
   /** `<namespace>/<name>` of the record's CommunicationChannel, or `null` when it names none. */
@@ -193,13 +221,21 @@ export function communicationChannelRefForIdentity(
 
 /**
  * Strict scope predicate for `AgentStateMachine.reconcileChannelIdentity` (`R80`).
+ * The record must be the same person: the Teams directory id when both the
+ * record and the filter carry it, else the provider user id. Medium,
+ * workspace or target key, channel scope and CommunicationChannel still
+ * bound the match.
  */
 export function matchesChannelReconcileTarget(
   record: ChannelIdentityScopedRecord,
   filter: ChannelReconcileFilter
 ): boolean {
   if (record.medium !== filter.medium) return false
-  if (record.providerUserId !== filter.providerUserId) return false
+  const filterDir = filter.providerDirectoryUserId
+  const recordDir = record.providerDirectoryUserId
+  if (filterDir !== null && recordDir !== null) {
+    if (recordDir !== filterDir) return false
+  } else if (record.providerUserId !== filter.providerUserId) return false
 
   const filterWs = filter.workspaceOrTargetKey?.trim() || null
   const recordWs = record.workspaceOrTargetKey?.trim() || null
