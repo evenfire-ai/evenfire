@@ -18,6 +18,12 @@ export const HOST_CAP_TEXT = `spawn_agent has reached max running helpers for th
 /** A helper's call the person already refused, or whose card expired, earlier in the same spawn. */
 export const HELPER_SPAWN_DENIED_TEXT =
   'The person already refused this call in this run. It was not run.'
+/** A helper's call the person denied on its approval card. */
+export const HELPER_CARD_DENIED_TEXT = 'The person denied this call. It was not run.'
+/** A helper's call whose approval card expired before anyone decided it. */
+export const HELPER_CARD_EXPIRED_TEXT = 'The approval card for this call expired. It was not run.'
+/** A queued helper call that the decision read again at the queue front now denies. */
+export const HELPER_RECHECK_DENIED_TEXT = 'This call is no longer allowed. It was not run.'
 export const WITHHELD_RESULT_TEXT =
   "This call needs the person's approval. It was not run, and it is listed for the agent."
 

@@ -154,19 +154,25 @@ function nonEmpty(value: unknown): value is string {
 }
 
 /**
+ * The tool name the parent's own card shows on a Desktop turn: the approval's
+ * display override (`Evenfire` for a verified internal tool), else
+ * `getDisplayName`. The override is a non-enumerable property of the approval
+ * object, so pass the approval itself, not a copy.
+ */
+export function helperCardToolName(approval: PendingApproval): string {
+  return pendingApprovalDisplayNameOverride(approval) ?? getDisplayName(approval.tool_name)
+}
+
+/**
  * `Helper <label>: <tool name>`, plus ` (N more waiting)` while cards wait
- * behind it. The tool name is the one the parent's own card shows on a
- * Desktop turn: the approval's display override (`Evenfire` for a verified
- * internal tool), else `getDisplayName`. The override is a non-enumerable
- * property of the approval object, so pass the approval itself, not a copy.
+ * behind it. The tool name is `helperCardToolName`.
  */
 export function helperCardDisplayName(
   label: string,
   approval: PendingApproval,
   waiting = 0
 ): string {
-  const tool = pendingApprovalDisplayNameOverride(approval) ?? getDisplayName(approval.tool_name)
-  const name = `Helper ${label}: ${tool}`
+  const name = `Helper ${label}: ${helperCardToolName(approval)}`
   return waiting > 0 ? `${name} (${waiting} more waiting)` : name
 }
 
