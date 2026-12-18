@@ -2062,11 +2062,16 @@ export class AgentStateMachine extends EventEmitter {
    * cron task, whose suspension was then never released. An executor without a
    * conversation has suspended nothing; for it the canonical key of its own
    * task is passed, as before.
+   *
+   * The task id is passed too: the processor releases the key only while this
+   * task holds its lock, so a late or repeated release cannot free the lock of
+   * the next turn on the same chat.
    */
   private releaseSessionForTask(task: Task, executorSessionKey: string | undefined): void {
     if (!this.sessionProcessor?.releaseSuspendedSession) return
     this.sessionProcessor.releaseSuspendedSession(
-      executorSessionKey ?? resolveCanonicalSessionKey(task.sourceMessage)
+      executorSessionKey ?? resolveCanonicalSessionKey(task.sourceMessage),
+      task.id
     )
   }
 
