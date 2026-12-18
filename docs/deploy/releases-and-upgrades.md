@@ -1312,16 +1312,39 @@ until you rebuild the catalog once. Do these steps in order:
    keep your other cluster secrets, then `unset KEY`; do not read it back with
    `kubectl get secret`. The key is not
    needed for disaster recovery: if it is lost, set a new key, change
-   `SESSION_CATALOG_TITLE_KEY_VERSION` and rebuild (step 3).
+   `SESSION_CATALOG_TITLE_KEY_VERSION` and rebuild (step 4).
 
    Without the key control-api still starts, but it logs
    `session_catalog_titles_unavailable` and stores every session without a
    title. See the [control-api README](../../control-api/README.md#key-environment-variables)
    for the key and `SESSION_CATALOG_TITLE_KEY_VERSION`.
 2. **Roll out control-api, mcp-host and host-context-controller** from the
-   same release, as in [General order](#general-order). control-api must run
-   the migration that creates the catalog tables first. No CRD changes.
-3. **Rebuild every Host's catalog** once:
+   same release, as in [General order](#general-order). The control-api
+   migration Job must apply `0168_session_catalog` and finish before the new
+   control-api starts. No CRD changes.
+3. **Restart `nginx-workflow-approval-gateway`** and check its routes. mcp-host
+   sends catalog events and rebuilds through this gateway, and only this
+   release's ConfigMap `nginx-workflow-approval-gateway` has the two catalog
+   routes. The gateway's Deployment does not change, so applying the release
+   does not restart it. Its pods mount `nginx.conf` with `subPath` and never
+   see a ConfigMap change: a pod started before the new ConfigMap answers 403
+   on both routes while its health checks pass, and every rebuild in step 4
+   fails. Apply the ConfigMap, then:
+
+   ```bash
+   kubectl --context "$KCTX" -n control-plane rollout restart deployment/nginx-workflow-approval-gateway
+   kubectl --context "$KCTX" -n control-plane rollout status deployment/nginx-workflow-approval-gateway
+   for pod in $(kubectl --context "$KCTX" -n control-plane get pods \
+       -l app=nginx-workflow-approval-gateway -o name); do
+     printf '%s %s\n' "$pod" "$(kubectl --context "$KCTX" -n control-plane exec "$pod" -- \
+       grep -c 'location = /api/v1/mcp-host/session-catalog/' /etc/nginx/nginx.conf)"
+   done
+   ```
+
+   Every pod must print `2`, one per route. A pod that prints `0` still runs
+   the old configuration: wait until old pods finish terminating and run the
+   loop again. A `/health` check does not tell the two configurations apart.
+4. **Rebuild every Host's catalog** once:
 
    ```bash
    CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
@@ -1340,7 +1363,7 @@ until you rebuild the catalog once. Do these steps in order:
    right away: a new run supersedes the one in
    progress. Use `--host <ref>` to rebuild one Host; `--help` lists every
    option.
-4. **Ship the Desktop App** that shows All sessions only after the rebuild
+5. **Ship the Desktop App** that shows All sessions only after the rebuild
    completed.
 
 Run the rebuild again for a Host after you rotate the title key or change
