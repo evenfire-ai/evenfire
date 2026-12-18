@@ -255,6 +255,28 @@ describe('slackContextRead', () => {
     expect(twoPages.messages.map(message => message.ts)).toEqual([ROOT_TS, ts(3), ts(4), ts(5)])
   })
 
+  it('a reply repeated on the next page is held once (R72)', async () => {
+    const root = { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'root text' }
+    const replies = [1, 2, 3, 4].map(index => msg(index, MEMBER_IDS[index % 3]))
+    const onePage = await readOk(input({ maxMessages: 3 }), {
+      readThread: threadPages([[root, ...replies]]),
+      contextSenders: classifier().contextSenders,
+    })
+    const overlapping = threadPages([
+      [root, replies[0]!, replies[1]!],
+      [replies[1]!, replies[2]!, replies[3]!],
+    ])
+    const twoPages = await readOk(input({ maxMessages: 3 }), {
+      readThread: overlapping,
+      contextSenders: classifier().contextSenders,
+    })
+
+    expect(overlapping).toHaveBeenCalledTimes(1)
+    expect(twoPages).toEqual(onePage)
+    expect(twoPages.messages.map(message => message.ts)).toEqual([ROOT_TS, ts(2), ts(3), ts(4)])
+    expect(twoPages.omittedEarlier).toBe(1)
+  })
+
   it('window at read time (R73): (a) messages after the trigger are read; (b) an old edited mention reads the newest N only', () => {
     const trigger = ts(10)
     // (a) thread: two replies posted after the trigger and before the read.
