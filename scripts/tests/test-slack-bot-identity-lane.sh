@@ -10,9 +10,10 @@
 #     (scripts/tests/fixtures/kubectl-signal-probe.txt);
 #   - the log wait, the context wait, the read after its settle sleep and the
 #     verdict's exit code (S43, S44), and a context-read failure reply in the
-#     identity scenarios' channel (S56), with the stub's mode C: it replays
-#     results, channel-reader logs and the fake provider's log that the lane's
-#     own producers build once per run;
+#     identity scenarios' channel (S56), and the context wait's deadline (S57,
+#     on a copy of the lane whose only change is a short CONTEXT_WAIT_SECONDS),
+#     with the stub's mode C: it replays results, channel-reader logs and the
+#     fake provider's log that the lane's own producers build once per run;
 #   - the email link and the access of the lane channels (S53) and the
 #     control-postgres preconditions (S54): the stub answers the lane's psql
 #     reads, the fixture user's id included, and its cleanup delete.
@@ -38,9 +39,9 @@ fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
 # (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43
-# S44 S45 S46 S47 S49 S50 S53 S54 S55 S56); the other checks always run. An unknown name
-# is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 '
+# S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57); the other checks always run. An unknown
+# name is refused, so a mistyped selection cannot pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -91,9 +92,12 @@ chmod +x "$WORK/sbin/kubectl"
 # builds them from the fixture's expectations. So S43 and S44 are red only for
 # their Provider Event count. S43's channel-reader-late.log repeats the first
 # Provider Event line (scenario 1's) and no duplicate line. S56's fake log adds
-# one context-read failure reply in the identity scenarios' channel. Built only
-# when S43, S44, S53 or S56 is selected.
-if want_case S43 || want_case S44 || want_case S53 || want_case S56; then
+# one context-read failure reply in the identity scenarios' channel. S57's
+# channel-reader log is complete, and its fake log lacks M4's failure reply (the
+# terminal line of the one context scenario that expects a read failure), so
+# the context wait never sees M4 end. Built only when S43, S44, S53, S56 or
+# S57 is selected.
+if want_case S43 || want_case S44 || want_case S53 || want_case S56 || want_case S57; then
   reader_service="$(awk -F= '$1 == "READER_SERVICE" { print $2; exit }' "$LANE")"
   reader_ns="$(awk -F= '$1 == "CHANNELS_NS" { print $2; exit }' "$LANE")"
   reader_port="$(awk -F= '$1 == "READER_PORT" { print $2; exit }' "$LANE")"
@@ -152,6 +156,22 @@ if want_case S43 || want_case S44 || want_case S53 || want_case S56; then
   for (const name of ["S53a", "S53b", "S56"]) {
     fs.writeFileSync(path.join(outDir, name, "channel-reader.log"), [...lines, ...accepted, ...witnessLines].join(""))
   }
+  const failing = fixture.scenarios.filter(scenario => scenario.expectReadFailure)
+  if (failing.length !== 1) throw new Error(`S57 needs one read-failure scenario, found ${failing.length}`)
+  const failingChannel = failing[0].deliveries[0].payload.event.channel
+  const fakeLines = fake.split("\n").filter(line => line !== "")
+  const kept = fakeLines.filter(line => {
+    const record = JSON.parse(line)
+    return !(record.event === "chat.postMessage" && record.channel === failingChannel &&
+      String(record.replyClass).startsWith("context_read_failed:"))
+  })
+  if (kept.length !== fakeLines.length - 1) {
+    throw new Error(`S57 must drop one failure reply in ${failingChannel}, dropped ${fakeLines.length - kept.length}`)
+  }
+  fs.mkdirSync(path.join(outDir, "S57"))
+  fs.writeFileSync(path.join(outDir, "S57", "replay.json"), replay)
+  fs.writeFileSync(path.join(outDir, "S57", "channel-reader.log"), [...lines, ...accepted, ...witnessLines].join(""))
+  fs.writeFileSync(path.join(outDir, "S57", "fake-slack-provider.log"), kept.map(line => `${line}\n`).join(""))
 })().catch(err => { console.error(err); process.exit(1) })
 ' "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/mode-c" "$reader_origin" \
     "$ROOT/scripts/tests/fixtures/slack-lane-green-run.cjs" || build_rc=$?
@@ -159,9 +179,9 @@ if want_case S43 || want_case S44 || want_case S53 || want_case S56; then
     S43/fake-slack-provider.log S44/replay.json S44/channel-reader.log S44/fake-slack-provider.log \
     S53a/replay.json S53a/channel-reader.log S53a/fake-slack-provider.log S53b/replay.json \
     S53b/channel-reader.log S53b/fake-slack-provider.log S56/replay.json S56/channel-reader.log \
-    S56/fake-slack-provider.log; do
+    S56/fake-slack-provider.log S57/replay.json S57/channel-reader.log S57/fake-slack-provider.log; do
     if [ "$build_rc" -ne 0 ] || [ ! -s "$WORK/mode-c/$built" ]; then
-      echo "FAIL: the mode C file $built for S43, S44, S53 and S56 was not built (node exit $build_rc)" >&2
+      echo "FAIL: the mode C file $built for S43, S44, S53, S56 and S57 was not built (node exit $build_rc)" >&2
       exit 1
     fi
   done
@@ -205,6 +225,31 @@ mkdir "$WORK/lane-copy"
 cp "$LANE" "$ROOT/scripts/e2e/e2e-lib.sh" "$WORK/lane-copy/"
 cp -R "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/lane-copy/fake-slack-provider"
 LANE_COPY="$WORK/lane-copy/e2e-slack-bot-identity.sh"
+
+# S57's lane: a copy whose only change is CONTEXT_WAIT_SECONDS, a literal in the
+# lane's source (no environment can set it), lowered to CONTEXT_WAIT_SHORT so
+# the deadline branch runs in seconds. The copy is made from the lane under
+# test, so any other edit of the lane reaches S57 unchanged.
+CONTEXT_WAIT_SHORT=4
+if want_case S57; then
+  context_wait_lines="$(grep -c '^CONTEXT_WAIT_SECONDS=[0-9][0-9]*$' "$LANE" || true)"
+  if [ "$context_wait_lines" -ne 1 ]; then
+    echo "FAIL: S57 needs one CONTEXT_WAIT_SECONDS=<n> line in the lane, found $context_wait_lines" >&2
+    exit 1
+  fi
+  mkdir "$WORK/lane-context-wait"
+  cp "$ROOT/scripts/e2e/e2e-lib.sh" "$WORK/lane-context-wait/"
+  cp -R "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/lane-context-wait/fake-slack-provider"
+  LANE_CONTEXT_WAIT="$WORK/lane-context-wait/e2e-slack-bot-identity.sh"
+  awk -v short="$CONTEXT_WAIT_SHORT" \
+    '/^CONTEXT_WAIT_SECONDS=[0-9]+$/ { print "CONTEXT_WAIT_SECONDS=" short; next } { print }' \
+    "$LANE" >"$LANE_CONTEXT_WAIT"
+  changed_lines="$(diff "$LANE" "$LANE_CONTEXT_WAIT" | grep -c '^[<>]' || true)"
+  if [ "$changed_lines" -ne 2 ]; then
+    echo "FAIL: S57's lane copy must differ from the lane in one line, diff shows $changed_lines" >&2
+    exit 1
+  fi
+fi
 
 GOOD_ENV="KUBECONTEXT=$CONTEXT MINIKUBE_PROFILE=$CONTEXT T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 SLACK_LANE_EVIDENCE_DIR=$WORK/evidence"
 for shell in $shells; do
@@ -1470,6 +1515,34 @@ for shell in $shells; do
     check 'S56 RESTORED' restored yes
     check 'S56 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     check 'S56 the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  # S57: mode C, on the lane copy with CONTEXT_WAIT_SECONDS=$CONTEXT_WAIT_SHORT.
+  # channel-reader's log holds every expected line, so the log wait ends at
+  # once; the fake provider's log never holds M4's failure reply, so M4 stays
+  # pending and the context wait dies at its deadline, naming M4, before any
+  # verdict. The number of passes before the deadline depends on the host's
+  # speed, so only one read of the fake log is required. The 6th read of the
+  # fake log fails, so a wait without its deadline ends the lane ("cannot read
+  # ... logs") instead of hanging the suite.
+  if want_case S57; then
+    LANE="$LANE_CONTEXT_WAIT"
+    stub_case "$shell" S57 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB" \
+      'fail=97 6 logs fake-slack-provider-pod'
+    LANE="$ROOT/scripts/e2e/e2e-slack-bot-identity.sh"
+    check 'S57 exit 2' exit_is 2
+    check 'S57 the deadline die names M4' has "$CASE/out.txt" \
+      "FAIL: 1 context scenario(s) without their forward or failure reply after ${CONTEXT_WAIT_SHORT}s: pending: M4 a history read refused with missing_scope fails closed;"
+    check 'S57 no log read failed' lacks "$CASE/out.txt" 'cannot read'
+    check 'S57 no verdict was reached' lacks "$CASE/out.txt" 'scenarios:'
+    check 'S57 witness: the context wait read the fake log' \
+      count_at_least 1 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
+    check 'S57 RESTORED' restored yes
+    check 'S57 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S57 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S57 the stub modelled every call' no_unknown_calls
     case_end
   fi
 
