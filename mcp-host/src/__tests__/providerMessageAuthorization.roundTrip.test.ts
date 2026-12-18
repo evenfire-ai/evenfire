@@ -184,6 +184,51 @@ describe('provider message authorization over the recorded resolve answers', () 
       medium: 'slack',
       workspaceOrTargetKey: 'T_ROUND_TRIP',
       providerUserId: 'U_ROUND_TRIP',
+      providerDirectoryUserId: null,
+      channelScope: null,
+      liveLinkedUserId: null,
+    })
+  })
+
+  it('a Teams sender with no match revokes by the tenant-wide directory id', async () => {
+    answer = recordedAnswer('sender whose email matches no user')
+    // The default `aadObjectId` of workflow-approval-request-reader/test/fixtures/teamsActivity.ts,
+    // upper-cased: control-api keys a Teams person by the lower-cased object id.
+    const directoryUserId = 'A1B2C3D4-e5f6-4a7b-8C9D-0e1f2a3b4c5d'
+    const teamsIdentity: ProviderIdentity = {
+      medium: 'teams',
+      providerUserId: '29:bot-b-user',
+      providerWorkspaceId: 'teams-tenant-fixture-1',
+      providerDirectoryUserId: directoryUserId.toUpperCase(),
+      providerChannelId: 'a:teams-conversation-b',
+      providerChannelType: 'personal',
+      providerTarget: {
+        hostRef: 'agents/round-trip-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'round-trip-teams-b',
+      },
+    }
+
+    await expect(
+      handleProviderMessageAuthorization({ providerIdentity: teamsIdentity })
+    ).resolves.toEqual({
+      authorized: false,
+      reason: 'unresolved',
+      noticeReason: 'no_match',
+    })
+
+    // Witness: the recorded answer reached the client through one real request.
+    expect(resolveRequests).toHaveLength(1)
+    expect(resolveRequests[0]).toMatchObject({
+      method: 'POST',
+      body: { providerIdentity: { medium: 'teams', providerUserId: '29:bot-b-user' } },
+    })
+    expect(reconcile).toHaveBeenCalledTimes(1)
+    expect(reconcile.mock.calls[0]![0]).toStrictEqual({
+      medium: 'teams',
+      workspaceOrTargetKey: 'teams-tenant-fixture-1',
+      providerUserId: '29:bot-b-user',
+      providerDirectoryUserId: directoryUserId.toLowerCase(),
       channelScope: null,
       liveLinkedUserId: null,
     })
@@ -206,6 +251,7 @@ describe('provider message authorization over the recorded resolve answers', () 
       medium: 'slack',
       workspaceOrTargetKey: 'T_ROUND_TRIP',
       providerUserId: 'U_ROUND_TRIP',
+      providerDirectoryUserId: null,
       channelScope: 'C_ROUND_TRIP',
       liveLinkedUserId: null,
       communicationChannelRef: 'channels/round-trip-slack-a',
@@ -227,6 +273,7 @@ describe('provider message authorization over the recorded resolve answers', () 
       medium: 'slack',
       workspaceOrTargetKey: 'T_ROUND_TRIP',
       providerUserId: 'U_ROUND_TRIP',
+      providerDirectoryUserId: null,
       channelScope: null,
       liveLinkedUserId: '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01',
     })

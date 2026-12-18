@@ -491,6 +491,7 @@ class ReconcileCmd implements fc.AsyncCommand<Model, Real> {
       workspaceOrTargetKey:
         workspaceOrTargetKeyForIdentity(identity(this.sender === 'A' ? 'A1' : 'B1')) ?? null,
       providerUserId: SENDER_IDS[this.sender],
+      providerDirectoryUserId: null,
       channelScope,
       liveLinkedUserId,
     })

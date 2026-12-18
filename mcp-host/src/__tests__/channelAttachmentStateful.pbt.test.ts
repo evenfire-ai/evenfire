@@ -650,6 +650,7 @@ class UnlinkRelinkOrRevokeCmd implements fc.AsyncCommand<ReferenceModel, RealSys
         medium: 'slack',
         workspaceOrTargetKey: WORKSPACE_W1,
         providerUserId: PROVIDER_USER,
+        providerDirectoryUserId: null,
         channelScope: null,
         liveLinkedUserId: this.nextUser,
       })
@@ -678,6 +679,7 @@ class DeniedChannel403ReconcileCmd implements fc.AsyncCommand<ReferenceModel, Re
       medium: 'slack',
       workspaceOrTargetKey: WORKSPACE_W1,
       providerUserId: PROVIDER_USER,
+      providerDirectoryUserId: null,
       channelScope: CHANNEL_C2,
       liveLinkedUserId: null,
     })
@@ -901,6 +903,7 @@ class QueuedUserATaskAfterRelinkCmd implements fc.AsyncCommand<ReferenceModel, R
       medium: 'slack',
       workspaceOrTargetKey: WORKSPACE_W1,
       providerUserId: PROVIDER_USER,
+      providerDirectoryUserId: null,
       channelScope: null,
       liveLinkedUserId: 'user-b',
     })
@@ -960,6 +963,7 @@ class ConcurrentApprovalRaceCmd implements fc.AsyncCommand<ReferenceModel, RealS
             medium: 'slack',
             workspaceOrTargetKey: WORKSPACE_W1,
             providerUserId: PROVIDER_USER,
+            providerDirectoryUserId: null,
             channelScope: null,
             liveLinkedUserId: nextUser,
           })
