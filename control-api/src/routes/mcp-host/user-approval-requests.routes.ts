@@ -8,9 +8,15 @@ import {
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
 import {
+  createCommunicationChannelOwnerCache,
+  readCommunicationChannelOwner,
+} from '../../services/communicationChannelReader.js'
+import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
+import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
   failNotificationDelivery,
+  normalizeNotificationDeliveryMedium,
   resolvePendingWorkflowApprovalDelivery,
 } from '../../services/notificationDeliveryQueueService.js'
 import type { DirectRunAttributionBindingService } from '../../services/tracing/directRunAttributionBindingService.js'
@@ -26,7 +32,11 @@ import {
   parseWorkflowTriggerIntent,
   triggerGrantCheck,
 } from '../../services/userApprovalRequestService.js'
-import { confirmMediumLinkSessionFromReader } from '../../services/workflowApprovalMediumLinkSessionService.js'
+import {
+  confirmMediumLinkSessionFromReader,
+  linkSessionConfirmSenderKey,
+  parseLinkSessionConfirmRequest,
+} from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   type ProviderTargetBindingInput,
   findVerifiedOperationalMediumAccount,
@@ -34,7 +44,6 @@ import {
 import {
   addSlackTargetAssociation,
   resolveSlackCommunicationChannelTarget,
-  userCanAccessSlackCommunicationChannel,
 } from '../../services/workflowApprovalMediumSlackVerificationService.js'
 import {
   addTeamsTargetAssociation,
@@ -166,6 +175,7 @@ function isDeliveryAuthInputError(err: unknown): err is Error {
     (err.message === 'unsupported_notification_medium' ||
       err.message === 'provider_channel_id_required' ||
       err.message === 'provider_channel_id_limit_exceeded' ||
+      err.message === 'communication_channel_ref_required' ||
       err.message === 'provider_user_id_required' ||
       err.message === 'provider_workspace_id_required' ||
       err.message === 'host_ref_required' ||
@@ -317,7 +327,9 @@ function parseProviderIdentityFromBody(
   }
 
   const identity = providerIdentity as Record<string, unknown>
-  const medium = typeof identity.medium === 'string' ? identity.medium : ''
+  // The routes that read this value and the services they call compare the
+  // trimmed, lower-case medium, so the body's spelling is reduced to it once.
+  const medium = typeof identity.medium === 'string' ? identity.medium.trim().toLowerCase() : ''
   const providerUserId = typeof identity.providerUserId === 'string' ? identity.providerUserId : ''
   const providerWorkspaceId =
     typeof identity.providerWorkspaceId === 'string' ? identity.providerWorkspaceId : null
@@ -430,6 +442,12 @@ function canAccessApprovalBinding(
   )
 }
 
+/** How long the Slack delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
+const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
+const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
+/** Code confirm attempts one sender may make in one channel per limiter window. */
+const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
+
 function classifyMcpHostCaller(
   callerKey: string
 ): 'sandbox-workflow-recipe' | 'first-party-mcp-host' {
@@ -445,7 +463,7 @@ export function createUserApprovalRequestsRoutes(
   const router = Router()
   // The caller key is known only after the handler authenticates the caller,
   // so these routes use the enforcer instead of the middleware. One instance
-  // serves all four routes: they share the `medium-resolve:<caller>` bucket.
+  // serves all five routes: they share the `medium-resolve:<caller>` bucket.
   // A 503 would fail the approval a user is waiting on, so while Postgres
   // cannot count, the limit is counted in this process's memory.
   const enforceMediumResolveRateLimit = createRateLimitEnforcer({
@@ -455,6 +473,27 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceMediumResolve = (req: Request, res: Response, callerKey: string) =>
     enforceMediumResolveRateLimit(req, res, `medium-resolve:${callerKey}`)
+  // Code confirm attempts, counted per sender in a channel in PostgreSQL only:
+  // a request that cannot be counted is refused.
+  const enforceLinkSessionConfirmAttempts = createRateLimitEnforcer({
+    bucketType: 'mcp_host_workflow_approval_link_session_confirm',
+    maxPerMinute: LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW,
+    onBackendUnavailable: 'closed',
+    onLimited: (_req, res, retryAfterSeconds) => {
+      res.status(429).json({ ok: false, error: 'link_session_rate_limited', retryAfterSeconds })
+    },
+  })
+  // channel-reader claims each polled Slack channel every cycle, so the claim,
+  // ack and fail routes keep the owner of each CommunicationChannel for a short
+  // time instead of reading it from the apiserver on every request. The resolve
+  // path does not use it and reads the owner live.
+  const communicationChannelOwners = createCommunicationChannelOwnerCache({
+    ttlMs: COMMUNICATION_CHANNEL_OWNER_TTL_MS,
+    maxEntries: COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES,
+    readOwner: communicationChannelRef =>
+      readCommunicationChannelOwner({ gateway, communicationChannelRef }),
+    now: () => performance.now(),
+  })
 
   router.post(
     '/workflow-approvals/request',
@@ -877,78 +916,85 @@ export function createUserApprovalRequestsRoutes(
             providerTarget,
           } = parsedIdentity.identity
 
-          // Resolve the account by provider identity first. The current channel,
-          // bot binding, and user access are enforced below against providerTarget;
-          // keeping the account lookup identity-only avoids the legacy NULL channel
-          // reference lockout while still failing closed on current authorization.
-          const account = await findVerifiedOperationalMediumAccount(
-            {
-              medium,
-              providerUserId,
-              providerWorkspaceId,
-              providerChannelId: providerChannelId!,
-              providerChannelType,
-              providerTarget,
-            },
-            undefined,
-            { channelBinding: 'identity-only' }
-          )
-          if (!account) {
-            return res.status(404).json({ error: 'medium_account_not_found' })
+          // A caller resolves senders only for a Host it owns: the target Host
+          // must be one of the caller's hostRefs, for every medium.
+          const targetHostRef = providerTarget?.hostRef?.trim() || ''
+          if (!targetHostRef || !caller.claims.hostRefs.includes(targetHostRef)) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
           }
 
-          if (medium === 'telegram') {
-            const binding = await verifyTelegramOperationalChannelBinding({
-              gateway,
-              providerChannelId: providerChannelId!,
-              providerChannelType,
-              providerTarget,
-              communicationChannelRef: account.communicationChannelRef,
-              accountUserId: account.userId,
-              providerUserId,
-              requireAccountMatch: false,
-            })
-            if (!binding.ok) {
-              return res.status(403).json({ error: binding.error })
-            }
-            const hostRef = providerTarget?.hostRef?.trim() || ''
-            const channelName = providerTarget?.communicationChannelName?.trim() || ''
-            const channelNamespace = providerTarget?.communicationChannelNamespace?.trim() || ''
-            if (
-              !hostRef ||
-              !channelName ||
-              !channelNamespace ||
-              !(await userCanAccessTelegramCommunicationChannel({
-                gateway,
-                userId: account.userId,
-                hostRef,
-                channelName,
-                channelNamespace,
-              }))
-            ) {
-              return res.status(403).json({ error: 'communication_channel_access_denied' })
-            }
-          }
+          // Slack senders resolve through the External channel identity (account
+          // row, identity, email lookup); see resolveExternalChannelSender.
+          let resolvedUserId: string
           if (medium === 'slack') {
-            const hostRef = providerTarget?.hostRef?.trim() || ''
-            const channelName = providerTarget?.communicationChannelName?.trim() || ''
-            const channelNamespace = providerTarget?.communicationChannelNamespace?.trim() || ''
-            const accountRef = account.communicationChannelRef || ''
-            if (
-              !hostRef ||
-              !channelName ||
-              !channelNamespace ||
-              accountRef !== `${channelNamespace}/${channelName}` ||
-              !(await userCanAccessSlackCommunicationChannel({
-                gateway,
-                userId: account.userId,
-                hostRef,
-                channelName,
-                channelNamespace,
-              }))
-            ) {
-              return res.status(403).json({ error: 'communication_channel_access_denied' })
+            const resolved = await resolveExternalChannelSender(
+              {
+                providerUserId,
+                providerWorkspaceId,
+                providerChannelId: providerChannelId!,
+                providerChannelType,
+                providerTarget,
+              },
+              { gateway }
+            )
+            if (!resolved.ok) {
+              return res.status(resolved.status).json({ error: resolved.error })
             }
+            resolvedUserId = resolved.userId
+          } else {
+            // Resolve the account by provider identity first. The current channel,
+            // bot binding, and user access are enforced below against providerTarget;
+            // keeping the account lookup identity-only avoids the legacy NULL channel
+            // reference lockout while still failing closed on current authorization.
+            const account = await findVerifiedOperationalMediumAccount(
+              {
+                medium,
+                providerUserId,
+                providerWorkspaceId,
+                providerChannelId: providerChannelId!,
+                providerChannelType,
+                providerTarget,
+              },
+              undefined,
+              { channelBinding: 'identity-only' }
+            )
+            if (!account) {
+              return res.status(404).json({ error: 'medium_account_not_found' })
+            }
+
+            if (medium === 'telegram') {
+              const binding = await verifyTelegramOperationalChannelBinding({
+                gateway,
+                providerChannelId: providerChannelId!,
+                providerChannelType,
+                providerTarget,
+                communicationChannelRef: account.communicationChannelRef,
+                accountUserId: account.userId,
+                providerUserId,
+                requireAccountMatch: false,
+              })
+              if (!binding.ok) {
+                return res.status(403).json({ error: binding.error })
+              }
+              const hostRef = providerTarget?.hostRef?.trim() || ''
+              const channelName = providerTarget?.communicationChannelName?.trim() || ''
+              const channelNamespace = providerTarget?.communicationChannelNamespace?.trim() || ''
+              if (
+                !hostRef ||
+                !channelName ||
+                !channelNamespace ||
+                !(await userCanAccessTelegramCommunicationChannel({
+                  gateway,
+                  userId: account.userId,
+                  hostRef,
+                  channelName,
+                  channelNamespace,
+                }))
+              ) {
+                return res.status(403).json({ error: 'communication_channel_access_denied' })
+              }
+            }
+            resolvedUserId = account.userId
           }
 
           const traceBindingResult = await bindVerifiedProviderTraceAttribution({
@@ -956,14 +1002,14 @@ export function createUserApprovalRequestsRoutes(
             callerHostRef: callerKey,
             providerHostRef: providerTarget?.hostRef,
             identityIssuer: config.jwtIssuer,
-            accountUserId: account.userId,
+            accountUserId: resolvedUserId,
             service: directRunAttributionBindingService,
           })
           if (traceBindingResult === 'host_mismatch') {
             return res.status(403).json({ error: 'trace_binding_host_mismatch' })
           }
 
-          return res.status(200).json({ userId: account.userId })
+          return res.status(200).json({ userId: resolvedUserId })
         } catch (err) {
           next(err)
         }
@@ -983,10 +1029,26 @@ export function createUserApprovalRequestsRoutes(
           const callerKey = getMcpHostCallerKey(caller.claims)
           if (!(await enforceMediumResolve(req, res, callerKey))) return
 
+          // A Slack plugin delivery is addressed to a user, not to a Host: only the
+          // CommunicationChannel records its owner Host, so the caller must own the
+          // polled channel, as read within the last 30 seconds, before any
+          // delivery of it is claimed. Ack and fail check the owner of the
+          // channel the delivery was claimed through against the same cache.
+          const communicationChannelRef = singleQueryString(req.query.communicationChannelRef)
+          if (
+            normalizeNotificationDeliveryMedium(req.query.medium) === 'slack' &&
+            communicationChannelRef !== null &&
+            !(await communicationChannelOwners.ownerIs(communicationChannelRef, callerKey))
+          ) {
+            res.status(403).json({ error: 'communication_channel_access_denied' })
+            return
+          }
+
           const deliveries = await claimNotificationDeliveries({
             medium: req.query.medium,
             providerChannelIds: providerChannelIds(req.query.providerChannelId),
             providerWorkspaceId: singleQueryString(req.query.providerWorkspaceId),
+            communicationChannelRef,
             hostRef: callerKey,
             limit: req.query.limit,
           })
@@ -1018,13 +1080,15 @@ export function createUserApprovalRequestsRoutes(
             return
           }
           const body = requestBodyRecord(req.body)
+          const callerKey = getMcpHostCallerKey(caller.claims)
           const ok = await acknowledgeNotificationDelivery({
             id,
             medium: body.medium,
             providerUserId: body.providerUserId,
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
-            hostRef: getMcpHostCallerKey(caller.claims),
+            hostRef: callerKey,
+            ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
         } catch (err) {
@@ -1054,13 +1118,15 @@ export function createUserApprovalRequestsRoutes(
             return
           }
           const body = requestBodyRecord(req.body)
+          const callerKey = getMcpHostCallerKey(caller.claims)
           const ok = await failNotificationDelivery({
             id,
             medium: body.medium,
             providerUserId: body.providerUserId,
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
-            hostRef: getMcpHostCallerKey(caller.claims),
+            hostRef: callerKey,
+            ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
         } catch (err) {
@@ -1083,12 +1149,47 @@ export function createUserApprovalRequestsRoutes(
           const caller = requireMcpHostControlWorkflowCaller(req, res)
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
+          if (!(await enforceMediumResolve(req, res, getMcpHostCallerKey(caller.claims)))) return
 
           const body = requestBodyRecord(req.body)
           const medium = String(body.medium || '')
             .trim()
             .toLowerCase()
-          const communicationChannelRef = nullableString(body.communicationChannelRef)
+          const nonce = String(body.nonce || '').trim()
+          const identityInput = {
+            medium,
+            providerUserId: String(body.providerUserId || '').trim(),
+            providerWorkspaceId: nullableString(body.providerWorkspaceId),
+            providerChannelId: nullableString(body.providerChannelId),
+            communicationChannelRef: nullableString(body.communicationChannelRef),
+          }
+          const parsed = parseLinkSessionConfirmRequest({ nonce, identity: identityInput })
+          if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error })
+          const communicationChannelRef = parsed.request.identity.communicationChannelRef
+
+          // A code is confirmed only through the Host that owns its channel.
+          const owner = await readCommunicationChannelOwner({ gateway, communicationChannelRef })
+          if (owner.kind === 'malformed') {
+            return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
+          }
+          if (owner.kind === 'not_found') {
+            return res.status(404).json({ ok: false, error: 'communication_channel_not_found' })
+          }
+          if (owner.kind === 'no_owner' || !caller.claims.hostRefs.includes(owner.owner)) {
+            return res.status(403).json({ ok: false, error: 'channel_host_not_allowed' })
+          }
+          // The reader accepted the ref as exactly `namespace/name`.
+          const [refNamespace, refName] = communicationChannelRef.split('/') as [string, string]
+          if (
+            !(await enforceLinkSessionConfirmAttempts(
+              req,
+              res,
+              linkSessionConfirmSenderKey(parsed.request.identity)
+            ))
+          ) {
+            return
+          }
+
           let validatedSlackTarget: Awaited<
             ReturnType<typeof resolveSlackCommunicationChannelTarget>
           > | null = null
@@ -1096,24 +1197,13 @@ export function createUserApprovalRequestsRoutes(
             ReturnType<typeof resolveTeamsCommunicationChannelTarget>
           > | null = null
           const result = await confirmMediumLinkSessionFromReader({
-            nonce: String(body.nonce || '').trim(),
-            identity: {
-              medium,
-              providerUserId: String(body.providerUserId || '').trim(),
-              providerWorkspaceId: nullableString(body.providerWorkspaceId),
-              providerChannelId: nullableString(body.providerChannelId),
-              communicationChannelRef,
-            },
+            nonce,
+            identity: identityInput,
             validateSession:
               medium === 'slack' || medium === 'teams'
                 ? async (userId, identity) => {
-                    if (!communicationChannelRef) {
-                      return { ok: false, error: 'communication_channel_ref_required' }
-                    }
-                    const [channelNamespace, channelName] = communicationChannelRef.split('/')
-                    if (!channelNamespace || !channelName) {
-                      return { ok: false, error: 'invalid_communication_channel_ref' }
-                    }
+                    const channelNamespace = refNamespace
+                    const channelName = refName
                     try {
                       const target =
                         medium === 'teams'
@@ -1251,17 +1341,10 @@ export function createUserApprovalRequestsRoutes(
                 providerTeamId: nullableString(body.providerTeamId),
                 providerTeamsChannelId: nullableString(body.providerTeamsChannelId),
                 serviceUrl: nullableString(body.serviceUrl),
-                ...(typeof result.replyInThreads === 'boolean'
-                  ? { replyInThreads: result.replyInThreads }
-                  : {}),
               })
             }
           }
-          return res.status(200).json({
-            ok: true,
-            account: result.account,
-            replyInThreads: result.replyInThreads,
-          })
+          return res.status(200).json({ ok: true, account: result.account })
         } catch (err) {
           next(err)
         }

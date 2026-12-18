@@ -137,6 +137,57 @@ pf_owner_validate_termination_policy() {
     pf_owner_error 'termination delay must be a number from 0 to 1 second' || return 1
 }
 
+pf_owner_validate_exec_wait() {
+  local attempts="$1" delay="$2"
+  # Same caps as pf_owner_validate_termination_policy: at most 200 reads, 1 s apart.
+  [[ "${attempts}" =~ ^[1-9][0-9]*$ ]] && (( 10#${attempts} <= 200 )) ||
+    pf_owner_error "kubectl exec-wait attempts must be an integer from 1 to 200: ${attempts:-<empty>}" || return 1
+  [[ "${delay}" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+    pf_owner_error "kubectl exec-wait delay must be a number of seconds above 0 and at most 1: ${delay:-<empty>}" || return 1
+  awk -v delay="${delay}" 'BEGIN { exit !(delay > 0 && delay <= 1) }' ||
+    pf_owner_error "kubectl exec-wait delay must be a number of seconds above 0 and at most 1: ${delay}" || return 1
+}
+
+# A PID taken from `$!` names the forked shell until it calls execve: ps(1) can
+# still show the shell, `nohup kubectl ...`, or the interpreter of a kubectl
+# script. Poll, with a bound, until the image is kubectl, and print that
+# command line on stdout for the caller's exact-argv judgement. A dead PID
+# fails at once; diagnostics go to stderr only.
+pf_owner_await_kubectl_exec() {
+  local pid="$1" attempts delay index state command_line
+  local last_state=unknown last_first_word='<none>'
+  local -a argv=()
+
+  attempts="${PF_OWNER_EXEC_ATTEMPTS:-100}"
+  delay="${PF_OWNER_EXEC_DELAY:-0.05}"
+  pf_owner_validate_exec_wait "${attempts}" "${delay}" || return 1
+
+  for ((index = 0; index < attempts; index += 1)); do
+    if (( index > 0 )); then
+      pf_owner_pause "${delay}"
+    fi
+    state="$(pf_owner_process_state "${pid}")"
+    last_state="${state}"
+    # A dead PID may have exec'd kubectl and kubectl exited at once (for
+    # example the local port was taken), so the message does not claim it
+    # never exec'd.
+    if [[ "${state}" == dead ]]; then
+      pf_owner_error "PID ${pid} exited before ownership could be proven (last image: ${last_first_word})"
+      return 1
+    fi
+    # An unknown state, or a live PID whose command cannot be read, is "not yet".
+    [[ "${state}" == live ]] || continue
+    command_line="$(pf_owner_process_command "${pid}")" || continue
+    read -r -a argv <<<"${command_line}"
+    last_first_word="${argv[0]##*/}"
+    if [[ "${last_first_word}" == kubectl ]]; then
+      printf '%s\n' "${command_line}"
+      return 0
+    fi
+  done
+  pf_owner_error "PID ${pid} did not exec kubectl within the bound of ${attempts} reads (last state: ${last_state}; last image: ${last_first_word})"
+}
+
 pf_owner_write_record_atomic() {
   local pidfile="$1" pid="$2" process_start="$3" profile="$4"
   local context="$5" worktree="$6" namespace="$7" service="$8"
@@ -307,7 +358,7 @@ pf_owner_record_process() {
     pf_owner_error "PID ${pid} is not live while recording ownership (${state})" || return 1
   start_before="$(pf_owner_process_start "${pid}")" ||
     pf_owner_error "cannot capture process-start identity for PID ${pid}" || return 1
-  command_line="$(pf_owner_process_command "${pid}")" ||
+  command_line="$(pf_owner_await_kubectl_exec "${pid}")" ||
     pf_owner_error "cannot inspect kubectl argv for PID ${pid}" || return 1
   pf_owner_command_matches "${command_line}" "${context}" "${namespace}" \
     "${service}" "${local_port}" "${remote_port}" ||

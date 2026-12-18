@@ -27,7 +27,10 @@ import {
 import type { RuntimeLifecycleGate } from '../lifecycle/statelessHeartbeat'
 import { logger } from '../logger'
 import { resolveCanonicalSessionKey } from '../session/types'
-import { classifyAuthorizationFailureDetailed } from '../workflow/channelIdentity'
+import {
+  classifyAuthorizationFailureDetailed,
+  logResolveFailure,
+} from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import type {
   ChannelAttachmentIngestHandler,
@@ -380,14 +383,14 @@ export function createChannelAttachmentIngestHandler(
             },
           }
         }
-        logger.warn(
-          {
+        logResolveFailure(kind, metadata.providerIdentity, {
+          fields: {
             component: 'ChannelAttachmentIngest',
             channelType: metadata.channelType,
             err,
           },
-          'Transient error resolving linked user for channel attachment ingest'
-        )
+          message: 'Transient error resolving linked user for channel attachment ingest',
+        })
         return {
           status: 503,
           body: {
@@ -406,6 +409,9 @@ export function createChannelAttachmentIngestHandler(
         channelType: metadata.channelType,
         channelId: metadata.channelId,
         threadId: metadata.sessionThreadId,
+        // The executor's key reads the identity's provider target, so the
+        // ingest key must too, or the task cannot read its own attachments.
+        providerIdentity: metadata.providerIdentity,
       })
 
       const maxBytes = Math.min(

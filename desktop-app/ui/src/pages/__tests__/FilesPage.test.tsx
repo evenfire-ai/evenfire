@@ -4719,18 +4719,19 @@ describe('FilesPage', () => {
     vi.useFakeTimers()
     // Producer-truthful wire fixtures: the children flow through the real
     // GfsClient + structuredClone, not a hand-rolled .d.ts mirror (R1-M6).
-    const listChildren = vi.fn(async () =>
-      listChildrenPage([
-        childView('doc-1', 'plan.md', 'file', {
-          parentResourceId: 'folder-1',
-          path: '/Assets/plan.md',
-        }),
-        childView('hidden-1', 'secret.txt', 'file', {
-          parentResourceId: 'folder-1',
-          path: '/Assets/secret.txt',
-          readable: false,
-        }),
-      ])
+    const listChildren = vi.fn(
+      async (..._args: Parameters<typeof window.clerum.gfs.listChildren>) =>
+        listChildrenPage([
+          childView('doc-1', 'plan.md', 'file', {
+            parentResourceId: 'folder-1',
+            path: '/Assets/plan.md',
+          }),
+          childView('hidden-1', 'secret.txt', 'file', {
+            parentResourceId: 'folder-1',
+            path: '/Assets/secret.txt',
+            readable: false,
+          }),
+        ])
     )
     const pushToast = vi.fn()
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
@@ -4987,7 +4988,12 @@ describe('FilesPage', () => {
 
   it('tells the user an empty folder has nothing to zip instead of saving an empty archive', async () => {
     vi.useFakeTimers()
-    const listChildren = vi.fn(async () => ({ items: [], nextCursor: null }))
+    const listChildren = vi.fn(
+      async (..._args: Parameters<typeof window.clerum.gfs.listChildren>) => ({
+        items: [],
+        nextCursor: null,
+      })
+    )
     const appendFromUri = vi.fn(async () => ({ name: 'x', bytes: 0 }))
     const pushToast = vi.fn()
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
@@ -5246,10 +5252,12 @@ describe('FilesPage', () => {
 
   it('holds the folder prefetch while a folder zip is walking (L9)', async () => {
     vi.useFakeTimers()
-    const listChildren = vi.fn((resourceId: string) => {
-      if (resourceId === 'folder-1') return new Promise(() => undefined) // walk parks in listing
-      throw new Error(`unexpected prefetch listing for ${resourceId}`)
-    })
+    const listChildren = vi.fn(
+      (...[resourceId]: Parameters<typeof window.clerum.gfs.listChildren>) => {
+        if (resourceId === 'folder-1') return new Promise(() => undefined) // walk parks in listing
+        throw new Error(`unexpected prefetch listing for ${resourceId}`)
+      }
+    )
     Object.defineProperty(window, 'clerum', {
       configurable: true,
       value: { gfs: { listChildren } },

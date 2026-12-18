@@ -290,17 +290,25 @@ export async function classifyToolCall(input: {
   providerType: string
   modelName: string
   taskSignal: AbortSignal
+  /**
+   * A caller's own cancellation (a helper's deadline), on top of the task's.
+   * Either one aborting cancels the provider call, and the verdict is CANCELLED.
+   */
+  signal?: AbortSignal
   usage?: ShellClassifierUsage
   sessionLogId: string
 }): Promise<ShellVerdict> {
   const started = Date.now()
+  const taskSignal = input.signal
+    ? AbortSignal.any([input.taskSignal, input.signal])
+    : input.taskSignal
   let verdict: ShellVerdict = 'ESCALATE'
   try {
-    verdict = await judge(input)
+    verdict = await judge({ ...input, taskSignal })
   } catch (error) {
     // judge catches the provider call itself. This catches a throw before
     // that call. A task abort is not logged, as in judge.
-    verdict = input.taskSignal.aborted ? 'CANCELLED' : 'ESCALATE'
+    verdict = taskSignal.aborted ? 'CANCELLED' : 'ESCALATE'
     if (verdict === 'ESCALATE') logClassifierFailure(input, error, false)
   } finally {
     logger.info(
