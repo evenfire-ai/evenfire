@@ -7,7 +7,9 @@
  *
  * Used as the base delegate inside ApprovalController. The decorator chain:
  *   ApprovalController (denial, then exact tool name, then the approved call id)
- *     └─ UnifiedApprovalGateController (MCP tool? → suspend. Native requiresApproval? → suspend. Else → "proceed")
+ *     └─ UnifiedApprovalGateController (MCP tool? → suspend. Native: the CRD
+ *        override, else requiresApproval(), or a `true` on a name its
+ *        `approvalAlso` returns? → suspend. Else → "proceed")
  *
  * This is the base approval gate behind LoopController.beforeTool()
  * (SPEC-UNIFIED §21); the guardrail `ask` lane in toolUseLoopToolBatch is the
@@ -15,6 +17,8 @@
  * inside toolUseLoop) has been removed.
  */
 import { randomUUID } from 'node:crypto'
+import type { GateCause } from '../approval/gateCause'
+import { nativeApprovalCause } from '../approval/nativeApprovalCause'
 import { LoopController, Tool, ToolRegistry } from '../interfaces'
 import { DefaultLoopController } from '../orchestration/loopConfig'
 import { ChatMessage, PendingApproval, ToolDefinition } from '../types'
@@ -104,10 +108,11 @@ export const STATELESS_CRON_APPROVAL_PROMPT =
   'disable the schedule to restore suspension.'
 
 /** cron_manage actions that create or enable a schedule (gated on stateless hosts). */
-const STATELESS_CRON_GATED_ACTIONS: ReadonlySet<string> = new Set(['create', 'enable'])
+export const STATELESS_CRON_GATED_ACTIONS: ReadonlySet<string> = new Set(['create', 'enable'])
 
 export class UnifiedApprovalGateController implements LoopController {
   private readonly delegate = new DefaultLoopController()
+  private readonly readApprovalConfig: () => ApprovalConfig | undefined
 
   /**
    * ToolRegistry is REQUIRED (F2: Invariant 9) — ensures native tools with
@@ -115,10 +120,11 @@ export class UnifiedApprovalGateController implements LoopController {
    *
    * approvalConfig is OPTIONAL — when provided, tools[name] overrides the
    * tool's code default. Absent → fall through to tool.requiresApproval().
+   * A function is read on every decision so a later config replaces tools.
    */
   constructor(
     private readonly toolRegistry: ToolRegistry,
-    private readonly approvalConfig?: ApprovalConfig,
+    approvalConfig?: ApprovalConfig | (() => ApprovalConfig | undefined),
     private readonly nativeToolRegistry?: ToolRegistry,
     /**
      * Cron×stateless options.
@@ -131,7 +137,10 @@ export class UnifiedApprovalGateController implements LoopController {
      *   answer it.
      */
     private readonly options?: { statelessLifecycle?: boolean; cronManageGateOnly?: boolean }
-  ) {}
+  ) {
+    this.readApprovalConfig =
+      typeof approvalConfig === 'function' ? approvalConfig : () => approvalConfig
+  }
 
   shouldAccept(content: string, iteration: number): boolean {
     return this.delegate.shouldAccept(content, iteration)
@@ -182,20 +191,20 @@ export class UnifiedApprovalGateController implements LoopController {
       return cronForced
     }
 
-    // 2. Native tools: CRD override > tool's code default.
-    // Use Object.hasOwn to avoid resolving prototype methods (e.g. tool name
-    // "toString" would otherwise hit Object.prototype.toString and produce a
-    // truthy "override").
-    const tools = this.approvalConfig?.tools
-    const override = tools && Object.hasOwn(tools, toolName) ? tools[toolName] : undefined
-    const needsApproval = override ?? tool?.requiresApproval() ?? false
+    // 2. Native tools: CRD override > tool's code default, plus a `true`
+    // override on any name the tool's `approvalAlso` returns. Overrides are
+    // read with Object.hasOwn, so a tool named "toString" never resolves a
+    // prototype method as an override.
+    const tools = this.readApprovalConfig()?.tools
+    const cause = nativeApprovalCause(tool, toolName, params, tools)
 
-    if (needsApproval) {
+    if (cause !== 'none') {
       return this.createSuspension(
         toolName,
         params,
         `Tool "${toolName}" requires approval before execution`,
-        tool
+        tool,
+        cause
       )
     }
 
@@ -227,7 +236,7 @@ export class UnifiedApprovalGateController implements LoopController {
   forcedApproval(
     toolName: string,
     params: Record<string, unknown>
-  ): { type: 'suspend'; approval: PendingApproval } | null {
+  ): { type: 'suspend'; approval: PendingApproval; cause: 'cron_forced' } | null {
     if (this.options?.statelessLifecycle === true && toolName === 'cron_manage') {
       const registryWithNative = this.toolRegistry as NativeAwareRegistry
       const tool =
@@ -242,10 +251,12 @@ export class UnifiedApprovalGateController implements LoopController {
           toolName,
           params,
           STATELESS_CRON_APPROVAL_PROMPT,
-          tool
+          tool,
+          'cron_forced'
         )
         return {
           ...suspension,
+          cause: 'cron_forced',
           // Approving this card runs the call once; it never allowlists cron_manage.
           approval: {
             ...suspension.approval,
@@ -261,8 +272,9 @@ export class UnifiedApprovalGateController implements LoopController {
     toolName: string,
     params: Record<string, unknown>,
     description: string,
-    tool: Tool | null
-  ): { type: 'suspend'; approval: PendingApproval } {
+    tool: Tool | null,
+    cause: GateCause = 'ordinary'
+  ): { type: 'suspend'; approval: PendingApproval; cause: GateCause } {
     const traceDescriptor = tool?.traceDescriptor?.(params) ?? {
       kind: 'internal_tool' as const,
       sourceRef: 'mcp-host',
@@ -278,7 +290,7 @@ export class UnifiedApprovalGateController implements LoopController {
       tool_call_id: '', // Filled by toolUseLoop from call.id
       context_snapshot: [],
     }
-    return { type: 'suspend', approval }
+    return { type: 'suspend', approval, cause }
   }
 }
 

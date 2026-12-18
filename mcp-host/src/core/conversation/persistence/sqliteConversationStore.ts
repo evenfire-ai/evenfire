@@ -15,6 +15,9 @@
  */
 import { Counter, Gauge, Histogram } from 'prom-client'
 import type {
+  ChannelAttachmentInventoryRow,
+  EndObsoleteApprovalSessionResult,
+  InsertChannelAttachmentResult,
   LoadAllPendingApprovalsRow,
   ModelSelectionWriteOutcome,
   PendingApprovalRow,
@@ -22,11 +25,14 @@ import type {
   PersistedSessionMessagePage,
   PersistedSessionSummary,
   ReapedSession,
+  RetainedChannelAttachmentRow,
   SessionRow,
+  SweptChannelAttachmentRef,
 } from '../../../db/worker/protocol'
 import { logger } from '../../../logger'
 import { parseSessionKey } from '../../../session/types'
 import { projectGfsApproval } from '../../../visualInput/suspension'
+import { type ApprovalMode, normalizeApprovalMode } from '../../approval/approvalMode'
 import { ConversationError, ConversationErrorCode } from '../../errors'
 import {
   type ChatMessage,
@@ -48,6 +54,7 @@ import {
   boundedTurns,
 } from '../conversationStore'
 import { serializeDenials } from '../denialPolicy'
+import { copyPendingApprovalDisplayNameOverride } from '../pendingApprovalView'
 import { summarizePendingApproval, summarizePendingApprovalRow } from '../pendingApprovalView'
 import {
   sessionPartsFromPrefixedKey,
@@ -58,6 +65,7 @@ import type { PersistQueue } from './persistQueue'
 import { CacheOverflowError, PinnedLRUMap } from './pinnedLruMap'
 import {
   groupMessagesIntoTurns,
+  parseModelSelections,
   reconstructConversation,
   reconstructPendingApproval,
 } from './reconstruct'
@@ -191,6 +199,20 @@ function conversationStateFromRow(state: string): ConversationState {
       : ConversationState.Idle
 }
 
+function storedChannelAndModel(
+  cached: Conversation | undefined,
+  session: SessionRow
+): { channelType?: string; modelSelections?: Record<string, string> } {
+  const channelType = cached ? cached.channel_type : (session.channel_type ?? undefined)
+  const modelSelections = cached
+    ? cached.modelSelections
+    : parseModelSelections(session.model_selections ?? null)
+  return {
+    ...(channelType !== undefined ? { channelType } : {}),
+    ...(modelSelections !== undefined ? { modelSelections } : {}),
+  }
+}
+
 export class SqliteConversationStore implements ConversationStore {
   private readonly cache: PinnedLRUMap<string, Conversation>
   private readonly prefetchedPrefixes = new Set<string>()
@@ -299,6 +321,18 @@ export class SqliteConversationStore implements ConversationStore {
       const seconds = Number(process.hrtime.bigint() - start) / 1e9
       rehydrationDurationHistogram?.labels('miss').observe(seconds)
       return undefined
+    }
+    // Another caller can miss the cache for this key while this load is
+    // queued, for example a turn start and an approval-mode PATCH after a
+    // restart. Its load can cache an object first. Return that object: a
+    // second copy would replace it, and a later write through one copy would
+    // not reach the other. Returning before the counters are set keeps the
+    // cached object's ordinals.
+    const raced = this.cache.get(sessionKey)
+    if (raced) {
+      const seconds = Number(process.hrtime.bigint() - start) / 1e9
+      rehydrationDurationHistogram?.labels('hit').observe(seconds)
+      return raced
     }
     const { conversation, highestOrdinal, highestTurnNumber } = reconstructConversation(persisted)
     const pinned = conversation.state !== 'idle' || conversation.pending_approval !== undefined
@@ -411,6 +445,10 @@ export class SqliteConversationStore implements ConversationStore {
         // `normalizeParityValue` treats a missing title identically to the memory
         // store (which yields undefined); a null would survive and break parity.
         title: cached ? cached.title : (row.session.title ?? undefined),
+        approvalMode: normalizeApprovalMode(
+          cached ? cached.approval_mode : row.session.approval_mode
+        ),
+        ...storedChannelAndModel(cached, row.session),
       })
     }
     return out
@@ -447,6 +485,11 @@ export class SqliteConversationStore implements ConversationStore {
         cache_read_tokens: cached.cache_read_tokens,
         cache_write_tokens: cached.cache_write_tokens,
         cacheTokensReported: cached.cacheTokensReported,
+        approvalMode: cached.approval_mode,
+        ...(cached.channel_type !== undefined ? { channelType: cached.channel_type } : {}),
+        ...(cached.modelSelections !== undefined
+          ? { modelSelections: cached.modelSelections }
+          : {}),
       }
     }
 
@@ -462,6 +505,7 @@ export class SqliteConversationStore implements ConversationStore {
     )
     if (!page || page.session.user_id !== userId) return undefined
 
+    const modelSelections = parseModelSelections(page.session.model_selections ?? null)
     return {
       key: sessionKey,
       agent: parts.agent,
@@ -480,6 +524,9 @@ export class SqliteConversationStore implements ConversationStore {
       cache_read_tokens: page.session.cache_read_tokens,
       cache_write_tokens: page.session.cache_write_tokens,
       cacheTokensReported: page.session.cache_tokens_reported === 1,
+      approvalMode: normalizeApprovalMode(page.session.approval_mode),
+      ...(page.session.channel_type != null ? { channelType: page.session.channel_type } : {}),
+      ...(modelSelections !== undefined ? { modelSelections } : {}),
     }
   }
 
@@ -537,6 +584,7 @@ export class SqliteConversationStore implements ConversationStore {
         conv.pending_approval ?? reconstructPendingApproval(row.approval as PendingApprovalRow)
       out.push({
         sessionKey,
+        channelType: row.ownership.channel_type,
         approval,
         taskId: row.approval.task_id,
         // One parse of the column, typed, in reconstructPendingApproval. The
@@ -646,7 +694,9 @@ export class SqliteConversationStore implements ConversationStore {
       source: opts.source ?? parsed?.channelType ?? 'internal',
       user_id: opts.userId ?? parsed?.userId ?? conv.user_id ?? null,
       team_id: opts.teamId ?? null,
-      channel_type: opts.channelType ?? parsed?.channelType ?? null,
+      // Channel type comes only from the caller. A missing value stays null
+      // instead of being parsed out of the session key.
+      channel_type: opts.channelType ?? null,
       channel_id: opts.channelId ?? parsed?.channelId ?? null,
       thread_id: opts.threadId ?? parsed?.threadId ?? null,
       // R2 — `model` now records the effective model served (opts.model); the
@@ -670,6 +720,8 @@ export class SqliteConversationStore implements ConversationStore {
       state: conv.state,
       active_task_id: conv.activeTaskId ?? null,
       active_trace_context: conv.traceContext ? JSON.stringify(conv.traceContext) : null,
+      approval_mode: opts.approvalMode ?? 'manual',
+      linked_user_id: opts.linkedUserId ?? conv.linked_user_id ?? null,
     }
     this.persistQueue.enqueueAsync(sessionKey, {
       kind: 'insert_session',
@@ -685,7 +737,7 @@ export class SqliteConversationStore implements ConversationStore {
    * the replay anchor, and a torn start (message without `active_task_id`, or
    * vice versa) is impossible by construction.
    */
-  async persistTurnStart(conv: Conversation, userInput: string): Promise<void> {
+  async persistTurnStart(conv: Conversation, userInput: string, autoTitle?: string): Promise<void> {
     const sessionKey = this.sessionKeyById.get(conv.id)
     if (!sessionKey) return
     this.reconcilePinning(sessionKey, conv)
@@ -716,10 +768,11 @@ export class SqliteConversationStore implements ConversationStore {
         // D.1 — mirror the in-RAM activeTaskId (set by startTurn) to the column.
         activeTaskId: conv.activeTaskId ?? null,
         activeTraceContext: conv.traceContext ? JSON.stringify(conv.traceContext) : null,
-        // Auto-title (spec 15): materialize only on turn 1, gated on the durable
-        // `turnNumber` (not `turns.length`, which is RAM-fragile). The dispatcher
-        // runs a COALESCE write so a retried turn 1 is idempotent.
-        title: turnNumber === 1 ? (conv.title ?? undefined) : undefined,
+        // Auto-title (spec 15 / #1640 R32): materialize on turn 1 OR on the
+        // first subsequent non-empty user text turn when `title` was skipped
+        // (e.g. attachment-only turn 1). The dispatcher runs COALESCE so an
+        // already-persisted title or rename is never overwritten.
+        title: autoTitle ?? (turnNumber === 1 ? (conv.title ?? undefined) : undefined),
       },
       sessionKey
     )
@@ -1000,6 +1053,29 @@ export class SqliteConversationStore implements ConversationStore {
   }
 
   /**
+   * Awaited durability barrier for `sessions.approval_mode`. The mirror moves
+   * only after the worker acknowledges the write, and it chains after this
+   * session's `insert_session` on the same FIFO.
+   */
+  async persistApprovalMode(conv: Conversation, mode: ApprovalMode): Promise<void> {
+    const sessionKey = this.sessionKeyById.get(conv.id)
+    if (!sessionKey) {
+      throw new Error(
+        `persistApprovalMode: no sessionKey for conversation ${conv.id}; refusing a write with no durable target`
+      )
+    }
+    await this.persistQueue.enqueueSync(
+      {
+        kind: 'update_session_approval_mode',
+        sessionId: conv.id,
+        approvalMode: mode,
+      },
+      sessionKey
+    )
+    conv.approval_mode = mode
+  }
+
+  /**
    * Spec 15 Fase B — persist a user rename. Enqueued (async) and keyed by
    * sessionKey so it chains AFTER the session's own writes on the FIFO chain.
    * `ConversationManager.setTitle` sets `conv.title` (a validated non-empty
@@ -1016,7 +1092,7 @@ export class SqliteConversationStore implements ConversationStore {
   }
 
   async persistSuspend(conv: Conversation, approval: PendingApproval): Promise<void> {
-    approval = projectGfsApproval(approval)
+    approval = copyPendingApprovalDisplayNameOverride(approval, projectGfsApproval(approval))
     if (conv.pending_approval?.request_id === approval.request_id) {
       conv.pending_approval = approval
     }
@@ -1078,8 +1154,9 @@ export class SqliteConversationStore implements ConversationStore {
           kind: 'update_session_state',
           sessionId: conv.id,
           state: conv.state,
-          endedAt: decision === 'cancel' ? Date.now() / 1000 : undefined,
-          endReason: decision === 'cancel' ? 'cancelled' : undefined,
+          // No end stamp: no decision ends the session (approve resumes it, deny
+          // and cancel return it to idle), and the retention sweep deletes any
+          // session that carries one (#1700).
           // D.1 — approve resumes the SAME task (→ Processing): preserve.
           // deny/cancel are terminal (→ Idle): clear the in-flight task.
           activeTaskId: decision === 'approve' ? undefined : null,
@@ -1134,6 +1211,123 @@ export class SqliteConversationStore implements ConversationStore {
           'Failed to consume a pending approval after its decision write failed'
         )
       })
+  }
+
+  async insertChannelAttachment(
+    row: RetainedChannelAttachmentRow
+  ): Promise<InsertChannelAttachmentResult> {
+    return this.persistQueue.enqueueSync<InsertChannelAttachmentResult>(
+      {
+        kind: 'insert_channel_attachment',
+        payload: row,
+      },
+      row.session_key
+    )
+  }
+
+  async listActiveChannelAttachments(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch: number = Date.now() / 1000
+  ): Promise<RetainedChannelAttachmentRow[]> {
+    return this.persistQueue.enqueueSync<RetainedChannelAttachmentRow[]>(
+      {
+        kind: 'list_active_channel_attachments',
+        sessionKey,
+        linkedUserId,
+        limit,
+        nowEpoch,
+      },
+      sessionKey
+    )
+  }
+
+  async getChannelAttachmentForOwner(
+    attachmentId: string,
+    sessionKey: string,
+    linkedUserId: string,
+    nowEpoch: number = Date.now() / 1000
+  ): Promise<RetainedChannelAttachmentRow | null> {
+    return this.persistQueue.enqueueSync<RetainedChannelAttachmentRow | null>(
+      {
+        kind: 'get_channel_attachment_for_owner',
+        attachmentId,
+        sessionKey,
+        linkedUserId,
+        nowEpoch,
+      },
+      sessionKey
+    )
+  }
+
+  async sweepExpiredChannelAttachments(
+    nowEpoch: number = Date.now() / 1000,
+    limit?: number
+  ): Promise<SweptChannelAttachmentRef[]> {
+    return this.persistQueue.enqueueSync<SweptChannelAttachmentRef[]>({
+      kind: 'sweep_expired_channel_attachments',
+      nowEpoch,
+      ...(limit !== undefined ? { limit } : {}),
+    })
+  }
+
+  async listChannelAttachmentInventory(): Promise<ChannelAttachmentInventoryRow[]> {
+    return this.persistQueue.enqueueSync<ChannelAttachmentInventoryRow[]>({
+      kind: 'list_channel_attachment_inventory',
+    })
+  }
+
+  async endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }): Promise<EndObsoleteApprovalSessionResult> {
+    const resolvedKey =
+      params.sessionKey ??
+      (params.sessionId ? this.sessionKeyById.get(params.sessionId) : undefined)
+    const result = await this.persistQueue.enqueueSync<EndObsoleteApprovalSessionResult>(
+      {
+        kind: 'end_obsolete_approval_session',
+        ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+        ...(params.sessionKey !== undefined ? { sessionKey: params.sessionKey } : {}),
+        endReason: params.endReason,
+        endedAt: params.endedAt ?? Date.now() / 1000,
+      },
+      resolvedKey
+    )
+    if (result.refused) {
+      // The session is still live on disk, so the cache keeps serving it.
+      // The session key carries user and channel ids, so only the id is logged.
+      const conversationId =
+        params.sessionId ?? (resolvedKey ? this.cache.get(resolvedKey)?.id : undefined)
+      logger.warn(
+        { conversationId, endReason: params.endReason, refused: result.refused },
+        'Refused to end a session that may not end'
+      )
+      return result
+    }
+    const evictedId = result.sessionId ?? params.sessionId
+    if (resolvedKey) {
+      const cached = this.cache.get(resolvedKey)
+      if (!cached || !evictedId || cached.id === evictedId) {
+        this.cache.delete(resolvedKey)
+      }
+    }
+    if (evictedId) {
+      const mappedKey = this.sessionKeyById.get(evictedId)
+      if (mappedKey) {
+        const cached = this.cache.get(mappedKey)
+        if (!cached || cached.id === evictedId) {
+          this.cache.delete(mappedKey)
+        }
+      }
+      this.ordinals.delete(evictedId)
+      this.sessionKeyById.delete(evictedId)
+    }
+    pinnedCountGauge?.set(this.cache.pinnedCount())
+    return result
   }
 
   async shutdown(): Promise<void> {

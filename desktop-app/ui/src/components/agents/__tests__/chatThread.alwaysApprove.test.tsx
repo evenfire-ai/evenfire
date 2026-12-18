@@ -22,7 +22,12 @@ const composerStateValue = {
   composerReferenceAttachments: [] as never[],
   requestComposerFocus: vi.fn(),
 }
-const chatListValue = { chatList: [], chatListLoading: false, sessionStateByChatId: {} }
+const chatListValue = {
+  chatList: [],
+  chatListLoading: false,
+  sessionStateByChatId: {},
+  sessionUnion: [],
+}
 const actionsValue = {
   chatEndRef: { current: null },
   handleSelectChat: vi.fn(),
@@ -134,7 +139,9 @@ afterEach(() => {
 describe('ChatThread — in-chat Always approve', () => {
   it('sends decision approve with alwaysApprove:true through the central decider', async () => {
     progressByMessageId = { 'msg-1': await deriveApprovalProgress() }
-    const { getByTestId } = render(<ChatThread />)
+    const { getByTestId, queryByTestId } = render(<ChatThread />)
+    expect(queryByTestId('approval-shell-once-btn')).toBeNull()
+    expect(queryByTestId('approval-shell-command-btn')).toBeNull()
 
     await act(async () => {
       fireEvent.click(getByTestId('approval-always-approve-btn'))

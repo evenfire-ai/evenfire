@@ -28,6 +28,10 @@ it('initializes the real read registry before any test seeding', async () => {
 // Review each exclusion when its enclosing operation changes. Counts describe
 // expressions, not executions; a newly added direct read must be classified.
 const readExclusions: Record<string, readonly [number, string]> = {
+  'hostReconciler.ts::assertRpcProxyEdgeCohortReady::readNamespacedDeployment': [
+    1,
+    'Fail-closed strict Host rollout gate reads the Proxy Deployment cohort',
+  ],
   'hostReconciler.ts::readHostDeploymentOrNull::readNamespacedDeployment': [
     1,
     'Input to runtime binding and refresh decisions',
@@ -39,6 +43,18 @@ const readExclusions: Record<string, readonly [number, string]> = {
   'hostReconciler.ts::deleteHostRbac::readNamespacedRoleBinding': [1, 'Ownership before deletion'],
   'hostReconciler.ts::deleteHostRbac::readNamespacedRole': [1, 'Ownership before deletion'],
   'hostReconciler.ts::deleteHostRbac::readNamespacedServiceAccount': [
+    1,
+    'Ownership before deletion',
+  ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedRoleBinding': [
+    1,
+    'Ownership before deletion',
+  ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedRole': [
+    1,
+    'Ownership before deletion',
+  ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedServiceAccount': [
     1,
     'Ownership before deletion',
   ],
@@ -59,6 +75,10 @@ const readExclusions: Record<string, readonly [number, string]> = {
   'hostReconciler.ts::checkChannelReaderStatus::readNamespacedDeployment': [
     1,
     'Status observation',
+  ],
+  'hostReconciler.ts::patchChannelReaderRevisionAnnotation::readNamespacedDeployment': [
+    1,
+    'Gate: a revision patch turn stops when the Deployment is absent',
   ],
   'hostReconciler.ts::deleteRuntimeResources::readNamespacedDeployment': [
     1,
@@ -194,7 +214,7 @@ function readProductionSources(): Record<string, string> {
 function assertReadInventory(sources: Record<string, string>): void {
   const expectedWrapped: Record<string, number> = {
     'utils.ts': 1,
-    'hostReconciler.ts': 9,
+    'hostReconciler.ts': 12,
     'reconciler.ts': 3,
     'llmHookReconciler.ts': 3,
     'sharedFileSystemReconciler.ts': 3,
@@ -262,8 +282,8 @@ function assertReadInventory(sources: Record<string, string>): void {
     expect(reason.length, id).toBeGreaterThan(0)
     expect(excluded[id], `Stale or changed read exclusion: ${id}`).toBe(count)
   }
-  expect(Object.values(wrapped).reduce((sum, count) => sum + count, 0)).toBe(26)
-  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(46)
+  expect(Object.values(wrapped).reduce((sum, count) => sum + count, 0)).toBe(29)
+  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(51)
 }
 
 it('classifies every direct dot-property production SDK read as observed or explicitly excluded', () => {

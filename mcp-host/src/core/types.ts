@@ -10,6 +10,8 @@ import type { FileReferenceDigest, FileReferenceV1 } from '@clerum/gfs-interacti
 import type { LlmProviderId } from '@clerum/llm-providers'
 import type { IncomingMessage as HostIncomingMessage } from '../server/types'
 import type { GfsImageSource } from '../visualInput/policy'
+import type { ApprovalMode } from './approval/approvalMode'
+import type { ShellCardDescriptor } from './approval/shellCard'
 import type { AttachmentReadLedgerSnapshot } from './attachments/attachmentReadBudget'
 import type { SystemPromptParts } from './reasoning/systemPrompt'
 
@@ -39,6 +41,10 @@ export type MessageContentPart =
       /** Producer-measured image shape; used by provider-attempt policy without redecoding. */
       width?: number
       height?: number
+      /** Optional producer-attached display name for channel-retained demotion notices. */
+      filename?: string
+      /** Strict container framing check result from /ingest; only true images may reach providers. */
+      visualValid?: boolean
       /**
        * Optional so pre-#650 producers and provider translators keep compiling;
        * `codexSubscription` rejects an image part without a usable source
@@ -58,13 +64,13 @@ export interface ChatMessage {
    */
   contentParts?: MessageContentPart[]
   /**
-   * Issue #654 — set when the image parts were produced by a tool result, never
-   * by the user. A user who attaches an image to a model without affirmative
-   * image-input evidence gets a typed refusal; a screenshot the agent's own
-   * tool returned is withheld instead, so an unverified model can still finish
-   * a text task that happens to call a screenshot tool.
+   * Issue #654 / #1640 — distinguishes non-Desktop image origins:
+   * - `'tool_result'`: screenshots/images returned by tools (withheld on non-vision models).
+   * - `'channel_retained'`: images retained from Telegram/Slack/Teams in `ChannelAttachmentStore`
+   *   (demoted gracefully on non-vision models, failover, invalid framing, or visual-limit overflow).
+   * Absent for Desktop `rpc` user inline images, which retain `#654/#669` hard-refusal.
    */
-  imageOrigin?: 'tool_result'
+  imageOrigin?: 'tool_result' | 'channel_retained'
   tool_call_id?: string
   name?: string
   tool_calls?: ToolCall[] | null
@@ -211,12 +217,21 @@ export type ResumeSourceMessage = Pick<
   | 'messageId'
   | 'hostRef'
   | 'threadId'
+  | 'replyThreadId'
   | 'imageModel'
   | 'fileReferenceResolutions'
+  | 'locationReferenceResolutions'
+  | 'authorityV2'
+  | 'channelAttachmentIds'
+  | 'attachmentIngestErrors'
 > & {
   /** Only the team scope survives; the channel's raw payload is not persisted. */
   metadata?: { teamId: string }
   attachments?: ResumeFileAttachment[]
+  /** Issue #1640 (X11) — originating verified linked user ID; a cold boot restores it as `admittedLinkedUserId` for the channel reconcile's identity scope. */
+  linkedUserId?: string
+  /** Issue #1640 (X11) — minimal allowlisted provider identity; the channel reconcile's identity scope reads it on a rehydrated approval. */
+  providerIdentity?: HostIncomingMessage['providerIdentity']
 }
 
 // ─── Completion Types ───────────────────────────────────────
@@ -341,6 +356,21 @@ export type RespondResult =
       reasoning_content?: string | null
       provider_continuation?: ProviderContinuation
       usage?: TokenUsage
+    }
+  | {
+      /**
+       * The provider stopped at its output limit while emitting tool calls, so
+       * at least the last call's arguments may be partial. The loop decides
+       * whether to ask the model to recover or to end the turn.
+       */
+      type: 'truncated_tool_calls'
+      calls: ToolCall[]
+      content?: string
+      reasoning_content?: string | null
+      usage?: TokenUsage
+      usage_reported?: boolean
+      /** Model that produced the response, for diagnostics. */
+      model?: string
     }
   | { type: 'need_approval'; approval: PendingApproval }
   | { type: 'error'; error: Error }
@@ -507,6 +537,15 @@ export interface Conversation {
    */
   task_approved_tools?: Set<string>
   /**
+   * Typed git shell commands this task already redirected to `git_read`
+   * (trimmed, whitespace collapsed). Sending the same command again takes the
+   * normal path. Cleared
+   * with `task_approved_tools`; ephemeral, so a cold resume may redirect once more.
+   */
+  task_git_redirected?: Set<string>
+  /** A redirect happened; the next model turn's batch is counted for compliance. */
+  git_redirect_pending?: boolean
+  /**
    * Guardrail doom-loop counter (spec §6.4) — tracks consecutive identical
    * `(resolved tool, effective-input)` tool calls across turns within a task.
    * Ephemeral (like `auto_approved_tools`): not persisted; resets on resume.
@@ -604,6 +643,33 @@ export interface Conversation {
    * ⇔ the row has not been read yet; the durable default is 0.
    */
   modelSelectionRevision?: number
+  /**
+   * Stored approval mode (`sessions.approval_mode`, migration 019). Unknown
+   * or missing values read as `manual`. This is the stored choice, not the
+   * effective mode.
+   */
+  approval_mode: ApprovalMode
+  /**
+   * Channel type loaded from `sessions.channel_type`. Set at creation from
+   * the caller's `channelType`, never from the parsed session key. Absent
+   * when the column is null.
+   */
+  channel_type?: string
+  /**
+   * Migration 020 — live verified linked user ID for external channel sessions.
+   * Absent on Desktop `rpc` sessions and legacy pre-migration-020 rows.
+   */
+  linked_user_id?: string | null
+  /**
+   * Last effective mode applied to this in-memory session. Unset until the
+   * first sync. Not persisted.
+   */
+  last_effective_approval_mode?: ApprovalMode
+  /**
+   * Auto-mode shell grants for this chat. Memory only: a cold reconstruct
+   * starts with `wholeTool: false` and an empty command set.
+   */
+  auto_shell_grants: { wholeTool: boolean; commands: Set<string> }
 }
 
 /**
@@ -771,6 +837,11 @@ export interface PendingApproval {
    * persisted.
    */
   reask?: 'denied' | 'denials_active'
+  /**
+   * Shell card projection. Absent after a restart; that card is answered as once.
+   * Not a database column.
+   */
+  shellCard?: ShellCardDescriptor
 }
 
 // ─── Loop Types ─────────────────────────────────────────────

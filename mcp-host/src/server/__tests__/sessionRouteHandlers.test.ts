@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { ApprovalConfigSnapshot } from '../../core/approval/approvalMode'
 import { ConversationManager } from '../../core/conversation/conversation'
 import {
   type StoreHandle,
@@ -15,12 +16,19 @@ import type { ToolRegistry } from '../../core/interfaces'
 import { BasicSafety } from '../../core/safety/safety'
 import { createSessionRouteHandlers } from '../sessionRouteHandlers'
 
+/** No Host read yet: every session reads manual. */
+const noApprovalConfig = () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false })
+/** No Host model, as main.ts reports it: no classifier. */
+const noHostModel = () => ({ providerType: 'unknown', modelName: 'unknown' })
+
 function makeHandlersUnderTest() {
   const convManager = new ConversationManager()
   const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
     getConversationManager: () => convManager,
     redactToolError: (_toolName, rawError) => rawError,
     redactTitle: rawTitle => rawTitle,
+    approvalSnapshot: noApprovalConfig,
+    sessionModel: noHostModel,
   })
   return { convManager, handleSessionsList, handleSessionMessages }
 }
@@ -91,6 +99,27 @@ describe('createSessionRouteHandlers — U5 connect_required projection on the r
       mcpServerName: 'monday',
     })
     expect(item?.pendingApproval).not.toHaveProperty('provider')
+  })
+
+  it('a waiting shell card returns shellCard on the session read', async () => {
+    const { convManager, handleSessionMessages } = makeHandlersUnderTest()
+    const shellCard = { channelCommandOffered: false, desktopCommandOffered: true }
+    const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-shell')
+    await convManager.startTurn(conv, 'pwd', 'task-shell')
+    await convManager.suspendForApproval(conv, {
+      request_id: 'req-shell',
+      tool_name: 'shell_exec',
+      parameters: { command: 'pwd' },
+      description: 'Shell command',
+      tool_call_id: 'tc_shell',
+      context_snapshot: [],
+      shellCard,
+    })
+
+    const page = await handleSessionMessages('user-A', 'agent-x', 'chat-shell', {})
+
+    expect(page?.state).toBe('awaiting_approval')
+    expect(page?.pendingApproval?.shellCard).toEqual(shellCard)
   })
 
   it('a generic approval projects WITHOUT the connect fields (back-compat)', async () => {
@@ -212,6 +241,8 @@ describe('createSessionRouteHandlers — handleSessionsList title projection (sp
       redactToolError: (_t, e) => e,
       redactTitle: raw =>
         safety.sanitizeFreeformContent(raw, { secretWarning: 'secret in title' }).content,
+      approvalSnapshot: noApprovalConfig,
+      sessionModel: noHostModel,
     })
 
     const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-1')
@@ -249,6 +280,8 @@ describe('createSessionRouteHandlers — Always approve eligibility on every vie
         getConversationManager: () => manager,
         redactToolError: (_toolName, rawError) => rawError,
         redactTitle: rawTitle => rawTitle,
+        approvalSnapshot: noApprovalConfig,
+        sessionModel: noHostModel,
       }),
     }
   }
@@ -318,6 +351,169 @@ describe('createSessionRouteHandlers — Always approve eligibility on every vie
     open.push(podB)
     for (const view of await views(podB, 'chat-ordinary')) {
       expect(view).not.toHaveProperty('alwaysApproveAllowed')
+    }
+  })
+})
+
+describe('createSessionRouteHandlers — classifier pair while failover serves (R6-MJ6)', () => {
+  const KEY = 'user-1:rpc:agent-1:chat-1'
+
+  async function viewsWith(
+    served: { provider: string; model: string; fallback: boolean } | null,
+    session: { providerType: string; modelName: string }
+  ) {
+    const convManager = new ConversationManager()
+    await seed(convManager, KEY)
+    const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: rawTitle => rawTitle,
+      approvalSnapshot: noApprovalConfig,
+      sessionModel: () => session,
+      servedModel: () => served,
+    })
+    const list = await handleSessionsList('user-1', {})
+    const page = await handleSessionMessages('user-1', 'agent-1', 'chat-1', {})
+    expect(list.items).toHaveLength(1)
+    expect(page).not.toBeNull()
+    return [list.items[0]!.shellClassifierAvailable, page!.shellClassifierAvailable]
+  }
+
+  const claude = { providerType: 'claude', modelName: 'claude-sonnet-4-5' }
+  const zai = { providerType: 'zai', modelName: 'glm-4.6' }
+
+  it('reports a serving fallback the table refuses as unavailable, though the session model is eligible', async () => {
+    expect(await viewsWith({ provider: 'zai', model: 'glm-4.6', fallback: true }, claude)).toEqual([
+      false,
+      false,
+    ])
+  })
+
+  it('reports an eligible serving fallback as available, though the session model is refused', async () => {
+    expect(
+      await viewsWith({ provider: 'claude', model: 'claude-haiku-4-5', fallback: true }, zai)
+    ).toEqual([true, true])
+  })
+
+  it('reports the session model while the primary serves', async () => {
+    expect(await viewsWith({ provider: 'zai', model: 'glm-4.6', fallback: false }, claude)).toEqual(
+      [true, true]
+    )
+  })
+
+  it('reports the dedicated classifier pair instead of the chat or failover pair', async () => {
+    const convManager = new ConversationManager()
+    await seed(convManager, KEY)
+    const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: rawTitle => rawTitle,
+      approvalSnapshot: noApprovalConfig,
+      sessionModel: () => ({ providerType: 'openai', modelName: 'gpt-5.4-mini' }),
+      servedModel: () => ({ provider: 'zai', model: 'glm-4.6', fallback: true }),
+      shellClassifierPair: () => ({ providerType: 'openai', modelName: 'gpt-5.5' }),
+    })
+    const list = await handleSessionsList('user-1', {})
+    const page = await handleSessionMessages('user-1', 'agent-1', 'chat-1', {})
+    expect(list.items[0]!.shellClassifierAvailable).toBe(true)
+    expect(page!.shellClassifierAvailable).toBe(true)
+  })
+
+  it('reports a dedicated model the classifier does not call as unavailable', async () => {
+    const convManager = new ConversationManager()
+    await seed(convManager, KEY)
+    const { handleSessionsList } = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: rawTitle => rawTitle,
+      approvalSnapshot: noApprovalConfig,
+      sessionModel: () => ({ providerType: 'claude', modelName: 'claude-sonnet-4-5' }),
+      shellClassifierPair: () => ({ providerType: 'openai', modelName: 'gpt-4.1-mini' }),
+    })
+    const list = await handleSessionsList('user-1', {})
+    expect(list.items[0]!.shellClassifierAvailable).toBe(false)
+  })
+})
+
+describe('createSessionRouteHandlers — approval mode view', () => {
+  it('an rpc session view reports the manual ceiling of a loaded Host that sets none', async () => {
+    const convManager = new ConversationManager()
+    let hostLoaded = true
+    let hostSpec: ApprovalConfigSnapshot['hostSpec'] = undefined
+    const { handleSessionsList } = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: rawTitle => rawTitle,
+      approvalSnapshot: () => ({ effective: undefined, hostSpec, hostLoaded }),
+      sessionModel: noHostModel,
+    })
+    const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-1', {
+      channelType: 'rpc',
+      approvalMode: 'auto',
+    })
+    await convManager.startTurn(conv, 'q', 'task')
+    await convManager.completeTurn(conv, 'a')
+    // A row whose channel type is null reads the same manual ceiling.
+    const untyped = await convManager.getOrCreate('user-A:rpc:agent-x:chat-2', {
+      approvalMode: 'auto',
+    })
+    expect(untyped.channel_type).toBeUndefined()
+    await convManager.startTurn(untyped, 'q', 'task')
+    await convManager.completeTurn(untyped, 'a')
+
+    const loaded = await handleSessionsList('user-A', {})
+    expect(loaded.items).toHaveLength(2)
+    for (const item of loaded.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // Witness: the view reads the live snapshot. A present allow_all ceiling
+    // lets the rpc session's stored auto run; the untyped row stays at its
+    // manual cap.
+    hostSpec = { defaultPolicy: 'channel_users', channels: {}, modeCeiling: 'allow_all' }
+    const present = await handleSessionsList('user-A', {})
+    expect(present.items.find(item => item.chatId === 'chat-1')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      effectiveApprovalMode: 'auto',
+    })
+    expect(present.items.find(item => item.chatId === 'chat-2')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      channelCap: 'manual',
+      effectiveApprovalMode: 'manual',
+    })
+
+    // Hand-built snapshot: an allow_all spec with hostLoaded=false. No
+    // production path produces this pair. It is the one step of this test in
+    // which only the hostLoaded rule gives the manual ceiling, so it pins that
+    // the route passes the live snapshot to readModeCeiling unchanged.
+    hostLoaded = false
+    const unread = await handleSessionsList('user-A', {})
+    expect(unread.items).toHaveLength(2)
+    for (const chatId of ['chat-1', 'chat-2']) {
+      expect(unread.items.find(item => item.chatId === chatId)).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // The agent's state before its first Host read: no spec, not loaded. The
+    // route is served only after that read, so this pins the defensive default.
+    hostSpec = undefined
+    const unreadNoSpec = await handleSessionsList('user-A', {})
+    expect(unreadNoSpec.items).toHaveLength(2)
+    for (const item of unreadNoSpec.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
     }
   })
 })

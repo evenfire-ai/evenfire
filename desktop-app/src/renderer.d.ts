@@ -1,5 +1,17 @@
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
 import type {
+  EditorCandidateInput,
+  EditorReadInput,
+  EditorSaveInput,
+  EditorWorkspaceFence,
+} from './gfs/editorAuthority.js'
+import type {
+  EditorPreviewResolveResult,
+  EditorReadResult,
+  EditorResolveResult,
+  EditorSaveResult,
+} from './gfs/editorOutcome.js'
+import type {
   PluginAuditEntryView,
   PluginConsentRequest,
   PluginGrantView,
@@ -8,12 +20,23 @@ import {
   AccessCatalog,
   AgentWithMcpServers,
   ApprovalDecisionResult,
+  BrowserSignInSnapshot,
+  BrowserSignInStartResult,
+  CatalogHideItem,
+  CatalogHideResult,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteFence,
   ChatDeleteResult,
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatServerAcknowledgement,
+  ChatTombstoneAck,
+  ChatTombstoneKey,
+  ChatTombstoneListing,
   ContextBreakdownResult,
   DeepLinkAcknowledgmentAuthority,
   DesktopAppInfo,
@@ -33,10 +56,10 @@ import {
   HostRuntimeStatus,
   HostStatusStreamEvent,
   LoginBackendHint,
+  LoginMethodsAnswer,
   MessageToolStep,
   PasswordLoginResult,
   PendingWorkflowApproval,
-  PrewarmHostResult,
   ProfileSettingsOpenOptions,
   ReplaceChatMessagesOptions,
   RpcAllowedServersResult,
@@ -56,6 +79,7 @@ import {
   TeamMember,
   TeamSummary,
   TokenMetadata,
+  WakeHostResult,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
   WorkflowRecipeListResult,
@@ -92,6 +116,13 @@ declare global {
         deleteRuntimeConfig: (optionId: string) => Promise<DesktopRuntimeConfigState>
         googleLogin: (idToken: string) => Promise<SessionState>
         passwordLogin: (email: string, password: string) => Promise<PasswordLoginResult>
+        getLoginMethods: () => Promise<LoginMethodsAnswer>
+        startBrowserSignIn: () => Promise<BrowserSignInStartResult>
+        cancelBrowserSignIn: () => Promise<BrowserSignInSnapshot>
+        getBrowserSignInState: () => Promise<BrowserSignInSnapshot>
+        acknowledgeBrowserSignInResult: (attemptId: number) => Promise<BrowserSignInSnapshot>
+        /** `auth:browserSignInResult`: every snapshot change, in the shape the state read returns. */
+        onBrowserSignInChanged: (callback: (snapshot: BrowserSignInSnapshot) => void) => () => void
         diagnoseLoginBackend: () => Promise<LoginBackendHint | null>
         probeLocalhostReachable: () => Promise<boolean>
         openDeploymentDocs: () => Promise<{ opened: true }>
@@ -127,6 +158,13 @@ declare global {
         switch: (teamId: string) => Promise<SessionState>
       }
       gfs: {
+        editorSave: (input: EditorSaveInput) => Promise<EditorSaveResult>
+        editorResolve: (input: EditorCandidateInput) => Promise<EditorResolveResult>
+        editorRead: (input: EditorReadInput) => Promise<EditorReadResult>
+        resolveWithEditorEvidence: (
+          uri: string,
+          workspace: EditorWorkspaceFence
+        ) => Promise<EditorPreviewResolveResult>
         getUserNavigationGeneration?: () => number | null
         advanceUserNavigationGeneration?: () => number | null
         copyDeepLink?: (uri: string) => Promise<{ url: string }>
@@ -163,9 +201,24 @@ declare global {
           bytes?: number
           updatedAt?: string
         }>
+        /**
+         * Never rejects. `superseded`: the session the call started under is gone
+         * (drop silently). `unavailable`: nothing to open (tell the user).
+         */
+        resolveForNavigation: (uri: string) => Promise<
+          | {
+              status: 'resolved'
+              resource: Awaited<ReturnType<Window['clerum']['gfs']['resolve']>>
+            }
+          | { status: 'superseded' }
+          | { status: 'unavailable' }
+        >
         download: (
           uri: string,
-          options?: { maxBytes?: number; signal?: AbortSignal }
+          options?: {
+            maxBytes?: number
+            subscribeAbort?: (onAbort: () => void) => (() => void) | null
+          }
         ) => Promise<{
           resource: {
             drive: string
@@ -231,7 +284,7 @@ declare global {
           resourceId: string,
           drive?: string,
           cursor?: string,
-          options?: { signal?: AbortSignal }
+          options?: { subscribeAbort?: (onAbort: () => void) => (() => void) | null }
         ) => Promise<{
           items: Array<{
             resourceId: string
@@ -269,7 +322,10 @@ declare global {
             jobId: string,
             name: string,
             uri: string,
-            options?: { maxBytes?: number; signal?: AbortSignal }
+            options?: {
+              maxBytes?: number
+              subscribeAbort?: (onAbort: () => void) => (() => void) | null
+            }
           ) => Promise<{ name: string; bytes: number }>
           finish: (
             jobId: string,
@@ -532,10 +588,9 @@ declare global {
       }
       notificationPreferences: {
         get: () => Promise<import('./types').UserNotificationPreferences>
-        update: (payload: {
-          preferredMedium: 'telegram' | 'slack' | null
-          channelFallbackEnabled: boolean
-        }) => Promise<import('./types').UserNotificationPreferences>
+        update: (
+          payload: import('./types').UpdateNotificationPreferencesInput
+        ) => Promise<import('./types').UserNotificationPreferences>
       }
       socialChannels: {
         getSummary: () => Promise<ExternalChannelsSummary>
@@ -587,8 +642,17 @@ declare global {
           taskId: string,
           hostRefs?: string[]
         ) => Promise<HostMessageResponse>
-        getHostStatus: (hostRef: string, hostRefs?: string[]) => Promise<HostRuntimeStatus>
-        prewarmHost: (hostRef: string, hostRefs?: string[]) => Promise<PrewarmHostResult>
+        getHostStatus: (
+          hostRef: string,
+          hostRefs?: string[],
+          options?: { timeoutMs?: number }
+        ) => Promise<HostRuntimeStatus>
+        /** 401/403 reject with the host-access message; every other failure resolves `unavailable`. */
+        wakeHost: (
+          hostRef: string,
+          options?: { fresh?: boolean; hostRefs?: string[] }
+        ) => Promise<WakeHostResult>
+        invalidateWake: (hostRef: string) => Promise<void>
         getHostActivity: (
           hostRef: string,
           limit?: number,
@@ -616,7 +680,11 @@ declare global {
           taskId: string,
           toolCallId: string,
           hostRefs?: string[],
-          options?: { teamId?: string | null; alwaysApprove?: boolean }
+          options?: {
+            teamId?: string | null
+            alwaysApprove?: boolean
+            shellAction?: 'once' | 'command' | 'shell'
+          }
         ) => Promise<ApprovalDecisionResult>
         denyToolCall: (
           hostRef: string,
@@ -693,6 +761,21 @@ declare global {
           chatId: string,
           title: string
         ) => Promise<{ title: string }>
+        /**
+         * Stores the session approval mode. A 400, 401 or 404 leaves the mode
+         * unchanged. Any other failure is not proof of what the server stored.
+         */
+        setApprovalMode: (
+          hostRef: string,
+          agent: string,
+          chatId: string,
+          mode: 'manual' | 'auto' | 'allow_all'
+        ) => Promise<{
+          approvalMode: 'manual' | 'auto' | 'allow_all'
+          modeCeiling: 'manual' | 'auto' | 'allow_all'
+          channelCap: 'manual' | 'auto' | 'allow_all'
+          effectiveApprovalMode: 'manual' | 'auto' | 'allow_all'
+        }>
         getTokenMetadata: () => Promise<TokenMetadata>
         // U5 (mcp-oauth reactive consent): "Connect <server>" for a task
         // suspended with `connect_required`. Host-bound to that conversation.
@@ -729,6 +812,8 @@ declare global {
         minimize: () => Promise<void>
         toggleMaximize: () => Promise<void>
         close: () => Promise<void>
+        showEditorClosePrompt: (promptId: string) => Promise<{ kind: 'resolve' | 'cancelled' }>
+        cancelEditorClosePrompt: (promptId: string) => Promise<boolean>
         onVisibilityChange: (
           callback: (state: { visible: boolean; focused: boolean }) => void
         ) => () => void
@@ -773,7 +858,11 @@ declare global {
       }
       chat: {
         list: (agentRef: string) => Promise<ChatMetadata[]>
-        create: (agentRef: string, chatId: string) => Promise<ChatMetadata>
+        create: (
+          agentRef: string,
+          chatId: string,
+          options?: ChatCreateOptions
+        ) => Promise<ChatMetadata>
         rename: (
           agentRef: string,
           chatId: string,
@@ -811,13 +900,23 @@ declare global {
         getLastActive: (agentRef: string) => Promise<string | null>
         setLastActive: (agentRef: string, chatId: string) => Promise<void>
         getIndex: (agentRef: string) => Promise<ChatIndex>
-        reconcileServerSessions: (
-          agentRef: string,
-          sessions: Array<{ chatId: string; lastActivityAt?: string; title?: string }>
-        ) => Promise<number>
-        dismissOnboarding: (agentRef: string) => Promise<void>
         markUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
         clearUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
+        listTombstones: () => Promise<ChatTombstoneListing>
+        listUnackedTombstones: (scope: ChatAuthorityScope) => Promise<ChatTombstoneKey[]>
+        ackTombstones: (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) => Promise<void>
+        markServerAcknowledged: (
+          scope: ChatAuthorityScope,
+          marks: ChatServerAcknowledgement[]
+        ) => Promise<void>
+      }
+      catalog: {
+        /** Both reject on HTTP failure; a 429 message ends in ` catalogRetryAfterMs=<n>`. */
+        listSessions: (query?: CatalogSessionsQuery) => Promise<CatalogSessionsPage>
+        hideSessions: (
+          scope: ChatAuthorityScope,
+          items: CatalogHideItem[]
+        ) => Promise<CatalogHideResult>
       }
       sandboxUi: {
         listApps: () => Promise<{

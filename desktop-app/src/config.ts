@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { isLoopbackProfileUiOrigin, normalizeProfileUiOrigin } from '@clerum/desktop-app-links'
 import {
   canonicalizeDesktopRestEndpoint,
   sameDesktopRestEndpoint,
@@ -203,7 +204,7 @@ function profileUiBaseUrlFromExternalRestApi(externalRestApiBaseUrl: string): st
       return url.toString().replace(/\/$/, '')
     }
 
-    if (url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]') {
+    if (isLoopbackProfileUiOrigin(url.origin)) {
       url.port = '3001'
       return url.toString().replace(/\/$/, '')
     }
@@ -219,17 +220,13 @@ function deriveProfileUiBaseUrl(externalRestApiBaseUrl: string): string {
   return profileUiBaseUrlFromExternalRestApi(externalRestApiBaseUrl) || 'http://127.0.0.1:3001'
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
-}
-
 function sameProfileUiPairingRestEndpoint(left: string, right: string): boolean {
   try {
     const leftUrl = new URL(canonicalizeDesktopRestEndpoint(left))
     const rightUrl = new URL(canonicalizeDesktopRestEndpoint(right))
     const hostsMatch =
       leftUrl.hostname === rightUrl.hostname ||
-      (isLoopbackHostname(leftUrl.hostname) && isLoopbackHostname(rightUrl.hostname))
+      (isLoopbackProfileUiOrigin(leftUrl.origin) && isLoopbackProfileUiOrigin(rightUrl.origin))
 
     return (
       hostsMatch &&
@@ -243,8 +240,15 @@ function sameProfileUiPairingRestEndpoint(left: string, right: string): boolean 
   }
 }
 
-/** Resolve the Profile origin paired with the currently active Desktop deployment. */
-export function getActiveDeploymentProfileUiBaseUrl(): string {
+/**
+ * Resolve the Profile origin for shareable links of the active Desktop deployment: an explicit
+ * PROFILE_UI_BASE_URL paired with the active REST, then the origin the active REST published, then
+ * the host heuristic. The published origin is passed in by the caller, so this module does not
+ * depend on the store that keeps it.
+ */
+export function getActiveDeploymentProfileUiBaseUrl(
+  discoveredProfileUiOrigin: string | null
+): string {
   const externalRestApiBaseUrl = config.externalRestApiBaseUrl
   const profileUiBaseUrl = profileUiBaseUrlFromExternalRestApi(externalRestApiBaseUrl)
   const explicitPairMatches =
@@ -253,9 +257,7 @@ export function getActiveDeploymentProfileUiBaseUrl(): string {
     sameProfileUiPairingRestEndpoint(externalRestApiBaseUrl, configuredProfileUiRestBaseUrl)
 
   if (explicitPairMatches) {
-    const explicitProfileUiBaseUrl = normalizeConfiguredProfileUiOrigin(
-      config.desktopProfileUiBaseUrl
-    )
+    const explicitProfileUiBaseUrl = normalizeProfileUiOrigin(config.desktopProfileUiBaseUrl)
     if (!explicitProfileUiBaseUrl) {
       throw new Error(
         'Cannot resolve a shareable Profile UI link for the active desktop deployment'
@@ -263,8 +265,10 @@ export function getActiveDeploymentProfileUiBaseUrl(): string {
     }
 
     const restUrl = new URL(canonicalizeDesktopRestEndpoint(externalRestApiBaseUrl))
-    const explicitProfileUrl = new URL(explicitProfileUiBaseUrl)
-    if (isLoopbackHostname(restUrl.hostname) && !isLoopbackHostname(explicitProfileUrl.hostname)) {
+    if (
+      isLoopbackProfileUiOrigin(restUrl.origin) &&
+      !isLoopbackProfileUiOrigin(explicitProfileUiBaseUrl)
+    ) {
       throw new Error(
         'Cannot resolve a shareable Profile UI link for the active desktop deployment'
       )
@@ -272,6 +276,7 @@ export function getActiveDeploymentProfileUiBaseUrl(): string {
     return explicitProfileUiBaseUrl
   }
 
+  if (discoveredProfileUiOrigin) return discoveredProfileUiOrigin
   if (profileUiBaseUrl) return profileUiBaseUrl
 
   throw new Error('Cannot resolve a shareable Profile UI link for the active desktop deployment')
@@ -283,26 +288,33 @@ function hasExplicitProfileUiBaseUrl(): boolean {
 
 const configuredProfileUiRestBaseUrl = process.env.EXTERNAL_REST_API_BASE_URL?.trim() || null
 
-function normalizeConfiguredProfileUiOrigin(value: string): string | null {
+/**
+ * Whether `externalRestApiBaseUrl`, which need not be the active REST, canonicalizes to a host in
+ * the short loopback set of `isLoopbackProfileUiOrigin`: `localhost`, `127.0.0.1` or `[::1]`. Other
+ * local addresses (`127.0.0.2`, `*.localhost`, hosts-file aliases) count as remote here. `false` for
+ * anything that does not canonicalize.
+ */
+export function isLoopbackDesktopRestEndpoint(externalRestApiBaseUrl: string): boolean {
   try {
-    const url = new URL(value)
-    if (
-      !['http:', 'https:'].includes(url.protocol) ||
-      url.username ||
-      url.password ||
-      url.pathname !== '/' ||
-      url.search ||
-      url.hash
-    ) {
-      return null
-    }
-    return url.origin
+    return isLoopbackProfileUiOrigin(
+      new URL(canonicalizeDesktopRestEndpoint(externalRestApiBaseUrl)).origin
+    )
   } catch {
-    return null
+    return false
   }
 }
 
-function runtimeConfigDirectoryPath(): string {
+/**
+ * Side files kept next to the runtime profiles must stay in memory in two modes. The onboarding
+ * preview starts cold on every launch. An explicit config file shows only its own profile, so
+ * pruning by the visible profiles would delete entries that belong to the normal profiles sharing
+ * the same userData.
+ */
+export function runtimeConfigSideFilesAreMemoryOnly(): boolean {
+  return ONBOARDING_PREVIEW || Boolean(explicitRuntimeConfigPath())
+}
+
+export function runtimeConfigDirectoryPath(): string {
   const explicit = explicitRuntimeConfigPath()
   if (explicit) return path.dirname(explicit)
 
@@ -358,7 +370,12 @@ async function writeRuntimeConfig(filePath: string, next: DesktopRuntimeConfig):
   })
 }
 
-function readRuntimeConfigIndexSync(): RuntimeConfigIndex {
+/**
+ * `complete` is false when the index exists but some of it could not be used, so the profiles it
+ * lists may be fewer than the ones on disk. A missing index is complete: there are no profiles.
+ */
+function readRuntimeConfigIndexSync(): { index: RuntimeConfigIndex; complete: boolean } {
+  const empty: RuntimeConfigIndex = { version: 1, activeProfileId: null, profiles: [] }
   try {
     const filePath = runtimeConfigIndexPath()
     const raw = fs.readFileSync(filePath, 'utf8')
@@ -376,12 +393,18 @@ function readRuntimeConfigIndexSync(): RuntimeConfigIndex {
       })
       .filter((profile): profile is RuntimeConfigIndexEntry => profile !== null)
     return {
-      version: 1,
-      activeProfileId: toOptionalTrimmed(parsed.activeProfileId) || null,
-      profiles: normalizedProfiles,
+      index: {
+        version: 1,
+        activeProfileId: toOptionalTrimmed(parsed.activeProfileId) || null,
+        profiles: normalizedProfiles,
+      },
+      complete:
+        Array.isArray(parsed.profiles) && normalizedProfiles.length === parsed.profiles.length,
     }
-  } catch {
-    return { version: 1, activeProfileId: null, profiles: [] }
+  } catch (error) {
+    const missing =
+      Boolean(error && typeof error === 'object') && (error as { code?: unknown }).code === 'ENOENT'
+    return { index: empty, complete: missing }
   }
 }
 
@@ -412,9 +435,14 @@ function displayHost(value: string): string {
   }
 }
 
+/**
+ * `complete` is false when the index or a profile it lists could not be read, so `profiles` may miss
+ * environments that still exist on disk.
+ */
 function loadStoredProfilesSync(): {
   profiles: StoredRuntimeProfile[]
   activeProfileId: string | null
+  complete: boolean
 } {
   // The onboarding preview starts cold on EVERY launch. Selecting Localhost or
   // saving an environment writes to the preview directory, which would leave
@@ -422,12 +450,12 @@ function loadStoredProfilesSync(): {
   // then silently stop, which is exactly the confusion it exists to prevent.
   // Reads are dropped rather than the directory deleted: writes still work, so
   // the wizard can be completed and used for the rest of the session.
-  if (ONBOARDING_PREVIEW) return { profiles: [], activeProfileId: null }
+  if (ONBOARDING_PREVIEW) return { profiles: [], activeProfileId: null, complete: false }
 
   const explicitPath = explicitRuntimeConfigPath()
   if (explicitPath) {
     const configFromFile = readRuntimeConfigFileSync(explicitPath)
-    if (!configFromFile) return { profiles: [], activeProfileId: null }
+    if (!configFromFile) return { profiles: [], activeProfileId: null, complete: false }
     return {
       profiles: [
         {
@@ -440,16 +468,21 @@ function loadStoredProfilesSync(): {
         },
       ],
       activeProfileId: 'custom-file',
+      complete: true,
     }
   }
 
-  const index = readRuntimeConfigIndexSync()
+  const { index, complete: indexComplete } = readRuntimeConfigIndexSync()
+  let complete = indexComplete
   const directoryPath = runtimeConfigDirectoryPath()
   const loadedProfiles: StoredRuntimeProfile[] = []
   for (const profileEntry of index.profiles) {
     const filePath = path.join(directoryPath, profileEntry.fileName)
     const configFromFile = readRuntimeConfigFileSync(filePath)
-    if (!configFromFile) continue
+    if (!configFromFile) {
+      complete = false
+      continue
+    }
     loadedProfiles.push({
       id: profileEntry.id,
       appName: profileEntry.appName,
@@ -466,6 +499,7 @@ function loadStoredProfilesSync(): {
       return {
         profiles: loadedProfiles,
         activeProfileId: LOCALHOST_OPTION_ID,
+        complete,
       }
     }
     return {
@@ -473,12 +507,14 @@ function loadStoredProfilesSync(): {
       activeProfileId: hasActive
         ? index.activeProfileId
         : loadedProfiles[loadedProfiles.length - 1]?.id || null,
+      complete,
     }
   }
 
   return {
     profiles: [],
     activeProfileId: index.activeProfileId === LOCALHOST_OPTION_ID ? LOCALHOST_OPTION_ID : null,
+    complete,
   }
 }
 
@@ -658,6 +694,7 @@ function shouldPreferLocalhostByDefault(): boolean {
 }
 const loadedProfilesState = loadStoredProfilesSync()
 let storedProfiles = loadedProfilesState.profiles
+let storedProfilesReadComplete = loadedProfilesState.complete
 const preferLocalhostRuntimeByDefault = shouldPreferLocalhostByDefault()
 let activeRuntimeOptionId = preferLocalhostRuntimeByDefault
   ? LOCALHOST_OPTION_ID
@@ -767,6 +804,7 @@ export function hydrateDesktopRuntimeConfig(): void {
 function resolveHydratedRuntimeConfig(): void {
   const loaded = loadStoredProfilesSync()
   storedProfiles = loaded.profiles
+  storedProfilesReadComplete = loaded.complete
   const preserveLocalhostRuntime =
     // The onboarding preview must not be pulled back onto the Localhost
     // option here. `make local-app` satisfies every condition below — it
@@ -978,6 +1016,20 @@ export function getDesktopRuntimeConfigState(): DesktopRuntimeConfigState {
     storagePath: explicitRuntimeConfigPath() || runtimeConfigDirectoryPath(),
     options,
   }
+}
+
+/**
+ * REST endpoints of every environment the app knows. `complete` is false when the saved profiles
+ * could not all be read this session, so the list may miss environments that still exist on disk.
+ */
+export function getKnownDesktopRestEndpoints(): { restUrls: string[]; complete: boolean } {
+  hydrateDesktopRuntimeConfig()
+  const restUrls = buildRuntimeConfigOptions(storedProfiles, localhostRuntimeConfig, true).map(
+    option => option.externalRestApiBaseUrl
+  )
+  if (envRuntimeConfigured) restUrls.push(envRuntimeConfig.externalRestApiBaseUrl)
+  if (desktopRuntimeConfigured) restUrls.push(config.externalRestApiBaseUrl)
+  return { restUrls, complete: storedProfilesReadComplete }
 }
 
 export async function selectDesktopRuntimeConfigOption(optionId: string): Promise<void> {

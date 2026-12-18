@@ -71,6 +71,16 @@ type AcceptanceUserFixture = {
   password_hash?: string | null
 }
 
+// Acceptance and first-password setup take a savepoint before they may insert
+// the invitee and roll back to it on a later refusal (#1541). A fake whose
+// state no refusal can have changed answers those statements with this.
+const INVITEE_SAVEPOINT_STATEMENT =
+  /^(SAVEPOINT|ROLLBACK TO SAVEPOINT|RELEASE SAVEPOINT) invitation_(acceptance|password)_user$/
+
+function acceptanceSavepointStatement(sql: string) {
+  return INVITEE_SAVEPOINT_STATEMENT.test(sql) ? { rows: [], rowCount: 0 } : undefined
+}
+
 // A dispatcher for one acceptance: the unlocked user read of
 // ensureInvitationUser and the locked user row can disagree, as when a
 // lifecycle change commits while the acceptance waits on the user lock.
@@ -93,7 +103,24 @@ function acceptanceQueries(options: {
     lifecycle_state: fixture.lifecycle_state,
     lifecycle_version: fixture.lifecycle_version,
   })
+  // The acceptance takes a savepoint before it may insert the invitee and rolls
+  // back to it on any later refusal (#1541); model that on this state.
+  let savepoint: typeof state | undefined
   const query = async (sql: string) => {
+    if (sql.startsWith('SAVEPOINT ')) {
+      savepoint = { ...state }
+      return { rows: [], rowCount: 0 }
+    }
+    if (sql.startsWith('ROLLBACK TO SAVEPOINT ')) {
+      if (!savepoint) throw new Error('rollback to a savepoint that was never taken')
+      Object.assign(state, savepoint)
+      return { rows: [], rowCount: 0 }
+    }
+    if (sql.startsWith('RELEASE SAVEPOINT ')) {
+      if (!savepoint) throw new Error('release of a savepoint that was never taken')
+      savepoint = undefined
+      return { rows: [], rowCount: 0 }
+    }
     if (sql.includes('FROM invitations i')) {
       return {
         rows: [
@@ -530,6 +557,8 @@ describe('directory privacy and atomic authorization', () => {
       team_name: 'Team A',
     }
     mocks.query.mockImplementation(async (sql: string) => {
+      const savepoint = acceptanceSavepointStatement(sql)
+      if (savepoint) return savepoint
       if (sql.includes("$2 = '' AND i.token = $1")) {
         return { rows: [invitation], rowCount: 1 }
       }
@@ -630,6 +659,8 @@ describe('directory privacy and atomic authorization', () => {
     let membershipWrites = 0
     let acceptanceWrites = 0
     mocks.query.mockImplementation(async (sql: string) => {
+      const savepoint = acceptanceSavepointStatement(sql)
+      if (savepoint) return savepoint
       if (sql.includes("$2 = '' AND i.token = $1")) {
         return {
           rows: [
@@ -868,6 +899,7 @@ describe('directory privacy and atomic authorization', () => {
     })
     let membershipWrites = 0
     let acceptanceUserReads = 0
+    const statements: string[] = []
 
     mocks.withTransaction.mockImplementation(async work => {
       const transaction = Symbol('invitation-transaction')
@@ -882,6 +914,9 @@ describe('directory privacy and atomic authorization', () => {
         rowWaiters.shift()?.()
       }
       const query = vi.fn(async (sql: string) => {
+        statements.push(sql)
+        const savepoint = acceptanceSavepointStatement(sql)
+        if (savepoint) return savepoint
         if (sql.includes('FROM invitations i')) {
           if (sql.includes('FOR UPDATE OF i')) await acquireRow()
           if (sql.includes("i.status = 'pending'") && status !== 'pending') {
@@ -959,6 +994,9 @@ describe('directory privacy and atomic authorization', () => {
     // the refusal came from the locked invitation row after the revocation.
     expect(acceptanceUserReads).toBe(2)
     expect(membershipWrites).toBe(0)
+    // The refusal on the locked row undoes what the acceptance did after its
+    // savepoint, including an inserted invitee (#1541).
+    expect(statements).toContain('ROLLBACK TO SAVEPOINT invitation_acceptance_user')
   })
 
   it('locks and conditionally consumes password-reset invitations before password writes', async () => {
@@ -1049,6 +1087,8 @@ describe('directory privacy and atomic authorization', () => {
     let lifecycleVersion = 1
     let lifecycleAdvances = 0
     mocks.query.mockImplementation(async (sql: string) => {
+      const savepoint = acceptanceSavepointStatement(sql)
+      if (savepoint) return savepoint
       if (
         sql.includes('FROM invitations i') &&
         (sql.includes('i.token = $1') || sql.includes('i.id::text = $1'))

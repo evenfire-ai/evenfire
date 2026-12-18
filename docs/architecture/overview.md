@@ -83,7 +83,7 @@ validation flow are documented in [Desktop GFS operator parity](gfs-desktop-oper
 
 | Service                     | Directory                  | Namespace       | Port | Role                                                                                                 |
 | --------------------------- | -------------------------- | --------------- | ---- | ---------------------------------------------------------------------------------------------------- |
-| **channel-reader**          | `/channel-reader`          | `channels`      | -    | Watches CommunicationChannel CRDs, polls Telegram/Email/Slack, forwards to mcp-host                  |
+| **channel-reader**          | `/channel-reader`          | `channels`      | -    | Watches CommunicationChannel CRDs, polls Telegram and Email; receives Slack and Teams messages as hand-offs from workflow-approval-request-reader; forwards to mcp-host                  |
 | **mcp-host**                | `/mcp-host`                | `mcp-host`      | 8080 | Central LLM service with agent state machine, message queue, and MCP tool calling                    |
 | **host-context-controller** | `/host-context-controller` | `control-plane` | 8081 | K8s operator managing MCP server Deployments/Services/NetworkPolicies; REST API for server discovery |
 | **MCP Servers**             | `/mcp-servers`             | `mcp-server`    | 3000 | First-party MCP servers (airtable, alphavantage, doc-generator, mongodb, playwright, web-search)     |
@@ -122,7 +122,7 @@ matrix, including the Profile UI.
 - **Deny-by-default networking**: NetworkPolicies block all ingress to MCP servers; explicit allow rules are generated per Context
 - **Dual-mode operation**: Every service supports `CLERUM_DEV_MODE=true` for local development without a cluster
 - **Adapter pattern**: Channel communication is abstracted behind a common interface, making new channels easy to add
-- **Polling-based**: channel-reader polls channels on a configurable interval (default 2s); mcp-host polls host-context-controller for server changes (default 30s)
+- **Polling and push**: channel-reader checks Email, and collects the messages Telegram long polling has received, on a configurable interval (default 2s); Slack and Teams messages are pushed to it by workflow-approval-request-reader; mcp-host polls host-context-controller for server changes (default 30s)
 
 ---
 
@@ -353,7 +353,9 @@ flowchart TD
 
 ### Purpose
 
-Bridges external communication platforms (Telegram, Email, Slack) with the mcp-host service. It watches CommunicationChannel CRDs, polls each configured channel for new messages, filters by authorized senders, and forwards messages to mcp-host via HTTP.
+Bridges external communication platforms (Telegram, Email, Slack, Teams) with the mcp-host service. It watches CommunicationChannel CRDs, polls Telegram and Email for new messages, filters by authorized senders, and forwards messages to mcp-host via HTTP.
+
+Slack and Teams messages are pushed: webhook-proxy passes the provider callback to workflow-approval-request-reader, which hands the message to the channel-reader hand-off server (`POST /internal/slack/handoff` and `POST /internal/teams/handoff`, port `CLERUM_CHANNEL_READER_HANDOFF_PORT`, default 8099). See [connect Slack](../how-to/connect-slack.md) and [connect Microsoft Teams](../how-to/connect-teams.md).
 
 ### Source Structure
 
@@ -406,7 +408,7 @@ interface ChannelAdapter {
 | ------------ | --------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | **Telegram** | grammY                | Bot polling via `bot.start()`                 | Buffer incoming messages in `pendingMessages[]`, drain on fetch                        | `bot.api.sendMessage()` with optional `reply_to_message_id` |
 | **Email**    | ImapFlow + Nodemailer | IMAP connection (port 993) + SMTP transporter | Lock mailbox, search `unseen`, fetch envelope+source, parse text body                  | `transporter.sendMail()` with threading references          |
-| **Slack**    | @slack/web-api        | `auth.test()` to verify token                 | `conversations.history()` since last timestamp, filter bot messages, resolve usernames | `chat.postMessage()` with optional `thread_ts`              |
+| **Slack**    | @slack/web-api        | `auth.test()` to verify token                 | None: `fetchMessages` returns `[]`; messages arrive through `handleSlackHandoff`       | `chat.postMessage()` with optional `thread_ts`              |
 
 ### Sender Authorization
 
@@ -436,7 +438,7 @@ function isAllowedSender(sender: string, allowedSenders: Set<string>): boolean {
 while (running) {
   if (needsRestart)
     // CRD changed (production only)
-    restart() // Shutdown adapters, reload CRDs, reinitialize
+    restart() // Reload CRDs; rebuild the adapters only when the set of provider connections changed
   if (channels.length > 0) pollCycle() // Fetch and process messages
   sleep(pollIntervalSeconds)
 }
@@ -446,12 +448,14 @@ while (running) {
 
 ```
 for each CommunicationChannel CRD:
-  for each channel group (telegram/email/slack):
+  for each channel group (telegram/email):
     messages = adapter.fetchMessages(channelId, allowedSenders)
     for each message:
       response = rpcClient.sendMessage(message)   // HTTP POST to mcp-host
       if response.success:
         adapter.sendMessage(channelId, response.response, message.messageId)
+
+slack/teams: pushed via hand-off server, not polled
 ```
 
 ### CRD Watch Behavior (Production)
@@ -462,7 +466,7 @@ for each CommunicationChannel CRD:
 - On ADDED/MODIFIED: JSON diff to detect real changes, sets `needsRestart` flag
 - On DELETED: removes from map, sets `needsRestart`
 - Auto-reconnect on watch errors (5-second retry)
-- Restart gracefully shuts down adapters and reinitializes with new config
+- A reload whose channels need the same provider connections keeps the connected adapters and updates their routes. Any other reload gracefully shuts the adapters down and reinitializes with the new config
 
 ### RPC Client (Communication with mcp-host)
 
@@ -490,6 +494,8 @@ for each CommunicationChannel CRD:
 | `CLERUM_EMAIL_SMTP_HOST`       | No        | `{IMAP_HOST}` | SMTP server                              |
 | `CLERUM_EMAIL_SMTP_PORT`       | No        | `587`         | SMTP port (TLS)                          |
 | `CLERUM_POLL_INTERVAL_SECONDS` | No        | `2`           | Seconds between polling cycles           |
+| `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` | Yes | - (`64` in the ConfigMap) | Max messages queued or running per conversation |
+| `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` | Yes | - (`256` in the ConfigMap) | Max messages queued or running across all conversations; at least the depth |
 
 ### Dependencies
 
@@ -506,14 +512,15 @@ no `CommunicationChannel` CRDs reference its Host, and back to `replicas: 1`
 when the first CC is created. HCC drives this by watching CommunicationChannel
 CRDs in the `channels` namespace; on every event it re-reconciles the matching
 Host, which recomputes the Deployment template with `spec.replicas` set from
-the live CC count (`countCommunicationChannels(host.name)` in
-`McpServerWatcher`).
+the CommunicationChannel count of the pass's reader snapshot
+(`takeReaderSnapshot` in `HostReconciler`), taken only while the
+CommunicationChannel cache is authoritative.
 
 **Sequencing (R6-bis):** the CC watch's initial LIST runs before
-`fullReconcile(initialHosts)` (see `k8sClient.ts:start()`). Without this
-ordering, the first per-Host Deployment build would see an empty CC cache and
-scale every Host to 0 — including those with live CCs — until the watch event
-catches up. Same ordering principle as `sweepLegacyStaticChannelReader` (PR #282 / issue #273).
+`fullReconcile(initialHosts)` (see `k8sClient.ts:start()`). The ordering lets
+the first per-Host pass see the CommunicationChannels that already exist. While
+the cache is not authoritative, HCC takes no reader snapshot and leaves the
+reader RBAC and Deployment as they are. Same ordering principle as `sweepLegacyStaticChannelReader` (PR #282 / issue #273).
 
 **Cold-start latency:** when admin adds the first CC for a Host, the
 Deployment scales 0→1 and the pod takes ~10–30s to schedule + (cached) image
@@ -524,18 +531,39 @@ Host.
 Host cache is silently no-op'd (`reconcileHostsReferencingCC` returns
 without action). The Host watch will populate the cache later; the periodic
 `fullReconcile` recovers within `CONTEXT_MAPPER_HOST_RESYNC_SEC` (default 300s).
-`countCommunicationChannels` also returns 0 for unknown hosts.
+A Host with no CommunicationChannel in an authoritative cache gets a snapshot
+with count 0. While the cache is not authoritative there is no snapshot, and
+the reader RBAC and Deployment are left as they are.
 
 **MODIFIED with hostRef change:** the CC watch handler tracks the previous
 hostRef and reconciles BOTH the old and new Hosts on a `MODIFIED` event
-whose `spec.hostRef` differs from the cached value. The deduplication is via
-a `Set<string>` so an unchanged hostRef triggers exactly one reconcile.
+whose `spec.hostRef` differs from the cached value. A `MODIFIED` event that
+keeps both `spec.hostRef` and `spec.credentialsSecretRef.name` (both absent
+counts as unchanged) for a CC already in the cache triggers no Host reconcile
+and no revision patch once the Host inventory is authoritative: those
+two fields are all HCC caches for a CC, so status-only updates (including HCC's
+own `SecretResolved` patches) and spec edits HCC does not read cannot change
+its output. A failed earlier turn is retried by the fleet retry it requested
+and by the periodic `fullReconcile`, not by such an event.
 
 **RBAC:** HCC's `host-context-controller-channels-runtime` Role grants
-`get/list/watch` on `communicationchannels.clerum.io` in the `channels`
-namespace. It lives in `deploy/base/channels/rbac.yaml`, so the overlay apply
-creates it. Where the CD identity is not allowed to patch Roles, apply it once
-out of band with
+`get/list/watch` on `communicationchannels.clerum.io` and `get/patch` on
+`communicationchannels/status` in the `channels` namespace, and
+`get/list/create/delete` on `serviceaccounts` and
+`get/list/create/update/delete` on `roles` and `rolebindings` there. HCC uses
+the last three to give each Host's channel-reader its own identity: a
+ServiceAccount, Role and RoleBinding named
+`channel-reader-<host>`, created on reconcile and deleted on Host removal and by
+the orphan sweep. HCC rewrites the Role when the granted Secret names change.
+That Role grants `list/watch` on CommunicationChannels and `get` on only the own
+credentials Secret, `cc-<channel-name>-credentials`, of each of the Host's
+CommunicationChannels whose `spec.credentialsSecretRef` names it
+(`resourceNames`). A CommunicationChannel that names another Secret gets no grant
+for it, so its `SecretResolved` condition is `False` with reason
+`ReaderAccessNotGranted`, and the channel-reader refuses that channel without
+reading the Secret. The HCC Role lives in
+`deploy/base/channels/rbac.yaml`, so the overlay apply creates it. Where the CD
+identity is not allowed to patch Roles, apply it out of band with
 [`deploy/scripts/bootstrap-rbac.sh`](../../deploy/scripts/bootstrap-rbac.sh)
 and an admin kubeconfig.
 
@@ -597,7 +625,7 @@ All runtime routes are namespaced under `/v1/runtime/*`. Unmatched paths fall th
 | `POST` | `/v1/runtime/approvals/approve` | Approve a pending tool execution                            |
 | `POST` | `/v1/runtime/approvals/deny`    | Deny a pending tool execution                               |
 
-Except for the three unauthenticated routes (`/v1/runtime`, `/v1/runtime/live`, `/v1/runtime/health`), these routes are wrapped in a runtime edge guard: callers must send `x-clerum-edge-caller` and `x-clerum-edge-host-ref` (plus `x-clerum-edge-user-id` when the caller is `rpc-proxy`), and the host-ref must match the pod's own `CLERUM_HOST_NAME` (403 otherwise). The accepted caller value is per route: `/v1/runtime/status` accepts only `rpc-proxy`; the approval routes accept `rpc-proxy` or `channel-reader`; `/v1/runtime/messages` also accepts `workflow-approval-request-reader`. An `Authorization` header is rejected with 401 on these routes.
+Except for the three unauthenticated routes (`/v1/runtime`, `/v1/runtime/live`, `/v1/runtime/health`), these routes are wrapped in a runtime edge guard: callers must send `x-clerum-edge-caller` and `x-clerum-edge-host-ref` (plus `x-clerum-edge-user-id` when the caller is `rpc-proxy`), and the host-ref must match the pod's own `CLERUM_HOST_NAME` (403 otherwise). Caller `rpc-proxy` must also send `x-clerum-edge-assertion`: a short-lived RS256 JWT that control-api signs with the RPC key (`aud: "evenfire-host-runtime-edge"`, at most 300 s). The Host verifies it with `CLERUM_AUTH_JWT_PUBLIC_KEY`, checks that its claims match the clear edge headers, and checks that its `scopes` contain the route's scope from `HOST_EDGE_RPC_PROXY_ROUTE_SCOPES` (`@clerum/action-context-contracts`); otherwise it answers 401 `Missing runtime edge assertion` or `Invalid runtime edge assertion`. A `POST /v1/runtime/messages` body from caller `rpc-proxy` that carries `approvalMode` also needs `host:approval:write` in the assertion, the scope of the approval-mode PATCH route; without it the route answers 403 `Forbidden: missing scope`. The accepted caller value is per route: `/v1/runtime/status` accepts only `rpc-proxy`; the approval routes accept `rpc-proxy` or `channel-reader`; `/v1/runtime/messages` also accepts `workflow-approval-request-reader`. An `Authorization` header is rejected with 401 on these routes.
 
 **POST /v1/runtime/messages** request:
 
@@ -719,7 +747,7 @@ interface LLMProvider {
 
 - SDK: `@anthropic-ai/sdk` v0.32.0
 - Default model: `claude-sonnet-4-6`
-- Max tokens per request: 4096
+- Max tokens per request: 16384 by default (callers may pass `max_tokens`)
 - Tool format: Claude tool_use blocks
 - Tool responses: `tool_result` blocks inside `role: "user"` messages
 - System message: separate `system` parameter (extracted from messages array)
@@ -1288,17 +1316,17 @@ This ensures that:
 
 ### RBAC Summary
 
-| Service                     | Namespace       | CRD Permissions                                                        | Resource Permissions                                                                              |
-| --------------------------- | --------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                  | -                                                                                                 |
-| **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                           | `get` Secrets                                                                                     |
-| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets |
+| Service                     | Namespace       | CRD Permissions                                                                                                                       | Resource Permissions                                                                                                                                                                               |
+| --------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                                                                                 | per Host (`channel-reader-<host>`): `get` on only its CommunicationChannels' own credentials Secrets (`cc-<channel-name>-credentials`)                                                              |
+| **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                                                                                          | `get` Secrets                                                                                                                                                                                      |
+| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `list`, `watch` CommunicationChannels and `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `delete` ServiceAccounts and `get`, `list`, `create`, `update`, `delete` Roles, RoleBindings |
 
 ### Secret Management
 
 - **LLM API keys**: Stored in mcp-host namespace, referenced by Host CRD's `secretRef`, read by mcp-host via K8s API
 - **MCP server credentials**: Stored in mcp-server namespace, referenced by McpServer CRD's `envSecret`, injected as env vars by host-context-controller, validated before deployment
-- **Channel credentials**: Stored in channels namespace, injected as env vars into channel-reader pod
+- **Channel credentials**: Stored in the channels namespace in each CommunicationChannel's own Secret, `cc-<channel-name>-credentials`, which `spec.credentialsSecretRef` names; read at runtime through the K8s API by its Host's channel-reader, whose Role grants `get` on only those Secrets
 
 ### Token Flows
 
@@ -1401,6 +1429,8 @@ npm run dev
 cd channel-reader
 CLERUM_DEV_MODE=true \
 CLERUM_HOST_REF=chatllm \
+CLERUM_CONVERSATION_QUEUE_MAX_DEPTH=64 \
+CLERUM_CONVERSATION_QUEUE_MAX_TOTAL=256 \
 CLERUM_MCP_HOST_URL=http://localhost:8080 \
 CLERUM_TELEGRAM_BOT_TOKEN=123456:ABC... \
 CLERUM_CHANNEL='{"hostRef":"chatllm","telegram":[{"channelId":"test","userIds":["123456789"]}]}' \
@@ -1573,7 +1603,7 @@ Host CRD (spec.approval)
 | `POST` | `/v1/runtime/approvals/approve`    | Approve a pending tool execution                                        |
 | `POST` | `/v1/runtime/approvals/deny`       | Deny a pending tool execution                                           |
 | `GET`  | `/v1/runtime/tasks/:taskId/result` | Poll for final result after channel-based approval (two-phase response) |
-| `GET`  | `/v1/runtime/status`               | Includes `pendingApprovals` array                                       |
+| `GET`  | `/v1/runtime/status`               | Includes `pendingApprovals` (`since` of each, no request ids)           |
 
 All four require the `x-clerum-edge-*` caller headers (see [HTTP RPC API](#http-rpc-api)).
 
@@ -1606,18 +1636,13 @@ All four require the `x-clerum-edge-*` caller headers (see [HTTP RPC API](#http-
 {
   "agent": { "state": "awaiting_approval", "..." },
   "queue": { "..." },
-  "pendingApprovals": [
-    {
-      "requestId": "1709123456789-tc_1",
-      "userId": "123456789",
-      "toolName": "shell_exec",
-      "parameters": { "command": "rm -rf /tmp/old-data" },
-      "description": "Tool shell_exec requires approval",
-      "since": "2026-02-25T14:00:00.000Z"
-    }
-  ]
+  "pendingApprovals": [{ "since": "2026-02-25T14:00:00.000Z" }]
 }
 ```
+
+The status route only says that approvals are pending and since when. The
+`requestId` of each approval comes from the task's own progress stream
+(`GET /v1/runtime/tasks/:taskId/progress/stream`, `suspended` events).
 
 ### Configuration
 
@@ -1642,7 +1667,7 @@ spec:
 
 ### Approval Flow Sequence (Channel-Based)
 
-The approval flow happens entirely within the user's communication channel (Telegram, Email, or Slack). No manual API calls required.
+The approval flow happens entirely within the user's communication channel. No manual API calls required. It applies to email, and to Telegram, Slack and Teams sessions that run below `allow_all`. Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling or that sender's channel cap is lower. At `allow_all` they have no approval step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host are refused, and every other tool call runs with no approval message. The Telegram sequence below is the one for a session the ceiling or the Telegram cap keeps below `allow_all`.
 
 ```
 User (Telegram)          channel-reader              mcp-host
@@ -1673,11 +1698,17 @@ User (Telegram)          channel-reader              mcp-host
      |<-- final response -----|                         |
 ```
 
+In a Telegram group or supergroup the prompt shows the commands with the bot username instead: "Send /approve@<bot username> or /deny@<bot username>, or use the buttons." See [Connect Telegram](../how-to/connect-telegram.md#approvals-over-telegram).
+
 All three calls carry the `x-clerum-edge-*` caller headers (`x-clerum-edge-caller: channel-reader`, `x-clerum-edge-host-ref: <host>`).
 
 **CLI fallback**: Direct `POST /v1/runtime/approvals/approve` and `POST /v1/runtime/approvals/deny` to mcp-host still works for scripts and admin UIs, provided the caller supplies the same `x-clerum-edge-*` headers.
 
 ### Per-tool approval
+
+The approval mode changes which of the cards below appear. Outside Telegram, Slack and Teams sessions at `allow_all`, `cron_manage` follows the `manual` rules below in every mode. For every other tool, the grant rules (what a plain approval and **Always approve** store, and the `turn_tools` scope of an ordinary card) apply only in `manual`: outside manual, approving a card stores no task or **Always approve** grant. The denial rules (a denied tool asks again, and while a denial is active so do tools that start other tools) apply in `manual` and `auto`. In `auto`, a denial re-ask, a tool an admin forces with `spec.approval.tools.<tool>: true`, and a guardrail `ask` each show a card for that one call. Otherwise the shell classifier judges `shell_exec` and a command it does not approve shows the shell card, `http_request` runs with no card, a `git_read` call that returns only names, ids and metadata (commit messages, authors, line counts, sizes) runs with no card (A9) while one that can return file content shows its card (A6), and every other gated tool shows its card. A typed `git` shell command that only lists repository state, and would be judged or carded, is answered once per command text with a pointer to `git_read` when no guardrail rule is configured; sending it again takes the shell path. In `allow_all`, a call the approval gate would hold runs with no approval card, including a tool the user denied and a tool an admin forces; a guardrail `ask` still shows its card. Telegram, Slack and Teams sessions run at `allow_all` unless the Host's ceiling or the channel cap is lower, and at `allow_all` they have no approval step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host are refused with an error result, and every other `cron_manage` call runs. A denial stays recorded and applies again when the mode drops. An OAuth connect card shows in every mode: it comes from the tool's result after the call runs, not from the approval gate. See [Configure approvals](../how-to/configure-approvals.md#approval-modes).
+
+An admin reads these settings on the agent's **Approvals** tab in Control UI and changes them on the Host directly. The tab changes the ceiling and the per-tool overrides: **Set to Manual now** lowers `modeCeiling`, and its per-tool editor writes `spec.approval.tools`. On an agent with no `spec.approval` of its own, the editor's first save also writes the `defaultPolicy` the admin picks, and so creates the block. These writes go through control-api's Host PUT, which carries the version the tab read. control-api refuses a PUT without a `metadata.resourceVersion` whose `spec.approval` differs from the stored block, compared literally with no CRD defaults applied (409 `approval_requires_version`) and logs a `host_approval_changed` line for each change it stores. See [Control UI approvals](../how-to/configure-approvals.md#option-c--the-control-ui).
 
 Approving a tool runs that call only. It does not allowlist the rest of the turn or every tool on the same MCP server. A later call, including the same tool with different arguments, asks again.
 
@@ -1696,17 +1727,20 @@ Denials apply to calls made in that conversation only. A workflow triggered from
 | `shell_exec` called 5 times, then `http_request`                                    | 2 (one per tool, for the rest of the task) |
 | `workflow_trigger` / `cron_manage` create, enable, trigger while a denial is active | Asks on every call                         |
 
-`shell_exec`, `http_request` and `cron_manage` (`SESSION_SCOPED_APPROVAL_TOOLS` in `approvalController.ts`) are approved per tool. A plain approval of one of them covers that tool for the rest of the current task, including every later iteration and the resume after another tool's approval card; the next user message starts a new task and asks again. **Always approve** covers it in later tasks while the conversation stays in memory. A Host restart or cold resume asks again.
+`shell_exec`, `http_request`, `cron_manage` and `git_read` (`SESSION_SCOPED_APPROVAL_TOOLS` in `approvalController.ts`) are approved per tool, and in `manual` a `shell_exec` approval also covers `git_read` (`GRANT_COVERED_BY`). In `auto`, a `git_read` call that can return file content shows its card whatever shell grant exists, including **Always allow shell**. A plain approval of one of them covers that tool for the rest of the current task, including every later iteration and the resume after another tool's approval card; the next user message starts a new task and asks again. **Always approve** covers it in later tasks while the conversation stays in memory. A Host restart or cold resume asks again.
 
 Every pending approval carries a durable `authorization_scope`. An ordinary card is `turn_tools` and may store the grants above; it grants nothing turn-wide. Forced cards (stateless `cron_manage` `create`/`enable`), denial re-asks, guardrail `ask` cards, live-tool cards, and OAuth connect cards are `exact_invocation`: approving runs only that call and stores nothing, also after a Host restart. Rows written before the column existed are treated as `exact_invocation`. Desktop, Slack, Telegram, and Teams hide **Always approve** on those cards.
 
 **Channel commands:**
 
-| Command           | Behavior                                                                                                                               |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `/approve`        | Run the approved call only                                                                                                             |
-| `/approve always` | On an ordinary card, run the call and allowlist that exact tool name. On an exact-invocation card, run the call once and store nothing |
-| `/deny`           | Cancel the call, block that tool name until approved, and revoke its Always approve                                                    |
+| Command                | Behavior                                                                                                                               |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `/approve`             | Run the approved call only                                                                                                             |
+| `/approve always`      | On an ordinary card, run the call and allowlist that exact tool name. On an exact-invocation card, run the call once and store nothing |
+| `/deny`                | Cancel the call, block that tool name until approved, and revoke its Always approve                                                    |
+| `approval-mode <mode>` | Email only: set this conversation's mode to `manual`, `auto` or `allow-all`. Telegram, Slack and Teams get the fixed-mode reply        |
+
+`approval-mode <mode>` changes the mode on email only. In Telegram, Slack and Teams the approval mode is fixed. A message that is exactly `approval-mode manual`, `approval-mode auto` or `approval-mode allow-all` is not sent to the agent and changes nothing; the Host answers `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`, where the mode is the lowest of `allow_all`, the Host ceiling and the sender's channel cap. The whole message must be the command, in any letter case; for email, the subject and body together. Lowering the mode always works. With email's `allowModeChange` off, the command stores `manual`. Under an explicit `defaultPolicy` of `cli_only` or `designated_approvers`, a raise from a sender the policy does not allow leaves the stored mode unchanged, and a session whose owner the policy does not allow runs as `manual` whatever it stored, including after a later change to `defaultPolicy` or `approvers`. The reply gives the stored and the effective mode.
 
 ### Architecture Components
 
@@ -1722,15 +1756,17 @@ Every pending approval carries a durable `authorization_scope`. An ordinary card
 
 **Option 1: Channel-based approval (recommended)**
 
-Start both services and use Telegram to approve tools inline:
+Start both services and use Telegram to approve tools inline. A Telegram session runs at `allow_all` up to the ceiling, and dev mode with no ceiling reads `allow_all`, so mcp-host below sets `modeCeiling` to `manual` in `CLERUM_APPROVAL_CONFIG`; without it the tool runs with no card. Option 2 uses the same mcp-host.
 
 ```bash
 # Terminal 1: Start mcp-host
 cd mcp-host
+CLERUM_APPROVAL_CONFIG='{"defaultPolicy":"channel_users","channels":{},"modeCeiling":"manual"}' \
 CLERUM_DEV_MODE=true CLERUM_ENABLE_APPROVAL=true OPENAI_API_KEY=sk-... npm run dev
 
 # Terminal 2: Start channel-reader with Telegram
 cd channel-reader
+CLERUM_CONVERSATION_QUEUE_MAX_DEPTH=64 CLERUM_CONVERSATION_QUEUE_MAX_TOTAL=256 \
 CLERUM_DEV_MODE=true CLERUM_HOST_REF=chatllm CLERUM_MCP_HOST_URL=http://localhost:8080 \
 CLERUM_CHANNEL='{"hostRef":"chatllm","telegram":[{"channelId":"test","userIds":["YOUR_USER_ID"]}]}' \
 CLERUM_TELEGRAM_BOT_TOKEN=your_token npm run dev
@@ -1743,20 +1779,27 @@ Then in Telegram:
 3. Reply `/approve` — bot responds with the tool execution result
 4. Later calls still ask, unless the approval was `/approve always` for that exact tool
 
+These steps use a private chat. In a group, the notification shows the commands with the bot username (`/approve@<bot username>`, `/deny@<bot username>`), and the command must name the bot.
+
 **Option 2: CLI-based approval (for scripts/debugging)**
 
 Every `/v1/runtime/*` route below is behind the runtime edge guard, so each call must
-carry the edge headers: `x-clerum-edge-caller` (one of `rpc-proxy`, `channel-reader`,
-`workflow-approval-request-reader`), `x-clerum-edge-host-ref` (must match the running
-host's `CLERUM_HOST_NAME`), and — when the caller is `rpc-proxy` — `x-clerum-edge-user-id`.
-There is no dev-mode bypass; without them the guard returns `401`. An `Authorization`
-header on these routes is also rejected with `401`.
+carry the edge headers: `x-clerum-edge-caller`, `x-clerum-edge-host-ref` (must match the
+running host's `CLERUM_HOST_NAME`) and the caller's context headers. There is no
+dev-mode bypass; without them the guard returns `401`. An `Authorization` header on these
+routes is also rejected with `401`. Caller `rpc-proxy` also needs an edge assertion that
+only control-api can sign, so a script acts as the Telegram `channel-reader`, the way
+channel-reader itself does: send the message, read the approval's `requestId` from the
+task's progress stream, then approve. `CLERUM_MCP_HOST_URL` is the Host URL that
+channel-reader uses above.
 
 ```bash
-EDGE=(-H "x-clerum-edge-caller: rpc-proxy" -H "x-clerum-edge-host-ref: chatllm" -H "x-clerum-edge-user-id: 123")
+EDGE=(-H "x-clerum-edge-caller: channel-reader" -H "x-clerum-edge-host-ref: chatllm"
+      -H "x-clerum-edge-channel-type: telegram" -H "x-clerum-edge-channel-id: test"
+      -H "x-clerum-edge-sender: 123")
 
-# Send a message that triggers a tool
-curl -X POST http://localhost:8080/v1/runtime/messages "${EDGE[@]}" -H "Content-Type: application/json" -d '{
+# Send a message that triggers a tool; the answer carries the taskId
+curl -X POST "$CLERUM_MCP_HOST_URL/v1/runtime/messages" "${EDGE[@]}" -H "Content-Type: application/json" -d '{
   "content": "List files in /tmp",
   "channelType": "telegram",
   "channelId": "test",
@@ -1766,14 +1809,16 @@ curl -X POST http://localhost:8080/v1/runtime/messages "${EDGE[@]}" -H "Content-
   "hostRef": "chatllm"
 }'
 
-# Check pending approvals
-curl http://localhost:8080/v1/runtime/status "${EDGE[@]}" | jq '.pendingApprovals'
+# Read the approval request: each `suspended` event carries data.requestId
+curl -N "$CLERUM_MCP_HOST_URL/v1/runtime/tasks/<taskId>/progress/stream" "${EDGE[@]}"
 
 # Approve
-curl -X POST http://localhost:8080/v1/runtime/approvals/approve "${EDGE[@]}" -H "Content-Type: application/json" -d '{
+curl -X POST "$CLERUM_MCP_HOST_URL/v1/runtime/approvals/approve" "${EDGE[@]}" -H "Content-Type: application/json" -d '{
   "userId": "123",
-  "requestId": "<from status response>",
-  "alwaysApprove": false
+  "requestId": "<from the suspended event>",
+  "alwaysApprove": false,
+  "channelType": "telegram",
+  "channelId": "test"
 }'
 ```
 
@@ -1790,11 +1835,68 @@ Delivery is dual-path:
    emits `sdk.notification` events. The Desktop App displays in-app + native OS
    notifications and ACKs via `POST /external/notifications/:id/ack`, marking the
    outbox row `sent` with `delivered_medium = desktop`.
-2. **Channel reader (fallback)** — after the desktop grace window
+2. **Channel reader (fallback)** — opt-in per user and off by default
+   (`user_notification_preferences.channel_fallback_enabled`; a user without a
+   preferences row has not opted in). Users turn it on in the Desktop App Settings or
+   in Profile UI (**Settings → Approval channels**; Profile UI shows that tab only to a
+   user with at least one approval channel available, so other users turn it on in the
+   Desktop App). After the desktop grace window
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
-   rows and delivers to the user's preferred verified medium (`telegram` or `slack`)
-   from `user_notification_preferences`, or the most recently verified account when no
-   preference is set. Fallback can be disabled per user (`channel_fallback_enabled`).
+   rows only for users who opted in, and delivers to the user's preferred account when
+   one is stored; otherwise to an account of the preferred medium when the user has an
+   active, code-confirmed account of that medium (a Slack row projected by resolve does
+   not count), or else of the medium of the most recently verified active, code-confirmed
+   account. A stored preferred medium with no active, code-confirmed account of the user
+   (left behind when its last account is disconnected) is skipped this way. Its consequences:
+   the stored medium is not rewritten and the preferences GET keeps returning it; the
+   approval claim does not apply the skip, so for such a user without a preferred account
+   it keeps matching no account, as before; and approval and plugin notification deliveries share one claim
+   limit per poll, so a plugin notification the skip admits can move an approval
+   delivery to the next poll.
+
+Approval pushes follow a different rule and do not depend on the opt-in. For an
+approval without a provider channel binding, the claim that channel-reader polls
+(`claimNotificationDeliveries`) selects Telegram accounts only, and only when the
+user's stored preference points to Telegram: the stored preferred account is that
+Telegram account; or, when no account is stored, the stored preferred medium is
+`telegram`; or, when neither is stored, the user's most recently verified active,
+code-confirmed
+account is a Telegram account. For a user who stores `slack` or `teams` as the
+preferred medium, who stores another account as the preferred account, or whose most
+recently verified active, code-confirmed account is a Slack or Teams account,
+channel-reader sends no Telegram push for such an approval. control-api's own approval
+delivery worker (`claimUserBoundNotificationDeliveries`) does not read the stored
+preference: for an approval from a `sandbox-recipes` host that has no provider binding
+medium, it can still push to the user's most recently updated active, code-confirmed
+account when that
+account is a Telegram or Slack account. The approval stays pending and the user can
+decide it in the Desktop App. This routing is unchanged by migration
+`0162_notification_preferred_medium_allows_teams`; the migration only makes `teams` one
+of the stored media that have this effect.
+
+Turning the fallback on needs the opt-in marker. A
+`PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
+also carry `channelFallbackOptIn: true`, unless the stored value is already `true`;
+otherwise control-api writes nothing and answers `409 channel_fallback_opt_in_required`.
+`preferredMedium`, `preferredAccountId` and `channelFallbackEnabled` are optional: a field
+that is absent keeps its stored value, and a body that names none of the three is answered
+with `400 invalid_preferred_medium`.
+The Desktop App and Profile UI send only the field the user changed, and send `true`
+only together with the marker, so a page or app that holds an old value cannot
+overwrite a newer one by saving another setting. A Desktop build older than the marker
+cannot turn the fallback on. Migration `0161_notification_channel_fallback_default_off`
+set the column default to `false` and turned the fallback off for every existing user.
+The migration runs as a Job before the control-api rollout. Until the rollout has
+replaced every pod of the previous version, such a pod still accepts a PUT with
+`channelFallbackEnabled: true` and no marker, so a client that saves its settings
+during that window can store `true` again for its user after the migration turned it
+off. Those pods also keep the previous rule for a user without a preferences row: they
+still claim that user's plugin notifications for the fallback
+(`COALESCE(channel_fallback_enabled, true)`), and their preferences GET reports `true`
+for that user. A control-api rollback brings this rule back for every pod, while the
+rows the migration turned off stay `false`.
+Migration `0162_notification_preferred_medium_allows_teams` lets the stored preferred
+medium be `teams` as well as `telegram` and `slack`, the three media the PUT accepts.
 
 Feature flag: `NOTIFICATIONS_DESKTOP_FIRST_ENABLED` (default `true`). When disabled,
 enqueue skips the grace hold so channel-reader can claim immediately.

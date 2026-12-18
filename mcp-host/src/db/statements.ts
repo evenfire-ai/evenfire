@@ -26,6 +26,7 @@ export interface PreparedStatements {
   recomputeSessionMessageSummary: Statement
   updateSessionPromptStableHash: Statement
   updateSessionModelSelections: Statement
+  updateSessionApprovalMode: Statement
   selectSessionModelSelectionRevision: Statement
   setSessionTitleIfAbsent: Statement
   updateSessionTitle: Statement
@@ -58,8 +59,118 @@ export interface PreparedStatements {
   /** T3.1 — deletes up to `@limit` sessions closed before the cutoff. */
   sweepClosedSessionsEmpty: Statement
 
+  /** Migration 020 — channel attachments & atomic session ending. */
+  insertChannelAttachment: Statement
+  selectChannelAttachmentByIdempotencyKey: Statement
+  replaceChannelAttachmentByIdempotencyKey: Statement
+  listActiveChannelAttachments: Statement
+  getChannelAttachmentForOwner: Statement
+  selectExpiredUnpinnedChannelAttachments: Statement
+  deleteChannelAttachmentById: Statement
+  listChannelAttachmentInventory: Statement
+  selectSessionById: Statement
+  endSessionAtomic: Statement
+
   integrityCheck: Statement
+
+  /** Emission (same transaction as the change): one coalesced row per `rpc` session. */
+  catalogUpsert: Statement
+  /** Emission from a `DELETE … RETURNING` row of `sessions`. */
+  catalogDelete: Statement
+  /** Runs only after an emission that wrote a row, so other sessions never consume versions. */
+  catalogBumpVersion: Statement
+  selectPendingApprovalSessionId: Statement
+  catalogMetaRead: Statement
+  catalogOutboxBatch: Statement
+  catalogOutboxAck: Statement
+  catalogOutboxQuarantine: Statement
+  catalogSnapshotPage: Statement
+  catalogSetEpochSeq: Statement
 }
+
+/**
+ * Which `sessions` rows feed the catalog: live desktop (`rpc`) sessions with an
+ * owner and a chat. Channel and cron sessions never leave the host.
+ *
+ * An `ended` rpc row only exists in a state.db written before the end op
+ * refused rpc sessions. The active-key index skips it, so its chat may hold a
+ * live session too; publishing both would put two rows of one chat in the same
+ * snapshot page, under one watermark, and control-api would keep whichever it
+ * applied last.
+ */
+const CATALOG_SESSION_FILTER_SQL = `s.channel_type = 'rpc'
+         AND s.user_id IS NOT NULL
+         AND s.thread_id IS NOT NULL
+         AND s.state != 'ended'`
+
+/**
+ * Post-commit projection of one `sessions` row (alias `s`) into the catalog
+ * event fields, plus `sessionKey`. Built in SQL so the emission inside a write
+ * transaction runs no JS that could throw and fail the host's persist queue.
+ *
+ * - Timestamps are REAL seconds in `sessions`; the wire wants integer ms.
+ * - `pendingApproval` goes through `json()` because `json_object` renders a
+ *   boolean expression as 0/1.
+ * - The title is merged with `json_patch`, whose null value removes the key: a
+ *   NULL or '' title must travel absent, since the contract rejects both a null
+ *   and an empty title.
+ * - '' in `active_task_id` travels as null for the same reason.
+ * - `pendingConnect` comes from the FIRST pending approval of the session's
+ *   active task, in the order the live session view presents it. A row of an
+ *   older task is an orphan (a cancellation whose delete failed): no executor
+ *   resumes it and the boot reaper prunes it, so the catalog must not point the
+ *   desktop at it even though the cold list view still shows it until then.
+ *   A later `connect_required` row behind an ordinary approval stays hidden
+ *   until the first one resolves. The length bounds are the contract's, so an
+ *   ordinary row never reaches the validator as invalid; no pattern is applied
+ *   because an mcp-server name is not a strict k8s name (it may contain `__`).
+ */
+const CATALOG_UPSERT_PAYLOAD_SQL = `json_patch(
+         json_object(
+           'hostRef', s.channel_id,
+           'userId', s.user_id,
+           'chatId', s.thread_id,
+           'sessionKey', s.session_key,
+           'startedAt', CAST(round(s.started_at * 1000) AS INTEGER),
+           'lastActivityAt', CAST(round(COALESCE(s.last_activity_at, s.started_at) * 1000) AS INTEGER),
+           'turnCount', s.turn_count,
+           'messageCount', s.message_count,
+           'state', s.state,
+           'activeTaskId', NULLIF(s.active_task_id, ''),
+           'pendingApproval', json(CASE
+             WHEN s.state = 'awaiting_approval'
+              AND EXISTS (SELECT 1 FROM pending_approvals p WHERE p.session_id = s.id)
+               THEN 'true'
+             ELSE 'false'
+           END),
+           'pendingConnect', json((
+             SELECT CASE
+                      WHEN s.state = 'awaiting_approval'
+                       AND p.reason = 'connect_required'
+                       AND length(p.mcp_server_name) BETWEEN 1 AND 253
+                       AND length(p.request_id) BETWEEN 1 AND 256
+                        THEN json_object('mcpServerName', p.mcp_server_name, 'requestId', p.request_id)
+                    END
+               FROM pending_approvals p
+              WHERE p.session_id = s.id
+                AND p.task_id = s.active_task_id
+              ORDER BY p.registered_at ASC, p.request_id ASC
+              LIMIT 1
+           ))
+         ),
+         json_object('title', NULLIF(s.title, ''))
+       )`
+
+/**
+ * A re-emission replaces whatever the row held (an unsent upsert or a
+ * quarantined one): the newest full projection wins, under a new version.
+ */
+const CATALOG_OUTBOX_ON_CONFLICT_SQL = `ON CONFLICT(session_id) DO UPDATE SET
+        version = excluded.version,
+        kind = excluded.kind,
+        payload = excluded.payload,
+        enqueued_at = excluded.enqueued_at,
+        quarantined_at = NULL`
 
 export function prepareStatements(db: Database): PreparedStatements {
   return {
@@ -72,7 +183,8 @@ export function prepareStatements(db: Database): PreparedStatements {
         message_count, tool_call_count,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
         cache_tokens_reported,
-        title, state, active_task_id, active_trace_context
+        title, state, active_task_id, active_trace_context,
+        approval_mode, linked_user_id
       ) VALUES (
         @id, @session_key, @source, @user_id, @team_id,
         @channel_type, @channel_id, @thread_id,
@@ -81,24 +193,25 @@ export function prepareStatements(db: Database): PreparedStatements {
         @message_count, @tool_call_count,
         @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens,
         @cache_tokens_reported,
-        @title, @state, @active_task_id, @active_trace_context
+        @title, @state, @active_task_id, @active_trace_context,
+        @approval_mode, @linked_user_id
       )
       ON CONFLICT(id) DO UPDATE SET
         state = excluded.state,
         ended_at = excluded.ended_at,
         end_reason = excluded.end_reason
+       WHERE sessions.state != 'ended'
     `),
     updateSessionState: db.prepare(`
       UPDATE sessions
          SET state = @state,
-             ended_at = COALESCE(@ended_at, ended_at),
-             end_reason = COALESCE(@end_reason, end_reason),
              active_task_id = COALESCE(@active_task_id, active_task_id),
              active_trace_context = CASE
                WHEN @clear_active_trace_context = 1 THEN NULL
                ELSE COALESCE(@active_trace_context, active_trace_context)
              END
        WHERE id = @id
+         AND state != 'ended'
     `),
     updateSessionDeniedTools: db.prepare(`
       UPDATE sessions
@@ -158,6 +271,9 @@ export function prepareStatements(db: Database): PreparedStatements {
     // awaiting that exact task. Cancellation persistence can fail after the
     // session has already returned to idle; keeping that inverse orphan would
     // make cold-start executor reconstruction fail for up to the approval TTL.
+    // `session_state` is read before the row goes: the catalog projection only
+    // depends on pending rows while the session awaits, so only those sessions
+    // need a re-emission.
     deleteUnrehydratablePendingApprovals: db.prepare(`
       DELETE FROM pending_approvals
        WHERE NOT EXISTS (
@@ -167,6 +283,9 @@ export function prepareStatements(db: Database): PreparedStatements {
             AND s.state = 'awaiting_approval'
             AND s.active_task_id = pending_approvals.task_id
        )
+      RETURNING session_id,
+                (SELECT s.state FROM sessions s WHERE s.id = pending_approvals.session_id)
+                  AS session_state
     `),
     deletePendingApprovalsBySession: db.prepare(`
       DELETE FROM pending_approvals WHERE session_id = @session_id
@@ -189,6 +308,11 @@ export function prepareStatements(db: Database): PreparedStatements {
       UPDATE sessions
          SET model_selections = @model_selections,
              model_selection_revision = @model_selection_revision
+       WHERE id = @id
+    `),
+    updateSessionApprovalMode: db.prepare(`
+      UPDATE sessions
+         SET approval_mode = @approval_mode
        WHERE id = @id
     `),
     // #654 — the CAS base. Read INSIDE the same IMMEDIATE transaction that
@@ -277,16 +401,17 @@ export function prepareStatements(db: Database): PreparedStatements {
        WHERE id = @id
     `),
     selectSessionBySessionKey: db.prepare(`
-      SELECT * FROM sessions WHERE session_key = ?
+      SELECT * FROM sessions WHERE session_key = ? AND state != 'ended'
     `),
     selectSessionsByPrefix: db.prepare(`
-      SELECT * FROM sessions WHERE session_key LIKE ? ORDER BY started_at DESC
+      SELECT * FROM sessions WHERE session_key LIKE ? AND state != 'ended' ORDER BY started_at DESC
     `),
     selectSessionSummariesByPrefix: db.prepare(`
       WITH scoped_sessions AS (
         SELECT *
          FROM sessions
          WHERE user_id = @user_id
+           AND state != 'ended'
            AND session_key >= @prefix_start
            AND session_key < @prefix_end
            AND (
@@ -448,6 +573,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         authorization_scope = excluded.authorization_scope,
         context_snapshot = excluded.context_snapshot,
         completed_results = excluded.completed_results,
+        source_message = excluded.source_message,
         trace_context = excluded.trace_context,
         expires_at = excluded.expires_at
     `),
@@ -476,13 +602,17 @@ export function prepareStatements(db: Database): PreparedStatements {
        LIMIT 1
     `),
 
+    // Both sweeps return what the catalog emission needs (see `catalogDelete`).
     sweepExpiredApprovals: db.prepare(`
       DELETE FROM pending_approvals WHERE expires_at < ?
+      RETURNING session_id
     `),
     sweepEndedSessions: db.prepare(`
       DELETE FROM sessions
        WHERE ended_at IS NOT NULL
          AND ended_at < ?
+      RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
+                started_at, last_activity_at, state
     `),
 
     ftsSearch: db.prepare(`
@@ -506,6 +636,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         JOIN sessions s ON s.id = m.session_id
        WHERE messages_fts MATCH @query
          AND s.user_id = @user_id
+         AND (@linked_user_id IS NULL OR s.linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
        ORDER BY rank
        LIMIT @limit
     `),
@@ -527,6 +658,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         AND s.user_id = @user_id
         AND (@channel_type IS NULL OR s.channel_type = @channel_type)
         AND (@since IS NULL OR m.timestamp >= @since)
+        AND (@linked_user_id IS NULL OR s.linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
       ORDER BY rank
       LIMIT @limit
     `),
@@ -555,7 +687,245 @@ export function prepareStatements(db: Database): PreparedStatements {
             AND ended_at IS NOT NULL
             AND ended_at < @cutoff
           LIMIT @limit)
+      RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
+                started_at, last_activity_at, state
+    `),
+    insertChannelAttachment: db.prepare(`
+      INSERT INTO conversation_attachments (
+        attachment_id, session_key, linked_user_id,
+        provider_event_id, provider_attachment_id,
+        storage_rel_path, sha256, byte_length, file_reference_json,
+        width, height, visual_valid,
+        created_at, expires_at, status
+      ) VALUES (
+        @attachment_id, @session_key, @linked_user_id,
+        @provider_event_id, @provider_attachment_id,
+        @storage_rel_path, @sha256, @byte_length, @file_reference_json,
+        @width, @height, @visual_valid,
+        @created_at, @expires_at, @status
+      )
+    `),
+    selectChannelAttachmentByIdempotencyKey: db.prepare(`
+      SELECT *
+        FROM conversation_attachments
+       WHERE session_key = @session_key
+         AND linked_user_id = @linked_user_id
+         AND provider_event_id = @provider_event_id
+         AND provider_attachment_id = @provider_attachment_id
+    `),
+    replaceChannelAttachmentByIdempotencyKey: db.prepare(`
+      UPDATE conversation_attachments
+         SET attachment_id = @attachment_id,
+             storage_rel_path = @storage_rel_path,
+             sha256 = @sha256,
+             byte_length = @byte_length,
+             file_reference_json = @file_reference_json,
+             width = @width,
+             height = @height,
+             visual_valid = @visual_valid,
+             created_at = @created_at,
+             expires_at = @expires_at,
+             status = @status
+       WHERE session_key = @session_key
+         AND linked_user_id = @linked_user_id
+         AND provider_event_id = @provider_event_id
+         AND provider_attachment_id = @provider_attachment_id
+    `),
+    // X113: in the three pin statements below, `s.state != 'ended'` in the
+    // direct sessions subquery is implied by the IN list but lets SQLite use the
+    // partial index idx_sessions_active_session_key instead of scanning sessions.
+    // X402: listActiveChannelAttachments returns only the newest @limit rows,
+    // newest first; hydrateActiveChannelAttachments restores ascending order.
+    listActiveChannelAttachments: db.prepare(`
+      SELECT ca.*
+        FROM conversation_attachments ca
+       WHERE ca.session_key = @session_key
+         AND ca.linked_user_id = @linked_user_id
+         AND ca.status = 'ready'
+         AND (
+           @now_epoch <= ca.expires_at
+           OR EXISTS (
+             SELECT 1
+               FROM sessions s
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+                AND s.state IN ('processing', 'awaiting_approval')
+           )
+           OR EXISTS (
+             SELECT 1
+               FROM pending_approvals pa
+               JOIN sessions s ON s.id = pa.session_id
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+           )
+         )
+       ORDER BY ca.created_at DESC, ca.attachment_id DESC
+       LIMIT @limit
+    `),
+    getChannelAttachmentForOwner: db.prepare(`
+      SELECT ca.*
+        FROM conversation_attachments ca
+       WHERE ca.attachment_id = @attachment_id
+         AND ca.session_key = @session_key
+         AND ca.linked_user_id = @linked_user_id
+         AND ca.status = 'ready'
+         AND (
+           @now_epoch <= ca.expires_at
+           OR EXISTS (
+             SELECT 1
+               FROM sessions s
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+                AND s.state IN ('processing', 'awaiting_approval')
+           )
+           OR EXISTS (
+             SELECT 1
+               FROM pending_approvals pa
+               JOIN sessions s ON s.id = pa.session_id
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+           )
+         )
+       LIMIT 1
+    `),
+    selectExpiredUnpinnedChannelAttachments: db.prepare(`
+      SELECT ca.attachment_id, ca.storage_rel_path
+        FROM conversation_attachments ca
+       WHERE (
+           (ca.status IN ('ready', 'expired') AND ca.expires_at < @now_epoch)
+           OR ca.status = 'deleted'
+         )
+         AND NOT EXISTS (
+           SELECT 1
+             FROM sessions s
+            WHERE s.session_key = ca.session_key
+              AND s.state != 'ended'
+              AND s.state IN ('processing', 'awaiting_approval')
+         )
+         AND NOT EXISTS (
+           SELECT 1
+             FROM pending_approvals pa
+             JOIN sessions s ON s.id = pa.session_id
+            WHERE s.session_key = ca.session_key
+              AND s.state != 'ended'
+         )
+       ORDER BY ca.expires_at ASC
+       LIMIT @limit
+    `),
+    deleteChannelAttachmentById: db.prepare(`
+      DELETE FROM conversation_attachments WHERE attachment_id = ?
+    `),
+    // X703: every row, with no expiry or status filter. A row keeps its blob
+    // until the sweep deletes the row, so the store's boot inventory counts
+    // every row whose blob is on disk.
+    listChannelAttachmentInventory: db.prepare(`
+      SELECT storage_rel_path, linked_user_id, byte_length
+       FROM conversation_attachments
+    `),
+    selectSessionById: db.prepare(`
+      SELECT * FROM sessions WHERE id = ?
+    `),
+    endSessionAtomic: db.prepare(`
+      UPDATE sessions
+         SET state = 'ended',
+             ended_at = @ended_at,
+             end_reason = @end_reason,
+             active_task_id = NULL,
+             active_trace_context = NULL
+       WHERE id = @id
     `),
     integrityCheck: db.prepare(`PRAGMA integrity_check`),
+
+    // The version is read inside the INSERT so the emission and the version it
+    // takes are one statement; `catalogBumpVersion` then moves the counter.
+    catalogUpsert: db.prepare(`
+      INSERT INTO session_catalog_outbox
+        (session_id, version, kind, payload, enqueued_at, quarantined_at)
+      SELECT s.id, m.next_version, 'upsert', ${CATALOG_UPSERT_PAYLOAD_SQL},
+             unixepoch('subsec'), NULL
+        FROM sessions s, catalog_meta m
+       WHERE m.id = 1
+         AND s.id = @id
+         AND ${CATALOG_SESSION_FILTER_SQL}
+      ${CATALOG_OUTBOX_ON_CONFLICT_SQL}
+    `),
+    // The session row is already gone, so the projection comes from the
+    // RETURNING values. A tombstone needs both timestamps (NOT NULL downstream).
+    // An ended row was never published (CATALOG_SESSION_FILTER_SQL), and its
+    // tombstone, keyed by user and chat downstream, could only delete the live
+    // session of the same chat: it writes nothing.
+    // Today no production path reaches an insert here: the sweeps only remove
+    // ended rows, and an rpc session refuses to end. It stays on purpose. If a
+    // later change lets a sweep remove a live, published rpc session (for
+    // example by stamping ended_at on it again), this emits its tombstone and
+    // the catalog drops it; without it the row would stay listed until the
+    // next rebuild.
+    catalogDelete: db.prepare(`
+      INSERT INTO session_catalog_outbox
+        (session_id, version, kind, payload, enqueued_at, quarantined_at)
+      SELECT @id, m.next_version, 'delete',
+             json_object(
+               'hostRef', @channel_id,
+               'userId', @user_id,
+               'chatId', @thread_id,
+               'sessionKey', @session_key,
+               'startedAt', CAST(round(@started_at * 1000) AS INTEGER),
+               'lastActivityAt', CAST(round(COALESCE(@last_activity_at, @started_at) * 1000) AS INTEGER)
+             ),
+             unixepoch('subsec'), NULL
+        FROM catalog_meta m
+       WHERE m.id = 1
+         AND @channel_type = 'rpc'
+         AND @user_id IS NOT NULL
+         AND @thread_id IS NOT NULL
+         AND @state != 'ended'
+      ${CATALOG_OUTBOX_ON_CONFLICT_SQL}
+    `),
+    catalogBumpVersion: db.prepare(`
+      UPDATE catalog_meta SET next_version = next_version + 1 WHERE id = 1
+    `),
+    selectPendingApprovalSessionId: db.prepare(`
+      SELECT session_id FROM pending_approvals WHERE request_id = ?
+    `),
+    catalogMetaRead: db.prepare(`
+      SELECT db_id, epoch_seq, next_version,
+             (SELECT COUNT(*) FROM session_catalog_outbox WHERE quarantined_at IS NULL) AS pending,
+             (SELECT COUNT(*) FROM session_catalog_outbox WHERE quarantined_at IS NOT NULL) AS quarantined
+        FROM catalog_meta
+       WHERE id = 1
+    `),
+    catalogOutboxBatch: db.prepare(`
+      SELECT session_id, version, kind, payload
+        FROM session_catalog_outbox
+       WHERE quarantined_at IS NULL
+       ORDER BY version ASC
+       LIMIT @limit
+    `),
+    // Conditional on the version sent: a row overwritten while the POST was in
+    // flight carries a higher version and survives.
+    catalogOutboxAck: db.prepare(`
+      DELETE FROM session_catalog_outbox
+       WHERE session_id = @session_id
+         AND version <= @version
+    `),
+    catalogOutboxQuarantine: db.prepare(`
+      UPDATE session_catalog_outbox
+         SET quarantined_at = unixepoch('subsec')
+       WHERE session_id = @session_id
+         AND version = @version
+         AND quarantined_at IS NULL
+    `),
+    // Reads sessions and pending_approvals only, never messages.
+    catalogSnapshotPage: db.prepare(`
+      SELECT s.id AS session_id, ${CATALOG_UPSERT_PAYLOAD_SQL} AS payload
+        FROM sessions s
+       WHERE ${CATALOG_SESSION_FILTER_SQL}
+         AND (@after_session_id IS NULL OR s.id > @after_session_id)
+       ORDER BY s.id
+       LIMIT @limit
+    `),
+    catalogSetEpochSeq: db.prepare(`
+      UPDATE catalog_meta SET epoch_seq = @epoch_seq WHERE id = 1
+    `),
   }
 }

@@ -6,12 +6,56 @@ import {
 } from './boundedPgPool.js'
 import { config } from './config.js'
 import { SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG } from './data/llmCatalogLegacySeeds.js'
+import {
+  COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+  applyCommunicationChannelThreadParticipation,
+} from './migrations/communicationChannelThreadParticipation.js'
+import {
+  DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+  applyDeliveryClaimedMedium,
+} from './migrations/deliveryClaimedMedium.js'
+import {
+  EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+  applyExternalChannelRememberedSenders,
+} from './migrations/externalChannelRememberedSenders.js'
+import {
+  GOVERNED_TRACE_RETENTION_MIGRATION,
+  applyGovernedTraceRetention,
+} from './migrations/governedTraceRetention.js'
+import {
+  GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
+  applyGovernedTraceRetentionHardening,
+} from './migrations/governedTraceRetentionHardening.js'
 import { migrationSessionBoundsSql } from './migrations/migrationExecutionPolicy.js'
 import {
+  EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
   LAST_DEV_MIGRATION_VERSION,
   applyPendingPr1Migrations,
 } from './migrations/migrationRunner.js'
+import {
+  NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+  applyNotificationChannelFallbackDefaultOff,
+} from './migrations/notificationChannelFallbackDefaultOff.js'
+import {
+  NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+  applyNotificationPreferredMediumAllowsTeams,
+} from './migrations/notificationPreferredMediumAllowsTeams.js'
+import {
+  WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+  applyWorkflowApprovalLinkCodeUnique,
+} from './migrations/workflowApprovalLinkCodeUnique.js'
 import { rootLogger } from './observability/logger.js'
+import {
+  OIDC_DESKTOP_SIGN_IN_MIGRATION,
+  applyOidcDesktopSignInSchema,
+} from './oidc/desktopSignInSchema.js'
+import { OIDC_MEMBER_LINK_MIGRATION, applyOidcMemberLinkSchema } from './oidc/memberLinkSchema.js'
+import {
+  applyOidcProtocolAttemptBrowserBindingSchema,
+  applyOidcProtocolAttemptExpiryIndexMigration,
+  applyOidcProtocolAttemptSchema,
+} from './oidc/protocolAttemptStore.js'
+import { applyPr2ReadinessEvidenceSchema } from './services/access/pr2ReadinessEvidenceSchema.js'
 import {
   applyUserAccessFoundationSchema,
   backfillLegacyPasswordSecurityEpochs,
@@ -41,6 +85,7 @@ import {
   applyEntityChangeSchema,
 } from './services/entityChangeSchema.js'
 import {
+  applyGfsUploadAuthorityBindingSchema,
   applyGfsUploadCleanupSchema,
   applyGfsUploadFinalizingSchema,
   applyGfsUploadSessionSchema,
@@ -94,6 +139,10 @@ import {
   repairPluginWorkloadSdkLegacyGrantPolicies,
 } from './services/pluginWorkloadSdkSchema.js'
 import { applyRegistryConnectionSchema } from './services/registryConnectionSchema.js'
+import {
+  SESSION_CATALOG_MIGRATION,
+  applySessionCatalogSchema,
+} from './services/sessionCatalog/sessionCatalogSchema.js'
 
 export type DbClient = {
   query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number | null }>
@@ -3189,6 +3238,223 @@ async function applyControlAdminSessionVersionDefaultSchema(db: DbClient): Promi
   `)
 }
 
+async function applyWorkflowAuthorityBindingsSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS workflow_authority_bindings (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      binding_kind TEXT NOT NULL CHECK (binding_kind IN (
+        'trigger', 'approval_decision', 'approval_consume', 'run_management',
+        'artifact_delete'
+      )),
+      entity_type TEXT NOT NULL CHECK (entity_type IN (
+        'workflow_trigger', 'workflow_run', 'workflow_approval', 'workflow_artifact'
+      )),
+      entity_id TEXT NOT NULL CHECK (
+        NULLIF(BTRIM(entity_id), '') IS NOT NULL AND char_length(entity_id) <= 1024
+      ),
+      binding_version SMALLINT NOT NULL CHECK (binding_version = 2),
+      binding_hash TEXT NOT NULL CHECK (binding_hash ~ '^[0-9a-f]{64}$'),
+      parent_binding_id UUID NULL REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT,
+      transition_id TEXT NULL CHECK (
+        transition_id IS NULL OR transition_id = 'workflow.approval.decide->workflow.approval.consume'
+      ),
+      user_id UUID NOT NULL,
+      session_id UUID NOT NULL,
+      session_version INTEGER NOT NULL CHECK (session_version >= 1),
+      delegation_jti UUID NOT NULL,
+      operation_id TEXT NOT NULL,
+      resource JSONB NOT NULL CHECK (jsonb_typeof(resource) = 'object'),
+      target JSONB NULL CHECK (target IS NULL OR jsonb_typeof(target) = 'object'),
+      target_hash TEXT NOT NULL,
+      access_path_id TEXT NOT NULL,
+      authorization_revision TEXT NOT NULL,
+      path_kind TEXT NOT NULL CHECK (path_kind IN ('direct', 'team')),
+      effective_team_id UUID NULL,
+      behavior_binding_hash TEXT NOT NULL,
+      source_issued_at TIMESTAMPTZ NOT NULL,
+      source_expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK (source_expires_at > source_issued_at),
+      CHECK (
+        (path_kind = 'direct' AND effective_team_id IS NULL)
+        OR (path_kind = 'team' AND effective_team_id IS NOT NULL)
+      ),
+      CHECK (
+        (parent_binding_id IS NULL AND transition_id IS NULL)
+        OR (
+          parent_binding_id IS NOT NULL
+          AND transition_id = 'workflow.approval.decide->workflow.approval.consume'
+          AND binding_kind = 'approval_consume'
+          AND entity_type = 'workflow_approval'
+          AND operation_id = 'workflow.approval.consume'
+        )
+      ),
+      UNIQUE (binding_kind, entity_type, entity_id, binding_hash)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS workflow_authority_bindings_delegation_kind_unique
+      ON workflow_authority_bindings (delegation_jti, binding_kind);
+    CREATE INDEX IF NOT EXISTS workflow_authority_bindings_entity
+      ON workflow_authority_bindings (entity_type, entity_id, created_at DESC);
+
+    CREATE OR REPLACE FUNCTION enforce_workflow_authority_binding_parent()
+    RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+      parent_kind TEXT;
+      parent_entity_type TEXT;
+      parent_entity_id TEXT;
+      parent_operation TEXT;
+    BEGIN
+      IF NEW.parent_binding_id IS NULL THEN
+        RETURN NEW;
+      END IF;
+      SELECT binding_kind, entity_type, entity_id, operation_id
+        INTO parent_kind, parent_entity_type, parent_entity_id, parent_operation
+        FROM workflow_authority_bindings
+       WHERE id = NEW.parent_binding_id;
+      IF parent_kind IS DISTINCT FROM 'approval_decision'
+         OR parent_entity_type IS DISTINCT FROM 'workflow_approval'
+         OR parent_entity_id IS DISTINCT FROM NEW.entity_id
+         OR parent_operation IS DISTINCT FROM 'workflow.approval.decide' THEN
+        RAISE EXCEPTION 'invalid workflow authority transition parent'
+          USING ERRCODE = '23514';
+      END IF;
+      RETURN NEW;
+    END $$;
+    DROP TRIGGER IF EXISTS workflow_authority_binding_parent_guard
+      ON workflow_authority_bindings;
+    CREATE TRIGGER workflow_authority_binding_parent_guard
+      BEFORE INSERT OR UPDATE OF parent_binding_id, transition_id, binding_kind,
+        entity_type, entity_id, operation_id
+      ON workflow_authority_bindings
+      FOR EACH ROW EXECUTE FUNCTION enforce_workflow_authority_binding_parent();
+
+    -- Readers already use these two tables, so each column is added without a
+    -- default (metadata only) and its foreign key NOT VALID (no scan). The
+    -- runner validates the keys after this transaction commits
+    -- (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS).
+    ALTER TABLE workflow_runs
+      ADD COLUMN IF NOT EXISTS initiating_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS trigger_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS decision_authority_binding_id UUID NULL;
+    ALTER TABLE workflow_approval_requests
+      ADD COLUMN IF NOT EXISTS consume_authority_binding_id UUID NULL;
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_runs_initiating_authority_binding_id_fkey'
+           AND conrelid = 'workflow_runs'::regclass
+      ) THEN
+        ALTER TABLE workflow_runs
+          ADD CONSTRAINT workflow_runs_initiating_authority_binding_id_fkey
+          FOREIGN KEY (initiating_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_trigger_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_trigger_authority_binding_id_fkey
+          FOREIGN KEY (trigger_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_decision_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_decision_authority_binding_id_fkey
+          FOREIGN KEY (decision_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conname = 'workflow_approval_requests_consume_authority_binding_id_fkey'
+           AND conrelid = 'workflow_approval_requests'::regclass
+      ) THEN
+        ALTER TABLE workflow_approval_requests
+          ADD CONSTRAINT workflow_approval_requests_consume_authority_binding_id_fkey
+          FOREIGN KEY (consume_authority_binding_id)
+          REFERENCES workflow_authority_bindings(id) ON DELETE RESTRICT NOT VALID;
+      END IF;
+    END $$;
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'workflow_recipes_runtime') THEN
+        GRANT SELECT ON TABLE workflow_authority_bindings TO workflow_recipes_runtime;
+        GRANT SELECT (initiating_authority_binding_id) ON TABLE workflow_runs
+          TO workflow_recipes_runtime;
+      END IF;
+    END $$;
+  `)
+}
+
+async function applyPr2RuntimePrivilegesSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'control_api_runtime') THEN
+        GRANT SELECT, INSERT ON TABLE workflow_authority_bindings TO control_api_runtime;
+        GRANT SELECT, INSERT, UPDATE ON TABLE pr2_readiness_activations TO control_api_runtime;
+        GRANT SELECT, INSERT, UPDATE ON TABLE pr2_readiness_evidence TO control_api_runtime;
+      END IF;
+    END $$;
+  `)
+}
+
+// The CHECK is added NOT VALID (no scan under ACCESS EXCLUSIVE); the runner
+// validates it after this transaction commits (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS).
+async function applyWorkflowRunFailureReasonSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    ALTER TABLE workflow_runs
+      ADD COLUMN IF NOT EXISTS failure_reason TEXT NULL;
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_failure_reason_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_failure_reason_check CHECK (
+        failure_reason IS NULL OR failure_reason IN (
+          'workflow_authority_denied',
+          'workflow_authority_not_found',
+          'workflow_authority_access_path_stale',
+          'workflow_authority_invalid_binding'
+        )
+      ) NOT VALID;
+  `)
+}
+
+// Both CHECKs are added NOT VALID and validated after this transaction commits
+// (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS). The phase indexes that admit
+// AuthorizationPaused are built online, after the commit, as idx_wr_phase_v2
+// and idx_wr_owner_v2, which replace idx_wr_phase and idx_wr_owner
+// (PR2_ONLINE_INDEX_PLAN).
+async function applyWorkflowRunAuthorizationPauseSchema(db: DbClient): Promise<void> {
+  await db.query(`
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_phase_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_phase_check CHECK (
+        phase IN ('Pending', 'Running', 'AuthorizationPaused', 'Succeeded', 'Failed', 'Canceled')
+      ) NOT VALID;
+    ALTER TABLE workflow_runs
+      DROP CONSTRAINT IF EXISTS workflow_runs_failure_reason_check;
+    ALTER TABLE workflow_runs
+      ADD CONSTRAINT workflow_runs_failure_reason_check CHECK (
+        failure_reason IS NULL OR failure_reason IN (
+          'workflow_authority_denied',
+          'workflow_authority_not_found',
+          'workflow_authority_access_path_stale',
+          'workflow_authority_invalid_binding',
+          'workflow_authority_unavailable'
+        )
+      ) NOT VALID;
+  `)
+}
+
 async function applyMcpSecretRollbackPermitSchema(db: DbClient): Promise<void> {
   await db.query(`
     CREATE TABLE IF NOT EXISTS mcp_secret_rollback_permits (
@@ -3263,10 +3529,221 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
   `)
 }
 
-// Exported (read-only) so the migration-order invariant test can assert the
-// array is monotonic by version-string. Applied strictly in array order and
-// tracked by full version-string in `schema_migrations`, so a non-monotonic
-// array is a latent footgun — the test guards it going forward.
+/**
+ * 0163: External channel identities (Slack email identity).
+ *
+ * - `external_channel_identities` maps one provider key (medium, Slack team or
+ *   Teams tenant, provider account) to exactly one user while active. `origin`
+ *   records how the link was made; `disabled_reason` is set exactly when
+ *   `disabled_at` is. `user_id` has no foreign key, as
+ *   `workflow_approval_medium_accounts.user_id` has none: a hard-deleted user's
+ *   disabled identity stays as history. The runtime role cannot delete an
+ *   identity; a link ends by disabling its row.
+ * - `external_channel_unmatched_senders` records senders the email lookup did
+ *   not match, or whose Slack team is not the bot's, per External channel ref
+ *   and provider key. It stores no email address. 0165 adds what the lookup
+ *   found.
+ * - `workflow_approval_medium_accounts.projected` marks account rows the email
+ *   link projects; code-confirmed rows keep the default `false`.
+ * - The active-account unique index excludes Slack; Slack gets its own unique
+ *   index that adds the channel ref, so one Slack account has one active row
+ *   per conversation and External channel.
+ * - `users_lower_email_idx` serves the case-insensitive email match.
+ *
+ * Backfill, Slack only (Teams rows are not read):
+ * 1. Earlier unlinks: for each Slack key that had disabled rows and no active
+ *    row before this migration, one disabled identity per user of those rows,
+ *    `retire` when that user is not active or no longer exists, else
+ *    `user_unlink`. Rows with no workspace form no key. It runs before step 2,
+ *    so a key whose only active row step 2 disables gets none.
+ * 2. Active Slack rows with no channel ref or no workspace cannot authorize;
+ *    they are disabled and any preferred pointer to them is cleared.
+ * 3. A Slack key with active rows of two users aborts the migration with the
+ *    number of such keys and no ids. The operator unlinks one and redeploys.
+ * 4. One active identity per Slack key with active rows, `origin = 'code'`.
+ *
+ * Every statement runs in the runner's one transaction with the receipt, so a
+ * committed identity table means the backfill committed with it. A rerun
+ * (receipt deleted) finds the table and re-applies only the idempotent DDL and
+ * grants: rerunning step 1 would count the rows step 2 disabled as earlier
+ * unlinks.
+ */
+async function applyExternalChannelIdentitiesSchema(db: DbClient): Promise<void> {
+  const existing = await db.query(
+    `SELECT to_regclass('public.external_channel_identities') IS NOT NULL AS present`
+  )
+  const backfilled = (existing.rows[0] as { present: boolean } | undefined)?.present === true
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS external_channel_identities (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL,
+      medium TEXT NOT NULL CHECK (medium IN ('slack', 'teams')),
+      provider_scope_id TEXT NOT NULL,
+      provider_account_id TEXT NOT NULL,
+      origin TEXT NOT NULL CHECK (origin IN ('email', 'code')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      disabled_at TIMESTAMPTZ NULL,
+      disabled_reason TEXT NULL
+        CHECK (disabled_reason IN ('user_unlink', 'admin_removal', 'retire')),
+      CONSTRAINT external_channel_identities_disabled_reason_state
+        CHECK ((disabled_at IS NULL) = (disabled_reason IS NULL))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_eci_active_provider_key
+      ON external_channel_identities (medium, provider_scope_id, provider_account_id)
+      WHERE disabled_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS external_channel_unmatched_senders (
+      communication_channel_ref TEXT NOT NULL,
+      medium TEXT NOT NULL CHECK (medium IN ('slack', 'teams')),
+      provider_scope_id TEXT NOT NULL,
+      provider_account_id TEXT NOT NULL,
+      attempt_count INTEGER NOT NULL CHECK (attempt_count > 0),
+      first_seen_at TIMESTAMPTZ NOT NULL,
+      last_seen_at TIMESTAMPTZ NOT NULL,
+      looked_up_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (communication_channel_ref, medium, provider_scope_id, provider_account_id)
+    );
+
+    ALTER TABLE workflow_approval_medium_accounts
+      ADD COLUMN IF NOT EXISTS projected BOOLEAN NOT NULL DEFAULT false;
+
+    DROP INDEX IF EXISTS idx_wama_active_provider_identity;
+    CREATE UNIQUE INDEX idx_wama_active_provider_identity
+      ON workflow_approval_medium_accounts (
+        medium,
+        provider_user_id,
+        COALESCE(provider_workspace_id, ''),
+        COALESCE(provider_channel_id, '')
+      )
+      WHERE disabled_at IS NULL AND medium <> 'slack';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wama_active_provider_channel_identity
+      ON workflow_approval_medium_accounts (
+        medium,
+        provider_user_id,
+        COALESCE(provider_workspace_id, ''),
+        COALESCE(provider_channel_id, ''),
+        COALESCE(communication_channel_ref, '')
+      )
+      WHERE disabled_at IS NULL AND medium = 'slack';
+
+    CREATE INDEX IF NOT EXISTS users_lower_email_idx ON users (lower(email));
+
+    REVOKE ALL PRIVILEGES ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM PUBLIC;
+    REVOKE ALL PRIVILEGES ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM trace_maintenance_runtime, workflow_recipes_runtime;
+    GRANT SELECT, INSERT, UPDATE ON TABLE external_channel_identities TO control_api_runtime;
+    GRANT SELECT, INSERT, UPDATE, DELETE
+      ON TABLE external_channel_unmatched_senders
+      TO control_api_runtime;
+    REVOKE DELETE ON TABLE external_channel_identities FROM control_api_runtime;
+    REVOKE TRUNCATE, REFERENCES, TRIGGER
+      ON TABLE external_channel_identities, external_channel_unmatched_senders
+      FROM control_api_runtime;
+  `)
+
+  if (backfilled) return
+
+  // Step 1, read before step 2's disables.
+  await db.query(`
+    WITH slack_rows AS (
+      SELECT user_id, provider_workspace_id, provider_user_id, created_at, disabled_at
+        FROM workflow_approval_medium_accounts
+       WHERE medium = 'slack'
+         AND provider_workspace_id IS NOT NULL
+    ),
+    unlinked_keys AS (
+      SELECT provider_workspace_id, provider_user_id
+        FROM slack_rows
+       GROUP BY provider_workspace_id, provider_user_id
+      HAVING bool_and(disabled_at IS NOT NULL)
+    ),
+    unlinked_users AS (
+      SELECT rows.user_id,
+             rows.provider_workspace_id,
+             rows.provider_user_id,
+             MIN(rows.created_at) AS created_at,
+             MAX(rows.disabled_at) AS disabled_at
+        FROM slack_rows rows
+        JOIN unlinked_keys USING (provider_workspace_id, provider_user_id)
+       GROUP BY rows.user_id, rows.provider_workspace_id, rows.provider_user_id
+    )
+    INSERT INTO external_channel_identities (
+      user_id, medium, provider_scope_id, provider_account_id, origin,
+      created_at, disabled_at, disabled_reason
+    )
+    SELECT unlinked.user_id,
+           'slack',
+           unlinked.provider_workspace_id,
+           unlinked.provider_user_id,
+           'code',
+           unlinked.created_at,
+           unlinked.disabled_at,
+           CASE WHEN users.lifecycle_state = 'active' THEN 'user_unlink' ELSE 'retire' END
+      FROM unlinked_users unlinked
+      LEFT JOIN users ON users.id = unlinked.user_id;
+  `)
+
+  // Step 2.
+  await db.query(`
+    WITH disabled AS (
+      UPDATE workflow_approval_medium_accounts
+         SET disabled_at = now(), updated_at = now()
+       WHERE medium = 'slack'
+         AND disabled_at IS NULL
+         AND (communication_channel_ref IS NULL OR provider_workspace_id IS NULL)
+      RETURNING id
+    )
+    UPDATE user_notification_preferences
+       SET preferred_account_id = NULL, updated_at = now()
+     WHERE preferred_account_id = ANY(ARRAY(SELECT id FROM disabled));
+  `)
+
+  // Step 3: the database raises, so the abort and its count need no read back.
+  await db.query(`
+    DO $$
+    DECLARE
+      conflicting_keys integer;
+    BEGIN
+      SELECT COUNT(*) INTO conflicting_keys
+        FROM (
+          SELECT 1
+            FROM workflow_approval_medium_accounts
+           WHERE medium = 'slack'
+             AND disabled_at IS NULL
+           GROUP BY provider_workspace_id, provider_user_id
+          HAVING COUNT(DISTINCT user_id) > 1
+        ) conflicting;
+      IF conflicting_keys > 0 THEN
+        RAISE EXCEPTION '${EXTERNAL_CHANNEL_IDENTITIES_MIGRATION} aborted: % Slack account(s) have active approval-medium rows of more than one user. Unlink the Slack medium of all but one user per Slack account (admin unlink), then redeploy; see docs/how-to/connect-slack.md', conflicting_keys;
+      END IF;
+    END
+    $$;
+  `)
+
+  // Step 4.
+  await db.query(`
+    INSERT INTO external_channel_identities (
+      user_id, medium, provider_scope_id, provider_account_id, origin, created_at
+    )
+    SELECT user_id, 'slack', provider_workspace_id, provider_user_id, 'code', MIN(created_at)
+      FROM workflow_approval_medium_accounts
+     WHERE medium = 'slack'
+       AND disabled_at IS NULL
+     GROUP BY user_id, provider_workspace_id, provider_user_id;
+  `)
+}
+
+// Exported (read-only) as the canonical migration registry, and so the
+// migration-order invariant test can assert the array is monotonic by
+// version-string. initDb applies every version up to and including
+// LAST_DEV_MIGRATION_VERSION (migrations/migrationRunner.ts) in array order in
+// one dev batch; migrationRunner.ts applies the PR1 and PR2 versions after it.
+// Every applied migration is tracked by its full version-string in
+// `schema_migrations`, so a non-monotonic array is a latent footgun — the test
+// guards it going forward.
 export const CONTROL_API_MIGRATIONS: DbMigration[] = [
   {
     // Keep auto-migrations strictly additive / non-destructive. If we ever
@@ -6481,6 +6958,133 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     apply: applyGfsWatchSessionUsersSchema,
     lockRetries: 2,
   },
+  {
+    version: '0148_oidc_protocol_attempts',
+    // Full version strings from earlier OIDC slots. They do not match the
+    // GFS notify migrations that now own 0141–0147.
+    legacyVersions: [
+      '0130_oidc_protocol_attempts',
+      '0131_oidc_protocol_attempts',
+      '0139_oidc_protocol_attempts',
+      '0141_oidc_protocol_attempts',
+      '0145_oidc_protocol_attempts',
+    ],
+    apply: applyOidcProtocolAttemptSchema,
+  },
+  {
+    version: '0149_oidc_protocol_attempt_expiry_index',
+    legacyVersions: [
+      '0132_oidc_protocol_attempt_expiry_index',
+      '0140_oidc_protocol_attempt_expiry_index',
+      '0142_oidc_protocol_attempt_expiry_index',
+      '0146_oidc_protocol_attempt_expiry_index',
+    ],
+    apply: applyOidcProtocolAttemptExpiryIndexMigration,
+  },
+  {
+    version: '0150_oidc_protocol_attempt_browser_binding',
+    legacyVersions: [
+      '0133_oidc_protocol_attempt_browser_binding',
+      '0141_oidc_protocol_attempt_browser_binding',
+      '0143_oidc_protocol_attempt_browser_binding',
+      '0147_oidc_protocol_attempt_browser_binding',
+    ],
+    apply: applyOidcProtocolAttemptBrowserBindingSchema,
+  },
+  {
+    // PR2 follows dev's last migration, 0150_oidc_protocol_attempt_browser_binding,
+    // in consecutive slots. No shared database recorded an earlier PR2 name,
+    // so none is carried as an alias.
+    version: '0151_workflow_authority_bindings',
+    apply: applyWorkflowAuthorityBindingsSchema,
+  },
+  {
+    version: '0152_gfs_upload_authority_bindings',
+    apply: applyGfsUploadAuthorityBindingSchema,
+  },
+  {
+    version: '0153_pr2_readiness_evidence',
+    apply: applyPr2ReadinessEvidenceSchema,
+  },
+  {
+    version: '0154_pr2_runtime_privileges',
+    apply: applyPr2RuntimePrivilegesSchema,
+  },
+  {
+    version: '0155_workflow_run_failure_reason',
+    apply: applyWorkflowRunFailureReasonSchema,
+  },
+  {
+    version: '0156_workflow_authorization_pause',
+    apply: applyWorkflowRunAuthorizationPauseSchema,
+  },
+  {
+    version: GOVERNED_TRACE_RETENTION_MIGRATION,
+    legacyVersions: ['0151_governed_trace_retention_indexed'],
+    apply: applyGovernedTraceRetention,
+  },
+  {
+    version: GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
+    legacyVersions: ['0153_governed_trace_retention_hardening'],
+    apply: applyGovernedTraceRetentionHardening,
+  },
+  {
+    version: OIDC_MEMBER_LINK_MIGRATION,
+    apply: applyOidcMemberLinkSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its foreign key to users needs a lock on users, as 0159's does.
+    version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
+    apply: applyOidcDesktopSignInSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on a table every channel claim poll reads.
+    version: NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+    apply: applyNotificationChannelFallbackDefaultOff,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on the same table, as 0161's does.
+    version: NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+    apply: applyNotificationPreferredMediumAllowsTeams,
+    lockRetries: 2,
+  },
+  {
+    // users_lower_email_idx needs a lock on users, as 0159's and 0160's do.
+    version: EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+    apply: applyExternalChannelIdentitiesSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on notification_deliveries, which
+    // every channel claim poll reads and updates.
+    version: DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+    apply: applyDeliveryClaimedMedium,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on users, which every sign-in
+    // reads and updates.
+    version: EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+    apply: applyExternalChannelRememberedSenders,
+    lockRetries: 2,
+  },
+  {
+    version: WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+    apply: applyWorkflowApprovalLinkCodeUnique,
+  },
+  {
+    version: COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+    apply: applyCommunicationChannelThreadParticipation,
+  },
+  {
+    // Its foreign keys to users need a lock on users, as 0159's does.
+    version: SESSION_CATALOG_MIGRATION,
+    apply: applySessionCatalogSchema,
+    lockRetries: 2,
+  },
 ]
 
 /**
@@ -7307,6 +7911,16 @@ export async function boundCarrierTransactionIdleTimeout(
   ms: number = HOST_MODEL_WRITE_CARRIER_IDLE_TIMEOUT_MS
 ): Promise<void> {
   await db.query(`SELECT set_config('idle_in_transaction_session_timeout', $1, true)`, [String(ms)])
+}
+
+/**
+ * Prove the carrier session is still in its transaction before a Kubernetes
+ * write. `idle_in_transaction_session_timeout` ends the session while this
+ * process is waiting on something else; the next statement fails. Callers must
+ * not dispatch the write after that failure.
+ */
+export async function assertCarrierTransactionAlive(db: DbTransactionClient): Promise<void> {
+  await db.query('SELECT 1')
 }
 
 /**

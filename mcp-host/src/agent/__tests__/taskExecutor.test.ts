@@ -1,4 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  AuthorityBindingV2,
+  TrustedEdgeActionContextV2,
+} from '@clerum/action-context-contracts'
 import { LIMITS as CODEX_LIMITS } from '@clerum/llm-provider-attempt-contract'
 import { config as appConfig } from '../../config'
 import { LlmPortAdapter } from '../../core/adapters/llmPortAdapter'
@@ -7,7 +11,7 @@ import { makeFakeConversation } from '../../core/conversation/__testing__/makeFa
 import { ConversationManager } from '../../core/conversation/conversation'
 import { LlmError, LlmErrorCode } from '../../core/errors'
 import { PressureContextManager } from '../../core/extensions/contextManager'
-import type { RequestImageUsage } from '../../core/interfaces'
+import type { RequestImageUsage, Tool } from '../../core/interfaces'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
 import { parseCodexToolPresentation } from '../../core/orchestration/toolPresentationPolicy'
 import { executeSingleTool, runToolUseLoop } from '../../core/orchestration/toolUseLoop'
@@ -45,6 +49,7 @@ import { recordedResponse } from '../../llm/openaiFamily/__tests__/responsesFixt
 import { PromptCache } from '../../llm/promptCache'
 import { logger } from '../../logger'
 import type { Task, TaskError, TaskSource } from '../../queue/types'
+import { authorityBindingFromTrustedEdge } from '../../runtime/actionAuthority'
 import { resolveOfficialVisualDeliveryLimits } from '../../visualInput/deliveryLimits'
 import { VisualInputBudget } from '../../visualInput/policy'
 import { resolveProviderWorkflowCallerContext } from '../../workflow/providerWorkflowCallerContextClient'
@@ -101,6 +106,15 @@ vi.mock('../../core/tools/workflowEffectiveTargets', async importOriginal => {
   }
 })
 
+let realRunToolUseLoop: typeof runToolUseLoop
+
+beforeAll(async () => {
+  const actual = await vi.importActual<typeof import('../../core/orchestration/toolUseLoop')>(
+    '../../core/orchestration/toolUseLoop'
+  )
+  realRunToolUseLoop = actual.runToolUseLoop
+})
+
 function createTask(content: string = 'Test', sender: string = 'user-1'): Task {
   return {
     id: `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -120,6 +134,48 @@ function createTask(content: string = 'Test', sender: string = 'user-1'): Task {
     responseCallback: vi.fn(async () => {}),
     createdAt: new Date(),
   }
+}
+
+function runtimeAuthority(): AuthorityBindingV2 {
+  const context: TrustedEdgeActionContextV2 = {
+    version: 2,
+    userId: '11111111-1111-4111-8111-111111111111',
+    sid: '22222222-2222-4222-8222-222222222222',
+    sessionVersion: 3,
+    delegationJti: '33333333-3333-4333-8333-333333333333',
+    operationId: 'chat.message.invoke',
+    resource: {
+      environmentId: 'cluster.local/evenfire',
+      type: 'host',
+      canonicalId: 'host:mcp-host/chatllm',
+      logicalId: 'mcp-host/chatllm',
+      displayName: 'chatllm',
+    },
+    target: {
+      hostRef: 'mcp-host/chatllm',
+      channelType: 'rpc',
+      channelId: 'chatllm',
+      messageId: '44444444-4444-4444-8444-444444444444',
+    },
+    targetHash: `ath2_${'a'.repeat(43)}`,
+    accessPathId: `ap1_${'b'.repeat(43)}`,
+    authorizationRevision: `ar1_${'c'.repeat(43)}`,
+    pathKind: 'direct',
+    effectiveTeamId: null,
+    behaviorBindingHash: `bh2_${'d'.repeat(43)}`,
+    behavior: {
+      budget: { state: 'known', value: 'direct-budget' },
+      credentialPolicy: { state: 'known', value: null },
+      approvalPolicy: { state: 'known', value: null },
+      filesystemScope: { state: 'known', value: null },
+      runtime: { state: 'known', value: 'runtime-a' },
+      providerModelPolicy: { state: 'known', value: 'model-policy-a' },
+      audit: { state: 'known', value: 'audit-a' },
+    },
+    checkedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  }
+  return authorityBindingFromTrustedEdge(context)
 }
 
 function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
@@ -153,6 +209,11 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     },
     modelName: 'test-model',
     approvalConfig: undefined,
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,
     taskLifecycle: new TaskLifecycle(),
@@ -379,6 +440,223 @@ describe('TaskExecutor', () => {
     expect(task.responseCallback).toHaveBeenCalled()
   })
 
+  it('fails closed before a v2 provider call when live authority was revoked', async () => {
+    const providerCall = vi.fn().mockResolvedValue({
+      content: 'must not be returned',
+      tool_calls: null,
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      finish_reason: 'stop',
+    })
+    vi.mocked(runToolUseLoop).mockImplementationOnce(async config => {
+      await config.reasoning.respondWithTools({
+        messages: [],
+        available_tools: [],
+      })
+      return {
+        type: 'response',
+        content: 'must not be returned',
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }
+    })
+    const checkpoint = vi.fn().mockResolvedValue('denied' as const)
+    const task = createTask('Hello', runtimeAuthority().userId)
+    task.sourceMessage!.channelType = 'rpc'
+    task.sourceMessage!.authorityV2 = runtimeAuthority()
+    const deps = createDeps({
+      llmProvider: {
+        completeSingleTurn: vi.fn(),
+        completeSingleTurnWithTools: providerCall,
+        getProviderType: () => 'openai' as const,
+      } as any,
+      actionAuthorityCheckpoint: checkpoint,
+    })
+
+    await new TaskExecutor(task, deps).run()
+
+    expect(checkpoint).toHaveBeenCalledWith(runtimeAuthority())
+    expect(providerCall).not.toHaveBeenCalled()
+    expect(deps.onFail).toHaveBeenCalledWith(
+      task,
+      expect.objectContaining({
+        code: 'access_path_stale',
+        retryable: false,
+        provider: 'unknown',
+      })
+    )
+  })
+
+  it('rechecks live v2 authority before each protected tool effect', async () => {
+    const effect = vi
+      .fn()
+      .mockResolvedValue({ content: 'effect completed', duration_ms: 1, is_error: false })
+    const protectedTool: Tool = {
+      name: () => 'protected-effect',
+      description: () => 'A test effect',
+      parametersSchema: () => ({}),
+      execute: effect,
+      requiresSanitization: () => false,
+      requiresApproval: () => false,
+    }
+    vi.mocked(registerDesktopTools).mockImplementationOnce(async registry => {
+      registry.register(protectedTool)
+    })
+    vi.mocked(runToolUseLoop).mockImplementationOnce(async config => {
+      const tool = config.toolRegistry.get('protected-effect')
+      if (!tool) throw new Error('test_tool_not_registered')
+      await tool.execute({})
+      await tool.execute({})
+      return {
+        type: 'response',
+        content: 'done',
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      }
+    })
+    const checkpoint = vi
+      .fn()
+      .mockResolvedValueOnce('allowed' as const)
+      .mockResolvedValueOnce('denied' as const)
+    const task = createTask('Hello', runtimeAuthority().userId)
+    task.sourceMessage!.channelType = 'rpc'
+    task.sourceMessage!.authorityV2 = runtimeAuthority()
+
+    await new TaskExecutor(task, createDeps({ actionAuthorityCheckpoint: checkpoint })).run()
+
+    expect(checkpoint).toHaveBeenCalledTimes(2)
+    expect(checkpoint).toHaveBeenNthCalledWith(1, runtimeAuthority())
+    expect(checkpoint).toHaveBeenNthCalledWith(2, runtimeAuthority())
+    expect(effect).toHaveBeenCalledTimes(1)
+  })
+
+  it('rechecks v2 authority before continuing after suspended tool results', async () => {
+    const providerCall = vi.fn().mockResolvedValue({
+      content: 'provider response',
+      tool_calls: null,
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      finish_reason: 'stop',
+    })
+    vi.mocked(runToolUseLoop).mockImplementationOnce(async config => {
+      await config.reasoning.respondWithTools({ messages: [], available_tools: [] })
+      await config.reasoning.continueWithToolResults({ messages: [], available_tools: [] }, [
+        {
+          tool_call_id: 'tool-1',
+          name: 'suspended-tool',
+          content: 'approved result',
+          is_error: false,
+        },
+      ])
+      return {
+        type: 'response',
+        content: 'must not be returned',
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }
+    })
+    const checkpoint = vi
+      .fn()
+      .mockResolvedValueOnce('allowed' as const)
+      .mockResolvedValueOnce('denied' as const)
+    const task = createTask('Hello', runtimeAuthority().userId)
+    task.sourceMessage!.channelType = 'rpc'
+    task.sourceMessage!.authorityV2 = runtimeAuthority()
+    const deps = createDeps({
+      llmProvider: {
+        completeSingleTurn: vi.fn(),
+        completeSingleTurnWithTools: providerCall,
+        getProviderType: () => 'openai' as const,
+      } as any,
+      actionAuthorityCheckpoint: checkpoint,
+    })
+
+    await new TaskExecutor(task, deps).run()
+
+    expect(checkpoint).toHaveBeenCalledTimes(2)
+    expect(checkpoint).toHaveBeenNthCalledWith(1, runtimeAuthority())
+    expect(checkpoint).toHaveBeenNthCalledWith(2, runtimeAuthority())
+    expect(providerCall).toHaveBeenCalledTimes(1)
+    expect(deps.onFail).toHaveBeenCalledWith(
+      task,
+      expect.objectContaining({
+        code: 'access_path_stale',
+        retryable: false,
+      })
+    )
+  })
+
+  it('checkpoints again before a fallback provider attempt', async () => {
+    const primaryCall = vi
+      .fn()
+      .mockRejectedValue(new LlmError('rate limited', 'openai', LlmErrorCode.RateLimited, true))
+    const fallbackCall = vi.fn().mockResolvedValue({
+      content: 'must not be returned',
+      tool_calls: null,
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      finish_reason: 'stop',
+    })
+    vi.mocked(runToolUseLoop).mockImplementationOnce(async config => {
+      const result = await config.reasoning.respondWithTools({ messages: [], available_tools: [] })
+      if (result.type === 'error') return result
+      return {
+        type: 'response',
+        content: 'must not be returned',
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }
+    })
+    const checkpoint = vi
+      .fn()
+      .mockResolvedValueOnce('allowed' as const)
+      .mockResolvedValueOnce('denied' as const)
+    const policy: LlmPolicy = {
+      cooldownSeconds: 300,
+      triggerOn: ['rate_limited'],
+      fallbacks: [{ provider: 'claude', model: 'fallback-model' }],
+    }
+    const task = createTask('Hello', runtimeAuthority().userId)
+    task.sourceMessage!.channelType = 'rpc'
+    task.sourceMessage!.authorityV2 = runtimeAuthority()
+    const deps = createDeps({
+      llmProvider: {
+        completeSingleTurn: vi.fn(),
+        completeSingleTurnWithTools: primaryCall,
+        getProviderType: () => 'openai' as const,
+        classifyError: () => ({
+          code: LlmErrorCode.RateLimited,
+          retryable: true,
+          message: 'rate limited',
+        }),
+      } as any,
+      actionAuthorityCheckpoint: checkpoint,
+      failover: {
+        engine: new FailoverEngine(policy, { metricInc: () => {} }),
+        policy,
+        buildProvider: () =>
+          ({
+            completeSingleTurn: vi.fn(),
+            completeSingleTurnWithTools: fallbackCall,
+            getProviderType: () => 'claude' as const,
+            classifyError: () => ({
+              code: LlmErrorCode.ApiCallFailed,
+              retryable: true,
+              message: 'fallback failed',
+            }),
+          }) as any,
+      },
+    })
+
+    await new TaskExecutor(task, deps).run()
+
+    expect(checkpoint).toHaveBeenCalledTimes(2)
+    expect(checkpoint).toHaveBeenNthCalledWith(1, runtimeAuthority())
+    expect(checkpoint).toHaveBeenNthCalledWith(2, runtimeAuthority())
+    expect(primaryCall).toHaveBeenCalledTimes(1)
+    expect(fallbackCall).not.toHaveBeenCalled()
+    expect(deps.onFail).toHaveBeenCalledWith(
+      task,
+      expect.objectContaining({
+        message: expect.stringContaining('access_path_stale'),
+        retryable: false,
+      })
+    )
+  })
+
   it('enriches channel trace context with the persisted conversation id', async () => {
     ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       type: 'response',
@@ -488,6 +766,12 @@ describe('TaskExecutor', () => {
 
     const deps = createDeps()
     const task = createTask('Run a command')
+    task.sourceMessage!.channelType = 'rpc'
+    task.sourceMessage!.sender = '11111111-1111-4111-8111-111111111111'
+    task.sourceMessage!.channelId = 'chatllm'
+    task.sourceMessage!.messageId = '44444444-4444-4444-8444-444444444444'
+    task.sourceMessage!.authorityV2 = runtimeAuthority()
+    const persistSuspend = vi.spyOn(deps.conversationManager.getStore(), 'persistSuspend')
     const executor = new TaskExecutor(task, deps)
 
     await executor.run()
@@ -498,6 +782,16 @@ describe('TaskExecutor', () => {
       task.id,
       expect.objectContaining({ request_id: 'req-1' })
     )
+    expect(persistSuspend).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        request_id: 'req-1',
+        sourceMessage: expect.objectContaining({
+          authorityV2: task.sourceMessage!.authorityV2,
+        }),
+      })
+    )
+    expect(persistSuspend.mock.calls[0]).toHaveLength(2)
   })
 
   it('should expose pendingApproval when awaiting', async () => {
@@ -1538,10 +1832,11 @@ describe('TaskExecutor', () => {
   )
 
   it('A-1: a second suspension sends no answered result when tool-call ids restart per response', async () => {
-    // The Gemini driver numbers tool calls from call_0 on every response
-    // (googleGenerative.ts), so an id names a call only within its own batch
-    // and the earlier batch's call_0 is not the new call_0 (independent
-    // review round 3, A-1).
+    // Tool-call ids can repeat across responses: histories stored before the
+    // Gemini driver minted random ids number every response's calls from
+    // call_0, and no provider promises unique ids. Then an id names a call
+    // only within its own batch and the earlier batch's call_0 is not the new
+    // call_0 (independent review round 3, A-1).
     const frame = createImageAttachment({
       id: 'frame-1',
       mimeType: 'image/png',
@@ -3202,8 +3497,9 @@ describe('#654 failover identity + per-attempt image guard', () => {
     } as never
   }
 
-  function conversationStub() {
-    return { id: 'conv-identity' } as never
+  /** The usage sink wrapFailoverPort hands every fallback adapter. */
+  function usageSink() {
+    return vi.fn()
   }
 
   function executorWith(overrides: Partial<TaskExecutorDeps>) {
@@ -3232,14 +3528,15 @@ describe('#654 failover identity + per-attempt image guard', () => {
     // resolver is wired. The subject under test is the failover factory's model
     // identity, not the guard.
     const primaryPort = new LlmPortAdapter(throttledProvider('openai'), 'gpt-5.4-mini', 'openai')
+    const onUsageRecorded = usageSink()
     const wrapped = (
       executor as unknown as {
         wrapFailoverPort: (
           port: LlmPortAdapter,
-          conv: unknown
+          onUsageRecorded: (usage: unknown) => void
         ) => { completeWithTools: (r: unknown) => Promise<unknown> }
       }
-    ).wrapFailoverPort(primaryPort, conversationStub())
+    ).wrapFailoverPort(primaryPort, onUsageRecorded)
 
     await wrapped.completeWithTools({ messages: [{ role: 'user', content: 'hi' }], tools: [] })
 
@@ -3248,6 +3545,8 @@ describe('#654 failover identity + per-attempt image guard', () => {
     // …and that is the model the SDK really requests (the pre-#654 bug sent 'gpt-4o').
     expect(create).toHaveBeenCalledTimes(1)
     expect((create.mock.calls[0]?.[0] as { model?: string }).model).toBe('gpt-5.4-mini')
+    // The fallback adapter records its usage through the sink it was given.
+    expect(onUsageRecorded).toHaveBeenCalledTimes(1)
   })
 
   it('re-checks the image capability of the FALLBACK pair before its SDK call', async () => {
@@ -3297,14 +3596,15 @@ describe('#654 failover identity + per-attempt image guard', () => {
       undefined,
       imageInput as never
     )
+    const onUsageRecorded = usageSink()
     const wrapped = (
       executor as unknown as {
         wrapFailoverPort: (
           port: LlmPortAdapter,
-          conv: unknown
+          onUsageRecorded: (usage: unknown) => void
         ) => { completeWithTools: (r: unknown) => Promise<unknown> }
       }
-    ).wrapFailoverPort(primaryPort, conversationStub())
+    ).wrapFailoverPort(primaryPort, onUsageRecorded)
 
     const imageMessage = {
       role: 'user' as const,
@@ -3744,5 +4044,202 @@ describe('TaskExecutor hands the system prompt to the loop (R9-14)', () => {
     } finally {
       appConfig.promptCacheEnabled = previous
     }
+  })
+})
+
+describe('approval mode cancel during classify', () => {
+  const previousApproval = appConfig.enableApproval
+
+  afterEach(() => {
+    appConfig.enableApproval = previousApproval
+    vi.mocked(runToolUseLoop).mockReset()
+  })
+
+  function shellTask(content = 'printf admission-ok'): ReturnType<typeof createTask> {
+    const task = createTask(content, 'cancel-user')
+    task.sourceMessage!.channelType = 'rpc'
+    task.sourceMessage!.channelId = 'cancel-channel'
+    return task
+  }
+
+  async function executorFor(
+    task: ReturnType<typeof createTask>,
+    classify: (options?: { signal?: AbortSignal }) => Promise<{ content: string }>,
+    maxTaskDuration = 30_000
+  ) {
+    appConfig.enableApproval = true
+    Object.assign(appConfig.nativeTool, {
+      workspacePath: '/tmp',
+      shellTimeout: 5000,
+      toolTimeout: 5000,
+      toolProgressInterval: 0,
+      httpAllowlist: [],
+      envAllowlist: ['PATH'],
+      memoryMaxSize: 1000,
+    })
+    const deps = createDeps({
+      llmProvider: {
+        getProviderType: () => 'claude',
+        classifyError: () => {
+          throw new Error('unused')
+        },
+        completeSingleTurn: vi.fn((_messages: unknown, options?: { signal?: AbortSignal }) =>
+          classify(options)
+        ),
+        completeSingleTurnWithTools: vi.fn(),
+      } as never,
+      approvalConfig: {
+        defaultPolicy: 'channel_users',
+        modeCeiling: 'allow_all',
+        channels: {},
+      },
+      approvalConfigProvider: () => ({
+        effective: {
+          defaultPolicy: 'channel_users',
+          modeCeiling: 'allow_all' as const,
+          channels: {},
+        },
+        hostSpec: {
+          defaultPolicy: 'channel_users',
+          modeCeiling: 'allow_all' as const,
+          channels: {},
+        },
+        hostLoaded: true,
+      }),
+      config: {
+        maxTaskDuration,
+        maxToolCallsPerTask: 4,
+        autoStart: false,
+        taskDelay: 0,
+        approvalTimeout: 0,
+      },
+    })
+    vi.mocked(runToolUseLoop).mockImplementation(realRunToolUseLoop)
+    const conversation = await deps.conversationManager.getOrCreate(
+      'cancel-user:rpc:cancel-channel:default',
+      { userId: 'cancel-user', channelType: 'rpc', approvalMode: 'auto' }
+    )
+    conversation.last_effective_approval_mode = 'auto'
+    deps.taskLifecycle.register(task)
+    deps.taskLifecycle.transition(task.id, 'processing', 'dispatched')
+    const executor = new TaskExecutor(task, deps)
+    return { executor, deps, conversation }
+  }
+
+  function hangUntilAbort(options?: { signal?: AbortSignal }): Promise<{ content: string }> {
+    return new Promise((_resolve, reject) => {
+      const signal = options?.signal
+      if (signal?.aborted) {
+        reject(signal.reason)
+        return
+      }
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+  }
+
+  it('a user cancel during classify ends the task cancelled', async () => {
+    const task = shellTask()
+    let started!: () => void
+    const classifyStarted = new Promise<void>(resolve => {
+      started = resolve
+    })
+    const { executor, deps } = await executorFor(task, options => {
+      started()
+      return hangUntilAbort(options)
+    })
+    vi.mocked(deps.llmProvider.completeSingleTurnWithTools).mockResolvedValue({
+      content: null,
+      tool_calls: [
+        { id: 'sh-cancel', name: 'shell_exec', arguments: { command: 'printf admission-ok' } },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      finish_reason: 'tool_use' as never,
+    })
+    const running = executor.run()
+    await Promise.race([
+      classifyStarted,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('classify did not start')), 500)
+      ),
+    ])
+    executor.abort()
+    await running
+    expect(deps.taskLifecycle.getStatus(task.id)).toBe('cancelled')
+    expect(deps.onFail).not.toHaveBeenCalled()
+    expect(deps.onApprovalNeeded).not.toHaveBeenCalled()
+    expect(executor.pendingApproval).toBeUndefined()
+  })
+
+  it('a cancel during classify does not admit the rest of the batch', async () => {
+    const task = shellTask()
+    let started!: () => void
+    const classifyStarted = new Promise<void>(resolve => {
+      started = resolve
+    })
+    const { executor, deps } = await executorFor(task, options => {
+      started()
+      return hangUntilAbort(options)
+    })
+    vi.mocked(deps.llmProvider.completeSingleTurnWithTools).mockResolvedValue({
+      content: null,
+      tool_calls: [
+        { id: 'sh-batch', name: 'shell_exec', arguments: { command: 'printf admission-ok' } },
+        { id: 'mcp-batch', name: 'acme__search', arguments: { q: 'n' } },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      finish_reason: 'tool_use' as never,
+    })
+    const running = executor.run()
+    await Promise.race([
+      classifyStarted,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('classify did not start')), 500)
+      ),
+    ])
+    executor.abort()
+    await running
+    expect(deps.onApprovalNeeded).not.toHaveBeenCalled()
+    expect(executor.pendingApproval).toBeUndefined()
+    expect(vi.mocked(deps.llmProvider.completeSingleTurnWithTools)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(deps.mcpManager!.callTool)).not.toHaveBeenCalled()
+    expect(deps.taskLifecycle.getStatus(task.id)).toBe('cancelled')
+  })
+
+  it('a duration trip during classify fails the task with TASK_DURATION_LIMIT', async () => {
+    const task = shellTask()
+    let started!: () => void
+    const classifyStarted = new Promise<void>(resolve => {
+      started = resolve
+    })
+    const { executor, deps } = await executorFor(
+      task,
+      options => {
+        started()
+        return hangUntilAbort(options)
+      },
+      200
+    )
+    vi.mocked(deps.llmProvider.completeSingleTurnWithTools).mockResolvedValue({
+      content: null,
+      tool_calls: [
+        { id: 'sh-limit', name: 'shell_exec', arguments: { command: 'printf admission-ok' } },
+      ],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      finish_reason: 'tool_use' as never,
+    })
+    const running = executor.run()
+    await Promise.race([
+      classifyStarted,
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('classify did not start')), 500)
+      ),
+    ])
+    await running
+    expect(deps.onFail).toHaveBeenCalledWith(
+      task,
+      expect.objectContaining({ code: 'TASK_DURATION_LIMIT' })
+    )
+    expect(deps.onApprovalNeeded).not.toHaveBeenCalled()
+    expect(executor.pendingApproval).toBeUndefined()
   })
 })

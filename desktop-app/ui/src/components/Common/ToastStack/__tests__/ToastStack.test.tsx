@@ -25,6 +25,16 @@ describe('ToastStack', () => {
     expect(container.firstChild).toBeNull()
   })
 
+  it('places a controlled notification stack at the bottom without changing its toast semantics', () => {
+    render(
+      <ToastStack items={[{ id: 9, tone: 'info', text: 'Preparing archive' }]} placement="bottom" />
+    )
+    const stack = document.querySelector('.toast-stack')
+    expect(stack?.classList.contains('toast-stack--bottom')).toBe(true)
+    expect(screen.getByRole('status').textContent).toContain('Preparing archive')
+    expect(cssRule('.toast-stack--bottom')).toContain('bottom: var(--space-3)')
+  })
+
   it('renders each toast with its tone role and no action button by default', () => {
     render(
       <ToastStack
@@ -57,13 +67,13 @@ describe('ToastStack', () => {
             id: 7,
             tone: 'info',
             text: 'Attachments kept',
-            action: { label: 'Discard all', onAction },
+            action: { label: 'Discard all', ariaLabel: 'Discard all kept attachments', onAction },
           },
         ]}
         onDismiss={onDismiss}
       />
     )
-    const action = screen.getByRole('button', { name: 'Discard all' })
+    const action = screen.getByRole('button', { name: 'Discard all kept attachments' })
     fireEvent.click(action)
     expect(onAction).toHaveBeenCalledTimes(1)
     expect(onDismiss).toHaveBeenCalledWith(7)

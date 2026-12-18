@@ -24,6 +24,7 @@ import {
   appServiceAffordanceProducer,
   heldPermissionResponse,
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
+import { isMenuItemEnabled } from '../../test/gfsMenuItemState'
 import { FilesPage } from '../FilesPage'
 
 let authoritativeSessionGeneration = 1
@@ -78,6 +79,9 @@ function authFor(teamId: string, userId = 'user-a'): AuthContextValue {
     showRuntimeConfigSelector: false,
     dependencyHealth: null,
     hasDependencyOutage: false,
+    loginScreen: { kind: 'loading' },
+    browserSignIn: { attemptId: null, phase: 'idle' },
+    refreshLoginMethods: vi.fn(),
     setBooting: vi.fn(),
     setEmail: vi.fn(),
     setPassword: vi.fn(),
@@ -101,6 +105,8 @@ function authFor(teamId: string, userId = 'user-a'): AuthContextValue {
     handleConfirmDesktopEnvironmentSetup: vi.fn(async () => undefined),
     handleOpenDesktopRelease: vi.fn(async () => undefined),
     handleLogout: vi.fn(async () => undefined),
+    handleStartBrowserSignIn: vi.fn(async () => undefined),
+    handleCancelBrowserSignIn: vi.fn(async () => undefined),
   }
 }
 
@@ -1735,7 +1741,9 @@ describe('FilesPage Move permission generation fencing', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Options for report.txt' }))
     const menu = screen.getByRole('menu', { name: 'Actions for report.txt' })
-    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Move to' })).toBeTruthy())
+    await waitFor(() =>
+      expect(isMenuItemEnabled(screen.getByRole('menuitem', { name: 'Move to' }))).toBe(true)
+    )
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file report.txt' })
     await fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive A' }))

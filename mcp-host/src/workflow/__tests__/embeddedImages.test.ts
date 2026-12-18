@@ -349,12 +349,13 @@ describe('loadEmbeddableImage', () => {
 describe('images decoded for a call', () => {
   /** MAX_DECODED_BYTES: what the cache keeps once no call holds its images. */
   const BUDGET = 64 * 1024 * 1024
+  let noiseWebp: Buffer | undefined
 
   /**
-   * WebPs of noise named `names`, each about 0.5 MB on disk and about
-   * 3.4 MB decoded, so 21 of them decode to more than the budget.
+   * Deterministic noise encoding, about 0.5 MB on disk and 3.4 MB decoded.
+   * The tests write a fresh copy at each path before exercising the cache.
    */
-  async function writeNoise(names: string[]) {
+  function encodeNoise() {
     const canvas = createCanvas(1000, 1000)
     const ctx = canvas.getContext('2d')
     const image = ctx.createImageData(1000, 1000)
@@ -367,8 +368,12 @@ describe('images decoded for a call', () => {
       image.data[i] = i % 4 === 3 ? 255 : s & 255
     }
     ctx.putImageData(image, 0, 0)
-    const webp = await canvas.encode('webp', 50)
-    for (const name of names) fs.writeFileSync(path.join(outputDir, name), webp)
+    return canvas.encode('webp', 50)
+  }
+
+  async function writeNoise(names: string[]) {
+    noiseWebp ??= await encodeNoise()
+    for (const name of names) fs.writeFileSync(path.join(outputDir, name), noiseWebp)
   }
 
   /** Decoded bytes the cache still holds for `names`. */

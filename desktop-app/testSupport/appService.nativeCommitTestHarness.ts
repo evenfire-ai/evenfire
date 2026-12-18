@@ -70,7 +70,9 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
     process.env.PROFILE_UI_BASE_URL = options.profileUiBaseUrl
   }
   vi.resetModules()
+  const openExternal = vi.fn(async (_url: string) => undefined)
   vi.doMock('electron', () => ({
+    shell: { openExternal },
     app: {
       getPath: vi.fn((name: string) =>
         name === 'appData' ? path.dirname(userDataDir) : userDataDir
@@ -113,7 +115,7 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
     getSessionToken: vi.fn().mockResolvedValue(null),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   } as never
-  return { service, runtimeConfig, restA, restB, optionA, optionB }
+  return { service, runtimeConfig, restA, restB, optionA, optionB, userDataDir, openExternal }
 }
 
 export async function cleanupNativeCommitTestHarness(): Promise<void> {

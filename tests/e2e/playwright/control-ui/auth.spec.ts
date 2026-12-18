@@ -96,6 +96,7 @@ test.describe('Control UI — Auth', () => {
     })
 
     // Logout
+    await page.click(CUI_DASHBOARD.SETTINGS_MENU_BUTTON)
     await page.click(CUI_DASHBOARD.LOGOUT_BUTTON)
     await expect(page.locator(CUI_AUTH.PAGE_HEADING)).toBeVisible({
       timeout: 10_000,

@@ -115,6 +115,41 @@ describe('document reader Host memory admission and queue', () => {
     expect((await pending).ok).toBe(true)
   })
 
+  it('ignores a resident memory sample that completes during cancellation', async () => {
+    samplers(async () => null)
+    let resolveSample!: (sample: residentMemory.ResidentMemorySample) => void
+    const sample = new Promise<residentMemory.ResidentMemorySample>(resolve => {
+      resolveSample = resolve
+    })
+    const rss = vi.fn(() => sample)
+    vi.mocked(residentMemory.residentMemorySampler).mockReturnValueOnce(rss)
+    const info = vi.spyOn(logger, 'info')
+    const child = childFixture()
+    vi.mocked(child.kill).mockReturnValueOnce(true)
+    vi.mocked(spawn).mockReturnValueOnce(child)
+    const controller = new AbortController()
+    const reason = new Error('document read cancelled while sampling memory')
+    const cancelled = expect(runDocumentJob(job, controller.signal)).rejects.toBe(reason)
+
+    await vi.waitFor(() => {
+      expect(child.send).toHaveBeenCalledTimes(1)
+      expect(rss).toHaveBeenCalledExactlyOnceWith(child.pid)
+    })
+    controller.abort(reason)
+    // Resolve the read after cancellation and before the worker's exit event.
+    resolveSample({ rssBytes: 12 * MIB, vmDataBytes: 2 * MIB })
+    await new Promise<void>(resolve => setImmediate(resolve))
+
+    Object.assign(child, { signalCode: 'SIGKILL' })
+    child.emit('exit', null, 'SIGKILL')
+    await cancelled
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+    expect(info).toHaveBeenLastCalledWith(
+      expect.objectContaining({ outcome: 'aborted', maxSampledResidentBytes: 0 }),
+      'document reader job finished'
+    )
+  })
+
   it('keeps the reader slot after a failed kill until the child exit is observed', async () => {
     samplers(vi.fn(async () => null))
     const firstChild = childFixture()

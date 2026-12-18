@@ -15,7 +15,10 @@ COPY packages/llm-providers ./packages/llm-providers
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
 COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-contract
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
+COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
 # ../packages/llm-provider-attempt-contract)
@@ -32,6 +35,11 @@ RUN npm run build
 
 # Production image — Debian slim (glibc + apt available)
 FROM node:24.22.3-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+ARG EVENFIRE_SOURCE_REVISION
+ARG EVENFIRE_SERVICE_VERSION
+ENV EVENFIRE_SOURCE_REVISION=$EVENFIRE_SOURCE_REVISION
+ENV EVENFIRE_IMAGE_REVISION=$EVENFIRE_SOURCE_REVISION
+ENV EVENFIRE_SERVICE_VERSION=$EVENFIRE_SERVICE_VERSION
 
 WORKDIR /app
 
@@ -59,7 +67,10 @@ COPY packages/llm-providers ./packages/llm-providers
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
 COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-contract
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
+COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
 RUN npm ci --only=production

@@ -22,19 +22,6 @@ class FakeWorker extends EventEmitter implements WorkerLike {
 }
 
 describe('PersistQueue', () => {
-  it('resolves enqueueSync when worker replies ok', async () => {
-    const worker = new FakeWorker()
-    const q = new PersistQueue(worker, {
-      syncTimeoutMs: 200,
-      asyncTimeoutMs: 500,
-      stallTimeoutMs: 30_000,
-    })
-    const promise = q.enqueueSync({ kind: 'ping' })
-    const sent = worker.sent[0]
-    worker.emit('message', { id: sent.id, ok: true, result: 'pong' } satisfies WorkerReply)
-    await expect(promise).resolves.toBe('pong')
-  })
-
   it.each([
     ['ok', { ok: true, result: 'pong' }],
     ['error', { ok: false, error: { code: 'BOOM', message: 'kaboom' } }],
