@@ -7,7 +7,8 @@ import { config } from '../config.js'
  * `users.info` bot read of the verify route's thread participation
  * (`slackUserIsBot`, through `createSlackUserIsBotCache`).
  * `slackAuthTest` has six callers: the startup shared-workspace check, the
- * one-app-per-channel check of a channel save (`checkSlackAppPerChannel`), the
+ * one-app-per-channel check of a create or a credentials PUT that carries a
+ * bot token (`checkSlackAppPerChannel`), the
  * reader's verify-signature route (through `createSlackBotUserIdCache`), the
  * email lookup of the External channel sender resolve, the admin
  * `slack-email-permission` route, and the Slack link-session issuance, which

@@ -65,7 +65,8 @@ function sendForeignSecretRefError(res: Response, error: string): void {
 /**
  * Answers a save that the one-Slack-app-per-channel check refuses, before
  * anything is written. Returns false when the check lets the save go on.
- * Used by the create, the credentials PUT and the spec PUT.
+ * Used by the create and the credentials PUT, when the request carries
+ * `slack-bot-token`.
  */
 export function sendSlackAppCheckRefusal(
   res: Response,
