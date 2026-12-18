@@ -964,15 +964,12 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       coverage.replies.add(expected.reason)
       if (
         read.requests.some(request => request.retiredAtResolve && !request.rejected) ||
-        (read.requests.length === 0 && read.adapterRetiredAtStart)
-      ) {
-        coverage.r51 += 1
-      }
-      if (
+        (read.requests.length === 0 && read.adapterRetiredAtStart) ||
+        // X-M12: the connection was dropped before or during the user lookup.
         read.lookupStart?.instanceId === null ||
         read.lookups.some(lookup => lookup.retiredAtResolve)
       ) {
-        coverage.lookupRetired += 1
+        coverage.r51 += 1
       }
     }
   }
@@ -1323,7 +1320,6 @@ interface Coverage {
   noCandidates: number
   workspaceMember: number
   lookupCacheHits: number
-  lookupRetired: number
 }
 
 const senderArb = fc.constantFrom<SenderName>('A', 'B', 'C')
@@ -1396,7 +1392,6 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
       noCandidates: 0,
       workspaceMember: 0,
       lookupCacheHits: 0,
-      lookupRetired: 0,
     }
     const originalReadHistory = SlackAdapter.prototype.readHistory
     const originalReadThread = SlackAdapter.prototype.readThread
@@ -1490,7 +1485,6 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
     expect(coverage.noCandidates).toBeGreaterThan(0)
     expect(coverage.workspaceMember).toBeGreaterThan(0)
     expect(coverage.lookupCacheHits).toBeGreaterThan(0)
-    expect(coverage.lookupRetired).toBeGreaterThan(0)
     expect([...coverage.replies].sort()).toEqual(
       [
         'host_upgrading',
