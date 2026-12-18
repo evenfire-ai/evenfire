@@ -426,6 +426,54 @@ describe('slackContextRead', () => {
     expect(exactBytes).toBeLessThanOrEqual(1_100_000)
   })
 
+  // Oldest first: m1 (10,000), x (excluded), m2, m3, m4 (100,000 each). Newest
+  // first, m4 and m3 fit, m2 does not; m1 would fit after the stop but must not
+  // be kept: the kept window is contiguous. x sits between the stop and m1, so
+  // an excluded message neither resets the stop nor counts as omittedEarlier.
+  const stopWindow = () => ({
+    m1: msg(1, MEMBER_IDS[1], 's'.repeat(10_000)),
+    x: msg(2, NON_MEMBER_ID, 'n'),
+    m2: msg(3, MEMBER_IDS[1], 'L'.repeat(100_000)),
+    m3: msg(4, MEMBER_IDS[1], 'L'.repeat(100_000)),
+    m4: msg(5, MEMBER_IDS[1], 'L'.repeat(100_000)),
+  })
+
+  it.each([
+    {
+      scope: 'thread' as const,
+      readInput: () => input(),
+      sources: (): SlackContextReadSources => {
+        const { m1, x, m2, m3, m4 } = stopWindow()
+        return {
+          readThread: threadPages([
+            [{ ts: ROOT_TS, user: MEMBER_IDS[0], text: 'r' }, m1, x, m2, m3, m4],
+          ]),
+        }
+      },
+      keptTs: [ROOT_TS, ts(4), ts(5)],
+    },
+    {
+      scope: 'channel' as const,
+      readInput: () => input({ kind: 'channel', inboundThreadTs: null }),
+      sources: (): SlackContextReadSources => {
+        const { m1, x, m2, m3, m4 } = stopWindow()
+        return { readHistory: async () => [m4, m3, m2, x, m1] }
+      },
+      keptTs: [ts(4), ts(5)],
+    },
+  ])(
+    'character stop is contiguous ($scope, B-03): once a message does not fit, no older one is kept',
+    async ({ readInput, sources, keptTs }) => {
+      const { requests, contextSenders } = classifier()
+      const body = await readOk(readInput(), { ...sources(), contextSenders })
+
+      expect(requests).toHaveLength(1)
+      expect(body.messages.map(message => message.ts)).toEqual(keptTs)
+      expect(body.omittedEarlier).toBe(2)
+      expect(body.omittedOutside).toBe(1)
+    }
+  )
+
   it('classification (R20-R23): included texts kept, excluded texts dropped, a bad answer refuses the read', async () => {
     const thread = [
       { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
