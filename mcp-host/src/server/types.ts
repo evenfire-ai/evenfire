@@ -88,6 +88,14 @@ export type ChannelContextAuthor =
   | 'evenfire_notice'
   | 'external_bot'
 
+/** The closed list of notice kinds an Evenfire notice marker can carry. */
+export type ChannelContextNoticeKind =
+  | 'approval_requested'
+  | 'workflow_event'
+  | 'approval_decision'
+  | 'workflow_run_completed'
+  | 'plugin_notification'
+
 export interface ChannelContextMessage {
   ts: string
   author: ChannelContextAuthor
@@ -95,10 +103,9 @@ export interface ChannelContextMessage {
   text: string
   /**
    * The notice kind channel-reader read from an Evenfire notice marker; it
-   * sends it only with `author: 'evenfire_notice'`. The Host checks its type
-   * only and renders it on notice lines.
+   * sends it only with `author: 'evenfire_notice'`. Rendered on notice lines.
    */
-  noticeKind?: string
+  noticeKind?: ChannelContextNoticeKind
   /** The thread root, kept only when its sender is included. */
   root?: true
 }

@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { bpeTokenEstimate } from '../core/tokenizer/bpeEstimate'
+import {
+  CHANNEL_CONTEXT_LINE_BREAK,
+  isChannelContextNoticeKind,
+} from '../server/channelContextValidation'
 import type { ChannelContext, ChannelContextMessage } from '../server/types'
 
 /** Absolute cap on the tokens of the selected Slack lines. */
@@ -23,12 +27,31 @@ export function channelContextBudget(contextWindowTokens: number): number {
   return Math.min(CHANNEL_CONTEXT_MAX_TOKENS, Math.floor(0.25 * contextWindowTokens))
 }
 
+/**
+ * One message is one line. The text is a JSON string, so a newline inside it
+ * cannot start a forged line with another author label; JSON leaves U+0085,
+ * U+2028 and U+2029 raw, so they are escaped too. The other fields must
+ * never break a line: X7 refuses such bodies, and a value that reaches here
+ * anyway throws instead of being rendered.
+ */
 function renderLine(message: ChannelContextMessage): string {
+  for (const field of [message.ts, message.authorId, message.noticeKind ?? '']) {
+    if (CHANNEL_CONTEXT_LINE_BREAK.test(field)) {
+      throw new Error('Channel context field contains a line break')
+    }
+  }
+  if (message.noticeKind !== undefined && !isChannelContextNoticeKind(message.noticeKind)) {
+    throw new Error('Channel context noticeKind is not a known notice kind')
+  }
   const author =
     message.author === 'evenfire_notice' && message.noticeKind !== undefined
       ? `evenfire_notice (${message.noticeKind})`
       : message.author
-  return `[${message.ts}] ${author} ${message.authorId}: ${message.text}`
+  const text = JSON.stringify(message.text)
+    .replace(/\u0085/g, '\\u0085')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+  return `[${message.ts}] ${author} ${message.authorId}: ${text}`
 }
 
 /**

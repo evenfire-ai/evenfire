@@ -1,4 +1,4 @@
-import type { ChannelContext, ChannelContextAuthor } from './types'
+import type { ChannelContext, ChannelContextAuthor, ChannelContextNoticeKind } from './types'
 
 /** N_max (10,000 read messages) plus the thread root. */
 export const CHANNEL_CONTEXT_MAX_MESSAGES = 10_001
@@ -12,6 +12,21 @@ const AUTHORS: ReadonlySet<ChannelContextAuthor> = new Set<ChannelContextAuthor>
   'evenfire_notice',
   'external_bot',
 ])
+
+const NOTICE_KINDS: ReadonlySet<ChannelContextNoticeKind> = new Set<ChannelContextNoticeKind>([
+  'approval_requested',
+  'workflow_event',
+  'approval_decision',
+  'workflow_run_completed',
+  'plugin_notification',
+])
+
+/** Characters that end a line of the rendered block (X8 renders one line per message). */
+export const CHANNEL_CONTEXT_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
+
+export function isChannelContextNoticeKind(value: unknown): value is ChannelContextNoticeKind {
+  return NOTICE_KINDS.has(value as ChannelContextNoticeKind)
+}
 
 export type ChannelContextValidation =
   | { ok: true; value: ChannelContext }
@@ -70,11 +85,20 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
         reason: 'channelContext message ts, authorId and text must be strings',
       }
     }
+    if (
+      CHANNEL_CONTEXT_LINE_BREAK.test(entry.ts) ||
+      CHANNEL_CONTEXT_LINE_BREAK.test(entry.authorId)
+    ) {
+      return {
+        ok: false,
+        reason: 'channelContext message ts and authorId must not contain line breaks',
+      }
+    }
     if (!AUTHORS.has(entry.author as ChannelContextAuthor)) {
       return { ok: false, reason: 'channelContext message author is not a known author' }
     }
-    if (entry.noticeKind !== undefined && typeof entry.noticeKind !== 'string') {
-      return { ok: false, reason: 'channelContext message noticeKind must be a string' }
+    if (entry.noticeKind !== undefined && !isChannelContextNoticeKind(entry.noticeKind)) {
+      return { ok: false, reason: 'channelContext message noticeKind is not a known notice kind' }
     }
     if (entry.root !== undefined && entry.root !== true) {
       return { ok: false, reason: 'channelContext message root must be true when present' }
