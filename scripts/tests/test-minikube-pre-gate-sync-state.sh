@@ -192,8 +192,8 @@ session_catalog_targets="$(
   printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
   printf 'full-build=%s\n' "${INCREMENTAL_FULL_IMAGE_BUILD}"
 )"
-if [[ "$session_catalog_targets" == $'control-api|control-plane|control-api\nfull-build=false' ]]; then
-  pass "a session-catalog-contract change reshadows control-api without a full build"
+if [[ "$session_catalog_targets" == $'control-api|control-plane|control-api\nmcp-host|mcp-host|chatllm\nhost-context-controller|control-plane|host-context-controller\nfull-build=false' ]]; then
+  pass "a session-catalog-contract change reshadows control-api, mcp-host and host-context-controller without a full build"
 else
   fail "session-catalog-contract maps to the wrong consumers: ${session_catalog_targets:-<none>}"
 fi
@@ -410,8 +410,9 @@ else
 fi
 rm -rf "${links_input_dir}"
 
-# control-api ships packages/session-catalog-contract in its image, so an edit
-# to the package alone is a deployed-input change too.
+# control-api, mcp-host and host-context-controller ship
+# packages/session-catalog-contract in their images, so an edit to the package
+# alone is a deployed-input change too.
 catalog_input_dir="$(mktemp -d)"
 mkdir -p "${catalog_input_dir}/control-api/src" "${catalog_input_dir}/packages/session-catalog-contract"
 printf 'export const imageInput = 1\n' >"${catalog_input_dir}/control-api/src/index.ts"

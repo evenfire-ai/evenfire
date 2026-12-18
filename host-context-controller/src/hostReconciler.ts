@@ -61,6 +61,7 @@ import {
   buildMcpHostRuntimeTokenSecret,
   mcpHostRuntimeTokenSecretName,
 } from './secretFactory'
+import type { SessionCatalogRebuildObserver } from './sessionCatalogRebuildRegistrar'
 import {
   buildWorkspaceLayoutMergeContainer,
   decodeJwtExpMs,
@@ -691,6 +692,12 @@ export class HostFleetReconcileError extends AggregateError {
 }
 
 type HostReconcilerDeps = {
+  /**
+   * Registers and follows session catalog rebuilds requested on the Host
+   * annotation, off the reconcile chain. Optional: k8sClient wires it only when
+   * CONTROL_API_BASE_URL is set; without it no rebuild is registered.
+   */
+  sessionCatalogRebuildObserver?: SessionCatalogRebuildObserver
   appsApi?: k8s.AppsV1Api
   coreApi?: k8s.CoreV1Api
   networkingApi?: k8s.NetworkingV1Api
@@ -829,6 +836,7 @@ export class HostReconciler {
   ) => CommunicationChannelCRD[]
   private readonly infrastructureTelemetryReporter?: InfrastructureTelemetryReporter
   private readonly administrativeOutcomeReporter?: AdministrativeOutcomeReporter
+  private readonly sessionCatalogRebuildObserver?: SessionCatalogRebuildObserver
   private readonly gfsTokenLifecycleEvidence = new Map<string, GfsTokenLifecycleOutcome>()
   // Whether the CC cache initial-list has completed. Defaults to false: until
   // McpServerWatcher wires it, HostReconciler creates or updates no reader RBAC
@@ -908,6 +916,7 @@ export class HostReconciler {
       deps?.findCommunicationChannelsByCredentialsSecretName ?? (() => [])
     this.infrastructureTelemetryReporter = deps?.infrastructureTelemetryReporter
     this.administrativeOutcomeReporter = deps?.administrativeOutcomeReporter
+    this.sessionCatalogRebuildObserver = deps?.sessionCatalogRebuildObserver
     if (deps?.isCommunicationChannelCacheSynced) {
       this.ccCacheSyncedFn = deps.isCommunicationChannelCacheSynced
     }
@@ -3039,6 +3048,7 @@ export class HostReconciler {
 
   private clearStatus(name: string): void {
     this.statusMap.delete(name)
+    this.sessionCatalogRebuildObserver?.forget(name)
     this.reconcileGenerations.delete(name)
     this.statusGenerations.delete(name)
     this.lifecycle.clearHost(name)
@@ -6085,7 +6095,13 @@ export class HostReconciler {
     // funnels through this same method, so a watch event dropped on disconnect
     // is recovered here.
     const forceFreshForWake = (await this.lifecycle.handleWakeFastPath(host)) === true
+    // Revalidated first: a Host replaced during the wake (same name, new uid)
+    // must not have the old object's request annotation registered for it.
     revalidateHostMutationBoundary()
+    // Session catalog rebuild registration runs off this chain (no await): a
+    // control-api slowed by a fleet-wide rebuild must not hold back the next
+    // wake of this Host.
+    this.sessionCatalogRebuildObserver?.observe(host)
     await this.refreshCodexSnapshot()
     revalidateHostMutationBoundary()
 
