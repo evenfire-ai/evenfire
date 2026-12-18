@@ -1385,6 +1385,29 @@ function isWorkflowResultSource(value: unknown): value is ProviderWorkflowResult
   )
 }
 
+/** A Teams channel conversation id: the channel id, then one `;messageid=<root>` suffix. */
+const TEAMS_CONVERSATION_MESSAGE_SUFFIX_RE = /^;messageid=[^;?&]+$/i
+/** A `messageid=` parameter anywhere in an id: such an identity already names a thread. */
+const TEAMS_MESSAGE_ID_PARAM_RE = /[;?&]messageid=/i
+
+/**
+ * True when the source conversation is the one the identity was resolved for.
+ * Slack, Telegram and Teams chats use one id for both. A Teams channel identity
+ * names the channel, and its source names a thread of that channel.
+ */
+function sourceIsIdentityConversation(
+  identity: ProviderWorkflowResultRequest['providerIdentity'],
+  source: ProviderWorkflowResultRequest['source']
+): boolean {
+  if (identity.providerChannelId === source.channelId) return true
+  if (identity.medium !== 'teams') return false
+  if (TEAMS_MESSAGE_ID_PARAM_RE.test(identity.providerChannelId)) return false
+  if (!source.channelId.startsWith(identity.providerChannelId)) return false
+  return TEAMS_CONVERSATION_MESSAGE_SUFFIX_RE.test(
+    source.channelId.slice(identity.providerChannelId.length)
+  )
+}
+
 export async function handleProviderWorkflowResultRequestRoute(
   req: Request,
   res: Response,
@@ -1430,7 +1453,7 @@ export async function handleProviderWorkflowResultRequestRoute(
     }
     if (
       parsed.providerIdentity.medium !== parsed.source.channelType ||
-      parsed.providerIdentity.providerChannelId !== parsed.source.channelId ||
+      !sourceIsIdentityConversation(parsed.providerIdentity, parsed.source) ||
       parsed.providerIdentity.providerUserId !== parsed.source.sender
     ) {
       json(res, 403, { success: false, error: 'Provider identity/source mismatch' })
