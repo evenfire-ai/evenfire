@@ -3,9 +3,11 @@ import { config } from '../config.js'
 
 /**
  * Slack's `auth.test` client: the bot identity (workspace, bot user and
- * granted scopes) of a Slack bot token, the `users.info` email lookup, and the
+ * granted scopes) of a Slack bot token, the `users.info` email lookup, the
  * `users.info` bot read of the verify route's thread participation
- * (`slackUserIsBot`, through `createSlackUserIsBotCache`).
+ * (`slackUserIsBot`, through `createSlackUserIsBotCache`), and the `users.info`
+ * bot verdict of the `readableExternalBots` save check (`slackUserBotVerdict`,
+ * called by `checkSlackReadableExternalBots`).
  * `slackAuthTest` has seven callers: the startup shared-workspace check, the
  * one-app-per-channel check of a channel save (`checkSlackAppPerChannel`), the
  * reader's verify-signature route (through `createSlackBotUserIdCache`), the
@@ -169,6 +171,33 @@ export async function slackUsersInfoEmail(
     isBot: user?.is_bot === true,
     isDeactivated: user?.deleted === true,
   }
+}
+
+export type SlackUserBotVerdictResult =
+  | { ok: true; verdict: 'bot' | 'not_bot' | 'not_found' }
+  | { ok: false; providerError: string }
+
+/**
+ * Whether a Slack user is a bot user the token's app can see, for the save
+ * check of `spec.slackSettings.readableExternalBots`: one `users.info` call
+ * (through `slackUsersInfoEmail`, at the default 3000 ms). `user_not_found`
+ * and `user_not_visible` are Slack's verdict on the user (`not_found`); every
+ * other failure is returned as `callSlack` returns it, and a network failure
+ * other than the timeout is thrown. `slackUserIsBot` is not used: its 1000 ms
+ * limit is the verify window's.
+ */
+export async function slackUserBotVerdict(
+  botToken: string,
+  userId: string
+): Promise<SlackUserBotVerdictResult> {
+  const answer = await slackUsersInfoEmail(botToken, userId)
+  if (!answer.ok) {
+    if (answer.providerError === 'user_not_found' || answer.providerError === 'user_not_visible') {
+      return { ok: true, verdict: 'not_found' }
+    }
+    return answer
+  }
+  return { ok: true, verdict: answer.isBot ? 'bot' : 'not_bot' }
 }
 
 export const SLACK_BOT_USER_ID_TTL_MS = 10 * 60_000
