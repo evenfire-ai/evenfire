@@ -662,8 +662,8 @@ model along with the message, as context only.
   mention reads the newest messages of the channel (`conversations.history`). A
   1:1 DM is never read: only the message itself reaches the agent. A read covers
   at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
-  `channel-reader` (default 1000, at most 1000; any other value stops the
-  service at startup). The mention itself is not counted. A thread read covers
+  `channel-reader` (default and maximum 1000; a value that is not a whole
+  number from 1 to 1000 stops the service at startup). The mention itself is not counted. A thread read covers
   at most 10,000 replies (10 pages of 1000); a longer thread is not read (see
   `thread_too_long` below). Of the messages kept,
   the newest are passed up to 256,000 characters in all; the older ones are
@@ -693,13 +693,13 @@ model along with the message, as context only.
   as `workspace_member` when it is an unlinked full member. The channel's
   `spec.access` decides who can mention the app; it does not limit whose
   messages the read includes. Being included gives no right to instruct the
-  app: a mention is answered only when its sender is linked to an Evenfire user
-  who may use this channel, as before.
+  app: a mention reaches the agent only when its sender is linked to an
+  Evenfire user who may use this channel, as before.
 
   Every other message is left out, and its text is never passed: a post from a
-  guest, from a user of another workspace or organization, from a deactivated
-  account or from a user Slack does not show to the app, a post from a bot that
-  is not listed, a post with no user ID (an incoming webhook), and a post from a
+  sender who is not linked and is a guest, a user of another workspace or
+  organization, a deactivated account or a user Slack does not show to the
+  app, a post from a bot that is not listed, a post with no user ID (an incoming webhook), and a post from a
   listed ID that Slack does not mark as a bot post. The model sees one line that
   counts them:
   `(<n> messages from senders who are not full workspace members or listed bots omitted)`.
