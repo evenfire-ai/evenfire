@@ -2,7 +2,7 @@ import type { DbClient } from '../db.js'
 import { rootLogger } from '../observability/logger.js'
 
 export const WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION =
-  '0168_workflow_approval_medium_directory_user_id'
+  '0169_workflow_approval_medium_directory_user_id'
 
 type DirectoryUserIdCounts = {
   disabledTeamsAccounts: number

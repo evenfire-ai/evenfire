@@ -78,7 +78,7 @@ describe('db.initDb', () => {
     // 0165_external_channel_remembered_senders,
     // 0166_workflow_approval_link_code_unique,
     // 0167_communication_channel_thread_participation and
-    // 0168_workflow_approval_medium_directory_user_id use one each.
+    // 0169_workflow_approval_medium_directory_user_id use one each.
     const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
     expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 30)
     expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(

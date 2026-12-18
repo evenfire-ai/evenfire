@@ -172,7 +172,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
     })
   })
 
-  it('R124: the previous image approval-medium account writes run on the 0168 schema', async () => {
+  it('R124: the previous image approval-medium account writes run on the 0169 schema', async () => {
     const userId = randomUUID()
     await databasePool.query(
       `INSERT INTO users(id, email, name) VALUES ($1, $2, 'previous image account writer')`,
