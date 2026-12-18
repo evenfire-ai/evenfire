@@ -599,6 +599,20 @@ export type WorkflowApprovalNotificationTerminalHandler = (
   action: 'ack' | 'fail',
   input: WorkflowApprovalNotificationTerminal
 ) => Promise<{ ok: boolean; error?: string }>
+/** Body of the Slack context sender classification, forwarded to control-api unchanged. */
+export interface SlackContextSendersRequest {
+  providerTarget: Record<string, unknown>
+  providerWorkspaceId: string
+  senderIds: string[]
+}
+/** control-api's status and body, relayed to channel-reader. */
+export interface SlackContextSendersResult {
+  status: number
+  body: unknown
+}
+export type SlackContextSendersHandler = (
+  input: SlackContextSendersRequest
+) => Promise<SlackContextSendersResult>
 export type TelegramWorkflowApprovalVerificationHandler = (
   input: TelegramWorkflowApprovalVerification
 ) => Promise<{ ok: true; accountId: string } | { ok: false; error: string }>
