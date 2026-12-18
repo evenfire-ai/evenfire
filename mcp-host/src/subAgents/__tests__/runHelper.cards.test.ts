@@ -5,7 +5,7 @@
  * before the promise resolves). The re-check cases use the real approval
  * controller and live mode inputs; the queue case uses the real broker.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { register } from 'prom-client'
 import {
   HelperApprovalBroker,
@@ -39,7 +39,7 @@ import {
 } from '../../core/types'
 import { logger } from '../../logger'
 import type { HelperSlot } from '../capacity'
-import type { HelperClock } from '../helperClock'
+import { type HelperClock, createHelperClock } from '../helperClock'
 import { deniedEntry } from '../helperOutcome'
 import {
   HELPER_CARD_DENIED_TEXT,
@@ -50,6 +50,7 @@ import {
   connectRequiredResultText,
   unavailableToolResultText,
 } from '../limits'
+import { helperRunningSeconds } from '../metrics'
 import { type HelperCardPort, type HelperRunInput, runHelper } from '../runHelper'
 import { SpawnDenials, withSpawnDenials } from '../spawnDenials'
 
@@ -110,6 +111,8 @@ interface PortOptions {
   spawnDenials?: SpawnDenials
   persist?: () => Promise<void>
   resolveSpillover?: HelperCardPort['resolveSpillover']
+  /** A clock to use in place of the recording one. */
+  clock?: HelperClock
 }
 
 /** A card port whose slot and clock record each call in `log`, in order. */
@@ -140,11 +143,12 @@ function stubPort(script: CardScript, options: PortOptions = {}) {
       held = false
     },
   }
-  const clock: HelperClock = {
+  const clock: HelperClock = options.clock ?? {
     signal: new AbortController().signal,
     pause: () => log.push('pause'),
     resume: () => log.push('resume'),
     dispose: () => {},
+    runningMs: () => 0,
   }
   const settle: Settle = (req, outcome) => {
     saves.push(req.onSettled(outcome))
@@ -1137,5 +1141,58 @@ describe('runHelper with cards: metrics', () => {
     await runHelper(input(stubPort(atFront(decision)).port), loop)
 
     expect(await metricValue(CARDS, { outcome, mode: 'manual' })).toBe(before + 1)
+  })
+
+  describe('running time', () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('the running-seconds sample leaves out the card wait; helper_finished.duration_ms keeps it', async () => {
+      // Only Date is fake: the clock's limit timer is real and never fires here.
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(1_000_000)
+      const advance = (ms: number) => vi.setSystemTime(Date.now() + ms)
+      const info = vi.spyOn(logger, 'info')
+      const observe = vi.spyOn(helperRunningSeconds, 'observe')
+      const { loop, spy } = makeLoop({
+        carded: { [GITHUB]: {} },
+        results: [toolCalls(call('c0', 'file_read')), toolCalls(call('c1', GITHUB)), text('done')],
+      })
+      spy('file_read').mockImplementationOnce(async () => {
+        advance(1_000)
+        return { content: 'read', duration_ms: 1_000, is_error: false }
+      })
+      spy(GITHUB).mockImplementationOnce(async () => {
+        advance(2_000)
+        return { content: 'issues', duration_ms: 2_000, is_error: false }
+      })
+      const clock = createHelperClock(300_000)
+      // The person takes ten minutes to decide, with the helper's clock paused.
+      const stub = stubPort(
+        atFront(() => {
+          advance(600_000)
+          return allow
+        }),
+        { clock }
+      )
+
+      try {
+        const r = await runHelper(input(stub.port, { helperKey: 'h-time' }), loop)
+
+        expect(r.status).toBe('completed')
+        expect(spy(GITHUB)).toHaveBeenCalledTimes(1)
+        expect(clock.runningMs()).toBe(3_000)
+        expect(observe).toHaveBeenCalledExactlyOnceWith(3)
+        const finished = info.mock.calls
+          .map(c => c[0] as Record<string, unknown>)
+          .filter(o => typeof o === 'object' && o.event === 'helper_finished')
+        expect(finished).toEqual([
+          expect.objectContaining({ helper_key: 'h-time', duration_ms: 603_000 }),
+        ])
+      } finally {
+        clock.dispose()
+      }
+    })
   })
 })

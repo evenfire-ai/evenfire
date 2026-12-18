@@ -96,7 +96,10 @@ export interface HelperCardPort {
   resolveSpillover(m: { content: string; spillover_ref?: string }): Promise<string>
   /** The helper's running slot: given back while the helper waits on a card. */
   slot: HelperSlot
-  /** The helper's running-time clock: paused while it waits on a card or for a slot. */
+  /**
+   * The helper's running-time clock: paused while it waits on a card or for a
+   * slot. Its running time is the helper's `helper_running_seconds` sample.
+   */
   clock: HelperClock
   /** What the helper is doing, for the progress lines and the parent's clock. */
   waiting(state: 'card' | 'queued' | 'slot' | 'running', displayName?: string): void
@@ -297,9 +300,13 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
         : errorOutcome(input, err, labelLength)
   }
 
+  // `duration_ms` is wall time. The histogram is running time: a card and the
+  // slot wait after it are paused on the helper's clock, so they are not in
+  // it. Without cards the clock never pauses, and wall time is running time.
   const durationMs = Date.now() - startedAt
+  const runningMs = input.cards ? input.cards.clock.runningMs() : durationMs
   helpersTotal.inc({ status: outcome.status })
-  helperRunningSeconds.observe(durationMs / 1000)
+  helperRunningSeconds.observe(runningMs / 1000)
   logger.info(
     {
       event: 'helper_finished',
