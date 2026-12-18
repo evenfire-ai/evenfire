@@ -81,9 +81,9 @@ describe('db.initDb', () => {
     // 0169_workflow_approval_link_code_limits and
     // 0170_workflow_approval_medium_directory_user_id use one each.
     const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
-    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 31)
+    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 32)
     expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(
-      2 + PR1_MIGRATION_VERSIONS.length + 31
+      2 + PR1_MIGRATION_VERSIONS.length + 32
     )
     expect(sqls.filter(sql => /^ALTER TABLE \w+ VALIDATE CONSTRAINT \w+$/.test(sql))).toHaveLength(
       8
