@@ -9,6 +9,7 @@ import {
 } from '../../middleware/rateLimitMiddleware.js'
 import {
   createCommunicationChannelOwnerCache,
+  isCommunicationChannelRefWellFormed,
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
@@ -199,8 +200,6 @@ function statusForProviderEventError(error: string): number {
       return 404
     case 'challenge_expired':
     case 'challenge_consumed':
-    case 'too_many_attempts':
-    case 'ambiguous_code':
     case 'telegram_target_not_ready':
     case 'telegram_identity_already_verified':
       return 409
@@ -469,10 +468,8 @@ function canAccessApprovalBinding(
 /** How long the Slack and Teams delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
 const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
-/** Code confirm attempts one sender may make in one channel per limiter window. */
+/** Link-session code confirm attempts one sender may make in one channel through one caller per limiter window. */
 const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
-/** Telegram code confirm attempts one sender may make through one Host per limiter window. */
-const TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW = 5
 
 function classifyMcpHostCaller(
   callerKey: string
@@ -509,8 +506,8 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceCodeConfirmHost = (req: Request, res: Response, callerKey: string) =>
     enforceCodeConfirmHostRateLimit(req, res, `code-confirm-host:${callerKey}`)
-  // Code confirm attempts, counted per sender in a channel in PostgreSQL only:
-  // a request that cannot be counted is refused.
+  // Link-session code confirm attempts, counted per sender in a channel through
+  // one caller in PostgreSQL only: a request that cannot be counted is refused.
   const enforceLinkSessionConfirmAttempts = createRateLimitEnforcer({
     bucketType: 'mcp_host_workflow_approval_link_session_confirm',
     maxPerMinute: LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW,
@@ -523,7 +520,7 @@ export function createUserApprovalRequestsRoutes(
   // in PostgreSQL only: a request that cannot be counted is refused.
   const enforceTelegramCodeConfirmAttempts = createRateLimitEnforcer({
     bucketType: 'mcp_host_workflow_approval_telegram_code_confirm',
-    maxPerMinute: TELEGRAM_CODE_CONFIRM_ATTEMPTS_PER_WINDOW,
+    maxPerMinute: config.approvalRlTelegramCodeConfirmSenderPerMin,
     onBackendUnavailable: 'closed',
     onLimited: (_req, res, retryAfterSeconds) => {
       res.status(429).json({ error: 'telegram_code_confirm_rate_limited', retryAfterSeconds })
@@ -1215,7 +1212,7 @@ export function createUserApprovalRequestsRoutes(
           const caller = requireMcpHostControlWorkflowCaller(req, res)
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
-          if (!(await enforceCodeConfirmHost(req, res, getMcpHostCallerKey(caller.claims)))) return
+          const callerKey = getMcpHostCallerKey(caller.claims)
 
           const body = requestBodyRecord(req.body)
           const medium = String(body.medium || '')
@@ -1242,13 +1239,50 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: nullableString(body.providerChannelId),
             communicationChannelRef: nullableString(body.communicationChannelRef),
           }
-          const parsed = parseLinkSessionConfirmRequest({ nonce, identity: identityInput })
+          let parseOutcome:
+            | { threw: false; parsed: ReturnType<typeof parseLinkSessionConfirmRequest> }
+            | { threw: true; error: unknown }
+          try {
+            parseOutcome = {
+              threw: false,
+              parsed: parseLinkSessionConfirmRequest({ nonce, identity: identityInput }),
+            }
+          } catch (err) {
+            parseOutcome = { threw: true, error: err }
+          }
+
+          // Only a well-formed body counts its sender, before the Host limit is checked.
+          if (
+            !parseOutcome.threw &&
+            parseOutcome.parsed.ok &&
+            isCommunicationChannelRefWellFormed(
+              parseOutcome.parsed.request.identity.communicationChannelRef
+            )
+          ) {
+            if (
+              !(await enforceLinkSessionConfirmAttempts(
+                req,
+                res,
+                linkSessionConfirmSenderKey(callerKey, parseOutcome.parsed.request.identity)
+              ))
+            ) {
+              return
+            }
+          }
+
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
+
+          if (parseOutcome.threw) throw parseOutcome.error
+          const parsed = parseOutcome.parsed
           if (!parsed.ok) {
             return res
               .status(parsed.error === 'teams_directory_id_missing' ? 409 : 400)
               .json({ ok: false, error: parsed.error })
           }
           const communicationChannelRef = parsed.request.identity.communicationChannelRef
+          if (!isCommunicationChannelRefWellFormed(communicationChannelRef)) {
+            return res.status(400).json({ ok: false, error: 'invalid_communication_channel_ref' })
+          }
 
           // A code is confirmed only through the Host that owns its channel.
           const owner = await readCommunicationChannelOwner({ gateway, communicationChannelRef })
@@ -1263,15 +1297,6 @@ export function createUserApprovalRequestsRoutes(
           }
           // The reader accepted the ref as exactly `namespace/name`.
           const [refNamespace, refName] = communicationChannelRef.split('/') as [string, string]
-          if (
-            !(await enforceLinkSessionConfirmAttempts(
-              req,
-              res,
-              linkSessionConfirmSenderKey(parsed.request.identity)
-            ))
-          ) {
-            return
-          }
 
           let validatedSlackTarget: Awaited<
             ReturnType<typeof resolveSlackCommunicationChannelTarget>
@@ -1447,7 +1472,6 @@ export function createUserApprovalRequestsRoutes(
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
           const callerKey = getMcpHostCallerKey(caller.claims)
-          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
 
           const body = requestBodyRecord(req.body)
           const code = String(body.code || '').trim()
@@ -1456,9 +1480,7 @@ export function createUserApprovalRequestsRoutes(
           const providerChannelType = String(body.providerChannelType || '').trim()
           const providerChannelTitle = nullableString(body.providerChannelTitle)
           const providerChannelHandle = nullableString(body.providerChannelHandle)
-          if (!/^\d{6}$/.test(code)) {
-            return res.status(400).json({ error: 'invalid_code' })
-          }
+          const codeValid = /^\d{6}$/.test(code)
           const identity = normalizeTelegramIdentity({
             providerUserId,
             providerChannelId,
@@ -1466,16 +1488,23 @@ export function createUserApprovalRequestsRoutes(
             providerChannelTitle,
             providerChannelHandle,
           })
-          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
-          if (
-            !(await enforceTelegramCodeConfirmAttempts(
-              req,
-              res,
-              telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
-            ))
-          ) {
-            return
+
+          // Only a well-formed body counts its sender, before the Host limit is checked.
+          if (codeValid && identity) {
+            if (
+              !(await enforceTelegramCodeConfirmAttempts(
+                req,
+                res,
+                telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
+              ))
+            ) {
+              return
+            }
           }
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
+
+          if (!codeValid) return res.status(400).json({ error: 'invalid_code' })
+          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
           const result = await confirmTelegramProviderEventChallenge({
             gateway,
             callerHostRefs: caller.claims.hostRefs,
