@@ -557,18 +557,22 @@ The switch is read live: turning it off stops new spawns without a restart.
 With `spec.subAgents.helperApprovalCards` set to `true`, a helper call that
 needs the person's approval on a Desktop turn shows a card in the parent chat
 instead of being handed back. The setting is read once, when the spawn starts.
+A connector sign-in, and a call to a tool the helper does not have, are still
+handed back to the parent.
 
 - One card is visible at a time for each parent turn. The other calls wait in
   order. The card's name is `Helper <label>: <tool>`, with ` (N more waiting)`
   added while other cards wait.
 - A card expires 10 minutes after it becomes visible. This time is fixed and
   is not the Host's approval timeout.
-- The card shows the same reason and input preview as the parent's own card. It
-  has no "always approve" choice, and a helper's decision never stores a grant.
+- The card shows the same reason as the parent's own card, and the same input
+  preview where the parent's card has one (for shell calls). It has no "always
+  approve" choice, and a helper's decision never stores a grant.
 - If the person denies the call, or the card expires, the call does not run. The
-  helper is told so, and a later identical call in the same spawn is refused
-  without a card. The spawn result lists each such call in `denied`, with the
-  reason `denied` or `approval_timeout`.
+  helper is told so, and a later call to the same tool in the same spawn (for
+  `shell_exec`, the same command) is refused without a card. The spawn result
+  lists each such call in `denied`, with the reason `denied` or
+  `approval_timeout`.
 - On every other surface (a channel such as Telegram, Slack or Teams, or a
   Desktop turn with the setting off), the behaviour described above applies:
   the call is handed back to the agent in `needs_approval`.
