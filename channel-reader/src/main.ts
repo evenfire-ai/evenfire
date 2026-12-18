@@ -3028,6 +3028,7 @@ export class ChannelReader {
                 readThread: adapter?.readThread?.bind(adapter),
                 readHistory: adapter?.readHistory?.bind(adapter),
                 contextSenders: this.rpcClient.contextSenders?.bind(this.rpcClient),
+                userAccounts: adapter?.readUserAccounts?.bind(adapter),
               }
             )
             if (!read.ok) {

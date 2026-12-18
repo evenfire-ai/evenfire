@@ -2,14 +2,16 @@
  * Slack context read (PR11 X1): what one mention reads from its own thread or
  * channel before the message is handed to mcp-host, and the body it sends.
  *
- * This module does no I/O of its own. The Slack pages come from the adapter
- * (`SlackAdapter.readThread` / `readHistory`) and the sender classification
- * from mcp-host (`RPCClient.contextSenders`), both passed in by the caller.
+ * This module does no I/O of its own. The Slack pages and the `users.info`
+ * account flags come from the adapter (`SlackAdapter.readThread` /
+ * `readHistory` / `readUserAccounts`) and the sender classification from
+ * mcp-host (`RPCClient.contextSenders`), all passed in by the caller.
  *
- * Only the text of an included sender (a linked member, this bot, another
- * Evenfire bot, an allowlisted external bot) enters the body. Every other
- * message is counted in `omittedOutside` and its text dropped here, so it never
- * reaches the Host.
+ * Only the text of an included sender (a linked member, a full member of the
+ * receiving workspace who is not linked, this bot, another Evenfire bot, an
+ * allowlisted external bot on a post that carries `bot_id`) enters the body.
+ * Every other message is counted in `omittedOutside` and its text dropped
+ * here, so it never reaches the Host.
  */
 import { slackErrorCode } from './channels/slackDelivery'
 import type { ProviderTargetIdentity } from './types'
@@ -67,8 +69,13 @@ export type SlackNoticeKind = (typeof SLACK_NOTICE_KINDS)[number]
 /** The `block_id` prefix Evenfire notices carry (D1). */
 export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
 
+/**
+ * `member` is a sender linked to an active Evenfire user; `workspace_member` a
+ * full member of the receiving Slack workspace who is not linked.
+ */
 export type SlackContextAuthor =
   | 'member'
+  | 'workspace_member'
   | 'this_bot'
   | 'evenfire_bot'
   | 'evenfire_notice'
@@ -331,21 +338,70 @@ export function parseSlackContextSendersAnswer(
   return { members, thisBot, evenfireBots, readableExternalBots }
 }
 
+/** What `users.info` says about one sender: only the fields the read uses. */
+export interface SlackContextUserAccount {
+  /** `user.team_id`, or null when Slack sent none. */
+  teamId: string | null
+  isBot: boolean
+  /** `is_restricted` or `is_ultra_restricted`. */
+  isGuest: boolean
+  isDeleted: boolean
+}
+
+/**
+ * A full member of `workspaceId`: that team, not a guest, not a bot, not
+ * deleted. `null` (Slack does not show the user) is not one. The same rule
+ * control-api applies when it links a Slack account by email.
+ */
+export function isFullWorkspaceMember(
+  account: SlackContextUserAccount | null,
+  workspaceId: string
+): boolean {
+  return (
+    account !== null &&
+    account.teamId === workspaceId &&
+    !account.isGuest &&
+    !account.isBot &&
+    !account.isDeleted
+  )
+}
+
+/**
+ * The distinct senders of the window and its root that the classification
+ * answer left unclassified: in none of `members`, `thisBot`, `evenfireBots`,
+ * `readableExternalBots`. These, and only these, are looked up with
+ * `users.info`. Order: first appearance.
+ */
+export function slackContextUnresolvedSenders(
+  window: SlackContextWindow,
+  answer: SlackContextSendersAnswer
+): string[] {
+  const classified = new Set([
+    ...answer.members,
+    ...answer.evenfireBots,
+    ...answer.readableExternalBots,
+    ...(answer.thisBot === null ? [] : [answer.thisBot]),
+  ])
+  return slackContextCandidates(window).filter(id => !classified.has(id))
+}
+
 type IncludedAuthor = Exclude<SlackContextAuthor, 'evenfire_notice'>
 
 function classifier(
-  answer: SlackContextSendersAnswer | null
-): (sender: string | null) => IncludedAuthor | null {
+  answer: SlackContextSendersAnswer | null,
+  workspaceMembers: ReadonlySet<string>
+): (message: SlackContextRawMessage, sender: string | null) => IncludedAuthor | null {
   if (!answer) return () => null
   const members = new Set(answer.members)
   const evenfireBots = new Set(answer.evenfireBots)
   const external = new Set(answer.readableExternalBots)
-  return sender => {
+  return (_message, sender) => {
     if (!sender) return null
     if (members.has(sender)) return 'member'
     if (answer.thisBot === sender) return 'this_bot'
     if (evenfireBots.has(sender)) return 'evenfire_bot'
     if (external.has(sender)) return 'external_bot'
+    if (workspaceMembers.has(sender)) return 'workspace_member'
     return null
   }
 }
@@ -390,13 +446,16 @@ function bodyMessage(
  * text stays within SLACK_CONTEXT_MAX_TEXT_CHARS. The first included message
  * that does not fit and every older included message go to `omittedEarlier`.
  * With `answer` null (no candidate) every message is excluded.
+ * `workspaceMembers` holds the unclassified senders `users.info` showed to be
+ * full members of the receiving workspace (`workspace_member`).
  */
 export function buildSlackChannelContext(
   scope: 'thread' | 'channel',
   window: SlackContextWindow,
-  answer: SlackContextSendersAnswer | null
+  answer: SlackContextSendersAnswer | null,
+  workspaceMembers: ReadonlySet<string>
 ): SlackChannelContextV1 {
-  const classify = classifier(answer)
+  const classify = classifier(answer, workspaceMembers)
   let omittedOutside = 0
   let omittedEarlier = window.omittedEarlier
   let keptChars = 0
@@ -404,7 +463,7 @@ export function buildSlackChannelContext(
 
   if (window.root) {
     const sender = senderOf(window.root)
-    const author = classify(sender)
+    const author = classify(window.root, sender)
     if (author && sender) {
       rootEntry = bodyMessage(window.root, author, sender, true)
       keptChars += rootEntry.text.length
@@ -418,7 +477,7 @@ export function buildSlackChannelContext(
   for (let index = window.messages.length - 1; index >= 0; index -= 1) {
     const message = window.messages[index]
     const sender = senderOf(message)
-    const author = classify(sender)
+    const author = classify(message, sender)
     if (!author || !sender) {
       omittedOutside += 1
       continue
@@ -473,6 +532,14 @@ export interface SlackContextReadSources {
   readHistory?: (channelId: string, maxMessages: number) => Promise<SlackContextRawMessage[]>
   /** The sender classification call through mcp-host. */
   contextSenders?: (request: SlackContextSendersRequest) => Promise<SlackContextSendersResult>
+  /**
+   * `users.info` for the senders the classification left unclassified: one
+   * key per id asked, `null` when Slack does not show the user. Rejects when a
+   * lookup fails.
+   */
+  userAccounts?: (
+    userIds: readonly string[]
+  ) => Promise<ReadonlyMap<string, SlackContextUserAccount | null>>
 }
 
 export type SlackContextReadResult =
@@ -506,7 +573,8 @@ async function readWindow(
 
 /**
  * One read for one mention hand-off: the Slack pages, the window, at most one
- * classification call (none when the read has no candidate), the
+ * classification call (none when the read has no candidate) and one user
+ * lookup for the senders it left unclassified (none when it left none), the
  * classification, the character stop and the body. It stores nothing. A
  * failure of any step fails the whole read: no partial body.
  */
@@ -518,6 +586,7 @@ export async function readSlackContext(
     const window = await readWindow(input, sources)
     const senderIds = slackContextCandidates(window)
     let answer: SlackContextSendersAnswer | null = null
+    let workspaceMembers = new Set<string>()
     if (senderIds.length > SLACK_CONTEXT_MAX_SENDER_IDS) {
       throw new SlackContextReadError(
         'sender_check_unavailable',
@@ -541,8 +610,25 @@ export async function readSlackContext(
         return { ok: false, reason: classified.reason, error: classified.error, detail: null }
       }
       answer = parseSlackContextSendersAnswer(classified.answer, senderIds)
+      const unresolved = slackContextUnresolvedSenders(window, answer)
+      if (unresolved.length > 0) {
+        if (!sources.userAccounts) {
+          throw new SlackContextReadError('slack_unavailable', 'the adapter cannot look up users')
+        }
+        // A rejection propagates to the catch below, which names its reason.
+        const accounts = await sources.userAccounts(unresolved)
+        // A key missing from the answer reads as null: the sender is excluded.
+        workspaceMembers = new Set(
+          unresolved.filter(id =>
+            isFullWorkspaceMember(accounts.get(id) ?? null, input.providerWorkspaceId)
+          )
+        )
+      }
     }
-    return { ok: true, channelContext: buildSlackChannelContext(input.kind, window, answer) }
+    return {
+      ok: true,
+      channelContext: buildSlackChannelContext(input.kind, window, answer, workspaceMembers),
+    }
   } catch (err) {
     return {
       ok: false,

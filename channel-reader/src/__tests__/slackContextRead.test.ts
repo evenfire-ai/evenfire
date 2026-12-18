@@ -4,7 +4,11 @@
  * rows run through a real SlackAdapter whose WebClient is a stub.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { SlackAdapter } from '../channels/slack'
+import {
+  SLACK_CONTEXT_USER_ACCOUNT_TTL_MS,
+  SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY,
+  SlackAdapter,
+} from '../channels/slack'
 import {
   MAX_SLACK_CONTEXT_MAX_MESSAGES,
   SLACK_CONTEXT_MAX_SENDER_IDS,
@@ -15,6 +19,7 @@ import {
   type SlackContextReadInput,
   type SlackContextReadSources,
   type SlackContextSendersRequest,
+  type SlackContextUserAccount,
   SlackThreadWindow,
   buildSlackChannelContext,
   readSlackContext,
@@ -43,6 +48,7 @@ const slackState = vi.hoisted(() => ({
       history: ReturnType<typeof vi.fn>
       replies: ReturnType<typeof vi.fn>
     }
+    users: { info: ReturnType<typeof vi.fn> }
   }>,
 }))
 
@@ -55,6 +61,9 @@ vi.mock('@slack/web-api', () => ({
       conversations: {
         history: vi.fn().mockResolvedValue({ ok: true, messages: [] }),
         replies: vi.fn().mockResolvedValue({ ok: true, messages: [] }),
+      },
+      users: {
+        info: vi.fn().mockRejectedValue(new Error('users.info stub: no answer set by this test')),
       },
     }
     slackState.instances.push(instance)
@@ -110,6 +119,69 @@ function classifier(answerFor = contextSendersAnswer as (ids: readonly string[])
     return { ok: true as const, answer: answerFor(request.senderIds) }
   })
   return { requests, contextSenders }
+}
+
+/**
+ * A `userAccounts` source that answers `null` (Slack does not show the user)
+ * for every id asked, and records each call: the unclassified senders of a
+ * read stay excluded and counted.
+ */
+function notShown() {
+  return vi.fn<NonNullable<SlackContextReadSources['userAccounts']>>(
+    async ids => new Map(ids.map(id => [id, null]))
+  )
+}
+
+const WORKSPACE_ID = 'T0FIXTURE'
+
+/**
+ * A `users.info` success body in Slack's shape, copied from the method page's
+ * "Typical success response" (https://docs.slack.dev/reference/methods/users.info),
+ * with the id, team and flags of the case.
+ */
+function usersInfoBody(
+  id: string,
+  flags: Partial<{
+    team_id: string
+    deleted: boolean
+    is_bot: boolean
+    is_restricted: boolean
+    is_ultra_restricted: boolean
+  }> = {}
+) {
+  return {
+    ok: true,
+    user: {
+      id,
+      team_id: WORKSPACE_ID,
+      name: 'spengler',
+      deleted: false,
+      color: '9f69e7',
+      real_name: 'Egon Spengler',
+      tz: 'America/Los_Angeles',
+      tz_label: 'Pacific Daylight Time',
+      tz_offset: -25200,
+      profile: { real_name: 'Egon Spengler', display_name: 'spengler', team: WORKSPACE_ID },
+      is_admin: false,
+      is_owner: false,
+      is_primary_owner: false,
+      is_restricted: false,
+      is_ultra_restricted: false,
+      is_bot: false,
+      updated: 1502138686,
+      is_app_user: false,
+      has_2fa: false,
+      ...flags,
+    },
+  }
+}
+
+/** The WebClient rejection of a Slack `{ ok: false, error }` answer. */
+function platformError(error: string) {
+  return Object.assign(new Error(`An API error occurred: ${error}`), {
+    code: 'slack_webapi_platform_error',
+    data: { ok: false, error },
+  })
 }
 
 /** A thread source that serves `pages` (oldest first) in order. */
@@ -205,6 +277,7 @@ describe('slackContextRead', () => {
       const body = await readOk(input({ maxMessages: n, messageTs: triggerTs }), {
         readThread: threadPages([thread]),
         contextSenders,
+        userAccounts: notShown(),
       })
 
       expect(requests).toHaveLength(1)
@@ -343,6 +416,7 @@ describe('slackContextRead', () => {
       {
         readHistory: adapter.readHistory.bind(adapter),
         contextSenders,
+        userAccounts: notShown(),
       }
     )
 
@@ -513,7 +587,11 @@ describe('slackContextRead', () => {
     'character stop is contiguous ($scope, B-03): once a message does not fit, no older one is kept',
     async ({ readInput, sources, keptTs }) => {
       const { requests, contextSenders } = classifier()
-      const body = await readOk(readInput(), { ...sources(), contextSenders })
+      const body = await readOk(readInput(), {
+        ...sources(),
+        contextSenders,
+        userAccounts: notShown(),
+      })
 
       expect(requests).toHaveLength(1)
       expect(body.messages.map(message => message.ts)).toEqual(keptTs)
@@ -535,7 +613,11 @@ describe('slackContextRead', () => {
       msg(7, MEMBER_IDS[1], 'member says'),
     ]
     const { requests, contextSenders } = classifier()
-    const body = await readOk(input(), { readThread: threadPages([thread]), contextSenders })
+    const body = await readOk(input(), {
+      readThread: threadPages([thread]),
+      contextSenders,
+      userAccounts: notShown(),
+    })
 
     expect(requests[0]!.senderIds).not.toContain('B0WEBHOOK01')
     expect(requests[0]!.senderIds).toHaveLength(7)
@@ -586,7 +668,8 @@ describe('slackContextRead', () => {
     const body = buildSlackChannelContext(
       'channel',
       window,
-      contextSendersAnswer([THIS_BOT_ID, OTHER_EVENFIRE_BOT_ID, MEMBER_IDS[0], ALLOWLISTED_BOT_ID])
+      contextSendersAnswer([THIS_BOT_ID, OTHER_EVENFIRE_BOT_ID, MEMBER_IDS[0], ALLOWLISTED_BOT_ID]),
+      new Set()
     )
     expect(body.messages.map(({ author, noticeKind }) => ({ author, noticeKind }))).toEqual([
       { author: 'evenfire_notice', noticeKind: 'approval_requested' },
@@ -795,6 +878,7 @@ describe('slackContextRead', () => {
     const result = await readSlackContext(input({ maxMessages: HIGHEST_N }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
       contextSenders,
+      userAccounts: notShown(),
     })
     expect(result).toMatchObject({ ok: true })
     expect(contextSenders).toHaveBeenCalledTimes(1)
@@ -825,9 +909,335 @@ describe('slackContextRead', () => {
     const fewer = await readSlackContext(input({ maxMessages }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies.slice(1)]]),
       contextSenders,
+      userAccounts: notShown(),
     })
     expect(fewer.ok).toBe(true)
     expect(contextSenders).toHaveBeenCalledTimes(1)
     expect(requests[0]!.senderIds).toHaveLength(SENDER_BOUND)
+  })
+})
+
+/** Ids of the X-M12 cases; none of them is in the classification directory. */
+const UNLINKED_FULL_ID = 'U0FULLMEM01'
+const GUEST_ID = 'U0GUEST0001'
+const ULTRA_GUEST_ID = 'U0ULTRA0001'
+const OTHER_TEAM_ID = 'U0OTHERTEAM'
+const DELETED_ID = 'U0DELETED01'
+
+/** A `users.info` stub that answers per id: a body, or a Slack error code to reject with. */
+function serveUsers(
+  info: ReturnType<typeof vi.fn>,
+  answers: Record<string, object | string>
+): void {
+  info.mockImplementation(async (args: { user: string }) => {
+    const answer = answers[args.user]
+    if (answer === undefined) throw new Error(`users.info stub: no answer for ${args.user}`)
+    if (typeof answer === 'string') throw platformError(answer)
+    return answer
+  })
+}
+
+function fullMember(): SlackContextUserAccount {
+  return { teamId: WORKSPACE_ID, isBot: false, isGuest: false, isDeleted: false }
+}
+
+function manyIds(): string[] {
+  return Array.from({ length: 20 }, (_, index) => `U0MANY${String(index).padStart(3, '0')}`)
+}
+
+describe('slackContextRead unlinked workspace members (X-M12)', () => {
+  it('T-M12-1: a sender in workspaceMembers is kept as workspace_member; one outside it is counted', () => {
+    const window = {
+      root: null,
+      omittedEarlier: 0,
+      messages: [
+        msg(1, UNLINKED_FULL_ID, 'full member says'),
+        msg(2, NON_MEMBER_ID, 'outsider says'),
+      ],
+    }
+    const body = buildSlackChannelContext(
+      'channel',
+      window,
+      contextSendersAnswer([UNLINKED_FULL_ID, NON_MEMBER_ID]),
+      new Set([UNLINKED_FULL_ID])
+    )
+    expect(body.messages.map(({ author, authorId, text }) => ({ author, authorId, text }))).toEqual(
+      [{ author: 'workspace_member', authorId: UNLINKED_FULL_ID, text: 'full member says' }]
+    )
+    expect(body.omittedOutside).toBe(1)
+    expect(JSON.stringify(body)).not.toContain('outsider says')
+  })
+
+  it('T-M12-2: only the full member of the same workspace is added; guests, another team, deleted, bot and not found are counted', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveUsers(readClient.users.info, {
+      [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
+      [GUEST_ID]: usersInfoBody(GUEST_ID, { is_restricted: true }),
+      [ULTRA_GUEST_ID]: usersInfoBody(ULTRA_GUEST_ID, { is_ultra_restricted: true }),
+      [OTHER_TEAM_ID]: usersInfoBody(OTHER_TEAM_ID, { team_id: 'T0OTHERTEAM' }),
+      [DELETED_ID]: usersInfoBody(DELETED_ID, { deleted: true }),
+      [UNLISTED_BOT_ID]: usersInfoBody(UNLISTED_BOT_ID, { is_bot: true }),
+      [NON_MEMBER_ID]: 'user_not_found',
+    })
+    const userAccounts = vi.spyOn(adapter, 'readUserAccounts')
+    const { contextSenders } = classifier()
+    const unclassified = [
+      UNLINKED_FULL_ID,
+      GUEST_ID,
+      ULTRA_GUEST_ID,
+      OTHER_TEAM_ID,
+      DELETED_ID,
+      UNLISTED_BOT_ID,
+      NON_MEMBER_ID,
+    ]
+    const thread = [
+      { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+      ...unclassified.map((id, index) => msg(index + 1, id, `${id} says`)),
+    ]
+
+    const body = await readOk(input(), {
+      readThread: threadPages([thread]),
+      contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    })
+
+    expect(body.messages.map(({ author, authorId }) => [author, authorId])).toEqual([
+      ['member', MEMBER_IDS[0]],
+      ['workspace_member', UNLINKED_FULL_ID],
+    ])
+    expect(body.omittedOutside).toBe(6)
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    // Liveness witness for "the linked member was not looked up": one lookup
+    // call, with exactly the seven unclassified ids.
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    expect([...userAccounts.mock.calls[0]![0]].sort()).toEqual([...unclassified].sort())
+    expect(readClient.users.info).toHaveBeenCalledTimes(7)
+    for (const shared of slackState.instances.slice(0, 3)) {
+      expect(shared.users.info).not.toHaveBeenCalled()
+    }
+  })
+
+  it('T-M12-4: every sender classified by control-api makes no user lookup', async () => {
+    const userAccounts = notShown()
+    const { contextSenders } = classifier()
+    const body = await readOk(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+          msg(1, THIS_BOT_ID, 'bot says'),
+        ],
+      ]),
+      contextSenders,
+      userAccounts,
+    })
+    expect(userAccounts).not.toHaveBeenCalled()
+    // Witnesses: the read classified and kept both messages.
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(body.messages.map(message => message.author)).toEqual(['member', 'this_bot'])
+  })
+
+  it('T-M12-5: a linked sender stays member and is not looked up, even if Slack would call it a guest', async () => {
+    const userAccounts = vi.fn<NonNullable<SlackContextReadSources['userAccounts']>>(
+      async ids => new Map(ids.map(id => [id, { ...fullMember(), isGuest: true }] as const))
+    )
+    const body = await readOk(input(), {
+      readThread: threadPages([
+        [{ ts: ROOT_TS, user: MEMBER_IDS[0], text: 'linked guest root' }, msg(1, NON_MEMBER_ID)],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts,
+    })
+    expect(body.messages.map(({ author, authorId }) => [author, authorId])).toEqual([
+      ['member', MEMBER_IDS[0]],
+    ])
+    // Witness: the lookup ran, for the other sender only.
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    expect(userAccounts.mock.calls[0]![0]).toEqual([NON_MEMBER_ID])
+  })
+
+  it('T-M12-6: unclassified senders and no userAccounts source refuse the read as slack_unavailable', async () => {
+    const { contextSenders } = classifier()
+    const result = await readSlackContext(input(), {
+      readThread: threadPages([[{ ts: ROOT_TS, user: MEMBER_IDS[0] }, msg(1, UNLINKED_FULL_ID)]]),
+      contextSenders,
+    })
+    expect(result).toMatchObject({ ok: false, reason: 'slack_unavailable' })
+    // Witness: the read got past classification.
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+  })
+
+  describe('T-M12-7: SlackAdapter.readUserAccounts', () => {
+    it('maps each flag, answers null for user_not_found and user_not_visible, and has a key for every id', async () => {
+      const { adapter, readClient } = await connectedAdapter()
+      serveUsers(readClient.users.info, {
+        U0FULL: usersInfoBody('U0FULL'),
+        U0REST: usersInfoBody('U0REST', { is_restricted: true }),
+        U0ULTRA: usersInfoBody('U0ULTRA', { is_ultra_restricted: true }),
+        U0BOT: usersInfoBody('U0BOT', { is_bot: true }),
+        U0GONE: usersInfoBody('U0GONE', { deleted: true }),
+        U0OTHER: usersInfoBody('U0OTHER', { team_id: 'T0OTHERTEAM' }),
+        U0NOTEAM: { ok: true, user: { id: 'U0NOTEAM', name: 'no team' } },
+        U0NOTFOUND: 'user_not_found',
+        U0HIDDEN: 'user_not_visible',
+      })
+      const ids = [
+        'U0FULL',
+        'U0REST',
+        'U0ULTRA',
+        'U0BOT',
+        'U0GONE',
+        'U0OTHER',
+        'U0NOTEAM',
+        'U0NOTFOUND',
+        'U0HIDDEN',
+      ]
+      const accounts = await adapter.readUserAccounts(ids)
+
+      expect(Object.fromEntries(accounts)).toEqual({
+        U0FULL: fullMember(),
+        U0REST: { ...fullMember(), isGuest: true },
+        U0ULTRA: { ...fullMember(), isGuest: true },
+        U0BOT: { ...fullMember(), isBot: true },
+        U0GONE: { ...fullMember(), isDeleted: true },
+        U0OTHER: { ...fullMember(), teamId: 'T0OTHERTEAM' },
+        U0NOTEAM: { teamId: null, isBot: false, isGuest: false, isDeleted: false },
+        U0NOTFOUND: null,
+        U0HIDDEN: null,
+      })
+      expect(readClient.users.info.mock.calls.map(([args]) => args)).toEqual(
+        ids.map(user => ({ user }))
+      )
+      for (const shared of slackState.instances.slice(0, 3)) {
+        expect(shared.users.info).not.toHaveBeenCalled()
+      }
+    })
+
+    it('keeps answers for the TTL, asks again after it, and a new connection starts empty', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      try {
+        vi.setSystemTime(new Date('2026-12-18T10:00:00Z'))
+        const { adapter, readClient } = await connectedAdapter()
+        serveUsers(readClient.users.info, {
+          U0FULL: usersInfoBody('U0FULL'),
+          U0NOTFOUND: 'user_not_found',
+        })
+        await adapter.readUserAccounts(['U0FULL', 'U0NOTFOUND'])
+        expect(readClient.users.info).toHaveBeenCalledTimes(2)
+
+        vi.setSystemTime(Date.now() + SLACK_CONTEXT_USER_ACCOUNT_TTL_MS - 1)
+        const kept = await adapter.readUserAccounts(['U0FULL', 'U0NOTFOUND', 'U0FULL'])
+        expect(Object.fromEntries(kept)).toEqual({ U0FULL: fullMember(), U0NOTFOUND: null })
+        // One call per id: the second read was served from the cache.
+        expect(readClient.users.info).toHaveBeenCalledTimes(2)
+
+        vi.setSystemTime(Date.now() + 1)
+        await adapter.readUserAccounts(['U0FULL'])
+        expect(readClient.users.info).toHaveBeenCalledTimes(3)
+
+        // resetConnectionState (disconnect, then connect) empties the cache.
+        await adapter.disconnect()
+        await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+        const nextReadClient = slackState.instances[7]!
+        serveUsers(nextReadClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
+        await adapter.readUserAccounts(['U0FULL'])
+        expect(nextReadClient.users.info).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('a rejected id is not kept: the next call asks Slack again', async () => {
+      const { adapter, readClient } = await connectedAdapter()
+      readClient.users.info.mockRejectedValueOnce(platformError('ratelimited'))
+      await expect(adapter.readUserAccounts(['U0FULL'])).rejects.toMatchObject({
+        data: { error: 'ratelimited' },
+      })
+      serveUsers(readClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
+      const accounts = await adapter.readUserAccounts(['U0FULL'])
+      expect(accounts.get('U0FULL')).toEqual(fullMember())
+      expect(readClient.users.info).toHaveBeenCalledTimes(2)
+    })
+
+    it(`runs at most ${SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY} users.info calls at once`, async () => {
+      const { adapter, readClient } = await connectedAdapter()
+      const ids = manyIds()
+      let inFlight = 0
+      let mostInFlight = 0
+      readClient.users.info.mockImplementation(async (args: { user: string }) => {
+        inFlight += 1
+        mostInFlight = Math.max(mostInFlight, inFlight)
+        await new Promise(resolve => setTimeout(resolve, 0))
+        inFlight -= 1
+        return usersInfoBody(args.user)
+      })
+      const accounts = await adapter.readUserAccounts(ids)
+      expect(accounts.size).toBe(20)
+      expect(readClient.users.info).toHaveBeenCalledTimes(20)
+      expect(mostInFlight).toBe(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY)
+    })
+
+    it('a ratelimited first id stops new calls, waits for the ones in flight and rejects with it (M-M12-h)', async () => {
+      const { adapter, readClient } = await connectedAdapter()
+      const ids = manyIds()
+      let settled = 0
+      readClient.users.info.mockImplementation(async (args: { user: string }) => {
+        if (args.user === ids[0]) throw platformError('ratelimited')
+        await new Promise(resolve => setTimeout(resolve, 0))
+        settled += 1
+        return usersInfoBody(args.user)
+      })
+      await expect(adapter.readUserAccounts(ids)).rejects.toMatchObject({
+        data: { error: 'ratelimited' },
+      })
+      const calls = readClient.users.info.mock.calls.length
+      expect(calls).toBeGreaterThan(1)
+      expect(calls).toBeLessThanOrEqual(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY)
+      // The calls in flight were awaited before the rejection.
+      expect(settled).toBe(calls - 1)
+      // Only their successful answers were kept.
+      readClient.users.info.mockClear()
+      serveUsers(readClient.users.info, Object.fromEntries(ids.map(id => [id, usersInfoBody(id)])))
+      await adapter.readUserAccounts(ids)
+      expect(readClient.users.info).toHaveBeenCalledTimes(20 - settled)
+    })
+
+    it('a user_not_found first id does not stop the lookups: every id is asked (M-M12-i)', async () => {
+      const { adapter, readClient } = await connectedAdapter()
+      const ids = manyIds()
+      serveUsers(readClient.users.info, {
+        ...Object.fromEntries(ids.map(id => [id, usersInfoBody(id)])),
+        [ids[0]!]: 'user_not_found',
+      })
+      const accounts = await adapter.readUserAccounts(ids)
+      expect(readClient.users.info).toHaveBeenCalledTimes(20)
+      expect(accounts.size).toBe(20)
+      expect(accounts.get(ids[0]!)).toBeNull()
+      expect(accounts.get(ids[19]!)).toEqual(fullMember())
+    })
+
+    it('a connection replaced mid-lookup rejects and keeps nothing', async () => {
+      const { adapter, readClient } = await connectedAdapter()
+      let answer: (() => void) | null = null
+      readClient.users.info.mockImplementation(
+        () =>
+          new Promise(resolve => {
+            answer = () => resolve(usersInfoBody('U0FULL'))
+          })
+      )
+      const lookup = adapter.readUserAccounts(['U0FULL'])
+      await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+      expect(answer).not.toBeNull()
+      answer!()
+      await expect(lookup).rejects.toMatchObject({
+        reason: 'slack_unavailable',
+        message: 'slack_connection_replaced',
+      })
+      expect(readClient.users.info).toHaveBeenCalledTimes(1)
+      // Nothing was kept: the new connection asks Slack.
+      const nextReadClient = slackState.instances[7]!
+      serveUsers(nextReadClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
+      await adapter.readUserAccounts(['U0FULL'])
+      expect(nextReadClient.users.info).toHaveBeenCalledTimes(1)
+    })
   })
 })
