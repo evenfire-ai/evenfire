@@ -628,11 +628,10 @@ export default function EditCommunicationChannelPage() {
         }
       }
 
-      // Replacements go before the spec: the server checks a spec against the
-      // stored Secret (the one-Slack-app check, the keys of a newly enabled
-      // provider), so a key the spec depends on must be stored first. A failed
-      // replacement does not stop the spec; the server refuses the spec when it
-      // depended on that key.
+      // Replacements go before the spec: the server checks a spec that enables
+      // a provider against the keys the stored Secret holds, so a key the spec
+      // depends on must be stored first. A failed replacement does not stop the
+      // spec; the server refuses the spec when it depended on that key.
       for (const operation of replacements) await sendCredentialOperation(operation)
       if (successful.length) cleanSavedCredentials()
 

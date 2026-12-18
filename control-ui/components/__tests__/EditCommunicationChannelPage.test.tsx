@@ -2961,7 +2961,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(screen.getByRole('button', { name: 'Restore Slack Bot User OAuth Token' })).toBeEnabled()
   })
 
-  it('F1c: a refused token with an accepted spec says the settings were saved, then the refusal sentence', async () => {
+  it('F1c: a refused token with an accepted spec says the settings were saved, then the failure sentence', async () => {
     const server = await loadPage()
     changeSetting()
     replaceSlackToken()
