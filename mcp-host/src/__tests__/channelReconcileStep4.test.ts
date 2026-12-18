@@ -22,6 +22,7 @@ import { type ChatMessage, FinishReason } from '../core/types'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler'
 import { MessageQueue } from '../queue/messageQueue'
+import type { Task } from '../queue/types'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
 import { SessionProcessor } from '../session'
@@ -970,8 +971,17 @@ describe('S110-W: a reconcile ends waiting approvals in step 4', () => {
       expect(rowE).toBeDefined()
 
       const endOp = vi.spyOn(pod.store, 'endObsoleteApprovalSession')
+      const purgeQueued = vi.spyOn(pod.sessionProcessor, 'purgeMatchingTasks')
       await pod.agent.reconcileChannelIdentity(tRevokeFilter(botB))
 
+      // Step 1 itself takes D's queued turn out of the session queue. The lifecycle
+      // purge also cancels its pending record, so the cancelled result below does
+      // not show which step matched it.
+      expect(purgeQueued).toHaveBeenCalledTimes(1)
+      expect(
+        (purgeQueued.mock.results[0]!.value as Task[]).map(t => t.sourceMessage?.messageId)
+      ).toEqual(['m-w7-q'])
+      purgeQueued.mockRestore()
       // D's waiting approval ends with its session; E's stays (the reconcile ran and selected).
       expect(endOp.mock.calls.map(([arg]) => arg.sessionId)).toEqual([rowD!.id])
       expect((await pod.rows(keyD))[0]).toMatchObject({
