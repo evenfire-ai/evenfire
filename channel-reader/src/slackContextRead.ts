@@ -230,16 +230,23 @@ export class SlackThreadWindow {
 
 /**
  * The window of a channel read from `conversations.history` pages (newest
- * first): the triggering message removed by its ts, then the newest
- * `maxMessages`. What the last page returned beyond them is dropped uncounted.
+ * first): the triggering message removed by its ts, a ts that an earlier
+ * (newer) entry already carried removed, then the newest `maxMessages`. What
+ * the last page returned beyond them, and a repeated ts, are dropped
+ * uncounted.
  */
 export function slackChannelWindow(
   messagesNewestFirst: readonly SlackContextRawMessage[],
   triggerTs: string,
   maxMessages: number
 ): SlackContextWindow {
+  const seen = new Set<string>()
   const kept = messagesNewestFirst
-    .filter(message => message.ts !== triggerTs)
+    .filter(message => {
+      if (message.ts === triggerTs || seen.has(message.ts)) return false
+      seen.add(message.ts)
+      return true
+    })
     .slice(0, maxMessages)
     .reverse()
   return { root: null, messages: kept, omittedEarlier: 0 }

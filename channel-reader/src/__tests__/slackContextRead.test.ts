@@ -279,6 +279,17 @@ describe('slackContextRead', () => {
     expect(twoPages.omittedEarlier).toBe(1)
   })
 
+  it('a channel window keeps one message per ts when history pages repeat one (Z-L3)', () => {
+    const trigger = ts(9_999)
+    const window = slackChannelWindow(
+      [msg(3, MEMBER_IDS[0]), msg(2, MEMBER_IDS[1]), msg(2, MEMBER_IDS[1]), msg(1, MEMBER_IDS[2])],
+      trigger,
+      3
+    )
+    expect(window.messages.map(message => message.ts)).toEqual([ts(1), ts(2), ts(3)])
+    expect(window.omittedEarlier).toBe(0)
+  })
+
   it('a reply that rolled off the window does not re-enter it when a later page repeats it (Z-L4)', () => {
     const window = new SlackThreadWindow(ROOT_TS, ts(9_999), 2)
     const [r1, r2, r3, r4] = [1, 2, 3, 4].map(index => msg(index, MEMBER_IDS[0]))
