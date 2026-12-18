@@ -65,14 +65,15 @@ function sendForeignSecretRefError(res: Response, error: string): void {
 /**
  * Answers a save that the one-Slack-app-per-channel check refuses, before
  * anything is written. Returns false when the check lets the save go on.
- * Used by the create, the credentials PUT and the spec PUT.
+ * Used by the create and the credentials PUT, when the request carries
+ * `slack-bot-token`.
  */
 export function sendSlackAppCheckRefusal(
   res: Response,
   namespace: string,
   verdict: SlackAppPerChannelVerdict
 ): boolean {
-  if (verdict.kind === 'notChecked' || verdict.kind === 'unique') return false
+  if (verdict.kind === 'unique') return false
   if (verdict.kind === 'shared') {
     const names = verdict.conflictingChannels
       .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
@@ -190,12 +191,15 @@ export function registerCommunicationChannelCredentialsRoutes(
           return
         }
       }
-      const slackAppVerdict = await checkSlackAppPerChannel(
-        gateway,
-        { namespace: ns, name, spec: storedSpec ?? {} },
-        { source: 'request', value: data['slack-bot-token'] ?? null }
-      )
-      if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+      const botToken = data['slack-bot-token']
+      if (botToken !== undefined) {
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name },
+          botToken
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+      }
       if (existingSecretName) {
         await gateway.mergeSecret({
           name: existingSecretName,

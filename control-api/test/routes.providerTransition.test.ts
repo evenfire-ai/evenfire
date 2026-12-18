@@ -22,8 +22,9 @@ const gatewayMock = {
   listResource: vi.fn(),
 }
 
-// A Slack save also runs the one-app-per-channel check, which asks Slack's
-// auth.test for the saved token: answer it locally.
+// A create that carries slack-bot-token runs the one-app-per-channel check,
+// which asks Slack's auth.test for that token: answer it locally. A spec PUT
+// runs no such check.
 let fakeSlack: FakeSlackAuthTest
 let previousSlackApiRoot: string
 
@@ -65,7 +66,8 @@ describe('admin communicationchannels — provider transition validation (#312)'
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
     fakeSlack.reset()
-    // No other channel: the one-app check has nothing to compare against.
+    // No other channel: the one-app check of a create that carries
+    // slack-bot-token has nothing to compare against.
     gatewayMock.listResource.mockResolvedValue([])
     // Echo the written spec back, the way the API server does when the CRD is
     // current. Anything less trips the pruned-provider-setting 409 instead.
@@ -102,7 +104,12 @@ describe('admin communicationchannels — provider transition validation (#312)'
       .send({ spec: { ...TELEGRAM_SPEC, slackSettings: { botHandle: 'Jose Bot' } } })
 
     expect(res.status).toBe(400)
-    expect(res.body.error).toMatch(/slack-bot-token|slack-signing-secret/)
+    expect(res.body).toEqual({
+      error:
+        'credentials["slack-bot-token"] is required to enable the slack provider on this CommunicationChannel',
+    })
+    // The transition check read the referenced Secret before refusing.
+    expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
     expect(gatewayMock.updateResource).not.toHaveBeenCalled()
   })
 
@@ -180,6 +187,8 @@ describe('admin communicationchannels — provider transition validation (#312)'
         'slack-signing-secret': 'c2ln',
       },
     })
+    // Slack would answer the stored token, so a check that ran would show up
+    // in the request log below instead of failing the PUT.
     fakeSlack.identity('xoxb-1', 'T0FIXTURE1', 'U0BOTA00001')
 
     const res = await request(makeApp())
@@ -191,8 +200,8 @@ describe('admin communicationchannels — provider transition validation (#312)'
     // so the keys can only have come from the preserved ref being read.
     expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
     expect(gatewayMock.updateResource).toHaveBeenCalled()
-    // The one-app check read the preserved Secret's token.
-    expect(fakeSlack.requests.map(entry => entry.token)).toEqual(['xoxb-1'])
+    // A spec PUT runs no one-app check: the stored token is not sent to Slack.
+    expect(fakeSlack.requests).toEqual([])
   })
 
   it('POST declaring Slack with both keys in the credentials envelope → 201', async () => {

@@ -837,12 +837,15 @@ export function createAdminResourcesRouter(
         }
         // One Slack app per External channel, before anything is written: a
         // refused create leaves no Secret behind.
-        const slackAppVerdict = await checkSlackAppPerChannel(
-          gateway,
-          { namespace: ns, name: ccName, spec: body.spec ?? {} },
-          { source: 'request', value: credentialValidation.values['slack-bot-token'] ?? null }
-        )
-        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        const botToken = credentialValidation.values['slack-bot-token']
+        if (botToken !== undefined) {
+          const slackAppVerdict = await checkSlackAppPerChannel(
+            gateway,
+            { namespace: ns, name: ccName },
+            botToken
+          )
+          if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        }
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
         const createdCredential = await gateway.createSecret({
@@ -1337,20 +1340,6 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
-        // One Slack app per External channel, only when this PUT turns the
-        // channel into a Slack channel: the token already stored in the Secret
-        // its (preserved) ref names is then checked. A PUT of a channel that
-        // was already a Slack channel makes no Slack call; its token was checked
-        // when it was written (create, credentials PUT).
-        const slackAppVerdict = await checkSlackAppPerChannel(
-          gateway,
-          { namespace: ns, name: req.params.name, spec: updateBody.spec },
-          {
-            source: 'storedSecret',
-            previousSpec: previousCommunicationChannelSpec.spec ?? {},
-          }
-        )
-        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
       }
       try {
         // Only the ratchet path (hosts/contexts) has a pre-read to hand off; the

@@ -226,12 +226,11 @@ a channel is the bot `user_id` that Slack's `auth.test` returns for the
 channel's bot token, not `slackSettings.workspaceId`.
 
 control-api checks this before anything is written (`checkSlackAppPerChannel`)
-when a channel is created with credentials, when a credentials PUT carries
-`slack-bot-token` for a channel that is already a Slack channel, and when a
-spec PUT turns a channel into a Slack channel, on the token already stored. A
-spec PUT of a channel that is already a Slack channel is not checked: it
-cannot change the token. A bot token sent for a channel that is not a Slack
-channel yet is stored unchecked.
+whenever a create or a credentials PUT carries `slack-bot-token`, whether or
+not the channel is, or becomes, a Slack channel. It compares that token with
+the Slack channels stored in the same namespace as the channel being saved. A
+spec PUT is never checked: it sends no token, including a spec PUT that turns
+a channel into a Slack channel on a token stored earlier.
 
 - `409 slack_app_shared`: another External channel uses the same Slack app.
   `conflictingChannels` names it, as `namespace/name`. Enter the bot token of
@@ -239,12 +238,16 @@ channel yet is stored unchecked.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
   `providerError` is Slack's error, or `invalid_token_format` when the token
   holds a character an HTTP header cannot carry.
-- `503 slack_app_check_unavailable`: Slack did not answer the check. This
+- `503 slack_app_check_unavailable`: Slack did not answer the check, or
+  control-api could not list the other channels (logged as
+  `slack_app_check_channel_list_failed`, with the error name only). This
   request saved nothing; try again.
 
-A sharing made outside these paths (kubectl, GitOps, two saves at the same
-moment, a create without credentials over an existing Secret), or one older
-than the check, is reported in the control-api log at each start instead. Such
+A sharing these checks do not see (a spec PUT that turns a channel into a
+Slack channel on a stored token, a Slack channel stored in another namespace,
+kubectl, GitOps, two saves at the same moment, a create without credentials
+over an existing Secret), or one older than the check, is reported in the
+control-api log at each start instead. Such
 a sharing does not block later saves of those channels. Each time control-api
 starts, it runs `auth.test` once per Slack channel and logs:
 
