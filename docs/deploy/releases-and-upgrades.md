@@ -455,7 +455,7 @@ Read the notes for every release you skip over, not only the target release.
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
-| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts. It adds the nullable column `provider_directory_user_id` to `workflow_approval_medium_accounts`, and the migration disables active Teams rows without a directory id, so those people link again.                                                                        |
+| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0169_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Teams links, approval buttons and notifications stop until control-api, channel-reader, workflow-approval-request-reader and mcp-host have all rolled. |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
 
 #### Snippet runner Node permissions
@@ -1030,9 +1030,10 @@ This release links a Slack sender to the Evenfire user with the same email,
 except guests, bots and deactivated accounts, adds migrations
 `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
 `0165_external_channel_remembered_senders`,
-`0166_workflow_approval_link_code_unique` and
-`0168_workflow_approval_link_code_limits`, and gives each communication channel
-in a conversation its own agent session. Follow this order.
+`0166_workflow_approval_link_code_unique`,
+`0168_workflow_approval_link_code_limits` and
+`0169_workflow_approval_medium_directory_user_id`, and gives each communication
+channel in a conversation its own agent session. Follow this order.
 
 Before you upgrade:
 
@@ -1083,8 +1084,10 @@ Roll the images in this order:
 1. control-api. A migration Job applies migrations
    `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
    `0165_external_channel_remembered_senders`,
-   `0166_workflow_approval_link_code_unique` and
-   `0168_workflow_approval_link_code_limits` before the new image rolls out.
+   `0166_workflow_approval_link_code_unique`,
+   `0168_workflow_approval_link_code_limits` and
+   `0169_workflow_approval_medium_directory_user_id` (see
+   [Teams directory ids](#teams-directory-ids)) before the new image rolls out.
    control-api runs one replica with the `Recreate` strategy, so the old and the
    new pod never serve at the same time. The old image can still serve the
    migrated schema: from the end of the migration Job until the rollout replaces
@@ -1163,12 +1166,13 @@ prompt after that approval has ended, when the second channel asks: for up to
 it because no approval is pending.
 
 The order above still has a window. From the control-api rollout until mcp-host
-has rolled, every Slack notification that channel-reader claims stops: workflow
-approval requests and updates, run results and plugin notifications. control-api
-refuses the old components' delivery claims with
+has rolled, every Slack and Teams notification that channel-reader claims stops:
+workflow approval requests and updates, run results and plugin notifications.
+control-api refuses the old components' delivery claims with
 `communication_channel_ref_required`, and the old mcp-host refuses the new
-channel-reader's claims. The reverse pair stops them too: a new mcp-host answers
-every Slack claim of an old channel-reader with
+channel-reader's claims; it answers a Teams claim with
+`400 providerChannelIds are required`. The reverse pair stops them too: a new
+mcp-host answers every Slack or Teams claim of an old channel-reader with
 `400 communicationChannelRef is required`, which happens when channel-reader is
 rolled back alone or when both roll at the same time. This window is accepted:
 no component accepts the old claim for one more release. It belongs to the
@@ -1241,14 +1245,46 @@ After the deploy:
 
 ### Teams directory ids
 
-This release links Teams senders by their Microsoft Entra object id. The
-migration adds the nullable column `provider_directory_user_id` to
-`workflow_approval_medium_accounts`, and it disables active Teams rows that have
-no directory id. Preferences that point to those rows are cleared, and the
-counts are logged. Those people link again: a person whose Teams account email
-matches their Profile email is recognised on their first message, and the
-**Connect Teams** verification code is the fallback. Slack, Telegram and other
-rows are unchanged, and a second run of the migration changes nothing.
+This release links Teams senders by their Microsoft Entra object id. Migration
+`0169_workflow_approval_medium_directory_user_id` adds the nullable column
+`provider_directory_user_id` to `workflow_approval_medium_accounts`, and it
+disables every active Teams row that has no directory id. No row has one before
+the migration, so every active Teams row is disabled. Preferences that point to
+those rows are cleared, and the counts are logged. Those people link again: a
+person whose Teams account email matches their Profile email is recognised on
+their first message, and the **Connect Teams** verification code is the
+fallback. Slack, Telegram and other rows are unchanged, and a second run of the
+migration changes nothing. A Teams row the previous image writes after the
+migration, during the rollout or after a rollback, is disabled the same way when
+that person's next Teams message is linked.
+
+Every Teams hop carries the object id only from this release:
+workflow-approval-request-reader reads it from the activity, and channel-reader
+and mcp-host forward it to control-api. workflow-approval-request-reader sends
+the directory user id, and mcp-host forwards it. Each one runs with the other's
+previous image, but Teams decisions and links keep failing until both run this
+release, so they can roll in either order. From the control-api rollout until
+workflow-approval-request-reader, channel-reader and mcp-host all run this
+release:
+
+- no Teams user can link: a message is not matched by email, so the person gets
+  the reply that points to **Connect Teams**, and a **Connect Teams** code is
+  refused with `teams_directory_id_missing`;
+- a click on a Teams approval button is refused with
+  `medium_identity_not_verified`;
+- Teams notifications stop, as described for the rollout window above.
+
+Removing a Teams account now ends the person's Teams link, as removing a Slack
+account does. **Delete connection** in the Profile UI, **Revoke** in the Control
+UI and retiring the user disable every active Teams row with the same tenant
+and object id, not only the row of that conversation.
+
+channel-reader accepts a Teams service URL only on `https://smba.trafficmanager.net`,
+without credentials or a port. Earlier releases also accepted any
+`botframework.com` or `trafficmanager.net` host. channel-reader does not keep an
+address from another host, so a reply or a notification to that conversation
+fails with `teams_service_url_missing` or `teams_service_url_unsupported` in the
+channel-reader log.
 
 ### Approval mode in Telegram, Slack and Teams
 

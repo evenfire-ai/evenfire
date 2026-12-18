@@ -156,8 +156,12 @@ export interface ProviderIdentity {
   providerChannelType?: string | null
   providerEventId: string
   /**
-   * Teams `serviceUrl` of the delivery. Optional and per-delivery only: the
-   * Host forwards it on resolve and decision calls and never stores it.
+   * Teams `serviceUrl` of the delivery. Optional on every hop. The Host
+   * forwards it to control-api on resolve and code-confirm calls and keeps it
+   * for result delivery: in a workflow trigger's `providerBinding.serviceUrl`,
+   * stored by control-api with the approval request, and in a cron job's
+   * in-memory `origin.serviceUrl`. The identity the Host keeps on approvals,
+   * tasks and pending results leaves it out.
    */
   serviceUrl?: string | null
   providerTarget?: ProviderTargetIdentity
