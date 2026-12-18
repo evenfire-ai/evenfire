@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { escapeSlackText } from './channels/slackText'
+import { SLACK_SECTION_TEXT_LIMIT, escapeSlackText } from './channels/slackText'
 import type {
   ApprovalRequestedNotificationDelivery,
   NotificationDelivery,
@@ -10,7 +10,7 @@ import {
   telegramWorkflowApprovalCallbackData,
   telegramWorkflowResultCallbackData,
 } from './telegramCallbackData'
-import type { SendMessageOptions } from './types'
+import type { SendMessageOptions, SlackBlock } from './types'
 
 export type FormattedNotificationDelivery = {
   content: string
@@ -27,6 +27,53 @@ const CHANNEL_ALIAS_LEN = 16
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const APPROVAL_ACTION_RE =
   /^([a-z]+):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?::.*)?$/i
+
+/**
+ * The kinds of notice this formatter posts on Slack. Each Slack post carries a
+ * block whose `block_id` is `evenfire_notice:<kind>`, so when the app later
+ * reads the thread or channel as context, a post of an Evenfire bot carrying
+ * one is labelled a notice of that kind instead of a message.
+ */
+type SlackNoticeKind = 'approval_requested' | 'workflow_run_completed' | 'plugin_notification'
+
+/**
+ * Where to cut Slack-escaped `text` so the first piece fits one section block:
+ * at the last line break in its second half when there is one, otherwise at
+ * the limit, moved back so it splits neither an entity (`&amp;`, `&lt;`,
+ * `&gt;`, the only `&` an escaped text holds) nor a surrogate pair.
+ */
+function slackSectionCut(text: string): number {
+  const lineBreak = text.lastIndexOf('\n', SLACK_SECTION_TEXT_LIMIT - 1)
+  if (lineBreak >= SLACK_SECTION_TEXT_LIMIT / 2) return lineBreak + 1
+  let cut = SLACK_SECTION_TEXT_LIMIT
+  const entityStart = text.lastIndexOf('&', cut - 1)
+  if (entityStart >= 0 && text.indexOf(';', entityStart) >= cut) cut = entityStart
+  const code = text.charCodeAt(cut - 1)
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1
+  return cut
+}
+
+/**
+ * The mrkdwn section blocks that show a Slack notice, the first one marked.
+ * When blocks are present Slack shows them instead of the message text, and a
+ * section holds at most `SLACK_SECTION_TEXT_LIMIT` characters, so a longer
+ * text (a plugin notification) is shown over several sections.
+ */
+function slackNoticeSections(kind: SlackNoticeKind, text: string): SlackBlock[] {
+  const pieces: string[] = []
+  let rest = text
+  while (rest.length > SLACK_SECTION_TEXT_LIMIT) {
+    const cut = slackSectionCut(rest)
+    pieces.push(rest.slice(0, cut))
+    rest = rest.slice(cut)
+  }
+  pieces.push(rest)
+  return pieces.map((piece, index) => ({
+    type: 'section',
+    ...(index === 0 ? { block_id: `evenfire_notice:${kind}` } : {}),
+    text: { type: 'mrkdwn', text: piece },
+  }))
+}
 
 function escapeTelegramHtml(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -73,9 +120,7 @@ function slackApprovalSendOptions(
   delivery: ApprovalRequestedNotificationDelivery,
   content: string,
   options: FormatNotificationDeliveryOptions
-): SendMessageOptions | undefined {
-  if (delivery.medium !== 'slack') return undefined
-
+): SendMessageOptions {
   const workflowRef = `${delivery.payload.recipeNamespace}/${delivery.payload.recipeName}`
   const rawActions =
     delivery.payload.actions && delivery.payload.actions.length > 0
@@ -108,12 +153,9 @@ function slackApprovalSendOptions(
     })
     .filter((element): element is NonNullable<typeof element> => !!element)
 
-  if (elements.length === 0) return undefined
+  const sections = slackNoticeSections('approval_requested', content)
   return {
-    slackBlocks: [
-      { type: 'section', text: { type: 'mrkdwn', text: content } },
-      { type: 'actions', elements },
-    ],
+    slackBlocks: elements.length > 0 ? [...sections, { type: 'actions', elements }] : sections,
   }
 }
 
@@ -219,15 +261,21 @@ function telegramResultSendOptions(
   }
 }
 
+/**
+ * The blocks of a Slack completion notice: the marked text, then a download
+ * button when the run has downloadable items and a valid run id.
+ */
 function slackResultSendOptions(
   workflowRunId: string,
-  content: string
-): SendMessageOptions | undefined {
+  content: string,
+  hasDownloadableItems: boolean
+): SendMessageOptions {
+  const sections = slackNoticeSections('workflow_run_completed', content)
   const normalized = workflowRunId.trim()
-  if (!UUID_RE.test(normalized)) return undefined
+  if (!hasDownloadableItems || !UUID_RE.test(normalized)) return { slackBlocks: sections }
   return {
     slackBlocks: [
-      { type: 'section', text: { type: 'mrkdwn', text: content } },
+      ...sections,
       {
         type: 'actions',
         elements: [
@@ -271,15 +319,16 @@ function formatWorkflowRunCompletedNotification(
     hasDownloadableItems
   )
   if (!sharedChannel) {
-    const sendOptions = hasDownloadableItems
-      ? delivery.medium === 'telegram'
-        ? telegramResultSendOptions(workflowRunId)
-        : delivery.medium === 'slack'
-          ? slackResultSendOptions(workflowRunId, message)
-          : delivery.medium === 'teams'
-            ? teamsResultSendOptions(workflowRunId)
-            : undefined
-      : undefined
+    const sendOptions =
+      delivery.medium === 'slack'
+        ? slackResultSendOptions(workflowRunId, message, hasDownloadableItems)
+        : hasDownloadableItems
+          ? delivery.medium === 'telegram'
+            ? telegramResultSendOptions(workflowRunId)
+            : delivery.medium === 'teams'
+              ? teamsResultSendOptions(workflowRunId)
+              : undefined
+          : undefined
     return {
       content: message,
       ...(sendOptions ? { sendOptions } : {}),
@@ -288,10 +337,10 @@ function formatWorkflowRunCompletedNotification(
 
   if (delivery.medium === 'slack' && SLACK_PROVIDER_USER_ID_RE.test(delivery.providerUserId)) {
     const content = '<@' + delivery.providerUserId + '> ' + message
-    const sendOptions = hasDownloadableItems
-      ? slackResultSendOptions(workflowRunId, content)
-      : undefined
-    return { content, ...(sendOptions ? { sendOptions } : {}) }
+    return {
+      content,
+      sendOptions: slackResultSendOptions(workflowRunId, content, hasDownloadableItems),
+    }
   }
 
   if (
@@ -311,15 +360,16 @@ function formatWorkflowRunCompletedNotification(
     }
   }
 
-  const sendOptions = hasDownloadableItems
-    ? delivery.medium === 'telegram'
-      ? telegramResultSendOptions(workflowRunId)
-      : delivery.medium === 'slack'
-        ? slackResultSendOptions(workflowRunId, 'Verified user ' + message)
-        : delivery.medium === 'teams'
-          ? teamsResultSendOptions(workflowRunId)
-          : undefined
-    : undefined
+  const sendOptions =
+    delivery.medium === 'slack'
+      ? slackResultSendOptions(workflowRunId, 'Verified user ' + message, hasDownloadableItems)
+      : hasDownloadableItems
+        ? delivery.medium === 'telegram'
+          ? telegramResultSendOptions(workflowRunId)
+          : delivery.medium === 'teams'
+            ? teamsResultSendOptions(workflowRunId)
+            : undefined
+        : undefined
   return {
     content: 'Verified user ' + message,
     ...(sendOptions ? { sendOptions } : {}),
@@ -344,7 +394,14 @@ function formatPluginWorkloadSdkNotification(
   if (delivery.medium === 'teams') {
     return { content, sendOptions: { teamsPlainText: true } }
   }
-  return { content: delivery.medium === 'slack' ? escapeSlackText(content) : content }
+  if (delivery.medium === 'slack') {
+    const escaped = escapeSlackText(content)
+    return {
+      content: escaped,
+      sendOptions: { slackBlocks: slackNoticeSections('plugin_notification', escaped) },
+    }
+  }
+  return { content }
 }
 
 export function formatNotificationDelivery(

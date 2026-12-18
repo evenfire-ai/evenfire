@@ -39,6 +39,13 @@ export type CommunicationChannelDraftState = {
    */
   slackReplyOnlyWhenMentioned?: boolean
   slackReplyInThreads: boolean
+  /**
+   * `slackSettings.readableExternalBots` as the operator edits it: one line of
+   * the input per entry, kept raw so typing is never rewritten. A save sends
+   * `slackReadableExternalBotIds` of it. Loaded from the spec, it holds the
+   * stored list, so a save that does not touch it writes the same list back.
+   */
+  slackReadableExternalBots: string[]
   slackWorkspaceId: string
   teams: CommunicationChannelGroup[]
   teamsAppName: string
@@ -74,6 +81,37 @@ export function hasTelegramConfig(
   >
 ): boolean {
   return draft.telegram.length > 0 || Boolean(draft.telegramBotHandle.trim())
+}
+
+/** A Slack bot user id (the member ID of the bot's profile), as the CRD accepts it. */
+const SLACK_BOT_USER_ID_RE = /^[UW][A-Z0-9]{2,31}$/
+const SLACK_READABLE_EXTERNAL_BOTS_MAX = 50
+
+/** The ids a save sends: each input line trimmed, blank lines left out. */
+export function slackReadableExternalBotIds(lines: string[]): string[] {
+  return lines.map(line => line.trim()).filter(Boolean)
+}
+
+/**
+ * Why the readable bot list cannot be saved, or null. The same rules as the
+ * CRD and control-api's validator: at most 50 ids, each a U... or W... bot user
+ * id, none listed twice. A legacy B... bot id is refused: Slack posts carry the
+ * bot's user id, which is the one the reader compares.
+ */
+export function slackReadableExternalBotsError(lines: string[]): string | null {
+  const ids = slackReadableExternalBotIds(lines)
+  if (ids.length > SLACK_READABLE_EXTERNAL_BOTS_MAX) {
+    return `List at most ${SLACK_READABLE_EXTERNAL_BOTS_MAX} bots.`
+  }
+  const invalid = ids.find(id => !SLACK_BOT_USER_ID_RE.test(id))
+  if (invalid !== undefined) {
+    return invalid.startsWith('B')
+      ? `${invalid} is a bot ID. Use the bot's member ID (U... or W...) from its Slack profile.`
+      : `${invalid} is not a Slack member ID (U... or W...).`
+  }
+  const duplicate = ids.find((id, index) => ids.indexOf(id) !== index)
+  if (duplicate !== undefined) return `${duplicate} is listed twice.`
+  return null
 }
 
 export function hasSlackConfig(
@@ -224,6 +262,7 @@ export function createCommunicationChannelDraft(
     slackSettingsPersisted: specCarriesSlackSettings(spec.slackSettings),
     slackReplyOnlyWhenMentioned: spec.slackSettings?.replyOnlyWhenMentioned,
     slackReplyInThreads: spec.slackSettings?.replyInThreads === true,
+    slackReadableExternalBots: spec.slackSettings?.readableExternalBots || [],
     slackWorkspaceId: spec.slackSettings?.workspaceId || '',
     teams: spec.teams || [],
     teamsAppName: teamsAppNameFromSpec || teamsAppNameFromAnnotation,
@@ -285,6 +324,7 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
   const telegramEnabled = hasTelegramConfig(draft)
   const slackEnabled = hasSlackSpecConfig(draft)
   const teamsEnabled = hasTeamsConfig(draft)
+  const slackReadableBots = slackReadableExternalBotIds(draft.slackReadableExternalBots)
   return {
     hostRef: draft.hostRef.trim(),
     // Emitted only when populated. `email: []` is not the same as absent:
@@ -319,6 +359,9 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
               ? { replyOnlyWhenMentioned: draft.slackReplyOnlyWhenMentioned }
               : {}),
             replyInThreads: draft.slackReplyInThreads,
+            // Emitted only when populated: the save is a full-spec PUT, so an
+            // emptied input removes the list from the CR.
+            ...(slackReadableBots.length ? { readableExternalBots: slackReadableBots } : {}),
             ...(draft.slackWorkspaceId.trim()
               ? { workspaceId: draft.slackWorkspaceId.trim() }
               : {}),

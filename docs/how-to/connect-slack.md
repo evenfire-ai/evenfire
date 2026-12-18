@@ -651,6 +651,84 @@ the mention (see [Typed approval commands](#typed-approval-commands)). In a 1:1
 DM a typed approval command needs no mention; use the backslash form
 (`\approve`).
 
+### What the app reads when it is mentioned
+
+When a person mentions the app in a channel or a group DM, `channel-reader`
+reads the conversation around the mention with the bot token and gives it to the
+model along with the message, as context only.
+
+- **What is read.** A mention inside a thread reads that thread
+  (`conversations.replies`): the root message and the newest replies. A top-level
+  mention reads the newest messages of the channel (`conversations.history`). A
+  1:1 DM is never read: only the message itself reaches the agent. A read covers
+  at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
+  `channel-reader` (default 1000, at most 10,000; any other value stops the
+  service at startup). The mention itself is not counted. Of the messages kept,
+  the newest are passed up to 256,000 characters in all; the older ones are
+  replaced by a line that counts them. The read uses the `*:history` scopes the
+  manifest already requests. Nothing it reads is stored.
+- **Who is included.** A message is passed to the model only when its sender is
+  one of:
+  - a member: a Slack user linked to an active Evenfire user (see
+    [Confirm your Slack identity](#confirm-your-slack-identity));
+  - this app;
+  - another Evenfire Slack app connected to the same workspace;
+  - a bot listed in this channel's **Other bots the app may read** (below).
+
+  Every other message, including posts from bots that are not listed, is left
+  out, and its text is never passed; the model sees one line that counts how many
+  messages from outside Evenfire were left out. Posts of Evenfire apps that carry
+  a notice marker (a Block Kit block whose `block_id` is
+  `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
+  events and results, plugin notifications) are shown to the model as notices,
+  not as requests. The marker is added from this release on, to those five kinds
+  only: notices posted before the upgrade, the app's replies and its tool
+  approval prompts are shown as the app's own messages. A person's message never
+  counts as a notice, even when it carries the same `block_id`.
+- **The allowlist of other bots.** To let the app read another bot's posts (a
+  CI bot, an alerting bot), add that bot's **member ID** to **Other bots the app
+  may read** on the channel's Slack settings in the Control UI, one per line. In
+  Slack, open the bot's profile and choose **Copy member ID** from its menu: the
+  ID starts with `U` or `W`. A bot ID that starts with `B` (the `bot_id` of its
+  messages) is refused, as are duplicates and more than 50 entries. A post sent
+  through an incoming webhook has no member ID and is always left out. Listed
+  bots are context only: a post from a bot never triggers the app. The list is
+  read on every mention, so removing a bot takes effect on the next read. On the
+  CRD path the field is
+  `spec.slackSettings.readableExternalBots`:
+
+  ```yaml
+  spec:
+    slackSettings:
+      readableExternalBots:
+        - U012AB3CD
+  ```
+
+  A cluster whose CRD predates the field drops it on save, and control-api then
+  refuses the save with 409 `communication_channel_crd_outdated` and rolls it
+  back. Apply the current CRD first (see [Upgrade order](#upgrade-order)).
+- **When the read fails.** The model is not called. The app replies once in the
+  conversation with
+  `I could not read this conversation (<reason>). Mention me again.`, where
+  `<reason>` is one of:
+
+  | Reason | Cause |
+  |---|---|
+  | `rate_limited` | Slack rate-limited the read. Mention the app again later. |
+  | `missing_scope` | The bot token lacks a `*:history` scope. Reinstall the app with the manifest scopes. |
+  | `not_in_channel` | The app is not a member of the channel. Invite it. |
+  | `channel_not_found` | Slack does not find the channel for this token. |
+  | `slack_unavailable` | Slack returned another error, timed out or returned a page that cannot be read, or `channel-reader` lost its Slack connection during the read. |
+  | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, or the channel's bot token belongs to another workspace). |
+  | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
+
+  Files attached to the message that were already uploaded before the read
+  failed are not used; they expire on their own.
+- **Reads outside these rules.** Only the read described here follows them. A
+  workflow or agent that reads Slack through the Host `slack` capability, or
+  through a Slack MCP server, is not limited to the senders above and does not
+  count or mark anything.
+
 ## Approvals over Slack
 
 **Enable Interactivity & Shortcuts with the same Request URL as Event
@@ -827,6 +905,16 @@ The release that adds email linking also deploys `mcp-host` after
 `channel-reader`, and control-ui last. Its order, the checks before and after
 it, and the window in which Slack approval notifications stop are in
 [Slack email linking rollout order](../deploy/releases-and-upgrades.md#slack-email-linking-rollout-order).
+
+The release that adds the conversation read (see
+[What the app reads when it is mentioned](#what-the-app-reads-when-it-is-mentioned))
+applies the CommunicationChannel CRD first, then deploys control-api and
+`mcp-host`, then `channel-reader`. A control-api newer than the CRD refuses a
+save of **Other bots the app may read** instead of dropping it. Until `mcp-host`
+is updated, a new `channel-reader` answers mentions in channels with the
+`host_upgrading` reply. An older `channel-reader` with a newer `mcp-host` runs
+turns as before, without the read. The release needs no reinstall of the Slack
+app.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third

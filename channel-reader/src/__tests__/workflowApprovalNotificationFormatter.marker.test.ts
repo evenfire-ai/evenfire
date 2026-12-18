@@ -1,0 +1,245 @@
+import { describe, expect, it } from 'vitest'
+import { SLACK_SECTION_TEXT_LIMIT } from '../channels/slackText'
+import type {
+  ApprovalRequestedNotificationDelivery,
+  NotificationDelivery,
+  PluginWorkloadSdkNotificationDelivery,
+  WorkflowRunCompletedNotificationDelivery,
+} from '../notificationDeliveryClient'
+import type { SlackBlock } from '../types'
+import { formatNotificationDelivery } from '../workflowApprovalNotificationFormatter'
+
+// S26 (X15): every Slack post the notification formatter builds carries one
+// section block whose block_id is `evenfire_notice:<kind>`, so a later context
+// read labels it a notice of that kind. Telegram and Teams get no Slack blocks.
+
+const APPROVAL_REQUEST_ID = '11111111-2222-4333-8444-555555555555'
+const WORKFLOW_RUN_ID = '66666666-7777-4888-9999-aaaaaaaaaaaa'
+
+function approvalDelivery(
+  overrides: Partial<ApprovalRequestedNotificationDelivery> = {},
+  payload: Partial<ApprovalRequestedNotificationDelivery['payload']> = {}
+): ApprovalRequestedNotificationDelivery {
+  return {
+    id: 'nd-approval',
+    eventType: 'approval.requested',
+    attempts: 1,
+    medium: 'slack',
+    providerUserId: 'U123',
+    providerWorkspaceId: 'T123',
+    providerChannelId: 'D123',
+    payload: {
+      approvalRequestId: APPROVAL_REQUEST_ID,
+      recipeNamespace: 'sandbox-recipes',
+      recipeName: 'due-diligence',
+      title: 'Approve',
+      body: 'Approve the run',
+      ...payload,
+    },
+    ...overrides,
+  }
+}
+
+function completedDelivery(
+  overrides: Partial<WorkflowRunCompletedNotificationDelivery> = {},
+  payload: Partial<WorkflowRunCompletedNotificationDelivery['payload']> = {}
+): WorkflowRunCompletedNotificationDelivery {
+  return {
+    id: 'nd-completed',
+    eventType: 'workflow.run.completed',
+    attempts: 1,
+    medium: 'slack',
+    providerUserId: 'U123',
+    providerWorkspaceId: 'T123',
+    providerChannelId: 'U123',
+    payload: {
+      workflowRunId: WORKFLOW_RUN_ID,
+      approvalRequestId: APPROVAL_REQUEST_ID,
+      recipeNamespace: 'sandbox-recipes',
+      recipeName: 'due-diligence',
+      phase: 'Succeeded',
+      providerMedium: 'slack',
+      providerChannelId: 'U123',
+      hasDownloadableItems: true,
+      ...payload,
+    },
+    ...overrides,
+  }
+}
+
+function pluginDelivery(
+  overrides: Partial<PluginWorkloadSdkNotificationDelivery> = {},
+  payload: Partial<PluginWorkloadSdkNotificationDelivery['payload']> = {}
+): PluginWorkloadSdkNotificationDelivery {
+  return {
+    id: 'nd-plugin',
+    eventType: 'plugin_workload_sdk.notification',
+    attempts: 1,
+    medium: 'slack',
+    providerUserId: 'U123',
+    providerWorkspaceId: 'T123',
+    providerChannelId: 'C123',
+    payload: {
+      notificationId: 'not-1',
+      origin: 'plugin_workload_sdk',
+      recipeNamespace: 'sandbox-recipes',
+      recipeName: 'sdk-recipe',
+      callerRef: 'api',
+      eventType: 'lead.followup.due',
+      title: 'Follow up',
+      body: 'Lead is due today',
+      ...payload,
+    },
+    ...overrides,
+  }
+}
+
+function sections(blocks: SlackBlock[] | undefined) {
+  return (blocks ?? []).filter(
+    (block): block is Extract<SlackBlock, { type: 'section' }> => block.type === 'section'
+  )
+}
+
+describe('formatNotificationDelivery Slack notice marker (S26, X15)', () => {
+  it.each<{
+    name: string
+    delivery: NotificationDelivery
+    kind: string
+    blockTypes: string[]
+  }>([
+    {
+      name: 'approval request with approve and deny buttons',
+      delivery: approvalDelivery(),
+      kind: 'approval_requested',
+      blockTypes: ['section', 'actions'],
+    },
+    {
+      name: 'approval request whose actions are not decisions',
+      delivery: approvalDelivery({}, { actions: [{ id: 'open:report', label: 'Open' }] }),
+      kind: 'approval_requested',
+      blockTypes: ['section'],
+    },
+    {
+      name: 'completion in a DM with a download',
+      delivery: completedDelivery(),
+      kind: 'workflow_run_completed',
+      blockTypes: ['section', 'actions'],
+    },
+    {
+      name: 'completion in a DM without downloadable items',
+      delivery: completedDelivery({}, { hasDownloadableItems: false }),
+      kind: 'workflow_run_completed',
+      blockTypes: ['section'],
+    },
+    {
+      name: 'failed completion in a DM',
+      delivery: completedDelivery({}, { phase: 'Failed' }),
+      kind: 'workflow_run_completed',
+      blockTypes: ['section'],
+    },
+    {
+      name: 'completion whose run id is not a UUID',
+      delivery: completedDelivery({}, { workflowRunId: 'not-a-uuid' }),
+      kind: 'workflow_run_completed',
+      blockTypes: ['section'],
+    },
+    {
+      name: 'completion in a shared channel that mentions the user',
+      delivery: completedDelivery({ providerChannelId: 'C123' }, { providerChannelId: 'C123' }),
+      kind: 'workflow_run_completed',
+      blockTypes: ['section', 'actions'],
+    },
+    {
+      name: 'completion in a shared channel whose user id is not a Slack member id',
+      delivery: completedDelivery(
+        { providerUserId: 'not-a-member', providerChannelId: 'C123' },
+        { providerChannelId: 'C123' }
+      ),
+      kind: 'workflow_run_completed',
+      blockTypes: ['section', 'actions'],
+    },
+    {
+      name: 'plugin notification',
+      delivery: pluginDelivery(),
+      kind: 'plugin_notification',
+      blockTypes: ['section'],
+    },
+  ])('marks the first section of a Slack $name', ({ delivery, kind, blockTypes }) => {
+    const formatted = formatNotificationDelivery(delivery, {
+      communicationChannelRef: 'channels/slack',
+    })
+    const blocks = formatted.sendOptions?.slackBlocks
+    expect(blocks?.map(block => block.type)).toEqual(blockTypes)
+    expect(blocks?.[0]).toEqual({
+      type: 'section',
+      block_id: `evenfire_notice:${kind}`,
+      text: { type: 'mrkdwn', text: formatted.content },
+    })
+    // Exactly one marker per post.
+    expect(blocks?.filter(block => block.block_id?.startsWith('evenfire_notice:'))).toHaveLength(1)
+  })
+
+  it('shows a plugin notification longer than one section over several, marking only the first', () => {
+    // Escaping makes the Slack text longer than what the plugin wrote; one
+    // section holds at most SLACK_SECTION_TEXT_LIMIT characters.
+    const body = Array.from({ length: 160 }, (_, index) => `line ${index} & <b>`).join('\n')
+    const formatted = formatNotificationDelivery(pluginDelivery({}, { body }))
+    const blocks = sections(formatted.sendOptions?.slackBlocks)
+
+    expect(formatted.content.length).toBeGreaterThan(SLACK_SECTION_TEXT_LIMIT)
+    expect(blocks.length).toBeGreaterThan(1)
+    expect(blocks.map(block => block.text.text).join('')).toBe(formatted.content)
+    for (const block of blocks) {
+      expect(block.text.text.length).toBeLessThanOrEqual(SLACK_SECTION_TEXT_LIMIT)
+    }
+    expect(blocks[0]?.block_id).toBe('evenfire_notice:plugin_notification')
+    expect(blocks.slice(1).every(block => block.block_id === undefined)).toBe(true)
+  })
+
+  it('never cuts an entity or a surrogate pair when a plugin notification has no line break', () => {
+    // 2999 characters, then `&amp;` across the limit: the cut moves to the `&`.
+    const entityBody = 'a'.repeat(SLACK_SECTION_TEXT_LIMIT - 1 - 'Follow up\n'.length) + '&' + 'b'
+    const entityBlocks = sections(
+      formatNotificationDelivery(pluginDelivery({}, { body: entityBody })).sendOptions?.slackBlocks
+    )
+    expect(entityBlocks.map(block => block.text.text.length)).toEqual([
+      SLACK_SECTION_TEXT_LIMIT - 1,
+      '&amp;b'.length,
+    ])
+    expect(entityBlocks[1]?.text.text).toBe('&amp;b')
+
+    // An emoji whose two halves straddle the limit stays whole.
+    const emojiBody = 'a'.repeat(SLACK_SECTION_TEXT_LIMIT - 1 - 'Follow up\n'.length) + '😀' + 'b'
+    const emojiBlocks = sections(
+      formatNotificationDelivery(pluginDelivery({}, { body: emojiBody })).sendOptions?.slackBlocks
+    )
+    expect(emojiBlocks.map(block => block.text.text.length)).toEqual([
+      SLACK_SECTION_TEXT_LIMIT - 1,
+      '😀b'.length,
+    ])
+    expect(emojiBlocks[1]?.text.text).toBe('😀b')
+  })
+
+  it.each<{ name: string; delivery: NotificationDelivery }>([
+    { name: 'Telegram approval request', delivery: approvalDelivery({ medium: 'telegram' }) },
+    {
+      name: 'Teams approval request',
+      delivery: approvalDelivery({ medium: 'teams' }),
+    },
+    {
+      name: 'Telegram completion',
+      delivery: completedDelivery({ medium: 'telegram' }, { providerMedium: 'telegram' }),
+    },
+    {
+      name: 'Teams completion',
+      delivery: completedDelivery({ medium: 'teams' }, { providerMedium: 'teams' }),
+    },
+    { name: 'Telegram plugin notification', delivery: pluginDelivery({ medium: 'telegram' }) },
+    { name: 'Teams plugin notification', delivery: pluginDelivery({ medium: 'teams' }) },
+  ])('gives a $name no Slack blocks', ({ delivery }) => {
+    const formatted = formatNotificationDelivery(delivery)
+    // Liveness: the formatter built the post for this medium.
+    expect(formatted.content.length).toBeGreaterThan(0)
+    expect(formatted.sendOptions?.slackBlocks).toBeUndefined()
+  })
+})

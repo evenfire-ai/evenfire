@@ -33,15 +33,25 @@ describe('formatNotificationDelivery — plugin_workload_sdk.notification (plan 
 
   // Slack reads `<!channel>`, `<@U…>` and `<url|label>` in message text as
   // live markup, so the Slack text is escaped; the other media keep it as is.
-  // Teams additionally marks the notice for a plain-text Adaptive Card.
+  // Teams additionally marks the notice for a plain-text Adaptive Card. Slack
+  // shows the escaped text in a section marked as a plugin notification notice.
   const markupTitle = '<!channel> deploy'
   const markupBody = 'see <https://example.invalid|docs> & ping <@U123>'
+  const escapedSlack =
+    '&lt;!channel&gt; deploy\nsee &lt;https://example.invalid|docs&gt; &amp; ping &lt;@U123&gt;'
   it.each([
     {
       medium: 'slack' as const,
-      expected:
-        '&lt;!channel&gt; deploy\nsee &lt;https://example.invalid|docs&gt; &amp; ping &lt;@U123&gt;',
-      expectedSendOptions: undefined,
+      expected: escapedSlack,
+      expectedSendOptions: {
+        slackBlocks: [
+          {
+            type: 'section',
+            block_id: 'evenfire_notice:plugin_notification',
+            text: { type: 'mrkdwn', text: escapedSlack },
+          },
+        ],
+      },
     },
     {
       medium: 'telegram' as const,
