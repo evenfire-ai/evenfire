@@ -524,13 +524,14 @@ need several steps, and does short or dependent work itself. By default, the
 spawn call itself shows no card. A `spec.approval.tools` entry or a guardrail `ask`
 rule that names `clerum__spawn_agent` can still card it.
 
-A helper follows the chat's approval mode, with one difference. When a helper
-makes a call that would show a card, the call does not run and, unless Desktop
-helper cards apply (below), no card is shown to the person. The call is handed
-back to the agent in the result, as an entry in `needs_approval`. The agent
-says which helper asked for it and why, and may make the call itself. The
-person then sees the normal card. In `allow_all`, a
-helper's calls run as the chat's own do. A helper cannot start helpers or
+A helper follows the chat's approval mode, with one difference: where a
+helper call that would show a card goes. If Desktop helper cards apply
+(below), the person decides it on a card in the parent chat. Otherwise, the
+call does not run and no card is shown to the person: it is handed back to the
+agent in the result, as an entry in `needs_approval`. The agent says which
+helper asked for it and why, and may make the call itself. The person then
+sees the normal card. In `allow_all`, a helper's calls run as the chat's own
+do. A helper cannot start helpers or
 workflows, change schedules, or use the browser or desktop. It has no
 `memory_write` tool, and its `file_write` refuses `MEMORY.md`, `daily/` and
 `memories/`. Its `shell_exec` is not limited the same way: where the chat's
@@ -557,8 +558,8 @@ The switch is read live: turning it off stops new spawns without a restart.
 With `spec.subAgents.helperApprovalCards` set to `true`, a helper call that
 needs the person's approval on a Desktop turn shows a card in the parent chat
 instead of being handed back. The setting is read once, when the spawn starts.
-A connector sign-in, and a call to a tool the helper does not have, are still
-handed back to the parent.
+A connector sign-in is still handed back to the parent. A call to a tool the
+helper does not have gets an error result and is not listed, as without cards.
 
 - One card is visible at a time for each parent turn. The other calls wait in
   order. The card's name is `Helper <label>: <tool>`, with ` (N more waiting)`
