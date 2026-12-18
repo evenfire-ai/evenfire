@@ -13,6 +13,7 @@ import {
   type HarnessChannelType,
   type SubAgentHarness,
   createSubAgentHarness,
+  harnessRunId,
 } from './helpers/subAgentHarness'
 
 const connectorCall = (id: string): ToolCall => ({
@@ -241,6 +242,87 @@ describe('sub-agent harness: turns that wait on a card', () => {
     })
     await harness.runTurn()
     expect(harness.modelCalls.filter(c => c.role === 'parent').length).toBeLessThan(uncappedCalls)
+  })
+
+  it('cancel(taskId) cancels an earlier chat turn while a later turn is the current one', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      maxConcurrent: 2,
+      chats: { other: { sender: 'harness-other-user' } },
+      script: {
+        parent: [[connectorCall('c1')], [connectorCall('c2')], 'parent after', 'parent after'],
+        helpers: {},
+      },
+    })
+    const first = await harness.startTurn()
+    await harness.waitForCard(first.taskId)
+    const second = await harness.startTurn('another chat', { chat: 'other' })
+    await harness.waitForCard(second.taskId)
+    expect(harness.currentTaskId).toBe(second.taskId)
+
+    harness.cancel(first.taskId)
+    expect(harness.lifecycle.getStatus(first.taskId)).toBe('cancelled')
+    expect(harness.lifecycle.getStatus(second.taskId)).not.toBe('cancelled')
+    // The later turn's card is the one still pending.
+    expect(harness.agent.getPendingApprovals().map(p => p.userId)).toEqual(['harness-other-user'])
+  })
+
+  it('a turn cancelled before the processor dispatched it never runs, and its settled resolves', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      maxConcurrent: 1,
+      script: { parent: [[connectorCall('c1')], 'parent after', 'second turn'], helpers: {} },
+    })
+    // The first turn holds the only slot while its card is open.
+    const first = await harness.startTurn()
+    await harness.waitForCard(first.taskId)
+    const second = await harness.startTurn('queued behind the card')
+    expect(harness.lifecycle.getStatus(second.taskId)).toBe('pending')
+
+    harness.cancel(second.taskId)
+    await second.settled
+    expect(harness.lifecycle.getStatus(second.taskId)).toBe('cancelled')
+    expect(harness.dispatched).toEqual([first.taskId])
+    // Positive control: the first turn still runs to its end once decided.
+    expect(await harness.decide('approve', harness.channelOf())).toEqual({ success: true })
+    await vi.waitFor(() => expect(harness!.replies).toEqual(['parent after']))
+    expect(harness.dispatched).toEqual([first.taskId])
+  })
+
+  it('a thread id gives two chats of one sender on one Host ref their own sessions', async () => {
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      maxConcurrent: 2,
+      chats: { second: { sender: HARNESS_SENDER, threadId: 'chat-two' } },
+      script: { parent: ['first reply', 'second reply'], helpers: {} },
+    })
+    expect(harness.chatSessionKey()).toBe(`${HARNESS_SENDER}:rpc:fixture-host:default`)
+    expect(harness.chatSessionKey('second')).toBe(`${HARNESS_SENDER}:rpc:fixture-host:chat-two`)
+    await harness.runTurn('in the first chat')
+    await harness.runTurn('in the second chat', { chat: 'second' })
+    expect(harness.replies).toEqual(['first reply', 'second reply'])
+    expect(harness.chatConversation()).not.toBe(harness.chatConversation('second'))
+    expect(harness.chatConversation('second')?.turns.map(t => t.user_input)).toEqual([
+      'in the second chat',
+    ])
+    expect(harness.chatConversation()?.turns.map(t => t.user_input)).toEqual(['in the first chat'])
+  })
+
+  it('a traced turn carries a UUID-shaped run id on its governed events', async () => {
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      trace: true,
+      script: { parent: ['traced reply'], helpers: {} },
+    })
+    await harness.runTurn()
+    expect(harness.governedEvents.length).toBeGreaterThan(0)
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    for (const event of harness.governedEvents) {
+      expect(event.runId).toBe(harnessRunId(1))
+      expect(event.runId).toMatch(uuid)
+    }
   })
 
   it('classifyCommand answers each command with its own verdict', async () => {

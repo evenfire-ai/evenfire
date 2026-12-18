@@ -135,6 +135,31 @@ export interface HarnessChatSpec {
   channelId?: string
   /** Default: the first chat's. */
   hostRef?: string
+  /**
+   * The message's thread id: on `rpc` the chat id within the Host, so two
+   * chats of one sender on one Host ref get their own sessions. Default none.
+   */
+  threadId?: string
+}
+
+/** A governed run event as the harness's reporter received it. */
+export interface HarnessGovernedEvent {
+  sourceEventId: string
+  eventType: string
+  runId?: string
+  approvalRequestId?: string
+  hostRef?: string
+  sessionId?: string | null
+  origin?: string
+  payload?: Record<string, unknown>
+}
+
+/**
+ * The trace run id of the harness's n-th message: UUID-shaped, because
+ * control-api binds a governed event to its run only when the run id is a UUID.
+ */
+export function harnessRunId(messageSeq: number): string {
+  return `00000000-0000-4000-8000-${String(messageSeq).padStart(12, '0')}`
 }
 
 export interface SubAgentHarnessOptions {
@@ -553,17 +578,9 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
     { enqueue: (event: Record<string, unknown>) => usageEvents.push(event) } as never,
     { host_ref: 'fixture-host', context_ref: null, llm_secret_name: null }
   )
-  const governedEvents: Array<{
-    sourceEventId: string
-    eventType: string
-    payload?: Record<string, unknown>
-  }> = []
+  const governedEvents: HarnessGovernedEvent[] = []
   agent.setGovernedRunReporter({
-    enqueue: (event: {
-      sourceEventId: string
-      eventType: string
-      payload?: Record<string, unknown>
-    }) => governedEvents.push(event),
+    enqueue: (event: HarnessGovernedEvent) => governedEvents.push(event),
   } as never)
 
   // ── Store ──────────────────────────────────────────────────────────────
@@ -636,6 +653,7 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
       channelId,
       sender: spec.sender,
       hostRef: chatHostRef,
+      ...(spec.threadId !== undefined ? { threadId: spec.threadId } : {}),
       ...(opts.channelType === 'rpc' ? { metadata: { teamId: HARNESS_TEAM } } : {}),
     }
     const sessionKey = resolveCanonicalSessionKey({
@@ -720,11 +738,14 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
       ? { allowed: true as const, maxTaskTokens: opts.taskTokenCap }
       : undefined
   let sessionProcessor: SessionProcessor | undefined
+  /** Tasks whose run the session processor started, in dispatch order. */
+  const dispatched: string[] = []
   if (opts.maxConcurrent !== undefined) {
     sessionProcessor = new SessionProcessor({
       maxConcurrent: opts.maxConcurrent,
       lifecycle,
       executor: async (task: Task) => {
+        dispatched.push(task.id)
         const entry = executionOf(task.id)
         try {
           const keepLocked = await agent.executeTask(task)
@@ -737,6 +758,14 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
       },
       ...(budgetVerdict ? { checkTaskBudget: async () => budgetVerdict } : {}),
     })
+    // A turn that ends while it still waits in the processor's queue (a cancel
+    // moves it from pending straight to cancelled) never runs: the processor
+    // skips it when its session's turn comes. Its `settled` resolves at the
+    // cancel, so a caller can await it; `dispatched` tells it never ran.
+    lifecycle.on('transition', (ev: { taskId: string; from: string | null; to: string }) => {
+      if (ev.from !== 'pending' || !executions.has(ev.taskId)) return
+      if (ev.to === 'cancelled' || ev.to === 'failed') executionOf(ev.taskId).done()
+    })
     agent.setSessionProcessor(sessionProcessor)
   }
 
@@ -744,7 +773,9 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
    * Sends one message through `IncomingMessageHandler` and returns once the
    * turn started. `settled` resolves when the run's executor returns, which for
    * a turn that opens a card is when it suspends; a helper card is a wait
-   * inside the run, so `settled` stays pending until it is decided.
+   * inside the run, so `settled` stays pending until it is decided. In
+   * multi-chat mode a turn cancelled before the processor dispatched it never
+   * runs, and its `settled` resolves at the cancel.
    */
   async function startTurn(
     content = opts.content ?? 'please look into it',
@@ -764,7 +795,7 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
         ? {
             traceContext: {
               version: 1,
-              runId: `fixture-run-${messageSeq}`,
+              runId: harnessRunId(messageSeq),
               sessionId: 'fixture-session',
               origin: 'direct_chat',
               correlationRefs: [],
@@ -1008,9 +1039,14 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
     hostChange(spec: { subAgents?: unknown }): void {
       applySubAgentsFromHost(agent, spec)
     },
-    cancel(): void {
-      if (!currentTaskId) throw new Error('no task to cancel')
-      lifecycle.transition(currentTaskId, 'cancelled', 'user_requested')
+    /** Cancels a turn as the person's Stop does. Default: the last started turn. */
+    cancel(taskId = currentTaskId): void {
+      if (!taskId) throw new Error('no task to cancel')
+      lifecycle.transition(taskId, 'cancelled', 'user_requested')
+    },
+    /** Multi-chat mode: the tasks whose run the session processor started, in order. */
+    get dispatched(): readonly string[] {
+      return dispatched
     },
     abandonAndReopen,
     async dispose(): Promise<void> {
