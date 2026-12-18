@@ -77,10 +77,18 @@ describe('retireDesktopUser', () => {
 
   it('retires an active linked user atomically with exact control-admin actor and audit correlation', async () => {
     const { retireDesktopUser } = await import('../src/services/directory/users.js')
+    const authorize = vi.fn(async () => {
+      const [sql, params] = mocks.txQuery.mock.calls.at(-1) ?? []
+      expect(String(sql)).toContain('FROM users')
+      expect(String(sql)).toContain('FOR UPDATE')
+      expect(params).toEqual([USER_ID])
+    })
     mocks.txQuery
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
-      .mockResolvedValueOnce({ rows: [{ has_link_history: true }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
+      // The user's active Slack identities, read before the account disable.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ lifecycle_version: 2 }], rowCount: 1 })
@@ -93,7 +101,8 @@ describe('retireDesktopUser', () => {
         USER_ID,
         'policy retirement',
         'idem-admin-1',
-        'request-admin-1'
+        'request-admin-1',
+        { authorize }
       )
     ).resolves.toEqual({
       id: USER_ID,
@@ -102,6 +111,7 @@ describe('retireDesktopUser', () => {
       lifecycleVersion: 2,
       replayed: false,
     })
+    expect(authorize).toHaveBeenCalledOnce()
 
     expect(mocks.retireParentInTransaction).toHaveBeenCalledWith(
       expect.anything(),
@@ -114,18 +124,18 @@ describe('retireDesktopUser', () => {
         operationId: OPERATION_ID,
       })
     )
-    const userUpdate = String(mocks.txQuery.mock.calls[5]?.[0])
+    const userUpdate = String(mocks.txQuery.mock.calls[6]?.[0])
     expect(userUpdate).toContain("lifecycle_state = 'retired'")
-    expect(String(mocks.txQuery.mock.calls[3]?.[0])).toContain(
+    expect(String(mocks.txQuery.mock.calls[4]?.[0])).toContain(
       'UPDATE workflow_approval_medium_accounts'
     )
-    expect(String(mocks.txQuery.mock.calls[4]?.[0])).toContain(
+    expect(String(mocks.txQuery.mock.calls[5]?.[0])).toContain(
       'UPDATE workflow_approval_medium_challenges'
     )
     expect(userUpdate).toContain('retired_by_control_admin_id = $4::uuid')
     expect(userUpdate).toContain('retired_by_desktop_user_id = $5::uuid')
     expect(userUpdate).toContain('lifecycle_version = $8')
-    expect(mocks.txQuery.mock.calls[5]?.[1]).toEqual([
+    expect(mocks.txQuery.mock.calls[6]?.[1]).toEqual([
       USER_ID,
       'policy retirement',
       'control_admin',
@@ -142,7 +152,9 @@ describe('retireDesktopUser', () => {
     mocks.txQuery
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
-      .mockResolvedValueOnce({ rows: [{ has_link_history: true }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
+      // The user's active Slack identities, read before the account disable.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ lifecycle_version: 2 }], rowCount: 1 })
@@ -163,7 +175,7 @@ describe('retireDesktopUser', () => {
         actor: { kind: 'platform_user', desktopUserId: MANAGER_ID },
       })
     )
-    expect(mocks.txQuery.mock.calls[5]?.[1]).toEqual([
+    expect(mocks.txQuery.mock.calls[6]?.[1]).toEqual([
       USER_ID,
       'manager retirement',
       'platform_user',
@@ -178,6 +190,7 @@ describe('retireDesktopUser', () => {
   it('returns the stored terminal outcome for an identical idempotency retry without re-emitting events', async () => {
     const { retireDesktopUser } = await import('../src/services/directory/users.js')
     const actor = { kind: 'control_admin' as const, controlAdminId: ADMIN_ID }
+    const authorize = vi.fn(async () => undefined)
     mocks.txQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
       rows: [
         {
@@ -192,7 +205,9 @@ describe('retireDesktopUser', () => {
     })
 
     await expect(
-      retireDesktopUser(actor, USER_ID, 'policy retirement', 'idem-retry-1', 'request-retry-2')
+      retireDesktopUser(actor, USER_ID, 'policy retirement', 'idem-retry-1', 'request-retry-2', {
+        authorize,
+      })
     ).resolves.toEqual({
       id: USER_ID,
       outcome: 'retired',
@@ -201,6 +216,7 @@ describe('retireDesktopUser', () => {
       replayed: true,
     })
     expect(mocks.retireParentInTransaction).not.toHaveBeenCalled()
+    expect(authorize).not.toHaveBeenCalled()
     expect(String(mocks.txQuery.mock.calls[0]?.[0])).toContain('ON CONFLICT DO NOTHING')
     expect(String(mocks.txQuery.mock.calls[1]?.[0])).toContain('FOR UPDATE')
   })
@@ -230,12 +246,14 @@ describe('retireDesktopUser', () => {
     expect(mocks.retireParentInTransaction).not.toHaveBeenCalled()
   })
 
-  it('keeps the legacy hard-delete only for users with no operator-link history and persists its replay result', async () => {
+  it('keeps the legacy hard-delete only for users with no operator-link or OIDC-link history while OIDC member sign-in is off, and persists its replay result', async () => {
     const { retireDesktopUser } = await import('../src/services/directory/users.js')
     mocks.txQuery
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
-      .mockResolvedValueOnce({ rows: [{ has_link_history: false }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: false }], rowCount: 1 })
+      // The user's active Slack identities, read before the account disable.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ id: USER_ID }], rowCount: 1 })
@@ -257,8 +275,8 @@ describe('retireDesktopUser', () => {
       replayed: false,
     })
     expect(mocks.retireParentInTransaction).not.toHaveBeenCalled()
-    expect(String(mocks.txQuery.mock.calls[5]?.[0])).toContain('DELETE FROM users')
-    expect(String(mocks.txQuery.mock.calls[6]?.[0])).toContain("outcome = 'deleted'")
+    expect(String(mocks.txQuery.mock.calls[6]?.[0])).toContain('DELETE FROM users')
+    expect(String(mocks.txQuery.mock.calls[7]?.[0])).toContain("outcome = 'deleted'")
   })
 
   it('retires a user after the Control UI already revoked the operator generation', async () => {
@@ -266,7 +284,9 @@ describe('retireDesktopUser', () => {
     mocks.txQuery
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
-      .mockResolvedValueOnce({ rows: [{ has_link_history: true }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
+      // The user's active Slack identities, read before the account disable.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ lifecycle_version: 2 }], rowCount: 1 })
@@ -311,7 +331,7 @@ describe('retireDesktopUser', () => {
     mocks.txQuery
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
-      .mockResolvedValueOnce({ rows: [{ has_link_history: true }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
     mocks.retireParentInTransaction.mockRejectedValueOnce(new Error('audit unavailable'))
 
     await expect(
@@ -324,9 +344,11 @@ describe('retireDesktopUser', () => {
       )
     ).rejects.toThrow('audit unavailable')
     expect(transactionState).toEqual({ committed: false, rolledBack: true })
-    expect(mocks.txQuery.mock.calls.map(([sql]) => String(sql))).not.toContain(
+    expect(mocks.txQuery.mock.calls.map(([sql]) => String(sql))).not.toContainEqual(
       expect.stringContaining("lifecycle_state = 'retired'")
     )
+    // The operation claim, the user FOR UPDATE and the history read ran, and nothing after them.
+    expect(mocks.txQuery).toHaveBeenCalledTimes(3)
   })
 
   it('fails closed on a stale lifecycle row version and does not complete the outcome record', async () => {
@@ -334,7 +356,9 @@ describe('retireDesktopUser', () => {
     mocks.txQuery
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser(7))
-      .mockResolvedValueOnce({ rows: [{ has_link_history: true }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
+      // The user's active Slack identities, read before the account disable.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
@@ -349,8 +373,8 @@ describe('retireDesktopUser', () => {
         'request-cas-1'
       )
     ).rejects.toMatchObject({ code: 'retirement_conflict' })
-    expect(mocks.txQuery).toHaveBeenCalledTimes(6)
-    expect(String(mocks.txQuery.mock.calls[5]?.[0])).toContain('lifecycle_version = $8')
+    expect(mocks.txQuery).toHaveBeenCalledTimes(7)
+    expect(String(mocks.txQuery.mock.calls[6]?.[0])).toContain('lifecycle_version = $8')
   })
 
   it('rejects an actor with the wrong typed identity field before opening a transaction', async () => {
@@ -374,7 +398,9 @@ describe('retireDesktopUser', () => {
     mocks.txQuery
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
-      .mockResolvedValueOnce({ rows: [{ has_link_history: false }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ has_operator_link_history: false }], rowCount: 1 })
+      // The user's active Slack identities, read before the account disable.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ lifecycle_version: 2 }], rowCount: 1 })
@@ -402,9 +428,10 @@ describe('retireDesktopUser', () => {
     expect(mocks.withTransaction).not.toHaveBeenCalled()
     const sqls = mocks.txQuery.mock.calls.map(([sql]) => String(sql))
     expect(sqls.some(sql => sql.includes('DELETE FROM users'))).toBe(false)
-    expect(sqls[3]).toContain('UPDATE workflow_approval_medium_accounts')
-    expect(sqls[4]).toContain('UPDATE workflow_approval_medium_challenges')
-    expect(sqls[5]).toContain("SET lifecycle_state = 'retired'")
-    expect(sqls[6]).toContain("outcome = 'retired'")
+    expect(sqls[3]).toContain('FROM external_channel_identities')
+    expect(sqls[4]).toContain('UPDATE workflow_approval_medium_accounts')
+    expect(sqls[5]).toContain('UPDATE workflow_approval_medium_challenges')
+    expect(sqls[6]).toContain("SET lifecycle_state = 'retired'")
+    expect(sqls[7]).toContain("outcome = 'retired'")
   })
 })

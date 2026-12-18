@@ -55,12 +55,13 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | [Connect Microsoft Teams](how-to/connect-teams.md)                            | Teams CLI bot registration, endpoint, conversation verify                 |
 | [Use the Desktop App](how-to/use-the-desktop-app.md)                          | Daily use: chat, attachments, approvals, EvenDrive, shortcuts, deep links |
 | [Configure guardrails](how-to/configure-guardrails.md)                        | Tool-call rules, installed guardrail hooks, built-ins                     |
-| [Connect an OAuth connector](how-to/connect-oauth-connector.md)               | Remote and OAuth MCP servers, user authorization, connector credentials   |
+| [Connect an OAuth connector](how-to/connect-oauth-connector.md)               | Remote/OAuth MCP servers, Microsoft 365 (Entra ID), user auth, secrets    |
 | [Configure approvals](how-to/configure-approvals.md)                          | Human-in-the-loop tool gates                                              |
 | [Add an MCP server](how-to/add-mcp-server.md)                                 | Dev-mode JSON, CRD, or Control UI path                                    |
 | [Desktop setup & updates](how-to/desktop-setup-and-updates.md)                | Environments, invitation setup, updates                                   |
 | [Manage users and teams](how-to/manage-users-and-teams.md)                    | Members, teams, roles, control admins, agent access                       |
 | [Member invitations on self-hosted](how-to/member-invitations-self-hosted.md) | Hosted mode zero-config emails vs running your own service                |
+| [OIDC sign-in](../control-api/README.md#oidc-member-sign-in-unreleased)       | Member sign-in (unreleased, off by default) and a provider checklist      |
 | [Track usage & set budgets](how-to/token-budgets-and-usage.md)                | Enable budgets, scope, block vs warn                                      |
 | [Connect to the registry](how-to/connect-to-registry.md)                      | Self-hosted registry connect flow                                         |
 | [Publish a plugin](how-to/publish-plugin-to-registry.md)                      | Publish under your org with an `efrk_` key                                |
@@ -87,6 +88,8 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | **Upgrade notes**                                                                |                                                                  |
 | [Workflow output PVC upgrade](deploy/workflow-output-pvc-upgrade.md)             | Per-recipe output PVC ownership change                           |
 | [Plugin Workload SDK upgrade](deploy/plugin-workload-sdk-upgrade.md)             | promptBridge / clientNotifications rollout order and migration   |
+| [Host PVC layout upgrade](deploy/host-pvc-layout-upgrade.md)                     | Upgrading stateless Hosts from v0.10.x / v0.11.x                 |
+| [LLM catalog seed retirement](deploy/llm-catalog-seed-retirement-upgrade.md)     | `0135_llm_retire_seeded_catalog`: seeds handed over, prices kept |
 | **Runbooks**                                                                     |                                                                  |
 | [GFS permission store](deploy/gfs-permission-store.md)                           | `gfs_controller` DB credential: provisioning, rotation, recovery |
 | [Password work ownership recovery](how-to/password-work-ownership-recovery.md)   | Recover the bcrypt work-bounding singleton                       |
@@ -112,6 +115,7 @@ Design-level explanations of specific subsystems. Read the overview first.
 | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
 | [Diagrams](architecture/diagrams/)                                                                 | Excalidraw sources                                                  |
 | [Stateless agent invariants](architecture/stateless-invariants.md)                                 | Guardrails for the suspend/wake agent lifecycle                     |
+| [Host storage layout](architecture/host-storage-layout.md)                                         | Workspace PVC layout, merge init, database failures, rollback rule  |
 | [HCC readiness flows](architecture/hcc-readiness-flows.md)                                         | Probe vs data-path readiness in host-context-controller             |
 | [Live entity-change semantics](architecture/live-entity-change-consumer-semantics.md)              | Latest-state convergence contract for live UI updates               |
 | [Governed tracing](architecture/governed-tracing.md)                                               | Control-plane evidence of what agents, admins, controllers did      |
@@ -142,6 +146,7 @@ Contributor-facing. Most assume a local development cluster and the lanes in
 | [Stateless idle calibration](testing/stateless-idle-calibration.md)                  | Measuring the stateless time-to-idle                |
 | [Local measurements](testing/local-measurements.md)                                  | Running benchmarks through the intake gate          |
 | [CodeQL rate-limiting dispositions](how-to/codeql-js-missing-rate-limiting.md)       | Audited dispositions for `js/missing-rate-limiting` |
+| [Dependency scanning](testing/dependency-scanning.md)                                | CI advisory gates, incl. React inside `next`        |
 
 ## For coding agents
 
@@ -168,6 +173,8 @@ as user docs: [design/](design/README.md).
 | [Governance](../GOVERNANCE.md)                 | How the project is run                |
 | [Code of conduct](../CODE_OF_CONDUCT.md)       | Community standards                   |
 | [License](../LICENSE)                          | MPL-2.0 (open source)                 |
+| [Contributions](../CLA.md)                     | Same license for contributions; no CLA |
+| [Trademarks](../TRADEMARK.md)                  | evenfire and Clerum names and logos   |
 
 ## Finding things
 

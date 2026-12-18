@@ -4,6 +4,11 @@ import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
+import { useTabReferenceSuggestionContext } from '@contexts/TabReferenceSuggestionContext'
+import {
+  FILE_REFERENCE_MAX_COUNT,
+  LOCATION_REFERENCE_MAX_COUNT,
+} from '@clerum/gfs-interaction-policy'
 import { Button, IconButton, MenuItem } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import {
@@ -27,21 +32,31 @@ import {
   composerImageBudget,
   composerImageCountedBytes,
 } from '@constants/attachments'
+import { LOCATION_REFERENCE_LIMIT_REASON } from '@constants/tabReferenceSuggestion'
 import { useContextsDataController } from '@hooks/domain/useContextsDataController'
 import { useMcpServersDataController } from '@hooks/domain/useMcpServersDataController'
 import { useClickOutside } from '@hooks/useClickOutside'
 import { useComposerDraft } from '@hooks/useComposerDraft'
 import { useFlyoutPosition } from '@hooks/useFlyoutPosition'
 import { useHostModels } from '@hooks/useHostModels'
+import { endComposerDraftHandoff } from '@lib/composerDraftStore'
 import { formatFileSize } from '@lib/composerFileAdmission'
-import { readImageHeaderDimensions } from '@lib/imageHeaderDimensions'
+import { composerImageDimensionError } from '@lib/composerImageValidation'
+import {
+  countGlobalFileReferences,
+  countGlobalFolderReferences,
+  isGlobalFileReferenced,
+  isGlobalFolderReferenced,
+} from '@lib/tabReferenceSuggestion'
 import type { WorkflowRecipeListResult } from '../../../../src/types'
 import type {
   ComposerFileAttachment,
   ComposerImageAttachment,
   ComposerReferenceAttachment,
+  ReadyComposerFileAttachment,
 } from '../../uiTypes'
 import { AnnotationCanvas } from './AnnotationCanvas'
+import { ApprovalModePicker } from './ApprovalModePicker'
 import { ComposerAgentFilesModal } from './ComposerAgentFilesModal'
 import { ComposerGlobalFilesModal } from './ComposerGlobalFilesModal'
 import { ModelSelector } from './ModelSelector'
@@ -59,6 +74,7 @@ function getComposerReferenceTypeLabel(type: ComposerReferenceAttachment['type']
   if (type === 'plugin') return 'Plugin'
   if (type === 'connector') return 'Connector'
   if (type === 'global_file') return 'Global File'
+  if (type === 'global_folder') return 'Global Folder'
   return 'Agent File'
 }
 
@@ -78,35 +94,6 @@ function composerTotalLimitLabel(
   return `${formatComposerMebibytes(total.labelBytes)} ${sizeUnit}`
 }
 
-function bytesFromBase64(data: string): Uint8Array | null {
-  try {
-    const binary = atob(data)
-    const bytes = new Uint8Array(binary.length)
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index)
-    }
-    return bytes
-  } catch {
-    return null
-  }
-}
-
-function composerImageDimensionRejection(
-  name: string,
-  mimeType: ComposerImageAttachment['mimeType'],
-  dataBase64: string,
-  maxDimension: number | null
-): string | null {
-  if (maxDimension == null) return null
-  const bytes = bytesFromBase64(dataBase64)
-  const dimensions = bytes ? readImageHeaderDimensions(mimeType, bytes) : null
-  if (!dimensions) return null
-  if (dimensions.width > maxDimension || dimensions.height > maxDimension) {
-    return `${name || 'Image'} is too large. Max resolution is ${maxDimension} px.`
-  }
-  return null
-}
-
 function composerImageExceedsPerImageBudget(sizeBytes: number, maxImageBytes: number): boolean {
   return sizeBytes > maxImageBytes
 }
@@ -119,10 +106,19 @@ function composerPerImageLimitMessage(
   return `${name || 'Image'} is too large. Max size is ${formatComposerMebibytes(maxImageBytes)} ${sizeUnit}.`
 }
 
+function composerReaderIsSupported(
+  reader: ReadyComposerFileAttachment['classification']['reader']
+): boolean {
+  // An unknown value from an incompatible producer fails closed instead of
+  // silently presenting a document as readable.
+  return reader === 'text' || reader === 'pdf' || reader === 'xlsx'
+}
+
 function getComposerReferenceIcon(attachment: ComposerReferenceAttachment) {
   if (attachment.type === 'plugin') return <IconWorkflows />
   if (attachment.type === 'connector') return <IconConnectors />
   if (attachment.type === 'global_file') return <GfsFileIcon name={attachment.label} />
+  // Folders and agent files share the icon the file browsers give a folder.
   return <IconContexts />
 }
 
@@ -130,7 +126,7 @@ function getComposerReferenceIcon(attachment: ComposerReferenceAttachment) {
 function getComposerFileMeta(file: ComposerFileAttachment): string {
   if (file.status !== 'ready') return 'Reading...'
   const size = formatFileSize(file.sizeBytes)
-  if (file.classification.reader === 'none') return `${size} · No reader available`
+  if (!composerReaderIsSupported(file.classification.reader)) return `${size} · No reader available`
   return `${size} · ${file.classification.class}`
 }
 
@@ -140,7 +136,7 @@ function getComposerFileNotice(file: ComposerFileAttachment): string | null {
   if (file.classification.mismatch) {
     return `${file.filename} looks like a ${file.classification.class} file, not what its name or type says. It is attached as it is.`
   }
-  if (file.classification.reader === 'none') {
+  if (!composerReaderIsSupported(file.classification.reader)) {
     return `${file.filename} is attached, but the agent has no reader for this kind of file.`
   }
   return null
@@ -157,11 +153,16 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
     agentError,
     failedAgentSend,
     activeChatId,
+    workspaceChatTabId,
+    composerDraftOwnerId,
+    composerAttachmentOwnerKey,
+    requiresWorkspaceDraftOwner,
     activeMessageCount,
     composerFocusRequestId,
   } = useChatComposerStateContext()
   const {
     clearComposerSendError,
+    captureComposerImageReadOwner,
     handleAddComposerImageAttachments: onAddComposerImageAttachments,
     handleUpdateComposerImageAttachment: onUpdateComposerImageAttachment,
     handleRemoveComposerImageAttachment: onRemoveComposerImageAttachment,
@@ -169,12 +170,15 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
     handleRemoveComposerFileAttachment: onRemoveComposerFileAttachment,
     handleAddComposerReferenceAttachments: onAddComposerReferenceAttachments,
     handleRemoveComposerReferenceAttachment: onRemoveComposerReferenceAttachment,
+    handleClearComposerAttachments: onClearComposerAttachments,
     handleSendAgentMessage: onSend,
     handleRetryFailedAgentSend: onRetryFailedSend,
     handleRecoverFailedAgentSend: onRecoverFailedSend,
     handleDiscardFailedAgentSend: onDiscardFailedSend,
   } = useAgentChatActionsContext()
   const { hostRuntimeStatus } = useMcpRuntimeContext()
+  const { candidate: suggestedReference, accept: acceptSuggestedReference } =
+    useTabReferenceSuggestionContext()
   const {
     selectedAgentMcpServers,
     agentContextByName,
@@ -184,8 +188,26 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   })
   const { sharedFilesByContext, refreshSharedFiles } = useContextsDataController()
 
-  const [composerAttachmentError, setComposerAttachmentError] = useState<string | null>(null)
+  const [composerAttachmentErrors, setComposerAttachmentErrors] = useState<Map<string, string>>(
+    () => new Map()
+  )
+  const composerOwnerKey = composerAttachmentOwnerKey ?? JSON.stringify(['ordinary-saved-composer'])
+  const composerOwnerKeyRef = useRef(composerOwnerKey)
+  composerOwnerKeyRef.current = composerOwnerKey
+  const composerAttachmentError = composerAttachmentErrors.get(composerOwnerKey) ?? null
+  const setComposerAttachmentError = useCallback(
+    (error: string | null) => {
+      setComposerAttachmentErrors(previous => {
+        const next = new Map(previous)
+        if (error === null) next.delete(composerOwnerKey)
+        else next.set(composerOwnerKey, error)
+        return next
+      })
+    },
+    [composerOwnerKey]
+  )
   const [composerMenuOpen, setComposerMenuOpen] = useState(false)
+  const agentFilesModalBindingRef = useRef<{ contextId: string; ownerKey: string } | null>(null)
   const [composerSubmenu, setComposerSubmenu] = useState<
     'plugins' | 'connectors' | 'agent-files' | null
   >(null)
@@ -202,8 +224,26 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   // Per-chat draft from the module-scoped store. Typing only re-renders this
   // component (it's the sole subscriber); the value is restored automatically when
   // activeChatId changes and survives the inline→docked composer swap.
-  const [draft, setDraft] = useComposerDraft(activeChatId, selectedAgent ?? undefined)
+  const [draft, setDraft] = useComposerDraft(
+    activeChatId,
+    selectedAgent ?? undefined,
+    composerDraftOwnerId ?? workspaceChatTabId,
+    requiresWorkspaceDraftOwner
+  )
+  const hasWorkspaceDraftOwner = Boolean(composerDraftOwnerId ?? workspaceChatTabId)
+  const canEditDraft =
+    !requiresWorkspaceDraftOwner || Boolean(activeChatId) || hasWorkspaceDraftOwner
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null)
+  const draftOwnerId = composerDraftOwnerId ?? workspaceChatTabId
+  const bindComposerInput = useCallback(
+    (input: HTMLTextAreaElement | null) => {
+      if (!input && composerInputRef.current && !activeChatId && draftOwnerId)
+        endComposerDraftHandoff(draftOwnerId)
+      composerInputRef.current = input
+    },
+    [activeChatId, draftOwnerId]
+  )
+  const autoFocusFrameRef = useRef<number | null>(null)
   const composerInputWidthRef = useRef<number | null>(null)
   const composerFileInputRef = useRef<HTMLInputElement | null>(null)
   const composerMenuRef = useRef<HTMLSpanElement | null>(null)
@@ -252,6 +292,33 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   const agentFilesAvailable = Boolean(agentFilesState?.items?.length)
   const agentFilesDisabled = agentFilesLoading || !agentFilesAvailable
 
+  const addAgentFileReferences = useCallback(
+    (references: ComposerReferenceAttachment[]) => {
+      const binding = agentFilesModalBindingRef.current
+      if (
+        !binding ||
+        binding.contextId !== selectedAgentContext ||
+        binding.ownerKey !== composerOwnerKey
+      ) {
+        return
+      }
+      onAddComposerReferenceAttachments(references)
+    },
+    [composerOwnerKey, onAddComposerReferenceAttachments, selectedAgentContext]
+  )
+
+  useEffect(() => {
+    const binding = agentFilesModalBindingRef.current
+    if (
+      agentFilesModalOpen &&
+      binding &&
+      (binding.contextId !== selectedAgentContext || binding.ownerKey !== composerOwnerKey)
+    ) {
+      setAgentFilesModalOpen(false)
+      agentFilesModalBindingRef.current = null
+    }
+  }, [agentFilesModalOpen, composerOwnerKey, selectedAgentContext])
+
   // Both refs: the submenu is portaled to document.body, so a mousedown on a
   // submenu item is outside `composerMenuRef` and would close the menu before
   // the item's click fires.
@@ -294,7 +361,12 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
 
   // Clear attachment error when agent changes
   useEffect(() => {
-    setComposerAttachmentError(null)
+    const ownerKey = composerOwnerKeyRef.current
+    setComposerAttachmentErrors(previous => {
+      const next = new Map(previous)
+      next.delete(ownerKey)
+      return next
+    })
     setComposerMenuOpen(false)
     setComposerSubmenu(null)
     setPluginsLoaded(false)
@@ -380,9 +452,25 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   // Auto-focus composer after sending
   useEffect(() => {
     if (!activeChatId || activeMessageCount > 0 || agentSending) return
-    window.requestAnimationFrame(() => {
+    autoFocusFrameRef.current = window.requestAnimationFrame(() => {
+      autoFocusFrameRef.current = null
+      const activeElement = document.activeElement
+      if (
+        activeElement instanceof HTMLElement &&
+        activeElement.matches(
+          '.compact-navigation-toggle, .sidebar-compact-close, [data-compact-navigation-focus-owner="true"]'
+        )
+      ) {
+        return
+      }
       composerInputRef.current?.focus()
     })
+    return () => {
+      if (autoFocusFrameRef.current !== null) {
+        window.cancelAnimationFrame(autoFocusFrameRef.current)
+        autoFocusFrameRef.current = null
+      }
+    }
   }, [activeChatId, activeMessageCount, agentSending])
 
   useEffect(() => {
@@ -393,19 +481,21 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   }, [composerFocusRequestId])
 
   const handleDraftChange = useCallback(
-    (value: string) => {
-      setDraft(value)
+    (value: string, input: HTMLTextAreaElement) => {
+      if (!input.isConnected || input !== composerInputRef.current) return
+      const result = setDraft(value)
+      if (!result.accepted) input.value = draft
       // Clear any pending send error as the user resumes typing. No re-render up-tree
       // unless an error is actually present.
-      clearComposerSendError()
+      if (result.accepted) clearComposerSendError()
     },
-    [clearComposerSendError, setDraft]
+    [clearComposerSendError, draft, setDraft]
   )
 
   // The controller clears the draft store only when the send is actually accepted
   // (it bails out early if the chat already has an in-flight task), so a no-op send
   // naturally keeps the text — no optimistic clear needed here.
-  // Issue #654: with pending images and an unsettled/incompatible effective
+  // Issue #654: with attached images and an unsettled/incompatible effective
   // model, Enter must not reach the controller. The chips and the draft stay
   // exactly as they are, and the notice below explains the block.
   const imagesBlockedForSend =
@@ -417,9 +507,21 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   // until each chip is ready or removed.
   const filesBlockedForSend = composerFileAttachments.some(file => file.status !== 'ready')
   const handleSend = useCallback(() => {
-    if (imagesBlockedForSend || filesBlockedForSend) return
-    void onSend(draft)
-  }, [onSend, draft, imagesBlockedForSend, filesBlockedForSend])
+    if (!canEditDraft || imagesBlockedForSend || filesBlockedForSend) {
+      return
+    }
+    const draftOwnerId = composerDraftOwnerId ?? workspaceChatTabId
+    if (draftOwnerId) void onSend(draft, draftOwnerId)
+    else void onSend(draft)
+  }, [
+    onSend,
+    draft,
+    canEditDraft,
+    imagesBlockedForSend,
+    filesBlockedForSend,
+    composerDraftOwnerId,
+    workspaceChatTabId,
+  ])
 
   const handleComposerKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -455,7 +557,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       setComposerSubmenu(null)
       setComposerAttachmentError(null)
     },
-    [onAddComposerReferenceAttachments]
+    [onAddComposerReferenceAttachments, setComposerAttachmentError]
   )
 
   const openUploadPicker = useCallback(() => {
@@ -477,23 +579,39 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
     }
     setComposerMenuOpen(false)
     setComposerSubmenu(null)
+    agentFilesModalBindingRef.current = {
+      contextId: selectedAgentContext,
+      ownerKey: composerOwnerKey,
+    }
     setAgentFilesModalOpen(true)
-  }, [agentFilesAvailable, agentFilesLoading, selectedAgentContext])
+  }, [
+    agentFilesAvailable,
+    agentFilesLoading,
+    composerOwnerKey,
+    selectedAgentContext,
+    setComposerAttachmentError,
+  ])
 
   const openGlobalFilesModal = useCallback(() => {
     setComposerMenuOpen(false)
     setComposerSubmenu(null)
     setComposerAttachmentError(null)
     setGlobalFilesModalOpen(true)
-  }, [])
+  }, [setComposerAttachmentError])
 
   const readFileAsDataUrl = useCallback(
     (file: File) =>
       new Promise<string>((resolve, reject) => {
         const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result || ''))
-        reader.onerror = () =>
+        reader.onload = () => {
+          resolve(String(reader.result || ''))
+        }
+        reader.onerror = () => {
           reject(reader.error || new Error(`Failed to read image file: ${file.name}`))
+        }
+        reader.onabort = () => {
+          reject(new DOMException('Image read canceled', 'AbortError'))
+        }
         reader.readAsDataURL(file)
       }),
     []
@@ -577,8 +695,6 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
         )
         return
       }
-
-      const accepted: ComposerImageAttachment[] = []
       const selected = imageCandidates.slice(0, availableSlots)
       if (imageCandidates.length > availableSlots) {
         const skipped = imageCandidates.length - availableSlots
@@ -588,6 +704,9 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
           } not added.`
         )
       }
+
+      const imageReadOwner = captureComposerImageReadOwner()
+      const accepted: ComposerImageAttachment[] = []
       // General images are counted in base64 characters (#669). Codex and Grok
       // count decoded bytes against the 16 MiB ingress total (#650, #784).
       const totalBudget = imageBudget.total
@@ -621,10 +740,8 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
             revokePreviewUrl(previewUrl)
             continue
           }
-          const dimensionError = composerImageDimensionRejection(
-            file.name || 'Image',
-            mimeType,
-            dataBase64,
+          const dimensionError = composerImageDimensionError(
+            { name: file.name || 'Image', mimeType, dataBase64 },
             imageBudget.maxDimension
           )
           if (dimensionError) {
@@ -666,9 +783,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
         }
       }
 
-      if (accepted.length > 0) {
-        onAddComposerImageAttachments(accepted)
-      }
+      if (accepted.length) onAddComposerImageAttachments(accepted, imageReadOwner)
       setComposerAttachmentError(validationErrors.length ? (validationErrors[0] ?? null) : null)
     },
     [
@@ -677,6 +792,11 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       composerImageAttachments,
       imageBudget,
       inferComposerImageMimeType,
+      composerDraftOwnerId,
+      composerAttachmentOwnerKey,
+      workspaceChatTabId,
+      setComposerAttachmentError,
+      captureComposerImageReadOwner,
       onAddComposerImageAttachments,
       readFileAsDataUrl,
       createPreviewUrl,
@@ -704,7 +824,13 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       onAddComposerFiles(documents, draft)
       if (images.length > 0) void prepareComposerImageAttachments(images, source)
     },
-    [draft, inferComposerImageMimeType, onAddComposerFiles, prepareComposerImageAttachments]
+    [
+      draft,
+      inferComposerImageMimeType,
+      onAddComposerFiles,
+      prepareComposerImageAttachments,
+      setComposerAttachmentError,
+    ]
   )
 
   /**
@@ -722,12 +848,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
    */
   const handleAnnotatedImageSave = useCallback(
     (updated: ComposerImageAttachment) => {
-      const dimensionError = composerImageDimensionRejection(
-        updated.name || 'Image',
-        updated.mimeType,
-        updated.dataBase64,
-        imageBudget.maxDimension
-      )
+      const dimensionError = composerImageDimensionError(updated, imageBudget.maxDimension)
       const totalBudget = imageBudget.total
       const otherCountedBytes = totalBudget
         ? composerImageAttachments.reduce(
@@ -800,7 +921,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       setDragActive(true)
       setComposerAttachmentError(null)
     },
-    [hasDragFiles]
+    [hasDragFiles, setComposerAttachmentError]
   )
 
   const handleComposerDragOver = useCallback(
@@ -871,6 +992,59 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   const isDegraded = hostRuntimeStatus?.degraded?.reason === 'llm_key_missing'
   const hasComposerAttachments = composerAttachmentItems.length > 0
 
+  // A modal of the composer covers the chip, and a file or folder already
+  // attached needs no suggestion. The chip is not an attachment: it stays out of
+  // the count and of "Clear all".
+  const suggestionIsFolder = suggestedReference?.type === 'global_folder'
+  const suggestionAlreadyAttached =
+    suggestedReference !== null &&
+    (suggestionIsFolder
+      ? isGlobalFolderReferenced(composerReferenceAttachments, suggestedReference.gfsUri)
+      : isGlobalFileReferenced(composerReferenceAttachments, suggestedReference.gfsUri))
+  const shownSuggestion =
+    suggestedReference &&
+    selectedAgent &&
+    !globalFilesModalOpen &&
+    !agentFilesModalOpen &&
+    !suggestionAlreadyAttached
+      ? suggestedReference
+      : null
+  // Each kind has its own cap: a folder never takes a file's slot. Another
+  // folder is not replaced on click; the user removes it first.
+  const suggestionLimitReason = suggestionIsFolder
+    ? countGlobalFolderReferences(composerReferenceAttachments) >= LOCATION_REFERENCE_MAX_COUNT
+      ? LOCATION_REFERENCE_LIMIT_REASON
+      : null
+    : countGlobalFileReferences(composerReferenceAttachments) >= FILE_REFERENCE_MAX_COUNT
+      ? `A message can reference at most ${FILE_REFERENCE_MAX_COUNT} files`
+      : null
+  const suggestionBlockedReason = !shownSuggestion
+    ? null
+    : agentSending
+      ? 'Available once the message is sent'
+      : isDegraded
+        ? 'Unavailable while the agent is degraded'
+        : suggestionLimitReason
+  // The cap is the one state the user must act on, so its reason is shown; a
+  // send in progress or a degraded host already explain themselves elsewhere.
+  const suggestionReasonVisible = suggestionBlockedReason !== null && !agentSending && !isDegraded
+  const suggestionReasonId = useId()
+  const shownSuggestionId = shownSuggestion?.id ?? null
+  const shownSuggestionLabel = shownSuggestion?.label ?? null
+  const [suggestionAnnouncement, setSuggestionAnnouncement] = useState<{
+    id: string
+    text: string
+  } | null>(null)
+  // Announced once per file: a revalidation keeps the id, so the same node
+  // stays in the live region and nothing is read again.
+  useEffect(() => {
+    setSuggestionAnnouncement(current => {
+      if (shownSuggestionId === null || shownSuggestionLabel === null) return null
+      if (current?.id === shownSuggestionId) return current
+      return { id: shownSuggestionId, text: `Suggested reference: ${shownSuggestionLabel}` }
+    })
+  }, [shownSuggestionId, shownSuggestionLabel])
+
   return (
     <div className={`composer ${inline ? 'composer-inline' : 'composer-shell-footer'}`}>
       <input
@@ -896,18 +1070,18 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
         <div className="composer-textarea-viewport">
           <textarea
             key={activeChatId ?? 'no-chat'}
-            ref={composerInputRef}
+            ref={bindComposerInput}
             data-testid="chat-input"
             aria-label="Agent message composer"
             value={draft}
             onChange={event => {
-              handleDraftChange(event.target.value)
+              handleDraftChange(event.target.value, event.currentTarget)
               resizeComposerInput()
             }}
             onPaste={handleComposerPaste}
             onKeyDown={handleComposerKeyDown}
             rows={3}
-            disabled={isDegraded}
+            disabled={isDegraded || !canEditDraft}
             placeholder={
               isDegraded
                 ? 'Agent degraded — fix the LLM Secret to resume.'
@@ -1092,6 +1266,13 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
             </span>
             {hasComposerAttachments ? (
               <span className="composer-attachments-list composer-attachments-list--inline">
+                <span
+                  className="composer-attachments-count"
+                  data-testid="composer-attachments-count"
+                >
+                  {composerAttachmentItems.length}{' '}
+                  {composerAttachmentItems.length === 1 ? 'attachment' : 'attachments'}
+                </span>
                 {composerAttachmentItems.map(item => {
                   if (item.kind === 'reference') {
                     const attachment = item.attachment
@@ -1187,6 +1368,52 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                     </span>
                   )
                 })}
+                <button
+                  type="button"
+                  className="composer-attachments-clear"
+                  onClick={onClearComposerAttachments}
+                  aria-label="Clear all attachments"
+                >
+                  Clear all
+                </button>
+              </span>
+            ) : null}
+            {shownSuggestion ? (
+              <span className="composer-suggested-reference">
+                <button
+                  type="button"
+                  className="composer-suggested-reference-chip"
+                  aria-label={`Reference ${shownSuggestion.label} in this message`}
+                  aria-describedby={suggestionBlockedReason ? suggestionReasonId : undefined}
+                  title={suggestionBlockedReason ?? shownSuggestion.label}
+                  disabled={suggestionBlockedReason !== null}
+                  onClick={() => {
+                    // The chip unmounts once the file is attached; focus moves
+                    // first so it does not fall back to the document body.
+                    if (acceptSuggestedReference(shownSuggestion) === 'added') {
+                      composerInputRef.current?.focus()
+                    }
+                  }}
+                >
+                  <span className="composer-suggested-reference-icon" aria-hidden="true">
+                    <IconPlus />
+                  </span>
+                  <span className="composer-suggested-reference-label">
+                    {shownSuggestion.label}
+                  </span>
+                </button>
+                {suggestionBlockedReason ? (
+                  <span
+                    id={suggestionReasonId}
+                    className={
+                      suggestionReasonVisible
+                        ? 'composer-suggested-reference-reason'
+                        : 'visually-hidden'
+                    }
+                  >
+                    {suggestionBlockedReason}
+                  </span>
+                ) : null}
               </span>
             ) : null}
           </span>
@@ -1195,13 +1422,21 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
               // Rendered even before a chat exists (new-chat composer): with an
               // empty chatId the selector shows the host default and holds the pick
               // locally, and the first send piggybacks it onto message 1 (R2).
-              <ModelSelector agentRef={selectedAgent} chatId={activeChatId ?? ''} placement="up" />
+              <>
+                <ModelSelector
+                  agentRef={selectedAgent}
+                  chatId={activeChatId ?? ''}
+                  placement="up"
+                />
+                <ApprovalModePicker agentRef={selectedAgent} chatId={activeChatId ?? ''} />
+              </>
             )}
             <IconButton
               data-testid="send-button"
               className="composer-send-button composer-send-button-compact composer-send-icon-btn"
               onClick={handleSend}
               disabled={
+                !canEditDraft ||
                 isDegraded ||
                 agentSending ||
                 imagesBlockedForSend ||
@@ -1310,10 +1545,20 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       {failedAgentSend ? (
         <div className="composer-footer">
           <div className="action-row">
-            <Button onClick={onRecoverFailedSend} disabled={agentSending} size="xs" variant="ghost">
+            <Button
+              onClick={() => onRecoverFailedSend(composerDraftOwnerId ?? workspaceChatTabId)}
+              disabled={agentSending}
+              size="xs"
+              variant="ghost"
+            >
               {failedAgentSend.answeredWithoutFiles ? 'Recover files' : 'Recover input'}
             </Button>
-            <Button onClick={onDiscardFailedSend} disabled={agentSending} size="xs" variant="ghost">
+            <Button
+              onClick={() => onDiscardFailedSend()}
+              disabled={agentSending}
+              size="xs"
+              variant="ghost"
+            >
               Discard failed input
             </Button>
           </div>
@@ -1330,10 +1575,19 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       {agentFilesModalOpen && selectedAgentContext ? (
         <ComposerAgentFilesModal
           contextId={selectedAgentContext}
-          onAdd={onAddComposerReferenceAttachments}
+          onAdd={addAgentFileReferences}
           onClose={() => setAgentFilesModalOpen(false)}
         />
       ) : null}
+      <span
+        className="visually-hidden"
+        aria-live="polite"
+        data-testid="composer-suggestion-announcement"
+      >
+        {suggestionAnnouncement ? (
+          <span key={suggestionAnnouncement.id}>{suggestionAnnouncement.text}</span>
+        ) : null}
+      </span>
       {globalFilesModalOpen ? (
         <ComposerGlobalFilesModal
           attachedIds={composerReferenceAttachments

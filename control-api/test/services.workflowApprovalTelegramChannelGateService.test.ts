@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { K8sNotFoundError } from '../src/services/resourceService.js'
 import { verifyTelegramOperationalChannelBinding } from '../src/services/workflowApprovalTelegramChannelGateService.js'
 import { MockGateway } from './mockGateway.js'
 
@@ -128,6 +129,30 @@ describe('workflowApprovalTelegramChannelGateService', () => {
     ).resolves.toEqual({ ok: false, error: 'communication_channel_not_found' })
   })
 
+  it('a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
+    const gateway = await gatewayWithTelegramChannel()
+    const call = (providerTarget: typeof TARGET) =>
+      verifyTelegramOperationalChannelBinding({
+        gateway: gateway as never,
+        providerChannelId: 'group-1',
+        providerChannelType: 'group',
+        providerTarget,
+      })
+
+    await expect(call(TARGET)).resolves.toEqual({ ok: true })
+
+    gateway.failGetResource(
+      'communicationchannels',
+      Object.assign(new Error('apiserver unavailable'), { statusCode: 503 })
+    )
+    await expect(call(TARGET)).rejects.toMatchObject({ statusCode: 503 })
+
+    await expect(call({ ...TARGET, communicationChannelName: 'other-telegram' })).resolves.toEqual({
+      ok: false,
+      error: 'communication_channel_not_found',
+    })
+  })
+
   it('fails closed for unsupported Telegram channel chat type and bot target mismatch', async () => {
     const gateway = await gatewayWithTelegramChannel()
 
@@ -255,5 +280,52 @@ describe('workflowApprovalTelegramChannelGateService', () => {
         providerUserId: 'telegram-user-1',
       })
     ).resolves.toEqual({ ok: true })
+  })
+
+  it('only a missing channel is not found', async () => {
+    const notFound = new K8sNotFoundError('communicationchannels/agent-a-telegram not found')
+    const unavailable = Object.assign(new Error('HTTP-Code: 503 Message: service unavailable'), {
+      code: 503,
+    })
+    const plain = new Error('Namespace not allowed: channels')
+    const forbidden = Object.assign(new Error('HTTP-Code: 403 Message: forbidden'), {
+      statusCode: 403,
+    })
+    const cases = [
+      { name: 'K8sNotFoundError', error: notFound, expected: 'not_found' },
+      { name: '503-shaped', error: unavailable, expected: 'rejects' },
+      { name: 'plain Error', error: plain, expected: 'rejects' },
+      { name: '403-shaped', error: forbidden, expected: 'rejects' },
+    ] as const
+    let ran = 0
+    for (const testCase of cases) {
+      const gateway = await gatewayWithTelegramChannel()
+      const read = vi.spyOn(gateway, 'getResource')
+      gateway.failGetResource('communicationchannels', testCase.error)
+
+      const result = verifyTelegramOperationalChannelBinding({
+        gateway: gateway as never,
+        providerChannelId: 'group-1',
+        providerChannelType: 'group',
+        providerTarget: TARGET,
+      })
+
+      if (testCase.expected === 'not_found') {
+        await expect(result, testCase.name).resolves.toEqual({
+          ok: false,
+          error: 'communication_channel_not_found',
+        })
+      } else {
+        await expect(result, testCase.name).rejects.toBe(testCase.error)
+      }
+      expect(read, testCase.name).toHaveBeenCalledTimes(1)
+      expect(read, testCase.name).toHaveBeenCalledWith(
+        'communicationchannels',
+        'agent-a-telegram',
+        'channels'
+      )
+      ran += 1
+    }
+    expect(ran).toBe(cases.length)
   })
 })

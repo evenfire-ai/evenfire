@@ -4,6 +4,7 @@ import type {
   CreateWorkflowApprovalMediumLinkSessionInput,
   WorkflowApprovalMediumAccount,
   WorkflowApprovalMediumChallenge,
+  WorkflowApprovalMediumIdentity,
   WorkflowApprovalMediumLinkSession,
 } from '../app/types/approvalChannels'
 import { apiGet, apiSend } from './api'
@@ -107,6 +108,54 @@ export function approvalAccountStatusLabel(account: WorkflowApprovalMediumAccoun
   return account.disabledAt ? 'Disconnected' : 'Verified'
 }
 
+export type ChannelTableRowStatus = 'Verified' | 'Disconnected' | 'Not connected'
+
+export type ChannelTableRow = {
+  key: string
+  target: ApprovalChannelTarget | null
+  account: WorkflowApprovalMediumAccount | null
+  status: ChannelTableRowStatus
+}
+
+// One row per target and one actionable representation per account. Additional
+// linked accounts get their own rows. Disabled records have no target references
+// in the producer response: Disconnected describes records, not target history.
+export function channelTableRows(
+  targets: ApprovalChannelTarget[],
+  accounts: WorkflowApprovalMediumAccount[]
+): ChannelTableRow[] {
+  const representedAccounts = new Set<string>()
+  const rows: ChannelTableRow[] = targets.map(target => {
+    const linked = accounts.filter(account =>
+      (account.targets || []).some(item => item.id === target.id)
+    )
+    const active =
+      linked.find(account => !account.disabledAt && !representedAccounts.has(account.id)) ?? null
+    const key = `target:${target.id}`
+    if (active) {
+      representedAccounts.add(active.id)
+      return { key, target, account: active, status: 'Verified' }
+    }
+    if (linked.some(account => !account.disabledAt)) {
+      return { key, target, account: null, status: 'Verified' }
+    }
+    return { key, target, account: null, status: 'Not connected' }
+  })
+  for (const account of accounts) {
+    if (representedAccounts.has(account.id)) {
+      continue
+    }
+    representedAccounts.add(account.id)
+    rows.push({
+      key: `account:${account.id}`,
+      target: null,
+      account,
+      status: account.disabledAt ? 'Disconnected' : 'Verified',
+    })
+  }
+  return rows
+}
+
 export function approvalAccountAssociationLabel(account: WorkflowApprovalMediumAccount): string {
   if (account.disabledAt) return 'Disconnected verification record'
   return (account.targets || []).length > 0
@@ -179,10 +228,16 @@ export function challengeCountdownLabel(remainingSeconds: number): string {
 }
 
 export async function listApprovalChannelTargets(): Promise<ApprovalChannelTarget[]> {
-  const response = (await apiGet('/api/v1/workflow-approval-mediums/targets')) as {
-    items?: ApprovalChannelTarget[]
+  const response = (await apiGet('/api/v1/workflow-approval-mediums/targets')) as
+    | {
+        items?: ApprovalChannelTarget[]
+      }
+    | undefined
+  // The answer always carries an `items` array; a missing one is a contract failure.
+  if (!Array.isArray(response?.items)) {
+    throw new Error('Approval channel targets were not returned')
   }
-  return Array.isArray(response.items) ? response.items : []
+  return response.items
 }
 
 export async function createWorkflowApprovalMediumChallenge(
@@ -210,14 +265,55 @@ export async function listWorkflowApprovalMediums(
 ): Promise<WorkflowApprovalMediumAccount[]> {
   const response = (await apiGet('/api/v1/workflow-approval-mediums', {
     includeDisabled: options.includeDisabled ? 'true' : undefined,
-  })) as {
-    items?: WorkflowApprovalMediumAccount[]
+  })) as
+    | {
+        items?: WorkflowApprovalMediumAccount[]
+      }
+    | undefined
+  // The answer always carries an `items` array; a missing one is a contract failure.
+  if (!Array.isArray(response?.items)) {
+    throw new Error('Approval channel accounts were not returned')
   }
-  return Array.isArray(response.items) ? response.items : []
+  return response.items
+}
+
+/**
+ * One read of the person's list: the active accounts and the linked identities
+ * that have no conversation. The answer always carries both an `items` array
+ * and an `identities` array; a response without either one (an empty body
+ * included) is a contract failure and is thrown, not read as an empty list.
+ */
+export async function listWorkflowApprovalMediumsAndIdentities(): Promise<{
+  accounts: WorkflowApprovalMediumAccount[]
+  identities: WorkflowApprovalMediumIdentity[]
+}> {
+  const response = (await apiGet('/api/v1/workflow-approval-mediums', {})) as
+    | {
+        items?: WorkflowApprovalMediumAccount[]
+        identities?: WorkflowApprovalMediumIdentity[]
+      }
+    | undefined
+  if (!Array.isArray(response?.items)) {
+    throw new Error('Approval channel accounts were not returned')
+  }
+  if (!Array.isArray(response.identities)) {
+    throw new Error('Linked identities were not returned')
+  }
+  return {
+    accounts: response.items,
+    identities: response.identities,
+  }
 }
 
 export async function disconnectWorkflowApprovalMedium(accountId: string): Promise<void> {
   await apiSend('DELETE', `/api/v1/workflow-approval-mediums/${encodeURIComponent(accountId)}`)
+}
+
+export async function removeWorkflowApprovalMediumIdentity(identityId: string): Promise<void> {
+  await apiSend(
+    'DELETE',
+    `/api/v1/workflow-approval-mediums/identities/${encodeURIComponent(identityId)}`
+  )
 }
 
 export async function updateWorkflowApprovalMediumDisplayName(

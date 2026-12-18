@@ -83,11 +83,6 @@ esac
 exit 0
 STUB
 
-  cat > "$tmp/python3" <<'STUB'
-#!/usr/bin/env bash
-exit 0
-STUB
-
   cat > "$tmp/minikube" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -162,7 +157,7 @@ touch "$STATE_DIR/started"
 exit 0
 STUB
 
-  chmod +x "$tmp/docker" "$tmp/python3" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
+  chmod +x "$tmp/docker" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
   mkdir -p "$tmp/state"
 
   if PATH="$tmp:$PATH" \
@@ -211,11 +206,6 @@ case "${1:-} ${2:-}" in
     ;;
   "info ") ;;
 esac
-exit 0
-STUB
-
-  cat > "$tmp/python3" <<'STUB'
-#!/usr/bin/env bash
 exit 0
 STUB
 
@@ -268,7 +258,7 @@ printf 'start-helper %s\n' "$*" >>"$LOG_FILE"
 exit 0
 STUB
 
-  chmod +x "$tmp/docker" "$tmp/python3" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
+  chmod +x "$tmp/docker" "$tmp/minikube" "$tmp/kubectl" "$tmp/start.sh"
 
   if PATH="$tmp:$PATH" \
      TEST_LOG_FILE="$log_file" \
@@ -1263,12 +1253,24 @@ extract_full_setup_k8s_api_ip_block() {
 # A throwaway PROJECT_DIR carrying the real detector and the real patch
 # template, plus a kubectl stub that answers the one endpoint read the detector
 # makes and logs every call so invocations can be counted.
+#
+# The same block writes patches/profile-ui-origin.yaml with the real generator
+# (and its library and template), against a temporary profile cache that holds
+# a branch ports.env, so the cases also prove where that file lands.
 prepare_k8s_api_ip_repo() {
   local d=$1
-  mkdir -p "$d/bin" "$d/project/deploy/scripts" "$d/project/deploy/overlays/minikube/patches"
+  mkdir -p "$d/bin" "$d/project/deploy/scripts" "$d/project/deploy/overlays/minikube/patches" \
+    "$d/project/scripts/minikube/lib" "$d/cache/clerum-feat-6b-1234abcd"
   cp "$REPO_ROOT/deploy/scripts/minikube-detect-k8s-api-ip.sh" "$d/project/deploy/scripts/"
   cp "$REPO_ROOT/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template" \
     "$d/project/deploy/overlays/minikube/patches/"
+  cp "$REPO_ROOT/deploy/overlays/minikube/patches/profile-ui-origin.yaml.template" \
+    "$d/project/deploy/overlays/minikube/patches/"
+  cp "$REPO_ROOT/deploy/overlays/minikube/kustomization.yaml" "$d/project/deploy/overlays/minikube/"
+  cp "$REPO_ROOT/scripts/minikube/render-profile-ui-origin-patch.sh" "$d/project/scripts/minikube/"
+  cp "$REPO_ROOT/scripts/minikube/lib/profile-ui-origin.sh" "$d/project/scripts/minikube/lib/"
+  printf 'PROFILE_UI_PORT=23118\nPROFILE_UI_URL=http://127.0.0.1:23118\n' \
+    >"$d/cache/clerum-feat-6b-1234abcd/ports.env"
   cat > "$d/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "$*" >>"${TEST_LOG_FILE:?}"
@@ -1286,6 +1288,7 @@ prepare_k8s_api_ip_override_copy() {
   mkdir -p "$d/override/deploy/overlays/minikube/patches"
   cp "$REPO_ROOT/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template" \
     "$d/override/deploy/overlays/minikube/patches/"
+  cp "$REPO_ROOT/deploy/overlays/minikube/kustomization.yaml" "$d/override/deploy/overlays/minikube/"
 }
 
 run_k8s_api_ip_block() {
@@ -1295,12 +1298,21 @@ run_k8s_api_ip_block() {
     printf 'set -euo pipefail\n'
     printf 'log() { printf "LOG:%%s\\n" "$*"; }\n'
     printf 'ok() { printf "OK:%%s\\n" "$*"; }\n'
-    printf 'PROFILE="clerum-test"\n'
+    printf 'PROFILE="clerum-feat-6b-1234abcd"\n'
     printf 'PROJECT_DIR=%q\n' "$d/project"
     printf 'ACTIVE_MINIKUBE_KUSTOMIZE_DIR=%q\n' "$active"
     extract_full_setup_k8s_api_ip_block "$REPO_ROOT/scripts/minikube/full-setup.sh"
   } > "$script"
-  PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" bash "$script" 2>&1
+  PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" CLERUM_PROFILE_CACHE_ROOT="$d/cache" \
+    env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL bash "$script" 2>&1
+}
+
+# patches/profile-ui-origin.yaml in <overlay dir> names the branch profile and
+# carries its origin.
+profile_ui_origin_patch_ok() {
+  local f="$1/patches/profile-ui-origin.yaml"
+  [ -f "$f" ] && grep -qx '# profile: clerum-feat-6b-1234abcd' "$f" \
+    && grep -qx '# origin: http://127.0.0.1:23118' "$f"
 }
 
 assert_the_tag_override_also_generates_the_api_ip_patch_in_the_working_tree() {
@@ -1319,8 +1331,12 @@ assert_the_tag_override_also_generates_the_api_ip_patch_in_the_working_tree() {
   grep -q '10.11.12.13/32' "$d/project/deploy/overlays/minikube/patches/k8s-api-ip.yaml" \
     || problems+="the working tree did not get the generated patch; "
   [ "$calls" = "2" ] || problems+="detector ran ${calls} time(s), expected 2; "
+  profile_ui_origin_patch_ok "$d/override/deploy/overlays/minikube" \
+    || problems+="the render copy did not get the profile-ui-origin patch for the branch profile; "
+  profile_ui_origin_patch_ok "$d/project/deploy/overlays/minikube" \
+    || problems+="the working tree did not get the profile-ui-origin patch for the branch profile; "
   if [ -z "$problems" ]; then
-    pass "a tag override generates k8s-api-ip.yaml in the render copy AND in the working tree"
+    pass "a tag override generates k8s-api-ip.yaml and profile-ui-origin.yaml in the render copy AND in the working tree"
   else
     fail "$problems out=$out"
   fi
@@ -1340,8 +1356,10 @@ assert_the_unoverridden_path_generates_the_api_ip_patch_once() {
   grep -q '10.11.12.13/32' "$d/project/deploy/overlays/minikube/patches/k8s-api-ip.yaml" \
     || problems+="the working tree did not get the generated patch; "
   [ "$calls" = "1" ] || problems+="detector ran ${calls} time(s), expected 1; "
+  profile_ui_origin_patch_ok "$d/project/deploy/overlays/minikube" \
+    || problems+="the working tree did not get the profile-ui-origin patch for the branch profile; "
   if [ -z "$problems" ]; then
-    pass "the unoverridden path generates k8s-api-ip.yaml exactly once, in the working tree"
+    pass "the unoverridden path generates k8s-api-ip.yaml exactly once, and profile-ui-origin.yaml, in the working tree"
   else
     fail "$problems out=$out"
   fi
@@ -1530,8 +1548,172 @@ assert_recovery_migrations_are_head_bound() {
   fi
 }
 
+assert_edge_rollout_apply_guard_precedes_full_overlay() {
+  local guard_line apply_line restart_line
+  guard_line="$(grep -n 'assert-rpc-proxy-edge-apply-safe.rb' scripts/minikube/full-setup.sh | head -1 | cut -d: -f1)"
+  apply_line="$(grep -n '\$KC kustomize "\$ACTIVE_MINIKUBE_RENDER_DIR" | \$KC apply -f -' scripts/minikube/full-setup.sh | head -1 | cut -d: -f1)"
+  restart_line="$(grep -n 'restart-targets' scripts/minikube/full-setup.sh | tail -1 | cut -d: -f1)"
+  if [[ -n "$guard_line" && -n "$apply_line" && -n "$restart_line" && \
+        "$guard_line" -lt "$apply_line" && "$restart_line" -gt "$apply_line" && \
+        "$(sed -n "${restart_line}p" scripts/minikube/full-setup.sh)" == *rollout-rpc-proxy-edge-protocol.sh* ]]; then
+    pass "full setup guards full-overlay apply and uses ordered edge-protocol restarts"
+  else
+    fail "full setup lacks its apply guard or ordered edge-protocol restart coordinator"
+  fi
+}
+
+# The Profile UI origin rides in the render (patches/profile-ui-origin.yaml):
+# it is written before the destructive DB reset, checked before each complete
+# overlay apply, and profiles/external-rest-api (which the overlay resets to
+# its literal) is rewritten right after each one -- before the migration, not
+# at the end of the run. On the reset path the rewrite waits for the six
+# pre-reset replica reassertions, so its rollout never runs with writers at the
+# overlay's one-replica default. 6d only verifies.
+assert_profile_ui_origin_follows_every_full_apply() {
+  local f=scripts/minikube/full-setup.sh problems="" n line prev next reset_line ensure_line
+  local migration_line first_write_line fenced_line restore_line verify_6d_line fenced_write_line
+  local converge_line scales seen expected_scales
+  reset_line="$(grep -n 'reset-control-db-storage.sh' "$f" | head -1 | cut -d: -f1)"
+  ensure_line="$(grep -n 'render-profile-ui-origin-patch.sh" ensure' "$f" | head -1 | cut -d: -f1)"
+  [[ -n "$reset_line" && -n "$ensure_line" && "$ensure_line" -lt "$reset_line" ]] \
+    || problems+="no profile-ui-origin ensure before the DB reset; "
+  # The pre-reset ensure and the pre-apply check both target the overlay that is
+  # about to be rendered, not the working tree (they differ under a tag override).
+  local joined active_args='--context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"'
+  joined="$(awk '/\\$/ { sub(/\\$/, ""); buf = buf $0; next } { print buf $0; buf = "" }' "$f")"
+  [[ "$(grep 'render-profile-ui-origin-patch.sh" ensure' <<<"$joined" | head -1 | sed -E 's/[[:space:]]+$//')" == *"ensure "*" $active_args" ]] \
+    || problems+="the pre-reset ensure does not target ACTIVE_MINIKUBE_KUSTOMIZE_DIR; "
+  [[ "$(sed -n '/^check_profile_ui_origin_patch()/,/^}/p' <<<"$joined" | grep 'render-profile-ui-origin-patch.sh" check' | sed -E 's/[[:space:]]+$//')" == *"check "*" $active_args" ]] \
+    || problems+="check_profile_ui_origin_patch does not check ACTIVE_MINIKUBE_KUSTOMIZE_DIR; "
+  converge_line="$(grep -n 'converge-control-db-after-reset.sh' "$f" | grep -v '^[0-9]*:[[:space:]]*#' | head -1 | cut -d: -f1)"
+  [ -n "$converge_line" ] || problems+="no post-reset convergence call found; "
+  n=0
+  while IFS=: read -r line _; do
+    n=$((n + 1))
+    prev="$(sed -n "$((line - 1))p" "$f" | sed -E 's/^[[:space:]]+//')"
+    [ "$prev" = check_profile_ui_origin_patch ] || problems+="apply at line $line is not preceded by the patch check; "
+    if [[ -n "$converge_line" && "$line" -gt "$converge_line" ]]; then
+      # Reset apply: only comments and the six replica reassertions may sit
+      # between the apply and the write.
+      scales=0
+      seen=""
+      next=""
+      while IFS= read -r next; do
+        next="$(sed -E 's/^[[:space:]]+//' <<<"$next")"
+        case "$next" in
+          '#'*) ;;
+          '$KC -n '*' scale deployment/'*)
+            scales=$((scales + 1))
+            seen+="$(sed -E 's/^\$KC -n ([^ ]+) scale deployment\/([^ ]+) --replicas="\$([A-Z_]+)".*/\1 \2 \3/' <<<"$next")"$'\n'
+            ;;
+          *) break ;;
+        esac
+      done < <(sed -n "$((line + 1)),\$p" "$f")
+      [[ "$next" = write_external_rest_api_origin && "$scales" = 6 ]] \
+        || problems+="reset apply at line $line is not followed by the six replica reassertions and then the external-rest-api write; "
+      # Each reassertion restores its own deployment from its own saved count:
+      # a retargeted or swapped scale would keep the count at six.
+      expected_scales='control-plane control-api RESET_CONTROL_API_REPLICAS
+control-plane host-context-controller RESET_HCC_REPLICAS
+control-plane trace-maintenance-worker RESET_TRACE_REPLICAS
+control-plane workflow-recipes RESET_WORKFLOW_REPLICAS
+gfs gfsc-reader RESET_READER_REPLICAS
+gfs gfsc-writer RESET_WRITER_REPLICAS'
+      [[ "$(sort <<<"${seen%$'\n'}")" = "$expected_scales" ]] \
+        || problems+="reset apply at line $line does not restore each deployment from its RESET_*_REPLICAS; "
+    else
+      next="$(sed -n "$((line + 1))p" "$f" | sed -E 's/^[[:space:]]+//')"
+      [ "$next" = write_external_rest_api_origin ] || problems+="apply at line $line is not followed by the external-rest-api write; "
+    fi
+  done < <(grep -n '^[[:space:]]*\$KC kustomize "\$ACTIVE_MINIKUBE_RENDER_DIR" | \$KC apply -f -$' "$f")
+  [ "$n" = 2 ] || problems+="expected 2 full overlay applies, found $n; "
+  # The fenced writer-recovery apply is the third complete apply: its check runs
+  # first, before the recovery phase advances to overlay-applying.
+  awk '/^apply_fenced_recovery_overlay\(\) \{$/ { body = 1; next }
+       body && /^}$/ { exit }
+       body && /^[[:space:]]*#/ { next }
+       body && !seen { seen = 1; ok = ($0 ~ /^[[:space:]]*check_profile_ui_origin_patch \|\| return 1$/) }
+       END { exit !ok }' "$f" \
+    || problems+="apply_fenced_recovery_overlay does not run the patch check before anything else; "
+  # Fenced recovery: the write follows the explicit writer restore (its rollout
+  # wait must not run with the writers at zero) and still precedes 6d.
+  fenced_line="$(grep -n '^[[:space:]]*apply_fenced_recovery_overlay$' "$f" | head -1 | cut -d: -f1)"
+  restore_line="$(grep -n '^[[:space:]]*restore_partial_non_api_writers$' "$f" | head -1 | cut -d: -f1)"
+  verify_6d_line="$(grep -n '^# 6d\.' "$f" | head -1 | cut -d: -f1)"
+  fenced_write_line=""
+  if [[ -n "$restore_line" ]]; then
+    fenced_write_line="$(awk -v start="$restore_line" 'NR > start && /^[[:space:]]*write_external_rest_api_origin$/ { print NR; exit }' "$f")"
+  fi
+  [[ -n "$fenced_line" && -n "$restore_line" && "$fenced_line" -lt "$restore_line" ]] \
+    || problems+="the fenced recovery apply does not precede the writer restore; "
+  [[ -n "$fenced_write_line" && -n "$verify_6d_line" && "$fenced_write_line" -lt "$verify_6d_line" ]] \
+    || problems+="the fenced recovery path has no external-rest-api write after restore_partial_non_api_writers and before 6d; "
+  [[ -n "$fenced_line" && -n "$restore_line" ]] && \
+    sed -n "${fenced_line},${restore_line}p" "$f" | grep -q '^[[:space:]]*write_external_rest_api_origin$' \
+    && problems+="the fenced recovery path writes external-rest-api while the writers are still fenced; "
+  migration_line="$(grep -n 'run-control-api-db-migration.sh' "$f" | grep -v '^[0-9]*:[[:space:]]*#' | tail -1 | cut -d: -f1)"
+  first_write_line="$(grep -n '^[[:space:]]*write_external_rest_api_origin$' "$f" | head -1 | cut -d: -f1)"
+  [[ -n "$migration_line" && -n "$first_write_line" && "$first_write_line" -lt "$migration_line" ]] \
+    || problems+="the external-rest-api write does not precede the migration; "
+  grep -q -- '--write-era-only' <<<"$(sed -n '/^write_external_rest_api_origin()/,/^}/p' "$f")" \
+    || problems+="write_external_rest_api_origin does not use --write-era-only; "
+  grep -q -- '--verify-cluster-origin --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"' "$f" \
+    || problems+="6d does not verify the cluster origin against the active overlay; "
+  # Every sync call carries exactly one mode flag: none rewrites external-rest-api
+  # late or skips the verification.
+  while IFS= read -r line; do
+    case "$line" in
+      *--write-era-only* | *--verify-cluster-origin*) ;;
+      *) problems+="sync call without a mode: $line; " ;;
+    esac
+  done < <(awk '/\\$/ { sub(/\\$/, ""); buf = buf $0; next } { print buf $0; buf = "" }' "$f" \
+    | grep 'sync-external-rest-api-cors-origin.sh" --context')
+  if [ -z "$problems" ]; then
+    pass "full setup renders the Profile UI origin and rewrites external-rest-api after every full apply"
+  else
+    fail "$problems"
+  fi
+}
+
 # The guard that keeps this file honest: a case defined but never added to the
 # call block below reports nothing at all, which reads as a green run.
+# The LLM model seed may re-enable a disabled row only on a DB this run
+# created. Run the real block from full-setup.sh against a stubbed $KC.
+assert_control_db_freshness_is_derived_fail_closed() {
+  local block problems="" got
+  block="$(awk '/^# Whether this run starts the control DB empty/{s=1} s{print} s && /^fi$/{exit}' \
+    "$REPO_ROOT/scripts/minikube/full-setup.sh")"
+  if [ -z "$block" ]; then
+    fail "full-setup.sh has no control DB freshness block"
+    return
+  fi
+  freshness() { # <RESET_DB> <pvc lookup: present|absent|error>
+    bash -c '
+      set -euo pipefail
+      err() { echo "ERR $*"; }
+      kc_stub() { case "$PVC" in present) echo persistentvolumeclaim/control-postgres-data ;; absent) ;; error) return 1 ;; esac; }
+      KC=kc_stub RESET_DB="$1" PVC="$2"
+      eval "$3"
+      echo "fresh=$CONTROL_DB_CREATED_BY_RUN"' _ "$1" "$2" "$block" 2>&1 || true
+  }
+  got="$(freshness true present)";  [ "$got" = "fresh=true" ]  || problems+="reset: $got; "
+  got="$(freshness false absent)";  [ "$got" = "fresh=true" ]  || problems+="no volume: $got; "
+  got="$(freshness false present)"; [ "$got" = "fresh=false" ] || problems+="reused volume: $got; "
+  got="$(freshness false error)"
+  case "$got" in *fresh=*) problems+="failed lookup did not stop setup: $got; " ;; esac
+  # shellcheck disable=SC2016
+  if grep -Fq 'LLM_ENSURE_DB_FRESH="${CONTROL_DB_CREATED_BY_RUN}"' "$REPO_ROOT/scripts/minikube/full-setup.sh" &&
+     [ "$(grep -nF '# Whether this run starts the control DB empty' "$REPO_ROOT/scripts/minikube/full-setup.sh" | cut -d: -f1)" -lt \
+       "$(grep -nF '# 6b. Deploy via kustomize' "$REPO_ROOT/scripts/minikube/full-setup.sh" | cut -d: -f1)" ]; then :; else
+    problems+="freshness is not computed before 6b or not passed to the seed; "
+  fi
+  if [ -z "$problems" ]; then
+    pass "control DB freshness: reset or no volume is fresh, a reused volume is not, a failed lookup aborts"
+  else
+    fail "$problems"
+  fi
+}
+
 assert_every_defined_case_is_invoked() {
   local self defined invoked missing
   self="$REPO_ROOT/scripts/tests/test-minikube-full-setup.sh"
@@ -1584,6 +1766,7 @@ assert_trace_writer_fence_is_behaviorally_fail_closed
 assert_interrupted_recovery_resume_restores_all_writer_fences
 assert_interrupted_recovery_fence_is_behaviorally_fail_closed
 assert_recovery_migrations_are_head_bound
+assert_edge_rollout_apply_guard_precedes_full_overlay
 assert_skip_build_follows_the_recorded_image_source
 assert_skip_build_says_it_is_following_the_cluster
 assert_an_acquiring_run_still_honours_image_source
@@ -1591,6 +1774,8 @@ assert_a_cluster_with_no_record_keeps_the_env_default
 assert_the_effective_tag_comes_from_the_record_not_the_pin
 assert_the_effective_tag_precedence_is_override_then_record_then_pin
 assert_the_pull_path_forwards_skip_uis
+assert_control_db_freshness_is_derived_fail_closed
+assert_profile_ui_origin_follows_every_full_apply
 assert_every_defined_case_is_invoked
 
 exit $FAIL

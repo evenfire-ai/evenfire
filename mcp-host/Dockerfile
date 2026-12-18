@@ -5,10 +5,10 @@
 # build must COPY packages/ alongside mcp-host/. Mirrors control-api /
 # workflow-recipes. Build invocations pass `-f mcp-host/Dockerfile .`.
 #
-# Pinned to Node 24.16.0 by digest: Node 24.17.0 ships an undici bump that
-# regresses node-fetch@2 (ERR_STREAM_PREMATURE_CLOSE). Keep the runtime frozen
-# so a floating `node:24-alpine` tag can't move the patch out from under us.
-FROM node:24.16.0-alpine@sha256:21f403ab171f2dc89bad4dd69d7721bfd15f084ccb46cdd225f31f2bc59b5c9a AS builder
+# Pinned to Node 24.22.3 by digest for the November 2026 Node.js security
+# release. The HTTP regression covers the SDK and native fetch separately;
+# the CI runtime image gate also checks the effective version and native modules.
+FROM node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS builder
 
 WORKDIR /app
 
@@ -17,7 +17,10 @@ COPY packages/llm-providers ./packages/llm-providers
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
 COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-contract
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
+COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 
 # Install dependencies (file: deps resolve to ../packages/llm-providers and
 # ../packages/llm-provider-attempt-contract)
@@ -34,7 +37,10 @@ COPY mcp-host/src ./src
 RUN npm run build && npm prune --omit=dev
 
 # Production image
-FROM node:24.16.0-alpine@sha256:21f403ab171f2dc89bad4dd69d7721bfd15f084ccb46cdd225f31f2bc59b5c9a
+FROM node:24.22.3-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+ARG EVENFIRE_SOURCE_REVISION
+ARG EVENFIRE_SERVICE_VERSION
+ENV NODE_ENV=production
 
 WORKDIR /app
 
@@ -48,9 +54,15 @@ COPY packages/llm-providers ./packages/llm-providers
 COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-contract
 COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-contract
 COPY packages/codex-catalog-projection ./packages/codex-catalog-projection
+COPY packages/desktop-app-links ./packages/desktop-app-links
 COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
+COPY packages/action-context-contracts ./packages/action-context-contracts
+COPY packages/session-catalog-contract ./packages/session-catalog-contract
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
+ENV EVENFIRE_SOURCE_REVISION=$EVENFIRE_SOURCE_REVISION
+ENV EVENFIRE_IMAGE_REVISION=$EVENFIRE_SOURCE_REVISION
+ENV EVENFIRE_SERVICE_VERSION=$EVENFIRE_SERVICE_VERSION
 COPY --from=builder /app/mcp-host/node_modules ./node_modules
 COPY --from=builder /app/mcp-host/dist ./dist
 
