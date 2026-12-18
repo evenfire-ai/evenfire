@@ -4,7 +4,7 @@
  * rows run through a real SlackAdapter whose WebClient is a stub.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { SLACK_CONTEXT_PAGE_LIMIT, SlackAdapter } from '../channels/slack'
+import { SlackAdapter } from '../channels/slack'
 import {
   MAX_SLACK_CONTEXT_MAX_MESSAGES,
   SLACK_CONTEXT_MAX_SENDER_IDS,
@@ -139,14 +139,14 @@ async function connectedAdapter() {
   return { adapter, readClient: slackState.instances[3]! }
 }
 
-/** `messages` newest first, served by a history stub in pages of 200 with cursors. */
+/** `messages` newest first, served by a history stub in pages of the call's `limit`, with cursors. */
 function serveHistory(
   history: ReturnType<typeof vi.fn>,
   messagesNewestFirst: SlackContextRawMessage[]
 ): void {
-  history.mockImplementation(async (args: { cursor?: string }) => {
+  history.mockImplementation(async (args: { cursor?: string; limit: number }) => {
     const start = args.cursor ? Number(args.cursor) : 0
-    const end = start + SLACK_CONTEXT_PAGE_LIMIT
+    const end = start + args.limit
     return {
       ok: true,
       messages: messagesNewestFirst.slice(start, end),
@@ -306,7 +306,7 @@ describe('slackContextRead', () => {
     expect(old.omittedEarlier).toBe(0)
   })
 
-  it('channel of non-members (R11): 6 history calls at N = 1000, omittedOutside 1000, empty selection', async () => {
+  it('channel of non-members (R11): 2 history calls at N = 1000, omittedOutside 1000, empty selection', async () => {
     const { adapter, readClient } = await connectedAdapter()
     const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
     // 1,200 posts from non-members, newest first, then the mention on top.
@@ -324,10 +324,10 @@ describe('slackContextRead', () => {
       }
     )
 
-    expect(readClient.conversations.history).toHaveBeenCalledTimes(6)
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
     expect(readClient.conversations.history.mock.calls[0]![0]).toEqual({
       channel: CHANNEL_ID,
-      limit: 200,
+      limit: 999,
     })
     expect(readClient.conversations.replies).not.toHaveBeenCalled()
     expect(requests).toHaveLength(1)
@@ -339,6 +339,32 @@ describe('slackContextRead', () => {
       omittedOutside: 1000,
       omittedEarlier: 0,
     })
+  })
+
+  it('a channel read at N = 1000 makes 2 history calls of 999 and keeps the newest 1000 (Z-M6)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
+    const posts = Array.from({ length: 3000 }, (_, index) =>
+      msg(4000 - index, MEMBER_IDS[index % 3])
+    )
+    serveHistory(readClient.conversations.history, [mention, ...posts])
+
+    const body = await readOk(
+      input({ kind: 'channel', inboundThreadTs: null, messageTs: mention.ts, maxMessages: 1000 }),
+      {
+        readHistory: adapter.readHistory.bind(adapter),
+        contextSenders: classifier().contextSenders,
+      }
+    )
+
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
+    expect(readClient.conversations.history.mock.calls.map(([args]) => args)).toEqual([
+      { channel: CHANNEL_ID, limit: 999 },
+      { channel: CHANNEL_ID, limit: 999, cursor: '999' },
+    ])
+    expect(body.messages).toHaveLength(1000)
+    expect(body.messages[0]!.ts).toBe(ts(3001))
+    expect(body.messages.at(-1)!.ts).toBe(ts(4000))
   })
 
   it('character stop (R12): paging is unchanged and the newest included messages are kept up to 256,000', async () => {
@@ -357,8 +383,8 @@ describe('slackContextRead', () => {
       }
     )
 
-    // The same 6 calls as R11: the stop runs after paging and classification.
-    expect(readClient.conversations.history).toHaveBeenCalledTimes(6)
+    // The same 2 calls as R11: the stop runs after paging and classification.
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
     const kept = Math.floor(SLACK_CONTEXT_MAX_TEXT_CHARS / 300)
     expect(body.messages).toHaveLength(kept)
     expect(body.omittedEarlier).toBe(1000 - kept)

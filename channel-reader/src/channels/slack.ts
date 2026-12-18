@@ -5,6 +5,7 @@ import { WebClient } from '@slack/web-api'
 import { config } from '../config'
 import { logCaughtError } from '../safeLog'
 import {
+  SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
   SLACK_CONTEXT_REPLIES_PAGE_LIMIT,
   SLACK_CONTEXT_THREAD_MAX_PAGES,
   type SlackContextRawMessage,
@@ -50,9 +51,6 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   retryConfig: { retries: 0 },
   rejectRateLimitedCalls: true,
 }
-
-/** Page size of the context read calls (`conversations.history` / `replies`). */
-export const SLACK_CONTEXT_PAGE_LIMIT = 200
 
 const SLACK_STATUS_TIMEOUT_MS = 5_000
 /**
@@ -431,7 +429,7 @@ export class SlackAdapter implements ChannelAdapter {
       const client = this.currentReadClient()
       const response = await client.conversations.history({
         channel: channelId,
-        limit: SLACK_CONTEXT_PAGE_LIMIT,
+        limit: SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
         ...(cursor ? { cursor } : {}),
       })
       this.assertReadClientCurrent(client)
