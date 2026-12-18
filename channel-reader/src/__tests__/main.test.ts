@@ -567,6 +567,86 @@ describe('ChannelReader Slack polling', () => {
   })
 })
 
+describe('ChannelReader Slack handoff', () => {
+  function slackHandoff(overrides: Partial<SlackMessageHandoff>): SlackMessageHandoff {
+    return {
+      kind: 'slack.message',
+      content: 'read my mail',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'D123',
+      providerEventId: 'slack:T123:D123:1710000000.000001',
+      providerMessageTs: '1710000000.000001',
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: 'chatllm',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'slack-main',
+      },
+      mentionedTargetBot: false,
+      ...overrides,
+    }
+  }
+
+  it.each([
+    { providerChannelId: 'D123', providerChannelType: 'im', expected: 'im' },
+    { providerChannelId: 'C123', providerChannelType: 'im', expected: undefined },
+    { providerChannelId: 'D123', providerChannelType: undefined, expected: undefined },
+    { providerChannelId: 'C123', providerChannelType: 'channel', expected: 'channel' },
+  ])(
+    'channel $providerChannelId with type $providerChannelType reaches the runtime as $expected',
+    async ({ providerChannelId, providerChannelType, expected }) => {
+      const rpc = rpcClient()
+      // Deny at the authorization gate so the identity is captured without
+      // running the message.
+      rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: false }))
+      // A deliverable Slack adapter on the channel the handoff names: without
+      // one the hand-off is refused with 503 before the enqueue (X205).
+      const adapter: ChannelAdapter = {
+        channelType: 'slack',
+        connect: vi.fn(async () => undefined),
+        disconnect: vi.fn(async () => undefined),
+        canDeliver: () => true,
+        fetchMessages: vi.fn(async () => []),
+        sendMessage: vi.fn(async () => 'status-message'),
+        editMessage: vi.fn(async () => undefined),
+      }
+      const channel = adapterTestChannel('slack', 'slack-main', {
+        namespace: 'channels',
+        hostRef: 'chatllm',
+      })
+      const reader = new ChannelReader({
+        rpcClient: rpc,
+        notificationDeliveryClient: null,
+        adapters: new Map([[channelAdapterKey('slack', channel), adapter]]),
+        channels: [channel],
+      })
+      await reader.initializeAdapters(channelCredentials([channel]))
+
+      const response = await reader.handleSlackHandoff(
+        slackHandoff({
+          providerChannelId,
+          providerEventId: `slack:T123:${providerChannelId}:1710000000.000001`,
+          ...(providerChannelType ? { providerChannelType } : {}),
+        })
+      )
+
+      expect(response).toEqual({ ok: true })
+      // The answer is given at enqueue; the job runs on the queue.
+      await reader.flushConversationQueues()
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+      const identity = vi.mocked(rpc.authorizeProviderMessage).mock.calls[0]![0]
+      expect(identity).toMatchObject({ medium: 'slack', providerChannelId })
+      if (expected === undefined) {
+        expect(identity).not.toHaveProperty('providerChannelType')
+      } else {
+        expect(identity.providerChannelType).toBe(expected)
+      }
+      expect(rpc.sendMessage).not.toHaveBeenCalled()
+    }
+  )
+})
+
 describe('ChannelReader Teams handoff', () => {
   it('uses the thread for replies and the stable Teams channel for authorization', () => {
     const reader = new ChannelReader({

@@ -24,11 +24,14 @@ import { allowlistProviderIdentity, isExternalChannelType } from '../workflow/ch
  *   the frozen snapshot) and inline bytes (dataBase64) never persist.
  * - `locationReferenceResolutions`: the `referenced_folder` line, when a resume
  *   has no saved context and rebuilds the turn-context block.
+ * - the allowlisted `providerIdentity` is also what a Continue after a restart
+ *   re-resolves the connector principal with through `/resolve`. It is only
+ *   ever input to `/resolve`, never the principal itself.
  *
  * Everything else the channel delivered (the raw Slack, email or Telegram
- * payload in `metadata`, `traceContext`, the model piggyback) is not persisted:
- * an allowlist keeps a field added to the message later out of the durable row
- * until a restart actually needs it.
+ * payload in `metadata`, `traceContext`, the model piggyback, `providerEventId`)
+ * is not persisted: an allowlist keeps a field added to the message later out of
+ * the durable row until a restart actually needs it.
  */
 export function sourceMessageForResume(
   message: IncomingMessage | undefined,

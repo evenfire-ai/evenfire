@@ -565,6 +565,7 @@ function slackMessageIdentity(
   editedTs: string | null
   eventType: 'message' | 'app_mention'
   attachments: ProviderAttachmentDescriptorV1[]
+  channelType: string | null
 } | null {
   const body = asRecord(payload)
   if (asString(body.type) !== 'event_callback') return null
@@ -598,6 +599,10 @@ function slackMessageIdentity(
     editedTs: fields.editedTs || null,
     eventType,
     attachments,
+    // Slack's signed event names the live conversation type (`im` for a
+    // direct message) on the outer event, as it does the channel; an
+    // `app_mention` event carries none.
+    channelType: asString(asRecord(body.event).channel_type) || null,
   }
 }
 
@@ -1034,6 +1039,7 @@ export function normalizeSlackEventMessage(
     providerEventId: `slack:${message.teamId}:${message.channelId}:${message.eventId}`,
     providerMessageTs: message.ts,
     threadTs: message.threadTs,
+    ...(message.channelType ? { providerChannelType: message.channelType } : {}),
     slackEventKind: 'event_callback',
     ...(message.attachments.length > 0 ? { attachments: message.attachments } : {}),
     // An edit: channel-reader makes the Host's message id the edit identity from it.
