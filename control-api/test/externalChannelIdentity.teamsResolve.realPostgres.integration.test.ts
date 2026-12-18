@@ -979,6 +979,56 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         })
       }
     })
+
+    it.each([
+      {
+        title: 'another conversation',
+        other: { channelId: '19:conversation-other-fixture@thread.tacv2' },
+      },
+      {
+        title: 'this conversation under another channel ref',
+        other: { ref: TEAMS_FIXTURE.otherTeamsRef },
+      },
+    ])(
+      'R55-D03: a previous-image row of the same sender in $title is left active with its preference',
+      async ({ other }) => {
+        const user = await insertUser('r55-d03@example.test')
+        await grantAccess(user, F_T)
+        await insertTeamsIdentity({ userId: user, origin: 'email' })
+        const sameKey = await insertTeamsAccount({ userId: user, objectId: null })
+        const otherRow = await insertTeamsAccount({ userId: user, objectId: null, ...other })
+        await insertPreference(user, otherRow)
+
+        const answer = await resolveThroughRoute(resolveBodyFor())
+
+        expect(answer).toEqual({ status: 200, body: { userId: user } })
+        const rows = await accounts()
+        // Liveness witness: the disable ran and matched the row of this key.
+        expect(rows.find(row => row.id === sameKey)).toMatchObject({
+          provider_directory_user_id: null,
+          disabled_at: expect.any(String),
+        })
+        expect(rows.find(row => row.id === otherRow)).toMatchObject({
+          provider_directory_user_id: null,
+          disabled_at: null,
+        })
+        expect(await preferredAccountOf(user)).toBe(otherRow)
+        expect(
+          rows.filter(
+            row =>
+              row.disabled_at === null &&
+              row.provider_channel_id === CONV &&
+              row.communication_channel_ref === TEAMS_FIXTURE.teamsRef
+          )
+        ).toEqual([
+          expect.objectContaining({
+            user_id: user,
+            provider_directory_user_id: OBJECT_ID.toLowerCase(),
+            projected: true,
+          }),
+        ])
+      }
+    )
   })
 
   describe('refusals', () => {
