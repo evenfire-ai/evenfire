@@ -11,7 +11,12 @@
  * receiving workspace who is not linked, this bot, another Evenfire bot, an
  * allowlisted external bot on a post that carries `bot_id`) enters the body.
  * Every other message is counted in `omittedOutside` and its text dropped
- * here, so it never reaches the Host.
+ * here, so it never reaches the Host. An unlinked full member is included only
+ * when `users.info` was asked about it on this read or its answer is cached:
+ * one read asks about at most the 50 newest uncached unclassified senders
+ * (C-UI1), so on a cold read of a busy conversation an older full member is
+ * counted in `omittedOutside` until a later read, with the newer answers
+ * cached, asks about it.
  */
 import { slackErrorCode } from './channels/slackDelivery'
 import type { ProviderTargetIdentity } from './types'
@@ -371,7 +376,11 @@ export function isFullWorkspaceMember(
  * The distinct senders of the window and its root that the classification
  * answer left unclassified: in none of `members`, `thisBot`, `evenfireBots`,
  * `readableExternalBots`. These, and only these, are looked up with
- * `users.info`. Order: first appearance.
+ * `users.info`. Order: newest first, by the newest message each sender has in
+ * the window; a sender whose only message is the thread root comes last. The
+ * lookup asks at most SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders
+ * in this order (C-UI1), so the senders it leaves out are the oldest, whose
+ * messages the character stop drops first.
  */
 export function slackContextUnresolvedSenders(
   window: SlackContextWindow,
@@ -383,7 +392,14 @@ export function slackContextUnresolvedSenders(
     ...answer.readableExternalBots,
     ...(answer.thisBot === null ? [] : [answer.thisBot]),
   ])
-  return slackContextCandidates(window).filter(id => !classified.has(id))
+  const newestFirst = new Set<string>()
+  for (let index = window.messages.length - 1; index >= 0; index -= 1) {
+    const sender = senderOf(window.messages[index]!)
+    if (sender) newestFirst.add(sender)
+  }
+  const rootSender = window.root ? senderOf(window.root) : null
+  if (rootSender) newestFirst.add(rootSender)
+  return [...newestFirst].filter(id => !classified.has(id))
 }
 
 type IncludedAuthor = Exclude<SlackContextAuthor, 'evenfire_notice'>
@@ -541,9 +557,10 @@ export interface SlackContextReadSources {
   /** The sender classification call through mcp-host. */
   contextSenders?: (request: SlackContextSendersRequest) => Promise<SlackContextSendersResult>
   /**
-   * `users.info` for the senders the classification left unclassified: one
-   * key per id asked, `null` when Slack does not show the user. Rejects when a
-   * lookup fails.
+   * `users.info` for the senders the classification left unclassified, given
+   * newest first: a key per id answered, `null` when Slack does not show the
+   * user. An id with no key (past the adapter's per-read cap, C-UI1) is
+   * excluded. Rejects when a lookup fails.
    */
   userAccounts?: (
     userIds: readonly string[]
@@ -626,6 +643,8 @@ export async function readSlackContext(
         // A rejection propagates to the catch below, which names its reason.
         const accounts = await sources.userAccounts(unresolved)
         // A key missing from the answer reads as null: the sender is excluded.
+        // That is also a sender past the lookup's per-read cap (C-UI1): it is
+        // counted in omittedOutside on this read.
         workspaceMembers = new Set(
           unresolved.filter(id =>
             isFullWorkspaceMember(accounts.get(id) ?? null, input.providerWorkspaceId)

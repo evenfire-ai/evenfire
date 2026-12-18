@@ -105,7 +105,7 @@ export function renderChannelContextBlock(
   if (earlier > 0) counting.push(`(${earlier} earlier messages not shown)`)
   if (context.omittedOutside > 0) {
     counting.push(
-      `(${context.omittedOutside} messages from senders who are not full workspace members or listed bots omitted)`
+      `(${context.omittedOutside} messages from senders who are not full workspace members or listed bots, or were not checked, omitted)`
     )
   }
 

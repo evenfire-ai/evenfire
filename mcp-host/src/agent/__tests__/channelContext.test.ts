@@ -112,7 +112,7 @@ describe('renderChannelContextBlock', () => {
     ) as string
     expect(fenced(block).inner).toEqual([
       '(3 earlier messages not shown)',
-      '(2 messages from senders who are not full workspace members or listed bots omitted)',
+      '(2 messages from senders who are not full workspace members or listed bots, or were not checked, omitted)',
     ])
   })
 
@@ -130,7 +130,7 @@ describe('renderChannelContextBlock', () => {
     expect(fenced(block).inner).toEqual([
       '[1.1] member U0EXAMPLE: "linked"',
       '[1.2] workspace_member U0WSMEMBER1: "unlinked"',
-      '(1 messages from senders who are not full workspace members or listed bots omitted)',
+      '(1 messages from senders who are not full workspace members or listed bots, or were not checked, omitted)',
     ])
   })
 })
@@ -177,7 +177,7 @@ describe('channel context budget (S24)', () => {
     expect(messageLines.map(line => line.split(' ').slice(0, 2).join(' '))).toEqual(lines)
     expect(inner.slice(messageLines.length)).toEqual([
       `(${earlier + 1} earlier messages not shown)`,
-      '(4 messages from senders who are not full workspace members or listed bots omitted)',
+      '(4 messages from senders who are not full workspace members or listed bots, or were not checked, omitted)',
     ])
   })
 
