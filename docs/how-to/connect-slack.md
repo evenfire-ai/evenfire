@@ -672,7 +672,9 @@ model along with the message, as context only.
   it also calls `users.info` (the `users:read` scope the manifest already
   requests) once for each sender it does not know otherwise: a sender that is
   not linked, not this app, not another Evenfire app and not a listed bot, and
-  whose answer it does not already keep. The read writes nothing; the account
+  whose answer it does not already keep. One read asks about at most 50 such
+  senders, newest first; the others are left out of that read and counted, and a
+  later read includes them once their answer is kept. The read writes nothing; the account
   flags `users.info` returns are kept in memory for up to 10 minutes and are
   lost on restart.
 - **Who is included.** A message is passed to the model only when its sender is
@@ -700,9 +702,10 @@ model along with the message, as context only.
   sender who is not linked and is a guest, a user of another workspace or
   organization, a deactivated account or a user Slack does not show to the
   app, a post from a bot that is not listed, a post with no user ID (an incoming webhook), and a post from a
-  listed ID that Slack does not mark as a bot post. The model sees one line that
-  counts them:
-  `(<n> messages from senders who are not full workspace members or listed bots omitted)`.
+  listed ID that Slack does not mark as a bot post, and a post from a sender the
+  read did not ask about because it had already asked about 50. The model sees
+  one line that counts them:
+  `(<n> messages from senders who are not full workspace members or listed bots, or were not checked, omitted)`.
   Posts of Evenfire apps that carry
   a notice marker (a Block Kit block whose `block_id` is
   `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
@@ -764,7 +767,7 @@ model along with the message, as context only.
   | `not_in_channel` | The app is not a member of the channel. Invite it. |
   | `channel_not_found` | Slack does not find the channel for this token. |
   | `slack_unavailable` | Slack returned another error, timed out or returned a page that cannot be read, or `channel-reader` lost its Slack connection during the read. |
-  | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, or the channel's bot token belongs to another workspace). |
+  | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, the workflow approval gateway not yet restarted with the sender check route, or the channel's bot token belongs to another workspace). |
   | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
   | `thread_too_long` | The thread has more than 10,000 replies. The app replies "This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel." instead of the line above. |
 
@@ -955,7 +958,12 @@ it, and the window in which Slack approval notifications stop are in
 The release that adds the conversation read (see
 [What the app reads when it is mentioned](#what-the-app-reads-when-it-is-mentioned))
 applies the CommunicationChannel CRD first, then deploys control-api and
-`mcp-host`, then `channel-reader`. A control-api newer than the CRD refuses a
+`mcp-host`, then `channel-reader`. Before `channel-reader`, it also applies the
+`nginx-workflow-approval-gateway` ConfigMap, which adds the route of the sender
+check, and restarts that Deployment: the gateway mounts its `nginx.conf` with
+`subPath`, so a running pod keeps the old file. Until the gateway is restarted,
+a new `channel-reader` answers mentions in channels with the
+`sender_check_unavailable` reply. A control-api newer than the CRD refuses a
 save of **Other bots the app may read** instead of dropping it. Until `mcp-host`
 is updated, a new `channel-reader` answers mentions in channels with the
 `host_upgrading` reply. An older `channel-reader` with a newer `mcp-host` runs
