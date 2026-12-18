@@ -100,6 +100,31 @@ describe('POST /v1/runtime/messages: channelContext (S23)', () => {
     const received = await expectAcceptedSlackReachesTask()
     expect(received.channelType).toBe('slack')
     expect(received.channelContext).toEqual(slackChannelContext())
+    // The recorded producer body carries an unlinked full workspace member (X-M12).
+    expect(received.channelContext?.messages.map(entry => entry.author)).toContain(
+      'workspace_member'
+    )
+  })
+
+  it('accepts a workspace_member author and still refuses an unknown author (X-M12)', async () => {
+    const { send, messageHandler } = harness()
+    const workspaceMember = withMessages([
+      message({ author: 'workspace_member', authorId: 'U0WSMEMBER1' }),
+    ])
+    const accepted = await send(
+      channelRequest(slackMessageBody({ channelContext: workspaceMember }))
+    )
+    expect(accepted.status).toBe(200)
+    expect(messageHandler).toHaveBeenCalledTimes(1)
+    expect(messageHandler.mock.calls[0][0].channelContext).toEqual(workspaceMember)
+
+    const unknown = withMessages([message({ author: 'workspace_guest' })])
+    const refused = await send(channelRequest(slackMessageBody({ channelContext: unknown })))
+    expect(refused).toEqual({
+      status: 400,
+      body: { error: 'channelContext message author is not a known author' },
+    })
+    expect(messageHandler).toHaveBeenCalledTimes(1)
   })
 
   it('a Slack message without channelContext runs as today', async () => {

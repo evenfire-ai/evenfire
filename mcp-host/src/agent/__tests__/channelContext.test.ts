@@ -112,7 +112,25 @@ describe('renderChannelContextBlock', () => {
     ) as string
     expect(fenced(block).inner).toEqual([
       '(3 earlier messages not shown)',
-      '(2 messages from outside Evenfire omitted)',
+      '(2 messages from senders who are not full workspace members or listed bots omitted)',
+    ])
+  })
+
+  it('a workspace_member line renders with its label, next to the counting line (X-M12)', () => {
+    const block = renderChannelContextBlock(
+      context(
+        [
+          member('1.1', 'linked'),
+          { ts: '1.2', author: 'workspace_member', authorId: 'U0WSMEMBER1', text: 'unlinked' },
+        ],
+        { omittedOutside: 1 }
+      ),
+      1_000_000
+    ) as string
+    expect(fenced(block).inner).toEqual([
+      '[1.1] member U0EXAMPLE: "linked"',
+      '[1.2] workspace_member U0WSMEMBER1: "unlinked"',
+      '(1 messages from senders who are not full workspace members or listed bots omitted)',
     ])
   })
 })
@@ -159,7 +177,7 @@ describe('channel context budget (S24)', () => {
     expect(messageLines.map(line => line.split(' ').slice(0, 2).join(' '))).toEqual(lines)
     expect(inner.slice(messageLines.length)).toEqual([
       `(${earlier + 1} earlier messages not shown)`,
-      '(4 messages from outside Evenfire omitted)',
+      '(4 messages from senders who are not full workspace members or listed bots omitted)',
     ])
   })
 

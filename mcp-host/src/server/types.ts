@@ -80,9 +80,15 @@ export type ChannelAttachmentReceiptV1 =
       }
     }
 
-/** Who wrote one message of a Slack context read, as channel-reader classified it. */
+/**
+ * Who wrote one message of a Slack context read, as channel-reader classified
+ * it. `member` is a sender linked to an active Evenfire user;
+ * `workspace_member` is an unlinked full member of the receiving Slack
+ * workspace (not a guest, not a bot, not deleted).
+ */
 export type ChannelContextAuthor =
   | 'member'
+  | 'workspace_member'
   | 'this_bot'
   | 'evenfire_bot'
   | 'evenfire_notice'

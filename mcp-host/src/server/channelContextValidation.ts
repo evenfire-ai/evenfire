@@ -10,6 +10,7 @@ export const CHANNEL_CONTEXT_MAX_TEXT_BYTES = 1_100_000
 
 const AUTHORS: ReadonlySet<ChannelContextAuthor> = new Set<ChannelContextAuthor>([
   'member',
+  'workspace_member',
   'this_bot',
   'evenfire_bot',
   'evenfire_notice',

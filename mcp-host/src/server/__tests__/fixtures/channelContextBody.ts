@@ -41,6 +41,12 @@ export function slackChannelContext(): ChannelContext {
         text: 'Build 42 passed.',
       },
       {
+        ts: '1765000011.000330',
+        author: 'workspace_member',
+        authorId: 'U0FULLMEM01',
+        text: 'The deploy finished at 02:10.',
+      },
+      {
         ts: '1765000012.000350',
         author: 'member',
         authorId: 'U0MEMBER002',
