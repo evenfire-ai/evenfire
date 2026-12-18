@@ -1344,16 +1344,18 @@ until you rebuild the catalog once. Do these steps in order:
    fails. Apply the ConfigMap, then:
 
    ```bash
-   kubectl --context "$KCTX" -n control-plane rollout restart deployment/nginx-workflow-approval-gateway
-   kubectl --context "$KCTX" -n control-plane rollout status deployment/nginx-workflow-approval-gateway
-   for pod in $(kubectl --context "$KCTX" -n control-plane get pods \
+   kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/nginx-workflow-approval-gateway
+   kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/nginx-workflow-approval-gateway
+   for pod in $(kubectl --context "${KCTX:?}" -n control-plane get pods \
        -l app=nginx-workflow-approval-gateway -o name); do
-     printf '%s %s\n' "$pod" "$(kubectl --context "$KCTX" -n control-plane exec "$pod" -- \
+     printf '%s %s\n' "$pod" "$(kubectl --context "${KCTX:?}" -n control-plane exec "$pod" -- \
        grep -c 'location = /api/v1/mcp-host/session-catalog/' /etc/nginx/nginx.conf)"
    done
    ```
 
-   Every pod must print `2`, one per route. A pod that prints `0` still runs
+   Set `KCTX` as in step 1: with `${KCTX:?}` each command refuses to run
+   when it is unset instead of falling back to your current context. Every
+   pod must print `2`, one per route. A pod that prints `0` still runs
    the old configuration: wait until old pods finish terminating and run the
    loop again. A `/health` check does not tell the two configurations apart.
 4. **Rebuild every Host's catalog** once:
@@ -1401,8 +1403,8 @@ starts, and a rebuild served by the old process completes with every title
 written under the old key.
 
 ```bash
-kubectl --context "$KCTX" -n control-plane rollout restart deployment/control-api
-kubectl --context "$KCTX" -n control-plane rollout status deployment/control-api
+kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/control-api
+kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/control-api
 ```
 
 control-api runs one replica with the `Recreate` strategy, so once
