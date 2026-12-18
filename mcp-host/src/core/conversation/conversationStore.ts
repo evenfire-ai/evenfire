@@ -404,6 +404,10 @@ export interface ConversationStore {
     requestId: string,
     decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void>
+  /** Sync write-through of the denial list alone. Unlike `persistApprovalResolved`
+   *  it leaves the active task id, the trace context and the pending approval row
+   *  as they are, because the turn it belongs to is still running. */
+  persistDeniedTools(conv: Conversation): Promise<void>
 
   /** Migration 020 — durable channel attachment ops and the atomic end of an obsolete session. */
   insertChannelAttachment?(
@@ -652,6 +656,10 @@ export class InMemoryConversationStore implements ConversationStore {
     _requestId: string,
     _decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void> {
+    /* no-op */
+  }
+
+  async persistDeniedTools(_conv: Conversation): Promise<void> {
     /* no-op */
   }
 
