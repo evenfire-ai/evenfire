@@ -5,7 +5,7 @@ export const HELPER_MAX_ITERATIONS = 25
 export const HELPER_TEXT_MAX_CHARS = 8000
 export const HELPER_LABEL_MAX_CHARS = 40
 export const SPAWN_DEADLINE_GRACE_MS = 30_000
-/** Deadline for a spawn_agent call that is waiting on an approval card (30 minutes). */
+/** Wall-clock deadline for a whole spawn_agent call when approval cards apply (30 minutes); without cards the helper limit plus SPAWN_DEADLINE_GRACE_MS applies. */
 export const SPAWN_CARD_DEADLINE_MS = 30 * 60_000
 export const HELPER_MODEL_CONCURRENCY = { oauthBroker: 2, other: 4 } as const
 export const HELPER_IMAGE_CONCURRENCY_OAUTH_BROKER = 1
