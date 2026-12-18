@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { buildLoadedChatSemanticModels } from '../../../lib/chatMessageSemantics'
@@ -6,18 +7,28 @@ import type { AgentChatMessage } from '../../../uiTypes'
 import { ChatThread } from '../ChatThread'
 
 const navigationValue = { selectedAgent: 'agent-x', handleSelectChatAgent: vi.fn() }
-const notificationsValue = { decideApproval: vi.fn() }
+const notificationsValue = { decideApproval: vi.fn(), pushToast: vi.fn() }
+const composerStateValue = {
+  composerImageAttachments: [] as never[],
+  composerReferenceAttachments: [] as never[],
+  requestComposerFocus: vi.fn(),
+}
 const chatListValue = {
-  chatList: [],
+  chatList: [] as Array<{ id: string; title: string; updatedAt: number }>,
   chatListLoading: false,
   sessionStateByChatId: {},
+  sessionUnion: [],
 }
 const actionsValue = {
   chatEndRef: { current: null },
   handleSelectChat: vi.fn(),
   handleRenameChat: vi.fn(),
+  captureChatDeleteFence: vi.fn(async () => {
+    throw new Error('no delete target')
+  }),
   handleDeleteChat: vi.fn(),
 }
+let activeChatId: string | null = 'chat-1'
 const runtimeValue = { cancelTask: vi.fn() }
 let messages: AgentChatMessage[] = []
 
@@ -26,6 +37,9 @@ vi.mock('@contexts/NavigationContext', () => ({
 }))
 vi.mock('@contexts/NotificationsContext', () => ({
   useNotificationsContext: () => notificationsValue,
+}))
+vi.mock('@contexts/ChatComposerStateContext', () => ({
+  useChatComposerStateContext: () => composerStateValue,
 }))
 vi.mock('@contexts/ChatListContext', () => ({
   useChatListContext: () => chatListValue,
@@ -44,7 +58,7 @@ vi.mock('@contexts/ChatThreadStateContext', () => ({
     hasOlderMessages: false,
     olderMessagesLoading: false,
     handleLoadOlderMessages: vi.fn(),
-    activeChatId: 'chat-1',
+    activeChatId,
     activityByMessageId: {},
     progressByMessageId: {},
     localSearchQuery: '',
@@ -57,10 +71,18 @@ vi.mock('@contexts/ChatThreadStateContext', () => ({
 vi.mock('../InFlightAssistantPlaceholder', () => ({ InFlightAssistantPlaceholder: () => null }))
 vi.mock('../NudgeArea', () => ({ NudgeArea: () => null }))
 vi.mock('../ChatStateBadge', () => ({ ChatStateBadge: () => null }))
-vi.mock('@components/MessageArtifactActions', () => ({ MessageArtifactActions: () => null }))
+let artifactMountSequence = 0
+vi.mock('@components/MessageArtifactActions', () => ({
+  MessageArtifactActions: () => {
+    const [mount] = useState(() => ++artifactMountSequence)
+    return <span data-testid="artifact-owner">{mount}</span>
+  },
+}))
 
 afterEach(() => {
   cleanup()
+  activeChatId = 'chat-1'
+  chatListValue.chatList = []
   messages = []
   vi.clearAllMocks()
   vi.restoreAllMocks()
@@ -171,6 +193,14 @@ describe('ChatThread error code labels', () => {
     expect(text).not.toContain('Connection Error')
   })
 
+  // #1433: the Host refused the request's text before dispatch; nothing
+  // reached the provider, so neither "Connection Error" nor a provider refusal.
+  it('labels a request refused for its text as "Invalid Request Text"', () => {
+    const { label, text } = renderErrorLabel('LLM_REQUEST_TEXT_REJECTED', 'openai')
+    expect(label).toBe('Invalid Request Text · OPENAI')
+    expect(text).not.toContain('Connection Error')
+  })
+
   it('keeps the generic "Error" label for an unknown code', () => {
     expect(renderErrorLabel('LLM_SOMETHING_UNMAPPED').label).toBe('Error')
   })
@@ -225,4 +255,32 @@ it('keeps generated files visible and downloadable on an interrupted error messa
   )
   expect(revokeObjectURL).toHaveBeenCalledWith('blob:unit-download')
   expect(screen.getByTestId('agent-response').classList.contains('chat-bubble--error')).toBe(true)
+})
+
+describe('session rename focus', () => {
+  it.each(['Enter', 'Escape'])('returns focus to the edited session actions after %s', key => {
+    activeChatId = null
+    chatListValue.chatList = [
+      { id: 'one', title: 'First', updatedAt: 1 },
+      { id: 'two', title: 'Second', updatedAt: 2 },
+    ]
+    render(<ChatThread />)
+    fireEvent.click(screen.getByRole('button', { name: 'Session actions for First' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    const input = screen.getByRole('textbox', { name: 'Rename session' })
+    expect(document.activeElement).toBe(input)
+    fireEvent.keyDown(input, { key })
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Session actions for First' })
+    )
+  })
+})
+
+it('retires artifact presentation ownership when a conversation changes with the same message identity', () => {
+  messages = [{ id: 'same-message', role: 'assistant', content: 'report.md', timestamp: 1 }]
+  const view = render(<ChatThread />)
+  const first = screen.getByTestId('artifact-owner').textContent
+  activeChatId = 'chat-2'
+  view.rerender(<ChatThread />)
+  expect(screen.getByTestId('artifact-owner').textContent).not.toBe(first)
 })

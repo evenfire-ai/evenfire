@@ -19,7 +19,19 @@ import {
   listGrokConnectionModels,
   listGrokSubscriptionConnections,
 } from '../../lib/grokSubscription'
+import {
+  __resetReadRequestCacheForTests,
+  setReadRequestPrincipal,
+} from '../../lib/readRequestCache'
 import { ToastProvider } from '../Toast'
+
+// Capability consumers load only for a principal confirmed by /me (AuthContext).
+beforeEach(() => {
+  setReadRequestPrincipal('admin-one', 'admin')
+})
+afterEach(() => {
+  __resetReadRequestCacheForTests()
+})
 
 const replaceMock = vi.fn()
 const pushMock = vi.fn()
@@ -88,8 +100,14 @@ vi.mock('../../lib/api', () => ({
   isSilentApiError: vi.fn().mockReturnValue(false),
 }))
 
+// A Host read from the API always carries a resourceVersion; the page's saves
+// refuse to send without the one its form was built from (spec R16).
 const host = {
-  metadata: { name: 'foo', creationTimestamp: '2026-08-25T12:34:56Z' },
+  metadata: {
+    name: 'foo',
+    creationTimestamp: '2026-08-25T12:34:56Z',
+    resourceVersion: 'rv-form-load',
+  },
   spec: {
     approval: { tools: { shell_exec: true } },
     channels: ['telegram'],
@@ -223,6 +241,12 @@ afterEach(() => {
 describe('HostDetailsPage identity integration', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(api.apiGet).mockResolvedValue({
+      providers: {
+        'codex-subscription': { enabled: true },
+        'grok-subscription': { enabled: true },
+      },
+    })
     mockParams = { name: 'foo' }
     setupApiMocks()
   })
@@ -295,15 +319,20 @@ describe('HostDetailsPage identity integration', () => {
       'Models & creds',
       'Connectors',
       'Access',
+      'Approvals',
       'Advanced',
     ])
     expect(tabs.find(tab => tab.textContent === 'Connectors')).toHaveAttribute(
       'href',
       '/agents/foo/connectors'
     )
+    expect(tabs.find(tab => tab.textContent === 'Approvals')).toHaveAttribute(
+      'href',
+      '/agents/foo/approval-settings'
+    )
   })
 
-  it('shows the provider model configuration and opens the linked LLM Secret modal inline', async () => {
+  it('shows the provider model configuration and routes the pencil to the secret editor page', async () => {
     mockParams = { name: 'foo', tab: 'model' }
     const { container } = render(<HostDetailsPage />)
 
@@ -315,22 +344,28 @@ describe('HostDetailsPage identity integration', () => {
     expect(summary).toHaveTextContent('All enabled models')
     expect(screen.queryByText('Model name')).not.toBeInTheDocument()
     expect(screen.getByText('LLM Secret')).toBeInTheDocument()
-    expect(container.querySelectorAll('.cu-llm-summary__value')).toHaveLength(2)
+    // Static summary: the credential display uses the same read-only value box
+    // as the provider summary (credential + provider + current model).
+    expect(container.querySelectorAll('.cu-llm-summary__value')).toHaveLength(3)
     expect(container.querySelector('.cu-agent-detail-card')).toBeNull()
     expect(container.querySelector('.cu-agent-detail-heading')).not.toBeNull()
     expect(container.querySelector('.cu-agent-detail-toolbar')).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Edit LLM Secret credentials' }))
+    // The secret editor is a full-screen route opened from inside the model
+    // editor dialog; nothing stacks on this page.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const editorDialog = await screen.findByRole('dialog', { name: 'Edit model & credentials' })
+    fireEvent.click(
+      within(editorDialog).getByRole('button', { name: 'Edit LLM Secret credentials' })
+    )
 
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
-    expect(screen.getByText('Update LLM secret openai-secret')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Replace OpenAI API key' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Update secret' })).toBeInTheDocument()
-    expect(pushMock).not.toHaveBeenCalled()
+    expect(pushMock).toHaveBeenCalledWith(
+      '/secrets/llm/openai-secret/edit?from=%2Fagents%2Ffoo%2Fmodel'
+    )
     expect(container.querySelector('.cu-agent-detail-card')).toBeNull()
   })
 
-  it('shows the fixed LLM Secret assignment with provider icons outside the model editor', async () => {
+  it('uses a custom LLM Secret picker with the enabled provider icons', async () => {
     mockParams = { name: 'foo', tab: 'model' }
     ;(api.getHostDetailBundle as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
       host,
@@ -347,38 +382,49 @@ describe('HostDetailsPage identity integration', () => {
 
     render(<HostDetailsPage />)
 
-    const picker = await screen.findByRole('button', { name: 'LLM Secret' })
-    expect(picker).toHaveTextContent('openai-secret')
-    expect(picker).toBeDisabled()
-    expect(picker.querySelectorAll('img')).toHaveLength(2)
-    expect(picker.querySelector('img')).toHaveAttribute('src', '/provider-icons/openai.svg')
-    expect(picker.querySelectorAll('img')[1]).toHaveAttribute('src', '/provider-icons/claude.svg')
+    // Summary: static value display with the provider icons — not a dropdown.
+    const summaryName = await screen.findByText('openai-secret')
+    const staticValue = summaryName.closest('.cu-llm-summary__value') as HTMLElement
+    expect(staticValue).not.toBeNull()
+    expect(staticValue.querySelectorAll('img')).toHaveLength(2)
+    expect(staticValue.querySelector('img')).toHaveAttribute('src', '/provider-icons/openai.svg')
+    expect(staticValue.querySelectorAll('img')[1]).toHaveAttribute(
+      'src',
+      '/provider-icons/claude.svg'
+    )
+    expect(screen.queryByRole('button', { name: 'LLM Secret' })).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Edit LLM Secret credentials' })
+    ).not.toBeInTheDocument()
     expect(screen.queryByRole('combobox')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Edit model configuration' })
-    expect(within(dialog).queryByLabelText('LLM Secret')).not.toBeInTheDocument()
-    expect(dialog.querySelector('#llm-primary-provider')).toBeInTheDocument()
-    expect(picker).toBeDisabled()
+    const dialog = await screen.findByRole('dialog', { name: 'Edit model & credentials' })
+    const editorPicker = within(dialog).getByRole('button', { name: 'LLM Secret' })
+    expect(editorPicker).toBeEnabled()
+    fireEvent.click(editorPicker)
+
+    const zaiOption = screen.getByRole('option', { name: /zai-secret/ })
+    expect(zaiOption).toHaveTextContent('Z.AI')
+    expect(zaiOption.querySelector('img')).toHaveAttribute('src', '/provider-icons/zai.svg')
   })
 
-  it('uses the shared LLM Secret editor for additional provider credentials', async () => {
+  it('links the pencil to the shared full-screen editor for the linked secret', async () => {
     mockParams = { name: 'foo', tab: 'model' }
     render(<HostDetailsPage />)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit LLM Secret credentials' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit model & credentials' })
+    const pencil = within(dialog).getByRole('button', { name: 'Edit LLM Secret credentials' })
+    expect(pencil).toBeEnabled()
+    fireEvent.click(pencil)
 
-    expect(screen.getByText('Update LLM secret openai-secret')).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: 'Manage LLM Secrets' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Replace OpenAI API key' })).toBeInTheDocument()
-
-    fireEvent.click(screen.getByLabelText('Add provider'))
-    fireEvent.click(screen.getByRole('option', { name: 'Anthropic' }))
-
-    expect(
-      screen.getByText('Anthropic', { selector: '.cu-llm-cred-group__title' })
-    ).toBeInTheDocument()
-    expect(screen.getByLabelText(/Claude API key/i)).toBeInTheDocument()
+    // The additional-provider credential journey itself lives on the
+    // secrets/llm/[name]/edit page suite; this page only hands off.
+    expect(pushMock).toHaveBeenCalledWith(
+      '/secrets/llm/openai-secret/edit?from=%2Fagents%2Ffoo%2Fmodel'
+    )
+    expect(screen.queryByText('Update LLM secret openai-secret')).not.toBeInTheDocument()
   })
 
   it('shows a complete ChatGPT assignment without requiring Edit', async () => {
@@ -428,8 +474,9 @@ describe('HostDetailsPage identity integration', () => {
     const summary = await screen.findByRole('region', { name: 'LLM configuration summary' })
     expect(summary).toHaveTextContent('Current model')
     expect(summary).toHaveTextContent('gpt-5.1')
-    expect(screen.getByText('Team A')).toBeInTheDocument()
-    expect(screen.queryByText('codex-aaa')).not.toBeInTheDocument()
+    expect(screen.getByText('codex-aaa')).toBeInTheDocument()
+    expect(screen.queryByText('Team A')).not.toBeInTheDocument()
+    expect(listCodexSubscriptionConnections).not.toHaveBeenCalled()
     expect(screen.getByText('Credential')).toBeInTheDocument()
     expect(screen.queryByText('Secret reference')).not.toBeInTheDocument()
     expect(screen.queryByText('Broker-backed — no LLM secret required')).not.toBeInTheDocument()
@@ -443,40 +490,176 @@ describe('HostDetailsPage identity integration', () => {
 
     const hooksTab = await screen.findByRole('tab', { name: 'Hooks' })
     expect(hooksTab).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByRole('tab', { name: 'Per-tool approval' })).toHaveAttribute(
-      'aria-selected',
-      'false'
-    )
+    expect(screen.queryByRole('tab', { name: 'Per-tool approval' })).toBeNull()
     expect(await screen.findByText('No guardrail hooks on this agent yet.')).toBeInTheDocument()
-    // The approval editor stays unmounted until its sub-tab is selected.
+    // The approval editor lives on the Approvals tab, not in Advanced.
     expect(screen.queryByLabelText('http_request')).toBeNull()
   })
 
-  it('keeps Per-tool approval actions in the top toolbar without a duplicate title', async () => {
-    mockParams = { name: 'foo', tab: 'advanced' }
-    const { container } = render(<HostDetailsPage />)
+  it("keeps the per-tool section's actions in the section, under one title", async () => {
+    mockParams = { name: 'foo', tab: 'approval-settings' }
+    render(<HostDetailsPage />)
 
-    fireEvent.click(await screen.findByRole('tab', { name: 'Per-tool approval' }))
-
+    // The section opens in its read view; Edit opens the editor.
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     expect(await screen.findByLabelText('http_request')).toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: 'Save' }).closest('.cu-host-approval-section__actions')
     ).not.toBeNull()
-    expect(container.querySelector('.cu-host-approval-section .cu-section-title')).toBeNull()
+    // Ruling 41, item 8: one title for the per-tool section on the page, its own heading.
+    const titles = screen.getAllByRole('heading', { name: /per-tool/i })
+    expect(
+      titles.map(title => title.textContent),
+      'one per-tool title'
+    ).toEqual(['Per-tool overrides'])
+    expect(titles[0].closest('.cu-host-approval-section'), "the section's own").not.toBeNull()
   })
 
-  it('shows the agent description in place of the identifier and truncates long copy', async () => {
+  it('renders the identity without the agent description or slug fallback', async () => {
     const { container } = render(<HostDetailsPage />)
-    const description = await screen.findByTitle(host.spec.description)
+    await screen.findByRole('button', { name: 'Edit agent name' })
 
-    expect(description).toHaveClass('cu-host-overview-identity__description')
-    expect(description.textContent).toHaveLength(100)
-    expect(description.textContent?.endsWith('…')).toBe(true)
+    expect(container.querySelector('.cu-host-overview-identity__description')).toBeNull()
+    expect(screen.queryByTitle(host.spec.description)).not.toBeInTheDocument()
+    expect(screen.queryByText(/coordinates customer support requests/)).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Edit agent name' })).toBeInTheDocument()
+    // No spec.lifecycle on the fixture host → Stateful, left of the status.
+    const typeChip = container.querySelector('.cu-host-overview-identity__type')
+    expect(typeChip).toHaveTextContent('Stateful')
+    fireEvent.mouseEnter(typeChip)
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'This agent runs continuously; its process is never scaled to zero.'
+    )
+    fireEvent.mouseLeave(typeChip)
+    // The card survives the pointer grace window, then hides.
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
     expect(screen.getByText('Created').nextElementSibling).toHaveTextContent(/2026/)
     expect(screen.queryByText('Last updated')).not.toBeInTheDocument()
     expect(container.querySelector('.cu-host-overview-identity__slug')).toBeNull()
     expect(container.querySelector('.cu-agent-detail-card')).toBeNull()
+  })
+
+  it('labels a suspended lifecycle state as Idle', async () => {
+    const suspendedHost = {
+      ...host,
+      spec: { ...host.spec, lifecycle: { stateless: true } },
+      status: { lifecycle: { state: 'Suspended' } },
+    }
+    ;(api.getHostDetailBundle as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      host: suspendedHost,
+      contexts: [{ metadata: { name: 'ctx' }, spec: { contextId: 'ctx' } }],
+      secrets: [{ name: 'openai-secret', keys: ['openai-api-key'] }],
+      users: [],
+      teams: [],
+      agentUsers: [],
+      agentTeams: [],
+    })
+    ;(api.getHost as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(suspendedHost)
+
+    const { container } = render(<HostDetailsPage />)
+    await screen.findByRole('button', { name: 'Edit agent name' })
+
+    const status = container.querySelector('.cu-host-overview-identity__status')
+    expect(status).toHaveTextContent('Idle')
+    expect(status).not.toHaveTextContent('Suspended')
+    // The stateless host announces its type left of the status.
+    const typeChip = container.querySelector('.cu-host-overview-identity__type')
+    expect(typeChip).toHaveTextContent('Stateless')
+    fireEvent.mouseEnter(typeChip)
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'This agent persists session state to disk and scales to zero while idle. It wakes on demand.'
+    )
+  })
+
+  // WCAG 2.2 SC 1.4.13 interaction contract for the type tooltip
+  // (dismissible, hoverable, persistent) and viewport-aware placement.
+  it('dismisses the tooltip on Escape and shows it again on re-hover', async () => {
+    const { container } = render(<HostDetailsPage />)
+    const typeChip = await screen
+      .findByRole('button', {
+        name: 'Edit agent name',
+      })
+      .then(() => container.querySelector('.cu-host-overview-identity__type') as HTMLElement)
+
+    fireEvent.mouseEnter(typeChip)
+    expect(screen.getByRole('tooltip')).toBeInTheDocument()
+    fireEvent.keyDown(typeChip, { key: 'Escape' })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    // Leaving and re-entering the trigger starts a new hover interaction.
+    fireEvent.mouseLeave(typeChip)
+    fireEvent.mouseEnter(typeChip)
+    expect(screen.getByRole('tooltip')).toBeInTheDocument()
+  })
+
+  it('keeps the tooltip open on pointer leave while the trigger keeps focus', async () => {
+    const { container } = render(<HostDetailsPage />)
+    const typeChip = await screen
+      .findByRole('button', {
+        name: 'Edit agent name',
+      })
+      .then(() => container.querySelector('.cu-host-overview-identity__type') as HTMLElement)
+
+    fireEvent.focus(typeChip)
+    expect(screen.getByRole('tooltip')).toBeInTheDocument()
+    fireEvent.mouseLeave(typeChip)
+    expect(screen.getByRole('tooltip')).toBeInTheDocument()
+    fireEvent.blur(typeChip)
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
+  })
+
+  it('keeps the tooltip open while the pointer moves onto the card', async () => {
+    const { container } = render(<HostDetailsPage />)
+    const typeChip = await screen
+      .findByRole('button', {
+        name: 'Edit agent name',
+      })
+      .then(() => container.querySelector('.cu-host-overview-identity__type') as HTMLElement)
+
+    fireEvent.mouseEnter(typeChip)
+    const card = screen.getByRole('tooltip')
+    fireEvent.mouseLeave(typeChip)
+    // Inside the grace window the card is still there; entering it cancels
+    // the pending hide.
+    fireEvent.mouseEnter(card)
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(screen.getByRole('tooltip')).toBeInTheDocument()
+    fireEvent.mouseLeave(card)
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
+  })
+
+  it('flips the card above the trigger and clamps it near the viewport edges', async () => {
+    const { container } = render(<HostDetailsPage />)
+    const typeChip = await screen
+      .findByRole('button', {
+        name: 'Edit agent name',
+      })
+      .then(() => container.querySelector('.cu-host-overview-identity__type') as HTMLElement)
+
+    const innerHeightSpy = vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(200)
+    Object.defineProperty(typeChip, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({
+        left: 20,
+        right: 60,
+        top: 160,
+        bottom: 180,
+        width: 40,
+        height: 20,
+        x: 20,
+        y: 160,
+        toJSON: () => ({}),
+      }),
+    })
+    try {
+      fireEvent.mouseEnter(typeChip)
+      const card = screen.getByRole('tooltip') as HTMLElement
+      // No room below (bottom 180 + gap vs innerHeight 200) → above, top = 160-6-40.
+      expect(card.style.top).toBe('114px')
+      // Center 40 clamped to half-card 144 + 8 from the left edge.
+      expect(card.style.left).toBe('152px')
+    } finally {
+      innerHeightSpy.mockRestore()
+    }
   })
 
   it('edits the agent name in a scalar dialog via one PUT without changing the agent slug', async () => {
@@ -565,8 +748,8 @@ describe('HostDetailsPage identity integration', () => {
     expect(screen.queryByText('Secret reference')).not.toBeInTheDocument()
     expect(screen.queryByText('OpenAI Codex Subscription')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
-    const dialog = screen.getByRole('dialog', { name: 'Edit model configuration' })
-    expect(within(dialog).queryByLabelText('Credential')).not.toBeInTheDocument()
+    const dialog = screen.getByRole('dialog', { name: 'Edit model & credentials' })
+    expect(within(dialog).getByLabelText('Credential')).toBeInTheDocument()
     expect(screen.queryByRole('radio', { name: /ChatGPT subscription/i })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
@@ -627,6 +810,7 @@ describe('HostDetailsPage identity integration', () => {
     ;(api.getHost as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(grokHost)
     render(<HostDetailsPage />)
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled())
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalledWith(
@@ -740,7 +924,10 @@ describe('HostDetailsPage identity integration', () => {
     render(<HostDetailsPage />)
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     await waitFor(() => {
-      expect(listCodexConnectionModels).toHaveBeenCalledWith('codex-aaa')
+      expect(listCodexConnectionModels).toHaveBeenCalledWith(
+        'codex-aaa',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      )
     })
     fireEvent.click(await findGrokProviderOption())
     await waitFor(() => {
@@ -776,18 +963,31 @@ describe('HostDetailsPage identity integration', () => {
     render(<HostDetailsPage />)
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     await waitFor(() => {
-      expect(listGrokConnectionModels).toHaveBeenCalledWith('team-grok')
+      expect(listGrokConnectionModels).toHaveBeenCalledWith(
+        'team-grok',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      )
     })
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
   })
 
   it('hides the Grok provider option when the Grok capability probe reports disabled', async () => {
     mockParams = { name: 'foo', tab: 'model' }
+    vi.mocked(api.apiGet).mockResolvedValue({
+      providers: {
+        'codex-subscription': { enabled: true },
+        'grok-subscription': { enabled: false },
+      },
+    })
     vi.mocked(listGrokSubscriptionConnections).mockRejectedValue({ status: 404 })
     render(<HostDetailsPage />)
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
     await waitFor(() => {
-      expect(listGrokSubscriptionConnections).toHaveBeenCalled()
+      expect(api.apiGet).toHaveBeenCalledWith(
+        '/api/v1/admin/llm/providers/capabilities',
+        {},
+        expect.objectContaining({ metadataRead: 'subscription-capabilities' })
+      )
     })
     fireEvent.click(screen.getByLabelText('Provider', { selector: '#llm-primary-provider' }))
     expect(screen.getByRole('option', { name: /^OpenAI$/ })).toBeInTheDocument()
@@ -805,7 +1005,7 @@ describe('HostDetailsPage identity integration', () => {
     expect(screen.queryByText('disabled')).not.toBeInTheDocument()
   })
 
-  it('keeps credential assignment controls out of the model editor with a static fallback', async () => {
+  it('keeps a second LLM Secret field in existing control-ui styles when Codex has a static fallback', async () => {
     mockParams = { name: 'foo', tab: 'model' }
     vi.mocked(listCodexSubscriptionConnections).mockResolvedValue([
       {
@@ -851,10 +1051,39 @@ describe('HostDetailsPage identity integration', () => {
     render(<HostDetailsPage />)
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Edit model configuration' })
-    expect(within(dialog).queryByLabelText('Credential')).not.toBeInTheDocument()
-    expect(within(dialog).queryByLabelText('LLM Secret')).not.toBeInTheDocument()
-    expect(dialog.querySelectorAll('.cu-llm-secret-control')).toHaveLength(0)
-    expect(dialog.querySelector('#llm-primary-provider')).toBeInTheDocument()
+    const dialog = await screen.findByRole('dialog', { name: 'Edit model & credentials' })
+    expect(within(dialog).getByLabelText('Credential')).toBeInTheDocument()
+    expect(within(dialog).getByLabelText('LLM Secret')).toBeInTheDocument()
+    expect(within(dialog).getByLabelText('Credential')).toBeEnabled()
+    expect(within(dialog).getByLabelText('LLM Secret')).toBeEnabled()
+    expect(dialog.querySelectorAll('.cu-llm-secret-control')).toHaveLength(2)
+    expect(dialog.querySelectorAll('.cu-field__hint').length).toBeGreaterThanOrEqual(2)
+    expect(
+      within(dialog).getByRole('button', { name: 'Edit LLM Secret credentials' })
+    ).toBeInTheDocument()
+  })
+
+  it('collapses the fallback providers section by default in the model editor', async () => {
+    mockParams = { name: 'foo', tab: 'model' }
+    render(<HostDetailsPage />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit model & credentials' })
+
+    // Collapsed by default: the toggle is closed and the policy editor
+    // (including its add-fallback affordance) is not rendered.
+    const toggle = within(dialog).getByRole('button', { name: /Fallback providers/ })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(
+      within(dialog).queryByRole('region', { name: 'Fallback policy' })
+    ).not.toBeInTheDocument()
+
+    // Expanding still reveals the full editor.
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(within(dialog).getByRole('region', { name: 'Fallback policy' })).toBeInTheDocument()
+    expect(
+      within(dialog).getByRole('button', { name: 'Add fallback provider' })
+    ).toBeInTheDocument()
   })
 })

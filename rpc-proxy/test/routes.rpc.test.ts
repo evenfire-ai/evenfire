@@ -20,12 +20,6 @@ const serviceMock = vi.hoisted(() => ({
 }))
 
 const controlApiMock = vi.hoisted(() => ({
-  ControlApiHostAccessRejectedError: class ControlApiHostAccessRejectedError extends Error {
-    constructor(public readonly status: number) {
-      super(`Control API rejected host access (${status})`)
-      this.name = 'ControlApiHostAccessRejectedError'
-    }
-  },
   requestHostWakeFromControlApi: vi.fn(),
 }))
 
@@ -305,12 +299,21 @@ describe('routes/rpc', () => {
   })
 
   it.each([
-    [401, { error: 'Unauthorized' }],
-    [403, { error: 'Forbidden: user cannot access this host' }],
-    [409, { error: 'Direct run attribution conflict' }],
+    [401, { rejected: true, status: 401 }, { error: 'Unauthorized' }],
+    [
+      403,
+      { denied: true, code: 'host_access_revoked' },
+      { error: 'Forbidden: user cannot access this host', code: 'host_access_revoked' },
+    ],
+    [
+      403,
+      { denied: true, code: 'host_access_denied' },
+      { error: 'Forbidden: user cannot access this host', code: 'host_access_denied' },
+    ],
+    [409, { rejected: true, status: 409 }, { error: 'Direct run attribution conflict' }],
   ] as const)(
-    'preserves a Control API %s from atomic host resolution and never forwards',
-    async (status, expectedBody) => {
+    'answers a Control API %s refusal of the atomic host resolution and never forwards',
+    async (status, refusal, expectedBody) => {
       authTokenMock.verifyRpcToken.mockReturnValue({
         sub: 'user-1',
         typ: 'user',
@@ -322,9 +325,7 @@ describe('routes/rpc', () => {
         iat: 1,
         exp: 9999999999,
       })
-      serviceMock.resolveHostConnectionForUser.mockRejectedValue(
-        new controlApiMock.ControlApiHostAccessRejectedError(status)
-      )
+      serviceMock.resolveHostConnectionForUser.mockResolvedValue(refusal)
 
       await request(makeApp())
         .post('/rpc/hosts/agent2/messages')
@@ -662,7 +663,10 @@ describe('routes/rpc', () => {
       iat: 1,
       exp: 9999999999,
     })
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
     const app = makeApp()
     await request(app)
       .get('/rpc/hosts/not-allowed/status')
@@ -682,7 +686,10 @@ describe('routes/rpc', () => {
       iat: 1,
       exp: 9999999999,
     })
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
     const app = makeApp()
     await request(app)
       .get('/rpc/hosts/not-allowed/health')
@@ -702,7 +709,10 @@ describe('routes/rpc', () => {
       iat: 1,
       exp: 9999999999,
     })
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
     const app = makeApp()
     await request(app)
       .post('/rpc/hosts/not-allowed/messages')

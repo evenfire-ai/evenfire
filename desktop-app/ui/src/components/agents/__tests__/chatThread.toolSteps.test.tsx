@@ -20,12 +20,25 @@ import { ChatThread } from '../ChatThread'
 
 // ── context stubs (ChatThread reads everything from 6 contexts) ──
 const navValue = { selectedAgent: 'agent-x', handleSelectChatAgent: vi.fn() }
-const notificationsValue = { resolveApprovalNotification: vi.fn() }
-const chatListValue = { chatList: [], chatListLoading: false, sessionStateByChatId: {} }
+const notificationsValue = { resolveApprovalNotification: vi.fn(), pushToast: vi.fn() }
+const composerStateValue = {
+  composerImageAttachments: [] as never[],
+  composerReferenceAttachments: [] as never[],
+  requestComposerFocus: vi.fn(),
+}
+const chatListValue = {
+  chatList: [],
+  chatListLoading: false,
+  sessionStateByChatId: {},
+  sessionUnion: [],
+}
 const actionsValue = {
   chatEndRef: { current: null },
   handleSelectChat: vi.fn(),
   handleRenameChat: vi.fn(),
+  captureChatDeleteFence: vi.fn(async () => {
+    throw new Error('no delete target')
+  }),
   handleDeleteChat: vi.fn(),
 }
 const mcpRuntimeValue = { cancelTask: vi.fn() }
@@ -50,6 +63,9 @@ let threadStateValue: {
 vi.mock('@contexts/NavigationContext', () => ({ useNavigationContext: () => navValue }))
 vi.mock('@contexts/NotificationsContext', () => ({
   useNotificationsContext: () => notificationsValue,
+}))
+vi.mock('@contexts/ChatComposerStateContext', () => ({
+  useChatComposerStateContext: () => composerStateValue,
 }))
 vi.mock('@contexts/ChatListContext', () => ({ useChatListContext: () => chatListValue }))
 vi.mock('@contexts/AgentChatActionsContext', () => ({
@@ -220,7 +236,9 @@ describe('ChatThread local-search highlighting', () => {
 
     render(<ChatThread />)
 
-    expect(document.querySelector('a')?.getAttribute('href')).toBe('')
+    // An unsafe target is not a link at all: an `href=""` would reload the app.
+    expect(document.querySelector('a')).toBeNull()
+    expect(screen.getByText(/unsafe/)).toBeTruthy()
     expect(document.querySelector('button[onclick]')).toBeNull()
     expect(screen.getByText(/<button onclick="evil\(\)">literal<\/button>/)).toBeTruthy()
   })

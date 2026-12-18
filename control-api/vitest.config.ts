@@ -8,20 +8,25 @@ export default defineConfig({
     // The image authorization integration imports the real Host and proxy
     // sources. CI installs this package alone; resolve their shared runtime
     // imports from Control API's declared dependencies, without requiring
-    // unrelated sibling node_modules or replacing the implementation.
+    // unrelated sibling node_modules or replacing the implementation. The
+    // session catalog differential suite runs the Host's control-api models
+    // the same way.
     alias: Object.fromEntries(
       [
         '@clerum/grok-provider-attempt-contract',
         '@clerum/llm-provider-attempt-contract',
         '@clerum/llm-providers',
+        '@clerum/session-catalog-contract',
         'pino',
       ].map(name => [name, require.resolve(name)])
     ),
   },
   test: {
     environment: 'node',
+    globalSetup: ['test/setupRunJwtTestKeys.ts'],
     setupFiles: [
       '../scripts/testing/bind-loopback-in-tests.mjs',
+      'test/setupUnitJwtTestKeys.ts',
       'test/realPostgres.requirement.ts',
     ],
     // Control API route suites mock shared modules, env-backed config, and
@@ -30,15 +35,18 @@ export default defineConfig({
     fileParallelism: false,
     maxWorkers: 1,
     pool: 'threads',
-    // No retries: a retry turns a flaky test green and hides the flake. A
-    // failing test is fixed in the test. Real-Postgres tests could not be
-    // retried safely anyway, because abandoned async work may still commit.
+    // Deterministic failures must remain visible in ordinary and Real-Postgres
+    // lanes. Retrying can also overlap abandoned database work after a timeout.
     retry: 0,
-    testTimeout: 10_000,
+    // A single retry-free pass can spend more than ten seconds inside a
+    // Supertest request while this 5k-test suite is under full worker load.
+    // Give the request its execution budget without rerunning assertions or
+    // hiding deterministic failures behind retry state.
+    testTimeout: 30_000,
     // Real-Postgres beforeAll runs initDb across the full migration list.
-    // Default hookTimeout follows testTimeout (10s) and turns a slow CREATE
+    // A bounded extra allowance prevents a slow CREATE
     // DATABASE into skipped tests with an empty JSON reporter message.
-    hookTimeout: process.env.CONTROL_API_REAL_PG_ADMIN_URL ? 60_000 : 10_000,
+    hookTimeout: process.env.CONTROL_API_REAL_PG_ADMIN_URL ? 60_000 : 30_000,
     sequence: {
       hooks: 'list',
     },

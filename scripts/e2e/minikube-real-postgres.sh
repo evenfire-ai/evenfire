@@ -223,6 +223,10 @@ require_t1_commands() {
     T1_NEXT_COMMAND='repair the reported local prerequisite, then re-run the standalone Real PostgreSQL lane'
     die_t1 "$REAL_PG_PREFLIGHT_ERROR_CODE" "$REAL_PG_PREFLIGHT_ERROR_MESSAGE"
   fi
+  if ! node "$SCRIPT_DIR/../ci/certification-inputs.mjs" check --root "$PROJECT_DIR" --scope t1; then
+    T1_NEXT_COMMAND='prepare the reported local inputs explicitly (pinned producers: docs/testing/minikube-t2-runbook.md "Pinned producer inputs"), then re-run the standalone Real PostgreSQL lane'
+    die_t1 LOCAL_DEPENDENCY_MISSING 'certification input preflight failed before T1'
+  fi
 }
 
 secret_field() {
@@ -266,6 +270,8 @@ sanitize_file() {
   [ -f "$file" ] || return 0
   T1_REDACT_PASSWORD="${T1_REDACT_PASSWORD:-${PG_PASSWORD:-}}" python3 - "$file" <<'PY'
 from pathlib import Path
+from urllib.parse import quote
+import json
 import os
 import re
 import sys
@@ -273,15 +279,59 @@ path = Path(sys.argv[1])
 text = path.read_text(errors="replace")
 password = os.environ.get("T1_REDACT_PASSWORD", "")
 if password:
-    text = text.replace(password, "<password-redacted>")
-text = re.sub(r"postgres(?:ql)?://[^\s\"'<>]+", "<minikube-postgres-dsn-redacted>", text)
-text = re.sub(r"(?i)(authorization:\s*bearer\s+)[^\s]+", r"\1<token-redacted>", text)
+    # Every spelling the password can take in a log or in the Vitest JSON
+    # reporter: verbatim, JSON-escaped once (a reporter message) and twice (a
+    # JSON document quoted inside a message) in both ensure_ascii spellings
+    # (JavaScript's JSON.stringify keeps non-ASCII literal; Python's default
+    # writes \uXXXX), percent-encoded by Python's quote() and by JavaScript's
+    # encodeURIComponent, which keeps !~*'() literal.
+    escaped = []
+    for ensure_ascii in (True, False):
+        once = json.dumps(password, ensure_ascii=ensure_ascii)[1:-1]
+        escaped += [once, json.dumps(once, ensure_ascii=ensure_ascii)[1:-1]]
+    spellings = (
+        password,
+        *escaped,
+        quote(password, safe=""),
+        quote(password, safe="-_.!~*'()"),
+    )
+    # Longest first so a spelling that contains another is replaced whole.
+    for spelling in sorted(set(spellings), key=len, reverse=True):
+        text = text.replace(spelling, "<password-redacted>")
+# A DSN loses its scheme-to-host span, credentials included, whatever the
+# password is. The scheme is case-insensitive and the userinfo runs to the first
+# "@", including the JSON escapes (\" and \\) a reporter message adds inside a
+# password. The host part stops at a backslash: inside the JSON reporter a DSN
+# is followed by the escape that closes its string (\"), and consuming it leaves
+# invalid JSON.
+text = re.sub(
+    r"(?i)postgres(?:ql)?://(?:(?:[^\s\"\\@]|\\[\"\\])*@)?[^\s\"'<>\\]+",
+    "<minikube-postgres-dsn-redacted>",
+    text,
+)
+# libpq conninfo (password=...), quoted or bare. A bare value stops at a quote
+# or a backslash so it cannot swallow the end of a JSON string.
+text = re.sub(
+    r"(?i)(password\s*=\s*)(?:'(?:\\.|[^'\\])*'|[^\s\"'\\]+)",
+    r"\1<password-redacted>",
+    text,
+)
+text = re.sub(r"(?i)(authorization:\s*bearer\s+)[^\s\"'\\]+", r"\1<token-redacted>", text)
 path.write_text(text)
 PY
 }
 
 list_real_pg_files() {
-  local package="$1"
+  local package="$1" file
+  if [ "$package" = control-api ]; then
+    # Reuse CI's validated census. Private producer suites require a separate
+    # authorized service/database lane, documented in the private PG runbook.
+    node "$PROJECT_DIR/scripts/ci/password-recovery-suite-contract.mjs" public |
+      while IFS= read -r file; do
+        printf '%s/%s\n' "$PROJECT_DIR" "$file"
+      done
+    return
+  fi
   find "$PROJECT_DIR/$package" -type f -name '*realPostgres*.test.ts' \
     ! -name 'realPostgres.requirement.ts' -print | sort
 }
@@ -306,9 +356,11 @@ require_isolated_control_api_files() {
   local path
   for path in \
     "$PROJECT_DIR/control-api/test/db.realPostgresMigration.integration.test.ts" \
-    "$PROJECT_DIR/control-api/test/gfsReaderRole.realPostgres.integration.test.ts"; do
+    "$PROJECT_DIR/control-api/test/gfsReaderRole.realPostgres.integration.test.ts" \
+    "$PROJECT_DIR/control-api/test/services.llmProviderAttemptAuthorization.realPostgres.integration.test.ts" \
+    "$PROJECT_DIR/control-api/test/llmProviderAttemptAuthorizer.cancellation.realPostgres.integration.test.ts"; do
     [ -f "$path" ] || {
-      T1_NEXT_COMMAND='restore the role-reset Real PostgreSQL suite files, then re-run T1'
+      T1_NEXT_COMMAND='restore the required isolated Real PostgreSQL suite files, then re-run T1'
       die_t1 ZERO_TESTS_EXECUTED "required isolated control-api suite is missing: $path"
     }
   done
@@ -359,12 +411,60 @@ print("postgresql://postgres@127.0.0.1:" + port + "/postgres", end="")
 ')"
 }
 
+# Print the reporter counters and every non-passing file and test. The file must
+# already have gone through sanitize_file. A suite that fails before any test
+# runs (beforeAll, import error) has no assertionResults: its only diagnosis is
+# the file-level `message`, so it is printed right after the FAILED FILE line.
+print_reporter_failure_details() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(Path(sys.argv[1]).read_text())
+print(
+    "T1 reporter counters:",
+    {
+        key: result.get(key)
+        for key in (
+            "success",
+            "numTotalTestSuites",
+            "numPassedTestSuites",
+            "numFailedTestSuites",
+            "numPendingTestSuites",
+            "numTotalTests",
+            "numPassedTests",
+            "numFailedTests",
+            "numPendingTests",
+        )
+    },
+)
+for test_result in result.get("testResults", []):
+    if test_result.get("status") == "passed":
+        continue
+    print(f"FAILED FILE: {test_result.get('name')}")
+    if test_result.get("message"):
+        print(test_result["message"])
+    for assertion in test_result.get("assertionResults", []):
+        if assertion.get("status") == "passed":
+            continue
+        print(f"FAILED TEST: {assertion.get('fullName') or assertion.get('title')}")
+        for message in assertion.get("failureMessages", []):
+            print(message)
+PY
+}
+
 run_suite() {
   local package="$1" lane="$2" admin_url="$3"
-  local expected_files=0 reported_files=0 file log_file json_file stats
+  local expected_files=0 reported_files=0 file log_file json_file stats selection
   local suite_started_seconds="$SECONDS" suite_duration_seconds=0
   local -a files=() vitest_filters=()
 
+  if ! selection="$(list_real_pg_files "$package")"; then
+    T1_NEXT_COMMAND='restore the exact PostgreSQL suite manifest and its files, then re-run T1'
+    die_t1 REAL_PG_REPORT_INCOMPLETE "PostgreSQL suite inventory could not be validated for $package"
+    return 1
+  fi
   while IFS= read -r file; do
     [ -z "$file" ] && continue
     if [ "$package" = control-api ]; then
@@ -378,7 +478,7 @@ run_suite() {
     fi
     files+=("$file")
     vitest_filters+=("${file#"$PROJECT_DIR/$package/"}")
-  done < <(list_real_pg_files "$package")
+  done <<< "$selection"
 
   expected_files="${#files[@]}"
   if ! [[ "$expected_files" =~ ^[1-9][0-9]*$ ]]; then
@@ -390,6 +490,10 @@ run_suite() {
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE "Real PostgreSQL $lane DSN is empty for $package"
   fi
 
+  if [ "$package" = control-api ]; then
+    printf '[minikube-t1] private producer PostgreSQL lanes: NOT_RUN; see docs/testing/password-recovery-private-postgres.md\n'
+    t2_evidence_write private-producer NOT_RUN 'Member Registration producer suites require the separate private PostgreSQL lane'
+  fi
   log_file="$T1_TMP_DIR/$(printf '%s' "$package-$lane" | tr / _).log"
   json_file="$T1_TMP_DIR/$(printf '%s' "$package-$lane" | tr / _).json"
   printf '[minikube-t1] running %s %s Real PostgreSQL suites (%s files)\n' \
@@ -465,6 +569,15 @@ PY
   fi
   read -r total_suites passed_suites failed_suites passed_tests failed_tests \
     pending_files pending_tests total_tests success expected_files reported_files <<< "$stats"
+  # Durable evidence: the structure and results of this reporter, without its
+  # free-text messages. Written before the verdict so a failing lane keeps it
+  # too; a lane whose evidence cannot be kept does not pass.
+  if [ -z "${T2_EVIDENCE_DIR:-}" ] || ! python3 "$SCRIPT_DIR/t1-reporter-projection.py" \
+    "$json_file" "$PROJECT_DIR/$package" "$package" "$lane" \
+    "$T2_EVIDENCE_DIR/logs/t1-$(printf '%s' "$package-$lane" | tr / _).results.json"; then
+    T1_NEXT_COMMAND='restore a writable evidence directory, then re-run T1'
+    die_t1 REAL_PG_REPORT_INCOMPLETE "T1 reporter evidence could not be persisted for $package ($lane)"
+  fi
   T1_EXPECTED_FILES=$((T1_EXPECTED_FILES + expected_files))
   T1_REPORTED_FILES=$((T1_REPORTED_FILES + reported_files))
   T1_TOTAL_TESTS=$((T1_TOTAL_TESTS + total_tests))
@@ -473,6 +586,8 @@ PY
   if [ "$success" -ne 1 ] || [ "$total_suites" -le 0 ] || \
      [ "$passed_suites" -ne "$total_suites" ] || [ "$failed_suites" -ne 0 ] || \
      [ "$failed_tests" -ne 0 ]; then
+    cat "$log_file" >&2 || true
+    print_reporter_failure_details "$json_file" >&2 || true
     T1_NEXT_COMMAND='repair the failed or incomplete Real PostgreSQL lane, then re-run T1'
     die_t1 REAL_PG_SUITE_FAILED "Real PostgreSQL reporter did not pass every suite in $package ($lane)"
   fi
@@ -521,6 +636,8 @@ main() {
     T1_NEXT_COMMAND="MINIKUBE_PROFILE=$T2_PROFILE make minikube-setup-local"
     die_t1 POSTGRES_NOT_READY 'control-postgres did not become Ready'
   fi
+  # Close the phase t2_evidence_init opened before the suites start.
+  t2_evidence_write preflight PASS 'marker, process and control-postgres readiness checks passed'
 
   T1_TMP_DIR="$(mktemp -d "$T1_TMP_ROOT/evenfire-t1.XXXXXX")"
   PG_USER="$(secret_field POSTGRES_USER)"
@@ -543,15 +660,23 @@ main() {
     >"$T1_TMP_DIR/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   PORT_FORWARD_RECORD="$T1_TMP_DIR/control-postgres-forward.pid"
-  # Give the direct child one bounded scheduling turn to exec kubectl before
-  # recording exact argv/process-start identity. If that identity cannot be
-  # proven, signal only the still-owned shell child and fail the lane.
+  # Give the direct child a 0.2 s head start before ownership recording. The
+  # record call (pf_owner_record_process) waits through
+  # pf_owner_await_kubectl_exec, which polls up to PF_OWNER_EXEC_ATTEMPTS
+  # times (default 100) every PF_OWNER_EXEC_DELAY seconds (default 0.05) for
+  # the PID to exec kubectl, then proves its exact argv/process-start
+  # identity. If that identity cannot be proven, signal only the still-owned
+  # shell child and fail the lane.
   pf_owner_pause 0.2
   if ! pf_owner_record_process "$PORT_FORWARD_RECORD" "$PORT_FORWARD_PID" \
     "$T2_PROFILE" "$T2_CONTEXT" "$PROJECT_DIR" "$PG_NAMESPACE" \
     "$PG_SERVICE" "$LOCAL_PORT" 5432; then
     pf_owner_abort_child "$PORT_FORWARD_PID" "$T2_CONTEXT" "$PG_NAMESPACE" \
       "$PG_SERVICE" "$LOCAL_PORT" 5432 || true
+    # kubectl may have started and exited (for example the port was taken):
+    # its own error is in the log.
+    sanitize_file "$T1_TMP_DIR/port-forward.log"
+    cat "$T1_TMP_DIR/port-forward.log" >&2 || true
     T1_NEXT_COMMAND='repair the profile-owned port-forward and re-run T1'
     die_t1 REAL_PG_REQUIRED_BUT_UNAVAILABLE 'control-postgres port-forward ownership could not be proven'
   fi

@@ -11,6 +11,59 @@ const SERVICE = 'Evenfire'
  */
 const LEGACY_ACCOUNT = 'session-token'
 
+type OperationRelease = () => void
+type OperationAdmission = OperationRelease | Promise<OperationRelease> | null
+
+let tokenStoreAdmissionClosed = false
+const activeTokenStoreOperations = new Set<symbol>()
+const queuedTokenStoreOperations: Array<() => void> = []
+const tokenStoreDrainWaiters = new Set<() => void>()
+
+function trackTokenStoreOperation(): OperationRelease {
+  const operation = Symbol('token-store-operation')
+  activeTokenStoreOperations.add(operation)
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    activeTokenStoreOperations.delete(operation)
+    if (activeTokenStoreOperations.size === 0) {
+      const waiters = [...tokenStoreDrainWaiters]
+      tokenStoreDrainWaiters.clear()
+      waiters.forEach(resolve => resolve())
+    }
+  }
+}
+
+function admitTokenStoreOperation(isolated: boolean): OperationAdmission {
+  if (process.platform !== 'darwin' || isolated) return null
+  if (!tokenStoreAdmissionClosed) return trackTokenStoreOperation()
+  return new Promise(resolve => {
+    queuedTokenStoreOperations.push(() => resolve(trackTokenStoreOperation()))
+  })
+}
+
+/** Close admission before Electron's terminal will-quit boundary. */
+export function closeTokenStoreAdmission(): boolean {
+  if (process.platform !== 'darwin') return false
+  tokenStoreAdmissionClosed = true
+  return activeTokenStoreOperations.size > 0
+}
+
+/** Resolve after every operation admitted before shutdown has fully settled. */
+export function waitForTokenStoreOperations(): Promise<void> {
+  if (activeTokenStoreOperations.size === 0) return Promise.resolve()
+  return new Promise(resolve => tokenStoreDrainWaiters.add(resolve))
+}
+
+/** Reopen admission and start queued calls after a deferred Quit is canceled. */
+export function openTokenStoreAdmission(): void {
+  if (!tokenStoreAdmissionClosed) return
+  tokenStoreAdmissionClosed = false
+  const queued = queuedTokenStoreOperations.splice(0)
+  queued.forEach(admit => admit())
+}
+
 /**
  * Exact shape emitted by `resolveEnvKey` (config.ts): a `[a-z0-9_]` slug, a
  * `-` separator, and a 12-hex sha256 suffix. Every call site feeds `envKey`
@@ -55,6 +108,16 @@ function isKeytarModule(value: unknown): value is KeytarModule {
   )
 }
 
+export type TokenStoreOptions = {
+  /**
+   * Development-isolation contract. The constructor only validates the declared
+   * path; every operation verifies it against Electron's actual ready userData
+   * directory before touching files. Isolated storage never uses keytar or the
+   * shared home-directory fallback.
+   */
+  isolatedUserDataPath?: string
+}
+
 async function loadKeytar(): Promise<KeytarModule | null> {
   try {
     const mod = await import('keytar')
@@ -69,6 +132,10 @@ async function loadKeytar(): Promise<KeytarModule | null> {
   } catch {
     return null
   }
+}
+
+async function realPath(value: string): Promise<string> {
+  return fs.realpath(value)
 }
 
 async function resolvedStorageBase(): Promise<string> {
@@ -142,6 +209,41 @@ async function removeTokenFileDurably(filePath: string): Promise<void> {
 }
 
 export class TokenStore {
+  private readonly isolatedUserDataPath: string | undefined
+
+  constructor(options: TokenStoreOptions = {}) {
+    const isolatedUserDataPath = options.isolatedUserDataPath
+    if (
+      isolatedUserDataPath !== undefined &&
+      (!isolatedUserDataPath || !path.isAbsolute(isolatedUserDataPath))
+    ) {
+      throw new Error('Isolated token storage requires an absolute userData path')
+    }
+    this.isolatedUserDataPath = isolatedUserDataPath
+  }
+
+  private async verifiedStorageBase(): Promise<string> {
+    if (this.isolatedUserDataPath === undefined) return resolvedStorageBase()
+    if (!app?.isReady()) throw new Error('Isolated token storage requires Electron readiness')
+    const actual = await realPath(app.getPath('userData'))
+    const declared = await realPath(this.isolatedUserDataPath)
+    if (actual !== declared) throw new Error('Isolated token storage directory mismatch')
+    await fs.mkdir(actual, { recursive: true })
+    return actual
+  }
+
+  private async encryptedFilePath(envKey: string): Promise<string> {
+    const key = String(envKey || '').trim()
+    const name = key ? `session-token-${key}.enc` : 'session-token.enc'
+    return path.join(await this.verifiedStorageBase(), name)
+  }
+
+  private async plainFilePath(envKey: string): Promise<string> {
+    const key = String(envKey || '').trim()
+    const name = key ? `session-token-${key}.json` : 'session-token.json'
+    return path.join(await this.verifiedStorageBase(), name)
+  }
+
   /**
    * Read the session token for `envKey`. Falls back keytar → safeStorage file,
    * optional older env-key aliases, then does a one-time best-effort migration
@@ -156,9 +258,24 @@ export class TokenStore {
     envKey: string,
     options: { legacyEnvKeys?: readonly string[] } = {}
   ): Promise<string | null> {
+    const admission = admitTokenStoreOperation(this.isolatedUserDataPath !== undefined)
+    if (admission === null) return this.getSessionTokenInternal(envKey, options)
+    const release = typeof admission === 'function' ? admission : await admission
+    try {
+      return await this.getSessionTokenInternal(envKey, options)
+    } finally {
+      release()
+    }
+  }
+
+  private async getSessionTokenInternal(
+    envKey: string,
+    options: { legacyEnvKeys?: readonly string[] }
+  ): Promise<string | null> {
     assertEnvKey(envKey)
+    if (this.isolatedUserDataPath !== undefined) await this.verifiedStorageBase()
     const account = accountFor(envKey)
-    const keytar = await loadKeytar()
+    const keytar = this.isolatedUserDataPath === undefined ? await loadKeytar() : null
     if (keytar) {
       try {
         const stored = await keytar.getPassword(SERVICE, account)
@@ -171,7 +288,7 @@ export class TokenStore {
 
     if (app?.isReady() && safeStorage.isEncryptionAvailable()) {
       try {
-        const file = await encryptedFilePath(envKey)
+        const file = await this.encryptedFilePath(envKey)
         const encrypted = await fs.readFile(file)
         return safeStorage.decryptString(encrypted)
       } catch {
@@ -183,7 +300,7 @@ export class TokenStore {
     // per-env plain-text file — read it back symmetrically before falling
     // through to the one-time legacy-global migration.
     try {
-      const file = await plainFilePath(envKey)
+      const file = await this.plainFilePath(envKey)
       const raw = await fs.readFile(file, 'utf8')
       const data = JSON.parse(raw) as { token?: unknown }
       if (typeof data.token === 'string' && data.token) return data.token
@@ -198,7 +315,10 @@ export class TokenStore {
     )
     if (migratedScopedToken) return migratedScopedToken
 
-    return this.migrateLegacyGlobalToken(envKey, keytar)
+    if (this.isolatedUserDataPath === undefined) {
+      return this.migrateLegacyGlobalToken(envKey, keytar)
+    }
+    return null
   }
 
   /**
@@ -223,7 +343,7 @@ export class TokenStore {
         try {
           const token = await keytar.getPassword(SERVICE, legacyAccount)
           if (token) {
-            await this.setSessionToken(token, envKey)
+            await this.setSessionTokenInternal(token, envKey)
             await keytar.deletePassword(SERVICE, legacyAccount).catch(() => {})
             return token
           }
@@ -234,11 +354,11 @@ export class TokenStore {
 
       if (app?.isReady() && safeStorage.isEncryptionAvailable()) {
         try {
-          const file = await encryptedFilePath(legacyEnvKey)
+          const file = await this.encryptedFilePath(legacyEnvKey)
           const encrypted = await fs.readFile(file)
           const token = safeStorage.decryptString(encrypted)
           if (token) {
-            await this.setSessionToken(token, envKey)
+            await this.setSessionTokenInternal(token, envKey)
             await removeTokenFileDurably(file).catch(() => {})
             return token
           }
@@ -248,12 +368,12 @@ export class TokenStore {
       }
 
       try {
-        const file = await plainFilePath(legacyEnvKey)
+        const file = await this.plainFilePath(legacyEnvKey)
         const raw = await fs.readFile(file, 'utf8')
         const data = JSON.parse(raw) as { token?: unknown }
         const token = typeof data.token === 'string' && data.token ? data.token : null
         if (token) {
-          await this.setSessionToken(token, envKey)
+          await this.setSessionTokenInternal(token, envKey)
           await removeTokenFileDurably(file).catch(() => {})
           return token
         }
@@ -279,7 +399,7 @@ export class TokenStore {
       try {
         const legacy = await keytar.getPassword(SERVICE, LEGACY_ACCOUNT)
         if (legacy) {
-          await this.setSessionToken(legacy, envKey)
+          await this.setSessionTokenInternal(legacy, envKey)
           await keytar.deletePassword(SERVICE, LEGACY_ACCOUNT).catch(() => {})
           return legacy
         }
@@ -295,7 +415,7 @@ export class TokenStore {
         const encrypted = await fs.readFile(file)
         const token = safeStorage.decryptString(encrypted)
         if (token) {
-          await this.setSessionToken(token, envKey)
+          await this.setSessionTokenInternal(token, envKey)
           await removeTokenFileDurably(file).catch(() => {})
           return token
         }
@@ -311,7 +431,7 @@ export class TokenStore {
       const data = JSON.parse(raw) as { token?: unknown }
       const token = typeof data.token === 'string' && data.token ? data.token : null
       if (token) {
-        await this.setSessionToken(token, envKey)
+        await this.setSessionTokenInternal(token, envKey)
         await removeTokenFileDurably(file).catch(() => {})
       }
       return token
@@ -321,9 +441,21 @@ export class TokenStore {
   }
 
   async setSessionToken(token: string, envKey: string): Promise<void> {
+    const admission = admitTokenStoreOperation(this.isolatedUserDataPath !== undefined)
+    if (admission === null) return this.setSessionTokenInternal(token, envKey)
+    const release = typeof admission === 'function' ? admission : await admission
+    try {
+      await this.setSessionTokenInternal(token, envKey)
+    } finally {
+      release()
+    }
+  }
+
+  private async setSessionTokenInternal(token: string, envKey: string): Promise<void> {
     assertEnvKey(envKey)
+    if (this.isolatedUserDataPath !== undefined) await this.verifiedStorageBase()
     const account = accountFor(envKey)
-    const keytar = await loadKeytar()
+    const keytar = this.isolatedUserDataPath === undefined ? await loadKeytar() : null
     if (keytar) {
       try {
         await keytar.setPassword(SERVICE, account, token)
@@ -334,20 +466,35 @@ export class TokenStore {
     }
 
     if (app?.isReady() && safeStorage.isEncryptionAvailable()) {
-      const file = await encryptedFilePath(envKey)
+      const file = await this.encryptedFilePath(envKey)
       await writeTokenFileAtomic(file, safeStorage.encryptString(token))
       return
     }
 
-    const file = await plainFilePath(envKey)
+    const file = await this.plainFilePath(envKey)
     await writeTokenFileAtomic(file, JSON.stringify({ token }))
   }
 
   async clearSessionToken(
     envKey: string,
-    options: { legacyEnvKeys?: readonly string[] } = {}
+    options: { legacyEnvKeys?: readonly string[]; clearLegacyGlobalSlot?: boolean } = {}
+  ): Promise<void> {
+    const admission = admitTokenStoreOperation(this.isolatedUserDataPath !== undefined)
+    if (admission === null) return this.clearSessionTokenInternal(envKey, options)
+    const release = typeof admission === 'function' ? admission : await admission
+    try {
+      await this.clearSessionTokenInternal(envKey, options)
+    } finally {
+      release()
+    }
+  }
+
+  private async clearSessionTokenInternal(
+    envKey: string,
+    options: { legacyEnvKeys?: readonly string[]; clearLegacyGlobalSlot?: boolean }
   ): Promise<void> {
     assertEnvKey(envKey)
+    if (this.isolatedUserDataPath !== undefined) await this.verifiedStorageBase()
     const legacyEnvKeys = Array.from(
       new Set(
         (options.legacyEnvKeys ?? [])
@@ -357,7 +504,7 @@ export class TokenStore {
     )
     for (const legacyEnvKey of legacyEnvKeys) assertEnvKey(legacyEnvKey)
     const scopedEnvKeys = [envKey, ...legacyEnvKeys]
-    const keytar = await loadKeytar()
+    const keytar = this.isolatedUserDataPath === undefined ? await loadKeytar() : null
     if (keytar) {
       const deleteKeychainPassword = async (account: string) => {
         try {
@@ -369,27 +516,39 @@ export class TokenStore {
       for (const scopedEnvKey of scopedEnvKeys) {
         await deleteKeychainPassword(accountFor(scopedEnvKey))
       }
-      // Best-effort cleanup of the legacy global slot so it can't be migrated
-      // into another environment later.
-      await deleteKeychainPassword(LEGACY_ACCOUNT)
+      if (options.clearLegacyGlobalSlot !== false) {
+        // Best-effort cleanup of the legacy global slot so it can't be migrated
+        // into another environment later.
+        await deleteKeychainPassword(LEGACY_ACCOUNT)
+      }
     }
     // Always clean up file-based storage regardless of keychain result,
     // since prior versions may have written both stores.
-    await Promise.all([
+    const scopedFileRemovals = [
       ...scopedEnvKeys.flatMap(scopedEnvKey => [
-        encryptedFilePath(scopedEnvKey)
+        this.encryptedFilePath(scopedEnvKey)
           .then(file => fs.unlink(file))
           .catch(() => {}),
-        plainFilePath(scopedEnvKey)
+        this.plainFilePath(scopedEnvKey)
           .then(file => fs.unlink(file))
           .catch(() => {}),
       ]),
-      legacyEncryptedFilePath()
-        .then(file => fs.unlink(file))
-        .catch(() => {}),
-      legacyFilePath()
-        .then(file => fs.unlink(file))
-        .catch(() => {}),
-    ])
+    ]
+    if (this.isolatedUserDataPath !== undefined) {
+      await Promise.all(scopedFileRemovals)
+      return
+    }
+    const legacyGlobalFileRemovals =
+      options.clearLegacyGlobalSlot === false
+        ? []
+        : [
+            legacyEncryptedFilePath()
+              .then(file => fs.unlink(file))
+              .catch(() => {}),
+            legacyFilePath()
+              .then(file => fs.unlink(file))
+              .catch(() => {}),
+          ]
+    await Promise.all([...scopedFileRemovals, ...legacyGlobalFileRemovals])
   }
 }

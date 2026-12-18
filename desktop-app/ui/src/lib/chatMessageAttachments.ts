@@ -1,5 +1,9 @@
 import type { ChatMessageAttachment } from '../../../src/types'
-import type { ComposerImageAttachment, ComposerReferenceAttachment } from '../uiTypes'
+import type {
+  ComposerImageAttachment,
+  ComposerReferenceAttachment,
+  ReadyComposerFileAttachment,
+} from '../uiTypes'
 
 type ParsedChatMessageDisplay = {
   content: string
@@ -10,7 +14,7 @@ function attachmentOrder(value: { addedOrder?: number }, fallbackIndex: number):
   return value.addedOrder ?? fallbackIndex
 }
 
-function formatUploadedFileTooltip(attachment: ComposerImageAttachment): string {
+function formatUploadedFileTooltip(attachment: { sizeBytes: number }): string {
   return `Uploaded File - ${Math.max(1, Math.round(attachment.sizeBytes / 1024))} KB`
 }
 
@@ -42,6 +46,7 @@ const PROMPT_LISTS: { prefix: string; type: ChatMessageAttachment['type'] }[] = 
   { prefix: 'Connectors:', type: 'connector' },
   { prefix: 'Agent Files:', type: 'agent_file' },
   { prefix: 'Global Files:', type: 'global_file' },
+  { prefix: 'Folders:', type: 'global_folder' },
 ]
 
 function createParsedAttachment(
@@ -61,7 +66,28 @@ function createParsedAttachment(
     type,
     label: normalizedLabel,
     addedOrder: index,
+    ...(type === 'agent_file' ? parseAgentFileIdentity(label) : {}),
+    ...(type === 'global_file' ? parseGlobalFileIdentity(label) : {}),
   }
+}
+
+function parseAgentFileIdentity(
+  value: string
+): Pick<ChatMessageAttachment, 'filesystemName' | 'path'> {
+  const slash = value.indexOf('/')
+  return slash > 0 && slash < value.length - 1
+    ? { filesystemName: value.slice(0, slash), path: value.slice(slash + 1) }
+    : {}
+}
+
+function parseGlobalFileIdentity(
+  value: string
+): Pick<ChatMessageAttachment, 'drive' | 'resourceId' | 'gfsUri'> {
+  const gfsUri = value.match(/(?:^|\()(gfs:\/\/[^)\s]+)\)?$/i)?.[1]
+  const uriParts = gfsUri?.match(/^gfs:\/\/([^/]+)\/(.+)$/i)
+  return gfsUri && uriParts?.[1] && uriParts[2]
+    ? { gfsUri, drive: uriParts[1], resourceId: uriParts[2] }
+    : {}
 }
 
 function inferLegacyContextAttachmentType(label: string): ChatMessageAttachment['type'] {
@@ -131,7 +157,8 @@ function parseAttachmentList(value: string): ParsedAttachmentList {
 
 export function buildChatMessageAttachments(
   imageAttachments: ComposerImageAttachment[],
-  referenceAttachments: ComposerReferenceAttachment[]
+  referenceAttachments: ComposerReferenceAttachment[],
+  fileAttachments: ReadyComposerFileAttachment[]
 ): ChatMessageAttachment[] {
   const referenceItems = referenceAttachments.map((attachment, index): ChatMessageAttachment => {
     const type = attachment.type
@@ -146,8 +173,25 @@ export function buildChatMessageAttachments(
             ? 'Connector'
             : attachment.type === 'global_file'
               ? 'Global File'
-              : 'Agent File',
+              : attachment.type === 'global_folder'
+                ? 'Global Folder'
+                : 'Agent File',
       addedOrder: attachmentOrder(attachment, index),
+      ...(attachment.type === 'agent_file'
+        ? { filesystemName: attachment.filesystemName, path: attachment.path }
+        : {}),
+      ...(attachment.type === 'global_folder'
+        ? { gfsUri: attachment.gfsUri, drive: attachment.drive, resourceId: attachment.resourceId }
+        : {}),
+      ...(attachment.type === 'global_file'
+        ? {
+            gfsUri: attachment.gfsUri,
+            drive: attachment.drive,
+            resourceId: attachment.resourceId,
+            version: attachment.version,
+            bytes: attachment.bytes,
+          }
+        : {}),
     }
   })
   const imageItems = imageAttachments.map((attachment, index): ChatMessageAttachment => {
@@ -158,9 +202,27 @@ export function buildChatMessageAttachments(
       label: attachment.name,
       tooltip: formatUploadedFileTooltip(attachment),
       addedOrder: attachmentOrder(attachment, fallbackIndex),
+      // BUG-176: keep the image bytes on the display attachment so the
+      // sent-message chip can reopen the shared image preview. Persisted with
+      // the user message (same inline-base64 contract as response_file).
+      filename: attachment.name,
+      mimeType: attachment.mimeType,
+      encoding: 'base64',
+      dataBase64: attachment.dataBase64,
+      sizeBytes: attachment.sizeBytes,
     }
   })
-  return [...referenceItems, ...imageItems].sort(
+  const fileItems = fileAttachments.map((attachment, index): ChatMessageAttachment => {
+    const fallbackIndex = referenceItems.length + imageItems.length + index
+    return {
+      id: attachment.id,
+      type: 'uploaded_file',
+      label: attachment.filename,
+      tooltip: formatUploadedFileTooltip(attachment),
+      addedOrder: attachmentOrder(attachment, fallbackIndex),
+    }
+  })
+  return [...referenceItems, ...imageItems, ...fileItems].sort(
     (a, b) => attachmentOrder(a, 0) - attachmentOrder(b, 0)
   )
 }
@@ -170,6 +232,7 @@ export function getChatMessageAttachmentTypeLabel(type: ChatMessageAttachment['t
   if (type === 'connector') return 'Connector'
   if (type === 'agent_file') return 'Agent File'
   if (type === 'global_file') return 'Global File'
+  if (type === 'global_folder') return 'Global Folder'
   if (type === 'response_file') return 'Generated File'
   return 'Uploaded File'
 }

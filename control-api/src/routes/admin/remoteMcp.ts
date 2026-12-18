@@ -6,19 +6,35 @@ import { type DbClient, type DbTransactionClient, pool, withTransaction } from '
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { extractK8sError } from '../../http/k8sError.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
-import { RFC1123_RE } from '../../http/rfc1123.js'
-import { validateOAuthEndpointUrl } from '../../http/validateMcpServerSpec.js'
+import { type ValidationError, validateOAuthEndpointUrl } from '../../http/validateMcpServerSpec.js'
 import { K8sGateway } from '../../k8s.js'
 import { type UiAuthedRequest } from '../../middleware/controlUIAuth.js'
-import { REMOTE_CALLBACK_PATH, buildCimdDocument } from '../../oauth/cimd.js'
+import {
+  type AsProfileId,
+  SCOPE_TOKEN_RE,
+  profileHasResourceScope,
+  profileScopeViolation,
+  profileUnverifiedScopes,
+  withProfileScopes,
+} from '../../oauth/asProfiles.js'
+import { buildCimdDocument } from '../../oauth/cimd.js'
+import { MAX_CLIENT_ID_LENGTH, isCimdClientId } from '../../oauth/cimdIdentity.js'
 import {
   type DcrDeps,
   type DcrMintHandle,
   buildDcrRequest,
   registerDynamicClient,
+  verifyDcrRedirectUris,
 } from '../../oauth/dcr.js'
 import { bestEffortRfc7592Delete } from '../../oauth/dcrCleanup.js'
-import { type DiscoveryResult, discoverRemoteOAuth } from '../../oauth/discovery.js'
+import {
+  type DiscoveryResult,
+  advertisesIssBinding,
+  defaultScopes,
+  discoverRemoteOAuth,
+  registrationModeInputs,
+  selectRegistrationMode,
+} from '../../oauth/discovery.js'
 import { discoveryHttpStatus } from '../../oauth/discoveryHttpStatus.js'
 import {
   type DynamicClientKey,
@@ -29,12 +45,19 @@ import {
   deleteDynamicClientOwnedByInstall,
   getDynamicClient,
   insertDynamicClientPending,
+  isDynamicClientIdRegistered,
   reclaimOrphanDynamicClient,
 } from '../../oauth/dynamicClientStore.js'
 import { deriveOAuthEncryptionKey } from '../../oauth/encryption.js'
 import { probeMcpTransport } from '../../oauth/mcpTransportProbe.js'
+import {
+  InvalidRemoteRedirectUriInputError,
+  type RemoteCallbackVariant,
+  buildRemoteRedirectUri,
+  isValidRemoteServerNameSegment,
+  remoteCallbackVariant,
+} from '../../oauth/remoteCallback.js'
 import { rootLogger } from '../../observability/logger.js'
-import { attachServerToContext } from '../../services/contextAllowlist.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import type { SecretSnapshot } from '../../services/secretRepository.js'
 import type { ResourcePreconditions } from '../../types.js'
@@ -53,8 +76,9 @@ import { normalizeConfiguredOrigin } from '../external/oauthCallback.js'
  *     discovery server-side (D-4: discover only at install, then pin), probe the MCP
  *     transport as a hard gate (a provably-dead 404/405 path is a 400
  *     `transport_unreachable` BEFORE any AS mint or K8s write), then create the Secret
- *     (confidential only) + McpServer CR + attach to the Context, with compensating
- *     rollback that preserves the original error.
+ *     (confidential only) + McpServer CR, with compensating rollback that preserves
+ *     the original error. The install owns no Context: enabling the server for an
+ *     agent is a later Context allowlist edit.
  *
  * The written `spec.oauth` remote shape is the C3 CRD contract (see
  * {@link buildRemoteOAuthSpec}). It is NOT admissible by the current CRD — C3
@@ -73,31 +97,64 @@ const BASE = '/admin/mcp-servers/remote'
 
 const log = rootLogger.child({ module: 'admin-remote-mcp' })
 
+/**
+ * A minted DCR client is being abandoned without an RFC 7592 handle: it stays
+ * registered at the AS. Logged the same way on every abandon path, so an abandoned
+ * install is never mistaken for a cleaned-up one.
+ */
+function logDcrRevokeLocalOnly(serverName: string, hasRegistrationClientUri: boolean): void {
+  log.info(
+    { event: 'remote_oauth_dcr_revoke_local_only', serverName, hasRegistrationClientUri },
+    'dcr revoke skipped: no RFC 7592 management handle, the minted client remains at the AS'
+  )
+}
+
 // `discoveryHttpStatus` moved to `oauth/discoveryHttpStatus.js` (H-5) so the remote
 // and generic discover endpoints share one mapping. Re-exported here so existing
 // importers (and the mapping's own test) keep resolving it from this module.
 export { discoveryHttpStatus }
 
+const MAX_SCOPES = 128 // mirrors the McpServer CRD spec.oauth.scopes maxItems
+
+// `authorizationServer` names the operator's Microsoft Entra tenant authority when the
+// server advertises Entra's multi-tenant one; discovery rejects any other override.
+const authorizationServerSchema = z.string().min(1).max(2048)
+
 const discoverBodySchema = z.object({
   baseUrl: z.string().min(1),
+  authorizationServer: authorizationServerSchema.optional(),
 })
 
-// Install body: serverName + contextRef + baseUrl + registration mode. A
-// pre-registered confidential client also carries clientId/clientSecret.
+// Install body: serverName + baseUrl + registration mode. A pre-registered confidential
+// client also carries clientId/clientSecret. Unknown keys are dropped, so an older client
+// still sending `contextRef` installs the same server.
 const installBodySchema = z.object({
   serverName: z.string().min(1),
-  contextRef: z.string().min(1),
   baseUrl: z.string().min(1),
   mode: z.enum(['cimd', 'pre-registered', 'dcr']),
-  clientId: z.string().min(1).optional(),
+  clientId: z.string().min(1).max(MAX_CLIENT_ID_LENGTH).optional(),
   clientSecret: z.string().min(1).optional(),
   grantScope: z.enum(['user', 'context']).optional(),
+  authorizationServer: authorizationServerSchema.optional(),
+  // The full list to request; replaces the advertised defaults. The profile's required
+  // scopes are added on top and count towards MAX_SCOPES.
+  scopes: z
+    .array(z.string().min(1).max(512).regex(SCOPE_TOKEN_RE))
+    .min(1)
+    .max(MAX_SCOPES)
+    .optional(),
+  // The exact GUID-form scopes the operator confirmed as this server's own API.
+  confirmedUnverifiedScopes: z.array(z.string().min(1).max(512)).max(MAX_SCOPES).optional(),
 })
 
 type InstallBody = z.infer<typeof installBodySchema>
 
-function isValidK8sName(name: string): boolean {
-  return RFC1123_RE.test(name) && name.length <= 253
+/** Kernel §4 on the operator's authorization-server override, before any fetch. */
+async function authorizationServerKernelErrors(
+  authorizationServer: string | undefined
+): Promise<ValidationError[]> {
+  if (authorizationServer === undefined) return []
+  return validateOAuthEndpointUrl(authorizationServer, 'authorizationServer')
 }
 
 /**
@@ -182,10 +239,28 @@ export interface RemoteOAuthSpec {
   supportsRefresh: boolean
   clientIdRef?: RemoteOAuthClientSecretRef
   clientSecretRef?: RemoteOAuthClientSecretRef
+  /** Closed authorization-server profile recognised from the pinned issuer; drives the wire. */
+  asProfile?: AsProfileId
 }
 
-function derivedScopes(result: DiscoveryResult): string[] {
-  return result.prm.scopes_supported ?? result.as.scopes_supported ?? []
+/**
+ * The scopes an install requests: the operator's list when given, else the advertised
+ * defaults, plus whatever the authorization-server profile always requires. Duplicates
+ * are dropped (first occurrence wins) here rather than in `withProfileScopes`, which the
+ * runtime also applies to already-installed CRs whose wire must not change.
+ */
+export function effectiveRemoteScopes(result: DiscoveryResult, override?: string[]): string[] {
+  const scopes = withProfileScopes(
+    override ?? defaultScopes(result.prm, result.as),
+    result.asProfile
+  )
+  return [...new Set(scopes)]
+}
+
+/** `spec.oauth.asProfile` of the object the apiserver returned for a write. */
+function persistedAsProfile(persisted: unknown): unknown {
+  const spec = (persisted as { spec?: { oauth?: { asProfile?: unknown } } } | null)?.spec
+  return spec?.oauth?.asProfile
 }
 
 export function buildRemoteOAuthSpec(
@@ -201,6 +276,8 @@ export function buildRemoteOAuthSpec(
     cimdClientId?: string
     /** Pre-registered confidential: operator-supplied plaintext client_id — DEC-23 backfill. */
     preRegisteredClientId?: string
+    /** The scopes the install validated; defaults to {@link effectiveRemoteScopes}. */
+    scopes?: string[]
   }
 ): RemoteOAuthSpec {
   const oauth: RemoteOAuthSpec = {
@@ -211,12 +288,13 @@ export function buildRemoteOAuthSpec(
     issuer: result.issuer,
     resource: result.resource,
     grantScope: opts.grantScope,
-    scopes: derivedScopes(result),
+    scopes: opts.scopes ?? effectiveRemoteScopes(result),
     bearerInBody: result.quirks.bearerInBody,
     supportsRefresh: result.quirks.supportsRefresh,
   }
   if (result.endpoints.registration) oauth.registrationEndpoint = result.endpoints.registration
   if (result.issForCallback) oauth.issForCallback = result.issForCallback
+  if (result.asProfile) oauth.asProfile = result.asProfile
   // C4 discriminator (DEC-18): Secret refs present ⇒ read the secret from the K8s
   // Secret (pre-registered). No refs + clientMode 'confidential' + `id` set ⇒ read
   // the secret from the encrypted `dynamic_clients` store (DCR). The two sources
@@ -246,6 +324,156 @@ export function buildRemoteOAuthSpec(
 function deriveDcrClientMode(result: DiscoveryResult): 'public' | 'confidential' {
   const methods = result.as.token_endpoint_auth_methods_supported
   return Array.isArray(methods) && methods.includes('none') ? 'public' : 'confidential'
+}
+
+/**
+ * The callback variant an install from this discovery result writes. Derived from the
+ * `spec.oauth` block the install builds — not from the discovery fields directly — so
+ * the install and the runtime (which reads the block back from the CR) share one
+ * derivation. The builder options do not influence the variant.
+ */
+function callbackVariantOf(discovery: DiscoveryResult): RemoteCallbackVariant {
+  return remoteCallbackVariant(
+    buildRemoteOAuthSpec(discovery, { clientMode: 'public', grantScope: 'user' })
+  )
+}
+
+/**
+ * The AS offers CIMD to a public client and would resolve to it, but for the missing
+ * RFC 9207 advertisement. Evaluated through the real mode selector so the answer can
+ * never disagree with discovery.
+ */
+function cimdBlockedOnlyByMissingIssBinding(discovery: DiscoveryResult): boolean {
+  if (advertisesIssBinding(discovery.as)) return false
+  const withIssBinding = {
+    ...registrationModeInputs(discovery.as, { hasPreRegisteredClient: false }),
+    issBindingSupported: true,
+  }
+  return selectRegistrationMode(withIssBinding) === 'cimd'
+}
+
+// Stand-ins handed to the redirect-URI builder to render a template; they are replaced
+// by placeholders, so the prefix the operator copies still comes from the one builder.
+const TEMPLATE_SERVER_NAME = 'server-name'
+const TEMPLATE_INSTALL_NONCE = '00000000-0000-0000-0000-000000000000'
+
+export interface RemoteCallbackPreview {
+  /**
+   * Whether a public callback base URL is configured (for `per-server`, one that is a
+   * bare origin). `false` blocks only a `per-server` install (503); a `shared` install
+   * still proceeds, falling back to the request Host at consent, and simply has no URI
+   * to show here.
+   */
+  configured: boolean
+  variant: RemoteCallbackVariant
+  /**
+   * The redirect URI an install would register. Per-server URIs carry the literal
+   * placeholders `{serverName}` and, for DCR, `{installId}` (minted at install time).
+   */
+  redirectUriTemplate?: string
+}
+
+/** The `/discover` view of the callback an install from this result would use. */
+function previewRemoteCallback(discovery: DiscoveryResult): RemoteCallbackPreview {
+  const variant = callbackVariantOf(discovery)
+  const origin = normalizeConfiguredOrigin(config.oauthCallbackBaseUrl)
+  if (origin === null) return { configured: false, variant }
+  if (variant === 'shared') {
+    return {
+      configured: true,
+      variant,
+      redirectUriTemplate: buildRemoteRedirectUri({ origin, variant: 'shared' }),
+    }
+  }
+  const dcr = discovery.registrationMode === 'dcr'
+  const suffix = dcr
+    ? `/${TEMPLATE_SERVER_NAME}/${TEMPLATE_INSTALL_NONCE}`
+    : `/${TEMPLATE_SERVER_NAME}`
+  let uri: string
+  try {
+    uri = dcr
+      ? buildRemoteRedirectUri({
+          origin,
+          variant,
+          mode: 'dcr',
+          serverName: TEMPLATE_SERVER_NAME,
+          installNonce: TEMPLATE_INSTALL_NONCE,
+        })
+      : buildRemoteRedirectUri({
+          origin,
+          variant,
+          mode: 'pre-registered',
+          serverName: TEMPLATE_SERVER_NAME,
+        })
+  } catch (err) {
+    // A configured base URL that is not a bare origin cannot anchor a per-server URI.
+    if (err instanceof InvalidRemoteRedirectUriInputError) return { configured: false, variant }
+    throw err
+  }
+  return {
+    configured: true,
+    variant,
+    redirectUriTemplate: `${uri.slice(0, -suffix.length)}${dcr ? '/{serverName}/{installId}' : '/{serverName}'}`,
+  }
+}
+
+/**
+ * Hosts (with any non-default port) of the AS endpoints an install would trust, shown
+ * before a per-server install so a different port is not hidden from the operator.
+ */
+function asEndpointHostsOf(discovery: DiscoveryResult): {
+  authorization: string
+  token: string
+  registration?: string
+} {
+  const { authorization, token, registration } = discovery.endpoints
+  return {
+    authorization: new URL(authorization).host,
+    token: new URL(token).host,
+    ...(registration ? { registration: new URL(registration).host } : {}),
+  }
+}
+
+export type PreRegisteredClientIdConflict = 'cimd_client' | 'remote_server' | 'dynamic_client'
+
+/**
+ * Why a pre-registered client_id cannot back a per-server install, or null. A
+ * per-server client must belong to exactly one server: its one registered redirect URI
+ * is what binds its codes to that server, and a client shared with another server (or
+ * one of our DCR clients, or the platform CIMD identity, which lists the shared
+ * callback) would let the AS deliver a code for one server to another. A client_id is
+ * only unique within its AS, so servers and DCR clients of another issuer never
+ * conflict: that AS holds a different client, with its own redirect URIs. Issuers are
+ * compared exactly, as discovery pins them (RFC 8414: the metadata `issuer` must equal
+ * the URL it was fetched from). Check-then-create without a fence: an admin-only action
+ * on a confidential client, where a lost race still leaves each server with its own
+ * redirect URI.
+ */
+async function preRegisteredClientIdConflict(
+  gateway: K8sGateway,
+  db: DbClient,
+  namespace: string,
+  issuer: string,
+  clientId: string
+): Promise<PreRegisteredClientIdConflict | null> {
+  if (isCimdClientId(clientId)) return 'cimd_client'
+  const servers = (await gateway.listResource('mcpservers', namespace)) as Array<{
+    spec?: { oauth?: { source?: unknown; id?: unknown; issuer?: unknown } }
+  }>
+  if (
+    servers.some(
+      s =>
+        s?.spec?.oauth?.source === 'remote' &&
+        s.spec.oauth.id === clientId &&
+        s.spec.oauth.issuer === issuer
+    )
+  ) {
+    return 'remote_server'
+  }
+  if (await isDynamicClientIdRegistered(db, { serverNamespace: namespace, issuer, clientId })) {
+    return 'dynamic_client'
+  }
+  return null
 }
 
 const REMOTE_MCP_EGRESS_PROXY_IMAGE =
@@ -332,10 +560,10 @@ export function createAdminRemoteMcpRouter(
     asyncHandler(async (req: UiAuthedRequest, res) => {
       const parsed = discoverBodySchema.safeParse(req.body)
       if (!parsed.success) {
-        res.status(400).json({ error: 'baseUrl is required' })
+        res.status(400).json({ error: 'invalid_request', detail: parsed.error.issues })
         return
       }
-      const { baseUrl } = parsed.data
+      const { baseUrl, authorizationServer } = parsed.data
 
       // Kernel §4: the admin-typed URL is untrusted input of origin — validate before
       // any fetch (discovery also kernel-guards internally, but a clean 400 here gives
@@ -345,8 +573,13 @@ export function createAdminRemoteMcpRouter(
         res.status(400).json({ error: kernelErrors[0].message, errors: kernelErrors })
         return
       }
+      const asKernelErrors = await authorizationServerKernelErrors(authorizationServer)
+      if (asKernelErrors.length > 0) {
+        res.status(400).json({ error: asKernelErrors[0].message, errors: asKernelErrors })
+        return
+      }
 
-      const outcome = await discover(baseUrl, { logger: log })
+      const outcome = await discover(baseUrl, { logger: log }, { authorizationServer })
       if (!outcome.ok) {
         log.warn({ discovery: outcome.error.kind }, 'remote discovery (dry-run) failed')
         res
@@ -372,8 +605,10 @@ export function createAdminRemoteMcpRouter(
         )
       }
 
+      const callback = previewRemoteCallback(r)
       res.status(200).json({
         transport,
+        callback,
         detected: {
           registrationMode: r.registrationMode,
           // DCR is available in C2. Echo the resolved client mode (derived from the
@@ -392,7 +627,17 @@ export function createAdminRemoteMcpRouter(
           resource: r.resource,
           issuer: r.issuer,
           ...(r.issForCallback ? { issForCallback: r.issForCallback } : {}),
-          scopes: derivedScopes(r),
+          ...(r.asProfile ? { asProfile: r.asProfile } : {}),
+          ...(r.scopeAudienceViolation !== undefined
+            ? { scopeAudienceViolation: r.scopeAudienceViolation }
+            : {}),
+          ...(r.unverifiedScopes ? { unverifiedScopes: r.unverifiedScopes } : {}),
+          ...(r.scopeAudienceMissing ? { scopeAudienceMissing: true } : {}),
+          // Without `iss` the same-site rule is all that ties these hosts to the
+          // issuer, and it cannot tell two hosts of one registrable domain apart; the
+          // operator sees them before trusting them.
+          ...(callback.variant === 'per-server' ? { asEndpointHosts: asEndpointHostsOf(r) } : {}),
+          scopes: effectiveRemoteScopes(r),
           quirks: r.quirks,
         },
       })
@@ -412,14 +657,12 @@ export function createAdminRemoteMcpRouter(
       }
       const body: InstallBody = parsed.data
 
-      if (!isValidK8sName(body.serverName)) {
+      // The server name becomes a segment of its per-server redirect URI, so it is held
+      // to the same rule the callback route applies to that segment.
+      if (!isValidRemoteServerNameSegment(body.serverName)) {
         res.status(400).json({
-          error: 'invalid serverName: must be a valid K8s name (RFC 1123 label, max 253 chars)',
+          error: 'invalid serverName: must be a valid K8s name (RFC 1123 label, max 63 chars)',
         })
-        return
-      }
-      if (!isValidK8sName(body.contextRef)) {
-        res.status(400).json({ error: 'invalid contextRef' })
         return
       }
 
@@ -436,6 +679,11 @@ export function createAdminRemoteMcpRouter(
       const kernelErrors = await validateOAuthEndpointUrl(body.baseUrl, 'baseUrl')
       if (kernelErrors.length > 0) {
         res.status(400).json({ error: kernelErrors[0].message, errors: kernelErrors })
+        return
+      }
+      const asKernelErrors = await authorizationServerKernelErrors(body.authorizationServer)
+      if (asKernelErrors.length > 0) {
+        res.status(400).json({ error: asKernelErrors[0].message, errors: asKernelErrors })
         return
       }
 
@@ -463,7 +711,10 @@ export function createAdminRemoteMcpRouter(
       const outcome = await discover(
         body.baseUrl,
         { logger: log },
-        { hasPreRegisteredClient: body.mode === 'pre-registered' }
+        {
+          hasPreRegisteredClient: body.mode === 'pre-registered',
+          authorizationServer: body.authorizationServer,
+        }
       )
       if (!outcome.ok) {
         log.warn({ discovery: outcome.error.kind }, 'remote install discovery failed')
@@ -493,10 +744,93 @@ export function createAdminRemoteMcpRouter(
         return
       }
 
+      // Validated before any write. With a profile the operator's list is what gets
+      // installed, never a re-discovered one: the wizard showed and confirmed exactly it.
+      const reqLog = req.log ?? log
+      if (discovery.asProfile && body.scopes === undefined) {
+        res.status(400).json({
+          error: 'invalid_request',
+          message: 'scopes is required for Microsoft Entra ID servers',
+        })
+        return
+      }
+      const scopes = effectiveRemoteScopes(discovery, body.scopes)
+      if (scopes.length > MAX_SCOPES) {
+        res.status(400).json({
+          error: 'invalid_request',
+          message: `at most ${MAX_SCOPES} scopes, including those the authorization server requires`,
+        })
+        return
+      }
+      // `body.baseUrl` passed the kernel above, so it parses and the audience checks cannot throw.
+      const audienceViolation = profileScopeViolation(discovery.asProfile, body.baseUrl, scopes)
+      if (audienceViolation !== null) {
+        reqLog.warn(
+          {
+            event: 'remote_install_scope_audience_rejected',
+            serverName: body.serverName,
+            reason: 'mismatch',
+          },
+          'remote install rejected: scope outside the server audience'
+        )
+        res.status(400).json({
+          error: 'scope_audience_mismatch',
+          scope: audienceViolation,
+          message:
+            'with Microsoft Entra ID, every resource scope must belong to this server; this scope would mint a token for another API',
+        })
+        return
+      }
+      if (!profileHasResourceScope(discovery.asProfile, body.baseUrl, scopes)) {
+        reqLog.warn(
+          {
+            event: 'remote_install_scope_audience_rejected',
+            serverName: body.serverName,
+            reason: 'missing',
+          },
+          'remote install rejected: no scope belongs to the server audience'
+        )
+        res.status(400).json({
+          error: 'scope_audience_missing',
+          message:
+            'with Microsoft Entra ID, at least one scope must belong to this server; sign-in scopes alone mint a Microsoft Graph token',
+        })
+        return
+      }
+      const confirmed = new Set(body.confirmedUnverifiedScopes ?? [])
+      const unverifiedScopes = profileUnverifiedScopes(discovery.asProfile, body.baseUrl, scopes)
+      const unconfirmed = unverifiedScopes.filter(scope => !confirmed.has(scope))
+      if (unconfirmed.length > 0) {
+        reqLog.warn(
+          {
+            event: 'remote_install_scope_audience_rejected',
+            serverName: body.serverName,
+            reason: 'unverified',
+            scopes: unconfirmed,
+          },
+          'remote install rejected: scopes not confirmed as belonging to the server'
+        )
+        res.status(400).json({
+          error: 'scope_audience_unverified',
+          scopes: unconfirmed,
+          message:
+            'these scopes name an API this platform cannot tie to the server; confirm they belong to it to continue',
+        })
+        return
+      }
+
       // The requested mode must match what server-side discovery actually resolved
       // (D-4: discovery is authoritative). CIMD ⇒ AS must offer CIMD; DCR ⇒ AS must
       // offer a registration endpoint (registrationMode 'dcr').
       if (body.mode === 'cimd' && discovery.registrationMode !== 'cimd') {
+        if (cimdBlockedOnlyByMissingIssBinding(discovery)) {
+          const fallbackMode = discovery.registrationMode === 'dcr' ? 'dcr' : 'pre-registered'
+          res.status(400).json({
+            error: 'mode_unsupported',
+            message: `this authorization server supports CIMD but not RFC 9207; install with mode "${fallbackMode}"`,
+          })
+          return
+        }
         if (discovery.registrationMode === 'dcr') {
           res.status(400).json({
             error: 'mode_unsupported',
@@ -558,27 +892,93 @@ export function createAdminRemoteMcpRouter(
         )
       }
 
-      // RFC 9207 issuer binding is MANDATORY on the remote lane. Every remote mode
-      // (dcr/cimd/pre-registered) lands on the SHARED remote callback
-      // (`/oauth-callback/remote`), whose mix-up defence fails closed when no issuer is
-      // pinned (`issuer_binding_required`, R3-H2). `discovery.issForCallback` is set iff
-      // the AS advertised `authorization_response_iss_parameter_supported`. Reject at
-      // install — BEFORE any AS registration (DCR saga step 0) or K8s/store write — so
-      // the operator learns now instead of the user hitting a 400 at consent against a
-      // server that can never complete OAuth (the regression this closes, R3F-H1).
-      // Ordered AFTER the bearerInBody/mode-match/transport admission checks so their
-      // more specific rejections keep precedence; still before any write.
-      if (!discovery.issForCallback) {
+      // Callback variant, fixed before any AS registration or write: the shared callback
+      // when the AS returns `iss` (RFC 9207), otherwise a redirect URI of this server's
+      // own, which is then the only mix-up defence.
+      const callbackVariant = callbackVariantOf(discovery)
+
+      // Defensive: mode selection never resolves CIMD without RFC 9207, and the mode
+      // check above rejects a CIMD request against such an AS. Kept so a regression
+      // there can never install the platform CIMD identity — which lists only the
+      // shared callback — onto a server with no issuer binding.
+      if (body.mode === 'cimd' && callbackVariant !== 'shared') {
         log.warn(
           { event: 'remote_oauth_issuer_binding_unsupported', serverName: body.serverName },
-          'remote install rejected: authorization server does not advertise RFC 9207 (authorization_response_iss_parameter_supported)'
+          'remote install rejected: cimd requires an authorization server that advertises RFC 9207'
         )
         res.status(422).json({
           error: 'issuer_binding_required',
           message:
-            'the authorization server does not advertise RFC 9207 (authorization_response_iss_parameter_supported); a remote OAuth install requires it',
+            'the authorization server does not advertise RFC 9207 (authorization_response_iss_parameter_supported); a CIMD install requires it',
         })
         return
+      }
+
+      // Minted before anything else that needs it: a DCR client registers a redirect
+      // URI carrying this nonce, and every saga compensation deletes only the row that
+      // carries it, so a concurrent install/reinstall of the same name that reclaimed
+      // the row is never destroyed (R3-H1).
+      const installId = randomUUID()
+
+      // The effective redirect URI. Per-server fails closed without a configured public
+      // origin: falling back to the request Host (as the shared callback still does)
+      // would register a URI the AS compares byte-for-byte against whatever Host the
+      // admin happened to use. Shared keeps its historical handling: DCR and CIMD
+      // require the origin below, pre-registered resolves it at consent.
+      const callbackOrigin = normalizeConfiguredOrigin(config.oauthCallbackBaseUrl)
+      let redirectUri: string | undefined
+      if (callbackVariant === 'per-server') {
+        try {
+          if (callbackOrigin === null) throw new InvalidRemoteRedirectUriInputError('no origin')
+          redirectUri =
+            body.mode === 'dcr'
+              ? buildRemoteRedirectUri({
+                  origin: callbackOrigin,
+                  variant: 'per-server',
+                  mode: 'dcr',
+                  serverName: body.serverName,
+                  installNonce: installId,
+                })
+              : buildRemoteRedirectUri({
+                  origin: callbackOrigin,
+                  variant: 'per-server',
+                  mode: 'pre-registered',
+                  serverName: body.serverName,
+                })
+        } catch (err) {
+          if (!(err instanceof InvalidRemoteRedirectUriInputError)) throw err
+          log.error(
+            { event: 'remote_oauth_per_server_callback_unconfigured', serverName: body.serverName },
+            'per-server remote install requires a configured public callback base URL (bare origin)'
+          )
+          res.status(503).json({ error: 'callback_base_url_unconfigured' })
+          return
+        }
+      } else if (callbackOrigin !== null) {
+        redirectUri = buildRemoteRedirectUri({ origin: callbackOrigin, variant: 'shared' })
+      }
+
+      if (body.mode === 'pre-registered' && callbackVariant === 'per-server') {
+        const conflict = await preRegisteredClientIdConflict(
+          gateway,
+          db,
+          config.mcpServersNamespace,
+          discovery.issuer,
+          body.clientId as string
+        )
+        if (conflict !== null) {
+          log.warn(
+            { event: 'remote_install_client_id_in_use', serverName: body.serverName, conflict },
+            'remote pre-registered install rejected: client_id already backs another client'
+          )
+          res.status(409).json({
+            error: 'oauth_client_id_in_use',
+            conflict,
+            message:
+              'this client_id already backs another client; register a separate OAuth client for this server',
+          })
+          return
+        }
       }
 
       // Client mode: pre-registered/CIMD are fixed by the mode; DCR derives it from
@@ -599,7 +999,6 @@ export function createAdminRemoteMcpRouter(
 
       const targetNs = config.mcpServersNamespace
       const serverName = body.serverName
-      const contextRef = body.contextRef
       const grantScope = body.grantScope ?? 'user'
 
       const managedLabels: Record<string, string> = {
@@ -616,10 +1015,6 @@ export function createAdminRemoteMcpRouter(
         serverNamespace: targetNs,
         serverName,
       }
-      // Install-ownership token minted at the start of DCR step 0. Every compensation
-      // deletes ONLY the row carrying this install_id, so a concurrent install/reinstall
-      // of the same name that reclaimed the row is never destroyed (R3-H1).
-      const installId = randomUUID()
       let dcrRegistered = false
       let dcrClientId: string | undefined
       let dcrRegistrationClientUri: string | undefined
@@ -639,28 +1034,11 @@ export function createAdminRemoteMcpRouter(
           )
         } else {
           // AS returned no RFC 7592 management endpoint — local delete is all we can do.
-          log.info(
-            { event: 'remote_oauth_dcr_rollback_local_only', serverName, namespace: targetNs },
-            'dcr rollback: no RFC 7592 registration_client_uri, local store delete only'
-          )
+          logDcrRevokeLocalOnly(serverName, Boolean(dcrRegistrationClientUri))
         }
       }
 
       if (body.mode === 'dcr') {
-        // Cheap read-only precheck so a bad contextRef does not mint a throwaway
-        // client at the AS. The attach step re-reads and remains authoritative.
-        try {
-          await gateway.getResource('contexts', contextRef)
-        } catch (err) {
-          const k8sErr = extractK8sError(err)
-          const notFound = err instanceof K8sNotFoundError
-          if (notFound || k8sErr?.status === 404) {
-            res.status(404).json({ error: `context "${contextRef}" not found` })
-            return
-          }
-          throw err
-        }
-
         const registrationEndpoint = discovery.endpoints.registration
         if (!registrationEndpoint) {
           res.status(400).json({
@@ -670,10 +1048,9 @@ export function createAdminRemoteMcpRouter(
           return
         }
 
-        // redirect_uris single source of truth: the CIMD remote callback (never a
-        // re-hardcoded path). Fail closed if no public callback origin is configured.
-        const origin = normalizeConfiguredOrigin(config.oauthCallbackBaseUrl)
-        if (origin === null) {
+        // The client registers exactly the redirect URI built above; a DCR client also
+        // needs it on the shared callback, so fail closed if no origin is configured.
+        if (redirectUri === undefined) {
           log.error(
             { event: 'remote_oauth_dcr_callback_unconfigured', serverName },
             'dcr install requires a configured public callback base URL'
@@ -684,8 +1061,8 @@ export function createAdminRemoteMcpRouter(
 
         const dcrRequest = buildDcrRequest(discovery, {
           clientMode,
-          redirectUris: [`${origin}${REMOTE_CALLBACK_PATH}`],
-          scopes: derivedScopes(discovery),
+          redirectUris: [redirectUri],
+          scopes,
         })
         const dcrOutcome = await registerDynamicClient(dcrDeps, registrationEndpoint, dcrRequest)
         if (!dcrOutcome.ok) {
@@ -696,14 +1073,17 @@ export function createAdminRemoteMcpRouter(
           // these variants carry the handle; non-2xx errors mint nothing.
           if (
             (dcrError.kind === 'auth_method_unsupported' || dcrError.kind === 'invalid_response') &&
-            dcrError.registrationClientUri &&
-            dcrError.registrationAccessToken
+            dcrError.minted
           ) {
-            await bestEffortRfc7592Delete(
-              dcrDeps,
-              dcrError.registrationClientUri,
-              dcrError.registrationAccessToken
-            )
+            if (dcrError.registrationClientUri && dcrError.registrationAccessToken) {
+              await bestEffortRfc7592Delete(
+                dcrDeps,
+                dcrError.registrationClientUri,
+                dcrError.registrationAccessToken
+              )
+            } else {
+              logDcrRevokeLocalOnly(serverName, Boolean(dcrError.registrationClientUri))
+            }
           }
           if (dcrError.kind === 'auth_method_unsupported') {
             log.warn(
@@ -722,6 +1102,7 @@ export function createAdminRemoteMcpRouter(
           const {
             registrationAccessToken: _t,
             registrationClientUri: _u,
+            minted: _m,
             ...safeDetail
           } = dcrError as typeof dcrError & Partial<DcrMintHandle>
           res.status(400).json({ error: 'dcr_registration_failed', detail: safeDetail })
@@ -748,8 +1129,40 @@ export function createAdminRemoteMcpRouter(
               mintedRegistrationClientUri,
               mintedRegistrationAccessToken
             )
+            return
           }
+          logDcrRevokeLocalOnly(serverName, Boolean(mintedRegistrationClientUri))
         }
+        // Refuse a client we cannot trust to redirect only to this installation, before
+        // anything is persisted. Per-server: the registered URI is the mix-up defence, so
+        // the AS must report exactly the one we asked for. Any variant: a client_id equal
+        // to the platform CIMD identity would be indistinguishable from that shared
+        // client downstream.
+        const redirectCheck = verifyDcrRedirectUris({
+          variant: callbackVariant,
+          requested: dcrRequest.redirect_uris,
+          response: registration,
+        })
+        const rejection = !redirectCheck.ok
+          ? redirectCheck.reason
+          : isCimdClientId(registration.client_id)
+            ? 'client_id_is_cimd_identity'
+            : null
+        if (rejection !== null) {
+          await revokeMintedClient()
+          log.warn(
+            {
+              event: 'remote_oauth_dcr_registration_rejected',
+              serverName,
+              variant: callbackVariant,
+              reason: rejection,
+            },
+            'dcr registration response rejected; revoked the minted client'
+          )
+          res.status(400).json({ error: 'dcr_registration_failed', detail: { kind: rejection } })
+          return
+        }
+
         // A public client carries no secret; never persist one the AS may have echoed
         // alongside a `none` downgrade.
         const dcrCredentials: UpsertDynamicClientInput = {
@@ -949,11 +1362,11 @@ export function createAdminRemoteMcpRouter(
         ...(dcrClientId ? { dynamicClientId: dcrClientId } : {}),
         ...(cimdClientId ? { cimdClientId } : {}),
         ...(preRegisteredClientId ? { preRegisteredClientId } : {}),
+        scopes,
       })
 
       const mcpServerSpec: Record<string, unknown> = {
         image: REMOTE_MCP_EGRESS_PROXY_IMAGE,
-        contextRef,
         enabled: true,
         managed: true,
         transport: {
@@ -984,6 +1397,7 @@ export function createAdminRemoteMcpRouter(
       let createdClientSecretSnapshot: SecretSnapshot | null = null
       let createdServerPreconditions: ResourcePreconditions | undefined
       let createdServerUid: string | undefined
+      let createdServer: unknown
       if (effectiveClientMode === 'confidential' && clientSecretName) {
         try {
           createdClientSecretSnapshot = await gateway.createSecret({
@@ -1017,7 +1431,7 @@ export function createAdminRemoteMcpRouter(
 
       // ── Saga step 2: create the McpServer CR (rollback Secret on failure) ──
       try {
-        const createdServer = await gateway.createResource(
+        createdServer = await gateway.createResource(
           'mcpservers',
           { metadata: { name: serverName, labels: managedLabels }, spec: mcpServerSpec },
           targetNs
@@ -1044,6 +1458,95 @@ export function createAdminRemoteMcpRouter(
         }
         throw err
       }
+      if (unverifiedScopes.length > 0) {
+        // Audit trail of who vouched for a token audience the platform could not verify.
+        // Emitted as soon as the CR exists: a CR that outlives a failed later step or a
+        // failed rollback is used at runtime, and writing it counts as the confirmation.
+        // Scopes are not secret; this record exists to name them.
+        reqLog.info(
+          {
+            event: 'remote_install_unverified_scopes_confirmed',
+            serverName,
+            admin: req.adminAuth?.sub,
+            scopes: unverifiedScopes,
+          },
+          'remote install: operator confirmed scopes whose API cannot be tied to the server'
+        )
+      }
+
+      /** Fenced delete of the CR this install created; false when it could not be removed. */
+      const rollbackCreatedServer = async (): Promise<boolean> => {
+        try {
+          await gateway.deleteResource(
+            'mcpservers',
+            serverName,
+            targetNs,
+            createdServerPreconditions
+          )
+          await waitForDeletion(
+            () => gateway.getResource('mcpservers', serverName, targetNs),
+            `McpServer/${serverName}`
+          )
+          return true
+        } catch {
+          // Best-effort rollback; preserve the reported failure.
+          return false
+        }
+      }
+
+      // ── Saga step 2a: the profile must survive the write ──────────────────
+      // An apiserver whose McpServer CRD predates `asProfile` prunes it and still answers
+      // 201. The CR would keep the Entra issuer on the generic wire (RFC 8707 `resource`,
+      // no scope on exchange and refresh), and since the profile's presence is immutable
+      // under the newer CRD, applying it later cannot repair the object: it must not stay.
+      const requestedAsProfile = oauthSpec.asProfile
+      if (
+        requestedAsProfile !== undefined &&
+        persistedAsProfile(createdServer) !== requestedAsProfile
+      ) {
+        const serverRemoved = await rollbackCreatedServer()
+        let secretRemoved = true
+        if (createdClientSecretSnapshot && clientSecretName) {
+          try {
+            await gateway.deleteSecret(clientSecretName, targetNs, {
+              uid: createdClientSecretSnapshot.uid,
+              resourceVersion: createdClientSecretSnapshot.resourceVersion,
+            })
+          } catch {
+            secretRemoved = false
+          }
+        }
+        await rollbackDynamicClient()
+        reqLog.warn(
+          {
+            event: 'remote_install_crd_outdated',
+            serverName,
+            namespace: targetNs,
+            field: 'spec.oauth.asProfile',
+          },
+          'remote install refused: the apiserver pruned spec.oauth.asProfile'
+        )
+        if (!serverRemoved || !secretRemoved) {
+          reqLog.error(
+            {
+              event: 'remote_install_crd_outdated_rollback_failed',
+              serverName,
+              namespace: targetNs,
+              serverRemoved,
+              secretRemoved,
+            },
+            'remote install rollback after a pruned asProfile left objects behind'
+          )
+        }
+        res.status(409).json({
+          error: 'mcpserver_crd_outdated',
+          code: 'mcpserver_crd_outdated',
+          message:
+            'McpServer spec.oauth.asProfile was not persisted by Kubernetes. ' +
+            'Apply the latest clerum-crds before installing this server.',
+        })
+        return
+      }
 
       // ── Saga step 2b (DCR only): bind the pending row to the created CR's uid ──
       // Only DCR wrote a dynamic_clients row; other modes skip this. Binding seals the
@@ -1051,22 +1554,6 @@ export function createAdminRemoteMcpRouter(
       // exact installation. A missing uid or a lost bind means the row is no longer ours
       // — compensate the CR (fenced) and this install rather than leave a dangling row.
       if (body.mode === 'dcr' && dcrRegistered) {
-        const rollbackCreatedServer = async (): Promise<void> => {
-          try {
-            await gateway.deleteResource(
-              'mcpservers',
-              serverName,
-              targetNs,
-              createdServerPreconditions
-            )
-            await waitForDeletion(
-              () => gateway.getResource('mcpservers', serverName, targetNs),
-              `McpServer/${serverName}`
-            )
-          } catch {
-            // Best-effort rollback; preserve the reported failure.
-          }
-        }
         if (createdServerUid === undefined) {
           // Without a uid the row can never be bound (it would strand as pending and be
           // reclaimed by the TTL). Compensate now instead of leaving that residue.
@@ -1089,7 +1576,7 @@ export function createAdminRemoteMcpRouter(
           ))
         } catch (err) {
           // A thrown bind (DB error) would otherwise strand the created CR, the pending
-          // row and the minted AS client at once. Compensate all three, like steps 2/3.
+          // row and the minted AS client at once. Compensate all three.
           await rollbackCreatedServer()
           await rollbackDynamicClient()
           throw err
@@ -1110,61 +1597,11 @@ export function createAdminRemoteMcpRouter(
         }
       }
 
-      // ── Saga step 3: attach to the Context allowlist (rollback CR+Secret) ──
-      try {
-        await attachServerToContext(gateway, { name: contextRef }, serverName)
-      } catch (err) {
-        try {
-          await gateway.deleteResource(
-            'mcpservers',
-            serverName,
-            targetNs,
-            createdServerPreconditions
-          )
-          await waitForDeletion(
-            () => gateway.getResource('mcpservers', serverName, targetNs),
-            `McpServer/${serverName}`
-          )
-        } catch {
-          // Best-effort rollback; preserve the original attach error.
-        }
-        if (createdClientSecretSnapshot && clientSecretName) {
-          try {
-            await gateway.deleteSecret(clientSecretName, targetNs, {
-              uid: createdClientSecretSnapshot.uid,
-              resourceVersion: createdClientSecretSnapshot.resourceVersion,
-            })
-            await waitForDeletion(
-              () => gateway.getSecret(clientSecretName, targetNs),
-              `Secret/${clientSecretName}`
-            )
-          } catch {
-            // Best-effort rollback; preserve the original attach error.
-          }
-        }
-        // Compensate a DCR registration made in step 0 (local delete + best-effort 7592).
-        await rollbackDynamicClient()
-        const k8sErr = extractK8sError(err)
-        const notFound = err instanceof K8sNotFoundError
-        const message =
-          k8sErr?.message ||
-          (notFound
-            ? `context "${contextRef}" not found`
-            : err instanceof Error
-              ? err.message
-              : 'Failed to update Context allowlist')
-        res
-          .status(k8sErr?.status ?? (notFound ? 404 : 500))
-          .json({ error: `Context allowlist update failed: ${message}` })
-        return
-      }
-
       log.info(
         {
           event: 'remote_oauth_server_installed',
           serverName,
           namespace: targetNs,
-          contextRef,
           clientMode: effectiveClientMode,
           registrationMode: discovery.registrationMode,
         },
@@ -1175,10 +1612,13 @@ export function createAdminRemoteMcpRouter(
       res.status(201).json({
         serverName,
         namespace: targetNs,
-        contextRef,
-        contextUpdated: true,
         clientMode: effectiveClientMode,
         registrationMode: discovery.registrationMode,
+        callbackVariant,
+        // What the AS must hold for consent to work — the operator registers it for a
+        // pre-registered client. Absent only for a shared pre-registered install with no
+        // configured origin, whose URI is resolved from the request at consent.
+        ...(redirectUri ? { redirectUri } : {}),
         ...(clientSecretName ? { clientSecretName } : {}),
       })
     })

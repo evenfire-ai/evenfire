@@ -1,15 +1,31 @@
 import http, { IncomingMessage, Server, ServerResponse } from 'node:http'
-import { RECIPE_NAME_RE, WEBHOOK_ID_RE, type ProxyConfig } from './config'
+import { type ProxyConfig, RECIPE_NAME_RE, WEBHOOK_ID_RE } from './config'
 import { forward, forwardToBaseUrl } from './forwarder'
+import {
+  type ConcurrencyLimiter,
+  type RateLimiter,
+  clientAddress,
+  createConcurrencyLimiter,
+  createRateLimiter,
+} from './rateLimit'
 import type { RegistryClient } from './registry'
+
+const RATE_LIMIT_WINDOW_MS = 60_000
+const CONCURRENCY_RETRY_AFTER_SECONDS = 1
 
 export interface ServerHandle {
   close: () => Promise<void>
 }
 
 export function start(config: ProxyConfig, registry: RegistryClient): ServerHandle {
+  const rateLimiter = createRateLimiter({
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    maxPerAddress: config.rateLimitPerMinute,
+    maxPerTarget: config.targetRateLimitPerMinute,
+  })
+  const readerConcurrency = createConcurrencyLimiter(config.readerMaxConcurrentPerAddress)
   const httpServer = http.createServer((req, res) => {
-    handle(req, res, config, registry).catch(err => {
+    handle(req, res, config, registry, rateLimiter, readerConcurrency).catch(err => {
       log({ msg: `unhandled: ${err instanceof Error ? err.stack : err}` })
       if (!res.headersSent) {
         respondJson(res, 500, { error: 'internal_error' })
@@ -32,6 +48,7 @@ export function start(config: ProxyConfig, registry: RegistryClient): ServerHand
   log({ msg: `listening: http=:${config.httpPort} metrics=:${config.metricsPort}` })
   return {
     close: async () => {
+      rateLimiter.stop()
       await Promise.all([closeServer(httpServer), closeServer(metricsServer)])
     },
   }
@@ -41,16 +58,35 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
   config: ProxyConfig,
-  registry: RegistryClient
+  registry: RegistryClient,
+  rateLimiter: RateLimiter,
+  readerConcurrency: ConcurrencyLimiter
 ): Promise<void> {
   if (req.url === '/healthz' || req.url === '/readyz') {
     respondJson(res, 200, { ok: true })
     return
   }
+  const address = clientAddress(req)
   if (isWorkflowApprovalReaderRoute(req.url || '')) {
-    await forwardToBaseUrl(config.workflowApprovalReaderBaseUrl, req, res, {
-      upstreamTimeoutMs: config.upstreamTimeoutMs,
-    })
+    if (refusedByRateLimit(rateLimiter, address, req, res, 'reader')) return
+    // The reader needs the whole body before it can authenticate the sender, so one
+    // address may only have a bounded number of requests there at once. The slot is
+    // held until the forward ends. When the sender leaves after sending the body, that
+    // is when the reader answers.
+    const slot = readerConcurrency.acquire(address)
+    if (!slot.acquired) {
+      if (slot.firstRefusal) log({ msg: 'concurrency_limited: path=reader' })
+      res.setHeader('Retry-After', String(CONCURRENCY_RETRY_AFTER_SECONDS))
+      respondJson(res, 429, { error: 'rate_limited' })
+      return
+    }
+    try {
+      await forwardToBaseUrl(config.workflowApprovalReaderBaseUrl, req, res, {
+        upstreamTimeoutMs: config.upstreamTimeoutMs,
+      })
+    } finally {
+      slot.release()
+    }
     return
   }
   // ANY /api/v1/webhook/:recipeNs/:recipeName/:webhookId
@@ -75,6 +111,8 @@ async function handle(
     respondJson(res, 400, { error: 'invalid_webhook_id' })
     return
   }
+  // Counted only now: a request refused above never reaches another service.
+  if (refusedByRateLimit(rateLimiter, address, req, res, 'recipe')) return
   const result = await registry.lookup(ids)
   if (!result.exists) {
     if (result.reason === 'recipe_not_found' || result.reason === 'webhook_not_found') {
@@ -188,6 +226,42 @@ function isWorkflowApprovalReaderRoute(url: string): boolean {
 }
 
 /**
+ * Counts a request against its client address and its target (the path as sent).
+ * Provider routes are counted before the concurrency limit, so a request that limit
+ * refuses is counted too; recipe webhooks are counted before the registry lookup, so
+ * its 404 and 400 answers are counted too. Answers 429 and returns true when either
+ * limit refuses it. The log names the route family and the limit, never the URL,
+ * which carries webhook ids, nor the address.
+ */
+function refusedByRateLimit(
+  rateLimiter: RateLimiter,
+  address: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: 'reader' | 'recipe'
+): boolean {
+  const decision = rateLimiter.check(address, routePath(req.url || ''))
+  if (decision.allowed) return false
+  if (decision.firstRefusal) {
+    log({ msg: `rate_limited: path=${path} limit=${decision.limit}` })
+  }
+  res.setHeader('Retry-After', String(decision.retryAfterSeconds))
+  respondJson(res, 429, { error: 'rate_limited' })
+  return true
+}
+
+/**
+ * The path as sent, without query, fragment and one trailing slash. Recipe webhook
+ * segments cannot hold `%` escapes, so each recipe webhook is one target. A provider
+ * route id is not decoded here, so a sender that spells one id with different escapes
+ * counts as several targets; the address total still bounds it.
+ */
+function routePath(url: string): string {
+  const noQuery = url.split('?')[0].split('#')[0]
+  return noQuery.endsWith('/') ? noQuery.slice(0, -1) : noQuery
+}
+
+/**
  * Parse `/api/v1/webhook/:ns/:name/:id`. Anything else returns null and
  * the route handler responds 404.
  *
@@ -196,7 +270,9 @@ function isWorkflowApprovalReaderRoute(url: string): boolean {
  * regex (which would reject it). To keep the rejection deterministic,
  * we accept only segments whose raw form already matches the regex.
  */
-function parseRouteIds(url: string): { recipeNs: string; recipeName: string; webhookId: string } | null {
+function parseRouteIds(
+  url: string
+): { recipeNs: string; recipeName: string; webhookId: string } | null {
   const noQuery = url.split('?')[0].split('#')[0]
   const match = noQuery.match(/^\/api\/v1\/webhook\/([^/]+)\/([^/]+)\/([^/]+)\/?$/)
   if (!match) return null

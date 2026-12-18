@@ -2,14 +2,43 @@ import {
   GFS_TOOL_RESULT_IMAGE_TEXT,
   TOOL_RESULT_IMAGE_TEXT,
 } from '../../visualInput/messageProjection'
+import type { RequestImageUsage } from '../interfaces'
 import {
   isInternalGeneratedArtifactAttachment,
   isInternalGeneratedArtifactSourceTool,
 } from '../tools/generatedArtifactAttachments'
 import type { Attachment, ChatMessage, MessageContentPart, ToolResult } from '../types'
 
+/**
+ * A `role: 'user'` message the loop injects itself (a recovery prompt or a
+ * controller nudge). It does not start a user turn, so turn-scoped passes such
+ * as the C17 attachment page collapse skip it when they look for the latest
+ * user message. The flag is internal: the LLM drivers map message fields
+ * explicitly, so it never reaches a provider, and it survives the JSON approval
+ * context snapshot.
+ */
+export type LoopInjectedMessage = ChatMessage & { loopInjected: true }
+
+export function loopInjectedUserMessage(content: string): LoopInjectedMessage {
+  return { role: 'user', content, loopInjected: true }
+}
+
+export function markLoopInjected(message: ChatMessage): LoopInjectedMessage {
+  return { ...message, loopInjected: true }
+}
+
+export function isLoopInjectedMessage(message: ChatMessage): boolean {
+  return (message as Partial<LoopInjectedMessage>).loopInjected === true
+}
+
+/** The helper spawn tool. Its result may carry generator files made by helpers. */
+export const SPAWN_AGENT_TOOL_NAME = 'clerum__spawn_agent'
+
 function shouldCollectAttachment(result: ToolResult, attachment: Attachment): boolean {
   if (result.is_error || attachment.visualSource?.kind === 'gfs') return false
+  if (result.name === SPAWN_AGENT_TOOL_NAME) {
+    return isInternalGeneratedArtifactAttachment(attachment)
+  }
   if (attachment.kind === 'image') return true
   if (attachment.kind !== 'file') return false
   if (attachment.sourceTool === 'workflow_result') return result.name === 'workflow_result'
@@ -94,6 +123,8 @@ function collectVisualImageParts(
       mimeType,
       data: attachment.dataBase64,
       source: { kind: 'tool', attachmentId: attachment.id, toolCallId: result.tool_call_id },
+      ...(attachment.width === undefined ? {} : { width: attachment.width }),
+      ...(attachment.height === undefined ? {} : { height: attachment.height }),
       ...(!retained ? { sourceIdentityOnly: true as const } : {}),
     })
   }
@@ -130,10 +161,49 @@ function imagePart(attachment: Attachment, toolCallId: string): MessageContentPa
     type: 'image',
     mimeType: attachment.mimeType,
     data: attachment.dataBase64,
+    ...(attachment.width === undefined ? {} : { width: attachment.width }),
+    ...(attachment.height === undefined ? {} : { height: attachment.height }),
     ...(attachment.visualSource
       ? { source: { ...attachment.visualSource, attachmentId: attachment.id, toolCallId } }
       : {}),
   }
+}
+
+/**
+ * The images the next model request will carry: every image part already in
+ * `messages`, plus every PNG/JPEG image of the successful `toolResults` that
+ * `appendToolResults` has not added yet. Counts each occurrence, so repeated
+ * bytes and parts an adapter later withholds are included: it never reports
+ * fewer images than the request holds.
+ */
+export function requestImageUsage(
+  messages: ChatMessage[],
+  toolResults: ToolResult[]
+): RequestImageUsage {
+  let images = 0
+  let bytes = 0
+  let maxSide = 0
+  const add = (data: string, width: number | undefined, height: number | undefined): void => {
+    images += 1
+    bytes += Buffer.byteLength(data, 'base64')
+    maxSide = Math.max(
+      maxSide,
+      width === undefined || height === undefined ? Infinity : Math.max(width, height)
+    )
+  }
+  for (const message of messages) {
+    for (const part of message.contentParts ?? []) {
+      if (part.type === 'image') add(part.data, part.width, part.height)
+    }
+  }
+  for (const result of toolResults) {
+    if (result.is_error) continue
+    for (const attachment of result.attachments ?? []) {
+      if (!imagePart(attachment, result.tool_call_id)) continue
+      add(attachment.dataBase64, attachment.width, attachment.height)
+    }
+  }
+  return { images, bytes, maxSide }
 }
 
 export function appendToolResults(
@@ -214,4 +284,37 @@ export function appendToolResults(
       ],
     })
   }
+}
+
+/**
+ * The batch results a resume appends after its frozen messages. A suspension
+ * inside a resumed turn freezes messages that already hold the earlier batch;
+ * when the turn has attachments, its `completed_results` keep that batch too,
+ * to carry the attachments through a cold restart. Appending those again
+ * would add tool results that answer no open call (independent review round
+ * 2, P1). They carry `answeredInSnapshot`, since a tool-call id cannot tell
+ * the batches apart: ids can repeat across responses, as in histories stored
+ * before the Vertex driver minted random ids (round 3, A-1). Approvals saved
+ * before that mark existed still go through the id filter, which separates
+ * batches only when ids stay unique across responses.
+ * A pre-mark row whose ids restart still appends the earlier batch (round 4,
+ * A-4), the same as before the mark.
+ */
+export function unansweredBatchResults(
+  snapshot: ChatMessage[],
+  results: ToolResult[]
+): ToolResult[] {
+  const current = results.filter(result => result.answeredInSnapshot !== true)
+  let callIndex = snapshot.length - 1
+  while (callIndex >= 0) {
+    const message = snapshot[callIndex]!
+    if (message.role === 'assistant' && (message.tool_calls?.length ?? 0) > 0) break
+    callIndex -= 1
+  }
+  if (callIndex < 0) return current
+  const open = new Set(snapshot[callIndex]!.tool_calls!.map(call => call.id))
+  for (const message of snapshot.slice(callIndex + 1)) {
+    if (message.role === 'tool' && message.tool_call_id) open.delete(message.tool_call_id)
+  }
+  return current.filter(result => open.has(result.tool_call_id))
 }

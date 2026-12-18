@@ -11,18 +11,27 @@ import {
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { DetailPageShell } from '@components/DetailPageShell'
 import { SelectionDropdown } from '@components/SelectionDropdown'
+import { SubscriptionCapabilityNotice } from '@components/SubscriptionCapabilityNotice'
 import { useToast } from '@components/Toast'
-import { HOST_DEFAULT_TAB, HOST_TABS } from '@constants/hostDetails'
+import {
+  HOST_DEFAULT_TAB,
+  HOST_LOAD_ERROR_PREFIX,
+  HOST_RELOAD_TO_SAVE_MESSAGE,
+  HOST_TABS,
+} from '@constants/hostDetails'
 import { CONTROL_ROUTES } from '@constants/routes'
+import { type AgentLifecycleType, agentLifecycleTypeFromSpec } from '@lib/agentLifecycle'
+import { connectorAuthenticationLabel } from '@lib/connectorAuthentication'
+import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilities'
 import { HostAccessTab } from '../../../components/HostAccessTab'
 import { HostAdvancedTab } from '../../../components/HostAdvancedTab'
+import { HostApprovalsTab } from '../../../components/HostApprovalsTab'
 import type { HostGuardrails } from '../../../components/HostGuardrailsSection/types'
 import { HostIdentityTab } from '../../../components/HostIdentityTab'
 import { HostOverviewTab } from '../../../components/HostOverviewTab'
 import { LlmProviderConfig } from '../../../components/LlmProviderConfig'
 import { LlmProviderSummary } from '../../../components/LlmProviderSummary'
 import { LlmSecretSelect, type LlmSecretSelectOption } from '../../../components/LlmSecretSelect'
-import { LlmSecretUpdateModal } from '../../../components/LlmSecretUpdateModal'
 import { RowActionsMenu } from '../../../components/RowActionsMenu'
 import { IconRobot } from '../../../components/Sidebar/icons'
 import { IconMoreHorizontal, IconPencil, IconX } from '../../../components/icons'
@@ -34,6 +43,7 @@ import {
   updateContext,
 } from '../../../lib/api'
 import type { ContextResource, ContextSpec, HostSecretResource } from '../../../lib/api'
+import type { ApiRequestError } from '../../../lib/api.types'
 import {
   CODEX_UNASSIGNED_CONNECTION_KEY,
   type CodexSubscriptionConnectionView,
@@ -76,11 +86,13 @@ import {
   validateLlmPolicy,
 } from '../../../lib/llm'
 import { credentialSelectValue, parseCredentialSelect } from '../../../lib/llmCredentialSelect'
+import { scheduleReadRequestRetry } from '../../../lib/readRequestCache'
 import type { HostTab } from './types'
 
 const TAB_LABELS: Record<HostTab, string> = {
   details: 'Overview',
   model: 'Models & creds',
+  approvals: 'Approvals',
   advanced: 'Advanced',
   connectors: 'Connectors',
   access: 'Access',
@@ -90,6 +102,7 @@ const TAB_LABELS: Record<HostTab, string> = {
 const TAB_SLUGS: Record<HostTab, string> = {
   details: 'overview',
   model: 'model',
+  approvals: 'approval-settings',
   advanced: 'advanced',
   connectors: 'connectors',
   access: 'access',
@@ -101,7 +114,7 @@ function parseHostTab(value: string | undefined): HostTab {
 }
 
 function contextResourceName(context: ContextResource | null): string {
-  return String(context?.metadata?.name || context?.spec?.contextId || '').trim()
+  return context?.metadata?.name ?? ''
 }
 
 function normalizeConnectorNames(value: unknown): string[] {
@@ -125,6 +138,21 @@ function agentConnectorMutationError(error: unknown): string {
   }
   return contextMutationError(error, 'Failed to update connectors for this agent.')
 }
+
+function subscriptionInventoryMessage(error: unknown, brand: string): string {
+  return error instanceof Error && error.message
+    ? error.message
+    : `Could not load ${brand} subscriptions`
+}
+
+// The older saves read the Host with this signal. It is never aborted: its only
+// job is to keep that read out of the shared in-flight GET map in lib/api, so it
+// cannot join a read of the Host whose spec is older than the version the save
+// sends: its PUT would then put back an older approval block. Aborting it, on
+// an agent change or on unmount, would drop a save the admin pressed (the PUT
+// would not be sent) and land an AbortError in the error state of a page that
+// is gone.
+const NEVER_ABORTED_SIGNAL = new AbortController().signal
 
 function AgentActionsMenu({ busy, onDelete }: { busy: boolean; onDelete: () => void }) {
   const [open, setOpen] = useState(false)
@@ -197,12 +225,26 @@ export default function HostDetailsPage() {
   const formResourceVersionRef = useRef('')
 
   const [activeTab, setActiveTab] = useState<HostTab>(() => parseHostTab(params.tab))
-  const [busy, setBusy] = useState(false)
+  // A count, not a flag: a load and a save (or two saves) overlap, and the
+  // first to end must not clear the busy state of the one still running.
+  const [busyCount, setBusyCount] = useState(0)
+  const busy = busyCount > 0
+  const beginBusy = () => setBusyCount(count => count + 1)
+  const endBusy = () => setBusyCount(count => count - 1)
   const [error, setError] = useState('')
+  // The message of the page's own read of the Host when it failed, kept apart
+  // from `error` so the header can show it in place (see `title` below).
+  const [loadError, setLoadError] = useState('')
+  // True until the first load ends; later loads (after a save) never show the
+  // loading placeholders again.
   const [initialLoading, setInitialLoading] = useState(true)
 
   const [editingModel, setEditingModel] = useState(false)
-  const [llmSecretModalOpen, setLlmSecretModalOpen] = useState(false)
+  const subscriptionCapabilities = useSubscriptionCapabilities({ enabled: editingModel })
+  const codexEnabled =
+    subscriptionCapabilities.capabilities?.providers['codex-subscription'].enabled ?? false
+  const grokEnabled =
+    subscriptionCapabilities.capabilities?.providers['grok-subscription'].enabled ?? false
   const [showDeleteAgentConfirm, setShowDeleteAgentConfirm] = useState(false)
   const [deletingAgent, setDeletingAgent] = useState(false)
   const [deleteAgentDialogError, setDeleteAgentDialogError] = useState('')
@@ -216,9 +258,10 @@ export default function HostDetailsPage() {
   // before the agent's name (QA). The title shows a skeleton instead.
   // Deliberately one-way: later partial reloads (model/connectors saves call
   // loadData('model'|'none')) keep the loaded title — no re-flash.
+  // A failed page read (`loadError`) also ends the skeleton: the title falls back
+  // to the route name and the header shows the failure in place.
   const [overviewReady, setOverviewReady] = useState(false)
   const [editingDisplayName, setEditingDisplayName] = useState(false)
-  const [hostDescription, setHostDescription] = useState('')
   const [contextRefDraft, setContextRefDraft] = useState('')
   const [providerDraft, setProviderDraft] = useState<LlmProvider>('openai')
   // Model options are the operator allowlist (enabled only). The host's saved
@@ -231,12 +274,34 @@ export default function HostDetailsPage() {
   } = useLlmAllowedModels()
   const [modelNameDraft, setModelNameDraft] = useState('')
   const [connectionRefDraft, setConnectionRefDraft] = useState(CODEX_UNASSIGNED_CONNECTION_KEY)
-  const [codexModels, setCodexModels] = useState<string[]>([])
+  const [grantCatalog, setGrantCatalog] = useState<{
+    provider: LlmProvider
+    connectionRef: string
+    models: string[]
+  } | null>(null)
+  // A retained catalog is display data for its exact broker/connection only;
+  // changing the draft binding cannot make the old models valid for a new grant.
+  const [codexModels, grokModels] = useMemo(() => {
+    const models =
+      grantCatalog?.provider === providerDraft && grantCatalog.connectionRef === connectionRefDraft
+        ? grantCatalog.models
+        : []
+    return [
+      providerDraft === 'codex-subscription' ? models : [],
+      providerDraft === GROK_SUBSCRIPTION_PROVIDER ? models : [],
+    ] as const
+  }, [connectionRefDraft, grantCatalog, providerDraft])
   const [codexConnections, setCodexConnections] = useState<CodexSubscriptionConnectionView[]>([])
-  const [grokModels, setGrokModels] = useState<string[]>([])
   const [grokConnections, setGrokConnections] = useState<GrokSubscriptionConnectionView[]>([])
-  const [grokEnabled, setGrokEnabled] = useState(false)
+  const [codexInventoryLoaded, setCodexInventoryLoaded] = useState(false)
+  const [grokInventoryLoaded, setGrokInventoryLoaded] = useState(false)
   const [grantCatalogError, setGrantCatalogError] = useState('')
+  const [subscriptionInventoryError, setSubscriptionInventoryError] = useState('')
+  const [subscriptionInventoryLoading, setSubscriptionInventoryLoading] = useState(false)
+  const [inventoryRetryNonce, setInventoryRetryNonce] = useState(0)
+  const [subscriptionInventoryThrottle, setSubscriptionInventoryThrottle] =
+    useState<ApiRequestError | null>(null)
+  const inventoryAutoRetryUsedRef = useRef(false)
   const catalogForEditor = useMemo(() => {
     if (providerDraft === 'codex-subscription') {
       const others = allowedCatalog.filter(row => row.provider !== 'codex-subscription')
@@ -280,10 +345,6 @@ export default function HostDetailsPage() {
   const [availableLlmSecrets, setAvailableLlmSecrets] = useState<HostSecretResource[]>([])
   // Fallback policy (spec §3-R5). `undefined` = the Host has no llmPolicy.
   const [llmPolicyDraft, setLlmPolicyDraft] = useState<LlmPolicy | undefined>(undefined)
-  // Keep the last server-backed policy separate from the editable draft. A
-  // model edit may contain an unsaved fallback slot, but Secret retirement
-  // must be guarded by the policy that is actually active on the Host.
-  const [persistedLlmPolicy, setPersistedLlmPolicy] = useState<LlmPolicy | undefined>(undefined)
   // Per-host model allowlist subset (spec.allowedModels, Topic 3a). Empty = the
   // host offers the full global allowlist per provider (back-compat default).
   const [allowedModelsDraft, setAllowedModelsDraft] = useState<HostAllowedModel[]>([])
@@ -291,9 +352,6 @@ export default function HostDetailsPage() {
   // dropdown can offer extra keys (e.g. `claude-api-key-fb1`) — never free text.
   const [secretKeysByName, setSecretKeysByName] = useState<Record<string, string[]>>({})
   const [channelsDraft, setChannelsDraft] = useState<string[]>([])
-  const [approvalToolsData, setApprovalToolsData] = useState<Record<string, boolean> | undefined>(
-    undefined
-  )
   const [guardrailsData, setGuardrailsData] = useState<HostGuardrails | undefined>(undefined)
   // Overview tab — read-only summary. Kept in sync with the host spec by loadData.
   const [contextMcpServers, setContextMcpServers] = useState<string[]>([])
@@ -302,12 +360,17 @@ export default function HostDetailsPage() {
   // and carry the resourceVersion without exposing the context in the UI.
   const [agentContext, setAgentContext] = useState<ContextResource | null>(null)
   const [availableConnectorNames, setAvailableConnectorNames] = useState<string[]>([])
+  const [connectorAuthenticationByName, setConnectorAuthenticationByName] = useState<
+    Record<string, string>
+  >({})
   const [connectorCatalogLoaded, setConnectorCatalogLoaded] = useState(false)
   const [connectorCatalogLoading, setConnectorCatalogLoading] = useState(false)
+  const connectorCatalogAttemptedRef = useRef(false)
   const [showAddConnector, setShowAddConnector] = useState(false)
   const [selectedConnectorNames, setSelectedConnectorNames] = useState<string[]>([])
   const [hostStatusLabel, setHostStatusLabel] = useState('Unknown')
   const [hostStatusTone, setHostStatusTone] = useState<'active' | 'inactive' | 'unknown'>('unknown')
+  const [hostAgentType, setHostAgentType] = useState<AgentLifecycleType>('stateful')
   const [hostCreatedAt, setHostCreatedAt] = useState('')
   const [accessSummary, setAccessSummary] = useState<{
     memberCount: number
@@ -336,17 +399,6 @@ export default function HostDetailsPage() {
       allowedCatalog
     )
   }, [allowedModelsDraft, allowedCatalog, providerDraft, llmPolicyDraft])
-  const protectedCredentialSlots = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          (persistedLlmPolicy?.fallbacks ?? [])
-            .map(fallback => String(fallback.credentialSlot || '').trim())
-            .filter(Boolean)
-        )
-      ),
-    [persistedLlmPolicy]
-  )
   // Mount race: if the host loaded before the allowlist and it had NO saved
   // model, loadData resolved the draft to '' — seed the default once the
   // catalog arrives. Never overrides a non-empty draft (a saved model that
@@ -392,86 +444,123 @@ export default function HostDetailsPage() {
   ])
 
   useEffect(() => {
-    let cancelled = false
-    void listCodexSubscriptionConnections()
-      .then(rows => {
-        if (!cancelled) setCodexConnections(rows)
-      })
-      .catch(err => {
-        if (!cancelled) {
-          setCodexConnections([])
-          if (!isDisabledCapabilityError(err)) {
-            setError(err instanceof Error ? err.message : 'Could not load ChatGPT subscriptions')
-          }
-        }
-      })
-    void listGrokSubscriptionConnections()
-      .then(rows => {
-        if (!cancelled) {
-          setGrokConnections(rows)
-          setGrokEnabled(true)
-        }
-      })
-      .catch(err => {
-        if (!cancelled) {
-          setGrokConnections([])
-          setGrokEnabled(false)
-          if (!isDisabledCapabilityError(err)) {
-            setError(err instanceof Error ? err.message : 'Could not load Grok subscriptions')
-          }
-        }
-      })
-    return () => {
-      cancelled = true
+    if (!editingModel || !subscriptionCapabilities.capabilities) {
+      setSubscriptionInventoryError('')
+      setSubscriptionInventoryThrottle(null)
+      setSubscriptionInventoryLoading(false)
+      return
     }
-  }, [])
+    const controller = new AbortController()
+    setSubscriptionInventoryLoading(true)
+    // Retry only re-runs this effect. An inventory the shared recovery already
+    // read after a 429 is cached; forcing a refresh would spend a second read
+    // in the same quota window and answer the visible Retry with another 429.
+    const requests = [
+      codexEnabled
+        ? listCodexSubscriptionConnections({ signal: controller.signal })
+        : Promise.resolve([]),
+      ...(grokEnabled ? [listGrokSubscriptionConnections({ signal: controller.signal })] : []),
+    ]
+    Promise.allSettled(requests)
+      .then(([codexResult, grokResult]) => {
+        if (controller.signal.aborted) return
+        if (codexResult.status === 'fulfilled') {
+          setCodexConnections(codexResult.value)
+          setCodexInventoryLoaded(codexEnabled)
+        }
+        if (codexResult.status === 'fulfilled' && grokResult?.status !== 'rejected') {
+          inventoryAutoRetryUsedRef.current = false
+        }
+        if (grokResult?.status === 'fulfilled') {
+          setGrokConnections(grokResult.value)
+          setGrokInventoryLoaded(true)
+        }
+        setSubscriptionInventoryError('')
+        setSubscriptionInventoryThrottle(null)
+        const failure = [codexResult, grokResult].find(
+          result => result?.status === 'rejected' && !isDisabledCapabilityError(result.reason)
+        )
+        if (failure?.status === 'rejected') throw failure.reason
+      })
+      .catch(err => {
+        if (controller.signal.aborted || isDisabledCapabilityError(err)) return
+        setSubscriptionInventoryError(subscriptionInventoryMessage(err, 'subscription'))
+        const denied = err as ApiRequestError
+        setSubscriptionInventoryThrottle(denied?.status === 429 ? denied : null)
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setSubscriptionInventoryLoading(false)
+      })
+    return () => controller.abort()
+  }, [
+    codexEnabled,
+    editingModel,
+    grokEnabled,
+    inventoryRetryNonce,
+    subscriptionCapabilities.capabilities,
+  ])
+
+  // The family's shared recovery rereads a denied inventory once Retry-After
+  // passes. Re-run the load once at that time: it waits for the recovery and
+  // shows its cached result without a click or a second read. A denial on that
+  // run leaves the visible Retry; a success or a manual Retry restores the
+  // automatic attempt for the next denial.
+  useEffect(() => {
+    if (!subscriptionInventoryThrottle || inventoryAutoRetryUsedRef.current) return
+    return scheduleReadRequestRetry(subscriptionInventoryThrottle, () => {
+      inventoryAutoRetryUsedRef.current = true
+      setInventoryRetryNonce(value => value + 1)
+    })
+  }, [subscriptionInventoryThrottle])
 
   useEffect(() => {
+    if (!editingModel) return
     if (!connectionRefDraft.trim() || connectionRefDraft === CODEX_UNASSIGNED_CONNECTION_KEY) {
-      setCodexModels([])
-      setGrokModels([])
+      setGrantCatalog(null)
       setGrantCatalogError('')
       return
     }
-    let cancelled = false
+    const controller = new AbortController()
     setGrantCatalogError('')
     if (providerDraft === GROK_SUBSCRIPTION_PROVIDER) {
-      setCodexModels([])
-      void listGrokConnectionModels(connectionRefDraft)
+      void listGrokConnectionModels(connectionRefDraft, { signal: controller.signal })
         .then(models => {
-          if (cancelled) return
-          setGrokModels(offeredCodexModelNames(models))
+          if (controller.signal.aborted) return
+          setGrantCatalog({
+            provider: providerDraft,
+            connectionRef: connectionRefDraft,
+            models: offeredCodexModelNames(models),
+          })
         })
         .catch(err => {
-          if (cancelled) return
-          setGrokModels([])
-          setModelNameDraft('')
+          if (controller.signal.aborted) return
           setGrantCatalogError(
             err instanceof Error ? err.message : 'Could not load Grok grant models'
           )
         })
       return () => {
-        cancelled = true
+        controller.abort()
       }
     }
-    setGrokModels([])
-    void listCodexConnectionModels(connectionRefDraft)
+    void listCodexConnectionModels(connectionRefDraft, { signal: controller.signal })
       .then(models => {
-        if (cancelled) return
-        setCodexModels(offeredCodexModelNames(models))
+        if (controller.signal.aborted) return
+        setGrantCatalog({
+          provider: providerDraft,
+          connectionRef: connectionRefDraft,
+          models: offeredCodexModelNames(models),
+        })
       })
       .catch(err => {
-        if (cancelled) return
-        setCodexModels([])
-        setModelNameDraft('')
+        if (controller.signal.aborted) return
         setGrantCatalogError(
           err instanceof Error ? err.message : 'Could not load ChatGPT grant models'
         )
       })
     return () => {
-      cancelled = true
+      controller.abort()
     }
-  }, [connectionRefDraft, providerDraft])
+  }, [connectionRefDraft, editingModel, inventoryRetryNonce, providerDraft])
 
   useEffect(() => {
     setActiveTab(parseHostTab(params.tab))
@@ -499,16 +588,14 @@ export default function HostDetailsPage() {
   }, [])
 
   async function loadData(resetDrafts: 'all' | 'overview' | 'model' | 'none' = 'all') {
-    setBusy(true)
-    setInitialLoading(true)
+    beginBusy()
     setError('')
+    setLoadError('')
     try {
       const detail = await getHostDetailBundle(routeName)
       const { host, contexts: contextsList, secrets: secretsList, agentUsers, agentTeams } = detail
       if (!mountedRef.current) return
       const spec = host.spec || {}
-      const nextPersistedLlmPolicy = normalizeLlmPolicy(spec.llmPolicy)
-      setPersistedLlmPolicy(nextPersistedLlmPolicy)
       // AP-6: remember the version of THIS read — the edit drafts below are
       // built from it, so it is the correct precondition for the eventual save.
       formResourceVersionRef.current = String(host.metadata?.resourceVersion || '')
@@ -524,14 +611,17 @@ export default function HostDetailsPage() {
         setHostDisplaySaved(overview.hostDisplay)
         setOverviewReady(true)
         setEditingDisplayName(false)
-        setHostDescription(String(spec.description || '').trim())
         setContextRefDraft(overview.contextRef)
         setChannelsDraft(overview.channels)
         // Overview read-only summary: linked context's MCP servers + access counts.
-        const ref = overview.contextRef.trim()
-        const matched = (contextsList || []).find(
-          item => String(item.spec?.contextId || item.metadata?.name || '').trim() === ref
-        ) as ContextResource | undefined
+        // The token broker resolves a Host's Context by exact name; spec.contextId is only an
+        // alias and must not redirect connector edits to another Context.
+        const ref = overview.contextRef
+        const matched = ref
+          ? ((contextsList || []).find(item => item.metadata?.name === ref) as
+              | ContextResource
+              | undefined)
+          : undefined
         setAgentContext(matched ?? null)
         const servers = normalizeConnectorNames(matched?.spec?.mcpServers)
         setContextMcpServers(servers)
@@ -561,10 +651,16 @@ export default function HostDetailsPage() {
         const lifecycleState = String(
           (host.status as { lifecycle?: { state?: string } } | undefined)?.lifecycle?.state || ''
         ).trim()
+        setHostAgentType(agentLifecycleTypeFromSpec(spec))
         const lowerState = lifecycleState.toLowerCase()
         if (lowerState === 'active' || lowerState === 'ready') {
           setHostStatusLabel('Active')
           setHostStatusTone('active')
+        } else if (lowerState === 'suspended') {
+          // A stateless host scales to zero while suspended; surface that
+          // state to admins as Idle, not Suspended.
+          setHostStatusLabel('Idle')
+          setHostStatusTone('unknown')
         } else if (lowerState === 'blocked' || lowerState === 'failed') {
           setHostStatusLabel(lifecycleState || 'Inactive')
           setHostStatusTone('inactive')
@@ -598,13 +694,11 @@ export default function HostDetailsPage() {
             (spec.model as { connectionRef?: string } | undefined)?.connectionRef || ''
           ).trim() || CODEX_UNASSIGNED_CONNECTION_KEY
         )
-        setLlmPolicyDraft(nextPersistedLlmPolicy)
+        setLlmPolicyDraft(normalizeLlmPolicy(spec.llmPolicy))
         // Hydrate the per-host model subset from the saved spec (Topic 3a); absent
         // → [] = unrestricted (offers the full global allowlist per provider).
         setAllowedModelsDraft(normalizeAllowedModels(spec.allowedModels))
       }
-      const rawTools = (spec.approval as { tools?: Record<string, boolean> } | undefined)?.tools
-      setApprovalToolsData(rawTools && typeof rawTools === 'object' ? rawTools : undefined)
       const rawGuardrails = spec.guardrails as HostGuardrails | undefined
       setGuardrailsData(
         rawGuardrails && typeof rawGuardrails === 'object' ? rawGuardrails : undefined
@@ -626,10 +720,12 @@ export default function HostDetailsPage() {
       setAvailableLlmSecrets(secretOptions)
     } catch (e) {
       if (!mountedRef.current) return
-      setError(e instanceof Error ? e.message : 'Failed to load agent details')
+      const message = e instanceof Error ? e.message : 'Failed to load agent details'
+      setError(message)
+      setLoadError(message)
     } finally {
       if (mountedRef.current) {
-        setBusy(false)
+        endBusy()
         setInitialLoading(false)
       }
     }
@@ -639,26 +735,44 @@ export default function HostDetailsPage() {
     void loadData()
   }, [routeName])
 
+  const loadConnectorCatalog = useCallback(async (force = false) => {
+    if (!force && connectorCatalogAttemptedRef.current) return
+    connectorCatalogAttemptedRef.current = true
+    setConnectorCatalogLoading(true)
+    try {
+      const response = await getMcpServers()
+      const connectors = (response.items || []).flatMap(item => {
+        const name = String(item.metadata?.name || '').trim()
+        if (!name) return []
+        const spec = item.spec || {}
+        const auth =
+          spec.auth && typeof spec.auth === 'object' ? (spec.auth as Record<string, unknown>) : {}
+        return [{ name, authentication: connectorAuthenticationLabel(auth.type) }]
+      })
+      const names = connectors.map(connector => connector.name).sort((a, b) => a.localeCompare(b))
+      setAvailableConnectorNames(Array.from(new Set(names)))
+      setConnectorAuthenticationByName(
+        Object.fromEntries(connectors.map(connector => [connector.name, connector.authentication]))
+      )
+      setConnectorCatalogLoaded(true)
+    } catch (e) {
+      connectorCatalogAttemptedRef.current = false
+      setError(e instanceof Error ? e.message : 'Failed to load available connectors.')
+    } finally {
+      setConnectorCatalogLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (activeTab === 'connectors') void loadConnectorCatalog()
+  }, [activeTab, loadConnectorCatalog])
+
   async function openAddConnectorDialog() {
     setSelectedConnectorNames([])
     setShowAddConnector(true)
     setError('')
     if (connectorCatalogLoaded || connectorCatalogLoading) return
-
-    setConnectorCatalogLoading(true)
-    try {
-      const response = await getMcpServers()
-      const names = (response.items || [])
-        .map(item => String(item.metadata?.name || '').trim())
-        .filter(Boolean)
-        .sort((a, b) => a.localeCompare(b))
-      setAvailableConnectorNames(Array.from(new Set(names)))
-      setConnectorCatalogLoaded(true)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load available connectors.')
-    } finally {
-      setConnectorCatalogLoading(false)
-    }
+    await loadConnectorCatalog(true)
   }
 
   async function saveAgentConnectors(nextServers: string[]): Promise<boolean> {
@@ -673,15 +787,14 @@ export default function HostDetailsPage() {
 
     const normalizedServers = normalizeConnectorNames(nextServers)
     const currentSpec = (agentContext?.spec || {}) as Record<string, unknown>
-    const contextId = String(currentSpec.contextId || contextName).trim()
-    if (!contextId) {
-      setError(
-        'Connector settings are not available for this agent yet. Reload the agent and try again.'
-      )
-      return false
-    }
+    // Forwarded untouched: control-api rejects a changed alias that differs from the name, so
+    // normalizing an externally written value would block every edit of this Context.
+    const contextId =
+      typeof currentSpec.contextId === 'string' && currentSpec.contextId
+        ? currentSpec.contextId
+        : contextName
 
-    setBusy(true)
+    beginBusy()
     setError('')
     try {
       const updated = await updateContext(
@@ -711,7 +824,7 @@ export default function HostDetailsPage() {
       setError(agentConnectorMutationError(e))
       return false
     } finally {
-      setBusy(false)
+      endBusy()
     }
   }
 
@@ -784,7 +897,7 @@ export default function HostDetailsPage() {
       options.push({
         group: 'ChatGPT subscriptions',
         value: credentialSelectValue('', connectionRefDraft),
-        label: `${connectionRefDraft} (unavailable)`,
+        label: codexInventoryLoaded ? `${connectionRefDraft} (unavailable)` : connectionRefDraft,
         meta: 'ChatGPT subscription',
         providers: [{ id: 'codex-subscription', label: 'ChatGPT Subscription' }],
       })
@@ -800,7 +913,7 @@ export default function HostDetailsPage() {
       options.push({
         group: 'Grok subscriptions',
         value: credentialSelectValue('', connectionRefDraft, GROK_SUBSCRIPTION_PROVIDER),
-        label: `${connectionRefDraft} (unavailable)`,
+        label: grokInventoryLoaded ? `${connectionRefDraft} (unavailable)` : connectionRefDraft,
         meta: 'Grok subscription',
         providers: [{ id: GROK_SUBSCRIPTION_PROVIDER, label: 'xAI Grok Subscription' }],
       })
@@ -810,6 +923,8 @@ export default function HostDetailsPage() {
     availableLlmSecrets,
     codexConnections,
     grokConnections,
+    codexInventoryLoaded,
+    grokInventoryLoaded,
     connectionRefDraft,
     currentSecretKeys,
     providerDraft,
@@ -862,12 +977,21 @@ export default function HostDetailsPage() {
     const nextHostName = hostNameDraft.trim()
     if (!nextHostName) return false
 
-    setBusy(true)
+    // The version comes first: it is the version the form was built from, taken
+    // before this save's own read of the Host, so the PUT never carries a version
+    // newer than the read its spec came from, which would put back an older
+    // approval block. With none, nothing is sent.
+    const formResourceVersion = formResourceVersionRef.current
+    if (!formResourceVersion) {
+      setError(HOST_RELOAD_TO_SAVE_MESSAGE)
+      return false
+    }
+    beginBusy()
     setError('')
     try {
       // Re-fetch to preserve fields that aren't editable in this form. K8s
       // replaceNamespacedCustomObject is a full replace, not a merge.
-      const currentHost = await getHost(routeName)
+      const currentHost = await getHost(routeName, { signal: NEVER_ABORTED_SIGNAL })
       const currentWorkflowControl = currentHost.spec?.workflowControl
       // Overview owns only identity/shape fields (name, display, context,
       // channels). Model, secret, fallback policy and the per-host
@@ -885,13 +1009,12 @@ export default function HostDetailsPage() {
           : {}),
       }
 
-      const formResourceVersion = formResourceVersionRef.current
       await apiSend('PUT', `/api/v1/admin/hosts/${encodeURIComponent(routeName)}`, {
         // AP-6: carry the resourceVersion captured at form load so the API
         // rejects this save with 409 {error:'conflict'} if the Host changed
         // while the operator was editing, instead of silently overwriting the
         // concurrent change with this form's stale echo.
-        ...(formResourceVersion ? { metadata: { resourceVersion: formResourceVersion } } : {}),
+        metadata: { resourceVersion: formResourceVersion },
         spec: nextSpec,
       })
       // Refresh server-backed state and this tab's saved values without
@@ -918,7 +1041,7 @@ export default function HostDetailsPage() {
       }
       return false
     } finally {
-      setBusy(false)
+      endBusy()
     }
   }
 
@@ -927,7 +1050,7 @@ export default function HostDetailsPage() {
     if (parsed.kind === 'empty') {
       setSecretRefDraft('')
       setConnectionRefDraft(CODEX_UNASSIGNED_CONNECTION_KEY)
-      setCodexModels([])
+      setGrantCatalog(null)
       setGrantCatalogError('')
       return
     }
@@ -941,13 +1064,32 @@ export default function HostDetailsPage() {
       return
     }
     setSecretRefDraft(parsed.name)
-    setConnectionRefDraft(CODEX_UNASSIGNED_CONNECTION_KEY)
-    setCodexModels([])
-    setGrokModels([])
-    setGrantCatalogError('')
-    if (isOauthBrokerProvider(providerDraft)) {
-      setProviderDraft('openai')
-      setModelNameDraft(resolveDefaultModel('openai', getModelOptions(allowedCatalog, 'openai')))
+    // Secret → provider sync (mirrors HostWizard.handleExistingSecretChange and
+    // an explicit provider switch): when the picked secret carries provider
+    // credentials (the same metadata that renders the option's provider icons),
+    // align the primary provider — and its default model — with it so the
+    // pair stays coherent. A secret that already serves the current provider
+    // keeps it (multi-provider secrets never clobber a coherent choice), and a
+    // provider-less/custom secret never touches the operator's provider.
+    const pickedProviders = (
+      llmSecretOptions.find(option => option.value === parsed.name)?.providers ?? []
+    )
+      .map(provider => normalizeProvider(provider.id))
+      .filter(provider => !isOauthBrokerProvider(provider))
+    if (pickedProviders.length > 0) {
+      setConnectionRefDraft(CODEX_UNASSIGNED_CONNECTION_KEY)
+      setGrantCatalog(null)
+      setGrantCatalogError('')
+      if (!pickedProviders.includes(providerDraft)) {
+        const nextProvider = pickedProviders[0]
+        setProviderDraft(nextProvider)
+        setModelNameDraft(
+          resolveDefaultModel(
+            nextProvider,
+            constrainModelOptions(allowedCatalog, allowedModelsDraft, nextProvider)
+          )
+        )
+      }
     }
   }
 
@@ -1020,10 +1162,16 @@ export default function HostDetailsPage() {
       return false
     }
 
-    setBusy(true)
+    // Version first, as in saveHost.
+    const formResourceVersion = formResourceVersionRef.current
+    if (!formResourceVersion) {
+      setError(HOST_RELOAD_TO_SAVE_MESSAGE)
+      return false
+    }
+    beginBusy()
     setError('')
     try {
-      const currentHost = await getHost(routeName)
+      const currentHost = await getHost(routeName, { signal: NEVER_ABORTED_SIGNAL })
       const nextSpec: Record<string, unknown> = {
         ...currentHost.spec,
         model: {
@@ -1057,9 +1205,8 @@ export default function HostDetailsPage() {
         nextSpec.allowedModels = effectiveAllowedModelsSpec
       }
 
-      const formResourceVersion = formResourceVersionRef.current
       await apiSend('PUT', `/api/v1/admin/hosts/${encodeURIComponent(routeName)}`, {
-        ...(formResourceVersion ? { metadata: { resourceVersion: formResourceVersion } } : {}),
+        metadata: { resourceVersion: formResourceVersion },
         spec: nextSpec,
       })
       await loadData('model')
@@ -1078,7 +1225,7 @@ export default function HostDetailsPage() {
       }
       return false
     } finally {
-      setBusy(false)
+      endBusy()
     }
   }
 
@@ -1087,57 +1234,78 @@ export default function HostDetailsPage() {
     await loadData('model')
   }
 
-  function renderModelCredentialFields(idPrefix: string, selectDisabled: boolean) {
+  function renderModelCredentialFields(idPrefix: string, variant: 'summary' | 'editor') {
+    const isEditor = variant === 'editor'
+    // Static surfaces must not read as broken dropdowns: the summary renders a
+    // read-only value display (no chrome, chevron, hover, or pointer cursor)
+    // and no pencil — every editing affordance lives in the editor dialog.
+    const assignmentValue = credentialSelectValue(
+      showFallbackSecretField ? '' : secretRefDraft,
+      connectionRefDraft,
+      providerDraft === GROK_SUBSCRIPTION_PROVIDER
+        ? GROK_SUBSCRIPTION_PROVIDER
+        : 'codex-subscription'
+    )
+    const assignmentEditorPlaceholder = isBrokerAssignment
+      ? isBrokerUnassigned
+        ? 'No credential assigned'
+        : assignedBrokerLabel
+      : apiKeySecretOptions.length === 0
+        ? 'No LLM Secret available'
+        : 'Select an LLM Secret...'
+    const assignmentSummaryPlaceholder = isBrokerAssignment
+      ? isBrokerUnassigned
+        ? 'No credential assigned'
+        : assignedBrokerLabel
+      : 'No LLM Secret assigned'
+    const secretEditorPlaceholder =
+      apiKeySecretOptions.length === 0 ? 'No LLM Secret available' : 'Select an LLM Secret...'
+    function handleFallbackSecretChange(value: string) {
+      const parsed = parseCredentialSelect(value)
+      setSecretRefDraft(parsed.kind === 'secret' ? parsed.name : '')
+    }
+    // The pencil leaves this page for the full-screen secret editor. `from`
+    // brings the operator back to this tab when the edit completes or is
+    // cancelled — the editor dialog itself unmounts with the navigation.
+    const renderPencil = () => (
+      <button
+        type="button"
+        className="cu-btn cu-btn--icon cu-btn--toolbar"
+        onClick={() =>
+          router.push(
+            CONTROL_ROUTES.secrets.editLlm(secretRefDraft.trim(), { from: hostTabHref('model') })
+          )
+        }
+        disabled={busy || !secretRefDraft.trim()}
+        aria-label="Edit LLM Secret credentials"
+        title="Edit LLM Secret credentials"
+      >
+        <IconPencil width={16} height={16} />
+      </button>
+    )
     return (
       <>
         <div className="cu-field">
-          <label htmlFor={`${idPrefix}-assignment`}>{credentialFieldLabel}</label>
+          {isEditor ? (
+            <label htmlFor={`${idPrefix}-assignment`}>{credentialFieldLabel}</label>
+          ) : (
+            <span className="cu-llm-summary__label">{credentialFieldLabel}</span>
+          )}
           <div className="cu-llm-secret-control">
             <LlmSecretSelect
               id={`${idPrefix}-assignment`}
-              value={
-                showFallbackSecretField
-                  ? credentialSelectValue(
-                      '',
-                      connectionRefDraft,
-                      providerDraft === GROK_SUBSCRIPTION_PROVIDER
-                        ? GROK_SUBSCRIPTION_PROVIDER
-                        : 'codex-subscription'
-                    )
-                  : credentialSelectValue(
-                      secretRefDraft,
-                      connectionRefDraft,
-                      providerDraft === GROK_SUBSCRIPTION_PROVIDER
-                        ? GROK_SUBSCRIPTION_PROVIDER
-                        : 'codex-subscription'
-                    )
-              }
+              value={assignmentValue}
               ariaLabel={credentialFieldLabel}
-              onChange={handleCredentialChange}
               options={llmSecretOptions}
-              placeholder={
-                isBrokerAssignment
-                  ? isBrokerUnassigned
-                    ? 'No credential assigned'
-                    : assignedBrokerLabel
-                  : apiKeySecretOptions.length === 0
-                    ? 'No LLM Secret available'
-                    : 'Select an LLM Secret...'
-              }
-              disabled={selectDisabled}
+              {...(isEditor
+                ? {
+                    onChange: handleCredentialChange,
+                    disabled: busy,
+                    placeholder: assignmentEditorPlaceholder,
+                  }
+                : { readOnly: true, placeholder: assignmentSummaryPlaceholder })}
             />
-            {showFallbackSecretField ? null : (
-              <button
-                type="button"
-                className="cu-btn cu-btn--icon cu-btn--toolbar"
-                onClick={() => setLlmSecretModalOpen(true)}
-                disabled={busy || !secretRefDraft.trim()}
-                aria-label="Edit LLM Secret credentials"
-                title="Edit LLM Secret credentials"
-              >
-                <IconPencil width={16} height={16} />
-              </button>
-            )}
+            {isEditor && !showFallbackSecretField ? renderPencil() : null}
           </div>
           <span className="cu-field__hint">
             {showFallbackSecretField
@@ -1149,34 +1317,26 @@ export default function HostDetailsPage() {
         </div>
         {showFallbackSecretField ? (
           <div className="cu-field">
-            <label htmlFor={`${idPrefix}-fallback`}>LLM Secret</label>
+            {isEditor ? (
+              <label htmlFor={`${idPrefix}-fallback`}>LLM Secret</label>
+            ) : (
+              <span className="cu-llm-summary__label">LLM Secret</span>
+            )}
             <div className="cu-llm-secret-control">
               <LlmSecretSelect
                 id={`${idPrefix}-fallback`}
                 value={secretRefDraft}
                 ariaLabel="LLM Secret"
-                onChange={value => {
-                  const parsed = parseCredentialSelect(value)
-                  setSecretRefDraft(parsed.kind === 'secret' ? parsed.name : '')
-                }}
                 options={apiKeySecretOptions}
-                placeholder={
-                  apiKeySecretOptions.length === 0
-                    ? 'No LLM Secret available'
-                    : 'Select an LLM Secret...'
-                }
-                disabled={selectDisabled}
+                {...(isEditor
+                  ? {
+                      onChange: handleFallbackSecretChange,
+                      disabled: busy,
+                      placeholder: secretEditorPlaceholder,
+                    }
+                  : { readOnly: true, placeholder: 'No LLM Secret assigned' })}
               />
-              <button
-                type="button"
-                className="cu-btn cu-btn--icon cu-btn--toolbar"
-                onClick={() => setLlmSecretModalOpen(true)}
-                disabled={busy || !secretRefDraft.trim()}
-                aria-label="Edit LLM Secret credentials"
-                title="Edit LLM Secret credentials"
-              >
-                <IconPencil width={16} height={16} />
-              </button>
+              {isEditor ? renderPencil() : null}
             </div>
             <span className="cu-field__hint">
               Needed for the {fallbackSecretLabels.join(', ') || 'static'} fallback
@@ -1199,36 +1359,6 @@ export default function HostDetailsPage() {
     )
   }
 
-  const persistApprovalTools = useCallback(
-    async (tools: Record<string, boolean>) => {
-      setBusy(true)
-      setError('')
-      try {
-        const currentHost = await getHost(routeName)
-        const currentApproval = (currentHost.spec?.approval as Record<string, unknown>) ?? {}
-        const nextSpec = {
-          ...currentHost.spec,
-          approval: { ...currentApproval, tools },
-        }
-        await apiSend('PUT', `/api/v1/admin/hosts/${encodeURIComponent(routeName)}`, {
-          spec: nextSpec,
-        })
-        // Reload approval/server state while preserving any drafts left open
-        // in the Overview or Model tabs.
-        await loadData('none')
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Failed to save approval tools')
-        // Re-throw so HostApprovalSection.handleSave does NOT exit edit mode
-        // and the operator's draft is preserved alongside the error banner.
-        throw e
-      } finally {
-        setBusy(false)
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [routeName]
-  )
-
   // Persist Host.spec.guardrails (hook references + built-ins). Owns only the
   // guardrails object — every other spec field is preserved via the
   // `...currentHost.spec` spread (full-replace semantics). Carries the
@@ -1236,17 +1366,25 @@ export default function HostDetailsPage() {
   // overwritten (AP-6), surfacing the same reload guidance as the other saves.
   const persistGuardrails = useCallback(
     async (next: HostGuardrails) => {
-      setBusy(true)
+      // Version first, as in saveHost. The section needs a rejection
+      // to skip its success toast, so the refusal throws.
+      const formResourceVersion = formResourceVersionRef.current
+      if (!formResourceVersion) {
+        setError(HOST_RELOAD_TO_SAVE_MESSAGE)
+        throw new Error(HOST_RELOAD_TO_SAVE_MESSAGE)
+      }
+      beginBusy()
       setError('')
       try {
-        const currentHost = await getHost(routeName)
+        // An agent change does not abort this read: the PUT is still sent with
+        // the version taken above and refused with 409 if the Host moved on.
+        const currentHost = await getHost(routeName, { signal: NEVER_ABORTED_SIGNAL })
         const nextSpec = {
           ...currentHost.spec,
           guardrails: next,
         }
-        const formResourceVersion = formResourceVersionRef.current
         await apiSend('PUT', `/api/v1/admin/hosts/${encodeURIComponent(routeName)}`, {
-          ...(formResourceVersion ? { metadata: { resourceVersion: formResourceVersion } } : {}),
+          metadata: { resourceVersion: formResourceVersion },
           spec: nextSpec,
         })
         // Reload guardrails/server state while preserving any drafts left open
@@ -1269,7 +1407,7 @@ export default function HostDetailsPage() {
         // its success toast, leaving the error/conflict banner to explain.
         throw e
       } finally {
-        setBusy(false)
+        endBusy()
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1292,19 +1430,33 @@ export default function HostDetailsPage() {
     }
   }
 
+  // The page's read failure shows in the header only where the page banner gives
+  // way to the tab's own banner (Approvals), so every failure has one display.
+  const loadErrorInHeader = activeTab === 'approvals' && loadError !== '' && error === loadError
+
   return (
     <DetailPageShell<HostTab>
       activeTab={activeTab}
       backLabel="Back to agents"
-      error={editingModel ? '' : error}
+      error={editingModel || loadErrorInHeader ? '' : error}
       icon={<IconRobot />}
       onBack={() => router.push(CONTROL_ROUTES.agents.root)}
       onTabChange={selectTab}
-      subtitle="Configuration and access for this agent."
+      subtitle={
+        loadErrorInHeader ? (
+          <span role="alert" className="cu-agent-detail-load-error">
+            {`${HOST_LOAD_ERROR_PREFIX} ${loadError}`}
+          </span>
+        ) : (
+          'Configuration and access for this agent.'
+        )
+      }
       tabAriaLabel="Agent sections"
       tabClassName="cu-tabs--compact"
       contentClassName={
-        activeTab === 'advanced' || activeTab === 'identity' ? 'cu-agent-detail-card' : undefined
+        activeTab === 'advanced' || activeTab === 'approvals' || activeTab === 'identity'
+          ? 'cu-agent-detail-card'
+          : undefined
       }
       tabs={HOST_TABS.map(tab => ({
         value: tab,
@@ -1315,7 +1467,7 @@ export default function HostDetailsPage() {
       // (spec.host, editable on Overview). While the first Overview read is
       // in flight the title is a skeleton — never the raw slug (QA).
       title={
-        overviewReady ? (
+        overviewReady || loadError ? (
           `Agent: ${hostDisplaySaved || routeName}`
         ) : (
           <span
@@ -1380,7 +1532,7 @@ export default function HostDetailsPage() {
               setHostDisplayDraft(hostDisplaySaved)
               setEditingDisplayName(false)
             }}
-            description={hostDescription}
+            agentType={hostAgentType}
             statusLabel={hostStatusLabel}
             statusTone={hostStatusTone}
             contextRef={contextRefDraft}
@@ -1408,7 +1560,7 @@ export default function HostDetailsPage() {
 
             {!editingModel ? (
               <div className="cu-form-stack cu-form-stack--wide">
-                {renderModelCredentialFields('model-secret-summary', true)}
+                {renderModelCredentialFields('model-secret-summary', 'summary')}
                 <LlmProviderSummary
                   provider={providerDraft}
                   model={modelNameDraft}
@@ -1453,10 +1605,31 @@ export default function HostDetailsPage() {
               }
               onDismiss={() => void cancelModelEdit()}
               open={editingModel}
-              size="default"
-              title="Edit model configuration"
+              title="Edit model & credentials"
             >
               <div className="cu-form-stack cu-form-stack--wide">
+                <SubscriptionCapabilityNotice state={subscriptionCapabilities} />
+                {subscriptionInventoryLoading ? (
+                  <p className="cu-muted" role="status">
+                    Loading subscription options…
+                  </p>
+                ) : null}
+                {subscriptionInventoryError || grantCatalogError ? (
+                  <div className="cu-banner cu-banner--error" role="alert">
+                    <span>{subscriptionInventoryError || grantCatalogError}</span>
+                    <button
+                      type="button"
+                      className="cu-btn cu-btn--ghost cu-btn--sm"
+                      onClick={() => {
+                        inventoryAutoRetryUsedRef.current = false
+                        setInventoryRetryNonce(value => value + 1)
+                      }}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : null}
+                {renderModelCredentialFields('model-secret-editor', 'editor')}
                 <LlmProviderConfig
                   provider={providerDraft}
                   model={modelNameDraft}
@@ -1469,8 +1642,7 @@ export default function HostDetailsPage() {
                     // another broker's connection key.
                     if (next.provider !== providerDraft) {
                       setConnectionRefDraft(CODEX_UNASSIGNED_CONNECTION_KEY)
-                      setCodexModels([])
-                      setGrokModels([])
+                      setGrantCatalog(null)
                       setGrantCatalogError('')
                     }
                   }}
@@ -1483,25 +1655,27 @@ export default function HostDetailsPage() {
                   catalogError={modelsError}
                   modelLabel="Current model"
                   secretKeys={currentSecretKeys}
+                  // Fallbacks are opt-in: the section starts collapsed so the
+                  // dialog leads with the primary provider + credentials.
+                  fallbackProvidersInitiallyCollapsed
                   disabled={busy}
                   grokEnabled={grokEnabled}
                 />
               </div>
             </DialogShell>
-
-            {llmSecretModalOpen && secretRefDraft.trim() ? (
-              <LlmSecretUpdateModal
-                key={secretRefDraft}
-                secretName={secretRefDraft}
-                existingKeys={currentSecretKeys}
-                protectedCredentialSlots={protectedCredentialSlots}
-                onClose={() => setLlmSecretModalOpen(false)}
-                onChanged={async () => {
-                  await loadData('none')
-                }}
-              />
-            ) : null}
           </>
+        )}
+
+        {/* The Approvals tab owns its loads, states and saves; it reads
+            nothing of the page's. */}
+        {activeTab === 'approvals' && (
+          <HostApprovalsTab
+            host={routeName}
+            // The tab's Retry also retries the page's own read, only when that read failed.
+            onRetry={() => {
+              if (loadError) void loadData()
+            }}
+          />
         )}
 
         {activeTab === 'advanced' && (
@@ -1510,8 +1684,6 @@ export default function HostDetailsPage() {
             hostName={routeName}
             initialGuardrails={guardrailsData}
             initialLoading={initialLoading}
-            initialTools={approvalToolsData}
-            onSaveApprovalTools={persistApprovalTools}
             onSaveGuardrails={persistGuardrails}
             onActionsChange={handleSectionActionsChange}
           />
@@ -1529,19 +1701,20 @@ export default function HostDetailsPage() {
                 <thead>
                   <tr>
                     <th>Connector</th>
+                    <th>Authentication</th>
                     <th className="cu-table__col-actions">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {initialLoading ? (
                     <tr>
-                      <td colSpan={2} className="cu-empty">
+                      <td colSpan={3} className="cu-empty">
                         Loading…
                       </td>
                     </tr>
                   ) : contextMcpServers.length === 0 ? (
                     <tr>
-                      <td colSpan={2} className="cu-empty">
+                      <td colSpan={3} className="cu-empty">
                         No connectors attached yet.
                       </td>
                     </tr>
@@ -1550,6 +1723,16 @@ export default function HostDetailsPage() {
                       <tr key={server}>
                         <td>
                           <span className="cu-table__cell-name">{server}</span>
+                        </td>
+                        <td>
+                          {connectorCatalogLoading ? (
+                            <span className="cu-connector-badge">Loading…</span>
+                          ) : !connectorCatalogLoaded ||
+                            connectorAuthenticationByName[server] === '' ? null : (
+                            <span className="cu-connector-badge">
+                              {connectorAuthenticationByName[server] ?? 'Unknown'}
+                            </span>
+                          )}
                         </td>
                         <td className="cu-table__cell-actions">
                           <div className="cu-table-actions">

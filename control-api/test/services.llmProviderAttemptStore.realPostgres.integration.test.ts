@@ -58,12 +58,15 @@ describeRealPostgres('LLM provider-attempt ledger on real PostgreSQL', () => {
   }, 60_000)
 
   afterAll(async () => {
-    await pool?.end()
-    if (adminPool) {
-      await adminPool
-        .query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
-        .catch(() => undefined)
-      await adminPool.end()
+    try {
+      await pool?.end()
+      if (adminPool) {
+        await adminPool
+          .query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+          .catch(() => undefined)
+      }
+    } finally {
+      await adminPool?.end()
     }
   })
 
@@ -100,7 +103,7 @@ describeRealPostgres('LLM provider-attempt ledger on real PostgreSQL', () => {
   it('keeps attempt bindings immutable and rejects a duplicate invocation winner', async () => {
     const input = attemptInput({ invocationId: 'shared-invocation' })
     const first = await insertLlmProviderAttempt(pool, input)
-    await expect(insertLlmProviderAttempt(pool, input)).rejects.toThrow(/duplicate|unique/i)
+    await expect(insertLlmProviderAttempt(pool, input)).rejects.toMatchObject({ code: '23505' })
 
     const [winner, loser] = await Promise.allSettled([
       insertLlmProviderAttempt(pool, { ...input, providerAttemptIndex: 2 }),

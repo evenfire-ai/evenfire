@@ -115,7 +115,6 @@ const MCP_ENTRY_VERSION = safeToken(
   process.env.E2E_PRIVATE_MCP_VERSION ?? '1.0.5',
   'E2E_PRIVATE_MCP_VERSION'
 )
-const CONTEXT_REF = safeToken(process.env.E2E_CONTEXT_ID ?? 'context1', 'E2E_CONTEXT_ID')
 
 const RUN_ID = Date.now().toString(36)
 const RECIPE_NAME = `e2e-pullsecret-recipe-${RUN_ID}`
@@ -321,7 +320,7 @@ function hostFromUrl(url: string): string {
  *
  * An OCI reference's host is the first `/`-separated segment, and only when it looks like a
  * host (contains a dot or colon, or is `localhost`) — otherwise the reference is a Docker
- * Hub shorthand like `nginx:latest` with no host at all.
+ * Hub shorthand like `nginx:1.30.7-alpine` with no host at all.
  */
 function imageHostOf(image: string): string {
   const first = image.split('/')[0] ?? ''
@@ -1002,7 +1001,6 @@ describe('registry pull secret — McpServer delegation, HCC materialization, re
 
     const { status, data } = await adminRequest('POST', '/api/v1/admin/registry/install', {
       serverName: MCP_NAME,
-      contextRef: CONTEXT_REF,
       registryEntryName: MCP_ENTRY,
       registryEntryVersion: MCP_ENTRY_VERSION,
     })

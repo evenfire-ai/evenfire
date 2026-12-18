@@ -1,5 +1,49 @@
 import type { TaskState, TaskStatus } from '@contexts/AgentTaskTrackerContext'
-import type { TaskProgress } from '@/uiTypes'
+import type { ApprovalInputPreview, TaskProgress } from '@/uiTypes'
+import type { ShellCardDescriptor } from '../../../../src/types'
+
+/** Accept only the bounded text projection, never other pending-tool fields. */
+export function readApprovalInputPreview(value: unknown): ApprovalInputPreview | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const { text, truncated } = value as Record<string, unknown>
+  if (
+    typeof text !== 'string' ||
+    typeof truncated !== 'boolean' ||
+    text.length > 64 * 1024 ||
+    new TextEncoder().encode(text).byteLength > 64 * 1024
+  )
+    return undefined
+  return { text, truncated }
+}
+
+/**
+ * Keep a shell descriptor only when both flags are booleans. A truncated or
+ * redacted preview is `desktopCommandOffered: false`; the button stays hidden.
+ */
+export function readShellCard(value: unknown): ShellCardDescriptor | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const card = value as Record<string, unknown>
+  if (
+    typeof card.channelCommandOffered !== 'boolean' ||
+    typeof card.desktopCommandOffered !== 'boolean'
+  ) {
+    return undefined
+  }
+  return {
+    channelCommandOffered: card.channelCommandOffered,
+    desktopCommandOffered: card.desktopCommandOffered,
+  }
+}
+
+/** Offer "Allow this command" only for a complete, unredacted desktop preview. */
+export function desktopShellCommandOffered(
+  card: ShellCardDescriptor | undefined,
+  preview: { truncated?: boolean } | undefined
+): boolean {
+  if (!card || card.desktopCommandOffered !== true) return false
+  if (!preview || preview.truncated === true) return false
+  return true
+}
 
 /** Map the tracker's lifecycle status to the ProgressStepper's status union. */
 export function mapTrackerStatusToProgress(status: TaskStatus): TaskProgress['status'] {
@@ -40,6 +84,12 @@ export function trackerStateToTaskProgress(state: TaskState): TaskProgress {
           // connect_required suspension instead of the generic approval prompt.
           reason: state.pendingApproval.reason,
           mcpServerName: state.pendingApproval.mcpServerName,
+          alwaysApproveAllowed: state.pendingApproval.alwaysApproveAllowed,
+          inputPreview: readApprovalInputPreview(state.pendingApproval.inputPreview),
+          ...(() => {
+            const shellCard = readShellCard(state.pendingApproval.shellCard)
+            return shellCard ? { shellCard } : {}
+          })(),
         }
       : undefined,
     cancelReason:

@@ -21,6 +21,8 @@ import {
   ToolCompletionResponse,
   ToolDefinition,
 } from '../core/types'
+import type { VisualDeliveryLimits } from '../visualInput/deliveryLimits'
+import type { ImageTransportOperation } from './imageInput'
 import type { LlmProvider } from './registryCore'
 
 /**
@@ -60,6 +62,13 @@ export interface ClassifiedError {
 }
 
 /**
+ * Effort on one completion. The API accepts `none` and `xhigh`. The installed
+ * SDK union is only `low` | `medium` | `high` | null, so the OpenAI encoder
+ * casts at the wire boundary.
+ */
+export type ReasoningEffortOption = 'none' | 'low' | 'medium' | 'high' | 'xhigh'
+
+/**
  * Single-turn LLM transport. No loop, no tool execution.
  */
 export interface SingleTurnProvider {
@@ -67,7 +76,12 @@ export interface SingleTurnProvider {
   readonly requiresImageSourceIdentity?: boolean
   completeSingleTurn(
     messages: CoreChatMessage[],
-    options?: { max_tokens?: number; temperature?: number; signal?: AbortSignal }
+    options?: {
+      max_tokens?: number
+      temperature?: number
+      signal?: AbortSignal
+      reasoning_effort?: ReasoningEffortOption
+    }
   ): Promise<CompletionResponse>
 
   completeSingleTurnWithTools(
@@ -83,6 +97,8 @@ export interface SingleTurnProvider {
   ): Promise<ToolCompletionResponse>
 
   getProviderType(): LlmProvider
+  /** The current transport instance's verified visual contract, never a primary fallback profile. */
+  getVisualDeliveryLimits?(operation: ImageTransportOperation): VisualDeliveryLimits | null
 
   /**
    * Classify an error thrown by this provider's SDK into a structured

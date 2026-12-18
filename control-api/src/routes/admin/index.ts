@@ -10,6 +10,7 @@ import { createAdminHostEnvRouter } from './hostEnv.js'
 import { createAdminHostsOverviewRouter } from './hostsOverview.js'
 import { createAdminLlmModelsRouter } from './llmModels.js'
 import { createAdminLlmPricesRouter } from './llmPrices.js'
+import { createAdminLlmProviderCatalogPolicyRouter } from './llmProviderCatalogPolicy.js'
 import { createAdminMcpServerOauthRouter } from './mcpServerOauth.js'
 import { createAdminOauthProvidersRouter } from './oauthProviders.js'
 import { createAdminOutputsRouter } from './outputs.js'
@@ -23,6 +24,7 @@ import { createAdminRemoteMcpRouter } from './remoteMcp.js'
 import { createAdminResourcesRouter } from './resources.js'
 import { createAdminSecretsRouter } from './secrets.js'
 import { createAdminSharedFilesystemsRouter } from './sharedFilesystems.js'
+import { createAdminSubscriptionCapabilitiesRouter } from './subscriptionCapabilities.js'
 import { createAdminTeamsRouter } from './teams.js'
 import { createAdminTracingRouter } from './tracing/index.js'
 import { createAdminUsageRouter } from './usage.js'
@@ -30,6 +32,7 @@ import { createAdminUsersRouter } from './users.js'
 
 export function createAdminRouter(gateway: K8sGateway): Router {
   const router = Router()
+  router.use(createAdminSubscriptionCapabilitiesRouter())
   router.use(createAdminHostsOverviewRouter(gateway))
   router.use(createAdminControlAdminsRouter())
   router.use(createAdminHostArtifactsRouter(gateway))
@@ -54,6 +57,7 @@ export function createAdminRouter(gateway: K8sGateway): Router {
   router.use(createAdminUsageRouter())
   router.use(createAdminLlmPricesRouter())
   router.use(createAdminLlmModelsRouter(gateway))
+  router.use(createAdminLlmProviderCatalogPolicyRouter())
   router.use(createAdminCodexSubscriptionRouter(undefined, gateway))
   router.use(createAdminBudgetsRouter())
   router.use(createAdminTracingRouter())

@@ -136,6 +136,68 @@ else
   fail "gfs-interaction-policy maps to the wrong consumers: ${gfs_policy_targets:-<none>}"
 fi
 
+jwt_policy_targets="$(
+  PROJECT_DIR="$PWD"
+  PROFILE=fake
+  KC="kubectl --context=fake"
+  FORCE_CLUSTER_SYNC=false
+  FORCE_RESTART=false
+  IMAGE_SOURCE=local
+  IMAGE_TAG=test
+  IMAGES_GENERATED_AT=test
+  log() { :; }
+  source "$INCREMENTAL_SCRIPT"
+  incremental_classify_path packages/jwt-key-policy/index.cjs
+  printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
+)"
+if [[ "$jwt_policy_targets" == $'control-api|control-plane|control-api\nexternal-rest-api|profiles|external-rest-api\nrpc-proxy|rpc-proxy|rpc-proxy' ]]; then
+  pass "a JWT policy change reshadows all three signing and verifying consumers"
+else
+  fail "JWT policy maps to the wrong consumers: ${jwt_policy_targets:-<none>}"
+fi
+
+desktop_links_targets="$(
+  PROJECT_DIR="$PWD"
+  PROFILE=fake
+  KC="kubectl --context=fake"
+  FORCE_CLUSTER_SYNC=false
+  FORCE_RESTART=false
+  IMAGE_SOURCE=local
+  IMAGE_TAG=test
+  IMAGES_GENERATED_AT=test
+  log() { :; }
+  source "$INCREMENTAL_SCRIPT"
+  incremental_classify_path packages/desktop-app-links/index.cjs
+  printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
+  printf 'full-build=%s\n' "${INCREMENTAL_FULL_IMAGE_BUILD}"
+)"
+if [[ "$desktop_links_targets" == $'control-api|control-plane|control-api\nexternal-rest-api|profiles|external-rest-api\nmcp-host|mcp-host|chatllm\nprofile-ui|profiles|profile-ui\nworkflow|control-plane|workflow-recipes\nfull-build=false' ]]; then
+  pass "a desktop-app-links change reshadows control-api, external-rest-api, mcp-host, profile-ui and the workflow images"
+else
+  fail "desktop-app-links maps to the wrong consumers: ${desktop_links_targets:-<none>}"
+fi
+
+session_catalog_targets="$(
+  PROJECT_DIR="$PWD"
+  PROFILE=fake
+  KC="kubectl --context=fake"
+  FORCE_CLUSTER_SYNC=false
+  FORCE_RESTART=false
+  IMAGE_SOURCE=local
+  IMAGE_TAG=test
+  IMAGES_GENERATED_AT=test
+  log() { :; }
+  source "$INCREMENTAL_SCRIPT"
+  incremental_classify_path packages/session-catalog-contract/index.cjs
+  printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
+  printf 'full-build=%s\n' "${INCREMENTAL_FULL_IMAGE_BUILD}"
+)"
+if [[ "$session_catalog_targets" == $'control-api|control-plane|control-api\nmcp-host|mcp-host|chatllm\nhost-context-controller|control-plane|host-context-controller\nfull-build=false' ]]; then
+  pass "a session-catalog-contract change reshadows control-api, mcp-host and host-context-controller without a full build"
+else
+  fail "session-catalog-contract maps to the wrong consumers: ${session_catalog_targets:-<none>}"
+fi
+
 if contains 'incremental_plan' &&
    contains 'incremental_build_images' &&
    contains 'incremental_restart_targets' &&
@@ -299,6 +361,73 @@ else
   fail "pre-gate fingerprint no longer sees source or ignored deploy inputs"
 fi
 rm -rf "${agent_state_dir}"
+
+# Local credentials are excluded from image contexts and are not deployed
+# inputs. The package policy is a deployed input, including package-only edits.
+jwt_input_dir="$(mktemp -d)"
+mkdir -p "${jwt_input_dir}/control-api/src" "${jwt_input_dir}/rpc-proxy/src" \
+  "${jwt_input_dir}/external-rest-api/src" "${jwt_input_dir}/packages/jwt-key-policy"
+printf 'export const imageInput = 1\n' >"${jwt_input_dir}/control-api/src/index.ts"
+printf 'module.exports = { revision: 1 }\n' >"${jwt_input_dir}/packages/jwt-key-policy/index.cjs"
+jwt_input_fp() { (source "$MARKER_SCRIPT" && pre_gate_marker_cluster_fingerprint "${jwt_input_dir}"); }
+jwt_input_before="$(jwt_input_fp)"
+for service in control-api rpc-proxy external-rest-api; do
+  mkdir -p "${jwt_input_dir}/${service}/.dev-keys/nested"
+  # Non-key bytes prove input ownership; this fixture never signs or parses PEM.
+  printf 'local-only-generated-material\n' >"${jwt_input_dir}/${service}/.dev-keys/rpc.pem"
+  printf 'local-only-temporary\n' >"${jwt_input_dir}/${service}/.dev-keys/nested/stale.tmp"
+done
+jwt_input_after_store="$(jwt_input_fp)"
+printf 'module.exports = { revision: 2 }\n' >"${jwt_input_dir}/packages/jwt-key-policy/index.cjs"
+jwt_input_after_policy="$(jwt_input_fp)"
+if [[ "$jwt_input_before" =~ ^[0-9a-f]{40}$ && "$jwt_input_before" == "$jwt_input_after_store" ]]; then
+  pass "generated dev stores do not invalidate the deployed-source fingerprint"
+else
+  fail "generated dev stores changed the deployed-source fingerprint"
+fi
+if [[ "$jwt_input_after_policy" =~ ^[0-9a-f]{40}$ && "$jwt_input_after_store" != "$jwt_input_after_policy" ]]; then
+  pass "package-only JWT policy changes invalidate the deployed-source fingerprint"
+else
+  fail "deployed-source fingerprint ignores package-only JWT policy changes"
+fi
+rm -rf "${jwt_input_dir}"
+
+# external-rest-api ships packages/desktop-app-links in its image, so an edit
+# to the package alone is a deployed-input change too.
+links_input_dir="$(mktemp -d)"
+mkdir -p "${links_input_dir}/external-rest-api/src" "${links_input_dir}/packages/desktop-app-links"
+printf 'export const imageInput = 1\n' >"${links_input_dir}/external-rest-api/src/index.ts"
+printf 'module.exports = { revision: 1 }\n' >"${links_input_dir}/packages/desktop-app-links/index.cjs"
+links_input_fp() { (source "$MARKER_SCRIPT" && pre_gate_marker_cluster_fingerprint "${links_input_dir}"); }
+links_input_before="$(links_input_fp)"
+printf 'module.exports = { revision: 2 }\n' >"${links_input_dir}/packages/desktop-app-links/index.cjs"
+links_input_after="$(links_input_fp)"
+if [[ "$links_input_before" =~ ^[0-9a-f]{40}$ && "$links_input_after" =~ ^[0-9a-f]{40}$ &&
+      "$links_input_before" != "$links_input_after" ]]; then
+  pass "package-only desktop-app-links changes invalidate the deployed-source fingerprint"
+else
+  fail "deployed-source fingerprint ignores package-only desktop-app-links changes"
+fi
+rm -rf "${links_input_dir}"
+
+# control-api, mcp-host and host-context-controller ship
+# packages/session-catalog-contract in their images, so an edit to the package
+# alone is a deployed-input change too.
+catalog_input_dir="$(mktemp -d)"
+mkdir -p "${catalog_input_dir}/control-api/src" "${catalog_input_dir}/packages/session-catalog-contract"
+printf 'export const imageInput = 1\n' >"${catalog_input_dir}/control-api/src/index.ts"
+printf 'module.exports = { revision: 1 }\n' >"${catalog_input_dir}/packages/session-catalog-contract/index.cjs"
+catalog_input_fp() { (source "$MARKER_SCRIPT" && pre_gate_marker_cluster_fingerprint "${catalog_input_dir}"); }
+catalog_input_before="$(catalog_input_fp)"
+printf 'module.exports = { revision: 2 }\n' >"${catalog_input_dir}/packages/session-catalog-contract/index.cjs"
+catalog_input_after="$(catalog_input_fp)"
+if [[ "$catalog_input_before" =~ ^[0-9a-f]{40}$ && "$catalog_input_after" =~ ^[0-9a-f]{40}$ &&
+      "$catalog_input_before" != "$catalog_input_after" ]]; then
+  pass "package-only session-catalog-contract changes invalidate the deployed-source fingerprint"
+else
+  fail "deployed-source fingerprint ignores package-only session-catalog-contract changes"
+fi
+rm -rf "${catalog_input_dir}"
 
 control_api_migration_line="$(grep -nF 'run-control-api-db-migration.sh' "$SCRIPT" | head -n 1 | cut -d: -f1)"
 runtime_roles_line="$(grep -nF 'provision-control-api-runtime-roles.sh' "$SCRIPT" | head -n 1 | cut -d: -f1)"

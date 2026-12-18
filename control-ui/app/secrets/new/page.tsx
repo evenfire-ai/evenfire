@@ -13,6 +13,7 @@ import { IconKey } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { IconX } from '@components/icons'
 import { Button, Field, FormSection, SelectInput, TextInput } from '@components/ui'
+import { MCP_SECRET_NAME_PATTERN } from '@constants/connectorCredentials'
 import { CREATE_FLOW_LOADING } from '@constants/createFlowLoading'
 import { CONTROL_ROUTES } from '@constants/routes'
 import {
@@ -23,7 +24,9 @@ import {
   createRecipeSecret,
   getRecipes,
   getRegistryCredentialSchema,
+  listMcpSecrets,
 } from '@lib/api'
+import { isValidDNSSubdomain } from '@lib/k8sValidation'
 import { createEmptyLlmKeyDraft, validateLlmSecretData } from '@lib/llm'
 import {
   areRequiredCredentialRowsComplete,
@@ -33,7 +36,10 @@ import type { CredentialDraftRow } from '@lib/registryCredentialDraft.types'
 
 const HOST_SECRET_LABEL_KEY = 'clerum.io/host-secret'
 const HOST_SECRET_LABEL_VALUE = 'true'
-const MCP_SECRET_NAME_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
+const LLM_SECRET_NAME_FIELD_ID = 'llm-secret-name'
+const LLM_SECRET_NAME_ERROR_ID = `${LLM_SECRET_NAME_FIELD_ID}-error`
+const LLM_SECRET_NAME_ERROR =
+  'Secret name must be a Kubernetes DNS subdomain: dot-separated labels of lowercase letters, numbers, and hyphens — max 63 characters per label, 253 in total.'
 
 type SecretScope = 'llm' | 'mcp' | 'recipe'
 
@@ -87,6 +93,7 @@ function CreateSecretPageContent() {
   const registryEntryVersion =
     scope === 'mcp' ? (searchParams.get('registryVersion') ?? '').trim() : ''
   const [mcpName, setMcpName] = useState(prefillMcpName)
+  const [mcpNameTaken, setMcpNameTaken] = useState(false)
   const [mcpRows, setMcpRows] = useState<CredentialDraftRow[]>(() => [
     createSecretDraftRow('mcp-secret-row-0'),
   ])
@@ -123,7 +130,7 @@ function CreateSecretPageContent() {
   const prefillOwnerRecipe =
     scope === 'recipe' ? (searchParams.get('ownerRecipe') ?? '').trim() : ''
   const [recipeOwnershipKind, setRecipeOwnershipKind] = useState<'owner-recipe' | 'shared'>(
-    prefillOwnerRecipe ? 'owner-recipe' : 'owner-recipe'
+    'owner-recipe'
   )
   const [recipeOwnerName, setRecipeOwnerName] = useState(prefillOwnerRecipe)
   const [availableRecipes, setAvailableRecipes] = useState<string[]>([])
@@ -187,9 +194,37 @@ function CreateSecretPageContent() {
     return Object.values(llmKeyDraft).some(value => value.trim().length > 0) && !saving
   }, [llmKeyDraft, llmName, saving])
 
+  // Creating a connector secret whose name already exists can only 409 —
+  // the backend refuses duplicates by design. Check the provisioned listing
+  // while the operator types so the wizard never walks them into that wall.
+  useEffect(() => {
+    if (scope !== 'mcp') return
+    const candidate = mcpName.trim()
+    if (!candidate || !MCP_SECRET_NAME_PATTERN.test(candidate)) {
+      setMcpNameTaken(false)
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      listMcpSecrets()
+        .then(result => {
+          if (cancelled) return
+          setMcpNameTaken((result.items ?? []).some(item => item.name === candidate))
+        })
+        .catch(() => {
+          if (!cancelled) setMcpNameTaken(false)
+        })
+    }, 300)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [mcpName, scope])
+
   const mcpCanSubmit = useMemo(() => {
     if (!mcpName.trim()) return false
     if (!MCP_SECRET_NAME_PATTERN.test(mcpName.trim()) || mcpName.trim().length > 253) return false
+    if (mcpNameTaken) return false
     const hasValues = mcpRows.some(
       row => row.secretKey.trim().length > 0 && row.value.trim().length > 0
     )
@@ -197,7 +232,7 @@ function CreateSecretPageContent() {
       !mcpCredentialSchema?.required ||
       areRequiredCredentialRowsComplete(mcpRows, mcpCredentialSchema.keys)
     return hasValues && schemaComplete && !saving
-  }, [mcpCredentialSchema, mcpName, mcpRows, saving])
+  }, [mcpCredentialSchema, mcpName, mcpNameTaken, mcpRows, saving])
 
   const recipeCanSubmit = useMemo(() => {
     if (!recipeName.trim()) return false
@@ -220,15 +255,23 @@ function CreateSecretPageContent() {
         : recipeRows.filter(row => row.secretKey.trim().length > 0 && row.value.trim().length > 0)
   const currentCanSubmit =
     scope === 'llm' ? llmCanSubmit : scope === 'mcp' ? mcpCanSubmit : recipeCanSubmit
-  const activeNameInvalid =
-    activeSecretName.length > 0 &&
-    scope !== 'llm' &&
-    (!MCP_SECRET_NAME_PATTERN.test(activeSecretName) || activeSecretName.length > 253)
+  // One name-validity predicate per scope, shared by the step-0 wizard gate,
+  // the inline field error, and the final save guard. LLM secrets POST to
+  // /admin/secrets, which defers to the Kubernetes API server's DNS-subdomain
+  // rules (dot-separated labels, ≤63 per label, ≤253 total) — the same
+  // semantics as lib/k8sValidation's isValidDNSSubdomain. The MCP and recipe
+  // routes validate server-side against the stricter label charset, so their
+  // gates stay aligned with what their own API accepts.
+  const activeNameValid =
+    scope === 'llm'
+      ? isValidDNSSubdomain(activeSecretName)
+      : MCP_SECRET_NAME_PATTERN.test(activeSecretName) && activeSecretName.length <= 253
+  const activeNameInvalid = activeSecretName.length > 0 && !activeNameValid
   const canContinue =
     step === 0
       ? activeSecretName.length > 0 &&
-        (scope === 'llm' ||
-          (MCP_SECRET_NAME_PATTERN.test(activeSecretName) && activeSecretName.length <= 253)) &&
+        activeNameValid &&
+        (scope !== 'mcp' || !mcpNameTaken) &&
         (scope !== 'recipe' ||
           recipeOwnershipKind === 'shared' ||
           recipeOwnerName.trim().length > 0)
@@ -260,6 +303,10 @@ function CreateSecretPageContent() {
     const secretName = llmName.trim()
     if (!secretName) {
       setError('Secret name is required.')
+      return
+    }
+    if (!isValidDNSSubdomain(secretName)) {
+      setError(LLM_SECRET_NAME_ERROR)
       return
     }
     const stringData = Object.fromEntries(
@@ -299,6 +346,10 @@ function CreateSecretPageContent() {
     }
   }
 
+  function nameTakenMessage(secretName: string): string {
+    return `A connector secret named "${secretName}" already exists. Rotate its values instead of creating it again.`
+  }
+
   async function saveMcpSecretResource() {
     const secretName = mcpName.trim()
     if (!secretName) {
@@ -320,6 +371,18 @@ function CreateSecretPageContent() {
       setError('Provide at least one key and value.')
       return
     }
+    // Re-check at submit: a secret may have been created after the debounced
+    // availability check ran, and POSTing a duplicate can only 409.
+    try {
+      const provisioned = await listMcpSecrets()
+      if ((provisioned.items ?? []).some(item => item.name === secretName)) {
+        setMcpNameTaken(true)
+        setError(nameTakenMessage(secretName))
+        return
+      }
+    } catch {
+      // Availability is advisory; let the create attempt surface real errors.
+    }
 
     setSaving(true)
     setError('')
@@ -328,7 +391,8 @@ function CreateSecretPageContent() {
       showToast(`Secret ${secretName} created.`, { tone: 'success' })
       router.push(secretsListPath)
     } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : 'Failed to create secret')
+      const message = saveError instanceof Error ? saveError.message : 'Failed to create secret'
+      setError(/already exists/i.test(message) ? nameTakenMessage(secretName) : message)
     } finally {
       setSaving(false)
     }
@@ -450,9 +514,19 @@ function CreateSecretPageContent() {
             >
               {step === 0 && scope === 'llm' ? (
                 <div className="cu-form-stack cu-agent-form-stack">
-                  <Field htmlFor="llm-secret-name" label="Secret name" required>
+                  <Field
+                    description="Kubernetes resource name: dot-separated labels of lowercase alphanumeric and hyphens — max 63 chars per label, 253 in total."
+                    error={activeNameInvalid ? LLM_SECRET_NAME_ERROR : undefined}
+                    errorId={LLM_SECRET_NAME_ERROR_ID}
+                    htmlFor={LLM_SECRET_NAME_FIELD_ID}
+                    label="Secret name"
+                    required
+                  >
                     <TextInput
-                      id="llm-secret-name"
+                      id={LLM_SECRET_NAME_FIELD_ID}
+                      invalid={activeNameInvalid}
+                      aria-invalid={activeNameInvalid || undefined}
+                      aria-describedby={activeNameInvalid ? LLM_SECRET_NAME_ERROR_ID : undefined}
                       value={llmName}
                       onChange={event => setLlmName(event.target.value)}
                       placeholder="secret-name"
@@ -463,8 +537,11 @@ function CreateSecretPageContent() {
                 </div>
               ) : null}
 
-              {step === 1 && scope === 'llm' ? (
-                <div className="cu-form-stack cu-agent-form-stack cu-agent-form-stack--wide">
+              {scope === 'llm' ? (
+                <div
+                  className="cu-form-stack cu-agent-form-stack cu-agent-form-stack--wide"
+                  hidden={step !== 1}
+                >
                   <LlmCredentialFields
                     draft={llmKeyDraft}
                     onChange={(dataKey, value) =>
@@ -480,17 +557,24 @@ function CreateSecretPageContent() {
                   <Field
                     description="Kubernetes resource name: lowercase alphanumeric and hyphens, max 253 chars."
                     error={
-                      activeNameInvalid
-                        ? 'Name must match the Kubernetes DNS name format.'
-                        : undefined
+                      mcpNameTaken
+                        ? `A connector secret named "${mcpName.trim()}" already exists.`
+                        : activeNameInvalid
+                          ? 'Name must match the Kubernetes DNS name format.'
+                          : undefined
                     }
+                    errorId="mcp-secret-name-error"
                     htmlFor="mcp-secret-name"
                     label="Secret name"
                     required
                   >
                     <TextInput
                       id="mcp-secret-name"
-                      invalid={activeNameInvalid}
+                      invalid={activeNameInvalid || mcpNameTaken}
+                      aria-invalid={activeNameInvalid || mcpNameTaken || undefined}
+                      aria-describedby={
+                        activeNameInvalid || mcpNameTaken ? 'mcp-secret-name-error' : undefined
+                      }
                       monospace
                       value={mcpName}
                       onChange={event => setMcpName(event.target.value)}
@@ -499,6 +583,19 @@ function CreateSecretPageContent() {
                       autoFocus
                     />
                   </Field>
+                  {mcpNameTaken ? (
+                    <div>
+                      <button
+                        type="button"
+                        className="cu-btn cu-btn--ghost cu-btn--sm"
+                        onClick={() =>
+                          router.push(CONTROL_ROUTES.secrets.editConnector(mcpName.trim()))
+                        }
+                      >
+                        Rotate its values instead
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -586,6 +683,7 @@ function CreateSecretPageContent() {
                         ? 'Name must match the Kubernetes DNS name format.'
                         : undefined
                     }
+                    errorId="recipe-secret-name-error"
                     htmlFor="recipe-secret-name"
                     label="Secret name"
                     required
@@ -593,6 +691,8 @@ function CreateSecretPageContent() {
                     <TextInput
                       id="recipe-secret-name"
                       invalid={activeNameInvalid}
+                      aria-invalid={activeNameInvalid || undefined}
+                      aria-describedby={activeNameInvalid ? 'recipe-secret-name-error' : undefined}
                       monospace
                       value={recipeName}
                       onChange={event => setRecipeName(event.target.value)}

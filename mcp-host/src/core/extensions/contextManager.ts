@@ -12,6 +12,7 @@
  * InLoopContextManager is a simpler version with a single threshold.
  */
 import { Counter, Histogram } from 'prom-client'
+import { TaskBrakeTripError } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import type { Workspace } from '../../workspace/service'
 import {
@@ -25,6 +26,7 @@ import { parseStructuredSummary } from '../conversation/structuredSummaryParser'
 import { ContextManageOptions, ContextManager, LlmPort } from '../interfaces'
 import type { AgentEventEmitter } from '../interfaces'
 import { validateToolLinkages } from '../orchestration/toolUseLoop'
+import { bpeTokenEstimate } from '../tokenizer/bpeEstimate'
 import {
   decisionHeuristicTokens,
   heuristicCount,
@@ -32,7 +34,7 @@ import {
 } from '../tokenizer/heuristic'
 import { tokenizerDryrunDelta, tokenizerDryrunTierMismatchTotal } from '../tokenizer/metrics'
 import { type TokenCounter, projectObservedDecisionTokens } from '../tokenizer/tokenCounter'
-import { ChatMessage, CompactionState, Conversation, ToolDefinition } from '../types'
+import { ChatMessage, CompactionState, Conversation, FinishReason, ToolDefinition } from '../types'
 import {
   DEFAULT_PRE_PRUNE_OPTIONS,
   type PrePruneOptions,
@@ -253,6 +255,22 @@ function collapseStaleToolResults(
   return mutated ?? summarized
 }
 
+/** Measure the complete emitted tool message with the larger applicable estimate. */
+export function toolMessageBudgetTokens(
+  message: ChatMessage,
+  tokenCounter: TokenCounter | undefined,
+  dryRun: boolean
+): number {
+  const applicable =
+    !tokenCounter || dryRun ? heuristicCount([message]) : tokenCounter.countSync([message])
+  const bpe =
+    bpeTokenEstimate(message.content ?? '') +
+    bpeTokenEstimate(message.name ?? '') +
+    bpeTokenEstimate(message.tool_call_id ?? '') +
+    6
+  return Math.max(applicable, bpe)
+}
+
 /**
  * The messages a pressure count measures: the loop's messages, preceded by the
  * system prompt as the one system message it becomes on the wire (R9-14). The
@@ -460,7 +478,10 @@ export class PressureContextManager implements ContextManager {
     // set without invoking the tier (no LLM call, no workspace write).
     let working = messages
     if (this.prePruneEnabled) {
-      const result = prePrune(messages, this.prePruneOptions)
+      const result = prePrune(messages, this.prePruneOptions, {
+        inputTokens: pressure * this.maxTokens,
+        contextWindowTokens: this.maxTokens,
+      })
       working = result.messages
       if (result.passesApplied.length > 0) {
         validateToolLinkages(working)
@@ -824,6 +845,7 @@ export class PressureContextManager implements ContextManager {
     ]
 
     let rawSummary: string
+    let finishReason: FinishReason
     try {
       const response = await this.llmPort.complete({
         messages: summarizationMessages,
@@ -831,6 +853,7 @@ export class PressureContextManager implements ContextManager {
         temperature: 0.3,
       })
       rawSummary = response.content
+      finishReason = response.finish_reason
       logger.info(
         {
           component: 'ContextManager',
@@ -840,9 +863,42 @@ export class PressureContextManager implements ContextManager {
         'Summarize: condensed turns'
       )
     } catch (err) {
+      if (err instanceof TaskBrakeTripError) {
+        // The task is over its per-task cap: the summary call was never sent.
+        // The loop's next model call is refused the same way and ends the loop.
+        logger.info(
+          {
+            component: 'ContextManager',
+            taskId: this.taskId,
+            unit: err.trip.unit,
+            spent: err.trip.spent,
+            limit: err.trip.limit,
+          },
+          'Summarize: task budget reached, falling back to MoveToWorkspace'
+        )
+        return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
+      }
       logger.error(
         { component: 'ContextManager', err },
         'Summarize: LLM call failed, falling back to MoveToWorkspace'
+      )
+      return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
+    }
+
+    // Reasoning models can spend the whole output budget thinking and return
+    // an empty or cut-off body with a successful status. Persisting it would
+    // replace the archived turns with nothing (or half a summary), so archive
+    // them verbatim instead — and before the structured block, so an unusable
+    // body never becomes the base of the next delta summary.
+    if (rawSummary.trim() === '' || finishReason === FinishReason.Length) {
+      logger.warn(
+        {
+          component: 'ContextManager',
+          finishReason,
+          summaryChars: rawSummary.length,
+          archivedTurns: archivedTurns.length,
+        },
+        'Summarize: summary empty or truncated, falling back to MoveToWorkspace'
       )
       return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
     }

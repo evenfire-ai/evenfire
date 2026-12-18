@@ -1,10 +1,12 @@
 /**
  * Types for the agent system.
  */
+import type { WorkflowCallerContext } from '../core/tools/workflowShared'
 import type { SingleTurnProvider } from '../llm'
 import type { FailoverEngine } from '../llm/failover/engine'
 import type { FallbackEntry, LlmPolicy } from '../llm/failover/types'
 import { Task } from '../queue/types'
+import type { IncomingMessage, ProviderIdentity } from '../server/types'
 
 /**
  * R5 — per-task provider-fallback support injected into the agent (built in
@@ -30,6 +32,8 @@ export interface ExecutorFailoverSupport {
    * all name the same pair.
    */
   buildProvider: (entry: FallbackEntry) => SingleTurnProvider | null
+  /** Same per-model catalog used by the primary resolver; no provider construction. */
+  contextWindowForPair?: (provider: string, model: string) => number | undefined
 }
 
 /** Returns the current {@link ExecutorFailoverSupport}, or null when no policy. */
@@ -84,6 +88,15 @@ export interface AgentConfig {
 
   // Timeout for approval responses (ms). 0 = no timeout.
   approvalTimeout: number
+
+  /**
+   * Optional live external-channel caller-context resolver injected via DI
+   * (defaults to `resolveProviderWorkflowCallerContext`).
+   */
+  channelCallerContextResolver?: (
+    message: IncomingMessage,
+    traceContext?: Task['traceContext']
+  ) => Promise<WorkflowCallerContext | null>
 }
 
 /**
@@ -148,6 +161,11 @@ export interface CronJob {
     channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
     channelId: string
     sender: string
+    /**
+     * The creating task's provider target, so the job's turns derive the
+     * session channel id of their origin's CommunicationChannel.
+     */
+    providerTarget?: ProviderIdentity['providerTarget']
   }
 }
 

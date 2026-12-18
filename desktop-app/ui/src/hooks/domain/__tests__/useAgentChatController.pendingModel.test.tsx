@@ -8,15 +8,19 @@
  * Harness mirrors `useAgentChatController.crossChat.test.tsx` — a rendered
  * component so the real send path runs — trimmed to a single agent + chat.
  */
+import { useLayoutEffect, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { useAgentChatController } from '@hooks/domain/useAgentChatController'
+import { useToastController } from '@hooks/domain/useToastController'
 import { useChatStore } from '@hooks/useChatStore'
 import { useComposerDraft } from '@hooks/useComposerDraft'
-import { resetComposerDraftStore } from '@lib/composerDraftStore'
+import { resetComposerDraftStore, syncComposerDraftOwners } from '@lib/composerDraftStore'
 import { resetHostModelSelectionStore } from '@lib/hostModelSelectionStore'
 import type { TaskProgressStreamEvent } from '../../../../../src/types'
+import { useHarnessHostAuthority } from './__fixtures__/hostAuthorityHarness'
+import { catalogBridgeFor } from './__fixtures__/mockClerum'
 
 type ProgressHandler = (event: TaskProgressStreamEvent) => void | Promise<void>
 
@@ -26,6 +30,7 @@ function createChatMeta(chatId: string) {
 }
 
 const HOST_DEFAULT_MODEL = 'claude-opus-4-8'
+let blankOwnerSequence = 0
 
 function installClerumHarness() {
   let taskIndex = 0
@@ -50,11 +55,22 @@ function installClerumHarness() {
     return { ...ack, modelSelectionRevision }
   })
 
+  // The list reads the session catalog and the tombstones of main's store.
+  const catalogBridge = catalogBridgeFor({
+    environmentKey: 'env-test',
+    userId: 'user-test',
+    teamId: 'team-test',
+  })
   Object.defineProperty(window, 'clerum', {
     configurable: true,
     writable: true,
     value: {
+      catalog: catalogBridge.catalog,
       chat: {
+        listTombstones: catalogBridge.listTombstones,
+        listUnackedTombstones: catalogBridge.listUnackedTombstones,
+        ackTombstones: catalogBridge.ackTombstones,
+        markServerAcknowledged: catalogBridge.markServerAcknowledged,
         list: vi.fn(async () => chats),
         create: vi.fn(async (_agentRef: string, chatId: string) => {
           const meta = createChatMeta(chatId)
@@ -63,12 +79,25 @@ function installClerumHarness() {
           return meta
         }),
         rename: vi.fn(async () => undefined),
-        delete: vi.fn(async () => undefined),
+        getBindingGeneration: vi.fn(async () => 1),
+        captureDeleteFence: vi.fn(async (authorityScope: unknown) => ({
+          version: 1,
+          authorityScope,
+          bindingGeneration: 1,
+          sessionGeneration: 1,
+        })),
+        delete: vi.fn(async () => ({ cleanupPending: false })),
         loadMessages: vi.fn(
           async (_agentRef: string, chatId: string) => messagesByChat.get(chatId) || []
         ),
         appendMessages: vi.fn(async (_agentRef: string, chatId: string, messages: unknown[]) => {
           messagesByChat.set(chatId, [...(messagesByChat.get(chatId) || []), ...messages])
+        }),
+        upsertMessages: vi.fn(async (_agentRef: string, chatId: string, messages: unknown[]) => {
+          const existing = messagesByChat.get(chatId) || []
+          const byId = new Map(existing.map(message => [(message as { id: string }).id, message]))
+          for (const message of messages) byId.set((message as { id: string }).id, message)
+          messagesByChat.set(chatId, [...byId.values()])
         }),
         replaceMessages: vi.fn(async (_agentRef: string, chatId: string, messages: unknown[]) => {
           messagesByChat.set(chatId, [...messages])
@@ -78,7 +107,6 @@ function installClerumHarness() {
         getLastActive: vi.fn(async () => null),
         setLastActive: vi.fn(async () => undefined),
         getIndex: vi.fn(async () => ({ chats })),
-        dismissOnboarding: vi.fn(async () => undefined),
       },
       rpc: {
         getHostModels: vi.fn(async () => ({
@@ -89,7 +117,6 @@ function installClerumHarness() {
           models: [{ name: HOST_DEFAULT_MODEL }],
           modelSelectionRevision,
         })),
-        listSessions: vi.fn(async () => ({ items: [] })),
         loadSessionMessages: vi.fn(async () => ({ agent: 'trader', chatId: '', turns: [] })),
         subscribeHostActivity: vi.fn(async () => async () => undefined),
         invokeHostMessage,
@@ -113,15 +140,28 @@ function installClerumHarness() {
 }
 
 function AgentChatHarness() {
+  const [blankOwnerId] = useState(() => `pending-model-blank-${++blankOwnerSequence}`)
+  useLayoutEffect(() => {
+    syncComposerDraftOwners([blankOwnerId], [], new Map([[blankOwnerId, 'trader']]))
+  }, [blankOwnerId])
+  const hostAuthority = useHarnessHostAuthority()
+  const { pushToast } = useToastController()
   const vm = useAgentChatController({
     selectedAgent: 'trader',
     agentNames: ['trader'],
     currentTeamId: 'team-1',
+    chatAuthorityTeamId: 'team-1',
+    currentEnvironmentKey: 'env-test',
     currentTeamName: 'Team One',
     isAuthenticated: true,
     loadMenuData: true,
     navItem: 'chat',
-    pushToast: vi.fn(),
+    onHostAccessRevoked: hostAuthority.onHostAccessRevoked,
+    onHostAuthorityUncertain: hostAuthority.onHostAuthorityUncertain,
+    isHostAccessBlocked: hostAuthority.isHostAccessBlocked,
+    getHostAuthorityEpoch: hostAuthority.getHostAuthorityEpoch,
+    hostAuthorityRevision: hostAuthority.revision,
+    pushToast,
     pushNotification: vi.fn(),
     agentDisplayName: (agentName: string) => agentName,
     canDeliverChatResponseNotification: vi.fn(() => false),
@@ -130,7 +170,11 @@ function AgentChatHarness() {
     decideApprovalFromNotification: vi.fn(async () => undefined),
   })
   // Mirror ComposerPanel/crossChat exactly (the send path reads the draft store).
-  const [draft, setDraft] = useComposerDraft(vm.activeChatId)
+  const [draft, setDraft] = useComposerDraft(
+    vm.activeChatId,
+    'trader',
+    vm.activeChatId ? undefined : blankOwnerId
+  )
 
   return (
     <div>
@@ -144,7 +188,12 @@ function AgentChatHarness() {
       <button type="button" onClick={() => void vm.handleCreateChat()}>
         Create chat
       </button>
-      <button type="button" onClick={() => void vm.handleSendAgentMessage('hello')}>
+      <button
+        type="button"
+        onClick={() =>
+          void vm.handleSendAgentMessage('hello', vm.activeChatId ? undefined : blankOwnerId)
+        }
+      >
         Send message
       </button>
     </div>

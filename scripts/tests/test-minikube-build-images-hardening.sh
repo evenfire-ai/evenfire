@@ -38,7 +38,7 @@ fake_run_mode() {
       wait "$descendant"
       ;;
     death)
-      kill -TERM "$BASHPID"
+      kill -TERM "${BASHPID:-$$}"
       sleep 5
       ;;
     exit-*) exit "${mode#exit-}" ;;
@@ -141,6 +141,7 @@ prepare_fixture() {
     "$FIXTURE/deploy/minikube" "$FIXTURE/control-api"
   cp \
     "$ROOT/scripts/minikube/build-images.sh" \
+    "$ROOT/scripts/minikube/context-identity.sh" \
     "$ROOT/scripts/minikube/docker-cli-env.sh" \
     "$ROOT/scripts/minikube/image-mode.sh" \
     "$ROOT/scripts/minikube/port-forward-owner.sh" \
@@ -174,6 +175,8 @@ prepare_lease() {
   lock_key="$(printf '%s\0%s\0%s\0%s\0%s' \
     "$FIXTURE" "$branch" "$head" "$PROFILE" "$PROFILE" | shasum | awk '{print $1}')"
   lock_dir="$LOCK_ROOT/$PROFILE.lock"
+  # The fixture has no origin/dev; the owner pins its only commit.
+  LEASE_ORIGIN_DEV="$head"
   mkdir -p "$lock_dir"
   {
     printf 'REPOSITORY=%s\n' "$FIXTURE"
@@ -183,6 +186,7 @@ prepare_lease() {
     printf 'CONTEXT=%s\n' "$PROFILE"
     printf 'WORKTREE_ID=%s\n' "$worktree_id"
     printf 'LOCK_KEY=%s\n' "$lock_key"
+    printf 'ORIGIN_DEV=%s\n' "$LEASE_ORIGIN_DEV"
     printf '%s=%s\n' TOKEN "$LEASE_VALUE"
     printf 'PID=%s\n' "$$"
     printf 'PROCESS_START=unavailable\n'
@@ -215,6 +219,7 @@ run_build() {
         "T2_PROJECT_DIR=$FIXTURE"
         "T2_PROFILE=$PROFILE"
         "T2_CONTEXT=$PROFILE"
+        "T2_PINNED_ORIGIN_DEV=$LEASE_ORIGIN_DEV"
         "${LEASE_ENV_KEY}=$LEASE_VALUE"
       )
       ;;
@@ -223,6 +228,7 @@ run_build() {
         "T2_PROJECT_DIR=$FIXTURE"
         "T2_PROFILE=$PROFILE"
         "T2_CONTEXT=$PROFILE"
+        "T2_PINNED_ORIGIN_DEV=$LEASE_ORIGIN_DEV"
         "${LEASE_ENV_KEY}=wrong-value"
       )
       ;;
@@ -231,10 +237,11 @@ run_build() {
         "T2_PROJECT_DIR=$FIXTURE"
         "T2_PROFILE=$PROFILE"
         T2_CONTEXT=foreign-context
+        "T2_PINNED_ORIGIN_DEV=$LEASE_ORIGIN_DEV"
         "${LEASE_ENV_KEY}=$LEASE_VALUE"
       )
       ;;
-    missing|verify) ;;
+    missing|verify) lease_env=("TEST_LEASE_ENV_UNUSED=") ;;
     *) printf 'unknown lease mode: %s\n' "$lease_mode" >&2; return 99 ;;
   esac
 
@@ -252,16 +259,16 @@ run_build() {
     "DESCENDANT_PID_FILE=$DESCENDANT_PID_FILE" \
     "FAKE_RUNTIME_LIB=$BIN_DIR/fake-runtime-lib.sh" \
     "MINIKUBE_DOCKER_BUILDX_PLUGIN=$BIN_DIR/docker-buildx" \
-    MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS=1 \
-    MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=2 \
-    MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS=2 \
+    MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS=30 \
+    MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=30 \
+    MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS=30 \
     MINIKUBE_DOCKER_HEARTBEAT_SECONDS=1 \
     MINIKUBE_DOCKER_KILL_GRACE_SECONDS=1 \
-    MINIKUBE_STATUS_TIMEOUT_SECONDS=1 \
-    MINIKUBE_DOCKER_ENV_TIMEOUT_SECONDS=1 \
-    MINIKUBE_KUBECTL_TIMEOUT_SECONDS=1 \
+    MINIKUBE_STATUS_TIMEOUT_SECONDS=30 \
+    MINIKUBE_DOCKER_ENV_TIMEOUT_SECONDS=30 \
+    MINIKUBE_KUBECTL_TIMEOUT_SECONDS=30 \
     MINIKUBE_KUBECTL_REQUEST_TIMEOUT_SECONDS=1 \
-    MINIKUBE_IMAGE_INVENTORY_TIMEOUT_SECONDS=1 \
+    MINIKUBE_IMAGE_INVENTORY_TIMEOUT_SECONDS=30 \
     MINIKUBE_BASE_IMAGE_PULL_RETRIES=1 \
     MINIKUBE_BASE_IMAGE_PULL_DELAY_SECS=0 \
     MINIKUBE_PRELOAD_BASE_IMAGES=false \
@@ -305,6 +312,24 @@ assert_invalid_knob retry-over-max MINIKUBE_BASE_IMAGE_PULL_RETRIES=11
 assert_invalid_knob delay-over-max MINIKUBE_BASE_IMAGE_PULL_DELAY_SECS=301
 assert_invalid_knob delay-not-numeric MINIKUBE_BASE_IMAGE_PULL_DELAY_SECS=forever
 
+assert_invalid_handoff_flag() {
+  local value="$1" output status=0
+  output="$TMP_DIR/handoff-${value}.out"
+  clear_runtime_state
+  run_build "$output" valid "PROFILE_DESKTOP_HANDOFF_ENABLED=$value" \
+    bash "$BUILD_SCRIPT" --only=profile-ui || status=$?
+  if [[ "$status" -eq 2 ]] \
+    && grep -Fq 'PROFILE_DESKTOP_HANDOFF_INVALID: expected true or false' "$output" \
+    && runtime_logs_are_empty; then
+    pass "PROFILE_DESKTOP_HANDOFF_ENABLED=$value is rejected before runtime"
+  else
+    fail "PROFILE_DESKTOP_HANDOFF_ENABLED=$value was accepted or reached runtime (status=$status)"
+  fi
+}
+
+assert_invalid_handoff_flag 1
+assert_invalid_handoff_flag yes
+
 assert_lease_failure() {
   local mode="$1" name="$2" status=0
   local output="$TMP_DIR/lease-${mode}.out"
@@ -334,6 +359,21 @@ if [[ "$valid_status" -eq 47 ]] \
 else
   fail "the valid inherited lease was rejected (status=$valid_status)"
 fi
+
+for handoff_flag in true false; do
+  clear_runtime_state
+  handoff_output="$TMP_DIR/handoff-${handoff_flag}.out"
+  handoff_status=0
+  run_build "$handoff_output" valid \
+    "PROFILE_DESKTOP_HANDOFF_ENABLED=$handoff_flag" \
+    FAKE_MINIKUBE_STATUS_MODE=exit-47 \
+    bash "$BUILD_SCRIPT" --only=profile-ui || handoff_status=$?
+  if [[ "$handoff_status" -eq 47 ]] && grep -Fq -- "-p $PROFILE status" "$MINIKUBE_LOG"; then
+    pass "PROFILE_DESKTOP_HANDOFF_ENABLED=$handoff_flag is accepted"
+  else
+    fail "PROFILE_DESKTOP_HANDOFF_ENABLED=$handoff_flag was rejected (status=$handoff_status)"
+  fi
+done
 
 clear_runtime_state
 verify_output="$TMP_DIR/verify-only.out"
@@ -400,18 +440,20 @@ assert_bounded_operation() {
   local operation="$1" status=0 label
   local output="$TMP_DIR/timeout-${operation}.out"
   local -a mode_env=()
+  # Only the probe under test gets a short deadline. run_build gives every
+  # other probe 30 s, so a success stub never races a scheduling stall.
   case "$operation" in
     status)
       label=minikube-status
-      mode_env=(FAKE_MINIKUBE_STATUS_MODE=hang)
+      mode_env=(FAKE_MINIKUBE_STATUS_MODE=hang MINIKUBE_STATUS_TIMEOUT_SECONDS=3)
       ;;
     nodes)
       label=minikube-get-nodes
-      mode_env=(FAKE_KUBECTL_NODES_MODE=hang)
+      mode_env=(FAKE_KUBECTL_NODES_MODE=hang MINIKUBE_KUBECTL_TIMEOUT_SECONDS=3)
       ;;
     docker-env)
       label=minikube-docker-env
-      mode_env=(FAKE_MINIKUBE_DOCKER_ENV_MODE=hang)
+      mode_env=(FAKE_MINIKUBE_DOCKER_ENV_MODE=hang MINIKUBE_DOCKER_ENV_TIMEOUT_SECONDS=3)
       ;;
   esac
   clear_runtime_state
@@ -484,9 +526,9 @@ run_build "$query_failure_output" valid \
   FAKE_DOCKER_QUERY_STATUS=1 \
   bash "$BUILD_SCRIPT" --only=control-api || query_failure_status=$?
 if [[ "$query_failure_status" -eq 1 ]] \
-  && grep -Fq 'images -q node:24-alpine' "$DOCKER_LOG" \
-  && ! grep -Fq 'pull node:24-alpine' "$DOCKER_LOG" \
-  && ! grep -Fq 'image inspect node:24-alpine' "$DOCKER_LOG" \
+  && grep -Fq 'images -q node:24.22.3-alpine' "$DOCKER_LOG" \
+  && ! grep -Fq 'pull node:24.22.3-alpine' "$DOCKER_LOG" \
+  && ! grep -Fq 'image inspect node:24.22.3-alpine' "$DOCKER_LOG" \
   && ! grep -Fq 'Manifest:' "$query_failure_output" \
   && [[ "$(<"$manifest")" == known-good-manifest ]]; then
   pass 'daemon inventory status 1 hard-fails without pull or manifest success'
@@ -525,8 +567,8 @@ run_build "$empty_query_output" valid \
   FAKE_DOCKER_PULL_STATUS=55 \
   bash "$BUILD_SCRIPT" --only=control-api || empty_query_status=$?
 if [[ "$empty_query_status" -eq 55 ]] \
-  && grep -Fq 'images -q node:24-alpine' "$DOCKER_LOG" \
-  && grep -Fq 'pull node:24-alpine' "$DOCKER_LOG" \
+  && grep -Fq 'images -q node:24.22.3-alpine' "$DOCKER_LOG" \
+  && grep -Fq 'pull node:24.22.3-alpine' "$DOCKER_LOG" \
   && ! grep -Fq 'Manifest:' "$empty_query_output" \
   && [[ "$(<"$manifest")" == known-good-manifest ]]; then
   pass 'only a successful empty daemon inventory is treated as image absence'

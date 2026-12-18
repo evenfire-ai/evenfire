@@ -1,5 +1,19 @@
 import type { ReactNode, RefObject } from 'react'
-import type { ComposerImageAttachment, ComposerReferenceAttachment } from '../../uiTypes'
+import type { ChatDeleteFence } from '../../../../src/types'
+import type {
+  ComposerImageAttachment,
+  ComposerImageReadOwner,
+  ComposerReferenceAttachment,
+} from '../../uiTypes'
+
+/** Outcome of the fenced storage mutation, independent of navigation. */
+export type ChatDeleteOutcome = 'deleted' | 'retryable-failure' | 'stale-authority'
+
+export interface QueuedChatDelete {
+  agentRef: string
+  fence: ChatDeleteFence
+  hostAuthorityEpoch: number
+}
 
 /**
  * Stable, cross-cutting chat actions. These are `useCallback` handlers plus the
@@ -12,18 +26,32 @@ export interface AgentChatActionsContextValue {
   handleCreateChat: () => Promise<void>
   handleRenameChat: (chatId: string, newTitle: string) => Promise<void>
   handleRenameChatForAgent: (agentRef: string, chatId: string, newTitle: string) => Promise<void>
-  handleDeleteChat: (chatId: string) => Promise<void>
-  handleDeleteChatForAgent: (agentRef: string, chatId: string) => Promise<void>
+  captureChatDeleteFence: (agentRef: string) => Promise<QueuedChatDelete>
+  handleDeleteChat: (chatId: string, deletion: QueuedChatDelete) => Promise<void>
+  handleDeleteChatForAgent: (
+    agentRef: string,
+    chatId: string,
+    deletion: QueuedChatDelete
+  ) => Promise<ChatDeleteOutcome>
   handleSelectChat: (chatId: string) => Promise<void>
   clearComposerSendError: () => void
-  handleAddComposerImageAttachments: (attachments: ComposerImageAttachment[]) => void
+  captureComposerImageReadOwner: () => ComposerImageReadOwner
+  handleAddComposerImageAttachments: (
+    attachments: ComposerImageAttachment[],
+    owner?: ComposerImageReadOwner
+  ) => void
   handleUpdateComposerImageAttachment: (attachment: ComposerImageAttachment) => void
   handleRemoveComposerImageAttachment: (attachmentId: string) => void
+  handleAddComposerFiles: (files: File[], draft: string) => void
+  handleRemoveComposerFileAttachment: (attachmentId: string) => void
   handleAddComposerReferenceAttachments: (attachments: ComposerReferenceAttachment[]) => void
   handleRemoveComposerReferenceAttachment: (attachmentId: string) => void
-  handleSendAgentMessage: (text: string) => Promise<void>
+  handleClearComposerAttachments: () => void
+  handleSendAgentMessage: (text: string, workspaceTabId?: string | null) => Promise<void>
   handleRetryFailedAgentSend: () => Promise<void>
-  handleRecoverFailedAgentSend: () => void
+  /** Retry on the active chat's wake banner or offline indicator (E14). */
+  handleRetryActiveChatWake: () => Promise<void>
+  handleRecoverFailedAgentSend: (workspaceTabId?: string | null) => void
   handleDiscardFailedAgentSend: () => void
 }
 

@@ -98,6 +98,7 @@ export function operatorProviderOptions(opts?: {
  */
 export function runtimeProviderOptions(opts?: {
   grokEnabled?: boolean
+  grokAvailabilityKnown?: boolean
   saved?: ReadonlyArray<string | null | undefined>
 }): Array<{ value: LlmProvider; label: string }> {
   const options = LLM_PROVIDER_OPTIONS.filter(
@@ -106,7 +107,8 @@ export function runtimeProviderOptions(opts?: {
   for (const value of opts?.saved ?? []) {
     if (!value || !isLlmProviderId(value)) continue
     if (options.some(option => option.value === value)) continue
-    options.push({ value, label: `${PROVIDER_DISPLAY_LABELS[value]} (disabled)` })
+    const availability = opts?.grokAvailabilityKnown === false ? 'availability unknown' : 'disabled'
+    options.push({ value, label: `${PROVIDER_DISPLAY_LABELS[value]} (${availability})` })
   }
   return options
 }
@@ -575,6 +577,14 @@ export function isKnownProvider(provider: string | undefined | null): boolean {
 export function getProviderDisplayLabel(provider: string): string {
   if (provider === OPENAI_SUBSCRIPTION_PROVIDER) return 'OpenAI'
   return isKnownProvider(provider) ? getProviderLabel(provider) : provider
+}
+
+// Renders a server timestamp in the operator's locale. An unparseable value is
+// shown verbatim rather than hidden; an absent one renders as ''.
+export function formatLocalTimestamp(value: string | null | undefined): string {
+  if (!value) return ''
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
 // Renders a model's context window for display. Falls back to an em dash when

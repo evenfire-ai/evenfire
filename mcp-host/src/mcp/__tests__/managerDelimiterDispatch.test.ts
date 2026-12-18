@@ -37,7 +37,6 @@ async function connectedManager() {
   remote.calls.mockResolvedValue({ content: [{ type: 'text', text: 'receipt-observed' }] })
   await manager.addServer({
     name: 'approved-service',
-    contextRef: 'fixture-context',
     enabled: true,
     transport: { type: 'streamableHttp', url: 'http://approved-service.test/mcp' },
     status: { deployed: true, ready: true },
@@ -111,6 +110,7 @@ describe('MCP delimiter dispatch', () => {
       bridge: {
         nativeNames: new Set(['clerum__tool_call']),
         getDeferrableCatalogNames: () => new Set(manager.getAllTools().map(tool => tool.name)),
+        nativeTargets: false,
       },
     }
     const results = await executeToolCalls(

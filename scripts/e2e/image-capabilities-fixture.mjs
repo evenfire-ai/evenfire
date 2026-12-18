@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import {
   openOwnedFile,
+  readOwnedDescriptor,
   readOwnedFile,
   validateRunDirectory,
 } from './prepare-codex-approved-tools.mjs'
@@ -21,6 +22,125 @@ export const fixtureConfigKeys = [
   'MINIKUBE_PROFILE',
   'CONTROL_API_REAL_PG_CONTEXT',
 ]
+
+/**
+ * The Playwright journeys this runner can drive against the swapped Host. The
+ * lane is chosen by `IMAGE_CAPABILITIES_LANE` and only from this closed set, so
+ * an environment value can never name an arbitrary config path.
+ * `minimumExpected` is the floor `playwrightVerdict` requires. The save lane
+ * is three journeys; the older lanes stay at one.
+ */
+export const playwrightLanes = {
+  // `grep` selects the lane's fixture journey. The image spec also holds the
+  // real-provider smoke, which skips itself in fixture mode; selecting by title
+  // keeps it out of the run instead of reporting it as skipped.
+  image: {
+    config: 'desktop-app/test/e2e-playwright/playwright.image-capabilities.config.ts',
+    label: 'image-capabilities-playwright',
+    grep: 'image-capabilities fixture: ',
+    minimumExpected: 1,
+  },
+  'document-upload': {
+    config: 'desktop-app/test/e2e-playwright/playwright.document-upload.config.ts',
+    label: 'document-upload-playwright',
+    grep: 'document-upload fixture: ',
+    minimumExpected: 1,
+  },
+  'attachment-gfs-save': {
+    config: 'desktop-app/test/e2e-playwright/playwright.attachment-gfs-save.config.ts',
+    label: 'attachment-gfs-save-playwright',
+    grep: 'attachment-gfs-save fixture: ',
+    minimumExpected: 3,
+  },
+}
+
+export function playwrightLaneConfig(env) {
+  const lane = env.IMAGE_CAPABILITIES_LANE ?? 'image'
+  if (!Object.hasOwn(playwrightLanes, lane))
+    throw new Error(
+      `IMAGE_CAPABILITIES_LANE must be one of ${Object.keys(playwrightLanes).join(', ')} (received ${JSON.stringify(lane)})`
+    )
+  return { lane, ...playwrightLanes[lane] }
+}
+
+/**
+ * Only `run` drives Playwright, so only `run` resolves the lane. `restore`
+ * must reach the owned runtime even when the lane variable is stale or wrong.
+ */
+/**
+ * The primary checkout that may load local credentials and mutate a
+ * branch-owned profile. `evenfire` is the historical folder name;
+ * `evenfire-open-source` is the checkout name used on disk.
+ */
+export const canonicalCheckoutNames = new Set(['evenfire', 'evenfire-open-source'])
+
+export function assertCanonicalEvenfireCheckout(checkoutDir) {
+  if (!canonicalCheckoutNames.has(path.basename(checkoutDir)))
+    throw new Error('Canonical Evenfire checkout required')
+}
+
+export function selectFixtureAction(argument, env) {
+  const action = argument ?? 'run'
+  if (!['run', 'restore'].includes(action)) throw new Error('Expected run or restore')
+  if (action === 'restore') return { action }
+  return { action, ...playwrightLaneConfig(env) }
+}
+
+const isCount = value => Number.isSafeInteger(value) && value >= 0
+
+/**
+ * A zero exit from the Playwright CLI is not a verdict on its own: a run that
+ * collected nothing, skipped everything or retried into a pass also exits 0.
+ * PASS needs the JSON report of this lane's config, at least that lane's
+ * `minimumExpected` tests, and no unexpected, skipped or flaky outcome.
+ */
+export function playwrightVerdict(report, { lane, configFile }) {
+  const { grep, minimumExpected } = playwrightLaneConfig({ IMAGE_CAPABILITIES_LANE: lane })
+  const reported = report?.config?.configFile
+  if (typeof reported !== 'string' || fs.realpathSync(reported) !== fs.realpathSync(configFile))
+    throw new Error('Playwright report config mismatch')
+  const stats = report.stats ?? {}
+  if (!isCount(stats.expected) || stats.expected < 1)
+    throw new Error('Playwright ran no expected tests')
+  if (!isCount(minimumExpected) || minimumExpected < 1)
+    throw new Error(`Playwright lane ${lane} has no expected-test minimum`)
+  if (stats.expected < minimumExpected)
+    throw new Error(
+      `Playwright report is below the ${lane} minimum of ${minimumExpected} expected tests`
+    )
+  for (const outcome of ['unexpected', 'skipped', 'flaky'])
+    if (stats[outcome] !== 0)
+      throw new Error(`Playwright report is not clean: ${outcome}=${String(stats[outcome])}`)
+  if (!Array.isArray(report.errors) || report.errors.length)
+    throw new Error('Playwright report has global errors')
+  const titles = []
+  const collect = suites => {
+    if (!Array.isArray(suites)) throw new Error('Incomplete Playwright suites')
+    for (const suite of suites) {
+      for (const spec of suite.specs ?? []) titles.push(spec.title)
+      collect(suite.suites ?? [])
+    }
+  }
+  collect(report.suites)
+  // The counters alone cannot vouch for the run: a truncated or empty suite tree
+  // with the same counters must not pass as the lane's journeys.
+  if (titles.length !== stats.expected)
+    throw new Error(
+      `Playwright report lists ${titles.length} specs for ${stats.expected} expected tests`
+    )
+  if (titles.some(title => !title.startsWith(grep)))
+    throw new Error(`Playwright report has specs outside the ${lane} lane`)
+  return 'PASS'
+}
+
+/** The PASS line is printed from the persisted state, never from memory. */
+export function fixturePassLine(state, { lane, evidence }) {
+  if (!Object.hasOwn(state, 'lane') || state.lane !== lane)
+    throw new Error('Run state lane mismatch')
+  if (state.playwright !== 'PASS') throw new Error('Run state has no Playwright PASS')
+  if (state.restored !== true) throw new Error('Run state was not restored')
+  return `IMAGE_CAPABILITIES_E2E_PASS lane=${lane} evidence=${evidence}\n`
+}
 
 export function proveImages(manifest, observed, head, profile) {
   if (!/^[a-f0-9]{40}$/.test(head) || manifest.profile !== profile)
@@ -64,6 +184,25 @@ export function modelInputs(runId) {
       },
     },
   }))
+}
+
+// Restoring a row the fixture created means deleting it, and every delete
+// leaves a permanent catalog tombstone. For a real provider model that
+// tombstone would stop the catalog sync from ever enabling it, so only the
+// run-scoped model, which no catalog lists, may be created here.
+export function requireDiscoveredCatalogModels(models, catalog, runId) {
+  const runScoped = `image-fixture-unknown-${runId.slice(-12)}`
+  const missing = models.filter(
+    model =>
+      model.model !== runScoped &&
+      !catalog.some(row => row.provider === model.provider && row.model === model.model)
+  )
+  if (missing.length > 0)
+    throw new Error(
+      `Catalog has not discovered ${missing
+        .map(model => `${model.provider}/${model.model}`)
+        .join(', ')}; wait for a live catalog sync before running the fixture`
+    )
 }
 
 export function requireOwnedResource(resource, uid, runId) {
@@ -112,6 +251,20 @@ export function installSignalRestore(target, restore, write = text => process.st
   }
 }
 
+/**
+ * A control-api request on its own connection. The runner blocks its event loop
+ * in spawnSync for the whole Playwright run, and control-api closes idle
+ * keep-alive sockets after a few seconds, so a pooled socket is dead when
+ * restoration resumes and reusing it fails the restore with `fetch failed`
+ * (ECONNRESET). No idle socket is kept across a blocking call.
+ */
+export function controlApiFetch(url, init = {}) {
+  // Headers accepts a plain object, a Headers instance or tuples alike.
+  const headers = new Headers(init.headers)
+  headers.set('connection', 'close')
+  return fetch(url, { ...init, headers })
+}
+
 function command(binary, args, { input, timeout = 60_000, env = process.env } = {}) {
   const result = spawnSync(binary, args, {
     input,
@@ -157,6 +310,13 @@ async function main() {
   )
     throw new Error('Matching branch profile and context required')
   command('bash', ['scripts/minikube/require-t2-mutation-lock.sh'])
+  const {
+    action,
+    lane,
+    config: laneConfig,
+    label: laneLabel,
+    grep: laneGrep,
+  } = selectFixtureAction(process.argv[2], process.env)
   const head = command('git', ['rev-parse', 'HEAD']).trim()
   const branch = command('git', ['branch', '--show-current']).trim()
   if (command('git', ['status', '--porcelain']).trim()) throw new Error('Clean checkout required')
@@ -166,9 +326,8 @@ async function main() {
     '--git-common-dir',
   ]).trim()
   const canonical = fs.realpathSync(path.dirname(commonDir))
-  if (path.basename(canonical) !== 'evenfire')
-    throw new Error('Canonical Evenfire checkout required')
-  const branchMake = path.join(canonical, '.local-notes/minikube-profiles/branch.mk')
+  assertCanonicalEvenfireCheckout(canonical)
+  const branchMake = path.join(root, 'scripts/minikube-profiles/branch.mk')
   const info = command('make', ['-f', branchMake, 'branch-profile-info'])
   if (!info.includes(`profile: ${profile}\n`) || !info.includes(`repo: ${root}\n`))
     throw new Error('Branch helper identity mismatch')
@@ -178,6 +337,8 @@ async function main() {
     return `http://127.0.0.1:${port}`
   }
   command('make', ['-f', branchMake, 'branch-profile-health'])
+  if (action === 'run')
+    command('npm', ['--prefix', 'desktop-app', 'run', 'verify:electron', '--', '--check-only'])
   const api = `${urlFor('control-api')}/api/v1`
   const kc = (args, input) =>
     command(
@@ -222,8 +383,6 @@ async function main() {
     }
     throw new Error('HCC did not reconcile the expected Host image')
   }
-  const action = process.argv[2] ?? 'run'
-  if (!['run', 'restore'].includes(action)) throw new Error('Expected run or restore')
   const runRoot = path.join(canonical, '.local-notes/infra/runs')
   fs.mkdirSync(runRoot, { recursive: true })
   const runId = `image-capabilities-${randomBytes(6).toString('hex')}`
@@ -237,6 +396,7 @@ async function main() {
       ? JSON.parse(readOwnedFile(evidence, 'state.json'))
       : {
           runId,
+          lane,
           branch,
           profile,
           head,
@@ -292,7 +452,7 @@ async function main() {
   ]).trim()
   if (!authValue) throw new Error('Owned lane admin login is not configured')
   const ADMIN_PASSWORD = authValue
-  const auth = await fetch(`${api}/admin/auth/login`, {
+  const auth = await controlApiFetch(`${api}/admin/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -317,7 +477,7 @@ async function main() {
     }
   }
   const admin = async (method, route, body) => {
-    const response = await fetch(`${api}/admin/${route}`, {
+    const response = await controlApiFetch(`${api}/admin/${route}`, {
       method,
       headers: { Cookie: cookie, 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -568,6 +728,7 @@ async function main() {
     save()
     const models = modelInputs(state.runId)
     const catalog = (await admin('GET', 'llm-models')).rows
+    requireDiscoveredCatalogModels(models, catalog, state.runId)
     for (const model of models) {
       const prior = catalog.find(
         row => row.provider === model.provider && row.model === model.model
@@ -706,6 +867,9 @@ async function main() {
       E2E_HOST_REF: 'chatllm',
       E2E_DEV_LOGIN_EMAIL: 'admin@evenfire.local',
       E2E_DESKTOP_PASSWORD: ADMIN_PASSWORD,
+      // SQL fixtures read this name. The shell context is shared across sessions,
+      // so the owned profile has to win over anything `process.env` already set.
+      E2E_K8S_CONTEXT: profile,
       EXTERNAL_REST_API_BASE_URL: urlFor('external-rest-api'),
       RPC_PROXY_BASE_URL: urlFor('rpc-proxy'),
       QA_RECORDER_CONFIRM_CHAT: '1',
@@ -714,30 +878,53 @@ async function main() {
       QA_RECORDER_IMAGE_MODEL_UNKNOWN: models[2].model,
       QA_RECORDER_ROOT: evidence,
     }
-    command('npm', ['run', 'verify:electron', '--prefix', 'desktop-app'])
-    process.stdout.write(`Image capability fixture ready: ${state.runId}\n`)
-    const output = command(
-      'node',
-      [
-        'scripts/minikube/run-with-deadline.mjs',
-        '--timeout-seconds',
-        '900',
-        '--heartbeat-seconds',
-        '20',
-        '--kill-grace-seconds',
-        '5',
-        '--label',
-        'image-capabilities-playwright',
-        '--',
+    // Bounded pre-flight: never pay the Electron runtime download here.
+    command('npm', ['--prefix', 'desktop-app', 'run', 'verify:electron', '--', '--check-only'])
+    process.stdout.write(`Image capability fixture ready: ${state.runId} (lane ${lane})\n`)
+    // Playwright's JSON reporter writes this reserved inode with writeFile. Keep
+    // the descriptor until the verdict; a replacement path cannot supply proof.
+    const reportFile = openOwnedFile(evidence, 'playwright-report.json', {
+      create: true,
+      maxBytes: 16 * 1024 * 1024,
+    })
+    try {
+      const output = command(
         'node',
-        'desktop-app/node_modules/@playwright/test/cli.js',
-        'test',
-        '--config=desktop-app/test/e2e-playwright/playwright.image-capabilities.config.ts',
-      ],
-      { env: environment, timeout: 930_000 }
-    )
-    report(output)
-    state.playwright = 'PASS'
+        [
+          'scripts/minikube/run-with-deadline.mjs',
+          '--timeout-seconds',
+          '900',
+          '--heartbeat-seconds',
+          '20',
+          '--kill-grace-seconds',
+          '5',
+          '--label',
+          laneLabel,
+          '--',
+          'node',
+          'desktop-app/node_modules/@playwright/test/cli.js',
+          'test',
+          `--config=${laneConfig}`,
+          `--grep=${laneGrep}`,
+          // `list` keeps the configured console output; `json` is the verdict.
+          '--reporter=list,json',
+        ],
+        {
+          env: {
+            ...environment,
+            PLAYWRIGHT_JSON_OUTPUT_FILE: path.join(evidence, 'playwright-report.json'),
+          },
+          timeout: 930_000,
+        }
+      )
+      report(output)
+      state.playwright = playwrightVerdict(JSON.parse(readOwnedDescriptor(reportFile)), {
+        lane,
+        configFile: path.join(root, laneConfig),
+      })
+    } finally {
+      fs.closeSync(reportFile.fd)
+    }
     save()
   } catch (error) {
     failure = error
@@ -783,10 +970,26 @@ async function main() {
   }
   uninstallSignalRestore()
   if (failure) throw failure
-  process.stdout.write(`IMAGE_CAPABILITIES_E2E_PASS evidence=${evidence}\n`)
+  process.stdout.write(
+    fixturePassLine(JSON.parse(readOwnedFile(evidence, 'state.json')), { lane, evidence })
+  )
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+function invokedAsMain() {
+  if (!process.argv[1]) return false
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
+  } catch (error) {
+    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+if (invokedAsMain()) {
   main().catch(error => {
     process.stderr.write(`Image capability fixture stopped: ${error.message}\n`)
     process.exitCode = 1

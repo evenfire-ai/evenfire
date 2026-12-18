@@ -228,6 +228,58 @@ describe('gfs runtime gfsc client', () => {
     ])
   })
 
+  it('sends attachment bytes unchanged as contentBase64 on the create route', async () => {
+    const fetchFn = vi.fn(async (_input: string, _init?: RequestInit) =>
+      jsonResponse({ ok: true, data: {} })
+    )
+    const client = createGfscClient(
+      { get: key => (key === 'MCP_HOST_GFS_TOKEN' ? 'gfs-access' : undefined), fetch: fetchFn },
+      clientOptions
+    )
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff])
+    const contentBase64 = png.toString('base64')
+    await client.createFileFromBytes({
+      drive: 'main',
+      parentResourceId: 'parent/id',
+      name: 'logo.png',
+      contentBase64,
+    })
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+    expect(fetchFn.mock.calls[0]?.[0]).toBe(
+      'http://gfsc-writer.gfs.svc.cluster.local:8087/v1/resources/parent%2Fid/children?drive=main'
+    )
+    const init = fetchFn.mock.calls[0]?.[1]
+    expect(init?.method).toBe('POST')
+    const body = JSON.parse(String(init?.body))
+    expect(body).toEqual({ name: 'logo.png', kind: 'file', contentBase64 })
+    expect(body).not.toHaveProperty('content')
+    expect(Buffer.from(body.contentBase64, 'base64').equals(png)).toBe(true)
+  })
+
+  it('names the drive on the replace route and sends the bytes as contentBase64', async () => {
+    const fetchFn = vi.fn(async (_input: string, _init?: RequestInit) =>
+      jsonResponse({ ok: true, data: {} })
+    )
+    const client = createGfscClient(
+      { get: key => (key === 'MCP_HOST_GFS_TOKEN' ? 'gfs-access' : undefined), fetch: fetchFn },
+      clientOptions
+    )
+    const contentBase64 = Buffer.from([0x00, 0xff, 0x0a]).toString('base64')
+    await client.replaceFromBytes({
+      drive: 'team/a&b',
+      resourceId: 'file/id',
+      contentBase64,
+      ifMatch: 4,
+    })
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchFn.mock.calls[0]!
+    expect(url).toBe(
+      'http://gfsc-writer.gfs.svc.cluster.local:8087/v1/resources/file%2Fid/content?drive=team%2Fa%26b'
+    )
+    expect(init?.method).toBe('PUT')
+    expect(JSON.parse(String(init?.body))).toEqual({ contentBase64, ifMatch: 4 })
+  })
+
   it('fails loud when the mounted runtime token file is empty', async () => {
     const client = createGfscClient(
       {
@@ -514,7 +566,7 @@ describe('GFS binary content snapshots', () => {
 
   it('rejects an oversized snapshot before downloading it', async () => {
     const { client, fetchFn, budget } = contentHarness(Buffer.alloc(0), {
-      metadata: { bytes: VISUAL_INPUT_LIMITS.fileBytes + 1 },
+      metadata: { bytes: 16 * 1024 * 1024 + 1 },
     })
     await expect(client.read(READ_ARGS, { budget })).rejects.toMatchObject({
       code: 'limit_exceeded',
@@ -1089,10 +1141,26 @@ describe('gfsc client retry: cancellation, deadline, scope and jitter', () => {
           client.write({ drive: 'main', resourceId: 'rid', content: 'x', ifMatch: 1 }, call),
       ],
       [
+        'replaceFromBytes',
+        (client, call) =>
+          client.replaceFromBytes(
+            { drive: 'main', resourceId: 'rid', contentBase64: 'eA==', ifMatch: 1 },
+            call
+          ),
+      ],
+      [
         'createFile',
         (client, call) =>
           client.createFile(
             { drive: 'main', parentResourceId: 'pid', name: 'a.txt', content: 'x' },
+            call
+          ),
+      ],
+      [
+        'createFileFromBytes',
+        (client, call) =>
+          client.createFileFromBytes(
+            { drive: 'main', parentResourceId: 'pid', name: 'a.bin', contentBase64: 'eA==' },
             call
           ),
       ],

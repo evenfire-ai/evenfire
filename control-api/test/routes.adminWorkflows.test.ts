@@ -87,6 +87,12 @@ vi.mock('../src/config.js', () => ({
     hostsNamespace: 'mcp-host',
     mcpServersNamespace: 'mcp-server',
     sandboxNamespace: 'sandbox-recipes',
+    // The real limiter requires the administrative budget fields as well.
+    adminWorkflowReadPerMin: 300,
+    adminWorkflowGrantReadPerMin: 300,
+    adminWorkflowGrantWritePerMin: 100,
+    adminWorkflowTriggerPerMin: 50,
+    adminOutputsReadPerMin: 150,
   },
 }))
 
@@ -704,6 +710,8 @@ describe('routes/admin/workflows', () => {
       txQuery
         .mockResolvedValueOnce({ rows: [], rowCount: null })
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+        // createApprovedRun locks the approval row before the run key.
+        .mockResolvedValueOnce({ rows: [{ id: row.approval_request_id }], rowCount: 1 })
         .mockResolvedValueOnce({ rows: [], rowCount: 1 })
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
         .mockResolvedValueOnce({
@@ -723,6 +731,11 @@ describe('routes/admin/workflows', () => {
               targetTeamAllowed: false,
             },
           ],
+          rowCount: 1,
+        })
+        // The consume locks the decider's grant rows (FOR SHARE) before it reads them.
+        .mockResolvedValueOnce({
+          rows: [{ recipe_namespace: RECIPE_NS, recipe_name: 'test-recipe' }],
           rowCount: 1,
         })
         .mockResolvedValueOnce({ rows: [{}], rowCount: 1 })
@@ -890,6 +903,8 @@ describe('routes/admin/workflows', () => {
       txQuery
         .mockResolvedValueOnce({ rows: [], rowCount: null })
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+        // createApprovedRun locks the approval row before the run key.
+        .mockResolvedValueOnce({ rows: [{ id: approvalRequestId }], rowCount: 1 })
         .mockResolvedValueOnce({ rows: [], rowCount: 1 })
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
         .mockResolvedValueOnce({
@@ -911,6 +926,8 @@ describe('routes/admin/workflows', () => {
           ],
           rowCount: 1,
         })
+        // The consume locks the decider's grant rows (FOR SHARE) before it checks the target.
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
         .mockResolvedValueOnce({ rows: [], rowCount: null })
       const release = vi.fn()
       mockPoolConnect.mockResolvedValueOnce({ query: txQuery, release })
@@ -1227,6 +1244,7 @@ describe('routes/admin/workflows', () => {
         run_id: 'existing-run-uuid',
         phase: 'Running',
         idempotency_key: 'race-winner-visible-key',
+        initiating_authority_binding_id: null,
       })
       mockRateLimiterAllowed()
       mockPoolQuery

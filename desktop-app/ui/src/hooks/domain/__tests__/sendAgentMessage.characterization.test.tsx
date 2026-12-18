@@ -10,6 +10,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
+import {
+  getComposerDraft,
+  resetComposerDraftStore,
+  setComposerDraft,
+} from '@lib/composerDraftStore'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -27,6 +32,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  resetComposerDraftStore()
   vi.restoreAllMocks()
   vi.useRealTimers()
   uninstallMockClerum()
@@ -49,8 +55,16 @@ describe('sendAgentMessage — synchronous (non-async) response', () => {
 
     // No async task → no progress subscription was ever opened.
     expect(clerum.rpc.subscribeTaskProgress).not.toHaveBeenCalled()
-    // user message + assistant reply persisted.
-    expect(clerum.chat.appendMessages).toHaveBeenCalledTimes(2)
+    // user message (upserted before the POST) + assistant reply (appended) are
+    // both in the store.
+    const chatId = result.current.activeChatId!
+    expect(
+      (await clerum.persistedMessages('agent-x', chatId)).map(m => [m.role, m.content])
+    ).toEqual([
+      ['user', 'quick question'],
+      ['assistant', 'direct answer'],
+    ])
+    expect(clerum.chat.appendMessages).toHaveBeenCalledTimes(1)
     const assistant = clerum.chat.appendMessages.mock.calls.at(-1)?.[2] as
       | Array<{ role?: string; content?: string; isError?: boolean }>
       | undefined
@@ -96,7 +110,7 @@ describe('sendAgentMessage — POST failure', () => {
     expect(result.current.failedAgentSend?.kind).toBe('network')
     // Late persist: the POST threw before the single post-taskId persist, so the
     // user's typed input is still written to the store (best-effort durability).
-    expect(clerum.chat.appendMessages).toHaveBeenCalledWith(
+    expect(clerum.chat.upsertMessages).toHaveBeenCalledWith(
       'agent-x',
       expect.any(String),
       expect.arrayContaining([
@@ -218,8 +232,129 @@ describe('sendAgentMessage — auto-title on send (B10)', () => {
       expect(clerum.chat.rename).toHaveBeenCalledWith(
         'agent-x',
         createdChatId,
-        'summarize the quarterly report'
+        'summarize the quarterly report',
+        1
       )
     )
+  })
+})
+
+describe('sendAgentMessage — new chat target', () => {
+  it('clears the saved-chat draft for a send from a persisted chat tab', async () => {
+    const savedChatId = 'persisted-chat-draft-send'
+    await clerum.chat.create('agent-x', savedChatId)
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'saved chat reply' })
+    const { result, draftOwnerId } = renderController({ navItem: 'chat' })
+    await settleMount()
+    await act(async () => {
+      result.current.setPendingChatSelection('agent-x', savedChatId)
+    })
+    expect(result.current.activeChatId).toBe(savedChatId)
+
+    expect(setComposerDraft(savedChatId, 'persisted chat text', 'agent-x')).toBe(true)
+    await act(async () => {
+      await result.current.handleSendAgentMessage('persisted chat text', draftOwnerId)
+    })
+
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+      threadId: savedChatId,
+      content: 'persisted chat text',
+    })
+    expect(getComposerDraft(savedChatId, 'agent-x')).toBe('')
+  })
+
+  it('keeps a retained raw send callback off the prior chat after New chat clears it', async () => {
+    const priorChatId = 'prior-chat'
+    await clerum.chat.create('agent-x', priorChatId)
+    await clerum.chat.upsertMessages('agent-x', priorChatId, [
+      {
+        id: 'prior-message',
+        role: 'user',
+        content: 'keep this in the previous chat',
+        timestamp: Date.now(),
+      },
+    ])
+
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'fresh reply' })
+    const { result, rerender, unmount, draftOwnerId } = renderController({ navItem: 'agents' })
+    await settleMount()
+    await act(async () => {
+      result.current.setPendingChatSelection('agent-x', priorChatId)
+    })
+    expect(result.current.activeChatId).toBe(priorChatId)
+
+    // Retain the raw hook callback before New chat commits. This is deliberately
+    // callback-hardening coverage; pendingChatSelection.characterization covers
+    // the production stable action after a superseded list load resolves.
+    const retainedRawSend = result.current.handleSendAgentMessage
+    clerum.chat.getIndex.mockClear()
+    clerum.chat.getIndex.mockReturnValue(new Promise(() => undefined))
+    await act(async () => {
+      result.current.setPendingChatSelection('agent-x', null, { suppressAutoSelect: true })
+      result.current.clearActiveChat()
+      rerender({ navItem: 'chat' })
+    })
+    await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalledTimes(1))
+    expect(result.current.activeChatId).toBeNull()
+    expect(result.current.chatMessages).toEqual([])
+
+    await act(async () => {
+      await retainedRawSend('start the next conversation', draftOwnerId)
+    })
+
+    const request = clerum.rpc.invokeHostMessage.mock.calls.at(-1)?.[1] as
+      | { threadId?: string }
+      | undefined
+    expect(request?.threadId).not.toBe(priorChatId)
+
+    const priorMessages = await clerum.persistedMessages('agent-x', priorChatId)
+    expect(priorMessages).toEqual([
+      expect.objectContaining({ id: 'prior-message', content: 'keep this in the previous chat' }),
+    ])
+    const newChatId = request?.threadId
+    expect(newChatId).toBeTruthy()
+    expect(await clerum.persistedMessages('agent-x', newChatId!)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: 'user', content: 'start the next conversation' }),
+      ])
+    )
+    unmount()
+  })
+})
+
+// R1-M11: the fake store must merge a second write of the same turn the way
+// `ChatStore.upsertMessages` does. The send path persists the user turn before
+// the POST and again with its task_id once the Host accepts it; a fake that
+// drops the second write hides a lost task_id.
+describe('sendAgentMessage — outgoing user turn persistence', () => {
+  it('keeps the task_id the acknowledgement adds to the persisted user turn', async () => {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-77' })
+    const { result } = renderController()
+    await settleMount()
+
+    await act(async () => {
+      await result.current.handleSendAgentMessage('hello')
+    })
+
+    // Witness: the same turn was written twice, the second time with its task.
+    await waitFor(() => expect(clerum.chat.upsertMessages).toHaveBeenCalledTimes(2))
+    const [agentRef, chatId, firstWrite] = clerum.chat.upsertMessages.mock.calls[0] as [
+      string,
+      string,
+      Array<{ id: string }>,
+    ]
+    const turnId = firstWrite[0]?.id
+    expect(clerum.chat.upsertMessages.mock.calls[1]?.[2]?.[0]).toMatchObject({
+      id: turnId,
+      task_id: 'task-77',
+    })
+
+    const persistedUserTurns = (await clerum.persistedMessages(agentRef, chatId)).filter(
+      message => message.role === 'user'
+    )
+    expect(persistedUserTurns).toEqual([
+      expect.objectContaining({ id: turnId, content: 'hello', task_id: 'task-77' }),
+    ])
   })
 })

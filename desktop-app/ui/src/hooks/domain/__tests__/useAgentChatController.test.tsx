@@ -12,12 +12,40 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
-import { act, waitFor } from '@testing-library/react'
+import { act, cleanup, waitFor as rtlWaitFor } from '@testing-library/react'
+import { classifyBytes } from '@clerum/gfs-interaction-policy'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { base64Length, composerNonImageShareBytes } from '@lib/composerFileAdmission'
+import { buildComposerFileReferences } from '@lib/composerFileReferences'
+import { buildComposerRequestContent } from '@lib/composerReferencesPrompt'
+import {
+  type HostApprovalModeTransport,
+  type SessionApprovalSnapshot,
+  readHostApprovalMode,
+  resetHostApprovalModeStore,
+  selectHostApprovalMode,
+} from '@lib/hostApprovalModeStore'
+import {
+  getHostModelSelectionSnapshot,
+  loadHostModels,
+  resetHostModelSelectionStore,
+} from '@lib/hostModelSelectionStore'
+import type { HostModelsResult } from '../../../../../src/types'
+import type {
+  ComposerGlobalFileReference,
+  ComposerImageAttachment,
+  ReadyComposerFileAttachment,
+} from '../../../uiTypes'
+import {
+  fileView,
+  suggestedCandidate,
+} from '../../__tests__/__fixtures__/tabReferenceSuggestionFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 let clerum: MockClerum
 let uuidCounter = 0
+const ASYNC_WAIT_TIMEOUT_MS = 5_000
 
 // React 18/19 needs this flag for act() to flush effects in the test env.
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -32,14 +60,21 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  cleanup()
   vi.restoreAllMocks()
   vi.useRealTimers()
   uninstallMockClerum()
+  expect(document.body.childElementCount).toBe(0)
 })
 
 /** Wait until the controller's mount effect (loadChatList) has settled. */
 async function settleMount() {
   await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
+}
+
+/** Real ChatStore-backed effects can exceed Testing Library's 1s default on CI runners. */
+function waitFor<T>(callback: () => T | Promise<T>, options?: Parameters<typeof rtlWaitFor>[1]) {
+  return rtlWaitFor(callback, { timeout: ASYNC_WAIT_TIMEOUT_MS, ...options })
 }
 
 function deferred<T>() {
@@ -50,6 +85,39 @@ function deferred<T>() {
     reject = rejectPromise
   })
   return { promise, resolve, reject }
+}
+
+// A send writes the user turn to the real ChatStore (disk I/O) before it wires
+// the progress subscription. On a loaded CI runner that write can take longer
+// than the 1000 ms waitFor default (#958), so the wiring waits get this bound.
+const WIRING_TIMEOUT_MS = 10_000
+// Captured at module load, before any test installs fake timers.
+const realSetTimeout = globalThis.setTimeout
+
+async function waitForProgressHandler(taskId: string) {
+  await waitFor(() => expect(clerum.hasProgressHandler(taskId)).toBe(true), {
+    timeout: WIRING_TIMEOUT_MS,
+  })
+}
+
+/**
+ * Fake-timer variant. `vi.waitFor` advances the fake clock by its interval on
+ * every check, which would move it toward the watchdog and connection timeouts
+ * the test advances to explicitly. This polls in real time and only runs the
+ * timers that are already due, so the fake clock does not move.
+ */
+async function waitForProgressHandlerUnderFakeTimers(taskId: string) {
+  const intervalMs = 50
+  for (let waitedMs = 0; waitedMs < WIRING_TIMEOUT_MS; waitedMs += intervalMs) {
+    await vi.advanceTimersByTimeAsync(0)
+    if (clerum.hasProgressHandler(taskId)) return
+    await new Promise(resolve => realSetTimeout(resolve, intervalMs))
+  }
+  expect(clerum.hasProgressHandler(taskId)).toBe(true)
+}
+
+function waitForWithFakeTimers<T>(assertion: () => T | Promise<T>) {
+  return vi.waitFor(assertion, { timeout: WIRING_TIMEOUT_MS })
 }
 
 describe('useAgentChatController — characterization (D.0)', () => {
@@ -93,6 +161,170 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(result.current.activeChatId).toBe('chat-1')
     })
 
+    it('paints the approval label from the opened session', async () => {
+      resetHostApprovalModeStore()
+      clerum.chat.loadMessages.mockResolvedValue([])
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-1',
+        state: 'idle',
+        turns: [],
+        approvalMode: 'allow_all',
+        modeCeiling: 'allow_all',
+        channelCap: 'allow_all',
+        effectiveApprovalMode: 'allow_all',
+        shellClassifierAvailable: true,
+      })
+      const { result } = renderController()
+      await settleMount()
+
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-1')
+      })
+
+      expect(readHostApprovalMode('agent-x', 'chat-1').effectiveMode).toBe('allow_all')
+      expect(readHostApprovalMode('agent-x', 'chat-1').label).toBe('Allow all')
+      resetHostApprovalModeStore()
+    })
+
+    it('R6-MJ2 a live-task reconcile read from before a mode write does not repaint the old mode', async () => {
+      resetHostApprovalModeStore()
+      const autoFields = {
+        approvalMode: 'auto',
+        modeCeiling: 'allow_all',
+        channelCap: 'allow_all',
+        effectiveApprovalMode: 'auto',
+        shellClassifierAvailable: true,
+      } as const
+      clerum.chat.loadMessages.mockResolvedValue([])
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-1',
+        state: 'idle',
+        turns: [],
+        ...autoFields,
+      })
+      const { result } = renderController()
+      await settleMount()
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-1')
+      })
+      expect(readHostApprovalMode('agent-x', 'chat-1').label).toBe('Auto-approve')
+
+      // The reconcile read starts before the write and answers after it.
+      const staleRead = deferred<unknown>()
+      const readsBefore = clerum.rpc.loadSessionMessages.mock.calls.length
+      clerum.rpc.loadSessionMessages.mockImplementationOnce(() => staleRead.promise)
+      const reconcile = result.current.reconcileChat(makeTaskKey('agent-x', 'chat-1'), {
+        reason: 'approval_decided',
+      })
+      await waitFor(() =>
+        expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBe(readsBefore + 1)
+      )
+      const transport: HostApprovalModeTransport = {
+        setApprovalMode: vi.fn(async () => ({
+          ...autoFields,
+          approvalMode: 'allow_all' as const,
+          effectiveApprovalMode: 'allow_all' as const,
+        })),
+        readSessionApproval: vi.fn(async () => ({ ...autoFields })),
+      }
+      await act(async () => {
+        await selectHostApprovalMode(transport, 'agent-x', 'chat-1', 'allow_all')
+      })
+      expect(readHostApprovalMode('agent-x', 'chat-1').label).toBe('Allow all')
+
+      const subscribesBefore = clerum.rpc.subscribeTaskProgress.mock.calls.length
+      await act(async () => {
+        staleRead.resolve({
+          agent: 'agent-x',
+          chatId: 'chat-1',
+          state: 'processing',
+          activeTaskId: 'task-live',
+          turns: [],
+          ...autoFields,
+        })
+        await reconcile
+      })
+      // Witness: the live-task branch ran and re-attached the stream.
+      expect(clerum.rpc.subscribeTaskProgress.mock.calls.length).toBeGreaterThan(subscribesBefore)
+      expect(clerum.rpc.subscribeTaskProgress.mock.calls.at(-1)?.[1]).toBe('task-live')
+      expect(readHostApprovalMode('agent-x', 'chat-1').label).toBe('Allow all')
+
+      // A read that starts after the write is applied by the same branch.
+      clerum.rpc.loadSessionMessages.mockResolvedValueOnce({
+        agent: 'agent-x',
+        chatId: 'chat-1',
+        state: 'processing',
+        activeTaskId: 'task-live',
+        turns: [],
+        ...autoFields,
+      })
+      await act(async () => {
+        await result.current.reconcileChat(makeTaskKey('agent-x', 'chat-1'), {
+          reason: 'approval_decided',
+        })
+      })
+      expect(readHostApprovalMode('agent-x', 'chat-1').label).toBe('Auto-approve')
+
+      await act(async () => {
+        clerum.emitTaskProgress('task-live', {
+          type: 'terminal',
+          data: { taskId: 'task-live', status: 'cancelled', reason: 'cleanup' },
+        })
+      })
+      resetHostApprovalModeStore()
+    })
+
+    it('preserves cached history when the same chat is reopened during setLastActive', async () => {
+      await clerum.chat.create('agent-x', 'chat-a')
+      await clerum.chat.upsertMessages('agent-x', 'chat-a', [
+        { id: 'local-turn', role: 'user', content: 'saved locally', timestamp: 1 },
+      ])
+
+      const firstSetLastActive = deferred<void>()
+      const setLastActive = clerum.chat.setLastActive.getMockImplementation()
+      if (!setLastActive) throw new Error('Expected the setLastActive test mock implementation')
+      let holdFirstCall = true
+      clerum.chat.setLastActive.mockImplementation(async (agentRef, chatId) => {
+        if (agentRef === 'agent-x' && chatId === 'chat-a' && holdFirstCall) {
+          holdFirstCall = false
+          await firstSetLastActive.promise
+        }
+        await setLastActive(agentRef, chatId)
+      })
+      clerum.rpc.loadSessionMessages.mockRejectedValue(new Error('offline'))
+
+      const { result } = renderController()
+      await settleMount()
+      await waitFor(() => expect(result.current.chatListLoading).toBe(false))
+
+      let initialSelection!: Promise<void>
+      await act(async () => {
+        initialSelection = result.current.switchToChat('agent-x', 'chat-a')
+        await Promise.resolve()
+      })
+      await waitFor(() =>
+        expect(clerum.chat.setLastActive).toHaveBeenCalledWith('agent-x', 'chat-a')
+      )
+      expect(result.current.activeChatId).toBe('chat-a')
+      expect(result.current.chatMessagesLoading).toBe(true)
+
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-a')
+      })
+
+      await act(async () => {
+        firstSetLastActive.resolve()
+        await initialSelection
+      })
+
+      expect(result.current.activeChatId).toBe('chat-a')
+      expect(result.current.chatMessages).toEqual([
+        expect.objectContaining({ id: 'local-turn', content: 'saved locally' }),
+      ])
+    })
+
     it('4.2 hydrates a server-only chat (created on another device) and persists via replace', async () => {
       clerum.chat.loadMessages.mockResolvedValue([]) // nothing cached locally
       clerum.rpc.loadSessionMessages.mockResolvedValue({
@@ -123,18 +355,93 @@ describe('useAgentChatController — characterization (D.0)', () => {
         undefined,
         { limit: 40 }
       )
-      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-2')
-      // Server is source of truth → replace, not append.
+      // The entry is born with the first user turn as its title (the
+      // catalog has none), so the lists read it from the index.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-2', {
+        title: 'remote question',
+        updatedAt: expect.any(String),
+      })
+      // Server is source of truth → replace, not append (nor upsert, which the
+      // real store keeps apart from append).
       expect(clerum.chat.replaceMessages).toHaveBeenCalled()
       expect(clerum.chat.appendMessages).not.toHaveBeenCalled()
+      expect(clerum.chat.upsertMessages).not.toHaveBeenCalled()
       // spec 15 §2.2/A19: the first-turn auto-title is shown EPHEMERALLY in the
       // sidebar (observable output, T4) but is NOT persisted via rename — the
       // server title is authoritative and a persisted client-derived title would
       // linger as a stale case-D fallback.
       expect(clerum.chat.rename).not.toHaveBeenCalled()
-      expect(result.current.chatList.find(c => c.id === 'chat-2')?.title).toBe('remote question')
+      expect(
+        (await clerum.chat.getIndex('agent-x')).chats.find((c: { id: string }) => c.id === 'chat-2')
+          ?.title
+      ).toBe('remote question')
       expect(result.current.chatMessages).toHaveLength(2)
       expect(result.current.activeChatId).toBe('chat-2')
+    })
+
+    // The first-turn title is on disk; the hydration that created the
+    // entry reads the index again, and the list shows it from there.
+    it('4.2c shows the first-turn title of a hydrated chat in the list', async () => {
+      clerum.chat.loadMessages.mockResolvedValue([])
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-2',
+        state: 'idle',
+        turns: [
+          {
+            number: 1,
+            user_input: 'remote question',
+            response: 'remote answer',
+            started_at: '2026-05-28T10:00:00Z',
+            completed_at: '2026-05-28T10:00:05Z',
+          },
+        ],
+      })
+      const { result } = renderController()
+      await settleMount()
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-2')
+      })
+      await waitFor(() =>
+        expect(result.current.chatList.find(c => c.id === 'chat-2')?.title).toBe('remote question')
+      )
+    })
+
+    // The first-turn title only names an entry the hydration creates
+    // (it goes in through `createChat`, which ignores the options of an entry
+    // that already exists). An existing entry keeps its own title.
+    it('4.2b does not auto-title an entry that already existed before the hydration', async () => {
+      await clerum.chat.create('agent-x', 'chat-3', { updatedAt: '2026-05-28T10:00:05Z' })
+      clerum.chat.create.mockClear()
+      clerum.chat.loadMessages.mockResolvedValue([]) // nothing cached locally
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-3',
+        state: 'idle',
+        turns: [
+          {
+            number: 1,
+            user_input: 'remote question',
+            response: 'remote answer',
+            started_at: '2026-05-28T10:00:00Z',
+            completed_at: '2026-05-28T10:00:05Z',
+          },
+        ],
+      })
+      const { result } = renderController()
+      await settleMount()
+
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-3')
+      })
+
+      // Witness: the hydration ran over the existing entry, which kept its title.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-3', expect.any(Object))
+      expect(await clerum.chat.create.mock.results[0]!.value).toMatchObject({ title: 'New Chat' })
+      expect(result.current.chatMessages).toHaveLength(2)
+      expect(result.current.chatList.find(c => c.id === 'chat-3')?.title).not.toBe(
+        'remote question'
+      )
     })
 
     it('opens a remote chat at the bottom after its empty cache hydrates', async () => {
@@ -305,12 +612,11 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       let sendResolved = false
-      const sendPromise = act(async () => {
-        await result.current.handleSendAgentMessage('hola')
+      const sendPromise = result.current.handleSendAgentMessage('hola').then(() => {
         sendResolved = true
       })
 
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -322,11 +628,23 @@ describe('useAgentChatController — characterization (D.0)', () => {
           data: { taskId: 'task-abc', status: 'completed' },
         })
       })
-      await sendPromise
+      await act(async () => {
+        await sendPromise
+      })
 
       expect(sendResolved).toBe(true)
-      // user message + assistant reply
-      expect(clerum.chat.appendMessages).toHaveBeenCalledTimes(2)
+      // The user message is upserted before the POST and the assistant reply is
+      // appended after the terminal; the store holds both, in order.
+      const chatId = result.current.activeChatId!
+      await waitFor(async () =>
+        expect(
+          (await clerum.persistedMessages('agent-x', chatId)).map(m => [m.role, m.content])
+        ).toEqual([
+          ['user', 'hola'],
+          ['assistant', 'done!'],
+        ])
+      )
+      expect(clerum.chat.appendMessages).toHaveBeenCalledTimes(1)
       expect(clerum.rpc.getTaskResult).toHaveBeenCalledWith('agent-x', 'task-abc', ['agent-x'])
       expect(spies.pushToast).toHaveBeenCalledWith('Message sent to agent-x.', 'success')
     })
@@ -338,19 +656,22 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
       expect(result.current.activeChatId).toBeNull()
 
-      const sendPromise = act(async () => {
-        await result.current.handleSendAgentMessage('first message')
-      })
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      const sendPromise = result.current.handleSendAgentMessage('first message')
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'terminal',
           data: { taskId: 'task-abc', status: 'completed' },
         })
       })
-      await sendPromise
+      await act(async () => {
+        await sendPromise
+      })
 
-      expect(clerum.chat.create).toHaveBeenCalled()
+      // Started on this device: the entry is a local draft, not a server session.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', expect.any(String), {
+        origin: 'local',
+      })
       const createOrder = clerum.chat.create.mock.invocationCallOrder[0]!
       const invokeOrder = clerum.rpc.invokeHostMessage.mock.invocationCallOrder[0]!
       expect(createOrder).toBeLessThan(invokeOrder)
@@ -381,10 +702,8 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       // First send — leave it in flight (no terminal emitted yet).
-      const firstSend = act(async () => {
-        await result.current.handleSendAgentMessage('m1')
-      })
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      const firstSend = result.current.handleSendAgentMessage('m1')
+      await waitForProgressHandler('task-abc')
 
       // Second send while first is in flight — should be silently rejected.
       await act(async () => {
@@ -399,7 +718,371 @@ describe('useAgentChatController — characterization (D.0)', () => {
           data: { taskId: 'task-abc', status: 'completed' },
         })
       })
-      await firstSend
+      await act(async () => {
+        await firstSend
+      })
+    })
+
+    describe('R6-MJ1 approval mode during the first send', () => {
+      const approvalSnapshot = (
+        mode: SessionApprovalSnapshot['approvalMode']
+      ): SessionApprovalSnapshot => ({
+        approvalMode: mode,
+        modeCeiling: 'allow_all',
+        channelCap: 'allow_all',
+        effectiveApprovalMode: mode,
+        shellClassifierAvailable: true,
+      })
+      // No session row exists until the POST creates it, so a PATCH answers 404.
+      function approvalTransport() {
+        const setApprovalMode = vi.fn<HostApprovalModeTransport['setApprovalMode']>(async () => {
+          throw new Error('Set approval mode failed (404)')
+        })
+        const readSessionApproval = vi.fn<HostApprovalModeTransport['readSessionApproval']>(
+          async () => approvalSnapshot('manual')
+        )
+        return { setApprovalMode, readSessionApproval }
+      }
+      const sentThreadId = () =>
+        (clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as { threadId?: string } | undefined)
+          ?.threadId
+
+      beforeEach(() => resetHostApprovalModeStore())
+      afterEach(() => resetHostApprovalModeStore())
+
+      it('refuses a pick while the POST is in flight and accepts it after the ack', async () => {
+        const post = deferred<{ taskId: string }>()
+        clerum.rpc.invokeHostMessage.mockImplementationOnce(() => post.promise)
+        clerum.rpc.getTaskResult.mockResolvedValue({ response: 'ok' })
+        const transport = approvalTransport()
+        const { result } = renderController()
+        await settleMount()
+        await act(async () => {
+          await selectHostApprovalMode(transport, 'agent-x', null, 'allow_all')
+        })
+
+        const sendPromise = result.current.handleSendAgentMessage('first message')
+        await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1))
+        const chatId = sentThreadId()!
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+          approvalMode: 'allow_all',
+        })
+
+        let accepted: boolean | undefined
+        await act(async () => {
+          accepted = await selectHostApprovalMode(transport, 'agent-x', chatId, 'manual')
+        })
+        expect(accepted).toBe(false)
+        expect(transport.setApprovalMode).not.toHaveBeenCalled()
+        expect(readHostApprovalMode('agent-x', chatId).label).toBe('Allow all')
+        expect(readHostApprovalMode('agent-x', chatId).firstSendInFlight).toBe(true)
+
+        await act(async () => {
+          post.resolve({ taskId: 'task-abc' })
+        })
+        await waitForProgressHandler('task-abc')
+        expect(readHostApprovalMode('agent-x', chatId).firstSendInFlight).toBe(false)
+
+        // The row exists after the ack: the same pick now reaches the Host.
+        transport.setApprovalMode.mockResolvedValueOnce(approvalSnapshot('manual'))
+        await act(async () => {
+          accepted = await selectHostApprovalMode(transport, 'agent-x', chatId, 'manual')
+        })
+        expect(accepted).toBe(true)
+        expect(transport.setApprovalMode).toHaveBeenCalledWith('agent-x', chatId, 'manual')
+        expect(readHostApprovalMode('agent-x', chatId).label).toBeNull()
+
+        await act(async () => {
+          clerum.emitTaskProgress('task-abc', {
+            type: 'terminal',
+            data: { taskId: 'task-abc', status: 'completed' },
+          })
+        })
+        await act(async () => {
+          await sendPromise
+        })
+      })
+
+      it('unlocks the picker when the POST throws', async () => {
+        const post = deferred<{ taskId: string }>()
+        clerum.rpc.invokeHostMessage.mockImplementationOnce(() => post.promise)
+        const transport = approvalTransport()
+        const { result } = renderController()
+        await settleMount()
+        await act(async () => {
+          await selectHostApprovalMode(transport, 'agent-x', null, 'auto')
+        })
+
+        const sendPromise = result.current.handleSendAgentMessage('first message')
+        await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1))
+        const chatId = sentThreadId()!
+        expect(readHostApprovalMode('agent-x', chatId).firstSendInFlight).toBe(true)
+
+        await act(async () => {
+          post.reject(new Error('fetch failed'))
+          await sendPromise
+        })
+        expect(readHostApprovalMode('agent-x', chatId).firstSendInFlight).toBe(false)
+
+        // No row was created, so the pick is held for the retry.
+        let accepted: boolean | undefined
+        await act(async () => {
+          accepted = await selectHostApprovalMode(transport, 'agent-x', chatId, 'manual')
+        })
+        expect(accepted).toBe(true)
+        expect(transport.setApprovalMode).toHaveBeenCalledWith('agent-x', chatId, 'manual')
+        expect(readHostApprovalMode('agent-x', chatId).firstSendMode).toBeNull()
+      })
+
+      it('reads the new session after the first send’s ack, so the label shows the mode the Host runs', async () => {
+        clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId: 'task-abc' })
+        clerum.rpc.getTaskResult.mockResolvedValue({ response: 'ok' })
+        // The Host stores the pick and runs it capped by its manual ceiling.
+        clerum.rpc.loadSessionMessages.mockImplementation(
+          async (_hostRef: string, agent: string, chatId: string) => ({
+            agent,
+            chatId,
+            state: 'idle',
+            turns: [],
+            approvalMode: 'allow_all',
+            modeCeiling: 'manual',
+            channelCap: 'allow_all',
+            effectiveApprovalMode: 'manual',
+            shellClassifierAvailable: true,
+          })
+        )
+        const transport = approvalTransport()
+        const { result } = renderController()
+        await settleMount()
+        await act(async () => {
+          await selectHostApprovalMode(transport, 'agent-x', null, 'allow_all')
+        })
+
+        const sendPromise = result.current.handleSendAgentMessage('first message')
+        await waitForProgressHandler('task-abc')
+        const chatId = sentThreadId()!
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+          approvalMode: 'allow_all',
+        })
+
+        await waitFor(() =>
+          expect(readHostApprovalMode('agent-x', chatId).effectiveMode).toBe('manual')
+        )
+        expect(clerum.rpc.loadSessionMessages).toHaveBeenCalledWith(
+          'agent-x',
+          'agent-x',
+          chatId,
+          undefined,
+          { limit: 1 }
+        )
+        expect(readHostApprovalMode('agent-x', chatId).label).toBeNull()
+        expect(readHostApprovalMode('agent-x', chatId).storedMode).toBe('allow_all')
+        expect(readHostApprovalMode('agent-x', chatId).modeLimit).toBe('manual')
+
+        await act(async () => {
+          clerum.emitTaskProgress('task-abc', {
+            type: 'terminal',
+            data: { taskId: 'task-abc', status: 'completed' },
+          })
+        })
+        await act(async () => {
+          await sendPromise
+        })
+      })
+
+      describe('the read after the first send’s ack (R36)', () => {
+        /** The Host's answer for the new chat: it stores and runs the held Allow all. */
+        const heldAllowAllSession = (agent: string, chatId: string) => ({
+          agent,
+          chatId,
+          state: 'idle',
+          turns: [],
+          approvalMode: 'allow_all',
+          modeCeiling: 'allow_all',
+          channelCap: 'allow_all',
+          effectiveApprovalMode: 'allow_all',
+          shellClassifierAvailable: true,
+        })
+
+        /**
+         * Holds the one-turn read of the chat the first send creates; every
+         * other read answers with no approval fields.
+         */
+        function holdReadAfterAck() {
+          const read = deferred<ReturnType<typeof heldAllowAllSession>>()
+          let held = false
+          clerum.rpc.loadSessionMessages.mockImplementation(
+            async (
+              _hostRef: string,
+              _agent: string,
+              chatId: string,
+              _hostRefs?: unknown,
+              query?: { limit?: number }
+            ) => {
+              if (!held && chatId === sentThreadId() && query?.limit === 1) {
+                held = true
+                return read.promise
+              }
+              return { agent: '', chatId: '', turns: [] }
+            }
+          )
+          return read
+        }
+
+        async function sendHeldAllowAll(taskId: string) {
+          clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId })
+          clerum.rpc.getTaskResult.mockResolvedValue({ response: 'ok' })
+          const read = holdReadAfterAck()
+          const transport = approvalTransport()
+          const controller = renderController()
+          await settleMount()
+          await act(async () => {
+            await selectHostApprovalMode(transport, 'agent-x', null, 'allow_all')
+          })
+          const sendPromise = controller.result.current.handleSendAgentMessage('first message')
+          await waitForProgressHandler(taskId)
+          const chatId = sentThreadId()!
+          await waitFor(() =>
+            expect(clerum.rpc.loadSessionMessages).toHaveBeenCalledWith(
+              'agent-x',
+              'agent-x',
+              chatId,
+              undefined,
+              { limit: 1 }
+            )
+          )
+          const finishSend = async () => {
+            await act(async () => {
+              clerum.emitTaskProgress(taskId, {
+                type: 'terminal',
+                data: { taskId, status: 'completed' },
+              })
+            })
+            await act(async () => {
+              await sendPromise
+            })
+          }
+          return { controller, transport, read, chatId, finishSend }
+        }
+
+        it('keeps a pick that lands while the read is in flight', async () => {
+          const { transport, read, chatId, finishSend } = await sendHeldAllowAll('task-pick')
+          expect(readHostApprovalMode('agent-x', chatId).label).toBe('Allow all')
+
+          // The pick starts after the read left and is answered before it.
+          transport.setApprovalMode.mockResolvedValueOnce(approvalSnapshot('manual'))
+          let accepted: boolean | undefined
+          await act(async () => {
+            accepted = await selectHostApprovalMode(transport, 'agent-x', chatId, 'manual')
+          })
+          expect(accepted).toBe(true)
+          expect(readHostApprovalMode('agent-x', chatId).label).toBeNull()
+
+          // The Host answered the read before the PATCH landed.
+          await act(async () => {
+            read.resolve(heldAllowAllSession('agent-x', chatId))
+            await new Promise(resolve => setTimeout(resolve, 0))
+          })
+
+          expect(readHostApprovalMode('agent-x', chatId).storedMode).toBe('manual')
+          expect(readHostApprovalMode('agent-x', chatId).label).toBeNull()
+          await finishSend()
+        })
+
+        it('drops the read when the auth scope changes while it is in flight', async () => {
+          const { controller, read, chatId, finishSend } = await sendHeldAllowAll('task-scope')
+          await finishSend()
+          expect(readHostApprovalMode('agent-x', chatId).label).toBe('Allow all')
+
+          // Another team: the store starts over and the same ids name its chat.
+          controller.rerender({ currentTeamId: 'team-after', chatAuthorityTeamId: 'team-after' })
+          await waitFor(() => expect(readHostApprovalMode('agent-x', chatId).label).toBeNull())
+
+          await act(async () => {
+            read.resolve(heldAllowAllSession('agent-x', chatId))
+            await new Promise(resolve => setTimeout(resolve, 0))
+          })
+
+          const view = readHostApprovalMode('agent-x', chatId)
+          expect(view.storedMode).toBe('manual')
+          expect(view.label).toBeNull()
+          expect(view.modeLimit).toBeNull()
+        })
+      })
+
+      it('later messages carry no mode and do not lock the picker once the first send is acknowledged', async () => {
+        clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId: 'task-first' })
+        clerum.rpc.getTaskResult.mockResolvedValue({ status: 'completed', response: 'ok' })
+        // The read after the ack carries no approval fields here, so only the
+        // ack's confirmation can mark the chat's row as known.
+        clerum.rpc.loadSessionMessages.mockResolvedValue({ agent: '', chatId: '', turns: [] })
+        const transport = approvalTransport()
+        const { result } = renderController()
+        await settleMount()
+        await act(async () => {
+          await selectHostApprovalMode(transport, 'agent-x', null, 'allow_all')
+        })
+
+        const firstSend = result.current.handleSendAgentMessage('first message')
+        await waitForProgressHandler('task-first')
+        const chatId = sentThreadId()!
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+          approvalMode: 'allow_all',
+        })
+        await act(async () => {
+          clerum.emitTaskProgress('task-first', {
+            type: 'terminal',
+            data: { taskId: 'task-first', status: 'completed' },
+          })
+        })
+        await act(async () => {
+          await firstSend
+        })
+        expect(readHostApprovalMode('agent-x', chatId).firstSendMode).toBeNull()
+        expect(result.current.activeChatId).toBe(chatId)
+
+        const second = deferred<{ taskId: string }>()
+        clerum.rpc.invokeHostMessage.mockImplementationOnce(() => second.promise)
+        // The chat takes a new message once the first task's reply is in and
+        // the chat is idle again.
+        await waitFor(() =>
+          expect(result.current.chatMessages.map(message => message.role)).toEqual([
+            'user',
+            'assistant',
+          ])
+        )
+        await waitFor(() =>
+          expect(result.current.sessionStateByChatKey[makeTaskKey('agent-x', chatId)]?.state).toBe(
+            'idle'
+          )
+        )
+        const secondSend = result.current.handleSendAgentMessage('second message')
+        await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2))
+
+        const secondRequest = clerum.rpc.invokeHostMessage.mock.calls[1]?.[1] as Record<
+          string,
+          unknown
+        >
+        expect(secondRequest.threadId).toBe(chatId)
+        expect(secondRequest.content).toBe('second message')
+        expect(secondRequest).not.toHaveProperty('approvalMode')
+        // The picker stays usable while the second message is in flight.
+        expect(readHostApprovalMode('agent-x', chatId).firstSendInFlight).toBe(false)
+
+        await act(async () => {
+          second.resolve({ taskId: 'task-second' })
+        })
+        await waitForProgressHandler('task-second')
+        await act(async () => {
+          clerum.emitTaskProgress('task-second', {
+            type: 'terminal',
+            data: { taskId: 'task-second', status: 'completed' },
+          })
+        })
+        await act(async () => {
+          await secondSend
+        })
+      })
     })
 
     it('4.5 surfaces a failed terminal as an error assistant message', async () => {
@@ -407,10 +1090,8 @@ describe('useAgentChatController — characterization (D.0)', () => {
       const { result, spies } = renderController()
       await settleMount()
 
-      const sendPromise = act(async () => {
-        await result.current.handleSendAgentMessage('hola')
-      })
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      const sendPromise = result.current.handleSendAgentMessage('hola')
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'terminal',
@@ -421,9 +1102,14 @@ describe('useAgentChatController — characterization (D.0)', () => {
           },
         })
       })
-      await sendPromise
+      await act(async () => {
+        await sendPromise
+      })
 
-      expect(spies.pushToast).toHaveBeenCalledWith('Message to agent-x failed: LLM down', 'error')
+      // The failure toast follows the store write of the error reply.
+      await waitFor(() =>
+        expect(spies.pushToast).toHaveBeenCalledWith('Message to agent-x failed: LLM down', 'error')
+      )
       const appended = clerum.chat.appendMessages.mock.calls.at(-1)?.[2] as
         | Array<{ isError?: boolean; errorCode?: string }>
         | undefined
@@ -431,22 +1117,66 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(appended?.[0]?.errorCode).toBe('provider_error')
     })
 
+    it('does not toast or repaint a terminal error after its append crosses a team switch', async () => {
+      const pendingAppend = deferred<void>()
+      clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-old-team' })
+      clerum.chat.appendMessages.mockImplementation(
+        async (_agentRef: string, _chatId: string, messages: Array<{ role?: string }>) => {
+          if (messages[0]?.role === 'assistant') await pendingAppend.promise
+        }
+      )
+      const controller = renderController({ currentTeamId: 'team-before' })
+      await settleMount()
+      await act(async () => {
+        await controller.result.current.handleSendAgentMessage('question')
+      })
+      await waitForProgressHandler('task-old-team')
+
+      clerum.emitTaskProgress('task-old-team', {
+        type: 'terminal',
+        data: {
+          taskId: 'task-old-team',
+          status: 'failed',
+          error: { message: 'protected old-team failure', code: 'provider_error' },
+        },
+      })
+      await waitFor(() =>
+        expect(
+          clerum.chat.appendMessages.mock.calls.some(
+            call => (call[2] as Array<{ role?: string }>)[0]?.role === 'assistant'
+          )
+        ).toBe(true)
+      )
+      controller.rerender({ currentTeamId: 'team-after' })
+      const toastCount = controller.spies.pushToast.mock.calls.length
+      const notificationCount = controller.spies.pushNotification.mock.calls.length
+      const progressAfterSwitch = controller.result.current.progressByMessageId
+
+      await act(async () => {
+        pendingAppend.resolve()
+        await pendingAppend.promise
+      })
+      expect(controller.spies.pushToast.mock.calls.length).toBe(toastCount)
+      expect(controller.spies.pushNotification.mock.calls.length).toBe(notificationCount)
+      expect(controller.result.current.progressByMessageId).toEqual(progressAfterSwitch)
+    })
+
     it('4.6 marks the task cancelled without fetching a result', async () => {
       clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-abc' })
       const { result } = renderController()
       await settleMount()
 
-      const sendPromise = act(async () => {
-        await result.current.handleSendAgentMessage('hola')
-      })
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      const sendPromise = result.current.handleSendAgentMessage('hola')
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'terminal',
           data: { taskId: 'task-abc', status: 'cancelled', reason: 'user_cancelled' },
         })
       })
-      await sendPromise
+      await act(async () => {
+        await sendPromise
+      })
 
       expect(clerum.rpc.getTaskResult).not.toHaveBeenCalled()
       const progress = result.current.progressByAgentMessage['agent-x']
@@ -462,7 +1192,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       // Start the send bare (it stays in flight until terminal); read state
       // after the suspended event flushes, before resolving.
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -518,11 +1248,12 @@ describe('useAgentChatController — characterization (D.0)', () => {
         sendError = e
       })
 
-      // Flush the async send setup until the progress subscription is wired.
+      // Flush the async send setup until the progress subscription is wired. The
+      // send persists the user turn to the real ChatStore first, which is disk
+      // I/O that fake timers do not advance: poll for the subscription instead.
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(0)
+        await waitForProgressHandlerUnderFakeTimers('task-abc')
       })
-      expect(clerum.hasProgressHandler('task-abc')).toBe(true)
 
       await act(async () => {
         // Open the stream, then go silent and advance past the 30s watchdog.
@@ -537,7 +1268,12 @@ describe('useAgentChatController — characterization (D.0)', () => {
       })
       await sendPromise
 
-      expect(spies.pushToast).toHaveBeenCalledWith(expect.stringContaining('failed'), 'error')
+      // The failure toast follows the store write of the error reply.
+      await act(async () => {
+        await waitForWithFakeTimers(() =>
+          expect(spies.pushToast).toHaveBeenCalledWith(expect.stringContaining('failed'), 'error')
+        )
+      })
       expect(result.current.agentSending).toBe(false)
       expect(sendError).toBeNull() // controller catches internally, does not reject
     })
@@ -549,7 +1285,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -568,9 +1304,12 @@ describe('useAgentChatController — characterization (D.0)', () => {
         | undefined
       expect(appended?.[0]?.isError).toBe(true)
       expect(appended?.[0]?.content).toContain('Failed to retrieve task result')
-      expect(spies.pushToast).toHaveBeenCalledWith(
-        expect.stringContaining('Failed to retrieve result'),
-        'error'
+      // The failure toast follows the store write of the error reply.
+      await waitFor(() =>
+        expect(spies.pushToast).toHaveBeenCalledWith(
+          expect.stringContaining('Failed to retrieve result'),
+          'error'
+        )
       )
     })
 
@@ -586,10 +1325,11 @@ describe('useAgentChatController — characterization (D.0)', () => {
       })
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
+      // The user turn is persisted to the real ChatStore (disk I/O fake timers do
+      // not advance) before the subscription is wired: poll for it.
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(0)
+        await waitForProgressHandlerUnderFakeTimers('task-abc')
       })
-      expect(clerum.hasProgressHandler('task-abc')).toBe(true)
 
       await act(async () => {
         // Never emit 'open'. Advance past the 5s connection timeout.
@@ -597,9 +1337,15 @@ describe('useAgentChatController — characterization (D.0)', () => {
       })
       await sendPromise
 
-      const progress = result.current.progressByAgentMessage['agent-x']
-      const entry = progress && Object.values(progress)[0]
-      expect(entry?.status).toBe('error')
+      // The timeout's recovery reads the store (disk I/O) before it settles the
+      // entry as an error: poll for the settled state.
+      await act(async () => {
+        await waitForWithFakeTimers(() => {
+          const progress = result.current.progressByAgentMessage['agent-x']
+          const entry = progress && Object.values(progress)[0]
+          expect(entry?.status).toBe('error')
+        })
+      })
     })
 
     // ── stream-recovery spec: a lost stream reconciles instead of failing ──
@@ -617,7 +1363,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -664,7 +1410,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -708,7 +1454,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       const chatId = result.current.activeChatId!
       const key = makeTaskKey('agent-x', chatId)
       await act(async () => {
@@ -750,11 +1496,11 @@ describe('useAgentChatController — characterization (D.0)', () => {
       // A genuinely lost task has NO durable per-task result either (the Fix B
       // durable-result fallback must not recover it): make getTaskResult 404.
       clerum.rpc.getTaskResult.mockRejectedValue(new Error('404 not found'))
-      const { result, spies } = renderController()
+      const { result, spies, draftOwnerId } = renderController()
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -767,8 +1513,38 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await waitFor(() =>
         expect(spies.pushToast).toHaveBeenCalledWith(expect.stringContaining('failed'), 'error')
       )
-      expect(result.current.failedAgentSend).not.toBeNull()
+      expect(result.current.failedAgentSend).toMatchObject({
+        agentRef: 'agent-x',
+        chatId: result.current.activeChatId,
+        workspaceTabId: draftOwnerId,
+        userMessageId: expect.any(String),
+      })
       await sendPromise
+
+      const staleRetry = result.current.handleRetryFailedAgentSend
+      clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId: 'task-retry' })
+      let retryPromise!: Promise<void>
+      await act(async () => {
+        retryPromise = result.current.handleRetryFailedAgentSend()
+        await Promise.resolve()
+      })
+      await waitForProgressHandler('task-retry')
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
+      expect(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]).toMatchObject({
+        content: 'hola',
+      })
+      await act(async () => {
+        clerum.emitTaskProgress('task-retry', {
+          type: 'terminal',
+          data: { taskId: 'task-retry', status: 'cancelled', reason: 'test cleanup' },
+        })
+      })
+      await retryPromise
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'another-chat')
+      })
+      await act(async () => staleRetry())
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
     })
 
     it('SR-5 does not flash a Progress stream error before the reconcile lands', async () => {
@@ -783,7 +1559,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -796,6 +1572,9 @@ describe('useAgentChatController — characterization (D.0)', () => {
         })
       })
 
+      // The reconcile reads the local store (IPC; here the real ChatStore's disk
+      // read) before it fetches the server turns, so wait for that fetch.
+      await waitFor(() => expect(clerum.rpc.loadSessionMessages).toHaveBeenCalled())
       // The live subscription has fired for the `failed` state, but the reconcile
       // is still pending → no message may be painted as an error (no flash).
       const midProgress = result.current.progressByAgentMessage['agent-x'] ?? {}
@@ -845,8 +1624,10 @@ describe('useAgentChatController — characterization (D.0)', () => {
       const { result, spies } = renderController()
       await settleMount()
 
-      const sendPromise = result.current.handleSendAgentMessage('q1').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await act(async () => {
+        await result.current.handleSendAgentMessage('q1')
+      })
+      await waitForProgressHandler('task-abc')
 
       // First stream loss → reconcile → rejoin (re-subscribes the SSE).
       await act(async () => {
@@ -889,11 +1670,24 @@ describe('useAgentChatController — characterization (D.0)', () => {
         })
       })
 
-      // The durable reply lands as a delta; no error/resend and no zombie block.
-      await waitFor(() => expect(clerum.chat.appendMessages).toHaveBeenCalled())
+      // The durable reply lands in the reconciled transcript the controller writes
+      // back with `replaceMessages`; no error/resend and no zombie block. (The old
+      // wait on `appendMessages` was met by the user turn the fake store forwarded
+      // there, never by the reply.)
+      await waitFor(() =>
+        expect(
+          clerum.chat.replaceMessages.mock.calls.some(call =>
+            (call[2] as Array<{ role?: string; content?: string }>).some(
+              message => message.role === 'assistant' && message.content === 'here is your report'
+            )
+          )
+        ).toBe(true)
+      )
+      expect(result.current.chatMessages).toContainEqual(
+        expect.objectContaining({ role: 'assistant', content: 'here is your report' })
+      )
       expect(spies.pushToast).not.toHaveBeenCalledWith(expect.stringContaining('failed'), 'error')
       expect(result.current.failedAgentSend).toBeNull()
-      await sendPromise
     })
 
     it('SR-7 renders the durable failed task result (budget deny) on stream loss with no session turn', async () => {
@@ -922,8 +1716,10 @@ describe('useAgentChatController — characterization (D.0)', () => {
       const { result, spies } = renderController()
       await settleMount()
 
-      const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await act(async () => {
+        await result.current.handleSendAgentMessage('hola')
+      })
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -937,10 +1733,9 @@ describe('useAgentChatController — characterization (D.0)', () => {
       })
 
       // The durable error is rendered as a failed assistant message. Wait for the
-      // ASSISTANT append specifically: `appendMessages` fires first for the user
-      // message, so a bare "was called" wait would race the recovery's append
-      // (which lands after the `getTaskResult` await) — read the last call only
-      // once its message is the error bubble.
+      // ASSISTANT append specifically: the recovery's append lands after the
+      // `getTaskResult` await — read the last call only once its message is the
+      // error bubble.
       await waitFor(() => {
         const last = clerum.chat.appendMessages.mock.calls.at(-1)?.[2]?.[0] as
           | { isError?: boolean }
@@ -953,9 +1748,12 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(appended?.[0]?.isError).toBe(true)
       expect(appended?.[0]?.errorCode).toBe('BUDGET_EXCEEDED')
       expect(appended?.[0]?.content).toContain('Token budget exceeded')
-      expect(spies.pushToast).toHaveBeenCalledWith(
-        'Message to agent-x failed: Token budget exceeded for this workspace.',
-        'error'
+      // The failure toast follows the store write of the error reply.
+      await waitFor(() =>
+        expect(spies.pushToast).toHaveBeenCalledWith(
+          'Message to agent-x failed: Token budget exceeded for this workspace.',
+          'error'
+        )
       )
       // #654 deliberately retains failed input, while preserving the real
       // budget error instead of presenting a misleading lost-connection error.
@@ -966,7 +1764,6 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(
         Object.values(result.current.sessionStateByChatKey).some(s => s.state === 'processing')
       ).toBe(false)
-      await sendPromise
     })
 
     it('SR-8 renders a durable success reply with no session turn on stream loss', async () => {
@@ -989,7 +1786,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitTaskProgress('task-abc', {
           type: 'open',
@@ -1002,8 +1799,8 @@ describe('useAgentChatController — characterization (D.0)', () => {
         })
       })
 
-      // Wait for the ASSISTANT append specifically (the user-message append fires
-      // first; the recovery's reply lands after the `getTaskResult` await).
+      // Wait for the ASSISTANT append specifically (the recovery's reply lands
+      // after the `getTaskResult` await).
       await waitFor(() => {
         const last = clerum.chat.appendMessages.mock.calls.at(-1)?.[2]?.[0] as
           | { role?: string }
@@ -1029,7 +1826,9 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
-      await waitFor(() => expect(clerum.hasActivityHandler('agent-x')).toBe(true))
+      await waitFor(() => expect(clerum.hasActivityHandler('agent-x')).toBe(true), {
+        timeout: WIRING_TIMEOUT_MS,
+      })
 
       // Read via the production-consumed selected-agent slice (`activityByMessageId`)
       // instead of the removed cross-agent `activityByAgentMessage` map (B18 dead
@@ -1047,7 +1846,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(currentEntry()?.status).toBe('streaming')
 
       // activity event is appended to the message's event list
-      await waitFor(() => expect(clerum.hasProgressHandler('task-abc')).toBe(true))
+      await waitForProgressHandler('task-abc')
       await act(async () => {
         clerum.emitActivity('agent-x', {
           type: 'activity',
@@ -1082,6 +1881,109 @@ describe('useAgentChatController — characterization (D.0)', () => {
       })
       await sendPromise
     })
+
+    it('ignores an old activity callback after the team stream is torn down', async () => {
+      const activityCallbacks: Array<(event: unknown) => void> = []
+      const unsubscribeCalls: number[] = []
+      let taskIndex = 0
+      clerum.rpc.subscribeHostActivity.mockImplementation(
+        async (_hostRef, _hostRefs, onEvent: (event: unknown) => void) => {
+          const subscriptionIndex = activityCallbacks.length
+          activityCallbacks.push(onEvent)
+          unsubscribeCalls.push(0)
+          return async () => {
+            const calls = unsubscribeCalls[subscriptionIndex]
+            if (calls === undefined) throw new Error('the activity subscription was not recorded')
+            unsubscribeCalls[subscriptionIndex] = calls + 1
+          }
+        }
+      )
+      clerum.rpc.invokeHostMessage.mockImplementation(async () => ({
+        taskId: `task-${++taskIndex}`,
+      }))
+
+      const controller = renderController({ currentTeamId: 'team-before' })
+      await settleMount()
+
+      let oldSend!: Promise<void>
+      act(() => {
+        oldSend = controller.result.current.handleSendAgentMessage('team A message')
+      })
+      await waitForProgressHandler('task-1')
+      await act(async () => oldSend)
+      expect(activityCallbacks).toHaveLength(1)
+
+      await act(async () => {
+        await controller.result.current.teardownTeamActivity()
+      })
+      expect(unsubscribeCalls[0]).toBe(1)
+
+      controller.rerender({ currentTeamId: 'team-after', chatAuthorityTeamId: 'team-after' })
+      let newSend!: Promise<void>
+      act(() => {
+        newSend = controller.result.current.handleSendAgentMessage('team B message')
+      })
+      await waitForProgressHandler('task-2')
+      await act(async () => newSend)
+      expect(activityCallbacks).toHaveLength(2)
+      expect(Object.values(controller.result.current.activityByMessageId ?? {})[0]?.status).toBe(
+        'streaming'
+      )
+
+      const staleActivityCallback = activityCallbacks[0]
+      if (!staleActivityCallback) throw new Error('the Team A activity callback was not retained')
+      await act(async () => {
+        staleActivityCallback({ type: 'error', message: 'stale Team A activity stream' })
+      })
+
+      const currentActivity = Object.values(controller.result.current.activityByMessageId ?? {})[0]
+      expect(currentActivity?.status).toBe('streaming')
+      expect(currentActivity?.errorMessage).toBeUndefined()
+
+      await act(async () => {
+        clerum.emitTaskProgress('task-2', {
+          type: 'terminal',
+          data: { taskId: 'task-2', status: 'completed' },
+        })
+      })
+    })
+
+    it('unsubscribes an activity subscription that resolves after session teardown', async () => {
+      const pendingSubscription = deferred<() => Promise<void>>()
+      let activityCallback: ((event: unknown) => void) | null = null
+      let unsubscribeCalls = 0
+      clerum.rpc.subscribeHostActivity.mockImplementation(
+        async (_hostRef, _hostRefs, onEvent: (event: unknown) => void) => {
+          activityCallback = onEvent
+          return pendingSubscription.promise
+        }
+      )
+
+      const controller = renderController()
+      await settleMount()
+
+      let sendPromise!: Promise<void>
+      act(() => {
+        sendPromise = controller.result.current.handleSendAgentMessage('pending session message')
+      })
+      await waitFor(() => expect(clerum.rpc.subscribeHostActivity).toHaveBeenCalledTimes(1))
+
+      await act(async () => {
+        await controller.result.current.stopAllActivityStreams()
+      })
+      controller.rerender({ isAuthenticated: false, currentTeamId: '', chatAuthorityTeamId: '' })
+
+      await act(async () => {
+        pendingSubscription.resolve(async () => {
+          unsubscribeCalls += 1
+        })
+        await sendPromise
+      })
+
+      expect(activityCallback).toEqual(expect.any(Function))
+      expect(unsubscribeCalls).toBe(1)
+      expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+    })
   })
 
   /**
@@ -1106,7 +2008,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       })
 
       expect(clerum.chat.getIndex).not.toHaveBeenCalled()
-      expect(clerum.rpc.listSessions).not.toHaveBeenCalled()
+      expect(clerum.catalog.listSessions).not.toHaveBeenCalled()
 
       rerender({ selectedAgent: null, loadMenuData: true })
 
@@ -1128,6 +2030,8 @@ describe('useAgentChatController — characterization (D.0)', () => {
           },
         ],
       })
+      // Until the first catalog head is published the local index is the list.
+      clerum.catalogServer.holdCalls(true)
       const { result } = renderController()
       await waitFor(() => expect(result.current.latestChatSessions.length).toBeGreaterThan(0))
       const entry = result.current.latestChatSessions.find(e => e.id === 'c1')
@@ -1356,7 +2260,9 @@ describe('useAgentChatController — characterization (D.0)', () => {
       act(() => {
         createPromise = result.current.handleCreateChat()
       })
-      await waitFor(() => expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'uuid-1'))
+      await waitFor(() =>
+        expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'uuid-1', { origin: 'local' })
+      )
 
       rerender({
         selectedAgent: 'agent-y',
@@ -1382,7 +2288,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(clerum.chat.setLastActive).not.toHaveBeenCalledWith('agent-x', 'uuid-1')
     })
 
-    it('renders local sessions without waiting for remote listSessions', async () => {
+    it('renders local sessions without waiting for the session catalog', async () => {
       clerum.chat.getIndex.mockResolvedValue({
         version: 1,
         lastActiveChatId: null,
@@ -1397,7 +2303,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
           },
         ],
       })
-      clerum.rpc.listSessions.mockImplementation(() => new Promise(() => undefined))
+      clerum.catalogServer.holdCalls(true)
 
       const { result } = renderController()
 
@@ -1427,261 +2333,37 @@ describe('useAgentChatController — characterization (D.0)', () => {
           },
         ],
       })
-      clerum.rpc.listSessions.mockResolvedValue({
-        items: [
-          {
-            agent: 'agent-x',
-            chatId: 'older-server',
-            turnCount: 1,
-            lastActivityAt: '2026-05-02T00:00:00Z',
-          },
-        ],
-      })
+      clerum.catalogServer.setRows([
+        dbRow('agent-x', 'older-server', Date.parse('2026-05-02T00:00:00Z')),
+      ])
 
       const { result } = renderController({ navItem: 'chat' })
 
       await waitFor(() => expect(result.current.activeChatId).toBe('newer-local'))
-      await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
+      await waitFor(() => expect(clerum.catalog.listSessions).toHaveBeenCalled())
+      await waitFor(() =>
+        expect(result.current.chatList.some(chat => chat.id === 'older-server')).toBe(true)
+      )
       expect(result.current.activeChatId).toBe('newer-local')
       expect(clerum.chat.setLastActive).not.toHaveBeenCalledWith('agent-x', 'older-server')
     })
 
-    it('auto-selects the newest server session from an unsorted catalog response', async () => {
+    it('auto-selects the newest catalog session', async () => {
       clerum.chat.getIndex.mockResolvedValue({
         version: 3,
         lastActiveChatId: null,
         onboardingDismissed: false,
         chats: [],
       })
-      clerum.rpc.listSessions.mockResolvedValue({
-        items: [
-          {
-            agent: 'agent-x',
-            chatId: 'older-server',
-            turnCount: 1,
-            lastActivityAt: '2026-05-01T00:00:00Z',
-          },
-          {
-            agent: 'agent-x',
-            chatId: 'newest-server',
-            turnCount: 1,
-            lastActivityAt: '2026-05-03T00:00:00Z',
-          },
-        ],
-      })
+      clerum.catalogServer.setRows([
+        dbRow('agent-x', 'older-server', Date.parse('2026-05-01T00:00:00Z')),
+        dbRow('agent-x', 'newest-server', Date.parse('2026-05-03T00:00:00Z')),
+      ])
 
       const { result } = renderController({ navItem: 'chat' })
 
       await waitFor(() => expect(result.current.activeChatId).toBe('newest-server'))
       expect(clerum.chat.setLastActive).not.toHaveBeenCalledWith('agent-x', 'older-server')
-    })
-
-    it('loads the next remote session page only when requested', async () => {
-      clerum.rpc.listSessions.mockImplementation(
-        async (_hostRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-          if (query?.cursor === 'cursor-2') {
-            return {
-              items: [
-                {
-                  agent: 'agent-x',
-                  chatId: 'remote-page-2',
-                  turnCount: 3,
-                  lastActivityAt: '2026-05-02T00:00:00Z',
-                },
-              ],
-            }
-          }
-          return {
-            items: [
-              {
-                agent: 'agent-x',
-                chatId: 'remote-page-1',
-                turnCount: 2,
-                lastActivityAt: '2026-05-03T00:00:00Z',
-              },
-            ],
-            nextCursor: 'cursor-2',
-          }
-        }
-      )
-
-      const { result } = renderController()
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-1')).toBe(true)
-      )
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(true)
-      expect(
-        clerum.rpc.listSessions.mock.calls.some(
-          call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-2'
-        )
-      ).toBe(false)
-
-      await act(async () => {
-        await result.current.loadMoreChatSessions()
-      })
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-2')).toBe(true)
-      )
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(false)
-      expect(
-        clerum.rpc.listSessions.mock.calls.some(
-          call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-2'
-        )
-      ).toBe(true)
-    })
-
-    it('keeps the remote session cursor after a transient load-more failure', async () => {
-      let cursorTwoCalls = 0
-      clerum.rpc.listSessions.mockImplementation(
-        async (_hostRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-          if (query?.cursor === 'cursor-2') {
-            cursorTwoCalls += 1
-            if (cursorTwoCalls === 1) throw new Error('fetch failed')
-            return {
-              items: [
-                {
-                  agent: 'agent-x',
-                  chatId: 'remote-page-2-after-retry',
-                  turnCount: 3,
-                  lastActivityAt: '2026-05-02T00:00:00Z',
-                },
-              ],
-            }
-          }
-          return {
-            items: [
-              {
-                agent: 'agent-x',
-                chatId: 'remote-page-1',
-                turnCount: 2,
-                lastActivityAt: '2026-05-03T00:00:00Z',
-              },
-            ],
-            nextCursor: 'cursor-2',
-          }
-        }
-      )
-
-      const { result } = renderController()
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-1')).toBe(true)
-      )
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(true)
-
-      await act(async () => {
-        await result.current.loadMoreChatSessions()
-      })
-
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(true)
-
-      await act(async () => {
-        await result.current.loadMoreChatSessions()
-      })
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-2-after-retry')).toBe(
-          true
-        )
-      )
-      expect(cursorTwoCalls).toBe(2)
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(false)
-    })
-
-    it('does not advance a session cursor from a stale load-more result', async () => {
-      let resolveStalePage:
-        | ((value: {
-            items: Array<{
-              agent: string
-              chatId: string
-              turnCount: number
-              lastActivityAt: string
-            }>
-            nextCursor?: string
-          }) => void)
-        | undefined
-      const stalePage = new Promise<{
-        items: Array<{
-          agent: string
-          chatId: string
-          turnCount: number
-          lastActivityAt: string
-        }>
-        nextCursor?: string
-      }>(resolve => {
-        resolveStalePage = resolve
-      })
-      let cursorTwoCalls = 0
-      clerum.rpc.listSessions.mockImplementation(
-        async (hostRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-          if (hostRef === 'agent-y') return { items: [] }
-          if (query?.cursor === 'cursor-2') {
-            cursorTwoCalls += 1
-            if (cursorTwoCalls === 1) return stalePage
-            return {
-              items: [
-                {
-                  agent: 'agent-x',
-                  chatId: 'remote-page-2-retry',
-                  turnCount: 3,
-                  lastActivityAt: '2026-05-02T00:00:00Z',
-                },
-              ],
-            }
-          }
-          return {
-            items: [
-              {
-                agent: 'agent-x',
-                chatId: 'remote-page-1',
-                turnCount: 2,
-                lastActivityAt: '2026-05-03T00:00:00Z',
-              },
-            ],
-            nextCursor: 'cursor-2',
-          }
-        }
-      )
-
-      const { result, rerender } = renderController({ agentNames: ['agent-x', 'agent-y'] })
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-1')).toBe(true)
-      )
-
-      let pendingLoad: Promise<void> | undefined
-      await act(async () => {
-        pendingLoad = result.current.loadMoreChatSessions()
-        await Promise.resolve()
-      })
-      rerender({ selectedAgent: 'agent-y', agentNames: ['agent-x', 'agent-y'] })
-      rerender({ selectedAgent: 'agent-x', agentNames: ['agent-x', 'agent-y'] })
-      await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalledWith('agent-x'))
-      expect(result.current.chatListMoreLoading).toBe(true)
-
-      resolveStalePage?.({
-        items: [
-          {
-            agent: 'agent-x',
-            chatId: 'stale-remote-page',
-            turnCount: 4,
-            lastActivityAt: '2026-05-04T00:00:00Z',
-          },
-        ],
-        nextCursor: 'cursor-3',
-      })
-      await act(async () => {
-        await pendingLoad
-      })
-
-      expect(cursorTwoCalls).toBe(1)
-      expect(
-        clerum.rpc.listSessions.mock.calls.some(
-          call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-3'
-        )
-      ).toBe(false)
-      expect(result.current.chatList.some(chat => chat.id === 'stale-remote-page')).toBe(false)
     })
 
     it('GAP-A persists the outgoing user message to the chat store on send', async () => {
@@ -1692,10 +2374,8 @@ describe('useAgentChatController — characterization (D.0)', () => {
       const { result } = renderController()
       await settleMount()
 
-      const sendPromise = act(async () => {
-        await result.current.handleSendAgentMessage('persist me')
-      })
-      await waitFor(() => expect(clerum.hasProgressHandler('task-ga')).toBe(true))
+      const sendPromise = result.current.handleSendAgentMessage('persist me')
+      await waitForProgressHandler('task-ga')
       await act(async () => {
         clerum.emitTaskProgress('task-ga', { type: 'open', taskId: 'task-ga', hostRef: 'agent-x' })
         clerum.emitTaskProgress('task-ga', {
@@ -1703,15 +2383,21 @@ describe('useAgentChatController — characterization (D.0)', () => {
           data: { taskId: 'task-ga', status: 'completed' },
         })
       })
-      await sendPromise
+      await act(async () => {
+        await sendPromise
+      })
 
       // The user message was persisted (a chat was auto-created and the typed
       // input written to it) — the input is durable across reload.
       expect(clerum.chat.create).toHaveBeenCalled()
-      expect(clerum.chat.appendMessages).toHaveBeenCalledWith(
+      expect(clerum.chat.upsertMessages).toHaveBeenCalledWith(
         'agent-x',
         expect.any(String),
         expect.arrayContaining([expect.objectContaining({ role: 'user', content: 'persist me' })])
+      )
+      const persisted = await clerum.persistedMessages('agent-x', result.current.activeChatId!)
+      expect(persisted).toContainEqual(
+        expect.objectContaining({ role: 'user', content: 'persist me', task_id: 'task-ga' })
       )
     })
   })
@@ -1736,10 +2422,8 @@ describe('interrupted generated-file contract', () => {
     })
     const { result } = renderController()
     await settleMount()
-    const send = act(async () => {
-      await result.current.handleSendAgentMessage('Create a report')
-    })
-    await waitFor(() => expect(clerum.hasProgressHandler('task-file')).toBe(true))
+    const send = result.current.handleSendAgentMessage('Create a report')
+    await waitForProgressHandler('task-file')
     await act(async () => {
       clerum.emitTaskProgress('task-file', {
         type: 'terminal',
@@ -1750,7 +2434,9 @@ describe('interrupted generated-file contract', () => {
         },
       })
     })
-    await send
+    await act(async () => {
+      await send
+    })
     const saved = clerum.chat.appendMessages.mock.calls.at(-1)?.[2]
     expect(saved).toEqual([
       expect.objectContaining({
@@ -1758,6 +2444,543 @@ describe('interrupted generated-file contract', () => {
         errorCode: 'TASK_ITERATION_LIMIT',
         attachments: [expect.objectContaining({ type: 'response_file', label: 'report.md' })],
       }),
+    ])
+  })
+})
+
+/**
+ * #678 — the send-time blockers for documents. Files enter through the public
+ * restore action (the path a retried send uses), which skips the picker's
+ * admission, so each blocker is reached exactly as the controller sees it at
+ * send time. Every refusal is paired, in the same test, with a twin one step
+ * inside the limit that reaches the Host once.
+ */
+describe('sendAgentMessage — per-message limits for documents (#678)', () => {
+  const MIB = 1024 * 1024
+  const TEXT_SHARE_BLOCKER =
+    'The message text and attachment details take more than 6.0 MiB once encoded. Shorten the message or remove an attachment.'
+  const FILE_QUOTA_BLOCKER =
+    'The attached files take more than 16.0 MiB once encoded. Remove a file.'
+  const REQUEST_BODY_BLOCKER =
+    'The attachments and text take more than 24.0 MiB once encoded. Remove an attachment or shorten the message.'
+  const COUNT_BLOCKER = 'A message can carry at most 20 attachments.'
+
+  const catalog: HostModelsResult = {
+    provider: 'zai',
+    hostDefault: 'glm-5.3-flash',
+    sessionModel: null,
+    degraded: false,
+    modelSelectionRevision: 0,
+    models: [{ name: 'glm-5.3-flash', imageInput: { state: 'supported', reason: 'supported' } }],
+  }
+  const modelTransport = {
+    getHostModels: vi.fn(async () => catalog),
+    setHostModel: vi.fn(),
+  }
+
+  afterEach(() => {
+    resetHostModelSelectionStore()
+  })
+
+  /** A read and hashed text document of `sizeBytes`, as `readComposerFile` returns it. */
+  function readyTextFile(
+    id: string,
+    filename: string,
+    sizeBytes: number
+  ): ReadyComposerFileAttachment {
+    return {
+      id,
+      type: 'file',
+      filename,
+      sizeBytes,
+      declaredMediaType: 'text/plain',
+      status: 'ready',
+      classification: classifyBytes({
+        // Built with this environment's Uint8Array, as readComposerFile does:
+        // TextEncoder and Buffer return one from another realm under jsdom.
+        bytes: new Uint8Array(Buffer.from('plain text')),
+        totalByteLength: sizeBytes,
+        declaredMediaType: 'text/plain',
+        filename,
+      }),
+      dataBase64: 'Y'.repeat(base64Length(sizeBytes)),
+      digestHex: 'ab'.repeat(32),
+    }
+  }
+
+  async function mountedWithFiles(files: ReadyComposerFileAttachment[]) {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'done' })
+    const rendered = renderController()
+    await settleMount()
+    act(() => rendered.result.current.handleRestoreComposerFiles(files))
+    return rendered
+  }
+
+  function sentAttachmentIds(): unknown[] {
+    const request = clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as {
+      attachments?: Array<{ id: unknown }>
+    }
+    expect(request).toBeDefined()
+    return (request.attachments ?? []).map(attachment => attachment.id)
+  }
+
+  function expectBlocked(rendered: ReturnType<typeof renderController>, blocker: string) {
+    expect(rendered.result.current.agentError).toBe(blocker)
+    expect(rendered.spies.pushToast).toHaveBeenCalledWith(blocker, 'error')
+    expect(clerum.chat.create).not.toHaveBeenCalled()
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+  }
+
+  it('refuses text that overflows the 6 MiB share beside an 11 MiB file, and sends one byte less', async () => {
+    const big = readyTextFile('file-big', 'big.txt', 11 * MIB)
+    const rendered = await mountedWithFiles([big])
+    // Envelope (4096) + the fields rpc-proxy adds (2048) + the text as a JSON
+    // string (+2 quotes) + the agent twice as a JSON string (2 × 9) + the file's
+    // JSON name and fixed fields; the file's base64 is credited to the file quota.
+    const fullShareText = 6 * MIB - 4096 - 2048 - 2 - 18 - JSON.stringify('big.txt').length - 640
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('x'.repeat(fullShareText + 1))
+    })
+    expectBlocked(rendered, TEXT_SHARE_BLOCKER)
+    expect(rendered.result.current.composerFileAttachments).toHaveLength(1)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('x'.repeat(fullShareText))
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    expect(sentAttachmentIds()).toEqual(['file-big'])
+  })
+
+  it('refuses files one byte past the 16 MiB quota, and sends the pair that fills it exactly', async () => {
+    const big = readyTextFile('file-big', 'big.txt', 11 * MIB)
+    const rendered = await mountedWithFiles([
+      big,
+      readyTextFile('file-over', 'tail.txt', 1_048_576),
+    ])
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('read both')
+    })
+    expectBlocked(rendered, FILE_QUOTA_BLOCKER)
+
+    act(() =>
+      rendered.result.current.handleRestoreComposerFiles([
+        big,
+        readyTextFile('file-fits', 'tail.txt', 1_048_575),
+      ])
+    )
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('read both')
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    expect(sentAttachmentIds()).toEqual(['file-big', 'file-fits'])
+  })
+
+  it('refuses images and files that together pass the 24 MiB body, and sends without one file', async () => {
+    const big = readyTextFile('file-big', 'big.txt', 11 * MIB)
+    const rendered = await mountedWithFiles([
+      big,
+      readyTextFile('file-tail', 'tail.txt', 1_048_575),
+    ])
+    await act(async () => {
+      await loadHostModels(modelTransport, 'agent-x', null)
+    })
+    const image: ComposerImageAttachment = {
+      id: 'image-8mib',
+      name: 'scan.png',
+      mimeType: 'image/png',
+      dataBase64: 'A'.repeat(8 * MIB),
+      sizeBytes: 6 * MIB,
+      previewDataUrl: 'data:image/png;base64,AAAA',
+    }
+    act(() => rendered.result.current.handleAddComposerImageAttachments([image]))
+    // Precondition: the files sit exactly on their quota and the text is short,
+    // so only the whole-body limit can refuse this send.
+    expect(base64Length(11 * MIB) + base64Length(1_048_575)).toBe(16 * MIB)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('describe')
+    })
+    expectBlocked(rendered, REQUEST_BODY_BLOCKER)
+
+    act(() => rendered.result.current.handleRestoreComposerFiles([big]))
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('describe')
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    expect(sentAttachmentIds()).toEqual(expect.arrayContaining(['file-big', 'image-8mib']))
+  })
+
+  it('refuses Codex images and text that pass the 24 MiB body without any file, and sends the text that fills it', async () => {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'done' })
+    const rendered = renderController()
+    await settleMount()
+    const codexCatalog: HostModelsResult = {
+      provider: 'codex-subscription',
+      hostDefault: 'gpt-5.5',
+      sessionModel: 'gpt-5.5',
+      degraded: false,
+      modelSelectionRevision: 0,
+      models: [{ name: 'gpt-5.5', imageInput: { state: 'supported', reason: 'supported' } }],
+    }
+    await act(async () => {
+      await loadHostModels(
+        { getHostModels: vi.fn(async () => codexCatalog), setHostModel: vi.fn() },
+        'agent-x',
+        null
+      )
+    })
+    // Four bytes under the 16 MiB decoded quota Codex admits, as canonical
+    // base64 without padding.
+    const decodedBytes = 16 * MIB - 4
+    const imageBase64Length = base64Length(decodedBytes)
+    expect(imageBase64Length % 4).toBe(0)
+    const image: ComposerImageAttachment = {
+      id: 'image-codex',
+      name: 'scan.png',
+      mimeType: 'image/png',
+      dataBase64: 'A'.repeat(imageBase64Length),
+      sizeBytes: decodedBytes,
+      previewDataUrl: 'data:image/png;base64,AAAA',
+    }
+    act(() => rendered.result.current.handleAddComposerImageAttachments([image]))
+    expect(rendered.result.current.composerFileAttachments).toHaveLength(0)
+    expect(rendered.result.current.composerImageAttachments).toHaveLength(1)
+    // Envelope (4096) + the fields rpc-proxy adds (2048) + the text as a JSON
+    // string (+2 quotes) + the agent twice as a JSON string (2 × 9) + the
+    // image's JSON name and fixed fields + the image's base64.
+    const fullBodyText =
+      24 * MIB - 4096 - 2048 - 2 - 18 - JSON.stringify('scan.png').length - 640 - imageBase64Length
+    // Precondition: the text share stays far inside its 6 MiB, so only the
+    // whole-body limit can refuse this send.
+    expect(fullBodyText + 1).toBeLessThan(3 * MIB)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('x'.repeat(fullBodyText + 1))
+    })
+    expectBlocked(rendered, REQUEST_BODY_BLOCKER)
+    expect(rendered.result.current.composerImageAttachments).toHaveLength(1)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('x'.repeat(fullBodyText))
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    expect(sentAttachmentIds()).toEqual(['image-codex'])
+    const request = clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as { content: string }
+    expect(request.content).toHaveLength(fullBodyText)
+  })
+
+  it('sends an image on a broker chat without a selection with the Host default as its model', async () => {
+    // The Host acks a send on the model the session already runs on with the
+    // unchanged revision: nothing was written.
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-1', modelSelectionRevision: 0 })
+    const rendered = renderController()
+    await settleMount()
+    const brokerCatalog: HostModelsResult = {
+      provider: 'codex-subscription',
+      hostDefault: 'gpt-5.5',
+      sessionModel: null,
+      degraded: false,
+      modelSelectionRevision: 0,
+      // The default is not the first row, so a seeded `models[0]` would show.
+      models: [
+        { name: 'gpt-5.3', imageInput: { state: 'supported', reason: 'supported' } },
+        { name: 'gpt-5.5', imageInput: { state: 'supported', reason: 'supported' } },
+      ],
+    }
+    const brokerTransport = {
+      getHostModels: vi.fn(async () => brokerCatalog),
+      setHostModel: vi.fn(),
+    }
+    await act(async () => {
+      await loadHostModels(brokerTransport, 'agent-x', null)
+    })
+    const image: ComposerImageAttachment = {
+      id: 'image-default',
+      name: 'scan.png',
+      mimeType: 'image/png',
+      dataBase64: 'AAAA',
+      sizeBytes: 3,
+      previewDataUrl: 'data:image/png;base64,AAAA',
+    }
+    act(() => rendered.result.current.handleAddComposerImageAttachments([image]))
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('describe')
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    const request = clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as {
+      model?: string
+      modelSelectionRevision?: number
+      threadId?: string
+    }
+    expect(request).toMatchObject({ model: 'gpt-5.5', modelSelectionRevision: 0 })
+    expect(sentAttachmentIds()).toEqual(['image-default'])
+
+    // The ack confirmed the default; the next settled read of the chat (still
+    // without an explicit selection) keeps naming it.
+    const chatId = request.threadId ?? null
+    expect(chatId).toBeTruthy()
+    expect(getHostModelSelectionSnapshot('agent-x', chatId).effectiveModel).toBe('gpt-5.5')
+    await act(async () => {
+      await loadHostModels(brokerTransport, 'agent-x', chatId, { force: true })
+    })
+    expect(getHostModelSelectionSnapshot('agent-x', chatId)).toMatchObject({
+      effectiveModel: 'gpt-5.5',
+      pending: false,
+      canAttachImages: true,
+    })
+
+    // The ack confirmed the default, not a selection: once the operator moves
+    // the Host default, the next settled read names the new one.
+    brokerTransport.getHostModels.mockResolvedValue({ ...brokerCatalog, hostDefault: 'gpt-5.3' })
+    await act(async () => {
+      await loadHostModels(brokerTransport, 'agent-x', chatId, { force: true })
+    })
+    expect(getHostModelSelectionSnapshot('agent-x', chatId)).toMatchObject({
+      effectiveModel: 'gpt-5.3',
+      pending: false,
+    })
+    // Sending with the default must not persist it as the chat's selection:
+    // no write reached the RPC bridge (the controller's write path), and none
+    // went through the transport handed to the reads above (the load path).
+    expect(clerum.rpc.setHostModel).not.toHaveBeenCalled()
+    expect(brokerTransport.setHostModel).not.toHaveBeenCalled()
+  })
+
+  it('sends text on a broker chat without a selection with no model, although the store resolves the Host default', async () => {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-1', modelSelectionRevision: 0 })
+    const rendered = renderController()
+    await settleMount()
+    const brokerCatalog: HostModelsResult = {
+      provider: 'codex-subscription',
+      hostDefault: 'gpt-5.5',
+      sessionModel: null,
+      degraded: false,
+      modelSelectionRevision: 0,
+      models: [
+        { name: 'gpt-5.3', imageInput: { state: 'supported', reason: 'supported' } },
+        { name: 'gpt-5.5', imageInput: { state: 'supported', reason: 'supported' } },
+      ],
+    }
+    await act(async () => {
+      await loadHostModels(
+        { getHostModels: vi.fn(async () => brokerCatalog), setHostModel: vi.fn() },
+        'agent-x',
+        null
+      )
+    })
+    // Positive witness: the store the send reads does name the Host default,
+    // so an absent `model` below is the text path omitting it, not an empty store.
+    expect(getHostModelSelectionSnapshot('agent-x', null).effectiveModel).toBe('gpt-5.5')
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('hello')
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    const request = clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as Record<string, unknown>
+    expect(request.content).toBe('hello')
+    // The Host resolves a text send's model itself; pinning the default here
+    // would freeze it on the session even after the operator moves it.
+    expect('model' in request).toBe(false)
+    expect('modelSelectionRevision' in request).toBe(false)
+  })
+
+  it('refuses a twenty-first attachment and sends twenty', async () => {
+    const files = Array.from({ length: 21 }, (_, index) =>
+      readyTextFile(`file-${index}`, `part-${index}.txt`, 10)
+    )
+    const rendered = await mountedWithFiles(files)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('read all')
+    })
+    expectBlocked(rendered, COUNT_BLOCKER)
+
+    act(() => rendered.result.current.handleRestoreComposerFiles(files.slice(0, 20)))
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('read all')
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    expect(sentAttachmentIds()).toHaveLength(20)
+  })
+
+  const utf8Bytes = (value: string) => new TextEncoder().encode(value).length
+
+  /** Four Global Files references whose names take three UTF-8 bytes per character. */
+  function wideNameReferences(): ComposerGlobalFileReference[] {
+    return Array.from({ length: 4 }, (_, index) => {
+      const resourceId = String(index).repeat(32)
+      return {
+        id: `global-file:main:${resourceId}`,
+        type: 'global_file' as const,
+        resourceId,
+        drive: 'main',
+        gfsUri: `gfs://main/${resourceId}`,
+        label: `${'文'.repeat(251)}.txt`,
+        version: 1,
+        bytes: 2048,
+      }
+    })
+  }
+
+  it('counts the serialized references and the agent in the 6 MiB share, and sends the draft that fills it', async () => {
+    const references = wideNameReferences()
+    const rendered = await mountedWithFiles([readyTextFile('file-doc', 'doc.txt', 1024)])
+    act(() => rendered.result.current.handleAddComposerReferenceAttachments(references))
+    const jsonBytes = (value: unknown) => utf8Bytes(JSON.stringify(value))
+    const contentBytes = (draft: string) =>
+      jsonBytes(buildComposerRequestContent(draft, references))
+    // Everything the share holds besides the draft, each part as the request
+    // body carries it: envelope, fields rpc-proxy adds, the text with its
+    // references section, the serialized references, the agent twice and the
+    // file details.
+    const referencesBytes = jsonBytes(buildComposerFileReferences(references))
+    const fixedBytes =
+      4096 +
+      2048 +
+      (contentBytes('x') - 1) +
+      referencesBytes +
+      2 * jsonBytes('agent-x') +
+      jsonBytes('doc.txt') +
+      640
+    const boundary = 6 * MIB - fixedBytes
+    // The text grows one byte per draft character: the arithmetic above holds.
+    expect(contentBytes('x'.repeat(boundary))).toBe(contentBytes('x') - 1 + boundary)
+    // Leaving the references out would let the blocked draft below through.
+    expect(referencesBytes).toBeGreaterThan(1)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('x'.repeat(boundary + 1))
+    })
+    expectBlocked(rendered, TEXT_SHARE_BLOCKER)
+    expect(rendered.result.current.composerFileAttachments).toHaveLength(1)
+    expect(rendered.result.current.composerReferenceAttachments).toHaveLength(4)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('x'.repeat(boundary))
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    const request = clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as {
+      content: string
+      fileReferences: Parameters<typeof composerNonImageShareBytes>[0]['fileReferences']
+      attachments: Array<Record<string, unknown>>
+    }
+    // The request carries the text and references the boundary was computed from.
+    expect(request.content).toBe(buildComposerRequestContent('x'.repeat(boundary), references))
+    expect(request.fileReferences).toEqual(buildComposerFileReferences(references))
+    // The estimate bounds what is posted: the request as serialized without the
+    // base64 the file quota credits, plus 1 KiB for the fields rpc-proxy adds.
+    const postedShareBytes = utf8Bytes(
+      JSON.stringify({
+        ...request,
+        attachments: request.attachments.map(attachment => ({ ...attachment, dataBase64: '' })),
+      })
+    )
+    expect(
+      composerNonImageShareBytes({
+        content: request.content,
+        fileReferences: request.fileReferences,
+        locationReferences: [],
+        hostRef: 'agent-x',
+        files: [{ filename: 'doc.txt' }],
+        images: [],
+      })
+    ).toBeGreaterThanOrEqual(postedShareBytes + 1024)
+  })
+
+  it('counts the JSON escaping of the text in the share, and sends fewer escaped characters', async () => {
+    const rendered = await mountedWithFiles([readyTextFile('file-doc', 'doc.txt', 1024)])
+    // A newline is one byte typed and two once escaped in the JSON body.
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage(`a${'\n'.repeat(3.5 * MIB)}b`)
+    })
+    expectBlocked(rendered, TEXT_SHARE_BLOCKER)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage(`a${'\n'.repeat(2 * MIB)}b`)
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    expect(sentAttachmentIds()).toEqual(['file-doc'])
+  })
+
+  it('checks the share on a send without attachments, and sends shorter text', async () => {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'done' })
+    const rendered = renderController()
+    await settleMount()
+    // A double quote is one byte typed and two once escaped in the JSON body.
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('"'.repeat(Math.floor(3.2 * MIB)))
+    })
+    expectBlocked(rendered, TEXT_SHARE_BLOCKER)
+
+    await act(async () => {
+      await rendered.result.current.handleSendAgentMessage('"'.repeat(Math.floor(2.9 * MIB)))
+    })
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    const request = clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as { content: string }
+    expect(request.content).toHaveLength(Math.floor(2.9 * MIB))
+  })
+})
+
+describe('sendAgentMessage — a suggestion accepted while the send is prepared', () => {
+  it('keeps the file suggested during the user-turn write in the composer and out of the request', async () => {
+    const candidate = await suggestedCandidate(await fileView(7, 'report.md'))
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-abc' })
+    clerum.rpc.getTaskResult.mockResolvedValue({ response: 'ok' })
+    // Hold the store write of the outgoing turn (the last await before the
+    // send marks itself as sending), then let it reach the real ChatStore.
+    const userTurnWrite = deferred<void>()
+    const writeToStore = clerum.chat.upsertMessages.getMockImplementation()!
+    clerum.chat.upsertMessages.mockImplementation(
+      async (agentRef: string, chatId: string, messages: Array<{ role?: string }>) => {
+        if (messages[0]?.role === 'user') await userTurnWrite.promise
+        return writeToStore(agentRef, chatId, messages)
+      }
+    )
+    const { result } = renderController()
+    await settleMount()
+
+    const sendPromise = result.current.handleSendAgentMessage('summarize this')
+    await waitFor(() => expect(clerum.chat.upsertMessages).toHaveBeenCalledTimes(1))
+    // The composer is still open to the suggestion chip at this point.
+    expect(result.current.agentSending).toBe(false)
+    let outcome: string | undefined
+    act(() => {
+      outcome = result.current.addSuggestedFileReference(candidate)
+    })
+    expect(outcome).toBe('added')
+
+    await act(async () => {
+      userTurnWrite.resolve()
+    })
+    await waitForProgressHandler('task-abc')
+    await act(async () => {
+      clerum.emitTaskProgress('task-abc', {
+        type: 'terminal',
+        data: { taskId: 'task-abc', status: 'completed' },
+      })
+    })
+    await act(async () => {
+      await sendPromise
+    })
+
+    // What was sent is what the user had when they pressed send.
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    const request = clerum.rpc.invokeHostMessage.mock.calls[0]?.[1] as {
+      content: string
+      fileReferences?: unknown
+    }
+    expect(request.content).toBe(buildComposerRequestContent('summarize this', []))
+    expect(JSON.stringify(request)).not.toContain(candidate.gfsUri)
+    const chatId = result.current.activeChatId!
+    const [sentTurn] = await clerum.persistedMessages('agent-x', chatId)
+    expect(sentTurn).toMatchObject({ role: 'user', content: 'summarize this' })
+    expect(sentTurn?.attachments).toBeUndefined()
+    // The suggestion accepted mid-send is still in the composer for the next message.
+    expect(result.current.composerReferenceAttachments).toEqual([
+      { ...candidate, addedOrder: expect.any(Number) },
     ])
   })
 })

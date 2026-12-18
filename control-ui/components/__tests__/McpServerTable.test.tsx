@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { produceCatalogAnnotations } from '@/test/fixtures/connectorCatalogProducer'
 import { McpServerTable } from '../McpServerTable'
 
 afterEach(() => {
@@ -18,8 +19,8 @@ function makeItem(overrides: {
   name?: string
   namespace?: string
   image?: string
-  contextRef?: string
   description?: string
+  authType?: string | null
   transportType?: 'sse' | 'streamableHttp' | 'stdio'
   enabled?: boolean
   conditions?: McpServerCondition[] | undefined
@@ -29,8 +30,8 @@ function makeItem(overrides: {
     metadata: { name: string; namespace: string }
     spec: {
       image: string
-      contextRef: string
       description?: string
+      auth?: { type?: string | null } | null
       enabled?: boolean
       transport: { type: 'sse' | 'streamableHttp' | 'stdio'; url: string }
     }
@@ -42,8 +43,10 @@ function makeItem(overrides: {
     },
     spec: {
       image: overrides.image ?? 'ghcr.io/example/mcp:1.0',
-      contextRef: overrides.contextRef ?? 'context1',
       description: overrides.description,
+      ...(overrides.authType === undefined
+        ? {}
+        : { auth: overrides.authType === null ? null : { type: overrides.authType } }),
       enabled: overrides.enabled,
       transport: {
         type: overrides.transportType ?? 'streamableHttp',
@@ -236,93 +239,69 @@ describe('McpServerTable — marketplace-aligned rows', () => {
   })
 })
 
-describe('McpServerTable — connector access summaries', () => {
+describe('McpServerTable — connector list', () => {
+  it('leaves authentication blank without a configured type and labels configured types', () => {
+    render(
+      <McpServerTable
+        items={[
+          makeItem({ name: 'public-connector' }),
+          makeItem({ name: 'none-connector', authType: 'none' }),
+          makeItem({ name: 'null-connector', authType: null }),
+          makeItem({ name: 'oauth-connector', authType: 'oauth' }),
+          makeItem({ name: 'static-connector', authType: 'bearer' }),
+        ]}
+      />
+    )
+
+    for (const name of ['public-connector', 'none-connector', 'null-connector']) {
+      const row = screen.getByText(name).closest('tr')
+      const authenticationCell = row?.querySelector('td:nth-child(3)')
+      expect(authenticationCell?.textContent?.trim()).toBe('')
+      expect(authenticationCell?.childElementCount).toBe(0)
+    }
+    expect(screen.getByText('oauth-connector').closest('tr')).toHaveTextContent('OAuth')
+    expect(screen.getByText('static-connector').closest('tr')).toHaveTextContent(
+      'Static credentials'
+    )
+    expect(screen.queryByText('No authentication')).toBeNull()
+  })
+
   it('renders ordinary rows without inline detail expansion', () => {
-    const items = [makeItem({ name: 'airtable-server' })]
+    const item = makeItem({ name: 'airtable-server' })
+    const items = [
+      {
+        ...item,
+        metadata: {
+          ...item.metadata,
+          annotations: { 'clerum.io/catalog-id': '@evenfire/mcp-airtable' },
+        },
+      },
+    ]
     render(<McpServerTable items={items} />)
 
     expect(screen.getByText('airtable-server').closest('tr')).not.toHaveAttribute('aria-expanded')
     expect(screen.queryByRole('button', { name: /Expand connector/ })).toBeNull()
   })
 
-  it('renders agents, teams, and users in marketplace-style access groups', () => {
-    const items = [makeItem({ name: 'airtable-server' })]
-    render(
-      <McpServerTable
-        items={items}
-        agentBindingsByConnectorName={{
-          'airtable-server': [
-            makeAgentBinding('ctx-alpha', [
-              { id: 'agent-alpha', label: 'agent-alpha' },
-              { id: 'bravo', label: 'bravo' },
-              { id: 'charlie', label: 'charlie' },
-              { id: 'delta', label: 'delta' },
-              { id: 'echo', label: 'echo' },
-              { id: 'foxtrot', label: 'foxtrot' },
-            ]),
-          ],
-        }}
-        accessByConnectorKey={{
-          'mcp-server/airtable-server': {
-            agents: [],
-            users: [{ id: 'user-1', label: 'Ada Lovelace' }],
-            teams: [{ id: 'team-1', label: 'Research' }],
-          },
-        }}
-      />
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for connector airtable-server' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'View access details' }))
-
-    const access = screen.getByRole('dialog', { name: 'Access for airtable-server' })
-    expect(access).toHaveTextContent('Agents')
-    expect(access).toHaveTextContent('Teams')
-    expect(access).toHaveTextContent('Users')
-
-    for (const label of [
-      'agent-alpha',
-      'bravo',
-      'charlie',
-      'delta',
-      'echo',
-      'foxtrot',
-      'Ada Lovelace',
-      'Research',
-    ]) {
-      expect(screen.getByText(label)).toBeInTheDocument()
-    }
-  })
-
-  it('preserves accessible access-dialog focus behavior without context links', () => {
+  it('keeps access details and per-agent removal out of the list menu', () => {
     render(
       <McpServerTable
         items={[makeItem({ name: 'airtable-server' })]}
         agentBindingsByConnectorName={{
           'airtable-server': [
-            makeAgentBinding('research', [{ id: 'agent-alpha', label: 'agent-alpha' }]),
+            makeAgentBinding('research', [{ id: 'agent-alpha', label: 'Agent Alpha' }]),
           ],
         }}
+        onOpen={vi.fn()}
+        onAddToAgents={vi.fn().mockResolvedValue(true)}
       />
     )
 
-    const trigger = screen.getByRole('button', {
-      name: 'Actions for connector airtable-server',
-    })
-    fireEvent.click(trigger)
-    fireEvent.click(screen.getByRole('menuitem', { name: 'View access details' }))
-
-    const close = screen.getByRole('button', { name: 'Close' })
-    const agentLabel = screen.getByText('agent-alpha')
-    expect(close).toHaveFocus()
-    fireEvent.keyDown(window, { key: 'Tab' })
-    expect(agentLabel).toBeInTheDocument()
-    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true })
-    expect(close).toHaveFocus()
-
-    fireEvent.keyDown(window, { key: 'Escape' })
-    expect(screen.queryByRole('dialog', { name: 'Access for airtable-server' })).toBeNull()
-    expect(trigger).toHaveFocus()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for connector airtable-server' }))
+    expect(screen.getByRole('menuitem', { name: 'View details' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Add to agents' })).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: 'View access details' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Remove from Agent Alpha' })).toBeNull()
   })
 
   it('keeps connector endpoints searchable after removing the visible endpoint column', () => {
@@ -337,17 +316,6 @@ describe('McpServerTable — connector access summaries', () => {
     expect(onOpen).not.toHaveBeenCalled()
   })
 
-  it('renders an empty access state when no principals are mapped', () => {
-    const items = [makeItem({ name: 'unused-server' })]
-    render(<McpServerTable items={items} />)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for connector unused-server' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'View access details' }))
-    expect(screen.getByText('No agents linked.')).toBeInTheDocument()
-    expect(screen.getByText('No teams linked.')).toBeInTheDocument()
-    expect(screen.getByText('No users linked.')).toBeInTheDocument()
-  })
-
   it('shows the compact connector columns and omits removed metadata columns', () => {
     const image =
       'us-central1-docker.pkg.dev/example-project/example/nginx-egress-proxy:sha-3cbdf33'
@@ -358,93 +326,41 @@ describe('McpServerTable — connector access summaries', () => {
     expect(screen.queryByRole('columnheader', { name: /Image/i })).toBeNull()
     expect(screen.queryByRole('columnheader', { name: /Transport/i })).toBeNull()
     expect(screen.queryByRole('columnheader', { name: /Access/i })).toBeNull()
+    expect(screen.getByRole('columnheader', { name: /Authentication/i })).toBeInTheDocument()
     expect(screen.getByRole('columnheader', { name: /Managed/i })).toBeInTheDocument()
     expect(screen.queryByTitle(url)).toBeNull()
     expect(screen.queryByTitle(image)).toBeNull()
   })
 
-  it('filters rows by agent, user, and team access labels', () => {
-    const items = [
-      makeItem({ name: 'airtable-server' }),
-      makeItem({ name: 'search-server', contextRef: 'context2' }),
-    ]
+  it('filters rows by agent access labels', () => {
+    const items = [makeItem({ name: 'airtable-server' }), makeItem({ name: 'search-server' })]
     render(
       <McpServerTable
         items={items}
-        accessByConnectorKey={{
-          'mcp-server/airtable-server': {
-            agents: [{ id: 'agent-alpha', label: 'agent-alpha' }],
-            users: [{ id: 'user-1', label: 'Ada Lovelace' }],
-            teams: [{ id: 'team-1', label: 'Research' }],
-          },
-          'mcp-server/search-server': {
-            agents: [{ id: 'agent-beta', label: 'agent-beta' }],
-            users: [{ id: 'user-2', label: 'Grace Hopper' }],
-            teams: [{ id: 'team-2', label: 'Operations' }],
-          },
+        agentBindingsByConnectorName={{
+          'airtable-server': [
+            makeAgentBinding('context1', [{ id: 'agent-alpha', label: 'Agent Alpha' }]),
+          ],
+          'search-server': [
+            makeAgentBinding('context2', [{ id: 'agent-beta', label: 'Agent Beta' }]),
+          ],
         }}
       />
     )
 
     const search = screen.getByLabelText('Search connectors') as HTMLInputElement
 
-    fireEvent.change(search, { target: { value: 'Research' } })
+    fireEvent.change(search, { target: { value: 'Agent Alpha' } })
     expect(screen.getByText('airtable-server')).toBeInTheDocument()
     expect(screen.queryByText('search-server')).not.toBeInTheDocument()
 
-    fireEvent.change(search, { target: { value: 'Grace Hopper' } })
+    fireEvent.change(search, { target: { value: 'Agent Beta' } })
     expect(screen.queryByText('airtable-server')).not.toBeInTheDocument()
     expect(screen.getByText('search-server')).toBeInTheDocument()
-
-    fireEvent.change(search, { target: { value: 'agent-alpha' } })
-    expect(screen.getByText('airtable-server')).toBeInTheDocument()
-    expect(screen.queryByText('search-server')).not.toBeInTheDocument()
   })
 })
 
 describe('McpServerTable — agent membership', () => {
-  it('does not display a stale legacy contextRef without authoritative allowlist membership', () => {
-    render(
-      <McpServerTable
-        items={[makeItem({ name: 'airtable-server', contextRef: 'removed-context' })]}
-        accessByConnectorKey={{}}
-      />
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for connector airtable-server' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'View access details' }))
-
-    expect(screen.queryByText('removed-context')).not.toBeInTheDocument()
-    expect(screen.getByText('No agents linked.')).toBeInTheDocument()
-    expect(screen.getByText('No teams linked.')).toBeInTheDocument()
-    expect(screen.getByText('No users linked.')).toBeInTheDocument()
-  })
-
-  it('shows attached agents and lets an operator remove the connector from one binding', async () => {
-    const onRemoveFromAgents = vi.fn().mockResolvedValue(undefined)
-    const items = [makeItem({ name: 'airtable-server' })]
-    render(
-      <McpServerTable
-        items={items}
-        agentBindingsByConnectorName={{
-          'airtable-server': [
-            makeAgentBinding('research', [{ id: 'agent-alpha', label: 'Agent Alpha' }]),
-          ],
-        }}
-        onAddToAgents={vi.fn().mockResolvedValue(true)}
-        onRemoveFromAgents={onRemoveFromAgents}
-      />
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for connector airtable-server' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove from Agent Alpha' }))
-
-    expect(onRemoveFromAgents).toHaveBeenCalledWith(
-      { namespace: 'mcp-server', name: 'airtable-server' },
-      makeAgentBinding('research', [{ id: 'agent-alpha', label: 'Agent Alpha' }])
-    )
-  })
-
   it('uses the agent selection modal to add the connector to more agents', async () => {
     const onAddToAgents = vi.fn().mockResolvedValue(true)
     const items = [makeItem({ name: 'airtable-server' })]
@@ -461,7 +377,6 @@ describe('McpServerTable — agent membership', () => {
           { name: 'sales', label: 'Sales', contextRef: 'sales-context' },
         ]}
         onAddToAgents={onAddToAgents}
-        onRemoveFromAgents={vi.fn().mockResolvedValue(undefined)}
       />
     )
 
@@ -560,12 +475,254 @@ describe('McpServerTable — row actions kebab', () => {
     expect(editItem).not.toBeDisabled()
     expect(deletingItem).toBeDisabled()
   })
+})
 
-  it('retains the access-details menu when edit and delete are unavailable', () => {
-    const items = [makeItem({ name: 'airtable-server' })]
-    render(<McpServerTable items={items} />)
-    expect(
-      screen.getByRole('button', { name: 'Actions for connector airtable-server' })
-    ).toBeInTheDocument()
+// ─────────────────────────────────────────────────────────────────────────────
+// Header actions
+// ─────────────────────────────────────────────────────────────────────────────
+describe('McpServerTable — header actions', () => {
+  function renderWithActions(options: { loading?: boolean; empty?: boolean } = {}) {
+    const onCreate = vi.fn()
+    const onAddRemote = vi.fn()
+    const onInstallFromRegistry = vi.fn()
+    render(
+      <McpServerTable
+        items={options.empty ? [] : [makeItem({})]}
+        loading={options.loading}
+        onCreate={onCreate}
+        onAddRemote={onAddRemote}
+        onInstallFromRegistry={onInstallFromRegistry}
+      />
+    )
+    return { onCreate, onAddRemote, onInstallFromRegistry }
+  }
+
+  it('puts secondary actions in a menu and keeps Marketplace as the primary action', () => {
+    const { onCreate, onAddRemote, onInstallFromRegistry } = renderWithActions()
+    const trigger = screen.getByRole('button', { name: 'Connector actions' })
+    const marketplace = screen.getByRole('button', { name: 'Marketplace' })
+
+    expect(marketplace).toHaveClass('cu-btn--primary')
+    expect(screen.queryByRole('button', { name: 'Create connector' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Add remote server' })).not.toBeInTheDocument()
+
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Create connector' }))
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Add remote server' }))
+    fireEvent.click(marketplace)
+
+    expect(onCreate).toHaveBeenCalledTimes(1)
+    expect(onAddRemote).toHaveBeenCalledTimes(1)
+    expect(onInstallFromRegistry).toHaveBeenCalledTimes(1)
   })
+
+  it('disables every header action during the initial load', () => {
+    renderWithActions({ loading: true, empty: true })
+
+    expect(screen.getByRole('button', { name: 'Marketplace' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Connector actions' })).toBeDisabled()
+  })
+
+  it('omits a submenu item whose handler is not provided', () => {
+    render(<McpServerTable items={[makeItem({})]} onAddRemote={vi.fn()} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Connector actions' }))
+    expect(screen.getByRole('menuitem', { name: 'Add remote server' })).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: 'Create connector' })).not.toBeInTheDocument()
+  })
+})
+
+describe('McpServerTable — saved marketplace identity', () => {
+  function linkedItem(
+    name: string,
+    annotations: Record<string, string>,
+    labels?: Record<string, string>
+  ) {
+    const item = makeItem({ name })
+    for (const value of Object.values(labels ?? {})) {
+      expect(value.length).toBeLessThanOrEqual(63)
+      expect(value).toMatch(/^([A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?)?$/)
+    }
+    const catalogId = annotations['clerum.io/catalog-id']
+    return {
+      ...item,
+      metadata: {
+        ...item.metadata,
+        annotations: catalogId
+          ? { ...produceCatalogAnnotations(catalogId, '1.0.0'), ...annotations }
+          : annotations,
+        labels,
+      },
+    }
+  }
+
+  it('shows catalog branding while keeping two installed instances distinct and actions unchanged', () => {
+    const onOpen = vi.fn()
+    const onDelete = vi.fn()
+    render(
+      <McpServerTable
+        items={[
+          linkedItem('airtable-sales', { 'clerum.io/catalog-id': '@evenfire/mcp-airtable' }),
+          linkedItem('airtable-research', { 'clerum.io/catalog-id': '@evenfire/mcp-airtable' }),
+        ]}
+        onOpen={onOpen}
+        onDelete={onDelete}
+      />
+    )
+    expect(screen.queryByRole('columnheader', { name: 'Instance' })).not.toBeInTheDocument()
+    expect(screen.getAllByText('Airtable')).toHaveLength(2)
+    const row = screen.getByTitle('airtable-sales').closest('tr')!
+    expect(row.querySelector('img')).toHaveAttribute('src', '/connector-icons/airtable.svg')
+    fireEvent.click(within(row).getByText('Airtable'))
+    expect(onOpen).toHaveBeenCalledWith({ namespace: 'mcp-server', name: 'airtable-sales' })
+    fireEvent.click(
+      within(row).getByRole('button', { name: 'Actions for connector airtable-sales' })
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    expect(onDelete).toHaveBeenCalledWith({ namespace: 'mcp-server', name: 'airtable-sales' })
+  })
+
+  it('renders each instance identity in the row and preserves keyboard navigation', () => {
+    const onOpen = vi.fn()
+    render(
+      <McpServerTable
+        items={['airtable-sales', 'airtable-research'].map(name =>
+          linkedItem(name, { 'clerum.io/catalog-id': '@evenfire/mcp-airtable' })
+        )}
+        onOpen={onOpen}
+      />
+    )
+    for (const name of ['airtable-sales', 'airtable-research']) {
+      const identity = screen.getByText(name)
+      expect(identity).toHaveClass('cu-connector-identity__instance')
+      const row = identity.closest('tr')!
+      expect(row).toHaveAttribute('tabindex', '0')
+      row.focus()
+      expect(row).toHaveFocus()
+      fireEvent.keyDown(row, { key: 'Enter' })
+      expect(onOpen).toHaveBeenLastCalledWith({ namespace: 'mcp-server', name })
+    }
+    expect(onOpen).toHaveBeenCalledTimes(2)
+  })
+
+  it('prefers annotations, reads legacy labels, and resolves only explicit first-party aliases', () => {
+    render(
+      <McpServerTable
+        items={[
+          linkedItem(
+            'annotation-wins',
+            produceCatalogAnnotations('@evenfire/mcp-airtable', '1.0.0'),
+            { 'clerum.io/catalog-id': 'mcp-stripe-remote' }
+          ),
+          // Historical ID explicitly supported by INSTALLED_CONNECTOR_CATALOG_ALIASES.
+          linkedItem('label-only', {}, { 'clerum.io/catalog-id': 'mcp-stripe-remote' }),
+          linkedItem('unknown-label', {}, { 'clerum.io/catalog-id': 'unknown-legacy-id' }),
+          linkedItem('dovetail', { 'clerum.io/catalog-id': '@evenfire-dev/mcp-dovetail-remote' }),
+          linkedItem('third-party', { 'clerum.io/catalog-id': '@someone-else/mcp-airtable' }),
+          makeItem({ name: 'evenfire-mcp-airtable' }),
+        ]}
+      />
+    )
+    expect(screen.getByTitle('annotation-wins').closest('tr')).toHaveTextContent('Airtable')
+    const legacyRow = screen.getByTitle('label-only').closest('tr')!
+    expect(legacyRow).toHaveTextContent('Stripe')
+    expect(legacyRow.querySelector('img')).toHaveAttribute('src', '/connector-icons/stripe.svg')
+    expect(screen.getByTitle('unknown-label').closest('tr')?.querySelector('img')).toHaveAttribute(
+      'src',
+      '/connector-icons/modelcontextprotocol.svg'
+    )
+    expect(screen.getByTitle('dovetail').closest('tr')?.querySelector('img')).toHaveAttribute(
+      'src',
+      '/connector-icons/dovetail.svg'
+    )
+    expect(screen.getByTitle('third-party').closest('tr')).toHaveTextContent(
+      '@someone-else/mcp-airtable'
+    )
+    expect(
+      screen.getAllByText('evenfire-mcp-airtable')[0].closest('tr')?.querySelector('img')
+    ).toHaveAttribute('src', '/connector-icons/modelcontextprotocol.svg')
+  })
+
+  it('searches display names, instance names and original legacy IDs, and sorts the friendly-name column', () => {
+    render(
+      <McpServerTable
+        items={[
+          linkedItem('aaa-instance', { 'clerum.io/catalog-id': '@evenfire/mcp-stripe' }),
+          linkedItem('zzz-instance', { 'clerum.io/catalog-id': '@evenfire/mcp-google-sheets' }),
+          linkedItem('middle-instance', {
+            'clerum.io/catalog-id': '@evenfire-dev/mcp-dovetail-remote',
+          }),
+        ]}
+      />
+    )
+    const names = () =>
+      Array.from(document.querySelectorAll('tbody tr td:first-child .cu-registry-name')).map(
+        x => x.textContent
+      )
+    expect(names()).toEqual(['Dovetail', 'Google Sheets', 'Stripe'])
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Name descending' }))
+    expect(names()).toEqual(['Stripe', 'Google Sheets', 'Dovetail'])
+    const search = screen.getByLabelText('Search connectors')
+    for (const query of ['Google Sheets', 'zzz-instance', '@evenfire/mcp-google-sheets']) {
+      fireEvent.change(search, { target: { value: query } })
+      expect(names()).toEqual(['Google Sheets'])
+    }
+    fireEvent.change(search, { target: { value: '@evenfire-dev/mcp-dovetail-remote' } })
+    expect(names()).toEqual(['Dovetail'])
+  })
+})
+
+describe('McpServerTable — legacy catalog icon mappings', () => {
+  it('uses branded icons for known saved legacy IDs while retaining the fallback for unknown IDs', () => {
+    const sources = [
+      ['mcp-etherscan', 'Etherscan', 'etherscan'],
+      ['mcp-stripe-remote', 'Stripe', 'stripe'],
+      ['github-mcp', 'GitHub (Remote)', 'github'],
+      ['@evenfire-dev/github-reviewer-ro', 'GitHub Reviewer (Read-only)', 'github'],
+    ]
+    render(
+      <McpServerTable
+        items={sources
+          .map(([source], i) => ({
+            ...makeItem({ name: `installed-${i}` }),
+            metadata: {
+              name: `installed-${i}`,
+              namespace: 'mcp-server',
+              annotations: { 'clerum.io/catalog-id': source },
+            },
+          }))
+          .concat([
+            {
+              ...makeItem({ name: 'custom-scanner' }),
+              metadata: {
+                name: 'custom-scanner',
+                namespace: 'mcp-server',
+                annotations: { 'clerum.io/catalog-id': 'evm-safe-scanner' },
+              },
+            },
+          ])}
+      />
+    )
+    for (const [i, [, label, icon]] of sources.entries()) {
+      const identity = screen.getByTitle(`installed-${i}`)
+      expect(identity).toHaveTextContent(label)
+      expect(identity.querySelector('img')).toHaveAttribute('src', `/connector-icons/${icon}.svg`)
+    }
+    expect(screen.getByTitle('custom-scanner').querySelector('img')).toHaveAttribute(
+      'src',
+      '/connector-icons/modelcontextprotocol.svg'
+    )
+  })
+})
+
+it('shows the generic MCP icon for an unlinked connector without guessing a marketplace identity', () => {
+  render(<McpServerTable items={[makeItem({ name: 'duckduckgo' })]} />)
+  const identity = screen.getByTitle('duckduckgo')
+  expect(identity).toHaveTextContent('duckduckgo')
+  expect(identity.querySelector('img')).toHaveAttribute(
+    'src',
+    '/connector-icons/modelcontextprotocol.svg'
+  )
+  expect(screen.queryByText('DuckDuckGo')).not.toBeInTheDocument()
 })

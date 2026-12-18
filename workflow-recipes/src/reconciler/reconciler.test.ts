@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
 import { ObjectSerializer } from '@kubernetes/client-node/dist/gen/models/ObjectSerializer'
 import { loadAll } from 'js-yaml'
@@ -6,7 +6,11 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { EVENFIRE_REGISTRY_PULL_SECRET_NAME } from '@clerum/workflow-runtime-core'
 import { loadConfig } from '../config'
-import { WorkflowRecipeWatcher, shouldPatchRecipeStatus } from '../k8sClient'
+import {
+  WorkflowRecipeWatcher,
+  shouldPatchRecipeStatus,
+  workflowNeedsOwnershipBackstop,
+} from '../k8sClient'
 import {
   CronJobDef,
   StatusCondition,
@@ -15,17 +19,28 @@ import {
   WorkloadDef,
 } from '../types'
 import { INHERITED_PARENT_RESOURCES_ANNOTATION } from '../workflow/childRecipeFactory'
+import type { CodexExecutionProjection } from '../workflow/codexExecutionProjection'
 import { buildCoordinatorGfsNetworkPolicy } from '../workflow/networkPolicyFactory'
-import { captureLogger } from './__tests__/captureLogger'
+import type { NetworkPolicyPassSummary } from '../workflow/pluginWorkloadSdkProvisioner'
+import { deriveWorkflowRuntimePlan } from '../workflow/runtimePlan'
+import {
+  LegacyNetworkPolicyDeletePendingError,
+  WorkflowReconciler,
+  buildNetworkPolicyConvergedCondition,
+  networkPolicyMarkerConditions,
+} from '../workflow/workflowReconciler'
+import { captureLogger, captureLoggerLevels } from './__tests__/captureLogger'
 import { defaultFqdnLookup } from './fqdnResolver'
-import { isRetryableInfraError } from './k8sErrors'
+import { ResourceVanishedAfterConflictError, isRetryableInfraError } from './k8sErrors'
 import type { NetworkPolicyFamily } from './networkPolicyConvergence'
 import * as brokerIssuer from './oauthBrokerTokenIssuerClient'
 import {
   PLUGIN_WORKLOAD_SDK_POLICY_PENDING_CONDITION_TYPE,
   PLUGIN_WORKLOAD_SDK_PROVIDER_UNAVAILABLE_CONDITION_TYPE,
 } from './pluginWorkloadSdkValidator'
+import { RecipeEventQueue } from './recipeEventQueue'
 import {
+  buildStatefulSet,
   buildUiIngressNetworkPolicy,
   buildWorkloadIngressNetworkPolicy,
   resolveResourceName,
@@ -33,10 +48,12 @@ import {
   resolveScopedWorkloadResourceName,
   resolveWorkloadRuntimeResourceName,
 } from './resourceBuilder'
+import { deniedSecretRevocationDigest } from './secretOwnership'
 import {
   TRANSIENT_REQUEUE_BASE_MS,
   WORKFLOW_PROGRESS_REQUEUE_BASE_MS,
   WorkflowRecipeReconciler,
+  noSecretBearingWorkloadsRemain,
 } from './workflowRecipeReconciler'
 
 // ─── Mock K8s client ────────────────────────────────────────────────
@@ -80,6 +97,7 @@ const mockCoreApi = {
   readNamespacedPersistentVolumeClaim: vi.fn().mockRejectedValue({ code: 404 }),
   deleteNamespacedPersistentVolumeClaim: vi.fn().mockResolvedValue({}),
   deleteCollectionNamespacedPod: vi.fn().mockResolvedValue({}),
+  deleteNamespacedPod: vi.fn().mockResolvedValue({}),
   createNamespacedSecret: vi.fn().mockResolvedValue({}),
   readNamespacedSecret: vi.fn().mockResolvedValue({ metadata: { resourceVersion: '1' } }),
   replaceNamespacedSecret: vi.fn().mockResolvedValue({}),
@@ -88,6 +106,111 @@ const mockCoreApi = {
   readNamespacedConfigMap: vi.fn().mockResolvedValue({ metadata: { resourceVersion: '1' } }),
   replaceNamespacedConfigMap: vi.fn().mockResolvedValue({}),
   deleteNamespacedConfigMap: vi.fn().mockResolvedValue({}),
+}
+
+async function echoPatchedStatus({
+  body,
+}: {
+  body?: { status?: Record<string, unknown> }
+}): Promise<{ status: Record<string, unknown> }> {
+  return { status: { ...(body?.status ?? {}) } }
+}
+
+/**
+ * Status merge of the CR-store fakes: top-level keys replace, as before; the
+ * issue #1349 run records merge by key as a JSON merge patch does, and a null
+ * (top-level or per key) deletes.
+ */
+function mergeStatusPatch(
+  previous: WorkflowRecipeCRD['status'],
+  patch: Record<string, unknown> | undefined
+): WorkflowRecipeCRD['status'] {
+  const previousStatus = (previous ?? {}) as Record<string, unknown>
+  const nextStatus: Record<string, unknown> = { ...previousStatus, ...patch }
+  for (const recordKey of ['terminalRunTeardown', 'secretOwnershipRevocations']) {
+    const patched = patch?.[recordKey]
+    if (patched === undefined || patched === null) continue
+    const merged: Record<string, unknown> = {
+      ...((previousStatus[recordKey] as Record<string, unknown> | undefined) ?? {}),
+    }
+    for (const [key, value] of Object.entries(patched as Record<string, unknown>)) {
+      if (value === null) delete merged[key]
+      else merged[key] = value
+    }
+    nextStatus[recordKey] = merged
+  }
+  for (const [key, value] of Object.entries(nextStatus)) {
+    if (value === null) delete nextStatus[key]
+  }
+  return nextStatus as unknown as WorkflowRecipeCRD['status']
+}
+
+/**
+ * Issue #1349 — a one-recipe CR store: the status patch merges into it and
+ * GET answers from it, so pass 2 of a test reads what pass 1 stored. A JSON
+ * Patch status body (an array) is applied atomically with `applyJsonPatch`; an
+ * operation that does not apply throws `{ code: 422 }` and stores nothing. `prune`
+ * drops status keys as an API server with an older CRD does; a dotted key
+ * (`terminalRunTeardown.noSecretBearingWorkloads`) drops one field of a record.
+ * `onGet` is called with a copy of the stored recipe on every GET of it: it
+ * returns the object to answer with, returns undefined to answer with the
+ * stored one, or throws to fail the read (an object with `code`, as the client
+ * throws).
+ */
+function installRecipeStore(
+  recipe: WorkflowRecipeCRD,
+  options: {
+    prune?: string[]
+    onGet?: (stored: WorkflowRecipeCRD) => WorkflowRecipeCRD | undefined
+  } = {}
+) {
+  const live = structuredClone(recipe)
+  live.metadata.resourceVersion ??= '1'
+  const previousGet = mockCustomApi.getNamespacedCustomObject.getMockImplementation()!
+  mockCustomApi.getNamespacedCustomObject.mockImplementation(async args => {
+    if (args.plural !== 'workflowrecipes' || args.name !== live.metadata.name) {
+      return previousGet(args)
+    }
+    return options.onGet?.(structuredClone(live)) ?? structuredClone(live)
+  })
+  mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(async ({ body }) => {
+    if (Array.isArray(body)) {
+      // A JSON Patch on the status subresource: applied atomically to the stored
+      // object; an operation that does not apply (a failed `test`, a missing
+      // parent) is a 422, as from the API server, and stores nothing.
+      let patched: { status?: Record<string, unknown> }
+      try {
+        patched = applyJsonPatch({ status: structuredClone(live.status ?? {}) }, body)
+      } catch (error) {
+        throw { code: 422, message: (error as Error).message }
+      }
+      const status = patched.status ?? {}
+      for (const key of options.prune ?? []) {
+        const [field, member] = key.split('.')
+        if (member === undefined) delete status[field]
+        else delete (status[field] as Record<string, unknown> | undefined)?.[member]
+      }
+      live.status = status as unknown as WorkflowRecipeCRD['status']
+      live.metadata.resourceVersion = String(Number(live.metadata.resourceVersion) + 1)
+      return structuredClone(live)
+    }
+    if (body.metadata?.uid && body.metadata.uid !== live.metadata.uid) throw { code: 409 }
+    const patch: Record<string, unknown> = { ...(body.status ?? {}) }
+    for (const key of options.prune ?? []) {
+      const [field, member] = key.split('.')
+      if (member === undefined) {
+        delete patch[field]
+      } else if (patch[field] && typeof patch[field] === 'object') {
+        const record = { ...(patch[field] as Record<string, unknown>) }
+        delete record[member]
+        patch[field] = record
+      }
+    }
+    live.status = mergeStatusPatch(live.status, patch)
+    live.metadata.resourceVersion = String(Number(live.metadata.resourceVersion) + 1)
+    return structuredClone(live)
+  })
+  return { current: () => structuredClone(live) }
 }
 
 const mockCustomApi = {
@@ -106,7 +229,9 @@ const mockCustomApi = {
   listNamespacedCustomObject: vi.fn().mockResolvedValue({ items: [] }),
   replaceNamespacedCustomObject: vi.fn().mockResolvedValue({}),
   patchNamespacedCustomObject: vi.fn().mockResolvedValue({}),
-  patchNamespacedCustomObjectStatus: vi.fn().mockResolvedValue({}),
+  // Issue #1349 — the apiserver returns the stored object; echo the patched status
+  // so the reconciler's stored-record check sees what a CRD with the fields stores.
+  patchNamespacedCustomObjectStatus: vi.fn().mockImplementation(echoPatchedStatus),
   deleteNamespacedCustomObject: vi.fn().mockResolvedValue({}),
   deleteCollectionNamespacedCustomObject: vi.fn().mockResolvedValue({}),
 }
@@ -190,7 +315,7 @@ function makeRecipe(overrides?: Partial<WorkflowRecipeCRD>): WorkflowRecipeCRD {
     kind: 'WorkflowRecipe',
     metadata: { name: 'test-recipe', namespace: 'sandbox-recipes', uid: 'uid-123' },
     spec: {
-      workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+      workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
     },
     status: { phase: 'approved' },
     ...overrides,
@@ -235,12 +360,24 @@ type LiveManifest = { metadata: { name: string } & Record<string, unknown> } & R
  * whose tests override `read` to supply a live object with a specific status
  * (the readiness tests): the object exists in that test's model, so its PUT
  * succeeds.
+ *
+ * `patch`, when given, applies what the apiserver applies for the body it gets.
+ * The body is first serialized as the client sends it, so a member whose value
+ * is `undefined` is absent from the request, never a deletion. An array body is a JSON Patch (RFC 6902, see {@link applyJsonPatch}): applied
+ * atomically to a copy, resourceVersion +1, generation +1 when an operation path
+ * starts with `/spec/`. An object body is a strategic merge patch: annotations
+ * merge, `spec.template` merges as a pod template does (see
+ * {@link strategicMergePodTemplate}: lists merge by key and entries the patch
+ * omits are kept), every other top-level `spec` key replaces, resourceVersion
+ * +1, generation +1 when the body carries `spec`. A patch to an object the store
+ * does not hold answers 404, as the apiserver does, whatever `unseenReplace` says.
  */
 function installLiveStore(
   api: {
     read: ReturnType<typeof vi.fn>
     create: ReturnType<typeof vi.fn>
     replace: ReturnType<typeof vi.fn>
+    patch?: ReturnType<typeof vi.fn>
   },
   status: Record<string, unknown>,
   admit?: (stored: LiveManifest) => void,
@@ -294,9 +431,259 @@ function installLiveStore(
         return {}
       }
     )
+  api.patch?.mockReset().mockImplementation(
+    async ({
+      name,
+      namespace,
+      body: requestBody,
+    }: {
+      name: string
+      namespace: string
+      body:
+        | JsonPatchOperation[]
+        | {
+            metadata?: { annotations?: Record<string, string> }
+            spec?: Record<string, unknown>
+          }
+    }) => {
+      const body = JSON.parse(JSON.stringify(requestBody)) as typeof requestBody
+      const k = key(namespace, name)
+      const current = live.get(k)
+      if (!current) throw { code: 404 }
+      const metadata = current.metadata as LiveManifest['metadata'] & {
+        annotations?: Record<string, string>
+        resourceVersion?: string
+        generation?: number
+      }
+      if (Array.isArray(body)) {
+        const patched = applyJsonPatch(current, body)
+        const patchedMetadata = patched.metadata as typeof metadata
+        patchedMetadata.resourceVersion = String(Number(metadata.resourceVersion ?? '1') + 1)
+        patchedMetadata.generation =
+          (metadata.generation ?? 1) + (body.some(op => op.path.startsWith('/spec/')) ? 1 : 0)
+        live.set(k, patched)
+        return {}
+      }
+      const currentSpec = current.spec as Record<string, unknown>
+      const spec: Record<string, unknown> = { ...currentSpec, ...body.spec }
+      if (body.spec?.template !== undefined) {
+        spec.template = strategicMergePodTemplate(currentSpec.template, body.spec.template)
+      }
+      live.set(k, {
+        ...current,
+        metadata: {
+          ...metadata,
+          annotations: { ...metadata.annotations, ...body.metadata?.annotations },
+          resourceVersion: String(Number(metadata.resourceVersion ?? '1') + 1),
+          generation: (metadata.generation ?? 1) + (body.spec ? 1 : 0),
+        },
+        spec,
+      })
+      return {}
+    }
+  )
+}
+
+type JsonPatchOperation = { op: string; path: string; value?: unknown }
+
+/**
+ * RFC 6902 on a copy of `target`, returned only when every operation applied
+ * (§5: the document is atomic). Supported: `add` (the parent must exist; sets
+ * the member whether or not it exists), `replace` and `remove` (the target must
+ * exist) and `test` (the target must exist and equal the value; scalars and
+ * objects with members in the same order, which is all the callers send).
+ * Pointer tokens are decoded per RFC 6901 (`~1` → `/`, then `~0` → `~`).
+ * Anything else — another operation, an array parent, a missing parent or
+ * target — throws, as a 422 from the apiserver would fail the call.
+ */
+function applyJsonPatch<T>(target: T, operations: JsonPatchOperation[]): T {
+  const document = structuredClone(target) as Record<string, unknown>
+  for (const operation of operations) {
+    const tokens = operation.path
+      .split('/')
+      .slice(1)
+      .map(token => token.replace(/~1/g, '/').replace(/~0/g, '~'))
+    if (operation.path[0] !== '/' || tokens.length === 0) {
+      throw new Error(`JSON Patch: unsupported path "${operation.path}"`)
+    }
+    let parent: unknown = document
+    for (const token of tokens.slice(0, -1)) {
+      if (!parent || typeof parent !== 'object' || Array.isArray(parent) || !(token in parent)) {
+        throw new Error(`JSON Patch: missing parent for "${operation.path}"`)
+      }
+      parent = (parent as Record<string, unknown>)[token]
+    }
+    if (!parent || typeof parent !== 'object' || Array.isArray(parent)) {
+      throw new Error(`JSON Patch: missing or unsupported parent for "${operation.path}"`)
+    }
+    const member = tokens[tokens.length - 1]
+    const container = parent as Record<string, unknown>
+    if (operation.op === 'add') {
+      container[member] = structuredClone(operation.value)
+    } else if (operation.op === 'replace' || operation.op === 'remove') {
+      if (!(member in container)) {
+        throw new Error(`JSON Patch: ${operation.op} target "${operation.path}" does not exist`)
+      }
+      if (operation.op === 'replace') container[member] = structuredClone(operation.value)
+      else delete container[member]
+    } else if (operation.op === 'test') {
+      if (
+        !(member in container) ||
+        JSON.stringify(container[member]) !== JSON.stringify(operation.value)
+      ) {
+        throw new Error(`JSON Patch: test failed at "${operation.path}"`)
+      }
+    } else {
+      throw new Error(`JSON Patch: unsupported operation "${operation.op}"`)
+    }
+  }
+  return document as T
+}
+
+/** Merge key of the pod-template lists a strategic merge patch merges by key. */
+const POD_TEMPLATE_LIST_MERGE_KEYS: Record<string, string> = {
+  containers: 'name',
+  initContainers: 'name',
+  env: 'name',
+  imagePullSecrets: 'name',
+  volumes: 'name',
+  volumeMounts: 'mountPath',
+  ports: 'containerPort',
+}
+
+/**
+ * The strategic merge of a pod template, as the apiserver applies it: object
+ * members merge recursively; the lists of {@link POD_TEMPLATE_LIST_MERGE_KEYS}
+ * merge entry by entry on their key, and live entries the patch does not name
+ * are kept; any other list, and any scalar, is replaced; a `null` deletes.
+ */
+function strategicMergePodTemplate(live: unknown, patch: unknown, field?: string): unknown {
+  if (patch === null) return undefined
+  if (Array.isArray(patch)) {
+    const mergeKey = field === undefined ? undefined : POD_TEMPLATE_LIST_MERGE_KEYS[field]
+    if (mergeKey === undefined || !Array.isArray(live)) return structuredClone(patch)
+    const merged = structuredClone(live) as Array<Record<string, unknown>>
+    for (const entry of patch as Array<Record<string, unknown>>) {
+      const index = merged.findIndex(existing => existing[mergeKey] === entry[mergeKey])
+      if (index === -1) merged.push(structuredClone(entry))
+      else
+        merged[index] = strategicMergePodTemplate(merged[index], entry) as Record<string, unknown>
+    }
+    return merged
+  }
+  if (patch && typeof patch === 'object') {
+    const base =
+      live && typeof live === 'object' && !Array.isArray(live)
+        ? (structuredClone(live) as Record<string, unknown>)
+        : {}
+    for (const [member, value] of Object.entries(patch as Record<string, unknown>)) {
+      const next = strategicMergePodTemplate(base[member], value, member)
+      if (next === undefined) delete base[member]
+      else base[member] = next
+    }
+    return base
+  }
+  return patch
+}
+
+/** The operation of a JSON Patch request body at `path`; fails unless the body is an array. */
+function jsonPatchOpAt(body: unknown, path: string): JsonPatchOperation | undefined {
+  expect(Array.isArray(body)).toBe(true)
+  return (body as JsonPatchOperation[]).find(operation => operation.path === path)
+}
+
+const NO_SECRET_BEARING_FACT_PATH = '/status/terminalRunTeardown/noSecretBearingWorkloads'
+
+/**
+ * The bodies of the status patches that write the terminal
+ * `noSecretBearingWorkloads` fact, as a JSON Patch operation or as a merge-patch
+ * member, so "no fact was written" holds whichever way a write would be sent.
+ */
+function noSecretBearingFactWrites(): unknown[] {
+  return mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls
+    .map(([arg]) => (arg as { body?: unknown }).body)
+    .filter(body =>
+      Array.isArray(body)
+        ? (body as JsonPatchOperation[]).some(op => op.path === NO_SECRET_BEARING_FACT_PATH)
+        : (body as { status?: { terminalRunTeardown?: { noSecretBearingWorkloads?: unknown } } })
+            ?.status?.terminalRunTeardown?.noSecretBearingWorkloads !== undefined
+    )
+}
+
+/**
+ * A StatefulSet as kube-apiserver returns it after a create: the defaults a
+ * v1.35.1 server stored on the probe object of 2026-11-14 (issue #1349, P-1),
+ * applied to the fields this manifest has. `resources: {}` and the pod
+ * `securityContext: {}` are the two the template comparison does not strip, so
+ * the stored template differs from the rendered one on every update.
+ */
+function withApiServerDefaults(statefulSet: k8s.V1StatefulSet): k8s.V1StatefulSet {
+  const stored = structuredClone(statefulSet)
+  const spec = stored.spec!
+  spec.podManagementPolicy ??= 'OrderedReady'
+  spec.revisionHistoryLimit ??= 10
+  spec.persistentVolumeClaimRetentionPolicy ??= { whenDeleted: 'Retain', whenScaled: 'Retain' }
+  spec.updateStrategy ??= {
+    type: 'RollingUpdate',
+    rollingUpdate: { maxUnavailable: 1, partition: 0 },
+  }
+  const pod = spec.template.spec!
+  pod.dnsPolicy ??= 'ClusterFirst'
+  pod.restartPolicy ??= 'Always'
+  pod.schedulerName ??= 'default-scheduler'
+  pod.securityContext ??= {}
+  pod.terminationGracePeriodSeconds ??= 30
+  for (const container of [...pod.containers, ...(pod.initContainers ?? [])]) {
+    container.imagePullPolicy ??= 'IfNotPresent'
+    container.resources ??= {}
+    container.terminationMessagePath ??= '/dev/termination-log'
+    container.terminationMessagePolicy ??= 'File'
+  }
+  return stored
 }
 
 const LIVE_CLUSTER_IP = '10.0.0.7'
+
+// StatefulSet double used by every test unless a test overrides it: reads are
+// 404 until something creates the object, then return it with a ready status.
+const LIVE_STATEFULSET_STATUS = { observedGeneration: 1, readyReplicas: 1 }
+
+function installLiveStatefulSetStore(): void {
+  installLiveStore(
+    {
+      read: mockAppsApi.readNamespacedStatefulSet,
+      create: mockAppsApi.createNamespacedStatefulSet,
+      replace: mockAppsApi.replaceNamespacedStatefulSet,
+      patch: mockAppsApi.patchNamespacedStatefulSet,
+    },
+    LIVE_STATEFULSET_STATUS
+  )
+}
+
+/**
+ * Observe the StatefulSet WRC created with a test-chosen generation, spec and
+ * status. Reads still go through the live store, so an object WRC has not
+ * created reads as a 404 and the read before create sees what a real
+ * apiserver would.
+ */
+function observeLiveStatefulSetAs(observed: {
+  generation: number
+  spec: Record<string, unknown>
+  status: Record<string, unknown>
+}): void {
+  const storeRead = mockAppsApi.readNamespacedStatefulSet.getMockImplementation()!
+  mockAppsApi.readNamespacedStatefulSet.mockImplementation(
+    async (args: { name: string; namespace: string }) => {
+      const live = await storeRead(args)
+      return {
+        ...live,
+        metadata: { ...live.metadata, generation: observed.generation },
+        spec: { ...live.spec, ...observed.spec },
+        status: observed.status,
+      }
+    }
+  )
+}
 
 function installLiveServiceAndConfigMapStores(): void {
   installLiveStore(
@@ -357,14 +744,7 @@ describe('WorkflowRecipeReconciler', () => {
       },
       { observedGeneration: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 }
     )
-    mockAppsApi.readNamespacedStatefulSet.mockReset()
-    mockAppsApi.readNamespacedStatefulSet.mockResolvedValue({
-      metadata: { resourceVersion: '1' },
-      spec: { replicas: 1 },
-      status: { readyReplicas: 1 },
-    })
-    mockAppsApi.patchNamespacedStatefulSet.mockReset()
-    mockAppsApi.patchNamespacedStatefulSet.mockResolvedValue({})
+    installLiveStatefulSetStore()
     installLiveStore(
       {
         read: mockAppsApi.readNamespacedDaemonSet,
@@ -401,24 +781,34 @@ describe('WorkflowRecipeReconciler', () => {
     mockCoreApi.replaceNamespacedSecret.mockResolvedValue({})
     mockCoreApi.readNamespacedPersistentVolumeClaim.mockReset()
     mockCoreApi.readNamespacedPersistentVolumeClaim.mockRejectedValue({ code: 404 })
+    // A test that makes the StatefulSet Pod delete fail must not reach the next
+    // test's revocation teardown.
+    mockCoreApi.deleteCollectionNamespacedPod.mockReset()
+    mockCoreApi.deleteCollectionNamespacedPod.mockResolvedValue({})
     mockCustomApi.createNamespacedCustomObject.mockReset()
     mockCustomApi.createNamespacedCustomObject.mockResolvedValue({})
     mockCustomApi.replaceNamespacedCustomObject.mockReset()
     mockCustomApi.replaceNamespacedCustomObject.mockResolvedValue({})
     mockCustomApi.getNamespacedCustomObject.mockReset()
-    mockCustomApi.getNamespacedCustomObject.mockImplementation(({ name }: { name?: string }) =>
-      Promise.resolve({
-        metadata: {
-          uid: liveWorkflowRecipeUid(name),
-          resourceVersion: '1',
-          annotations: { 'clerum.io/network-ready': 'true' },
-          labels: { 'clerum.io/recipe': 'test-recipe' },
-        },
-        status: {
-          conditions: [{ type: 'ExternalEgressReady', status: 'True' }],
-        },
-        spec: { mcpServers: [] },
-      })
+    // No per-recipe Context exists until a test seeds one: the Context writer
+    // reads first (#760), and an object here would send every transport pass
+    // down the replace path instead of the create.
+    mockCustomApi.getNamespacedCustomObject.mockImplementation(
+      ({ name, plural }: { name?: string; plural?: string }) =>
+        plural === 'contexts'
+          ? Promise.reject({ code: 404 })
+          : Promise.resolve({
+              metadata: {
+                uid: liveWorkflowRecipeUid(name),
+                resourceVersion: '1',
+                annotations: { 'clerum.io/network-ready': 'true' },
+                labels: { 'clerum.io/recipe': 'test-recipe' },
+              },
+              status: {
+                conditions: [{ type: 'ExternalEgressReady', status: 'True' }],
+              },
+              spec: { mcpServers: [] },
+            })
     )
     mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
     mockNetworkingApi.createNamespacedNetworkPolicy.mockReset()
@@ -1318,7 +1708,12 @@ describe('WorkflowRecipeReconciler', () => {
         policyReady: true,
         verifiedAt: '2026-08-04T00:00:00.000Z',
       },
-      networkPolicies: { conflicts: [], retryPending: false },
+      networkPolicies: {
+        conflicts: [],
+        retryPending: false,
+        prune: 'converged',
+        legacy: 'removed',
+      },
     })
     const workflowReconcile = vi.fn()
     const setCodexReconcileContext = vi.fn()
@@ -1349,7 +1744,7 @@ describe('WorkflowRecipeReconciler', () => {
     const recipe = makeRecipe({
       spec: {
         agent: { provider: 'zai', model: 'glm-4.7' },
-        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
       },
     })
@@ -1377,7 +1772,12 @@ describe('WorkflowRecipeReconciler', () => {
     const reconcilePluginWorkloadSdkOnly = vi.fn().mockResolvedValue({
       phase: 'active',
       message: 'Plugin Workload SDK mcp-host registered',
-      networkPolicies: { conflicts: [], retryPending: false },
+      networkPolicies: {
+        conflicts: [],
+        retryPending: false,
+        prune: 'converged',
+        legacy: 'removed',
+      },
     })
     ;(
       reconciler as unknown as {
@@ -1399,7 +1799,7 @@ describe('WorkflowRecipeReconciler', () => {
       makeRecipe({
         spec: {
           agent: { provider: 'zai', model: 'glm-4.7' },
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
         },
       })
@@ -1417,7 +1817,12 @@ describe('WorkflowRecipeReconciler', () => {
     const reconcilePluginWorkloadSdkOnly = vi.fn().mockResolvedValue({
       phase: 'deploying',
       message: 'Plugin Workload SDK mcp-host starting',
-      networkPolicies: { conflicts: [], retryPending: false },
+      networkPolicies: {
+        conflicts: [],
+        retryPending: false,
+        prune: 'converged',
+        legacy: 'removed',
+      },
     })
     ;(
       reconciler as unknown as {
@@ -1439,7 +1844,7 @@ describe('WorkflowRecipeReconciler', () => {
       makeRecipe({
         spec: {
           agent: { provider: 'zai', model: 'glm-4.7' },
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
         },
       })
@@ -1475,7 +1880,7 @@ describe('WorkflowRecipeReconciler', () => {
       makeRecipe({
         spec: {
           agent: { provider: 'zai', model: 'glm-4.7' },
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
         },
         status: { phase: 'active', ...(conditions ? { conditions } : {}) },
@@ -1508,6 +1913,8 @@ describe('WorkflowRecipeReconciler', () => {
             },
           ],
           retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
         },
       })
 
@@ -1532,7 +1939,12 @@ describe('WorkflowRecipeReconciler', () => {
         phase: 'active',
         message: 'Plugin Workload SDK mcp-host registered',
         pluginWorkloadSdkBootstrapProof: bootstrapProof,
-        networkPolicies: { conflicts: [], retryPending: false },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
 
       const result = await reconciler.reconcile(sdkOnlyRecipe([ownershipCondition]))
@@ -1573,6 +1985,8 @@ describe('WorkflowRecipeReconciler', () => {
             },
           ],
           retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
         },
       })
 
@@ -1594,7 +2008,12 @@ describe('WorkflowRecipeReconciler', () => {
       const converged = stubSdkOnly({
         phase: 'failed',
         message: 'Plugin Workload SDK mcp-host could not start',
-        networkPolicies: { conflicts: [], retryPending: false },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
 
       const failedConverged = await reconciler.reconcile(sdkOnlyRecipe([ownershipCondition]))
@@ -1612,7 +2031,12 @@ describe('WorkflowRecipeReconciler', () => {
         phase: 'active',
         message: 'Plugin Workload SDK mcp-host registered',
         pluginWorkloadSdkBootstrapProof: bootstrapProof,
-        networkPolicies: { conflicts: [], retryPending: true },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: true,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
 
       const retrying = await reconciler.reconcile(sdkOnlyRecipe())
@@ -1635,7 +2059,12 @@ describe('WorkflowRecipeReconciler', () => {
         phase: 'active',
         message: 'Plugin Workload SDK mcp-host registered',
         pluginWorkloadSdkBootstrapProof: bootstrapProof,
-        networkPolicies: { conflicts: [], retryPending: false },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
 
       const steady = await reconciler.reconcile(sdkOnlyRecipe())
@@ -1655,7 +2084,12 @@ describe('WorkflowRecipeReconciler', () => {
       const pending = stubSdkOnly({
         phase: 'failed',
         message: 'Plugin Workload SDK mcp-host could not start',
-        networkPolicies: { conflicts: [], retryPending: true },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: true,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
 
       const retrying = await reconciler.reconcile(sdkOnlyRecipe())
@@ -1676,7 +2110,12 @@ describe('WorkflowRecipeReconciler', () => {
       const settled = stubSdkOnly({
         phase: 'failed',
         message: 'Plugin Workload SDK mcp-host could not start',
-        networkPolicies: { conflicts: [], retryPending: false },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
 
       const terminal = await reconciler.reconcile(sdkOnlyRecipe())
@@ -1701,7 +2140,7 @@ describe('WorkflowRecipeReconciler', () => {
       ).workflowReconciler.cleanupPluginWorkloadSdk = cleanupPluginWorkloadSdk
       const recipe = makeRecipe({
         spec: {
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         },
         status: {
           phase: 'active',
@@ -1717,6 +2156,7 @@ describe('WorkflowRecipeReconciler', () => {
       expect(cleanupPluginWorkloadSdk).toHaveBeenCalledTimes(1)
       expect(cleanupPluginWorkloadSdk).toHaveBeenCalledWith('test-recipe', {
         preserveWorkflowRuntime: false,
+        recipeUid: 'uid-123',
       })
       expect(sdkOnly).not.toHaveBeenCalled()
       expect(result.phase).not.toBe('failed')
@@ -1738,6 +2178,121 @@ describe('WorkflowRecipeReconciler', () => {
         'WorkflowNetworkPolicyOwnership'
       )
     })
+
+    // R4-L3: the teardown removed every SDK-owned policy, including the
+    // legacy one by name, so the lane without an SDK runtime is `unmanaged`:
+    // a prune it can no longer finish is not carried as PrunePending.
+    const prunePendingMarker = () =>
+      buildNetworkPolicyConvergedCondition(
+        { apply: 'converged', prune: 'pending' },
+        '2026-09-23T10:00:00.000Z',
+        undefined
+      )!
+    const capabilityRemovedRecipe = (phase: string, conditions: unknown[]) =>
+      makeRecipe({
+        spec: {
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
+        },
+        status: {
+          phase,
+          pluginWorkloadSdk: { state: 'validated', promptBridge: true, clientNotifications: false },
+          conditions,
+        },
+      } as Partial<WorkflowRecipeCRD>)
+    const stubCapabilityRemovalTeardown = () => {
+      stubSdkOnly({})
+      const cleanupPluginWorkloadSdk = vi.fn().mockResolvedValue(undefined)
+      ;(
+        reconciler as unknown as {
+          workflowReconciler: { cleanupPluginWorkloadSdk: typeof cleanupPluginWorkloadSdk }
+        }
+      ).workflowReconciler.cleanupPluginWorkloadSdk = cleanupPluginWorkloadSdk
+      return cleanupPluginWorkloadSdk
+    }
+
+    it.each(['SDK-never-published', 'steps-removed'] as const)(
+      'R5-L1: %s without an SDK runtime or teardown keeps its published apply, prune and legacy facts',
+      async history => {
+        const cleanup = stubCapabilityRemovalTeardown()
+        const inner = (reconciler as unknown as { workflowReconciler: WorkflowReconciler })
+          .workflowReconciler
+        const retryLegacy = vi.fn().mockResolvedValue('pending')
+        inner.retryLegacyMcpServersInternetEgressDelete = retryLegacy
+        inner.legacyMcpServersInternetEgressRetryDelayMs = vi.fn().mockReturnValue(60_000)
+        const facts = networkPolicyMarkerConditions(
+          {
+            kind: 'reconcile',
+            summary: { conflicts: [], retryPending: true, prune: 'pending', legacy: 'pending' },
+          },
+          [],
+          '2026-09-23T10:00:00.000Z'
+        )
+        const recipe = makeRecipe({
+          spec: {
+            workloads: [
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
+            ],
+            ...(history === 'steps-removed' ? { steps: [] } : {}),
+          },
+          status: {
+            phase: 'active',
+            conditions: [ownershipCondition, ...facts],
+            ...(history === 'steps-removed' ? { workflowExecution: { phase: 'completed' } } : {}),
+          },
+        })
+        expect(recipe.spec.pluginWorkloadSdk).toBeUndefined()
+        expect(recipe.status?.pluginWorkloadSdk).toBeUndefined()
+
+        const result = await reconciler.reconcile(recipe)
+
+        expect(retryLegacy).toHaveBeenCalledWith('test-recipe', 'uid-123')
+        expect(cleanup).not.toHaveBeenCalled()
+        expect(result.networkPolicyOwnershipConditions).toBeUndefined()
+        expect(result.requeueAfterMs).toBe(60_000)
+        expect(result.requeueOperation).toBe('legacy-network-policy-delete')
+        await reconciler.patchStatus(recipe, result)
+        const published = mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.at(-1)![0].body
+          .status.conditions as StatusCondition[]
+        for (const fact of [ownershipCondition, ...facts]) {
+          expect(published).toContainEqual(fact)
+        }
+      }
+    )
+
+    it('R4-L3: clears a published PrunePending marker once the SDK capability is removed from the spec', async () => {
+      const cleanupPluginWorkloadSdk = stubCapabilityRemovalTeardown()
+      const recipe = capabilityRemovedRecipe('active', [ownershipCondition, prunePendingMarker()])
+
+      const result = await reconciler.reconcile(recipe)
+
+      // Liveness witness: the capability-removal teardown ran.
+      expect(cleanupPluginWorkloadSdk).toHaveBeenCalledWith('test-recipe', {
+        preserveWorkflowRuntime: false,
+        recipeUid: 'uid-123',
+      })
+      expect(result.phase).not.toBe('failed')
+      expect(result.networkPolicyOwnershipConditions).toEqual([])
+    })
+
+    it('R4-L3: clears a published PrunePending marker when the SDK capability is removed from a failed recipe', async () => {
+      const cleanupPluginWorkloadSdk = stubCapabilityRemovalTeardown()
+      const recipe = capabilityRemovedRecipe('failed', [ownershipCondition, prunePendingMarker()])
+
+      await reconciler.reconcile(recipe)
+
+      // Liveness witness: the capability-removal teardown ran.
+      expect(cleanupPluginWorkloadSdk).toHaveBeenCalledWith('test-recipe', {
+        preserveWorkflowRuntime: false,
+        recipeUid: 'uid-123',
+      })
+      const conditionPatches = mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls
+        .map(call => call[0].body.status)
+        .filter(status => Object.keys(status).length === 1 && 'conditions' in status)
+      expect(conditionPatches).toHaveLength(1)
+      const types = (conditionPatches[0].conditions as Array<{ type: string }>).map(c => c.type)
+      expect(types).not.toContain('WorkflowNetworkPoliciesConverged')
+      expect(types).not.toContain('WorkflowNetworkPolicyOwnership')
+    })
   })
 
   // awaiting_policy waits for an operator grant. The grant arrives by event
@@ -1749,7 +2304,12 @@ describe('WorkflowRecipeReconciler', () => {
       const reconcilePluginWorkloadSdkOnly = vi.fn().mockResolvedValue({
         phase: 'awaiting_policy',
         message: 'operator policy pending (policy_not_ready)',
-        networkPolicies: { conflicts: [], retryPending: false },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
       ;(
         reconciler as unknown as {
@@ -1770,7 +2330,7 @@ describe('WorkflowRecipeReconciler', () => {
       const recipe = makeRecipe({
         spec: {
           agent: { provider: 'zai', model: 'glm-4.7' },
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
         },
       })
@@ -1827,6 +2387,7 @@ describe('WorkflowRecipeReconciler', () => {
     expect(result.phase).toBe('active')
     expect(cleanupPluginWorkloadSdk).toHaveBeenCalledWith('test-recipe', {
       preserveWorkflowRuntime: false,
+      recipeUid: 'uid-123',
     })
     expect(workflowReconcile).not.toHaveBeenCalled()
   })
@@ -1857,6 +2418,7 @@ describe('WorkflowRecipeReconciler', () => {
       expect(result.phase).toBe(phase)
       expect(cleanupPluginWorkloadSdk).toHaveBeenCalledWith('test-recipe', {
         preserveWorkflowRuntime: false,
+        recipeUid: 'uid-123',
       })
     }
   )
@@ -1889,7 +2451,7 @@ describe('WorkflowRecipeReconciler', () => {
           pluginWorkloadSdk: { state: 'validated', promptBridge: true, clientNotifications: false },
         },
         spec: {
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
         },
       })
@@ -1902,9 +2464,68 @@ describe('WorkflowRecipeReconciler', () => {
     })
     expect(cleanupPluginWorkloadSdk).toHaveBeenCalledWith('test-recipe', {
       preserveWorkflowRuntime: false,
+      recipeUid: 'uid-123',
     })
     expect(workflowReconcile).not.toHaveBeenCalled()
   })
+
+  it.each(['kill-switch', 'capability-removal'] as const)(
+    'R5-L2: %s cleanup passes the live UID and preserves the exact legacy backoff',
+    async branch => {
+      const cleanup = vi.fn()
+      const retry = vi.fn()
+      const delay = vi.fn()
+      const internal = reconciler as unknown as {
+        config: { pluginWorkloadSdkEnabled: boolean }
+        workflowReconciler: unknown
+      }
+      internal.config.pluginWorkloadSdkEnabled = branch !== 'kill-switch'
+      internal.workflowReconciler = {
+        cleanupPluginWorkloadSdk: cleanup,
+        retryLegacyMcpServersInternetEgressDelete: retry,
+        legacyMcpServersInternetEgressRetryDelayMs: delay,
+      }
+      const conditions = networkPolicyMarkerConditions(
+        {
+          kind: 'reconcile',
+          summary: { conflicts: [], retryPending: true, prune: 'pending', legacy: 'pending' },
+        },
+        [],
+        '2026-09-23T10:00:00.000Z'
+      )
+      const recipe = makeRecipe({
+        spec: {
+          workloads: [],
+          ...(branch === 'kill-switch' ? { pluginWorkloadSdk: { allowedCallers: [] } } : {}),
+        },
+        status: {
+          phase: 'active',
+          conditions,
+          pluginWorkloadSdk: { state: 'validated', promptBridge: true, clientNotifications: false },
+        },
+      })
+      for (const remaining of [60_000, 40_123, 999]) {
+        cleanup.mockRejectedValue(
+          new LegacyNetworkPolicyDeletePendingError('test-recipe', remaining)
+        )
+        const result = await reconciler.reconcile(recipe)
+        expect(cleanup).toHaveBeenLastCalledWith('test-recipe', {
+          preserveWorkflowRuntime: false,
+          recipeUid: 'uid-123',
+        })
+        expect(result.requeueAfterMs).toBe(remaining)
+        expect(result.requeueFixedInterval).toBe(true)
+        expect(result.requeueOperation).toBeUndefined()
+        expect(result.skipStatusPatch).toBe(true)
+        expect(result.networkPolicyOwnershipConditions).toBeUndefined()
+        expect(result.pluginWorkloadSdkTeardownConfirmed).toBeUndefined()
+        expect(recipe.status?.conditions).toEqual(conditions)
+      }
+      expect(retry).not.toHaveBeenCalled()
+      expect(delay).not.toHaveBeenCalled()
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).not.toHaveBeenCalled()
+    }
+  )
 
   // The kill switch returns before the SDK-only lane, which is the only path
   // that clears the ownership condition. With the runtime torn down no policy
@@ -1938,7 +2559,7 @@ describe('WorkflowRecipeReconciler', () => {
         conditions: [ownershipConflict],
       },
       spec: {
-        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
       },
     } as Partial<WorkflowRecipeCRD>)
@@ -2030,8 +2651,8 @@ describe('WorkflowRecipeReconciler', () => {
   })
 
   it('treats a fully-ready StatefulSet as ready when observedGeneration transiently lags', async () => {
-    mockAppsApi.readNamespacedStatefulSet.mockRejectedValueOnce({ code: 404 }).mockResolvedValue({
-      metadata: { resourceVersion: '265', generation: 265 },
+    observeLiveStatefulSetAs({
+      generation: 265,
       spec: { replicas: 1 },
       status: { observedGeneration: 264, readyReplicas: 1 },
     })
@@ -2117,8 +2738,8 @@ describe('WorkflowRecipeReconciler', () => {
   })
 
   it('degrades when a child StatefulSet was externally scaled below recipe replicas', async () => {
-    mockAppsApi.readNamespacedStatefulSet.mockRejectedValueOnce({ code: 404 }).mockResolvedValue({
-      metadata: { resourceVersion: '2', generation: 2 },
+    observeLiveStatefulSetAs({
+      generation: 2,
       spec: { replicas: 0 },
       status: { observedGeneration: 2, readyReplicas: 0 },
     })
@@ -2938,12 +3559,7 @@ describe('WorkflowRecipeReconciler', () => {
         .mockReset()
         .mockResolvedValue({ metadata: { resourceVersion: '1' } })
       mockAppsApi.replaceNamespacedDeployment.mockReset().mockResolvedValue({})
-      mockAppsApi.createNamespacedStatefulSet.mockReset().mockResolvedValue({})
-      mockAppsApi.readNamespacedStatefulSet
-        .mockReset()
-        .mockResolvedValue({ metadata: { resourceVersion: '1' } })
-      mockAppsApi.patchNamespacedStatefulSet.mockReset().mockResolvedValue({})
-      mockAppsApi.replaceNamespacedStatefulSet.mockReset().mockResolvedValue({})
+      installLiveStatefulSetStore()
       mockAppsApi.createNamespacedDaemonSet.mockReset().mockResolvedValue({})
       mockAppsApi.readNamespacedDaemonSet
         .mockReset()
@@ -3219,7 +3835,7 @@ describe('WorkflowRecipeReconciler', () => {
           makeRecipe({
             spec: {
               workloads: [
-                { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 9090 },
+                { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 9090 },
               ],
             },
           })
@@ -3258,7 +3874,7 @@ describe('WorkflowRecipeReconciler', () => {
         const recipe = makeRecipe({
           spec: {
             workloads: [
-              { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
             ],
             steps: [{ id: 'run', run: snippetRun() }],
           },
@@ -3266,9 +3882,13 @@ describe('WorkflowRecipeReconciler', () => {
         const deployWorkflowWorkloads = () =>
           (
             reconciler as unknown as {
-              deployWorkflowWorkloads: (r: WorkflowRecipeCRD, n: string) => Promise<unknown>
+              deployWorkflowWorkloads: (
+                r: WorkflowRecipeCRD,
+                n: string,
+                oauthBrokerTokenReapedEarly: boolean
+              ) => Promise<unknown>
             }
-          ).deployWorkflowWorkloads(recipe, recipe.metadata.name)
+          ).deployWorkflowWorkloads(recipe, recipe.metadata.name, false)
         await deployWorkflowWorkloads()
         const created = onlyPost(mockCoreApi.createNamespacedService)
         const name = created.body.metadata.name
@@ -3286,7 +3906,7 @@ describe('WorkflowRecipeReconciler', () => {
         const recipe = makeRecipe({
           spec: {
             workloads: [
-              { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
             ],
             resources: [res],
           },
@@ -3315,7 +3935,7 @@ describe('WorkflowRecipeReconciler', () => {
           makeRecipe({
             spec: {
               workloads: [
-                { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+                { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
               ],
               resources: [res],
             },
@@ -3386,7 +4006,7 @@ describe('WorkflowRecipeReconciler', () => {
         const recipe = makeRecipe({
           spec: {
             workloads: [
-              { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
             ],
             resources: [res],
           },
@@ -3427,7 +4047,7 @@ describe('WorkflowRecipeReconciler', () => {
         const recipe = makeRecipe({
           spec: {
             workloads: [
-              { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
             ],
             resources: [res],
           },
@@ -3490,7 +4110,7 @@ describe('WorkflowRecipeReconciler', () => {
         makeRecipe({
           spec: {
             workloads: [
-              { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
             ],
             resources: [res],
           },
@@ -3747,6 +4367,178 @@ describe('WorkflowRecipeReconciler', () => {
       )
     })
 
+    // #760: the StatefulSet writer reads before it creates, so a pass over an
+    // object that already exists writes nothing. Every read and create count
+    // below is filtered by name, because the same read serves the readiness
+    // probe and the legacy checks. Patch counts stay unfiltered: nothing else
+    // patches a StatefulSet, so the unfiltered zero is the stricter assertion.
+    describe('read-first StatefulSet apply (#760)', () => {
+      type StsBody = {
+        metadata: { name: string; annotations: Record<string, string> }
+        spec: Record<string, unknown>
+      }
+      const workload = { id: 'db', type: 'statefulset' as const, image: 'postgres:16' }
+      const recipe = makeRecipe({ spec: { workloads: [workload] } })
+      const namespace = 'sandbox-recipes'
+      const ensure = () =>
+        (
+          reconciler as unknown as {
+            ensureStatefulSet: (w: unknown, r: unknown, l: string, s: unknown) => Promise<void>
+          }
+        ).ensureStatefulSet(workload, recipe, 'minimal', {})
+      const create = mockAppsApi.createNamespacedStatefulSet
+      const read = mockAppsApi.readNamespacedStatefulSet
+      const patch = mockAppsApi.patchNamespacedStatefulSet
+      const createdBody = (call = 0) => create.mock.calls[call][0].body as StsBody
+      const loggedFor = (level: ReturnType<typeof vi.fn>, message: string, name: string) =>
+        level.mock.calls.filter(
+          ([msg, ctx]) => msg === message && (ctx as { name?: string })?.name === name
+        ).length
+
+      it('S1: an existing StatefulSet with the same hash is read and nothing is written', async () => {
+        await ensure()
+        const name = createdBody().metadata.name
+        create.mockClear()
+        read.mockClear()
+        patch.mockClear()
+
+        const logs = captureLoggerLevels(['info', 'debug'] as const)
+        try {
+          await ensure()
+          expect(
+            loggedFor(logs.calls.info, 'StatefulSet spec hash unchanged; skipping update', name)
+          ).toBe(1)
+        } finally {
+          logs.restore()
+        }
+        expect(readsOf(read, name, namespace)).toBe(1)
+        expect(postsOf(create, name)).toBe(0)
+        expect(patch).toHaveBeenCalledTimes(0)
+      })
+
+      it('S2: an absent StatefulSet is read, then created', async () => {
+        const logs = captureLoggerLevels(['info', 'debug'] as const)
+        try {
+          await ensure()
+          const name = createdBody().metadata.name
+          expect(loggedFor(logs.calls.info, 'Created StatefulSet', name)).toBe(1)
+          expect(postsOf(create, name)).toBe(1)
+          expect(readsOf(read, name, namespace)).toBe(1)
+          const readOrder =
+            read.mock.invocationCallOrder[
+              read.mock.calls.findIndex(([a]) => (a as { name: string }).name === name)
+            ]
+          expect(readOrder).toBeLessThan(create.mock.invocationCallOrder[0])
+        } finally {
+          logs.restore()
+        }
+      })
+
+      it('S3: a create conflict with an identical object re-reads it and skips the update', async () => {
+        const storeCreate = create.getMockImplementation()!
+        create.mockImplementationOnce(async (args: { namespace: string; body: StsBody }) => {
+          await storeCreate(args)
+          throw { code: 409 }
+        })
+
+        const logs = captureLoggerLevels(['info', 'debug'] as const)
+        try {
+          await ensure()
+          const name = createdBody().metadata.name
+          expect(
+            loggedFor(logs.calls.info, 'StatefulSet spec hash unchanged; skipping update', name)
+          ).toBe(1)
+          expect(readsOf(read, name, namespace)).toBe(2)
+        } finally {
+          logs.restore()
+        }
+        expect(patch).toHaveBeenCalledTimes(0)
+      })
+
+      it('S3b: a create conflict with a drifted object re-reads it and patches it', async () => {
+        const storeCreate = create.getMockImplementation()!
+        create.mockImplementationOnce(async (args: { namespace: string; body: StsBody }) => {
+          const other = structuredClone(args.body)
+          other.metadata.annotations = {
+            ...other.metadata.annotations,
+            [SPEC_HASH]: 'other-writer',
+          }
+          other.spec = { ...other.spec, replicas: 3 }
+          await storeCreate({ namespace: args.namespace, body: other })
+          throw { code: 409 }
+        })
+
+        await ensure()
+
+        const desired = createdBody()
+        expect(readsOf(read, desired.metadata.name, namespace)).toBe(2)
+        expect(patch).toHaveBeenCalledTimes(1)
+        const sent = patch.mock.calls[0][0] as { name: string; body: JsonPatchOperation[] }
+        expect(sent.name).toBe(desired.metadata.name)
+        // Issue #1349 (P-1) — the body is a JSON Patch: the other writer's object
+        // has annotations, so the hash is added as one member of them.
+        expect(jsonPatchOpAt(sent.body, '/metadata/annotations/clerum.io~1spec-hash')).toEqual({
+          op: 'add',
+          path: '/metadata/annotations/clerum.io~1spec-hash',
+          value: desired.metadata.annotations[SPEC_HASH],
+        })
+        expect(jsonPatchOpAt(sent.body, '/spec/replicas')).toEqual({
+          op: 'add',
+          path: '/spec/replicas',
+          value: desired.spec.replicas,
+        })
+      })
+
+      it('S4: a read error other than 404 is rethrown and nothing is created', async () => {
+        const failure = { code: 500 }
+        read.mockImplementation(async () => {
+          throw failure
+        })
+
+        await expect(ensure()).rejects.toBe(failure)
+
+        // Witness: the failing read happened; the create (which would succeed) did not.
+        const writerReads = read.mock.calls.filter(
+          ([args]) => args.namespace === namespace && String(args.name).includes(workload.id)
+        )
+        expect(writerReads).toHaveLength(1)
+        expect(create).toHaveBeenCalledTimes(0)
+        expect(patch).toHaveBeenCalledTimes(0)
+      })
+
+      it('S5: an object that vanishes after the create conflict asks for a fresh reconcile', async () => {
+        create.mockRejectedValueOnce({ code: 409 })
+
+        const outcome = ensure()
+
+        await expect(outcome).rejects.toBeInstanceOf(ResourceVanishedAfterConflictError)
+        // The cause is the 404 of the re-read, as in ensureTransportService.
+        await expect(outcome).rejects.toMatchObject({ cause: { code: 404 } })
+        const name = createdBody().metadata.name
+        expect(readsOf(read, name, namespace)).toBe(2)
+        expect(patch).toHaveBeenCalledTimes(0)
+      })
+
+      it('S6: the second reconcile of a recipe whose StatefulSet exists writes no StatefulSet', async () => {
+        await reconciler.reconcile(recipe)
+        const name = createdBody().metadata.name
+        // Witness for the first pass: it did create the object.
+        expect(postsOf(create, name)).toBe(1)
+        create.mockClear()
+
+        const logs = captureLoggerLevels(['info', 'debug'] as const)
+        try {
+          await reconciler.reconcile(recipe)
+          expect(
+            loggedFor(logs.calls.info, 'StatefulSet spec hash unchanged; skipping update', name)
+          ).toBe(1)
+        } finally {
+          logs.restore()
+        }
+        expect(postsOf(create, name)).toBe(0)
+      })
+    })
+
     it('does NOT replace a StatefulSet whose spec-hash is unchanged', async () => {
       const workload = { id: 'db', type: 'statefulset' as const, image: 'postgres:16' }
       const recipe = makeRecipe({ spec: { workloads: [workload] } })
@@ -3764,21 +4556,320 @@ describe('WorkflowRecipeReconciler', () => {
       ).ensureStatefulSet(workload, recipe, 'minimal', {})
       expect(createdBody!.metadata.annotations[SPEC_HASH]).toBeDefined()
 
+      // Not reached on the read-first path (#760). If the writer went back to
+      // POST-first, this 409 would keep the old path working and only the
+      // zero-create assertion below would catch it.
       mockAppsApi.createNamespacedStatefulSet.mockRejectedValue({ code: 409 })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
       mockAppsApi.readNamespacedStatefulSet.mockResolvedValue({
         metadata: { resourceVersion: '9', annotations: createdBody!.metadata.annotations },
         spec: createdBody!.spec,
       })
       mockAppsApi.replaceNamespacedStatefulSet.mockClear()
+      mockAppsApi.readNamespacedStatefulSet.mockClear()
+      const name = (createdBody! as unknown as { metadata: { name: string } }).metadata.name
 
-      await (
-        reconciler as unknown as {
-          ensureStatefulSet: (w: unknown, r: unknown, l: string, s: unknown) => Promise<void>
-        }
-      ).ensureStatefulSet(workload, recipe, 'minimal', {})
+      // Liveness witnesses for the negative assertions below: the writer read
+      // this object and took the unchanged-hash branch.
+      const logs = captureLoggerLevels(['info', 'debug'] as const)
+      try {
+        await (
+          reconciler as unknown as {
+            ensureStatefulSet: (w: unknown, r: unknown, l: string, s: unknown) => Promise<void>
+          }
+        ).ensureStatefulSet(workload, recipe, 'minimal', {})
+        expect(
+          logs.calls.info.mock.calls.filter(
+            ([msg, ctx]) =>
+              msg === 'StatefulSet spec hash unchanged; skipping update' &&
+              (ctx as { name?: string })?.name === name
+          )
+        ).toHaveLength(1)
+      } finally {
+        logs.restore()
+      }
+      expect(readsOf(mockAppsApi.readNamespacedStatefulSet, name, 'sandbox-recipes')).toBe(1)
 
       expect(mockAppsApi.replaceNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
       expect(mockAppsApi.patchNamespacedStatefulSet).not.toHaveBeenCalled()
+    })
+
+    // Issue #1349 (P-1) — a StatefulSet update replaces the pod template with a
+    // JSON Patch. A strategic merge kept the env entries, pull Secrets and volumes
+    // the new template omits; these tests read the object the store holds after
+    // the patch, through the store's strategic and JSON Patch branches.
+    describe('StatefulSet template replace (issue #1349)', () => {
+      const namespace = 'sandbox-recipes'
+      const recipe = makeRecipe({ spec: { workloads: [] } })
+      type StsWorkload = Parameters<typeof buildStatefulSet>[0]
+      const ensure = (workload: StsWorkload) =>
+        (
+          reconciler as unknown as {
+            ensureStatefulSet: (w: unknown, r: unknown, l: string, s: unknown) => Promise<void>
+          }
+        ).ensureStatefulSet(workload, recipe, 'minimal', {})
+      const stsNameOf = (workload: StsWorkload) =>
+        buildStatefulSet(workload, recipe, 'minimal', undefined).statefulSet.metadata!.name!
+      const stored = async (name: string) =>
+        (await mockAppsApi.readNamespacedStatefulSet({ name, namespace })) as k8s.V1StatefulSet
+
+      it('T-P1-0: the store merges a strategic pod-template patch as the API server does', async () => {
+        // The server-confirmed case (kube-apiserver v1.35.1): a strategic merge
+        // whose template names env [PLAIN] and no imagePullSecrets keeps API_KEY
+        // and the pull Secret; only the annotation changes.
+        await mockAppsApi.createNamespacedStatefulSet({
+          namespace: 'p1-probe',
+          body: {
+            apiVersion: 'apps/v1',
+            kind: 'StatefulSet',
+            metadata: {
+              name: 'p1-probe',
+              namespace: 'p1-probe',
+              annotations: { 'clerum.io/spec-hash': 'old' },
+            },
+            spec: {
+              serviceName: 'p1-probe',
+              replicas: 0,
+              selector: { matchLabels: { app: 'p1-probe' } },
+              template: {
+                metadata: { labels: { app: 'p1-probe' } },
+                spec: {
+                  imagePullSecrets: [{ name: 'foreign-pull' }],
+                  containers: [
+                    {
+                      name: 'app',
+                      image: 'busybox:1.36',
+                      env: [
+                        { name: 'PLAIN', value: '1' },
+                        {
+                          name: 'API_KEY',
+                          valueFrom: { secretKeyRef: { name: 'foreign-creds', key: 'api-key' } },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        })
+
+        await mockAppsApi.patchNamespacedStatefulSet({
+          name: 'p1-probe',
+          namespace: 'p1-probe',
+          body: {
+            metadata: { annotations: { 'clerum.io/spec-hash': 'new' } },
+            spec: {
+              template: {
+                metadata: { labels: { app: 'p1-probe' } },
+                spec: {
+                  containers: [
+                    { name: 'app', image: 'busybox:1.36', env: [{ name: 'PLAIN', value: '1' }] },
+                  ],
+                },
+              },
+            },
+          },
+        })
+
+        const after = (await mockAppsApi.readNamespacedStatefulSet({
+          name: 'p1-probe',
+          namespace: 'p1-probe',
+        })) as k8s.V1StatefulSet
+        expect(after.metadata?.annotations?.['clerum.io/spec-hash']).toBe('new')
+        expect(after.spec?.template.spec?.containers[0].env).toEqual([
+          { name: 'PLAIN', value: '1' },
+          {
+            name: 'API_KEY',
+            valueFrom: { secretKeyRef: { key: 'api-key', name: 'foreign-creds' } },
+          },
+        ])
+        expect(after.spec?.template.spec?.imagePullSecrets).toEqual([{ name: 'foreign-pull' }])
+      })
+
+      it('T-P1-2: an update that drops an env entry and a volume mount removes them from the stored template', async () => {
+        const oldWorkload: StsWorkload = {
+          id: 'db',
+          type: 'statefulset',
+          image: 'postgres:16',
+          env: [
+            { name: 'A', value: '1' },
+            { name: 'B', value: '2' },
+          ],
+          volumeMounts: [{ name: 'scratch', mountPath: '/scratch' }],
+        }
+        const newWorkload: StsWorkload = {
+          id: 'db',
+          type: 'statefulset',
+          image: 'postgres:16',
+          env: [{ name: 'A', value: '1' }],
+        }
+        const name = stsNameOf(oldWorkload)
+        await ensure(oldWorkload)
+        const before = await stored(name)
+        expect(before.spec!.template.spec!.containers[0].env?.map(e => e.name)).toContain('B')
+        expect(before.spec!.template.spec!.volumes?.map(v => v.name)).toContain('scratch')
+        mockAppsApi.patchNamespacedStatefulSet.mockClear()
+
+        await ensure(newWorkload)
+
+        // Witness: the update was sent.
+        expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+        const after = await stored(name)
+        const container = after.spec!.template.spec!.containers[0]
+        expect(container.env?.map(e => e.name)).toContain('A')
+        expect(container.env?.map(e => e.name)).not.toContain('B')
+        expect((container.volumeMounts ?? []).filter(m => m.mountPath === '/scratch')).toEqual([])
+        expect(
+          (after.spec!.template.spec!.volumes ?? []).filter(v => v.name === 'scratch')
+        ).toEqual([])
+      })
+
+      it('T-P1-3: the update is a JSON Patch that replaces the template, sent as application/json-patch+json', async () => {
+        const actual =
+          await vi.importActual<typeof import('@kubernetes/client-node')>('@kubernetes/client-node')
+        const setHeader = vi.mocked(k8s.setHeaderMiddleware)
+        const oldWorkload: StsWorkload = { id: 'db', type: 'statefulset', image: 'postgres:15' }
+        const newWorkload: StsWorkload = { id: 'db', type: 'statefulset', image: 'postgres:16' }
+        await ensure(oldWorkload)
+        mockAppsApi.patchNamespacedStatefulSet.mockClear()
+        setHeader.mockImplementation(actual.setHeaderMiddleware)
+        try {
+          await ensure(newWorkload)
+        } finally {
+          setHeader.mockImplementation(() => ({}) as ReturnType<typeof actual.setHeaderMiddleware>)
+        }
+
+        expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+        const [args, options] = mockAppsApi.patchNamespacedStatefulSet.mock.calls[0] as [
+          { body: unknown },
+          { middleware: Array<{ pre: (context: unknown) => unknown }> },
+        ]
+        const desiredTemplate = buildStatefulSet(newWorkload, recipe, 'minimal', {} as never)
+          .statefulSet.spec!.template
+        expect(jsonPatchOpAt(args.body, '/spec/template')).toEqual({
+          op: 'replace',
+          path: '/spec/template',
+          value: desiredTemplate,
+        })
+        expect(
+          jsonPatchOpAt(args.body, '/metadata/annotations/clerum.io~1spec-hash')?.value
+        ).toEqual(expect.any(String))
+        const paths = (args.body as JsonPatchOperation[]).map(operation => operation.path)
+        for (const field of ['volumeClaimTemplates', 'selector', 'serviceName']) {
+          expect(paths.filter(path => path.startsWith(`/spec/${field}`))).toEqual([])
+        }
+        // The header the middleware sets on the request.
+        const setHeaderParam = vi.fn()
+        expect(options.middleware).toHaveLength(1)
+        options.middleware[0].pre({ setHeaderParam })
+        expect(setHeaderParam).toHaveBeenCalledWith('Content-Type', 'application/json-patch+json')
+      })
+
+      // R1-M2 — `kubectl rollout restart` writes restartedAt on the stored pod
+      // template. The update carries it over, so replacing the template does not
+      // remove it and start one more rollout.
+      for (const shape of ['as WRC sent it', 'as the API server stores it'] as const) {
+        it(`T-R3-M2-1: a replicas-only update keeps restartedAt on a template stored ${shape} (issue #1349)`, async () => {
+          const RESTARTED_AT = 'kubectl.kubernetes.io/restartedAt'
+          const one: StsWorkload = {
+            id: 'db',
+            type: 'statefulset',
+            image: 'postgres:16',
+            replicas: 1,
+          }
+          const name = stsNameOf(one)
+          await ensure(one)
+          const created = await stored(name)
+          const live = shape === 'as WRC sent it' ? created : withApiServerDefaults(created)
+          live.spec!.template.metadata = {
+            ...live.spec!.template.metadata,
+            annotations: {
+              ...live.spec!.template.metadata?.annotations,
+              [RESTARTED_AT]: '2026-11-16T10:00:00Z',
+            },
+          }
+          await mockAppsApi.replaceNamespacedStatefulSet({ name, namespace, body: live })
+          mockAppsApi.patchNamespacedStatefulSet.mockClear()
+
+          await ensure({ ...one, replicas: 2 })
+
+          // Witness: the update was sent and stored.
+          expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+          const after = await stored(name)
+          expect(after.spec!.replicas).toBe(2)
+          expect(after.spec!.template.metadata?.annotations?.[RESTARTED_AT]).toBe(
+            '2026-11-16T10:00:00Z'
+          )
+          const body = mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body
+          const templateOp = jsonPatchOpAt(body, '/spec/template')
+          if (shape === 'as the API server stores it') {
+            // The defaults keep the template in the patch: the replace value
+            // itself carries the annotation.
+            expect(templateOp?.op).toBe('replace')
+            expect(
+              (templateOp!.value as k8s.V1PodTemplateSpec).metadata?.annotations?.[RESTARTED_AT]
+            ).toBe('2026-11-16T10:00:00Z')
+          } else {
+            expect(templateOp).toBeUndefined()
+          }
+          // The annotation is not part of the hashed manifest: the same spec
+          // again is a no-op.
+          await ensure({ ...one, replicas: 2 })
+          expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+        })
+      }
+
+      it('T-R3-M2-2: the template replace still drops every other annotation only the stored template has (issue #1349)', async () => {
+        const one: StsWorkload = {
+          id: 'db',
+          type: 'statefulset',
+          image: 'postgres:16',
+          replicas: 1,
+        }
+        const name = stsNameOf(one)
+        await ensure(one)
+        const live = withApiServerDefaults(await stored(name))
+        live.spec!.template.metadata = {
+          ...live.spec!.template.metadata,
+          annotations: {
+            ...live.spec!.template.metadata?.annotations,
+            'kubectl.kubernetes.io/restartedAt': '2026-11-16T10:00:00Z',
+            'example.com/injected': 'by-another-writer',
+          },
+        }
+        await mockAppsApi.replaceNamespacedStatefulSet({ name, namespace, body: live })
+        mockAppsApi.patchNamespacedStatefulSet.mockClear()
+
+        await ensure({ ...one, replicas: 2 })
+
+        // Witness: the template was replaced, and restartedAt came through it.
+        const body = mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body
+        expect(jsonPatchOpAt(body, '/spec/template')?.op).toBe('replace')
+        const annotations = (await stored(name)).spec!.template.metadata?.annotations ?? {}
+        expect(annotations['kubectl.kubernetes.io/restartedAt']).toBe('2026-11-16T10:00:00Z')
+        expect(annotations).not.toHaveProperty('example.com/injected')
+      })
+
+      it('T-P1-4: an existing StatefulSet without annotations gets the hash annotation', async () => {
+        const oldWorkload: StsWorkload = { id: 'db', type: 'statefulset', image: 'postgres:15' }
+        const newWorkload: StsWorkload = { id: 'db', type: 'statefulset', image: 'postgres:16' }
+        const name = stsNameOf(oldWorkload)
+        await ensure(oldWorkload)
+        const legacy = await stored(name)
+        delete legacy.metadata!.annotations
+        await mockAppsApi.replaceNamespacedStatefulSet({ name, namespace, body: legacy })
+        expect((await stored(name)).metadata?.annotations).toBeUndefined()
+        mockAppsApi.patchNamespacedStatefulSet.mockClear()
+
+        await ensure(newWorkload)
+
+        expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+        const after = await stored(name)
+        expect(after.metadata?.annotations?.['clerum.io/spec-hash']).toEqual(expect.any(String))
+        expect(after.spec!.template.spec!.containers[0].image).toBe('postgres:16')
+      })
     })
 
     it('patches only StatefulSet metadata when the desired spec already matches', async () => {
@@ -3801,10 +4892,17 @@ describe('WorkflowRecipeReconciler', () => {
 
       const existing = clone(createdBody!)
       existing.metadata.annotations = { [SPEC_HASH]: 'stale-or-missing' }
+      // Not reached on the read-first path (#760). If the writer went back to
+      // POST-first, this 409 would keep the old path working and only the
+      // zero-create assertion below would catch it.
       mockAppsApi.createNamespacedStatefulSet.mockRejectedValue({ code: 409 })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
       mockAppsApi.readNamespacedStatefulSet.mockResolvedValue(existing)
       mockAppsApi.replaceNamespacedStatefulSet.mockClear()
       mockAppsApi.patchNamespacedStatefulSet.mockClear()
+      // The existing object lives in the read mock above, not in the live store,
+      // so the patch answers here instead of the store's 404 for an absent object.
+      mockAppsApi.patchNamespacedStatefulSet.mockResolvedValue({})
 
       await (
         reconciler as unknown as {
@@ -3813,10 +4911,16 @@ describe('WorkflowRecipeReconciler', () => {
       ).ensureStatefulSet(workload, recipe, 'minimal', {})
 
       expect(mockAppsApi.replaceNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
       expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
-      expect(mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body).toEqual({
-        metadata: { annotations: { [SPEC_HASH]: createdBody!.metadata.annotations[SPEC_HASH] } },
-      })
+      // Issue #1349 (P-1) — a JSON Patch with the hash operation only.
+      expect(mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body).toEqual([
+        {
+          op: 'add',
+          path: '/metadata/annotations/clerum.io~1spec-hash',
+          value: createdBody!.metadata.annotations[SPEC_HASH],
+        },
+      ])
     })
 
     it('patches mutable StatefulSet spec fields without full replace', async () => {
@@ -3841,10 +4945,17 @@ describe('WorkflowRecipeReconciler', () => {
 
       const existing = clone(existingBody!)
       existing.metadata.annotations = { [SPEC_HASH]: 'stale-old-template' }
+      // Not reached on the read-first path (#760). If the writer went back to
+      // POST-first, this 409 would keep the old path working and only the
+      // zero-create assertion below would catch it.
       mockAppsApi.createNamespacedStatefulSet.mockRejectedValue({ code: 409 })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
       mockAppsApi.readNamespacedStatefulSet.mockResolvedValue(existing)
       mockAppsApi.replaceNamespacedStatefulSet.mockClear()
       mockAppsApi.patchNamespacedStatefulSet.mockClear()
+      // The existing object lives in the read mock above, not in the live store,
+      // so the patch answers here instead of the store's 404 for an absent object.
+      mockAppsApi.patchNamespacedStatefulSet.mockResolvedValue({})
 
       await (
         reconciler as unknown as {
@@ -3853,10 +4964,21 @@ describe('WorkflowRecipeReconciler', () => {
       ).ensureStatefulSet(newWorkload, newRecipe, 'minimal', {})
 
       expect(mockAppsApi.replaceNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
       expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+      // Issue #1349 (P-1) — the template is replaced through a JSON Patch.
       const patchBody = mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body
-      expect(patchBody.spec.template.spec.containers[0].image).toBe('postgres:16')
-      expect(patchBody.spec.volumeClaimTemplates).toBeUndefined()
+      const templateOp = jsonPatchOpAt(patchBody, '/spec/template')
+      expect(templateOp?.op).toBe('replace')
+      expect(
+        (templateOp?.value as { spec: { containers: Array<{ image: string }> } }).spec.containers[0]
+          .image
+      ).toBe('postgres:16')
+      expect(
+        (patchBody as JsonPatchOperation[]).filter(operation =>
+          operation.path.startsWith('/spec/volumeClaimTemplates')
+        )
+      ).toEqual([])
     })
 
     it('treats API-server defaulted StatefulSet volumeClaimTemplates as equivalent', async () => {
@@ -3907,10 +5029,17 @@ describe('WorkflowRecipeReconciler', () => {
         },
         status: { phase: 'Pending' },
       }))
+      // Not reached on the read-first path (#760). If the writer went back to
+      // POST-first, this 409 would keep the old path working and only the
+      // zero-create assertion below would catch it.
       mockAppsApi.createNamespacedStatefulSet.mockRejectedValue({ code: 409 })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
       mockAppsApi.readNamespacedStatefulSet.mockResolvedValue(existing)
       mockAppsApi.replaceNamespacedStatefulSet.mockClear()
       mockAppsApi.patchNamespacedStatefulSet.mockClear()
+      // The existing object lives in the read mock above, not in the live store,
+      // so the patch answers here instead of the store's 404 for an absent object.
+      mockAppsApi.patchNamespacedStatefulSet.mockResolvedValue({})
 
       await (
         reconciler as unknown as {
@@ -3919,10 +5048,21 @@ describe('WorkflowRecipeReconciler', () => {
       ).ensureStatefulSet(newWorkload, newRecipe, 'minimal', {})
 
       expect(mockAppsApi.replaceNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
       expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+      // Issue #1349 (P-1) — the template is replaced through a JSON Patch.
       const patchBody = mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body
-      expect(patchBody.spec.template.spec.containers[0].image).toBe('postgres:16')
-      expect(patchBody.spec.volumeClaimTemplates).toBeUndefined()
+      const templateOp = jsonPatchOpAt(patchBody, '/spec/template')
+      expect(templateOp?.op).toBe('replace')
+      expect(
+        (templateOp?.value as { spec: { containers: Array<{ image: string }> } }).spec.containers[0]
+          .image
+      ).toBe('postgres:16')
+      expect(
+        (patchBody as JsonPatchOperation[]).filter(operation =>
+          operation.path.startsWith('/spec/volumeClaimTemplates')
+        )
+      ).toEqual([])
     })
 
     it('patches a legacy scoped StatefulSet with volumeClaimTemplates instead of reporting false drift', async () => {
@@ -4002,10 +5142,17 @@ describe('WorkflowRecipeReconciler', () => {
         },
         status: { phase: 'Pending' },
       }))
+      // Not reached on the read-first path (#760). If the writer went back to
+      // POST-first, this 409 would keep the old path working and only the
+      // zero-create assertion below would catch it.
       mockAppsApi.createNamespacedStatefulSet.mockRejectedValue({ code: 409 })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
       mockAppsApi.readNamespacedStatefulSet.mockResolvedValue(existing)
       mockAppsApi.replaceNamespacedStatefulSet.mockClear()
       mockAppsApi.patchNamespacedStatefulSet.mockClear()
+      // The existing object lives in the read mock above, not in the live store,
+      // so the patch answers here instead of the store's 404 for an absent object.
+      mockAppsApi.patchNamespacedStatefulSet.mockResolvedValue({})
 
       await (
         reconciler as unknown as {
@@ -4014,13 +5161,24 @@ describe('WorkflowRecipeReconciler', () => {
       ).ensureStatefulSet(newWorkload, newRecipe, 'minimal', {})
 
       expect(mockAppsApi.replaceNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
       expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+      // Issue #1349 (P-1) — the template is replaced through a JSON Patch.
       const patchBody = mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body
-      expect(patchBody.spec.template.spec.containers[0].env).toContainEqual({
+      const templateOp = jsonPatchOpAt(patchBody, '/spec/template')
+      expect(templateOp?.op).toBe('replace')
+      expect(
+        (templateOp?.value as { spec: { containers: Array<{ env: unknown[] }> } }).spec
+          .containers[0].env
+      ).toContainEqual({
         name: 'ISSUE_690_GENERATION_BUMP',
         value: '1',
       })
-      expect(patchBody.spec.volumeClaimTemplates).toBeUndefined()
+      expect(
+        (patchBody as JsonPatchOperation[]).filter(operation =>
+          operation.path.startsWith('/spec/volumeClaimTemplates')
+        )
+      ).toEqual([])
     })
 
     it('fails StatefulSet reconciliation when volumeClaimTemplate storage drifts', async () => {
@@ -4070,7 +5228,11 @@ describe('WorkflowRecipeReconciler', () => {
 
       const existing = clone(existingBody!)
       existing.metadata.annotations = { [SPEC_HASH]: 'stale-storage' }
+      // Not reached on the read-first path (#760). If the writer went back to
+      // POST-first, this 409 would keep the old path working and only the
+      // zero-create assertion below would catch it.
       mockAppsApi.createNamespacedStatefulSet.mockRejectedValue({ code: 409 })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
       mockAppsApi.readNamespacedStatefulSet.mockResolvedValue(existing)
       mockAppsApi.replaceNamespacedStatefulSet.mockClear()
       mockAppsApi.patchNamespacedStatefulSet.mockClear()
@@ -4090,6 +5252,7 @@ describe('WorkflowRecipeReconciler', () => {
       })
 
       expect(mockAppsApi.replaceNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
       expect(mockAppsApi.patchNamespacedStatefulSet).not.toHaveBeenCalled()
     })
 
@@ -4114,7 +5277,11 @@ describe('WorkflowRecipeReconciler', () => {
       const existing = clone(createdBody!)
       existing.metadata.annotations = { [SPEC_HASH]: 'stale-immutable-drift' }
       existing.spec.serviceName = 'manually-mutated-headless-service'
+      // Not reached on the read-first path (#760). If the writer went back to
+      // POST-first, this 409 would keep the old path working and only the
+      // zero-create assertion below would catch it.
       mockAppsApi.createNamespacedStatefulSet.mockRejectedValue({ code: 409 })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
       mockAppsApi.readNamespacedStatefulSet.mockResolvedValue(existing)
       mockAppsApi.replaceNamespacedStatefulSet.mockClear()
       mockAppsApi.patchNamespacedStatefulSet.mockClear()
@@ -4134,6 +5301,7 @@ describe('WorkflowRecipeReconciler', () => {
       })
 
       expect(mockAppsApi.replaceNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
       expect(mockAppsApi.patchNamespacedStatefulSet).not.toHaveBeenCalled()
     })
 
@@ -4542,7 +5710,7 @@ describe('WorkflowRecipeReconciler', () => {
     const recipe = makeRecipe({
       spec: {
         agent: { provider: 'zai', model: 'glm-4.7' },
-        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
       },
       status: {
@@ -5043,8 +6211,8 @@ describe('WorkflowRecipeReconciler', () => {
       makeRecipe({
         spec: {
           workloads: [
-            { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
-            { id: 'api', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+            { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
+            { id: 'api', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
           ],
         },
       })
@@ -5068,9 +6236,9 @@ describe('WorkflowRecipeReconciler', () => {
       makeRecipe({
         spec: {
           workloads: [
-            { id: 'ui', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
-            { id: 'api', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
-            { id: 'cache', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+            { id: 'ui', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
+            { id: 'api', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
+            { id: 'cache', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
           ],
           ui: {
             workloadRef: 'ui',
@@ -6593,14 +7761,21 @@ describe('WorkflowRecipeReconciler', () => {
     const expectedDb = resolveScopedStatefulSetResourceName(recipe, 'db')
 
     // Raw "db" exists and is owned by this recipe; the scoped workload is not ready
-    // yet → cleanup must defer. Reads carry the clerum.io/recipe ownership label so
-    // the owned-probe recognizes them (issue #571 S2).
-    mockAppsApi.readNamespacedStatefulSet.mockImplementation(({ name }) =>
-      Promise.resolve({
-        metadata: { resourceVersion: '1', labels: { 'clerum.io/recipe': 'existing-db' } },
-        spec: { replicas: 1 },
-        status: { readyReplicas: name === 'db' ? 1 : 0 },
-      })
+    // yet → cleanup must defer. The raw read carries the clerum.io/recipe ownership
+    // label so the owned-probe recognizes it (issue #571 S2). The scoped name goes
+    // to the live store, so the StatefulSet WRC writes is the one it reads back.
+    const storeRead = mockAppsApi.readNamespacedStatefulSet.getMockImplementation()!
+    const ownedRawDb = () => ({
+      metadata: { resourceVersion: '1', labels: { 'clerum.io/recipe': 'existing-db' } },
+      spec: { replicas: 1 },
+      status: { readyReplicas: 1 },
+    })
+    mockAppsApi.readNamespacedStatefulSet.mockImplementation(
+      async (args: { name: string; namespace: string }) => {
+        if (args.name === 'db') return ownedRawDb()
+        const scoped = await storeRead(args)
+        return { ...scoped, status: { ...scoped.status, readyReplicas: 0 } }
+      }
     )
     // The legacy raw Services are live and owned by this recipe.
     for (const legacy of ['db', 'db-headless']) {
@@ -6633,12 +7808,11 @@ describe('WorkflowRecipeReconciler', () => {
     vi.clearAllMocks()
 
     // Second reconcile: scoped workload now ready, raw "db" still present and owned →
-    // teardown fires. Re-establish owned reads after clearAllMocks.
-    mockAppsApi.readNamespacedStatefulSet.mockResolvedValue({
-      metadata: { resourceVersion: '1', labels: { 'clerum.io/recipe': 'existing-db' } },
-      spec: { replicas: 1 },
-      status: { readyReplicas: 1 },
-    })
+    // teardown fires. The scoped read returns the stored object with its ready status.
+    mockAppsApi.readNamespacedStatefulSet.mockImplementation(
+      async (args: { name: string; namespace: string }) =>
+        args.name === 'db' ? ownedRawDb() : storeRead(args)
+    )
 
     await reconciler.reconcile(recipe)
 
@@ -6931,14 +8105,8 @@ describe('WorkflowRecipeReconciler', () => {
       },
     })
 
-    mockAppsApi.readNamespacedStatefulSet.mockImplementation(({ name }) => {
-      if (name === 'db') return Promise.reject({ code: 404 })
-      return Promise.resolve({
-        metadata: { resourceVersion: '1' },
-        spec: { replicas: 1 },
-        status: { readyReplicas: 1 },
-      })
-    })
+    // StatefulSet reads use the live store: the raw "db" was never created, so it
+    // reads as a 404, and the scoped one WRC creates reads back ready.
     mockCoreApi.readNamespacedService.mockImplementation(({ name }) => {
       if (name === 'db-headless') {
         return Promise.resolve({
@@ -7313,6 +8481,9 @@ describe('WorkflowRecipeReconciler', () => {
       .mockRejectedValueOnce({ code: 404 })
       .mockRejectedValueOnce({ code: 404 })
       .mockRejectedValueOnce({ code: 404 })
+      // Issue #1349 (B-M1) — the live read that clears revocation entries before
+      // the render.
+      .mockRejectedValueOnce({ code: 404 })
 
     const recipe = makeRecipe({
       spec: {
@@ -7363,9 +8534,7 @@ describe('WorkflowRecipeReconciler', () => {
         (call: unknown[]) => (call[0] as Record<string, unknown>)?.plural === 'mcpservers'
       )
     expect(mcpServerCall).toBeDefined()
-    expect((mcpServerCall![0].body.spec as Record<string, unknown>).contextRef).toBe(
-      'wf-test-recipe'
-    )
+    expect(mcpServerCall![0].body.spec).not.toHaveProperty('contextRef')
     const contextCreate =
       mockCustomApi.createNamespacedCustomObject.mock.calls.find(
         (call: unknown[]) => (call[0] as Record<string, unknown>)?.plural === 'contexts'
@@ -7377,6 +8546,7 @@ describe('WorkflowRecipeReconciler', () => {
     expect((contextCreate![0].body.spec as Record<string, unknown>).contextId).toBe(
       'wf-test-recipe'
     )
+    expect(contextCreate![0].body.spec.mcpServers).toContain(mcpServerCall![0].body.metadata.name)
   })
 
   it('R.6.3 — transport workload without port fails validation', async () => {
@@ -7421,6 +8591,41 @@ describe('WorkflowRecipeReconciler', () => {
     expect(result.phase).toBe('degraded')
     expect(result.message).toContain('Pre-deploy failed for WorkflowRecipe "test-recipe"')
     expect(result.message).toContain('child McpServers')
+    expect(result.workloadStatuses).toEqual([])
+  })
+
+  it('R.6.4b — a Context that vanishes after a create conflict in pre-deploy degrades the recipe', async () => {
+    // GET 404, POST 409, re-read 404: the Context writer raises
+    // ResourceVanishedAfterConflictError. The pre-deploy caller wraps every
+    // pre-deploy error as retryable, so the recipe degrades (#998 review).
+    mockCustomApi.createNamespacedCustomObject.mockImplementation(
+      ({ plural }: { plural?: string }) =>
+        plural === 'contexts' ? Promise.reject({ code: 409 }) : Promise.resolve({})
+    )
+    const recipe = makeRecipe({
+      spec: {
+        contextRef: 'default',
+        workloads: [
+          {
+            id: 'mcp',
+            type: 'deployment',
+            image: 'mcp:latest',
+            port: 3000,
+            transport: { type: 'streamableHttp' },
+          },
+        ],
+      },
+    })
+    const result = await reconciler.reconcile(recipe)
+    expect(result.phase).toBe('degraded')
+    expect(result.message).toContain('Pre-deploy failed for WorkflowRecipe "test-recipe"')
+    expect(result.message).toContain('Pre-deploy Context allowlist failed')
+    expect(result.message).toContain('disappeared after create conflict')
+    // Witness: the writer read, created, then re-read the Context.
+    const contextReads = mockCustomApi.getNamespacedCustomObject.mock.calls.filter(
+      (call: unknown[]) => (call[0] as Record<string, unknown>)?.plural === 'contexts'
+    )
+    expect(contextReads).toHaveLength(2)
     expect(result.workloadStatuses).toEqual([])
   })
 
@@ -7469,6 +8674,41 @@ describe('WorkflowRecipeReconciler', () => {
       'McpServer label sweep failed: api down'
     )
   })
+
+  // UID identifies the shared ledger. Only a real finalizer may forget it after
+  // the last-chance cleanup succeeds; a live teardown must retain that history.
+  it.each([false, true])(
+    'R5-L2: reconcileDelete identifies finalizer SDK cleanup for workflow=%s',
+    async workflow => {
+      const cleanupPluginWorkloadSdk = vi.fn().mockResolvedValue(undefined)
+      const deleteWorkflow = vi.fn().mockResolvedValue(undefined)
+      ;(
+        reconciler as unknown as {
+          workflowReconciler: { cleanupPluginWorkloadSdk: typeof cleanupPluginWorkloadSdk }
+        }
+      ).workflowReconciler = { cleanupPluginWorkloadSdk, reconcileDelete: deleteWorkflow }
+      const recipe = makeRecipe({
+        metadata: { name: 'test-recipe', namespace: 'sandbox-recipes', uid: 'uid-sdk-delete' },
+        spec: {
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
+          ...(workflow ? { steps: [{ id: 'task', instruction: 'run' }] } : {}),
+        },
+        status: {
+          phase: 'active',
+          pluginWorkloadSdk: { state: 'validated', promptBridge: true, clientNotifications: false },
+        },
+      } as Partial<WorkflowRecipeCRD>)
+
+      await reconciler.reconcileDelete(recipe)
+
+      expect(cleanupPluginWorkloadSdk).toHaveBeenCalledTimes(1)
+      expect(cleanupPluginWorkloadSdk).toHaveBeenCalledWith('test-recipe', {
+        recipeUid: 'uid-sdk-delete',
+        recipeDeleted: true,
+        ...(workflow ? { preserveWorkflowRuntime: true } : {}),
+      })
+    }
+  )
 
   // ─── Phase 8: Namespace Splitting ─────────────────────────────────
 
@@ -9153,7 +10393,12 @@ describe('WorkflowRecipeReconciler', () => {
 
     await reconciler.reconcileDelete(recipe)
 
-    expect(workflowInfraCleanup).toHaveBeenCalledWith('test-recipe', 'sandbox-recipes', recipe.spec)
+    expect(workflowInfraCleanup).toHaveBeenCalledWith(
+      'test-recipe',
+      'sandbox-recipes',
+      recipe.spec,
+      recipe.metadata.uid
+    )
     expect(mockAppsApi.deleteNamespacedDeployment).toHaveBeenCalledWith({
       name: 'test-recipe-web-search-12345678',
       namespace: 'mcp-server',
@@ -9195,7 +10440,12 @@ describe('WorkflowRecipeReconciler', () => {
     await reconciler.reconcileDelete(recipe)
 
     expect(order).toEqual(['sdk-revoke-and-cleanup', 'workflow-cleanup'])
-    expect(workflowInfraCleanup).toHaveBeenCalledWith('test-recipe', 'sandbox-recipes', recipe.spec)
+    expect(workflowInfraCleanup).toHaveBeenCalledWith(
+      'test-recipe',
+      'sandbox-recipes',
+      recipe.spec,
+      recipe.metadata.uid
+    )
   })
 
   it('forwards custom coordinator workflow fields to the workflow reconciler', async () => {
@@ -9360,7 +10610,7 @@ describe('WorkflowRecipeReconciler', () => {
       )
     expect(mcpServerCall).toBeDefined()
     const mcpSpec = mcpServerCall![0].body.spec as Record<string, unknown>
-    expect(mcpSpec.contextRef).toBe('wf-test-recipe')
+    expect(mcpSpec).not.toHaveProperty('contextRef')
     expect(mcpSpec.egressBindings).toEqual([{ dns: 'duckduckgo.com', port: 443 }])
     const contextCall =
       mockCustomApi.createNamespacedCustomObject.mock.calls.find(
@@ -9371,6 +10621,7 @@ describe('WorkflowRecipeReconciler', () => {
       )
     expect(contextCall).toBeDefined()
     expect((contextCall![0].body.spec as Record<string, unknown>).contextId).toBe('wf-test-recipe')
+    expect(contextCall![0].body.spec.mcpServers).toContain(mcpServerCall![0].body.metadata.name)
     expect(workflowReconcile).toHaveBeenCalled()
   })
 
@@ -9547,8 +10798,8 @@ describe('WorkflowRecipeReconciler', () => {
 
   // §5: a `deploying` PROGRESS requeue must be a FIXED interval (no exponential
   // backoff) — requeueFixedInterval signals the watcher to skip backoff and reset
-  // attempts, else the poll cadence degrades toward the 60s cap and the 240s
-  // mcp-host readiness deadline can still be exceeded.
+  // attempts, else the poll cadence degrades toward the 60s cap and slows every
+  // deploying sub-phase of the run.
   it('marks a deploying workflow requeue as fixed-interval (no transient backoff)', async () => {
     const workflowReconcile = vi.fn().mockResolvedValue({
       phase: 'deploying',
@@ -9717,6 +10968,8 @@ describe('WorkflowRecipeReconciler', () => {
           .fn()
           .mockResolvedValue({ conflicts: [], retryPending: false }),
         retryRunLaneNetworkPolicies,
+        // A terminal run's teardown that cannot free its pods is retried (#1349).
+        teardownComputePodsForTerminalRun: vi.fn().mockResolvedValue(undefined),
         validateWorkflowSpec: () => undefined,
       }
       ;(reconciler as unknown as { workflowReconciler: typeof stub }).workflowReconciler = stub
@@ -9756,10 +11009,12 @@ describe('WorkflowRecipeReconciler', () => {
       })
     }
 
+    // The terminal teardown record (#1349) is its own status patch; it is not a
+    // conditions patch, so it is left out here.
     function conditionPatches() {
-      return mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.map(
-        call => call[0] as { name: string; body: { status: Record<string, unknown> } }
-      )
+      return mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls
+        .map(call => call[0] as { name: string; body: { status: Record<string, unknown> } })
+        .filter(patch => Object.keys(patch.body.status ?? {}).join() !== 'terminalRunTeardown')
     }
 
     it('reapplies from the active short-circuit and removes the marker with a conditions-only patch once converged', async () => {
@@ -9931,6 +11186,67 @@ describe('WorkflowRecipeReconciler', () => {
       expect(result.requeueAfterMs).toBeUndefined()
     })
 
+    // A marker naming both facts: the retry still owes an apply, and a
+    // reconcile() prune still owes a DELETE. Built by the production builder,
+    // so the fixture cannot drift from what a pass publishes.
+    const retryAndPruneMarker = buildNetworkPolicyConvergedCondition(
+      { apply: 'pending', prune: 'pending' },
+      retryMarker.lastTransitionTime
+    )!
+
+    it('R4-L5: the marker naming both facts carries its own reason', () => {
+      expect(retryAndPruneMarker.reason).toBe('RetryAndPrunePending')
+    })
+
+    it('reapplies from the active short-circuit for a marker that names both facts, and keeps the prune fact', async () => {
+      const retry = vi.fn().mockResolvedValue({ conflicts: [], retryPending: false })
+      installRunLane(retry)
+      const recipe = runningRecipe({ conditions: [unrelatedCondition, retryAndPruneMarker] })
+
+      const result = await reconciler.reconcile(recipe)
+
+      expect(retry).toHaveBeenCalledTimes(1)
+      const patches = conditionPatches()
+      expect(patches).toHaveLength(1)
+      expect(patches[0].body.status.conditions).toEqual([
+        unrelatedCondition,
+        expect.objectContaining({
+          type: 'WorkflowNetworkPoliciesConverged',
+          status: 'False',
+          reason: 'PrunePending',
+          lastTransitionTime: retryMarker.lastTransitionTime,
+        }),
+      ])
+      expect(result.requeueAfterMs).toBeUndefined()
+    })
+
+    it('rewrites a marker that names both facts to PrunePending from the terminal branch', async () => {
+      const retry = vi.fn()
+      const stub = installRunLane(retry)
+      const recipe = runningRecipe({
+        execPhase: 'completed',
+        conditions: [unrelatedCondition, retryAndPruneMarker],
+      })
+
+      await reconciler.reconcile(recipe)
+
+      // Witness: the terminal branch ran.
+      expect(stub.ensureMcpHostRuntimeCredentials).toHaveBeenCalledTimes(1)
+      expect(retry).not.toHaveBeenCalled()
+      const patches = conditionPatches()
+      expect(patches).toHaveLength(1)
+      expect(Object.keys(patches[0].body.status)).toEqual(['conditions'])
+      expect(patches[0].body.status.conditions).toEqual([
+        unrelatedCondition,
+        expect.objectContaining({
+          type: 'WorkflowNetworkPoliciesConverged',
+          status: 'False',
+          reason: 'PrunePending',
+          lastTransitionTime: retryMarker.lastTransitionTime,
+        }),
+      ])
+    })
+
     it('opens no patch from the terminal branch without the marker', async () => {
       const retry = vi.fn()
       const stub = installRunLane(retry)
@@ -9982,7 +11298,7 @@ describe('WorkflowRecipeReconciler', () => {
   })
 
   // The fixed interval exists for `deploying`, where the controller polls for a
-  // Pod it cannot watch and must beat the 240s mcp-host readiness deadline.
+  // Pod it cannot watch.
   // Plugin Workload SDK policy-pending waits for an operator grant instead, which
   // polling cannot advance, so it must requeue on the backoff path.
   it('requeues a workflow awaiting Plugin Workload SDK policy without a fixed interval', async () => {
@@ -10069,6 +11385,57 @@ describe('WorkflowRecipeReconciler', () => {
     expect(result.phase).toBe('degraded')
     expect(result.message).toContain('Pre-deploy failed for workflow "test-recipe"')
     expect(result.message).toContain('child McpServers')
+    expect(workflowReconcile).not.toHaveBeenCalled()
+  })
+
+  it('degrades a workflow whose pre-deploy Context vanishes after a create conflict', async () => {
+    // Same vanish as R.6.4b, on the workflow deploy path (#998 review).
+    const workflowReconcile = vi.fn().mockResolvedValue({
+      phase: 'deploying',
+      message: 'Workflow infrastructure created',
+      workflowPhase: 'initializing',
+    })
+    ;(
+      reconciler as unknown as {
+        workflowReconciler: {
+          reconcile: typeof workflowReconcile
+          validateWorkflowSpec: () => undefined
+        }
+      }
+    ).workflowReconciler = { reconcile: workflowReconcile, validateWorkflowSpec: () => undefined }
+    mockCustomApi.createNamespacedCustomObject.mockImplementation(
+      ({ plural }: { plural?: string }) =>
+        plural === 'contexts' ? Promise.reject({ code: 409 }) : Promise.resolve({})
+    )
+
+    const result = await reconciler.reconcile(
+      makeRecipe({
+        spec: {
+          agent: { provider: 'zai', model: 'glm-4.7' },
+          steps: [{ id: 'research', instruction: 'search', mcpServers: ['web-search'] }],
+          workloads: [
+            {
+              id: 'web-search',
+              type: 'deployment',
+              image: 'clerum/web-search:test',
+              port: 3000,
+              transport: { type: 'streamableHttp', path: '/mcp' },
+            },
+          ],
+        },
+        status: { phase: 'candidate' },
+      })
+    )
+
+    expect(result.phase).toBe('degraded')
+    expect(result.message).toContain('Pre-deploy failed for workflow "test-recipe"')
+    expect(result.message).toContain('Pre-deploy Context allowlist failed')
+    expect(result.message).toContain('disappeared after create conflict')
+    // Witness: the writer read, created, then re-read the Context.
+    const contextReads = mockCustomApi.getNamespacedCustomObject.mock.calls.filter(
+      (call: unknown[]) => (call[0] as Record<string, unknown>)?.plural === 'contexts'
+    )
+    expect(contextReads).toHaveLength(2)
     expect(workflowReconcile).not.toHaveBeenCalled()
   })
 
@@ -10857,9 +12224,22 @@ describe('WorkflowRecipeReconciler', () => {
       },
       status: { phase: 'active', workflowExecution: { phase: 'running' } },
     })
+    // Issue #1349 — the StatefulSet is live (rendered while qa-creds was accessible);
+    // revocation tears down only a live StatefulSet, never creates one.
+    await mockAppsApi.createNamespacedStatefulSet({
+      namespace: 'sandbox-recipes',
+      body: buildStatefulSet(
+        recipe.spec.workloads![0] as Parameters<typeof buildStatefulSet>[0],
+        recipe,
+        'minimal',
+        new Map([['qa-creds', { state: 'accessible', keys: new Set(['token']) }]])
+      ).statefulSet,
+    })
 
     const r = await reconciler.reconcile(recipe)
 
+    // Witness: the revocation teardown reached the Pod delete that failed.
+    expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalled()
     // The credential is still live (delete failed) → requeue, NOT a false "revoked".
     expect(r.requeueAfterMs).toBeGreaterThan(0)
     expect(r.skipStatusPatch).toBe(true)
@@ -11152,17 +12532,1235 @@ describe('WorkflowRecipeReconciler', () => {
     expect(teardownComputePodsForTerminalRun).toHaveBeenCalledWith('child-run')
   })
 
-  describe('terminal-run compute teardown (CPU-starvation fix)', () => {
-    type TeardownStub = {
+  describe('Secret revocation recorded once per denied Secret version (issue #1349)', () => {
+    type InnerStub = {
       ensureMcpHostRuntimeCredentials: ReturnType<typeof vi.fn>
+      ensureCoordinatorRuntimeCredentials: ReturnType<typeof vi.fn>
       teardownComputePodsForTerminalRun: ReturnType<typeof vi.fn>
       reconcile: ReturnType<typeof vi.fn>
       validateWorkflowSpec: () => undefined
     }
 
+    afterEach(() => {
+      mockCustomApi.patchNamespacedCustomObjectStatus
+        .mockReset()
+        .mockImplementation(echoPatchedStatus)
+      mockAppsApi.deleteNamespacedDeployment.mockReset().mockResolvedValue({})
+    })
+
+    function stubInner(
+      result: Record<string, unknown> = {
+        phase: 'active',
+        message: 'Workflow running',
+        workflowPhase: 'running',
+      }
+    ): InnerStub {
+      const stub: InnerStub = {
+        ensureMcpHostRuntimeCredentials: vi.fn().mockResolvedValue(undefined),
+        ensureCoordinatorRuntimeCredentials: vi.fn().mockResolvedValue(undefined),
+        teardownComputePodsForTerminalRun: vi.fn().mockResolvedValue(undefined),
+        reconcile: vi.fn().mockResolvedValue(result),
+        validateWorkflowSpec: () => undefined,
+      }
+      ;(reconciler as unknown as { workflowReconciler: InnerStub }).workflowReconciler = stub
+      return stub
+    }
+
+    /** Every named Secret is foreign (denied) at the given resourceVersion; others 404. */
+    function denySecrets(versions: Record<string, string>): void {
+      mockCoreApi.readNamespacedSecret.mockImplementation(async ({ name }: { name: string }) => {
+        const resourceVersion = versions[name]
+        if (resourceVersion === undefined) throw { code: 404 }
+        return {
+          metadata: { resourceVersion, labels: { 'clerum.io/owner-recipe': 'some-other-recipe' } },
+          data: { token: 'eA==' },
+        }
+      })
+    }
+
+    function deniedDeployment(id: string, secretName: string): WorkloadDef {
+      return {
+        id,
+        type: 'deployment',
+        image: `${id}:test`,
+        port: 8080,
+        envSecret: { name: secretName, keys: [{ secretKey: 'token', envVar: 'TOKEN' }] },
+      } as WorkloadDef
+    }
+
+    function runChild(
+      workloads: WorkloadDef[],
+      status: Record<string, unknown> | undefined
+    ): WorkflowRecipeCRD {
+      return makeRecipe({
+        metadata: {
+          name: 'test-recipe',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-123',
+          labels: { 'clerum.io/workflow-run-id': 'run-123' },
+        },
+        spec: {
+          agent: { provider: 'zai', model: 'glm-4.7' },
+          workloads,
+          steps: [{ id: 'run-qa', instruction: 'Validate the QA workload.' }],
+        },
+        ...(status ? { status: status as unknown as WorkflowRecipeCRD['status'] } : {}),
+      })
+    }
+
+    /** Deletes of the Deployment of one workload (`<recipe>-<id>-<hash>`). */
+    function deploymentDeletes(workloadId: string): number {
+      return mockAppsApi.deleteNamespacedDeployment.mock.calls.filter(([arg]) =>
+        String(arg.name).includes(`-${workloadId}-`)
+      ).length
+    }
+
+    function revocationPatches(): Array<Record<string, string>> {
+      return mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls
+        .map(([arg]) => arg.body?.status?.secretOwnershipRevocations)
+        .filter((entry): entry is Record<string, string> => entry !== undefined)
+    }
+
+    function deniedCondition(result: { secretOwnershipConditions?: StatusCondition[] }) {
+      return (result.secretOwnershipConditions ?? []).find(
+        c => c.type === 'EnvSecretOwnershipDenied'
+      )?.status
+    }
+
+    it('T2.2 the active short-circuit revokes a denied workload once per denied Secret version', async () => {
+      const inner = stubInner()
+      denySecrets({ 'qa-creds': '7' })
+      const store = installRecipeStore(
+        runChild([deniedDeployment('qa-api', 'qa-creds')], {
+          phase: 'active',
+          workflowExecution: { phase: 'running' },
+        })
+      )
+
+      const first = await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(deniedCondition(first)).toBe('True')
+      expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toMatch(
+        /^sha256:[0-9a-f]{64}$/
+      )
+      const secretReads = mockCoreApi.readNamespacedSecret.mock.calls.length
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+
+      const second = await reconciler.reconcile(store.current())
+
+      // Witness: pass 2 classified the Secret again.
+      expect(mockCoreApi.readNamespacedSecret.mock.calls.length).toBeGreaterThan(secretReads)
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(revocationPatches()).toHaveLength(0)
+      expect(second.phase).toBe(first.phase)
+      expect(second.message).toBe(first.message)
+      expect(deniedCondition(second)).toBe('True')
+      expect(second.requeueAfterMs).toBeUndefined()
+      expect(inner.reconcile).not.toHaveBeenCalled()
+    })
+
+    it('T2.3 the first deploy of a run child revokes a denied workload once and still renders the others', async () => {
+      const inner = stubInner()
+      denySecrets({ 'qa-creds': '7' })
+      const okWorkload = { id: 'ok-api', type: 'deployment', image: 'ok:test' } as WorkloadDef
+      const store = installRecipeStore(
+        runChild([deniedDeployment('qa-api', 'qa-creds'), okWorkload], { phase: 'candidate' })
+      )
+      const okRenders = () =>
+        [
+          ...mockAppsApi.createNamespacedDeployment.mock.calls,
+          ...mockAppsApi.replaceNamespacedDeployment.mock.calls,
+        ].filter(([arg]) => arg.body?.metadata?.labels?.['clerum.io/workload'] === 'ok-api').length
+
+      await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(okRenders()).toBe(1)
+      expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toMatch(/^sha256:/)
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+
+      await reconciler.reconcile(store.current())
+
+      // Witness: pass 2 went through the deploy path and the inner reconcile again.
+      expect(inner.reconcile).toHaveBeenCalledTimes(2)
+      expect(okRenders()).toBeGreaterThanOrEqual(1)
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(revocationPatches()).toHaveLength(0)
+    })
+
+    it('T2.4 the non-workflow loop revokes a denied workload once per denied Secret version', async () => {
+      denySecrets({ 'qa-creds': '7' })
+      const store = installRecipeStore(
+        makeRecipe({ spec: { workloads: [deniedDeployment('qa-api', 'qa-creds')] } })
+      )
+
+      const first = await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(first.phase).toBe('degraded')
+      expect(deniedCondition(first)).toBe('True')
+      expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toMatch(/^sha256:/)
+      const secretReads = mockCoreApi.readNamespacedSecret.mock.calls.length
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+
+      const second = await reconciler.reconcile(store.current())
+
+      expect(mockCoreApi.readNamespacedSecret.mock.calls.length).toBeGreaterThan(secretReads)
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(revocationPatches()).toHaveLength(0)
+      expect(second.phase).toBe('degraded')
+      expect(deniedCondition(second)).toBe('True')
+      expect(second.requeueAfterMs).toBeUndefined()
+    })
+
+    // R1-M1 — a denied StatefulSet is kept, and after its revocation is recorded
+    // it keeps following the spec through the spec-hash gate: no second Pod
+    // delete, no record write. The three callers of teardownDeniedWorkload.
+    const DENIED_CALLERS = ['non-workflow deploy', 'workflow deploy', 'steady enforcer'] as const
+    type DeniedCaller = (typeof DENIED_CALLERS)[number]
+
+    const dbStatefulSet = (overrides: Record<string, unknown> = {}): WorkloadDef =>
+      ({
+        id: 'db',
+        type: 'statefulset',
+        image: 'postgres:16',
+        port: 5432,
+        envSecret: { name: 'db-creds', keys: [{ secretKey: 'token', envVar: 'TOKEN' }] },
+        ...overrides,
+      }) as WorkloadDef
+
+    /** A recipe whose workloads reach teardownDeniedWorkload through `caller`. */
+    function deniedStatefulSetRecipe(
+      caller: DeniedCaller,
+      workloads: WorkloadDef[]
+    ): WorkflowRecipeCRD {
+      // The instance name assigned when the StatefulSet was first deployed.
+      const workloadInstances = { db: 'test-recipe-db-live' }
+      if (caller === 'non-workflow deploy') {
+        return makeRecipe({
+          spec: { workloads },
+          status: { workloadInstances } as unknown as WorkflowRecipeCRD['status'],
+        })
+      }
+      return runChild(
+        workloads,
+        caller === 'workflow deploy'
+          ? { phase: 'candidate', workloadInstances }
+          : { phase: 'active', workflowExecution: { phase: 'running' }, workloadInstances }
+      )
+    }
+
+    /** Stores `db` as it was rendered while db-creds was accessible; returns its name. */
+    async function storeCredentialedStatefulSet(
+      recipe: WorkflowRecipeCRD,
+      namespace: string = recipe.metadata.namespace
+    ): Promise<string> {
+      const statefulSet = buildStatefulSet(
+        recipe.spec.workloads!.find(w => w.id === 'db') as Parameters<typeof buildStatefulSet>[0],
+        recipe,
+        'minimal',
+        new Map([['db-creds', { state: 'accessible', keys: new Set(['token']) }]])
+      ).statefulSet
+      expect(JSON.stringify(statefulSet.spec?.template)).toContain('db-creds')
+      statefulSet.metadata!.namespace = namespace
+      await mockAppsApi.createNamespacedStatefulSet({ namespace, body: statefulSet })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
+      mockAppsApi.patchNamespacedStatefulSet.mockClear()
+      mockCoreApi.deleteCollectionNamespacedPod.mockClear()
+      return statefulSet.metadata!.name!
+    }
+
+    const statefulSetWrites = () => ({
+      patches: mockAppsApi.patchNamespacedStatefulSet.mock.calls.length,
+      creates: mockAppsApi.createNamespacedStatefulSet.mock.calls.length,
+      podDeletes: mockCoreApi.deleteCollectionNamespacedPod.mock.calls.length,
+    })
+    const statefulSetReads = (name: string) =>
+      mockAppsApi.readNamespacedStatefulSet.mock.calls.filter(([arg]) => arg.name === name).length
+
+    for (const caller of DENIED_CALLERS) {
+      it(`T-R3-M1-1 (${caller}): a StatefulSet revoked for a denial takes a later spec edit through the hash gate, with no Pod delete and no record write`, async () => {
+        const inner = caller === 'non-workflow deploy' ? undefined : stubInner()
+        denySecrets({ 'db-creds': '7' })
+        const recipe = deniedStatefulSetRecipe(caller, [dbStatefulSet()])
+        const name = await storeCredentialedStatefulSet(recipe)
+        const namespace = recipe.metadata.namespace
+        const store = installRecipeStore(recipe)
+        const stored = async () =>
+          (await mockAppsApi.readNamespacedStatefulSet({ name, namespace })) as k8s.V1StatefulSet
+        const edited = () => {
+          const next = store.current()
+          next.spec.workloads = [dbStatefulSet({ image: 'postgres:17' })]
+          next.spec.security = { ...next.spec.security, isolationLevel: 'strict' } as never
+          return next
+        }
+
+        // Pass 1 revokes: one credential-free patch, one Pod delete, one record.
+        await reconciler.reconcile(store.current())
+        expect(statefulSetWrites()).toEqual({ patches: 1, creates: 0, podDeletes: 1 })
+        const digest = store.current().status?.secretOwnershipRevocations?.['db']
+        expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/)
+        expect(JSON.stringify((await stored()).spec!.template)).not.toContain('db-creds')
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+
+        // Pass 2, same spec. Witness: the pass read the revoked StatefulSet.
+        const readsBeforePass2 = statefulSetReads(name)
+        await reconciler.reconcile(store.current())
+        expect(statefulSetReads(name)).toBeGreaterThan(readsBeforePass2)
+        expect(statefulSetWrites()).toEqual({ patches: 1, creates: 0, podDeletes: 1 })
+
+        // Pass 3, image and isolation level edited: one more patch, still
+        // credential-free, and the Pods are left to the StatefulSet controller.
+        await reconciler.reconcile(edited())
+        expect(statefulSetWrites()).toEqual({ patches: 2, creates: 0, podDeletes: 1 })
+        const afterEdit = await stored()
+        expect(afterEdit.spec!.template.spec!.containers[0].image).toBe('postgres:17')
+        expect(afterEdit.spec!.template.spec!.securityContext).toEqual(
+          expect.objectContaining({ runAsUser: 65534 })
+        )
+        expect(JSON.stringify(afterEdit.spec!.template)).not.toContain('db-creds')
+
+        // Pass 4, the edited spec again: nothing is written. Witness: the pass
+        // read the StatefulSet.
+        const readsBeforePass4 = statefulSetReads(name)
+        await reconciler.reconcile(edited())
+        expect(statefulSetReads(name)).toBeGreaterThan(readsBeforePass4)
+        expect(statefulSetWrites()).toEqual({ patches: 2, creates: 0, podDeletes: 1 })
+        expect(revocationPatches()).toHaveLength(0)
+        expect(store.current().status?.secretOwnershipRevocations?.['db']).toBe(digest)
+        if (caller === 'steady enforcer') expect(inner!.reconcile).not.toHaveBeenCalled()
+
+        // Pass 5, the StatefulSet is gone: a revoked workload is not created.
+        const storeRead = mockAppsApi.readNamespacedStatefulSet.getMockImplementation()!
+        mockAppsApi.readNamespacedStatefulSet.mockImplementation(async (arg: { name: string }) => {
+          if (arg.name === name) throw { code: 404 }
+          return storeRead(arg)
+        })
+        const readsBeforePass5 = statefulSetReads(name)
+        await reconciler.reconcile(edited())
+        expect(statefulSetReads(name)).toBeGreaterThan(readsBeforePass5)
+        expect(statefulSetWrites()).toEqual({ patches: 2, creates: 0, podDeletes: 1 })
+      })
+
+      it(`T-R3-M1-2 (${caller}): a failed update of a revoked StatefulSet is retried and neither deletes its Pods nor writes a record`, async () => {
+        const inner = caller === 'non-workflow deploy' ? undefined : stubInner()
+        denySecrets({ 'db-creds': '7' })
+        // ok-api is ordered after db.
+        const okWorkload = {
+          id: 'ok-api',
+          type: 'deployment',
+          image: 'ok:test',
+          dependsOn: ['db'],
+        } as WorkloadDef
+        const recipe = deniedStatefulSetRecipe(caller, [dbStatefulSet(), okWorkload])
+        const name = await storeCredentialedStatefulSet(recipe)
+        const namespace = recipe.metadata.namespace
+        const store = installRecipeStore(recipe)
+        const stored = async () =>
+          (await mockAppsApi.readNamespacedStatefulSet({ name, namespace })) as k8s.V1StatefulSet
+
+        await reconciler.reconcile(store.current())
+        expect(statefulSetWrites()).toEqual({ patches: 1, creates: 0, podDeletes: 1 })
+        const digest = store.current().status?.secretOwnershipRevocations?.['db']
+        expect(digest).toMatch(/^sha256:/)
+        const innerCallsAfterRevoke = inner?.reconcile.mock.calls.length ?? 0
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+
+        // The stored StatefulSet drifts on an immutable field, and the spec changes.
+        const drifted = await stored()
+        drifted.spec!.serviceName = 'renamed-by-hand'
+        await mockAppsApi.replaceNamespacedStatefulSet({ name, namespace, body: drifted })
+        const edited = store.current()
+        edited.spec.workloads = [dbStatefulSet({ image: 'postgres:17' }), okWorkload]
+        const errorLog = captureLogger('error')
+
+        const result = await reconciler.reconcile(edited)
+        const errors = errorLog.mock.calls.map(([message, context]) => [
+          message,
+          (context as { err?: Error } | undefined)?.err?.name,
+        ])
+        errorLog.mockRestore()
+
+        // Witness: the update was attempted and refused for the immutable drift.
+        if (caller === 'non-workflow deploy') {
+          expect(errors).toContainEqual([
+            'Update of a revoked StatefulSet failed; will requeue',
+            'ImmutableStatefulSetDriftError',
+          ])
+          expect(result.phase).toBe('degraded')
+          expect(deniedCondition(result)).toBe('True')
+        } else if (caller === 'workflow deploy') {
+          expect(result.message).toMatch(
+            /^Issue #1349: update of revoked workflow StatefulSet "db" failed; requeueing: ImmutableStatefulSetDrift: /
+          )
+          expect(result.phase).toBe('degraded')
+          // The deploy pass stops at the StatefulSet, as it does for a StatefulSet
+          // that is not denied: the inner reconcile is not reached.
+          expect(inner!.reconcile.mock.calls.length).toBe(innerCallsAfterRevoke)
+        } else {
+          expect(errors).toContainEqual([
+            'Update of a revoked StatefulSet failed; requeueing',
+            'ImmutableStatefulSetDriftError',
+          ])
+          expect(result.message).toBe(
+            'EnvSecretOwnershipDenied recheck deferred: update of revoked StatefulSet failed for db — requeuing'
+          )
+          expect(result.skipStatusPatch).toBe(true)
+        }
+        expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+        expect(statefulSetWrites()).toEqual({ patches: 1, creates: 0, podDeletes: 1 })
+        expect((await stored()).spec!.template.spec!.containers[0].image).toBe('postgres:16')
+        expect(revocationPatches()).toHaveLength(0)
+        expect(store.current().status?.secretOwnershipRevocations?.['db']).toBe(digest)
+      })
+    }
+
+    it('T-R3-M1-4: the steady enforcer names a failed teardown and a failed update of a revoked StatefulSet separately', async () => {
+      stubInner()
+      denySecrets({ 'db-creds': '7', 'qa-creds': '7' })
+      const workloads = (image: string) => [
+        dbStatefulSet({ image }),
+        deniedDeployment('qa-api', 'qa-creds'),
+      ]
+      const recipe = deniedStatefulSetRecipe('steady enforcer', workloads('postgres:16'))
+      const name = await storeCredentialedStatefulSet(recipe)
+      const namespace = recipe.metadata.namespace
+      const store = installRecipeStore(recipe)
+
+      await reconciler.reconcile(store.current())
+      // Witness: both workloads were revoked and recorded.
+      expect(Object.keys(store.current().status?.secretOwnershipRevocations ?? {}).sort()).toEqual([
+        'db',
+        'qa-api',
+      ])
+
+      // qa-creds is denied under a new version and the Deployment delete fails;
+      // db stays revoked, its StatefulSet drifted and its spec changed.
+      denySecrets({ 'db-creds': '7', 'qa-creds': '8' })
+      mockAppsApi.deleteNamespacedDeployment.mockRejectedValue({
+        code: 500,
+        message: 'apiserver boom',
+      })
+      const drifted = (await mockAppsApi.readNamespacedStatefulSet({
+        name,
+        namespace,
+      })) as k8s.V1StatefulSet
+      drifted.spec!.serviceName = 'renamed-by-hand'
+      await mockAppsApi.replaceNamespacedStatefulSet({ name, namespace, body: drifted })
+      const edited = store.current()
+      edited.spec.workloads = workloads('postgres:17')
+
+      const result = await reconciler.reconcile(edited)
+
+      expect(result.message).toBe(
+        'EnvSecretOwnershipDenied recheck deferred: teardown failed for qa-api; ' +
+          'update of revoked StatefulSet failed for db — requeuing'
+      )
+      expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+    })
+
+    it('T-R3-M1-3: a revoked transport StatefulSet is updated without deleting its McpServer delegation again', async () => {
+      denySecrets({ 'db-creds': '7' })
+      const transportDb = (overrides: Record<string, unknown> = {}) =>
+        dbStatefulSet({ transport: { type: 'streamableHttp', path: '/mcp' }, ...overrides })
+      const recipe = deniedStatefulSetRecipe('non-workflow deploy', [transportDb()])
+      // A transport workload runs in the controller's own namespace.
+      const name = await storeCredentialedStatefulSet(recipe, 'mcp-server')
+      mockCustomApi.deleteNamespacedCustomObject.mockClear()
+      const store = installRecipeStore(recipe)
+      const delegationDeletes = () =>
+        mockCustomApi.deleteNamespacedCustomObject.mock.calls.filter(
+          ([arg]) => (arg as { plural?: string }).plural === 'mcpservers'
+        ).length
+
+      await reconciler.reconcile(store.current())
+      // Witness: the revocation removed the delegation once.
+      expect(delegationDeletes()).toBe(1)
+      expect(statefulSetWrites()).toEqual({ patches: 1, creates: 0, podDeletes: 1 })
+
+      const edited = store.current()
+      edited.spec.workloads = [transportDb({ image: 'postgres:17' })]
+      await reconciler.reconcile(edited)
+
+      // Witness: the pass updated the revoked StatefulSet.
+      expect(statefulSetWrites()).toEqual({ patches: 2, creates: 0, podDeletes: 1 })
+      expect(statefulSetReads(name)).toBeGreaterThan(0)
+      expect(delegationDeletes()).toBe(1)
+    })
+
+    /** A Deployment that declares volumeClaimTemplates; only a StatefulSet turns them into PVCs. */
+    function deniedDeploymentWithClaims(id: string, secretName: string): WorkloadDef {
+      return {
+        ...deniedDeployment(id, secretName),
+        volumeClaimTemplates: [{ name: 'data', size: '1Gi' }],
+      } as unknown as WorkloadDef
+    }
+
+    it('T-P2-1 the non-workflow loop deletes a denied Deployment that declares volumeClaimTemplates', async () => {
+      mockCoreApi.readNamespacedSecret.mockImplementation(async () => ({
+        metadata: { resourceVersion: '5', labels: { 'clerum.io/owner-recipe': 'test-recipe' } },
+        data: { token: 'eA==' },
+      }))
+      const store = installRecipeStore(
+        makeRecipe({ spec: { workloads: [deniedDeploymentWithClaims('vct-api', 'qa-creds')] } })
+      )
+      const renders = () =>
+        [
+          ...mockAppsApi.createNamespacedDeployment.mock.calls,
+          ...mockAppsApi.replaceNamespacedDeployment.mock.calls,
+        ].filter(([arg]) => arg.body?.metadata?.labels?.['clerum.io/workload'] === 'vct-api')
+
+      await reconciler.reconcile(store.current())
+
+      // Pass 0 rendered the Deployment with the Secret reference.
+      expect(renders()).toHaveLength(1)
+      expect(
+        JSON.stringify(renders()[0][0].body?.spec?.template?.spec?.containers?.[0]?.env)
+      ).toContain('"secretKeyRef":{"name":"qa-creds","key":"token"}')
+      expect(deploymentDeletes('vct-api')).toBe(0)
+
+      denySecrets({ 'qa-creds': '7' })
+      mockCoreApi.deleteNamespacedPersistentVolumeClaim.mockClear()
+      const denied = await reconciler.reconcile(store.current())
+
+      // Witness: the Deployment delete was sent.
+      expect(deploymentDeletes('vct-api')).toBe(1)
+      expect(denied.phase).toBe('degraded')
+      expect(deniedCondition(denied)).toBe('True')
+      expect(store.current().status?.secretOwnershipRevocations?.['vct-api']).toMatch(
+        /^sha256:[0-9a-f]{64}$/
+      )
+      expect(mockCoreApi.deleteNamespacedPersistentVolumeClaim).not.toHaveBeenCalled()
+    })
+
+    it('T-P2-2 the steady enforcer deletes a denied Deployment that declares volumeClaimTemplates', async () => {
+      const inner = stubInner()
+      denySecrets({ 'qa-creds': '7' })
+      const store = installRecipeStore(
+        runChild([deniedDeploymentWithClaims('vct-api', 'qa-creds')], {
+          phase: 'active',
+          workflowExecution: { phase: 'running' },
+        })
+      )
+
+      const result = await reconciler.reconcile(store.current())
+
+      // Witness: the pass classified the Secret.
+      expect(mockCoreApi.readNamespacedSecret).toHaveBeenCalled()
+      expect(deploymentDeletes('vct-api')).toBe(1)
+      expect(deniedCondition(result)).toBe('True')
+      expect(store.current().status?.secretOwnershipRevocations?.['vct-api']).toMatch(
+        /^sha256:[0-9a-f]{64}$/
+      )
+      expect(inner.reconcile).not.toHaveBeenCalled()
+    })
+
+    it('T2.6 a denied StatefulSet that was never deployed is not created, and its revocation is recorded', async () => {
+      denySecrets({ 'db-creds': '7' })
+      const recipe = makeRecipe({
+        spec: {
+          workloads: [
+            {
+              id: 'db',
+              type: 'statefulset',
+              image: 'postgres:16',
+              port: 5432,
+              envSecret: {
+                name: 'db-creds',
+                keys: [{ secretKey: 'db-password', envVar: 'POSTGRES_PASSWORD' }],
+              },
+            } as WorkloadDef,
+          ],
+        },
+      })
+      const store = installRecipeStore(recipe)
+
+      const result = await reconciler.reconcile(store.current())
+
+      expect(
+        mockAppsApi.readNamespacedStatefulSet.mock.calls.some(([arg]) =>
+          String(arg.name).includes('-db')
+        )
+      ).toBe(true)
+      expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
+      expect(
+        mockCoreApi.createNamespacedService.mock.calls.filter(([arg]) =>
+          String(arg.body?.metadata?.name).endsWith('-headless')
+        )
+      ).toHaveLength(0)
+      expect(mockCoreApi.deleteCollectionNamespacedPod).not.toHaveBeenCalled()
+      expect(result.workloadStatuses.find(w => w.id === 'db')).toMatchObject({
+        phase: 'failed',
+        message: expect.stringContaining('EnvSecretOwnershipDenied'),
+      })
+      expect(store.current().status?.secretOwnershipRevocations?.db).toMatch(/^sha256:/)
+    })
+
+    it('T2.7 a Secret denied again under a new resourceVersion is revoked again and its entry changes', async () => {
+      const inner = stubInner()
+      const digestAt = (resourceVersion: string) =>
+        deniedSecretRevocationDigest(
+          ['qa-creds'],
+          new Map([
+            ['qa-creds', { state: 'denied', versions: [`sandbox-recipes/${resourceVersion}`] }],
+          ])
+        )
+      const store = installRecipeStore(
+        runChild([deniedDeployment('qa-api', 'qa-creds')], {
+          phase: 'active',
+          workflowExecution: { phase: 'running' },
+          secretOwnershipRevocations: { 'qa-api': digestAt('6') },
+        })
+      )
+
+      // The stored entry matches the denial still in force: nothing to do.
+      denySecrets({ 'qa-creds': '6' })
+      await reconciler.reconcile(store.current())
+      expect(mockCoreApi.readNamespacedSecret).toHaveBeenCalled()
+      expect(deploymentDeletes('qa-api')).toBe(0)
+
+      // The Secret was written while still foreign: a new denial, a new round.
+      denySecrets({ 'qa-creds': '7' })
+      await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toBe(digestAt('7'))
+      expect(digestAt('7')).not.toBe(digestAt('6'))
+      expect(inner.reconcile).not.toHaveBeenCalled()
+    })
+
+    it('T2.10 a revocation record the API server rejects keeps the deploy result and requeues', async () => {
+      const inner = stubInner()
+      denySecrets({ 'qa-creds': '7' })
+      const store = installRecipeStore(
+        runChild([deniedDeployment('qa-api', 'qa-creds')], { phase: 'candidate' })
+      )
+      const storePatch = mockCustomApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+      let rejected = 0
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(async args => {
+        if (args.body?.status?.secretOwnershipRevocations && rejected === 0) {
+          rejected += 1
+          throw { code: 500, message: 'apiserver boom' }
+        }
+        return storePatch(args)
+      })
+
+      const first = await reconciler.reconcile(store.current())
+
+      expect(rejected).toBe(1)
+      expect(first.phase).toBe('active')
+      expect(first.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      expect(inner.reconcile).toHaveBeenCalledTimes(1)
+      expect(store.current().status?.secretOwnershipRevocations).toBeUndefined()
+      expect(deploymentDeletes('qa-api')).toBe(1)
+
+      const second = await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('qa-api')).toBe(2)
+      expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toMatch(/^sha256:/)
+      expect(second.requeueAfterMs).toBeUndefined()
+    })
+
+    it('T2.11 a partial teardown failure records only the workload that was revoked', async () => {
+      stubInner()
+      denySecrets({ 'a-creds': '7', 'b-creds': '7' })
+      const store = installRecipeStore(
+        runChild([deniedDeployment('a-api', 'a-creds'), deniedDeployment('b-api', 'b-creds')], {
+          phase: 'active',
+          workflowExecution: { phase: 'running' },
+        })
+      )
+      let failB = true
+      mockAppsApi.deleteNamespacedDeployment.mockImplementation(async ({ name }) => {
+        if (String(name).includes('-b-api-') && failB) throw { code: 403, message: 'forbidden' }
+        return {}
+      })
+
+      const first = await reconciler.reconcile(store.current())
+
+      expect(first.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      expect(first.skipStatusPatch).toBe(true)
+      expect(deploymentDeletes('a-api')).toBe(1)
+      expect(deploymentDeletes('b-api')).toBe(1)
+      expect(Object.keys(store.current().status?.secretOwnershipRevocations ?? {})).toEqual([
+        'a-api',
+      ])
+
+      failB = false
+      const second = await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('a-api')).toBe(1)
+      expect(deploymentDeletes('b-api')).toBe(2)
+      expect(Object.keys(store.current().status?.secretOwnershipRevocations ?? {}).sort()).toEqual([
+        'a-api',
+        'b-api',
+      ])
+      expect(deniedCondition(second)).toBe('True')
+    })
+
+    it('T2.12 a revocation record the API server pruned (older CRD) is not reported as stored', async () => {
+      stubInner()
+      denySecrets({ 'qa-creds': '7' })
+      const store = installRecipeStore(
+        runChild([deniedDeployment('qa-api', 'qa-creds')], {
+          phase: 'active',
+          workflowExecution: { phase: 'running' },
+        }),
+        { prune: ['secretOwnershipRevocations'] }
+      )
+      const errorLog = captureLogger('error')
+      const recipe = store.current()
+
+      const result = await reconciler.reconcile(recipe)
+      errorLog.mockRestore()
+
+      expect(revocationPatches()).toEqual([{ 'qa-api': expect.stringMatching(/^sha256:/) }])
+      const notStored = errorLog.mock.calls.find(
+        ([message]) => message === 'Run status record was not stored; requeueing'
+      )
+      expect(notStored).toBeDefined()
+      expect(String((notStored![1] as { err: Error }).err.message)).toContain(
+        'workflowrecipes.clerum.io'
+      )
+      expect(recipe.status?.secretOwnershipRevocations).toBeUndefined()
+      expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      // Issue #1349 (B-L2) — the workload was revoked, so the denial is published.
+      expect(deniedCondition(result)).toBe('True')
+      expect(result.skipStatusPatch).not.toBe(true)
+      expect(result.message).toBe(
+        'EnvSecretOwnershipDenied: foreign Secret ref revoked on steady workflow'
+      )
+
+      await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('qa-api')).toBe(2)
+    })
+
+    it('T-BL2-2 a revocation record rejected once still publishes the denial, then is stored', async () => {
+      stubInner()
+      denySecrets({ 'qa-creds': '7' })
+      const store = installRecipeStore(
+        runChild([deniedDeployment('qa-api', 'qa-creds')], {
+          phase: 'active',
+          workflowExecution: { phase: 'running' },
+        })
+      )
+      const storePatch = mockCustomApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+      let rejectedRecords = 0
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(
+        async (arg: { body?: { status?: { secretOwnershipRevocations?: object } } }) => {
+          if (rejectedRecords === 0 && arg.body?.status?.secretOwnershipRevocations) {
+            rejectedRecords += 1
+            throw { code: 500, message: 'apiserver boom' }
+          }
+          return storePatch(arg)
+        }
+      )
+      const errorLog = captureLogger('error')
+
+      const first = await reconciler.reconcile(store.current())
+      errorLog.mockRestore()
+
+      // Witness: the record write was attempted and the workload was deleted.
+      expect(rejectedRecords).toBe(1)
+      expect(deploymentDeletes('qa-api')).toBe(1)
+      expect(deniedCondition(first)).toBe('True')
+      expect(first.skipStatusPatch).not.toBe(true)
+      expect(first.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      expect(store.current().status?.secretOwnershipRevocations).toBeUndefined()
+
+      const second = await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('qa-api')).toBe(2)
+      expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toMatch(
+        /^sha256:[0-9a-f]{64}$/
+      )
+      expect(second.requeueAfterMs).toBeUndefined()
+      expect(deniedCondition(second)).toBe('True')
+    })
+
+    /**
+     * Issue #1349 (B-M1) — Secrets by name: `foreign` ones are labeled for another
+     * recipe (denied), `owned` ones for test-recipe (accessible); others 404.
+     */
+    function classifySecrets(
+      foreign: Record<string, string>,
+      owned: Record<string, string> = {}
+    ): void {
+      mockCoreApi.readNamespacedSecret.mockImplementation(async ({ name }: { name: string }) => {
+        const owner =
+          foreign[name] !== undefined
+            ? 'some-other-recipe'
+            : owned[name] !== undefined
+              ? 'test-recipe'
+              : undefined
+        if (owner === undefined) throw { code: 404 }
+        return {
+          metadata: {
+            resourceVersion: foreign[name] ?? owned[name],
+            labels: { 'clerum.io/owner-recipe': owner },
+          },
+          data: { token: 'eA==' },
+        }
+      })
+    }
+
+    /** Create/replace requests that render the Deployment of `workloadId`. */
+    function deploymentRenders(workloadId: string): number {
+      return [
+        ...mockAppsApi.createNamespacedDeployment.mock.calls,
+        ...mockAppsApi.replaceNamespacedDeployment.mock.calls,
+      ].filter(([arg]) => arg.body?.metadata?.labels?.['clerum.io/workload'] === workloadId).length
+    }
+
+    /** Status patches that remove revocation entries (a `null` member). */
+    function revocationRemovals(): Array<Record<string, string | null>> {
+      return revocationPatches().filter(entry =>
+        Object.values(entry).some(value => value === null)
+      ) as Array<Record<string, string | null>>
+    }
+
+    /**
+     * Reads the stored revocation entry of `workloadId` inside the first request
+     * of `mocks` that `matches` accepts, i.e. at the moment that write is sent.
+     * The wrapped implementations are restored when the test ends.
+     */
+    function entryAtFirstWrite(
+      store: { current: () => WorkflowRecipeCRD },
+      workloadId: string,
+      mocks: Array<ReturnType<typeof vi.fn>>,
+      matches: (arg: Record<string, unknown>) => boolean
+    ): () => { entry: string | undefined } | undefined {
+      let captured: { entry: string | undefined } | undefined
+      for (const mock of mocks) {
+        const original = mock.getMockImplementation()
+        expect(original).toBeDefined()
+        mock.mockImplementation(async (arg: Record<string, unknown>, ...rest: unknown[]) => {
+          if (captured === undefined && matches(arg)) {
+            captured = { entry: store.current().status?.secretOwnershipRevocations?.[workloadId] }
+          }
+          return original!(arg, ...rest)
+        })
+        onTestFinished(() => {
+          mock.mockImplementation(original!)
+        })
+      }
+      return () => captured
+    }
+
+    const rendersWorkload = (workloadId: string) => (arg: Record<string, unknown>) =>
+      (arg.body as { metadata?: { labels?: Record<string, string> } } | undefined)?.metadata
+        ?.labels?.['clerum.io/workload'] === workloadId
+
+    const writesMcpServer = (arg: Record<string, unknown>) => arg.plural === 'mcpservers'
+
+    /** Seeds a stored revocation entry, as an earlier denial pass would have. */
+    function withRevocations(
+      recipe: WorkflowRecipeCRD,
+      entries: Record<string, string>
+    ): WorkflowRecipeCRD {
+      recipe.status = {
+        ...(recipe.status ?? {}),
+        secretOwnershipRevocations: entries,
+      } as WorkflowRecipeCRD['status']
+      return recipe
+    }
+
+    const STORED_DIGEST = `sha256:${'a'.repeat(64)}`
+
+    for (const path of ['non-workflow', 'workflow'] as const) {
+      const recipeFor = (workloads: WorkloadDef[]) =>
+        path === 'workflow'
+          ? runChild(workloads, { phase: 'candidate' })
+          : makeRecipe({ spec: { workloads } })
+
+      it(`T-BM1-${path === 'workflow' ? '2' : '1'} the ${path} deploy path removes a revocation entry before it renders the workload again (spec A→B→A)`, async () => {
+        const inner = path === 'workflow' ? stubInner() : undefined
+        classifySecrets({ 'qa-creds': '7' }, { 'own-creds': '9' })
+        const store = installRecipeStore(recipeFor([deniedDeployment('qa-api', 'qa-creds')]))
+        const entryAtRender = entryAtFirstWrite(
+          store,
+          'qa-api',
+          [mockAppsApi.createNamespacedDeployment, mockAppsApi.replaceNamespacedDeployment],
+          rendersWorkload('qa-api')
+        )
+
+        // Pass 1: denied → torn down and recorded.
+        await reconciler.reconcile(store.current())
+
+        expect(deploymentDeletes('qa-api')).toBe(1)
+        const firstDigest = store.current().status?.secretOwnershipRevocations?.['qa-api']
+        expect(firstDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
+
+        // Pass 2: the spec points the workload at its own Secret → rendered.
+        const pass2 = store.current()
+        pass2.spec.workloads![0] = deniedDeployment('qa-api', 'own-creds')
+        await reconciler.reconcile(pass2)
+
+        // Witness: pass 2 rendered qa-api.
+        expect(deploymentRenders('qa-api')).toBeGreaterThanOrEqual(1)
+        expect(entryAtRender()).toEqual({ entry: undefined })
+        expect(revocationRemovals()).toEqual([{ 'qa-api': null }])
+        expect(store.current().status?.secretOwnershipRevocations).not.toHaveProperty('qa-api')
+
+        // Pass 3: back to the foreign Secret at the same resourceVersion.
+        const pass3 = store.current()
+        pass3.spec.workloads![0] = deniedDeployment('qa-api', 'qa-creds')
+        const third = await reconciler.reconcile(pass3)
+
+        expect(deploymentDeletes('qa-api')).toBe(2)
+        expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toBe(firstDigest)
+        expect(deniedCondition(third)).toBe('True')
+        if (inner) expect(inner.reconcile).toHaveBeenCalledTimes(3)
+      })
+
+      it(`T-BM1-3 the ${path} deploy path removes a transport workload's revocation entry before its McpServer is written`, async () => {
+        if (path === 'workflow') stubInner()
+        const transportWorkload = {
+          ...deniedDeployment('mcp-api', 'mcp-creds'),
+          port: 3000,
+          transport: { type: 'streamableHttp', path: '/mcp' },
+        } as WorkloadDef
+        classifySecrets({ 'mcp-creds': '7' })
+        const store = installRecipeStore(recipeFor([transportWorkload]))
+
+        // Pass 1: denied → revoked and recorded.
+        await reconciler.reconcile(store.current())
+        expect(store.current().status?.secretOwnershipRevocations?.['mcp-api']).toMatch(/^sha256:/)
+
+        // Pass 2: the Secret is now owned by the recipe → delegated again.
+        classifySecrets({}, { 'mcp-creds': '8' })
+        mockCustomApi.createNamespacedCustomObject.mockClear()
+        mockCustomApi.replaceNamespacedCustomObject.mockClear()
+        const entryAtMcpServerWrite = entryAtFirstWrite(
+          store,
+          'mcp-api',
+          [mockCustomApi.createNamespacedCustomObject, mockCustomApi.replaceNamespacedCustomObject],
+          writesMcpServer
+        )
+
+        await reconciler.reconcile(store.current())
+
+        // Witness: the McpServer write happened.
+        expect(entryAtMcpServerWrite()).toEqual({ entry: undefined })
+        expect(store.current().status?.secretOwnershipRevocations).not.toHaveProperty('mcp-api')
+      })
+
+      it(`T-BM1-4 the ${path} deploy path renders nothing and requeues when the entry cannot be removed`, async () => {
+        const inner = path === 'workflow' ? stubInner() : undefined
+        classifySecrets({}, { 'own-creds': '9' })
+        const store = installRecipeStore(
+          withRevocations(recipeFor([deniedDeployment('qa-api', 'own-creds')]), {
+            'qa-api': STORED_DIGEST,
+          })
+        )
+        const storePatch = mockCustomApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+        let rejectedRemovals = 0
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(
+          async (arg: { body?: { status?: { secretOwnershipRevocations?: object } } }) => {
+            const entries = arg.body?.status?.secretOwnershipRevocations
+            if (
+              rejectedRemovals === 0 &&
+              entries &&
+              Object.values(entries).some(value => value === null)
+            ) {
+              rejectedRemovals += 1
+              throw { code: 500, message: 'apiserver boom' }
+            }
+            return storePatch(arg)
+          }
+        )
+
+        const failed = await reconciler.reconcile(store.current())
+
+        // Witness: the removal was attempted once and the pass classified the Secret.
+        expect(rejectedRemovals).toBe(1)
+        expect(mockCoreApi.readNamespacedSecret).toHaveBeenCalled()
+        expect(failed.phase).toBe('degraded')
+        expect(failed.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+        expect(deploymentRenders('qa-api')).toBe(0)
+        expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toBe(STORED_DIGEST)
+        if (inner) expect(inner.reconcile).not.toHaveBeenCalled()
+
+        await reconciler.reconcile(store.current())
+
+        expect(store.current().status?.secretOwnershipRevocations).not.toHaveProperty('qa-api')
+        expect(deploymentRenders('qa-api')).toBeGreaterThanOrEqual(1)
+      })
+    }
+
+    it('T-BM1-5 the entry is removed when only the live object holds it', async () => {
+      classifySecrets({}, { 'own-creds': '9' })
+      const store = installRecipeStore(
+        withRevocations(
+          makeRecipe({ spec: { workloads: [deniedDeployment('qa-api', 'qa-creds')] } }),
+          {
+            'qa-api': STORED_DIGEST,
+          }
+        )
+      )
+      // The object the pass runs on was read before the entry was stored.
+      const stale = store.current()
+      delete stale.status!.secretOwnershipRevocations
+      stale.spec.workloads![0] = deniedDeployment('qa-api', 'own-creds')
+
+      await reconciler.reconcile(stale)
+
+      // Witness: the workload was rendered.
+      expect(deploymentRenders('qa-api')).toBeGreaterThanOrEqual(1)
+      expect(store.current().status?.secretOwnershipRevocations).not.toHaveProperty('qa-api')
+    })
+
+    it('T-BM1-6 a pass with no stale entry reads the live recipe once more and writes no revocation record', async () => {
+      classifySecrets({}, { 'own-creds': '9' })
+      const store = installRecipeStore(
+        makeRecipe({ spec: { workloads: [deniedDeployment('qa-api', 'own-creds')] } })
+      )
+      const recipeGets = () =>
+        mockCustomApi.getNamespacedCustomObject.mock.calls.filter(
+          ([arg]) => arg.plural === 'workflowrecipes' && arg.name === 'test-recipe'
+        ).length
+      // Pass 1 creates the Deployment; pass 2 reads it back and finds it current.
+      const deploymentReads = () =>
+        mockAppsApi.readNamespacedDeployment.mock.calls.filter(([arg]) =>
+          String(arg.name).includes('-qa-api-')
+        ).length
+      // Before the clear existed (c5efc1e91) this fixture sent two recipe GETs per
+      // pass; the clear adds its one live read.
+      const recipeGetsPerPassBeforeTheClear = 2
+
+      for (const pass of [1, 2]) {
+        const getsBefore = recipeGets()
+        const readsBefore = deploymentReads()
+
+        await reconciler.reconcile(store.current())
+
+        // Witness: the pass reached the workload's render and made the clear's
+        // live read.
+        expect(deploymentReads(), `pass ${pass}`).toBeGreaterThan(readsBefore)
+        expect(recipeGets() - getsBefore, `pass ${pass}`).toBe(recipeGetsPerPassBeforeTheClear + 1)
+      }
+      expect(deploymentRenders('qa-api')).toBe(1)
+      expect(revocationPatches()).toHaveLength(0)
+    })
+
+    it('T-BM1-7 a denied sibling keeps its entry while the re-rendered workload loses its own', async () => {
+      classifySecrets({ 'a-creds': '7', 'b-creds': '5' })
+      const store = installRecipeStore(
+        makeRecipe({
+          spec: {
+            workloads: [deniedDeployment('api-a', 'a-creds'), deniedDeployment('api-b', 'b-creds')],
+          },
+        })
+      )
+
+      await reconciler.reconcile(store.current())
+
+      expect(deploymentDeletes('api-a')).toBe(1)
+      expect(deploymentDeletes('api-b')).toBe(1)
+      const entryA = store.current().status?.secretOwnershipRevocations?.['api-a']
+      expect(entryA).toMatch(/^sha256:/)
+      expect(store.current().status?.secretOwnershipRevocations?.['api-b']).toMatch(/^sha256:/)
+
+      // b-creds now belongs to the recipe; a-creds is still foreign at the same version.
+      classifySecrets({ 'a-creds': '7' }, { 'b-creds': '6' })
+      const secretReads = mockCoreApi.readNamespacedSecret.mock.calls.length
+
+      await reconciler.reconcile(store.current())
+
+      // Witness: pass 2 classified the Secrets and rendered api-b.
+      expect(mockCoreApi.readNamespacedSecret.mock.calls.length).toBeGreaterThan(secretReads)
+      expect(deploymentRenders('api-b')).toBeGreaterThanOrEqual(1)
+      expect(store.current().status?.secretOwnershipRevocations?.['api-a']).toBe(entryA)
+      expect(store.current().status?.secretOwnershipRevocations).not.toHaveProperty('api-b')
+      const secretReadsBeforePass3 = mockCoreApi.readNamespacedSecret.mock.calls.length
+
+      const third = await reconciler.reconcile(store.current())
+
+      // Witness: pass 3 classified the Secrets again and published the denial.
+      expect(mockCoreApi.readNamespacedSecret.mock.calls.length).toBeGreaterThan(
+        secretReadsBeforePass3
+      )
+      expect(deniedCondition(third)).toBe('True')
+      expect(deploymentDeletes('api-a')).toBe(1)
+    })
+
+    /** True once the pass has read `secretName` to classify it. */
+    const secretWasRead = (secretName: string) =>
+      mockCoreApi.readNamespacedSecret.mock.calls.some(([arg]) => arg.name === secretName)
+
+    for (const path of ['non-workflow', 'workflow'] as const) {
+      it(`T-R2-${path === 'workflow' ? '2' : '1'} the ${path} deploy path renders nothing and requeues when the live read of the revocation clear fails`, async () => {
+        const inner = path === 'workflow' ? stubInner() : undefined
+        classifySecrets({}, { 'own-creds': '9' })
+        const workloads = [deniedDeployment('qa-api', 'own-creds')]
+        const readError = { code: 503, message: 'apiserver unavailable' }
+        let failedReads = 0
+        let readsAfterClassification = 0
+        const store = installRecipeStore(
+          withRevocations(
+            path === 'workflow'
+              ? runChild(workloads, { phase: 'candidate' })
+              : makeRecipe({ spec: { workloads } }),
+            { 'qa-api': STORED_DIGEST }
+          ),
+          {
+            // The clear's live read is the first recipe read after the pass
+            // classified the Secret; that read fails once.
+            onGet: () => {
+              if (!secretWasRead('own-creds')) return undefined
+              readsAfterClassification += 1
+              if (failedReads === 0) {
+                failedReads += 1
+                throw readError
+              }
+              return undefined
+            },
+          }
+        )
+
+        const failed = await reconciler.reconcile(store.current())
+
+        // Witness: the read after the classification failed once.
+        expect(failedReads).toBe(1)
+        expect(failed.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+        expect(deploymentRenders('qa-api')).toBe(0)
+        expect(revocationRemovals()).toHaveLength(0)
+        expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toBe(STORED_DIGEST)
+        if (inner) expect(inner.reconcile).not.toHaveBeenCalled()
+
+        // Pass 2 (healthy): the clear's read is the first recipe read after the
+        // Secret classification, so its removal patch follows exactly one such read.
+        mockCoreApi.readNamespacedSecret.mockClear()
+        readsAfterClassification = 0
+        let readsAtRemovalPatch: number | undefined
+        const storePatch = mockCustomApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(
+          async (arg: { body?: { status?: { secretOwnershipRevocations?: object } } }) => {
+            const entries = arg.body?.status?.secretOwnershipRevocations
+            if (entries && Object.values(entries).some(value => value === null)) {
+              readsAtRemovalPatch ??= readsAfterClassification
+            }
+            return storePatch(arg)
+          }
+        )
+
+        await reconciler.reconcile(store.current())
+
+        expect(readsAtRemovalPatch).toBe(1)
+        expect(store.current().status?.secretOwnershipRevocations).not.toHaveProperty('qa-api')
+        expect(deploymentRenders('qa-api')).toBeGreaterThanOrEqual(1)
+      })
+    }
+
+    for (const row of [
+      {
+        id: 'T-R2-4',
+        state: 'was replaced under the same name (another uid)',
+        answer: (stored: WorkflowRecipeCRD) => {
+          stored.metadata.uid = 'uid-of-the-replacement'
+          return stored
+        },
+      },
+      {
+        id: 'T-R2-5',
+        state: 'is being deleted',
+        answer: (stored: WorkflowRecipeCRD) => {
+          stored.metadata.deletionTimestamp = '2026-11-16T10:00:00.000Z'
+          return stored
+        },
+      },
+    ]) {
+      it(`${row.id} the revocation clear removes nothing when the live recipe ${row.state}`, async () => {
+        classifySecrets({}, { 'own-creds': '9' })
+        let answered = 0
+        const store = installRecipeStore(
+          withRevocations(
+            makeRecipe({ spec: { workloads: [deniedDeployment('qa-api', 'own-creds')] } }),
+            { 'qa-api': STORED_DIGEST }
+          ),
+          {
+            // From the Secret classification on, the API server answers with the
+            // other object: the clear's read and the liveness check after it.
+            onGet: stored => {
+              if (!secretWasRead('own-creds')) return undefined
+              answered += 1
+              return row.answer(stored)
+            },
+          }
+        )
+        const passObject = store.current()
+
+        const result = await reconciler.reconcile(passObject)
+
+        // Witness: the clear's read and the later liveness check got that answer,
+        // and the pass stopped at that check.
+        expect(answered).toBeGreaterThanOrEqual(2)
+        expect(result.message).toContain('Recipe deleted during reconcile')
+        expect(revocationRemovals()).toHaveLength(0)
+        expect(store.current().status?.secretOwnershipRevocations?.['qa-api']).toBe(STORED_DIGEST)
+        expect(passObject.status?.secretOwnershipRevocations?.['qa-api']).toBe(STORED_DIGEST)
+        expect(deploymentRenders('qa-api')).toBe(0)
+      })
+    }
+
+    it('T-R2-6 the object the pass ran on loses the entry the clear removed from the store', async () => {
+      classifySecrets({}, { 'own-creds': '9' })
+      const store = installRecipeStore(
+        withRevocations(
+          makeRecipe({ spec: { workloads: [deniedDeployment('qa-api', 'own-creds')] } }),
+          { 'qa-api': STORED_DIGEST }
+        )
+      )
+      const passObject = store.current()
+      expect(passObject.status?.secretOwnershipRevocations?.['qa-api']).toBe(STORED_DIGEST)
+
+      await reconciler.reconcile(passObject)
+
+      // Witness: the stored entry was removed and the workload rendered.
+      expect(revocationRemovals()).toEqual([{ 'qa-api': null }])
+      expect(deploymentRenders('qa-api')).toBeGreaterThanOrEqual(1)
+      expect(passObject.status?.secretOwnershipRevocations).not.toHaveProperty('qa-api')
+    })
+
+    it('T-R2-7 the object the pass ran on loses a stale entry when the store holds none, and no patch is sent', async () => {
+      classifySecrets({}, { 'own-creds': '9' })
+      const store = installRecipeStore(
+        makeRecipe({ spec: { workloads: [deniedDeployment('qa-api', 'own-creds')] } })
+      )
+      // The object the pass runs on still carries an entry the store no longer has.
+      const passObject = withRevocations(store.current(), { 'qa-api': STORED_DIGEST })
+
+      await reconciler.reconcile(passObject)
+
+      // Witness: the workload was rendered, so the clear ran before it.
+      expect(deploymentRenders('qa-api')).toBeGreaterThanOrEqual(1)
+      expect(revocationPatches()).toHaveLength(0)
+      expect(passObject.status?.secretOwnershipRevocations).not.toHaveProperty('qa-api')
+    })
+  })
+
+  describe('terminal-run compute teardown (CPU-starvation fix)', () => {
+    type TeardownStub = {
+      ensureMcpHostRuntimeCredentials: ReturnType<typeof vi.fn>
+      ensureCoordinatorRuntimeCredentials: ReturnType<typeof vi.fn>
+      teardownComputePodsForTerminalRun: ReturnType<typeof vi.fn>
+      reconcile: ReturnType<typeof vi.fn>
+      validateWorkflowSpec: () => undefined
+    }
+
+    afterEach(() => {
+      mockCustomApi.patchNamespacedCustomObjectStatus
+        .mockReset()
+        .mockImplementation(echoPatchedStatus)
+    })
+
     function stubWorkflowReconciler(): TeardownStub {
       const stub: TeardownStub = {
         ensureMcpHostRuntimeCredentials: vi.fn().mockResolvedValue(undefined),
+        ensureCoordinatorRuntimeCredentials: vi.fn().mockResolvedValue(undefined),
         teardownComputePodsForTerminalRun: vi.fn().mockResolvedValue(undefined),
         // Long-lived (non-run-scoped) recipes fall through to the inner
         // reconcile; stub it so the fall-through path does not crash.
@@ -11320,6 +13918,15 @@ describe('WorkflowRecipeReconciler', () => {
           namespace: 'mcp-server',
         })
       )
+      // Issue #1349 — the compute pods were not deleted, so nothing is recorded
+      // and the pass asks for a retry.
+      expect(result.requeueAfterMs).toBe(5_000)
+      expect(
+        mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.filter(
+          ([arg]) => arg.body?.status?.terminalRunTeardown !== undefined
+        )
+      ).toHaveLength(0)
+      expect(recipe.status?.terminalRunTeardown).toBeUndefined()
     })
 
     it('over-delete guard: a stateful transport workload is NEVER deleted (no StatefulSet, no PVC delete)', async () => {
@@ -11352,9 +13959,22 @@ describe('WorkflowRecipeReconciler', () => {
         runScoped: false,
       })
 
-      await reconciler.reconcile(recipe)
+      // A snippet-only workflow needs no mcp-host, so a long-lived one does not
+      // await a triggered run and reaches the terminal branch.
+      recipe.spec.steps = [{ id: 'render', run: snippetRun() }]
 
+      const result = await reconciler.reconcile(recipe)
+
+      // Witness: the terminal result was returned.
+      expect(result).toMatchObject({ phase: 'active', message: 'Workflow completed' })
+      expect(stub.reconcile).not.toHaveBeenCalled()
       expect(stub.teardownComputePodsForTerminalRun).not.toHaveBeenCalled()
+      expect(
+        mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.filter(
+          ([arg]) => arg.body?.status?.terminalRunTeardown !== undefined
+        )
+      ).toHaveLength(0)
+      expect(recipe.status?.terminalRunTeardown).toBeUndefined()
     })
 
     it('is best-effort: a teardown failure does not block the terminal status result', async () => {
@@ -11369,17 +13989,766 @@ describe('WorkflowRecipeReconciler', () => {
       expect(result.phase).toBe('active')
     })
 
-    it('re-running a terminal reconcile stays idempotent (teardown invoked again, never recreates)', async () => {
+    it('re-running a terminal reconcile stays idempotent (teardown recorded once, never recreates)', async () => {
       const stub = stubWorkflowReconciler()
-      const recipe = makeTerminalRunRecipe({ name: 'wf-run-idem', phase: 'completed' })
+      const store = installRecipeStore(
+        makeTerminalRunRecipe({ name: 'wf-run-idem', phase: 'completed', transport: true })
+      )
+      const mcpServerDeletes = () =>
+        mockCustomApi.deleteNamespacedCustomObject.mock.calls.filter(
+          ([arg]) => arg.plural === 'mcpservers'
+        ).length
 
-      await reconciler.reconcile(recipe)
-      await reconciler.reconcile(recipe)
+      await reconciler.reconcile(store.current())
 
-      // Inner reconcile (which creates/recreates pods) is never invoked on the
-      // terminal path; only the idempotent teardown runs, each pass.
-      expect(stub.teardownComputePodsForTerminalRun).toHaveBeenCalledTimes(2)
+      expect(stub.teardownComputePodsForTerminalRun).toHaveBeenCalledTimes(1)
+      expect(mcpServerDeletes()).toBeGreaterThan(0)
+      expect(mockAppsApi.deleteNamespacedDeployment).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'wf-run-idem-web-search-run', namespace: 'mcp-server' })
+      )
+      expect(store.current().status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      const afterPass1 = {
+        delegation: mcpServerDeletes(),
+        deployments: mockAppsApi.deleteNamespacedDeployment.mock.calls.length,
+      }
+
+      const result = await reconciler.reconcile(store.current())
+
+      // Witness: pass 2 ran the terminal block (credentials refreshed again).
+      expect(stub.ensureCoordinatorRuntimeCredentials).toHaveBeenCalledTimes(2)
+      expect(result.requeueAfterMs).toBeUndefined()
+      expect(stub.teardownComputePodsForTerminalRun).toHaveBeenCalledTimes(1)
+      expect(mcpServerDeletes()).toBe(afterPass1.delegation)
+      expect(mockAppsApi.deleteNamespacedDeployment).toHaveBeenCalledTimes(afterPass1.deployments)
+      // Inner reconcile (which creates/recreates pods) is never invoked on the terminal path.
       expect(stub.reconcile).not.toHaveBeenCalled()
+    })
+
+    it('a failed teardown step records nothing, requeues, and the next pass repeats it', async () => {
+      const stub = stubWorkflowReconciler()
+      stub.teardownComputePodsForTerminalRun.mockRejectedValueOnce(new Error('K8s API blip'))
+      mockAppsApi.deleteNamespacedDeployment.mockRejectedValueOnce({ code: 500, message: 'boom' })
+      const store = installRecipeStore(
+        makeTerminalRunRecipe({ name: 'wf-run-retry', phase: 'completed', transport: true })
+      )
+
+      const first = await reconciler.reconcile(store.current())
+
+      expect(stub.teardownComputePodsForTerminalRun).toHaveBeenCalledTimes(1)
+      expect(first.phase).toBe('active')
+      expect(first.requeueAfterMs).toBe(5_000)
+      expect(store.current().status?.terminalRunTeardown).toBeUndefined()
+
+      const second = await reconciler.reconcile(store.current())
+
+      expect(stub.teardownComputePodsForTerminalRun).toHaveBeenCalledTimes(2)
+      expect(mockAppsApi.deleteNamespacedDeployment).toHaveBeenCalledTimes(2)
+      expect(store.current().status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      expect(second.requeueAfterMs).toBeUndefined()
+    })
+
+    it('a record the API server pruned (older CRD) is not reported as stored', async () => {
+      const stub = stubWorkflowReconciler()
+      const store = installRecipeStore(
+        makeTerminalRunRecipe({ name: 'wf-run-pruned', phase: 'completed' }),
+        { prune: ['terminalRunTeardown'] }
+      )
+      const errorLog = captureLogger('error')
+      const recipe = store.current()
+
+      const result = await reconciler.reconcile(recipe)
+      errorLog.mockRestore()
+
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: { status: { terminalRunTeardown: { completedAt: expect.any(String) } } },
+        }),
+        expect.anything()
+      )
+      const notStored = errorLog.mock.calls.find(
+        ([message]) => message === 'Run status record was not stored; requeueing'
+      )
+      expect(notStored).toBeDefined()
+      expect(String((notStored![1] as { err: Error }).err.message)).toContain(
+        'workflowrecipes.clerum.io'
+      )
+      expect(recipe.status?.terminalRunTeardown).toBeUndefined()
+      expect(result.requeueAfterMs).toBe(5_000)
+
+      await reconciler.reconcile(store.current())
+
+      expect(stub.teardownComputePodsForTerminalRun).toHaveBeenCalledTimes(2)
+    })
+
+    it('clears the record (and its fact) before a latched run is deployed again', async () => {
+      const stub = stubWorkflowReconciler()
+      const latched = makeTerminalRunRecipe({ name: 'wf-run-latched', phase: 'failed' })
+      latched.status = {
+        ...latched.status,
+        phase: 'failed',
+        message: 'Workflow failed',
+        workflowExecution: {
+          phase: 'failed',
+          message:
+            'FetchError: request to https://10.96.0.1/apis/networking.k8s.io/v1/namespaces/sandbox-recipes/networkpolicies failed, reason: connect ETIMEDOUT 10.96.0.1:443',
+        },
+        terminalRunTeardown: {
+          completedAt: '2026-11-12T10:00:00.000Z',
+          noSecretBearingWorkloads: true,
+        },
+      } as WorkflowRecipeCRD['status']
+      const store = installRecipeStore(latched)
+      let storedAtInnerReconcile: unknown = 'not-called'
+      stub.reconcile.mockImplementation(async () => {
+        storedAtInnerReconcile = store.current().status?.terminalRunTeardown
+        return {
+          phase: 'deploying',
+          message: 'Workflow infrastructure recreated',
+          workflowPhase: 'recovering',
+        }
+      })
+      const recipe = store.current()
+
+      await reconciler.reconcile(recipe)
+
+      expect(stub.reconcile).toHaveBeenCalledTimes(1)
+      expect(storedAtInnerReconcile).toBeUndefined()
+      expect(recipe.status?.terminalRunTeardown).toBeUndefined()
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledWith(
+        expect.objectContaining({ body: { status: { terminalRunTeardown: null } } }),
+        expect.anything()
+      )
+      expect(stub.teardownComputePodsForTerminalRun).not.toHaveBeenCalled()
+      // T4.5 — the fact went with the record: the stored object carries neither,
+      // so the ownership backstop selects the re-deployed run again. (The fixture
+      // has no workload; the predicate reads the stored status with one that
+      // names a Secret.)
+      expect(store.current().status?.terminalRunTeardown).toBeUndefined()
+      expect(
+        workflowNeedsOwnershipBackstop({
+          ...store.current(),
+          spec: { ...store.current().spec, workloads: [secretBearingApi('app-creds')] },
+        })
+      ).toBe(true)
+    })
+
+    it('clears the stored record when the pass runs on an object read before the run turned terminal', async () => {
+      const stub = stubWorkflowReconciler()
+      const recorded = makeTerminalRunRecipe({ name: 'wf-run-stale', phase: 'failed' })
+      recorded.status = {
+        ...recorded.status,
+        terminalRunTeardown: {
+          completedAt: '2026-11-12T10:00:00.000Z',
+          noSecretBearingWorkloads: true,
+        },
+      } as WorkflowRecipeCRD['status']
+      const store = installRecipeStore(recorded)
+      // The object a queued pass runs on: captured while the run was still
+      // initializing, so it carries no record. Only the live object has one.
+      const stale = makeTerminalRunRecipe({ name: 'wf-run-stale', phase: 'failed' })
+      stale.status = {
+        ...stale.status,
+        phase: 'deploying',
+        message: 'Workflow initializing',
+        workflowExecution: { phase: 'initializing' },
+      } as WorkflowRecipeCRD['status']
+      expect(stale.status?.terminalRunTeardown).toBeUndefined()
+      expect(stale.metadata.uid).toBe(store.current().metadata.uid)
+      let storedAtInnerReconcile: unknown = 'not-called'
+      stub.reconcile.mockImplementation(async () => {
+        storedAtInnerReconcile = store.current().status?.terminalRunTeardown
+        return {
+          phase: 'deploying',
+          message: 'Workflow infrastructure recreated',
+          workflowPhase: 'initializing',
+        }
+      })
+
+      await reconciler.reconcile(stale)
+
+      // Witness: the deploy path was entered.
+      expect(stub.reconcile).toHaveBeenCalledTimes(1)
+      expect(storedAtInnerReconcile).toBeUndefined()
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledWith(
+        expect.objectContaining({ body: { status: { terminalRunTeardown: null } } }),
+        expect.anything()
+      )
+      expect(store.current().status?.terminalRunTeardown).toBeUndefined()
+      expect(stub.teardownComputePodsForTerminalRun).not.toHaveBeenCalled()
+    })
+
+    it('T-R2-3 a deploy pass creates nothing and rejects when the live read of the terminal record clear fails', async () => {
+      const stub = stubWorkflowReconciler()
+      const recorded = makeTerminalRunRecipe({ name: 'wf-run-read-fails', phase: 'failed' })
+      recorded.status = {
+        ...recorded.status,
+        terminalRunTeardown: {
+          completedAt: '2026-11-12T10:00:00.000Z',
+          noSecretBearingWorkloads: true,
+        },
+      } as WorkflowRecipeCRD['status']
+      const readError = { code: 503, message: 'apiserver unavailable' }
+      let unavailable = true
+      let readsInPass = 0
+      let failedReads = 0
+      const store = installRecipeStore(recorded, {
+        // The API server stops answering after the pass's first recipe read (its
+        // initial liveness check).
+        onGet: () => {
+          readsInPass += 1
+          if (unavailable && readsInPass > 1) {
+            failedReads += 1
+            throw readError
+          }
+          return undefined
+        },
+      })
+      // Captured while the run was still initializing: only the live object has
+      // the record.
+      const stale = makeTerminalRunRecipe({ name: 'wf-run-read-fails', phase: 'failed' })
+      stale.status = {
+        ...stale.status,
+        phase: 'deploying',
+        message: 'Workflow initializing',
+        workflowExecution: { phase: 'initializing' },
+      } as WorkflowRecipeCRD['status']
+      const clearPatches = () =>
+        mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.filter(
+          ([arg]) => arg.body?.status?.terminalRunTeardown === null
+        ).length
+      let storedAtInnerReconcile: unknown = 'not-called'
+      stub.reconcile.mockImplementation(async () => {
+        storedAtInnerReconcile = store.current().status?.terminalRunTeardown
+        return {
+          phase: 'deploying',
+          message: 'Workflow infrastructure recreated',
+          workflowPhase: 'initializing',
+        }
+      })
+
+      await expect(reconciler.reconcile(stale)).rejects.toBe(readError)
+
+      // Witness: one read failed, the second of the pass.
+      expect(failedReads).toBe(1)
+      expect(stub.reconcile).not.toHaveBeenCalled()
+      expect(clearPatches()).toBe(0)
+      expect(store.current().status?.terminalRunTeardown?.completedAt).toBe(
+        '2026-11-12T10:00:00.000Z'
+      )
+
+      // The API server answers again. The second recipe read of a pass is the
+      // clear's: it is the last one before the clear's patch.
+      unavailable = false
+      readsInPass = 0
+      let readsAtClearPatch: number | undefined
+      const storePatch = mockCustomApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(
+        async (arg: { body?: { status?: { terminalRunTeardown?: unknown } } }) => {
+          if (arg.body?.status?.terminalRunTeardown === null) readsAtClearPatch ??= readsInPass
+          return storePatch(arg)
+        }
+      )
+
+      await reconciler.reconcile(stale)
+
+      expect(readsAtClearPatch).toBe(2)
+      expect(stub.reconcile).toHaveBeenCalledTimes(1)
+      expect(storedAtInnerReconcile).toBeUndefined()
+    })
+
+    it('T-R2-3b a deploy pass creates nothing and rejects when the terminal record clear cannot be patched', async () => {
+      const stub = stubWorkflowReconciler()
+      const recorded = makeTerminalRunRecipe({ name: 'wf-run-patch-fails', phase: 'failed' })
+      recorded.status = {
+        ...recorded.status,
+        terminalRunTeardown: {
+          completedAt: '2026-11-12T10:00:00.000Z',
+          noSecretBearingWorkloads: true,
+        },
+      } as WorkflowRecipeCRD['status']
+      const store = installRecipeStore(recorded)
+      const patchError = { code: 500, message: 'apiserver boom' }
+      const storePatch = mockCustomApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+      let rejectedClears = 0
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(
+        async (arg: { body?: { status?: { terminalRunTeardown?: unknown } } }) => {
+          if (rejectedClears === 0 && arg.body?.status?.terminalRunTeardown === null) {
+            rejectedClears += 1
+            throw patchError
+          }
+          return storePatch(arg)
+        }
+      )
+      const stale = makeTerminalRunRecipe({ name: 'wf-run-patch-fails', phase: 'failed' })
+      stale.status = {
+        ...stale.status,
+        phase: 'deploying',
+        message: 'Workflow initializing',
+        workflowExecution: { phase: 'initializing' },
+      } as WorkflowRecipeCRD['status']
+
+      await expect(reconciler.reconcile(stale)).rejects.toBe(patchError)
+
+      // Witness: the clear's patch was sent once and rejected.
+      expect(rejectedClears).toBe(1)
+      expect(stub.reconcile).not.toHaveBeenCalled()
+      expect(store.current().status?.terminalRunTeardown?.completedAt).toBe(
+        '2026-11-12T10:00:00.000Z'
+      )
+
+      await reconciler.reconcile(stale)
+
+      expect(store.current().status?.terminalRunTeardown).toBeUndefined()
+      expect(stub.reconcile).toHaveBeenCalledTimes(1)
+    })
+
+    for (const row of [
+      {
+        state: 'was replaced under the same name (another uid)',
+        answer: (stored: WorkflowRecipeCRD) => {
+          stored.metadata.uid = 'uid-of-the-replacement'
+          return stored
+        },
+      },
+      {
+        state: 'is being deleted',
+        answer: (stored: WorkflowRecipeCRD) => {
+          stored.metadata.deletionTimestamp = '2026-11-16T10:00:00.000Z'
+          return stored
+        },
+      },
+    ]) {
+      it(`T-R2-3c the terminal record clear removes nothing when the live recipe ${row.state}`, async () => {
+        stubWorkflowReconciler()
+        const latched = makeTerminalRunRecipe({ name: 'wf-run-latched-other', phase: 'failed' })
+        latched.status = {
+          ...latched.status,
+          phase: 'failed',
+          message: 'Workflow failed',
+          workflowExecution: {
+            phase: 'failed',
+            message:
+              'FetchError: request to https://10.96.0.1/apis/networking.k8s.io/v1/namespaces/sandbox-recipes/networkpolicies failed, reason: connect ETIMEDOUT 10.96.0.1:443',
+          },
+          terminalRunTeardown: {
+            completedAt: '2026-11-12T10:00:00.000Z',
+            noSecretBearingWorkloads: true,
+          },
+        } as WorkflowRecipeCRD['status']
+        let readsInPass = 0
+        let otherAnswers = 0
+        const store = installRecipeStore(latched, {
+          // The pass's first recipe read sees the run; every later read sees the
+          // other object.
+          onGet: stored => {
+            readsInPass += 1
+            if (readsInPass === 1) return undefined
+            otherAnswers += 1
+            return row.answer(stored)
+          },
+        })
+        const clearPatches = () =>
+          mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.filter(
+            ([arg]) => arg.body?.status?.terminalRunTeardown === null
+          ).length
+        // The pass object carries the record, as a latched run does.
+        const passObject = store.current()
+
+        await reconciler.reconcile(passObject)
+
+        // Witness: two recipe reads, the pass's first one and the clear's own
+        // read, which got the other object. The exact count also pins that no
+        // recipe read follows the clear.
+        expect(readsInPass).toBe(2)
+        expect(otherAnswers).toBe(1)
+        expect(clearPatches()).toBe(0)
+        expect(store.current().status?.terminalRunTeardown?.completedAt).toBe(
+          '2026-11-12T10:00:00.000Z'
+        )
+      })
+    }
+
+    /** A non-transport Deployment that reads `secretName` (kept by the terminal teardown). */
+    function secretBearingApi(secretName: string): WorkloadDef {
+      return {
+        id: 'api',
+        type: 'deployment',
+        image: 'clerum/api:test',
+        envSecret: { name: secretName, keys: [{ secretKey: 'token', envVar: 'TOKEN' }] },
+      }
+    }
+
+    /** A terminal run child whose only workload reads `app-creds`, labeled for `owner`. */
+    function secretBearingTerminalRun(name: string, owner: string): WorkflowRecipeCRD {
+      const recipe = makeTerminalRunRecipe({ name, phase: 'completed' })
+      recipe.spec.workloads = [secretBearingApi('app-creds')]
+      mockCoreApi.readNamespacedSecret.mockResolvedValue({
+        metadata: { resourceVersion: '7', labels: { 'clerum.io/owner-recipe': owner } },
+        data: { token: 'eA==' },
+      })
+      return recipe
+    }
+
+    it('T4.1 noSecretBearingWorkloadsRemain: true only when every Secret-bearing workload is denied and not a StatefulSet, or torn down (issue #1349)', () => {
+      const transport = { type: 'streamableHttp', path: '/mcp' } as WorkloadDef['transport']
+      const withWorkloads = (workloads: WorkloadDef[]) => {
+        const recipe = makeTerminalRunRecipe({ name: 'wf-run-fact' })
+        recipe.spec.workloads = workloads
+        return recipe
+      }
+      const plain: WorkloadDef = { id: 'plain', type: 'deployment', image: 'clerum/plain:test' }
+      const api = secretBearingApi('app-creds')
+      const pullOnly: WorkloadDef = {
+        id: 'pull',
+        type: 'deployment',
+        image: 'clerum/pull:test',
+        imagePullSecrets: ['registry-creds'],
+      }
+
+      // All Secret-bearing workloads denied (a workload with no Secret does not count).
+      expect(
+        noSecretBearingWorkloadsRemain(
+          withWorkloads([api, pullOnly, plain]),
+          new Set(['api', 'pull'])
+        )
+      ).toBe(true)
+      // One accessible (or missing: not denied) Deployment that the teardown keeps.
+      expect(noSecretBearingWorkloadsRemain(withWorkloads([api, pullOnly]), new Set(['api']))).toBe(
+        false
+      )
+      // An accessible transport Deployment is deleted by the terminal teardown.
+      expect(
+        noSecretBearingWorkloadsRemain(withWorkloads([{ ...api, transport }]), new Set())
+      ).toBe(true)
+      // A transport StatefulSet is never deleted there (#558).
+      expect(
+        noSecretBearingWorkloadsRemain(
+          withWorkloads([{ ...api, type: 'statefulset', transport }]),
+          new Set()
+        )
+      ).toBe(false)
+      // Nor is a transport Deployment that declares volumeClaimTemplates: the
+      // terminal teardown keeps it, although only a StatefulSet turns them into PVCs.
+      expect(
+        noSecretBearingWorkloadsRemain(
+          withWorkloads([
+            {
+              ...api,
+              transport,
+              volumeClaimTemplates: [
+                {
+                  name: 'data',
+                  storageClass: 'standard',
+                  accessMode: 'ReadWriteOnce',
+                  size: '1Gi',
+                },
+              ],
+            } as WorkloadDef,
+          ]),
+          new Set()
+        )
+      ).toBe(false)
+      // Issue #1349 (B-L1) — a denied workload counts only when the denial
+      // teardown deletes it. A denied StatefulSet is kept and re-rendered with
+      // its accessible refs, transport or not.
+      expect(
+        noSecretBearingWorkloadsRemain(
+          withWorkloads([{ ...api, type: 'statefulset' } as WorkloadDef]),
+          new Set(['api'])
+        )
+      ).toBe(false)
+      expect(
+        noSecretBearingWorkloadsRemain(
+          withWorkloads([{ ...api, type: 'statefulset', transport } as WorkloadDef]),
+          new Set(['api'])
+        )
+      ).toBe(false)
+      // A denied Deployment that declares volumeClaimTemplates is deleted by it.
+      expect(
+        noSecretBearingWorkloadsRemain(
+          withWorkloads([
+            {
+              ...api,
+              volumeClaimTemplates: [
+                {
+                  name: 'data',
+                  storageClass: 'standard',
+                  accessMode: 'ReadWriteOnce',
+                  size: '1Gi',
+                },
+              ],
+            } as WorkloadDef,
+          ]),
+          new Set(['api'])
+        )
+      ).toBe(true)
+      // A denied Deployment is deleted by it.
+      expect(noSecretBearingWorkloadsRemain(withWorkloads([api]), new Set(['api']))).toBe(true)
+    })
+
+    it('T-BL1-2 the terminal pass does not record the fact for a denied StatefulSet that keeps an accessible Secret (issue #1349)', async () => {
+      stubWorkflowReconciler()
+      const recipe = makeTerminalRunRecipe({ name: 'wf-run-mixed', phase: 'completed' })
+      recipe.spec.workloads = [
+        {
+          id: 'db',
+          type: 'statefulset',
+          image: 'postgres:16',
+          port: 5432,
+          envSecret: { name: 'own-creds', keys: [{ secretKey: 'token', envVar: 'TOKEN' }] },
+          imagePullSecrets: ['foreign-pull'],
+        } as WorkloadDef,
+      ]
+      recipe.status = {
+        ...recipe.status,
+        workloadInstances: { db: 'wf-run-mixed-db-live' },
+      } as WorkflowRecipeCRD['status']
+      // own-creds is labeled for the run (accessible); foreign-pull for another
+      // recipe (denied).
+      mockCoreApi.readNamespacedSecret.mockImplementation(async ({ name }: { name: string }) => ({
+        metadata: {
+          resourceVersion: '7',
+          labels: {
+            'clerum.io/owner-recipe': name === 'own-creds' ? 'wf-run-mixed' : 'other-recipe',
+          },
+        },
+        data: { token: 'eA==' },
+      }))
+      // The StatefulSet is live, rendered while both Secrets were accessible.
+      const liveStatefulSet = buildStatefulSet(
+        recipe.spec.workloads[0] as Parameters<typeof buildStatefulSet>[0],
+        recipe,
+        'minimal',
+        new Map([
+          ['own-creds', { state: 'accessible', keys: new Set(['token']) }],
+          ['foreign-pull', { state: 'accessible', keys: new Set<string>() }],
+        ])
+      ).statefulSet
+      await mockAppsApi.createNamespacedStatefulSet({
+        namespace: recipe.metadata.namespace,
+        body: liveStatefulSet,
+      })
+      mockAppsApi.patchNamespacedStatefulSet.mockClear()
+      const store = installRecipeStore(recipe)
+
+      await reconciler.reconcile(store.current())
+
+      // Witness: the terminal block ran, the denied StatefulSet was re-rendered
+      // and its revocation was recorded.
+      expect(store.current().status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+      expect(store.current().status?.secretOwnershipRevocations?.['db']).toMatch(
+        /^sha256:[0-9a-f]{64}$/
+      )
+      // The re-rendered StatefulSet still reads own-creds, so the fact is not recorded.
+      const stored = (await mockAppsApi.readNamespacedStatefulSet({
+        name: liveStatefulSet.metadata!.name!,
+        namespace: recipe.metadata.namespace,
+      })) as k8s.V1StatefulSet
+      expect(JSON.stringify(stored.spec?.template)).toContain('own-creds')
+      expect(store.current().status?.terminalRunTeardown).not.toHaveProperty(
+        'noSecretBearingWorkloads'
+      )
+      expect(noSecretBearingFactWrites()).toHaveLength(0)
+      expect(workflowNeedsOwnershipBackstop(store.current())).toBe(true)
+    })
+
+    it('T4.2 the terminal pass records the no-Secret-bearing fact for a denied Deployment and not for one whose Secret is accessible (issue #1349)', async () => {
+      stubWorkflowReconciler()
+      vi.mocked(k8s.setHeaderMiddleware).mockClear()
+      const denied = installRecipeStore(secretBearingTerminalRun('wf-run-denied', 'parent-recipe'))
+
+      const deniedResult = await reconciler.reconcile(denied.current())
+
+      expect(denied.current().status?.terminalRunTeardown).toEqual({
+        completedAt: expect.any(String),
+        noSecretBearingWorkloads: true,
+      })
+      expect(deniedResult.requeueAfterMs).toBeUndefined()
+      // The fact is a JSON Patch that the API server applies only to a record
+      // whose completedAt is the one this pass holds.
+      expect(noSecretBearingFactWrites()).toEqual([
+        [
+          {
+            op: 'test',
+            path: '/status/terminalRunTeardown/completedAt',
+            value: denied.current().status!.terminalRunTeardown!.completedAt,
+          },
+          { op: 'add', path: NO_SECRET_BEARING_FACT_PATH, value: true },
+        ],
+      ])
+      // No StatefulSet is patched in this pass, so the only JSON Patch is the fact.
+      expect(vi.mocked(k8s.setHeaderMiddleware).mock.calls).toContainEqual([
+        'Content-Type',
+        'application/json-patch+json',
+      ])
+
+      // Same child, but its Secret is owned by the run: accessible, so not written.
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+      mockCoreApi.readNamespacedSecret.mockClear()
+      const accessible = installRecipeStore(
+        secretBearingTerminalRun('wf-run-accessible', 'wf-run-accessible')
+      )
+
+      const accessibleResult = await reconciler.reconcile(accessible.current())
+
+      // Witness: the terminal block and the enforcer ran.
+      expect(accessible.current().status?.terminalRunTeardown?.completedAt).toEqual(
+        expect.any(String)
+      )
+      expect(mockCoreApi.readNamespacedSecret).toHaveBeenCalled()
+      expect(accessible.current().status?.terminalRunTeardown).not.toHaveProperty(
+        'noSecretBearingWorkloads'
+      )
+      expect(noSecretBearingFactWrites()).toHaveLength(0)
+      expect(accessibleResult.requeueAfterMs).toBeUndefined()
+    })
+
+    it('T-BL2-3 a terminal pass whose revocation record is not stored publishes the denial and does not record the fact (issue #1349)', async () => {
+      stubWorkflowReconciler()
+      mockAppsApi.deleteNamespacedDeployment.mockClear()
+      // app-creds is labeled for the parent recipe, so the run child is denied.
+      const store = installRecipeStore(secretBearingTerminalRun('wf-run-unstored', 'parent-recipe'))
+      const storePatch = mockCustomApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(
+        async (arg: { body?: { status?: { secretOwnershipRevocations?: object } } }) => {
+          if (arg.body?.status?.secretOwnershipRevocations) {
+            throw { code: 500, message: 'apiserver boom' }
+          }
+          return storePatch(arg)
+        }
+      )
+      const errorLog = captureLogger('error')
+
+      const result = await reconciler.reconcile(store.current())
+      errorLog.mockRestore()
+
+      // Witness: the terminal teardown was recorded and the Deployment delete sent.
+      expect(store.current().status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      expect(
+        mockAppsApi.deleteNamespacedDeployment.mock.calls.filter(([arg]) =>
+          String(arg.name).includes('-api-')
+        )
+      ).toHaveLength(1)
+      expect(
+        (result.secretOwnershipConditions ?? []).find(c => c.type === 'EnvSecretOwnershipDenied')
+          ?.status
+      ).toBe('True')
+      expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      expect(store.current().status?.secretOwnershipRevocations).toBeUndefined()
+      expect(store.current().status?.terminalRunTeardown).not.toHaveProperty(
+        'noSecretBearingWorkloads'
+      )
+      expect(noSecretBearingFactWrites()).toHaveLength(0)
+    })
+
+    it('T4.6 a terminal pass whose ownership recheck is deferred does not record the fact (issue #1349)', async () => {
+      stubWorkflowReconciler()
+      // Its only Secret-bearing workload is a transport the terminal teardown
+      // deletes, so the deferred recheck alone keeps the fact unwritten.
+      const recipe = makeTerminalRunRecipe({
+        name: 'wf-run-deferred',
+        phase: 'completed',
+        transport: true,
+      })
+      recipe.spec.workloads = recipe.spec.workloads!.map(w => ({
+        ...w,
+        envSecret: { name: 'app-creds', keys: [{ secretKey: 'token', envVar: 'TOKEN' }] },
+      }))
+      expect(noSecretBearingWorkloadsRemain(recipe, new Set())).toBe(true)
+      const store = installRecipeStore(recipe)
+      mockCoreApi.readNamespacedSecret.mockRejectedValue({ code: 500, message: 'apiserver boom' })
+
+      const result = await reconciler.reconcile(store.current())
+
+      expect(result.message).toContain('EnvSecretOwnershipDenied recheck deferred')
+      expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      expect(store.current().status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      expect(store.current().status?.terminalRunTeardown).not.toHaveProperty(
+        'noSecretBearingWorkloads'
+      )
+    })
+
+    // R1-L7 — the fact is added only to the record the pass saw. A pass that ran
+    // on an object read before a re-deploy removed the record (or before a later
+    // terminal entry wrote another one) must not leave the fact behind.
+    for (const row of [
+      { state: 'no record (removed by a re-deploy)', storedRecord: undefined },
+      {
+        state: 'the record of a later terminal entry',
+        storedRecord: { completedAt: '2026-11-16T09:00:00.000Z' },
+      },
+    ]) {
+      it(`T-R3-L7-1: a terminal pass on an older object does not add the fact when the store holds ${row.state} (issue #1349)`, async () => {
+        stubWorkflowReconciler()
+        // The Secret is labeled for the parent recipe, so the run child is denied
+        // and its only Secret-bearing workload is deleted: the fact is due.
+        const live = secretBearingTerminalRun('wf-run-stale', 'parent-recipe')
+        const stale = structuredClone(live)
+        stale.status = {
+          ...stale.status,
+          terminalRunTeardown: { completedAt: '2026-11-16T08:00:00.000Z' },
+        } as WorkflowRecipeCRD['status']
+        live.status = {
+          ...live.status,
+          ...(row.storedRecord ? { terminalRunTeardown: row.storedRecord } : {}),
+        } as WorkflowRecipeCRD['status']
+        const store = installRecipeStore(live)
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+        const errorLog = captureLogger('error')
+
+        const result = await reconciler.reconcile(stale)
+        const notStored = errorLog.mock.calls.find(
+          ([message]) => message === 'Run status record was not stored; requeueing'
+        )
+        errorLog.mockRestore()
+
+        // Witness: the pass sent the fact, guarded by the completedAt it holds.
+        expect(noSecretBearingFactWrites()).toEqual([
+          [
+            {
+              op: 'test',
+              path: '/status/terminalRunTeardown/completedAt',
+              value: '2026-11-16T08:00:00.000Z',
+            },
+            { op: 'add', path: NO_SECRET_BEARING_FACT_PATH, value: true },
+          ],
+        ])
+        // The API server refused it: nothing was stored, the pass is retried.
+        expect(store.current().status?.terminalRunTeardown).toEqual(row.storedRecord)
+        expect(notStored).toBeDefined()
+        expect((notStored![1] as { err: { code?: number } }).err.code).toBe(422)
+        expect(stale.status?.terminalRunTeardown).not.toHaveProperty('noSecretBearingWorkloads')
+        expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      })
+    }
+
+    it('a fact the API server pruned (older CRD) is not reported as stored (issue #1349, T1.8 L-1)', async () => {
+      stubWorkflowReconciler()
+      const store = installRecipeStore(
+        secretBearingTerminalRun('wf-run-fact-pruned', 'parent-recipe'),
+        {
+          prune: ['terminalRunTeardown.noSecretBearingWorkloads'],
+        }
+      )
+      const errorLog = captureLogger('error')
+      const recipe = store.current()
+
+      const result = await reconciler.reconcile(recipe)
+      errorLog.mockRestore()
+
+      // Witness: the fact was sent.
+      expect(noSecretBearingFactWrites()).toHaveLength(1)
+      const notStored = errorLog.mock.calls.find(
+        ([message]) => message === 'Run status record was not stored; requeueing'
+      )
+      expect(notStored).toBeDefined()
+      expect(String((notStored![1] as { err: Error }).err.message)).toContain(
+        'terminalRunTeardown.noSecretBearingWorkloads'
+      )
+      expect(recipe.status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      expect(recipe.status?.terminalRunTeardown).not.toHaveProperty('noSecretBearingWorkloads')
+      expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
     })
   })
 
@@ -11472,6 +14841,130 @@ describe('WorkflowRecipeReconciler', () => {
       'child-run',
       'uid-child'
     )
+  })
+
+  describe('triggered-run runtime scope handed to the inner workflow reconcile', () => {
+    // The inner reconciler judges snippet Secret ownership against the 7th
+    // reconcile() argument (runtimeScopeRecipeName). These tests pin that WRC hands
+    // it the VERIFIED parent for a run-scoped child CR, and the child name when the
+    // DB run does not bind the exact parent/child pair.
+    function stubInnerWorkflowReconcile() {
+      const workflowReconcile = vi.fn().mockResolvedValue({
+        phase: 'deploying',
+        message: 'Workflow infrastructure created',
+        workflowPhase: 'initializing',
+      })
+      ;(
+        reconciler as unknown as {
+          workflowReconciler: {
+            reconcile: typeof workflowReconcile
+            validateWorkflowSpec: () => undefined
+          }
+        }
+      ).workflowReconciler = { reconcile: workflowReconcile, validateWorkflowSpec: () => undefined }
+      return workflowReconcile
+    }
+
+    function triggeredSnippetChild(workloads?: WorkloadDef[]): WorkflowRecipeCRD {
+      return makeRecipe({
+        metadata: {
+          name: 'child-run',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-child',
+          annotations: { [INHERITED_PARENT_RESOURCES_ANNOTATION]: 'true' },
+          labels: {
+            'clerum.io/parent-recipe': 'parent-recipe',
+            'clerum.io/workflow-run-id': 'run-child',
+          },
+          ownerReferences: [workflowRecipeOwnerRef('parent-recipe')],
+        },
+        spec: {
+          ...(workloads ? { workloads } : {}),
+          steps: [
+            {
+              id: 'triage',
+              run: {
+                ...snippetRun(),
+                capabilities: {
+                  secrets: [
+                    { alias: 'github_token', secretRef: { name: 'github-token', key: 'token' } },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+        status: { phase: 'candidate' },
+      })
+    }
+
+    it('passes the verified parent recipe as the runtime scope for a triggered child CR', async () => {
+      const workflowReconcile = stubInnerWorkflowReconcile()
+
+      await reconciler.reconcile(triggeredSnippetChild())
+
+      expect(workflowReconcile).toHaveBeenCalledTimes(1)
+      const [recipeName, , , , , , runtimeScopeRecipeName, workflowRunId] =
+        workflowReconcile.mock.calls[0]
+      expect(recipeName).toBe('child-run')
+      expect(runtimeScopeRecipeName).toBe('parent-recipe')
+      expect(workflowRunId).toBe('run-child')
+    })
+
+    it('falls back to the child name as runtime scope when the DB run does not bind the child', async () => {
+      mockVerifyWorkflowRunProvenance.mockResolvedValue('invalid')
+      const workflowReconcile = stubInnerWorkflowReconcile()
+
+      await reconciler.reconcile(triggeredSnippetChild())
+
+      expect(workflowReconcile).toHaveBeenCalledTimes(1)
+      expect(workflowReconcile.mock.calls[0][0]).toBe('child-run')
+      expect(workflowReconcile.mock.calls[0][6]).toBe('child-run')
+    })
+
+    it('pins current behaviour: workload envSecret ownership on a child CR is judged against the child name', async () => {
+      // Out of scope for the snippet-secret fix (spec §3.1.1): the workload
+      // envSecret gate (readReferencedSecrets → classifySecretAccess with
+      // recipe.metadata.name) still keys on the CR name. A parent-owned Secret is
+      // therefore denied for the child workload. Changing this is a separate decision.
+      const workflowReconcile = stubInnerWorkflowReconcile()
+      mockCoreApi.readNamespacedSecret.mockImplementation((args: { name: string }) =>
+        args.name === 'parent-creds'
+          ? Promise.resolve({
+              metadata: {
+                resourceVersion: '1',
+                labels: { 'clerum.io/owner-recipe': 'parent-recipe' },
+              },
+              data: { token: 'eA==' },
+            })
+          : Promise.resolve({ metadata: { resourceVersion: '1' } })
+      )
+
+      const result = await reconciler.reconcile(
+        triggeredSnippetChild([
+          {
+            id: 'helper',
+            type: 'deployment',
+            image: 'helper:test',
+            port: 8080,
+            envSecret: { name: 'parent-creds', keys: [{ secretKey: 'token', envVar: 'TOKEN' }] },
+          },
+        ])
+      )
+
+      const denied = (result.secretOwnershipConditions ?? []).find(
+        condition => condition.type === 'EnvSecretOwnershipDenied'
+      )
+      expect(denied?.status).toBe('True')
+      expect(denied?.message).toBe(
+        'workload "helper": Secret(s) "parent-creds" not owned by recipe "child-run" — ' +
+          'label clerum.io/shared=true or clerum.io/owner-recipe=child-run to grant access'
+      )
+      expect(mockAppsApi.createNamespacedDeployment).not.toHaveBeenCalled()
+      // The denied workload does not stop the workflow pass itself.
+      expect(workflowReconcile).toHaveBeenCalledTimes(1)
+      expect(workflowReconcile.mock.calls[0][6]).toBe('parent-recipe')
+    })
   })
 
   it('requeues a Pending DB binding before creating or rotating workflow runtime resources', async () => {
@@ -13624,7 +17117,7 @@ describe('WorkflowRecipeReconciler', () => {
       spec: {
         dryRun: true,
         workloads: [
-          { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+          { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
           { id: 'worker', type: 'deployment', image: 'worker:latest' },
         ],
       },
@@ -13641,7 +17134,7 @@ describe('WorkflowRecipeReconciler', () => {
     const recipe = makeRecipe({
       spec: {
         dryRun: true,
-        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+        workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         resources: [{ id: 'data', type: 'pvc', size: '10Gi' }],
       },
     })
@@ -13924,7 +17417,7 @@ describe('WorkflowRecipeReconciler', () => {
       metadata: { name: 'simple-recipe', namespace: 'sandbox-recipes', uid: 'uid-nw' },
       spec: {
         workloads: [
-          { id: 'web-server', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 80 },
+          { id: 'web-server', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 80 },
         ],
       },
       status: { phase: 'approved' },
@@ -14118,6 +17611,102 @@ describe('WorkflowRecipeReconciler', () => {
 
     const patch = mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls[0][0].body
     expect(patch.status.workflowExecution).toBeUndefined()
+  })
+
+  describe('patchStatus after the same pass counted a recovery attempt', () => {
+    const passStartExecution = {
+      phase: 'recovering',
+      startedAt: '2026-05-06T17:11:30.496Z',
+      attempt: 1,
+    }
+    const message =
+      'Workflow output prepare pod failed before runtime pod startup; recreating it (attempt 2/3)'
+
+    // RFC 7386, which is how the API server applies application/merge-patch+json.
+    function mergePatch(target: unknown, patch: unknown): unknown {
+      if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) return patch
+      const merged: Record<string, unknown> =
+        target !== null && typeof target === 'object' && !Array.isArray(target)
+          ? { ...(target as Record<string, unknown>) }
+          : {}
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete merged[key]
+        else merged[key] = mergePatch(merged[key], value)
+      }
+      return merged
+    }
+
+    // `recipe` is the object the pass started from. `live` is the stored object
+    // after the workflow reconciler patched `attempt + 1` for the pod it is
+    // replacing, earlier in the same pass.
+    function passThatCountedARecovery() {
+      const recipe = makeRecipe({
+        spec: { steps: [{ id: 'calculate', run: snippetRun() }] },
+        status: { phase: 'deploying', workflowExecution: { ...passStartExecution } },
+      })
+      const live = {
+        metadata: { name: 'test-recipe', namespace: 'sandbox-recipes', uid: 'uid-123' },
+        spec: {},
+        status: mergePatch(recipe.status, {
+          workflowExecution: { ...passStartExecution, phase: 'recovering', attempt: 2, message },
+        }),
+      }
+      const storedExecution = () =>
+        (
+          mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.reduce(
+            (status, [request]) => mergePatch(status, request.body.status),
+            live.status
+          ) as { workflowExecution?: Record<string, unknown> }
+        ).workflowExecution
+      const result = {
+        phase: 'deploying' as const,
+        message,
+        workloadStatuses: [],
+        workflowPhase: 'recovering' as const,
+      }
+      return { recipe, live, storedExecution, result }
+    }
+
+    it('fails the pass when the live read fails and leaves the counted attempt stored', async () => {
+      const { recipe, storedExecution, result } = passThatCountedARecovery()
+      const readError = Object.assign(new Error('service unavailable'), { code: 503 })
+      mockCustomApi.getNamespacedCustomObject.mockRejectedValueOnce(readError)
+
+      const outcome = await reconciler.patchStatus(recipe, result).then(
+        () => 'patched',
+        (error: unknown) => error
+      )
+
+      // The read of this recipe was attempted, so the pass reached the point
+      // where it decides what to write.
+      expect(mockCustomApi.getNamespacedCustomObject).toHaveBeenCalledTimes(1)
+      expect(mockCustomApi.getNamespacedCustomObject).toHaveBeenCalledWith(
+        expect.objectContaining({ plural: 'workflowrecipes', name: 'test-recipe' })
+      )
+      expect(storedExecution()).toMatchObject({ phase: 'recovering', attempt: 2 })
+      expect(outcome).toBe(readError)
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).not.toHaveBeenCalled()
+    })
+
+    it('builds the patch on the live execution when the read succeeds', async () => {
+      const { recipe, live, storedExecution, result } = passThatCountedARecovery()
+      mockCustomApi.getNamespacedCustomObject.mockResolvedValueOnce(live)
+
+      await reconciler.patchStatus(recipe, result)
+
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+      const patch = mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls[0][0].body
+      expect(patch.status.workflowExecution).toMatchObject({
+        phase: 'recovering',
+        attempt: 2,
+        message,
+      })
+      expect(storedExecution()).toMatchObject({
+        phase: 'recovering',
+        attempt: 2,
+        startedAt: passStartExecution.startedAt,
+      })
+    })
   })
 
   it('patchStatus can mark workflow infrastructure active while execution is running', async () => {
@@ -14798,7 +18387,7 @@ describe('WorkflowRecipeReconciler', () => {
             {
               id: 'app',
               type: 'deployment',
-              image: 'nginx:1.30.1-alpine',
+              image: 'nginx:1.30.7-alpine',
               port: 8080,
               envSecret: {
                 name: 'app-creds',
@@ -14905,8 +18494,7 @@ describe('WorkflowRecipeReconciler', () => {
       expect(cond?.message).toMatch(/not owned by recipe/)
     })
 
-    it('revokes a denied StatefulSet without data loss: re-renders credential-free + deletes ONLY the Pods (Issue #637)', async () => {
-      mockAppsApi.createNamespacedStatefulSet.mockClear()
+    it('revokes a denied StatefulSet without data loss: patches it credential-free + deletes ONLY the Pods, once per denied Secret version (Issue #637, #1349)', async () => {
       mockAppsApi.deleteNamespacedStatefulSet.mockClear()
       mockCoreApi.deleteCollectionNamespacedPod.mockClear()
       mockCoreApi.deleteNamespacedPersistentVolumeClaim.mockClear()
@@ -14931,32 +18519,316 @@ describe('WorkflowRecipeReconciler', () => {
                 name: 'db-creds',
                 keys: [{ secretKey: 'db-password', envVar: 'POSTGRES_PASSWORD' }],
               },
+              imagePullSecrets: ['db-pull'],
             },
           ],
         },
+        // The instance name assigned when the StatefulSet was first deployed.
+        status: {
+          workloadInstances: { db: 'test-recipe-db-live' },
+        } as unknown as WorkflowRecipeCRD['status'],
       })
+      // The StatefulSet is live and was rendered while db-creds and db-pull were
+      // accessible: its template carries the credential and the pull Secret.
+      const liveStatefulSet = buildStatefulSet(
+        recipe.spec.workloads![0] as Parameters<typeof buildStatefulSet>[0],
+        recipe,
+        'minimal',
+        new Map([
+          ['db-creds', { state: 'accessible', keys: new Set(['db-password']) }],
+          ['db-pull', { state: 'accessible', keys: new Set<string>() }],
+        ])
+      ).statefulSet
+      expect(JSON.stringify(liveStatefulSet.spec?.template)).toContain('POSTGRES_PASSWORD')
+      expect(liveStatefulSet.spec?.template.spec?.imagePullSecrets).toContainEqual({
+        name: 'db-pull',
+      })
+      const stsName = liveStatefulSet.metadata!.name!
+      const storedStatefulSet = async () =>
+        (await mockAppsApi.readNamespacedStatefulSet({
+          name: stsName,
+          namespace: recipe.metadata.namespace,
+        })) as k8s.V1StatefulSet
+      await mockAppsApi.createNamespacedStatefulSet({
+        namespace: recipe.metadata.namespace,
+        body: liveStatefulSet,
+      })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
+      const store = installRecipeStore(recipe)
+      const deniedCondition = (result: { secretOwnershipConditions?: StatusCondition[] }) =>
+        (result.secretOwnershipConditions ?? []).find(c => c.type === 'EnvSecretOwnershipDenied')
+          ?.status
 
-      const r = await reconciler.reconcile(recipe)
+      try {
+        const first = await reconciler.reconcile(store.current())
 
-      // Data-safe: the StatefulSet object and its PVCs survive.
-      expect(mockAppsApi.deleteNamespacedStatefulSet).not.toHaveBeenCalled()
-      expect(mockCoreApi.deleteNamespacedPersistentVolumeClaim).not.toHaveBeenCalled()
-      // The StatefulSet is re-rendered WITHOUT the foreign credential...
-      expect(mockAppsApi.createNamespacedStatefulSet).toHaveBeenCalled()
-      const stsBody = mockAppsApi.createNamespacedStatefulSet.mock.calls.at(-1)![0].body
-      const envNames = (stsBody.spec.template.spec.containers[0].env ?? []).map(
-        (e: { name: string }) => e.name
-      )
-      expect(envNames).not.toContain('POSTGRES_PASSWORD')
-      // ...and ONLY its managed Pods are deleted (forced restart from clean template).
-      expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledWith(
-        expect.objectContaining({ labelSelector: expect.stringMatching(/^app=/) })
-      )
-      expect(r.phase).toBe('degraded')
-      const cond = (r.secretOwnershipConditions ?? []).find(
-        c => c.type === 'EnvSecretOwnershipDenied'
-      )
-      expect(cond?.status).toBe('True')
+        // The live StatefulSet is patched WITHOUT the foreign credential, not re-created...
+        expect(mockAppsApi.createNamespacedStatefulSet).not.toHaveBeenCalled()
+        expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+        const patchBody = mockAppsApi.patchNamespacedStatefulSet.mock.calls[0][0].body
+        expect(jsonPatchOpAt(patchBody, '/spec/template')?.op).toBe('replace')
+        expect(JSON.stringify(patchBody)).not.toContain('POSTGRES_PASSWORD')
+        // Issue #1349 (P-1) — the stored object, not only the request, is
+        // credential-free: no foreign secretKeyRef, no denied pull Secret, and the
+        // hash the patch stamped.
+        const stored = await storedStatefulSet()
+        const storedEnv = stored.spec!.template.spec!.containers.flatMap(c => c.env ?? [])
+        expect(storedEnv.filter(e => e.valueFrom?.secretKeyRef?.name === 'db-creds')).toEqual([])
+        expect(
+          (stored.spec!.template.spec!.imagePullSecrets ?? []).filter(s => s.name === 'db-pull')
+        ).toEqual([])
+        const hashOp = (patchBody as JsonPatchOperation[]).find(operation =>
+          operation.path.startsWith('/metadata/annotations')
+        )
+        expect(hashOp).toBeDefined()
+        expect(stored.metadata?.annotations?.['clerum.io/spec-hash']).toEqual(expect.any(String))
+        expect(
+          hashOp!.path === '/metadata/annotations'
+            ? (hashOp!.value as Record<string, string>)['clerum.io/spec-hash']
+            : hashOp!.value
+        ).toBe(stored.metadata?.annotations?.['clerum.io/spec-hash'])
+        // ...and ONLY its managed Pods are deleted (forced restart from clean template).
+        expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledTimes(1)
+        expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledWith(
+          expect.objectContaining({ labelSelector: expect.stringMatching(/^app=/) })
+        )
+        expect(first.phase).toBe('degraded')
+        expect(deniedCondition(first)).toBe('True')
+        expect(store.current().status?.secretOwnershipRevocations?.['db']).toMatch(
+          /^sha256:[0-9a-f]{64}$/
+        )
+        const secretReads = mockCoreApi.readNamespacedSecret.mock.calls.length
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+
+        const second = await reconciler.reconcile(store.current())
+
+        // Witness: pass 2 classified the Secret again.
+        expect(mockCoreApi.readNamespacedSecret.mock.calls.length).toBeGreaterThan(secretReads)
+        // Same denied Secret version: no second patch, no second Pod restart, no record write.
+        expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+        expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledTimes(1)
+        expect(
+          mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls.filter(
+            ([arg]) => arg.body?.status?.secretOwnershipRevocations !== undefined
+          )
+        ).toHaveLength(0)
+        expect(second.phase).toBe('degraded')
+        expect(deniedCondition(second)).toBe('True')
+        // Data-safe on both passes: the StatefulSet object and its PVCs survive.
+        expect(mockAppsApi.deleteNamespacedStatefulSet).not.toHaveBeenCalled()
+        expect(mockCoreApi.deleteNamespacedPersistentVolumeClaim).not.toHaveBeenCalled()
+      } finally {
+        mockCustomApi.patchNamespacedCustomObjectStatus
+          .mockReset()
+          .mockImplementation(echoPatchedStatus)
+      }
+    })
+
+    it('T-P1-5: revokes a denied StatefulSet whose stored hash is already the desired one but whose template kept the foreign refs (issue #1349)', async () => {
+      mockCoreApi.deleteCollectionNamespacedPod.mockClear()
+      const denyAt = (resourceVersion: string) =>
+        mockCoreApi.readNamespacedSecret.mockResolvedValue({
+          metadata: { resourceVersion, labels: { 'clerum.io/owner-recipe': 'some-other-recipe' } },
+          data: { 'db-password': 'eA==' },
+        })
+      denyAt('1')
+      const recipe = makeRecipe({
+        spec: {
+          workloads: [
+            {
+              id: 'db',
+              type: 'statefulset',
+              image: 'postgres:16',
+              port: 5432,
+              envSecret: {
+                name: 'db-creds',
+                keys: [{ secretKey: 'db-password', envVar: 'POSTGRES_PASSWORD' }],
+              },
+              imagePullSecrets: ['db-pull'],
+            },
+          ],
+        },
+        status: {
+          workloadInstances: { db: 'test-recipe-db-live' },
+        } as unknown as WorkflowRecipeCRD['status'],
+      })
+      const credentialed = buildStatefulSet(
+        recipe.spec.workloads![0] as Parameters<typeof buildStatefulSet>[0],
+        recipe,
+        'minimal',
+        new Map([
+          ['db-creds', { state: 'accessible', keys: new Set(['db-password']) }],
+          ['db-pull', { state: 'accessible', keys: new Set<string>() }],
+        ])
+      ).statefulSet
+      const stsName = credentialed.metadata!.name!
+      const namespace = recipe.metadata.namespace!
+      const storedStatefulSet = async () =>
+        (await mockAppsApi.readNamespacedStatefulSet({
+          name: stsName,
+          namespace,
+        })) as k8s.V1StatefulSet
+      const foreignRefs = (sts: k8s.V1StatefulSet) => ({
+        env: sts
+          .spec!.template.spec!.containers.flatMap(c => c.env ?? [])
+          .filter(e => e.valueFrom?.secretKeyRef?.name === 'db-creds'),
+        pull: (sts.spec!.template.spec!.imagePullSecrets ?? []).filter(s => s.name === 'db-pull'),
+      })
+      await mockAppsApi.createNamespacedStatefulSet({ namespace, body: credentialed })
+      const store = installRecipeStore(recipe)
+      const statefulSetPatches = () => mockAppsApi.patchNamespacedStatefulSet.mock.calls.length
+
+      try {
+        // Pass 1 revokes: credential-free template, hash H stamped, entry stored.
+        await reconciler.reconcile(store.current())
+        const revoked = await storedStatefulSet()
+        expect(foreignRefs(revoked)).toEqual({ env: [], pull: [] })
+        const hash = revoked.metadata?.annotations?.['clerum.io/spec-hash']
+        expect(hash).toEqual(expect.any(String))
+        const firstDigest = store.current().status?.secretOwnershipRevocations?.['db']
+        expect(firstDigest).toMatch(/^sha256:/)
+
+        // The state the old strategic-merge patch left: the foreign refs are back
+        // in the stored template while the annotation still says H.
+        const leftover = structuredClone(revoked)
+        leftover.spec!.template = structuredClone(credentialed.spec!.template)
+        await mockAppsApi.replaceNamespacedStatefulSet({
+          name: stsName,
+          namespace,
+          body: leftover,
+        })
+        const reverted = await storedStatefulSet()
+        expect(foreignRefs(reverted).env).toHaveLength(1)
+        expect(foreignRefs(reverted).pull).toHaveLength(1)
+        expect(reverted.metadata?.annotations?.['clerum.io/spec-hash']).toBe(hash)
+
+        // Both Secrets move to a new resourceVersion: a new denial digest.
+        denyAt('2')
+        const patchesBefore = statefulSetPatches()
+
+        await reconciler.reconcile(store.current())
+
+        // Witness: pass 2 sent exactly one StatefulSet patch and restarted the Pods.
+        expect(statefulSetPatches()).toBe(patchesBefore + 1)
+        expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledTimes(2)
+        const pass2Body = mockAppsApi.patchNamespacedStatefulSet.mock.calls[patchesBefore][0].body
+        expect(jsonPatchOpAt(pass2Body, '/spec/template')?.op).toBe('replace')
+        const corrected = await storedStatefulSet()
+        expect(foreignRefs(corrected)).toEqual({ env: [], pull: [] })
+        expect(corrected.metadata?.annotations?.['clerum.io/spec-hash']).toBe(hash)
+        const secondDigest = store.current().status?.secretOwnershipRevocations?.['db']
+        expect(secondDigest).toBe(
+          deniedSecretRevocationDigest(
+            ['db-creds', 'db-pull'],
+            new Map([
+              ['db-creds', { state: 'denied', versions: [`${namespace}/2`] }],
+              ['db-pull', { state: 'denied', versions: [`${namespace}/2`] }],
+            ])
+          )
+        )
+        expect(secondDigest).not.toBe(firstDigest)
+
+        // Pass 3, same versions: the gate skips; no patch, no Pod restart.
+        const secretReads = mockCoreApi.readNamespacedSecret.mock.calls.length
+        await reconciler.reconcile(store.current())
+        // Witness: pass 3 classified the Secrets again.
+        expect(mockCoreApi.readNamespacedSecret.mock.calls.length).toBeGreaterThan(secretReads)
+        expect(statefulSetPatches()).toBe(patchesBefore + 1)
+        expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledTimes(2)
+      } finally {
+        mockCustomApi.patchNamespacedCustomObjectStatus
+          .mockReset()
+          .mockImplementation(echoPatchedStatus)
+      }
+    })
+
+    it('T-R2-8: a denied StatefulSet whose stored hash is the desired one but whose immutable fields drifted is not patched, keeps its Pods and records no revocation (issue #1349)', async () => {
+      mockCoreApi.deleteCollectionNamespacedPod.mockClear()
+      const denyAt = (resourceVersion: string) =>
+        mockCoreApi.readNamespacedSecret.mockResolvedValue({
+          metadata: { resourceVersion, labels: { 'clerum.io/owner-recipe': 'some-other-recipe' } },
+          data: { 'db-password': 'eA==' },
+        })
+      denyAt('1')
+      const recipe = makeRecipe({
+        spec: {
+          workloads: [
+            {
+              id: 'db',
+              type: 'statefulset',
+              image: 'postgres:16',
+              port: 5432,
+              envSecret: {
+                name: 'db-creds',
+                keys: [{ secretKey: 'db-password', envVar: 'POSTGRES_PASSWORD' }],
+              },
+            },
+          ],
+        },
+        status: {
+          workloadInstances: { db: 'test-recipe-db-live' },
+        } as unknown as WorkflowRecipeCRD['status'],
+      })
+      const credentialed = buildStatefulSet(
+        recipe.spec.workloads![0] as Parameters<typeof buildStatefulSet>[0],
+        recipe,
+        'minimal',
+        new Map([['db-creds', { state: 'accessible', keys: new Set(['db-password']) }]])
+      ).statefulSet
+      const stsName = credentialed.metadata!.name!
+      const namespace = recipe.metadata.namespace!
+      const storedStatefulSet = async () =>
+        (await mockAppsApi.readNamespacedStatefulSet({
+          name: stsName,
+          namespace,
+        })) as k8s.V1StatefulSet
+      await mockAppsApi.createNamespacedStatefulSet({ namespace, body: credentialed })
+      const store = installRecipeStore(recipe)
+      const statefulSetPatches = () => mockAppsApi.patchNamespacedStatefulSet.mock.calls.length
+
+      try {
+        // Pass 1 revokes: the desired hash is stamped and the entry stored.
+        await reconciler.reconcile(store.current())
+        const revoked = await storedStatefulSet()
+        const hash = revoked.metadata?.annotations?.['clerum.io/spec-hash']
+        expect(hash).toEqual(expect.any(String))
+        const firstDigest = store.current().status?.secretOwnershipRevocations?.['db']
+        expect(firstDigest).toMatch(/^sha256:/)
+        expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledTimes(1)
+
+        // An immutable field drifts while the annotation still carries the desired hash.
+        const drifted = structuredClone(revoked)
+        drifted.spec!.serviceName = 'manually-mutated-headless-service'
+        await mockAppsApi.replaceNamespacedStatefulSet({ name: stsName, namespace, body: drifted })
+        expect((await storedStatefulSet()).metadata?.annotations?.['clerum.io/spec-hash']).toBe(
+          hash
+        )
+
+        // The Secret moves to a new resourceVersion: a new denial, so the gate does not skip.
+        denyAt('2')
+        const patchesBefore = statefulSetPatches()
+        const errorLog = captureLogger('error')
+
+        const result = await reconciler.reconcile(store.current())
+        errorLog.mockRestore()
+
+        // Witness: the teardown ran and stopped at the immutable-drift check.
+        const teardownFailure = errorLog.mock.calls.find(
+          ([message]) => message === 'Teardown of denied workload failed; will requeue'
+        )
+        expect(teardownFailure).toBeDefined()
+        expect((teardownFailure![1] as { err: Error }).err.name).toBe(
+          'ImmutableStatefulSetDriftError'
+        )
+        expect(statefulSetPatches()).toBe(patchesBefore)
+        expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledTimes(1)
+        expect(store.current().status?.secretOwnershipRevocations?.['db']).toBe(firstDigest)
+        expect(result.requeueAfterMs).toBe(TRANSIENT_REQUEUE_BASE_MS)
+      } finally {
+        mockCustomApi.patchNamespacedCustomObjectStatus
+          .mockReset()
+          .mockImplementation(echoPatchedStatus)
+      }
     })
 
     it('fails closed: does NOT render a workload whose envSecret Secret is unlabeled (no ownership claim) (Issue #637)', async () => {
@@ -15133,7 +19005,7 @@ describe('WorkflowRecipeReconciler', () => {
             {
               id: 'app',
               type: 'deployment',
-              image: 'nginx:1.30.1-alpine',
+              image: 'nginx:1.30.7-alpine',
               port: 8080,
               envSecret: { name: 'shared-name', keys: [{ secretKey: 'k', envVar: 'STOLEN' }] },
             },
@@ -15202,7 +19074,7 @@ describe('WorkflowRecipeReconciler', () => {
             {
               id: 'app',
               type: 'deployment',
-              image: 'nginx:1.30.1-alpine',
+              image: 'nginx:1.30.7-alpine',
               port: 8080,
               envSecret: {
                 name: 'app-creds',
@@ -15243,7 +19115,7 @@ describe('WorkflowRecipeReconciler', () => {
             {
               id: workloadId,
               type: 'deployment',
-              image: 'nginx:1.30.1-alpine',
+              image: 'nginx:1.30.7-alpine',
               port: 8080,
               oauthClientRefs: refs,
               ...(overrides?.transport
@@ -15368,6 +19240,1986 @@ describe('WorkflowRecipeReconciler', () => {
     })
   })
 
+  describe('B3(a)(b) oauth-broker delete-on-transition ledger', () => {
+    const SECRET_NAME = 'wf-test-recipe-oauth-broker-token'
+    const POLICY_NAME = 'wf-test-recipe-oauth-broker-egress'
+
+    function reapRecipe(generation: number): WorkflowRecipeCRD {
+      return makeRecipe({
+        metadata: {
+          name: 'test-recipe',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-123',
+          generation,
+        },
+      })
+    }
+
+    function secretDeletes(): number {
+      return mockCoreApi.deleteNamespacedSecret.mock.calls.filter(
+        ([arg]) => arg.name === SECRET_NAME
+      ).length
+    }
+
+    function policyDeletes(): number {
+      return mockNetworkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(
+        ([arg]) => arg.name === POLICY_NAME
+      ).length
+    }
+
+    async function reapPolicy(recipe: WorkflowRecipeCRD): Promise<void> {
+      await (
+        reconciler as unknown as {
+          reconcileOAuthBrokerEgressPolicy: (next: WorkflowRecipeCRD) => Promise<void>
+        }
+      ).reconcileOAuthBrokerEgressPolicy(recipe)
+    }
+
+    /**
+     * The Secret watch observed the recipe's token (an ADDED, or the relist
+     * that replays one). The Secret-side cases start here: without it the
+     * ledger reaps nothing, so a skipped DELETE would prove nothing.
+     */
+    function tokenSeen(recipeName = 'test-recipe'): void {
+      reconciler.invalidateOAuthBrokerSecretLedger(recipeName)
+    }
+
+    it('deletes the Secret once for the same generation and logs the skip', async () => {
+      const recipe = reapRecipe(4)
+      tokenSeen()
+      const debugSpy = captureLogger('debug')
+
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+
+      expect(secretDeletes()).toBe(1)
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Skipping oauth-broker-token delete'),
+        expect.objectContaining({ recipe: 'test-recipe', generation: 4 })
+      )
+      debugSpy.mockRestore()
+    })
+
+    it('deletes the Secret again when metadata.generation changes', async () => {
+      tokenSeen()
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+      expect(secretDeletes()).toBe(1)
+
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(5))
+      expect(secretDeletes()).toBe(2)
+    })
+
+    it('a new process sends no token DELETE until the watch replays the token ADDED, then one', async () => {
+      tokenSeen()
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+      expect(secretDeletes()).toBe(1)
+
+      const next = new WorkflowRecipeReconciler(new k8s.KubeConfig(), undefined, {
+        verifyWorkflowRunProvenance: mockVerifyWorkflowRunProvenance,
+      })
+      await next.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+      expect(secretDeletes()).toBe(1)
+
+      // The Secret watch's initial list replays ADDED for a token that exists.
+      next.invalidateOAuthBrokerSecretLedger('test-recipe')
+      await next.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+      expect(secretDeletes()).toBe(2)
+    })
+
+    it('deletes the Secret again after ADDED invalidation', async () => {
+      const recipe = reapRecipe(4)
+      tokenSeen()
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(1)
+
+      reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(2)
+    })
+
+    it('ADDED invalidation re-arms the Secret delete but keeps the NetworkPolicy TTL', async () => {
+      const recipe = reapRecipe(4)
+      tokenSeen()
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      await reapPolicy(recipe)
+      expect(secretDeletes()).toBe(1)
+      expect(policyDeletes()).toBe(1)
+
+      reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      await reapPolicy(recipe)
+      expect(secretDeletes()).toBe(2)
+      expect(policyDeletes()).toBe(1)
+    })
+
+    function recreatedRecipe(): WorkflowRecipeCRD {
+      return makeRecipe({
+        metadata: {
+          name: 'test-recipe',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-recreated',
+          generation: 1,
+        },
+      })
+    }
+
+    /** Fails only the token Secret DELETE; every other Secret DELETE succeeds. */
+    function failTokenDelete(code: number): void {
+      mockCoreApi.deleteNamespacedSecret.mockImplementation(async ({ name }: { name: string }) => {
+        if (name === SECRET_NAME) throw { code }
+        return {}
+      })
+    }
+
+    it.each(['2xx', '404'] as const)(
+      'R5-L6: after the finalizer observed token %s, a recreated recipe sends no DELETE until a new token ADDED, then even below the old watermark',
+      async outcome => {
+        const recipe = reapRecipe(4)
+        tokenSeen()
+        await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+        await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+        expect(secretDeletes()).toBe(1)
+
+        if (outcome === '404') failTokenDelete(404)
+        try {
+          await reconciler.reconcileDelete(recipe)
+        } finally {
+          mockCoreApi.deleteNamespacedSecret.mockResolvedValue({})
+        }
+        // The real finalizer sent the token DELETE and mapped its observed result.
+        expect(secretDeletes()).toBe(2)
+        mockCoreApi.deleteNamespacedSecret.mockClear()
+
+        const debugSpy = captureLogger('debug')
+        try {
+          await reconciler.ensureOAuthBrokerTokenSecret(recreatedRecipe())
+          await reconciler.ensureOAuthBrokerTokenSecret(recreatedRecipe())
+          expect(secretDeletes()).toBe(0)
+          // Liveness witness: both passes reached the ledger and it declined.
+          expect(
+            debugSpy.mock.calls.filter(
+              ([message, fields]) =>
+                typeof message === 'string' &&
+                message.startsWith('Skipping oauth-broker-token delete') &&
+                (fields as { generation?: number }).generation === 1
+            )
+          ).toHaveLength(2)
+        } finally {
+          debugSpy.mockRestore()
+        }
+
+        // A token ADDED for a recipe under the same name: the old watermark is
+        // gone, so a lower generation deletes.
+        tokenSeen()
+        await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(3))
+        expect(secretDeletes()).toBe(1)
+      }
+    )
+
+    it('R4-L1/R5-L7: a failed finalizer token DELETE preserves its error object and keeps the token seen', async () => {
+      tokenSeen()
+      const error = { code: 500, message: 'delete failed' }
+      const errorLog = captureLogger('error')
+      mockCoreApi.deleteNamespacedSecret.mockImplementation(async ({ name }: { name: string }) => {
+        if (name === SECRET_NAME) throw error
+        return {}
+      })
+      try {
+        await reconciler.reconcileDelete(reapRecipe(4))
+        // Witness: the finalizer sent the token DELETE and it failed.
+        expect(secretDeletes()).toBe(1)
+        expect(errorLog).toHaveBeenCalledWith('Failed to delete resource', {
+          label: `Secret "${SECRET_NAME}" in sandbox-recipes`,
+          err: error,
+        })
+        const failure = errorLog.mock.calls.find(
+          ([message]) => message === 'Failed to delete resource'
+        )
+        expect((failure?.[1] as { err?: unknown }).err).toBe(error)
+      } finally {
+        mockCoreApi.deleteNamespacedSecret.mockResolvedValue({})
+        errorLog.mockRestore()
+      }
+      mockCoreApi.deleteNamespacedSecret.mockClear()
+
+      // The recipe is recreated under the same name without backgroundAccess.
+      await reconciler.ensureOAuthBrokerTokenSecret(recreatedRecipe())
+      await reconciler.ensureOAuthBrokerTokenSecret(recreatedRecipe())
+      expect(secretDeletes()).toBe(1)
+    })
+
+    it('R4-L1: a token ADDED while the finalizer DELETE is in flight keeps the token seen', async () => {
+      tokenSeen()
+      mockCoreApi.deleteNamespacedSecret.mockImplementation(async ({ name }: { name: string }) => {
+        // A late ADDED delivery (or a restart's relist) was handled before the
+        // finalizer's DELETE returned; it does not imply a concurrent CR recreation.
+        if (name === SECRET_NAME) reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+        return {}
+      })
+      try {
+        await reconciler.reconcileDelete(reapRecipe(4))
+        // Witness: the finalizer sent the token DELETE.
+        expect(secretDeletes()).toBe(1)
+      } finally {
+        mockCoreApi.deleteNamespacedSecret.mockResolvedValue({})
+      }
+      mockCoreApi.deleteNamespacedSecret.mockClear()
+
+      await reconciler.ensureOAuthBrokerTokenSecret(recreatedRecipe())
+      await reconciler.ensureOAuthBrokerTokenSecret(recreatedRecipe())
+      expect(secretDeletes()).toBe(1)
+    })
+
+    it('G3: does not record a Secret delete after DELETE 403 or 500', async () => {
+      const recipe = reapRecipe(4)
+      tokenSeen()
+      mockCoreApi.deleteNamespacedSecret.mockRejectedValue({ code: 403 })
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(2)
+
+      mockCoreApi.deleteNamespacedSecret.mockRejectedValue({ code: 500 })
+      mockCoreApi.deleteNamespacedSecret.mockClear()
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(2)
+      mockCoreApi.deleteNamespacedSecret.mockResolvedValue({})
+    })
+
+    it('G3: records a Secret delete after DELETE 404 and skips the next same-generation call', async () => {
+      mockCoreApi.deleteNamespacedSecret.mockRejectedValue({ code: 404 })
+      const recipe = reapRecipe(7)
+      tokenSeen()
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(1)
+      mockCoreApi.deleteNamespacedSecret.mockResolvedValue({})
+    })
+
+    it('G3: does not start the NP TTL after DELETE 403', async () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-09-25T00:00:00.000Z'))
+      mockNetworkingApi.deleteNamespacedNetworkPolicy.mockRejectedValue({ code: 403 })
+      const recipe = reapRecipe(4)
+      await reapPolicy(recipe)
+      await reapPolicy(recipe)
+      expect(policyDeletes()).toBe(2)
+      vi.setSystemTime(new Date('2026-09-25T01:00:00.000Z'))
+      await reapPolicy(recipe)
+      expect(policyDeletes()).toBe(3)
+      mockNetworkingApi.deleteNamespacedNetworkPolicy.mockResolvedValue({})
+      vi.useRealTimers()
+    })
+
+    it('c3: deletes the NetworkPolicy again when metadata.generation changes', async () => {
+      await reapPolicy(reapRecipe(4))
+      await reapPolicy(reapRecipe(4))
+      expect(policyDeletes()).toBe(1)
+      await reapPolicy(reapRecipe(5))
+      expect(policyDeletes()).toBe(2)
+    })
+
+    it('c3: a recorded delete for one recipe does not skip another recipe', async () => {
+      tokenSeen()
+      tokenSeen('other-recipe')
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(0))
+      // Liveness witness: the first recipe's delete really ran.
+      expect(secretDeletes()).toBe(1)
+      const other = makeRecipe({
+        metadata: {
+          name: 'other-recipe',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-other',
+        },
+      })
+      await reconciler.ensureOAuthBrokerTokenSecret(other)
+      expect(
+        mockCoreApi.deleteNamespacedSecret.mock.calls.filter(
+          ([arg]) => arg.name === 'wf-other-recipe-oauth-broker-token'
+        )
+      ).toHaveLength(1)
+    })
+
+    it('R4-L2: deletes the NetworkPolicy once for the same generation, then again after the 1h TTL, logging the skip at debug', async () => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-09-25T00:00:00.000Z'))
+      const recipe = reapRecipe(4)
+      const logs = captureLoggerLevels(['debug', 'info'] as const)
+
+      await reapPolicy(recipe)
+      await reapPolicy(recipe)
+      expect(policyDeletes()).toBe(1)
+      // Witness: the skip is logged, at debug.
+      expect(logs.calls.debug).toHaveBeenCalledWith(
+        expect.stringContaining('Skipping oauth-broker-egress delete'),
+        expect.objectContaining({ recipe: 'test-recipe', generation: 4 })
+      )
+      expect(logs.calls.info).not.toHaveBeenCalledWith(
+        expect.stringContaining('Skipping oauth-broker-egress delete'),
+        expect.anything()
+      )
+
+      vi.setSystemTime(new Date('2026-09-25T01:00:00.000Z'))
+      await reapPolicy(recipe)
+      expect(policyDeletes()).toBe(2)
+      logs.restore()
+      vi.useRealTimers()
+    })
+
+    it('R1-L2: a late pass carrying an older generation does not re-delete the Secret', async () => {
+      tokenSeen()
+      const debugSpy = captureLogger('debug')
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(5))
+      // Liveness witness: both newer-generation deletes really ran.
+      expect(secretDeletes()).toBe(2)
+
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+      expect(secretDeletes()).toBe(2)
+      expect(debugSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Skipping oauth-broker-token delete'),
+        expect.objectContaining({ recipe: 'test-recipe', generation: 4 })
+      )
+      debugSpy.mockRestore()
+    })
+
+    it('R1-L2: a late pass carrying an older generation does not re-delete the NetworkPolicy, and R4-L2 logs the skip at debug', async () => {
+      const logs = captureLoggerLevels(['debug', 'info'] as const)
+      await reapPolicy(reapRecipe(4))
+      await reapPolicy(reapRecipe(5))
+      // Liveness witness: both newer-generation deletes really ran.
+      expect(policyDeletes()).toBe(2)
+
+      await reapPolicy(reapRecipe(4))
+      expect(policyDeletes()).toBe(2)
+      // Witness: the skip is logged, at debug.
+      expect(logs.calls.debug).toHaveBeenCalledWith(
+        expect.stringContaining('Skipping oauth-broker-egress delete'),
+        expect.objectContaining({ recipe: 'test-recipe', generation: 4 })
+      )
+      expect(logs.calls.info).not.toHaveBeenCalledWith(
+        expect.stringContaining('Skipping oauth-broker-egress delete'),
+        expect.anything()
+      )
+      logs.restore()
+    })
+
+    it('R1-L2: a recipe recreated under the same name is reaped even at a lower generation', async () => {
+      tokenSeen()
+      await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(5))
+      await reapPolicy(reapRecipe(5))
+      expect(secretDeletes()).toBe(1)
+      expect(policyDeletes()).toBe(1)
+
+      // The recipe DELETE event was missed, so nothing invalidated the ledger.
+      const recreated = makeRecipe({
+        metadata: {
+          name: 'test-recipe',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-recreated',
+          generation: 1,
+        },
+      })
+      await reconciler.ensureOAuthBrokerTokenSecret(recreated)
+      await reapPolicy(recreated)
+      expect(secretDeletes()).toBe(2)
+      expect(policyDeletes()).toBe(2)
+    })
+
+    it('R1-L1: an ADDED invalidation that lands while the DELETE is in flight is not overwritten', async () => {
+      const recipe = reapRecipe(4)
+      tokenSeen()
+      mockCoreApi.deleteNamespacedSecret.mockImplementationOnce(async () => {
+        // Another writer recreated the Secret and its ADDED was handled before
+        // this DELETE returned.
+        reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+        throw { code: 404 }
+      })
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(1)
+
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(2)
+
+      // Liveness witness for the ledger itself: with no racing ADDED the
+      // second delete is recorded and the next same-generation pass skips.
+      await reconciler.ensureOAuthBrokerTokenSecret(recipe)
+      expect(secretDeletes()).toBe(2)
+    })
+
+    it('R2-L1: a stale pass of an older generation does not delete the token a newer one provisioned', async () => {
+      const issue = vi
+        .spyOn(brokerIssuer, 'issueOAuthBrokerToken')
+        .mockResolvedValue({ brokerToken: 'issued-token' } as Awaited<
+          ReturnType<typeof brokerIssuer.issueOAuthBrokerToken>
+        >)
+      const debugSpy = captureLogger('debug')
+      try {
+        tokenSeen()
+        // gen4 has no backgroundAccess: the Secret is reaped and recorded.
+        await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+        expect(secretDeletes()).toBe(1)
+
+        // gen5 turns backgroundAccess on and the token is issued.
+        const withBackgroundAccess = makeRecipe({
+          metadata: {
+            name: 'test-recipe',
+            namespace: 'sandbox-recipes',
+            uid: 'uid-123',
+            generation: 5,
+          },
+          spec: {
+            workloads: [
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
+            ],
+            oauthClients: [
+              {
+                id: 'gmail',
+                provider: 'google',
+                clientIdRef: { name: 'creds', key: 'client-id' },
+                clientSecretRef: { name: 'creds', key: 'client-secret' },
+                scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+                backgroundAccess: true,
+              },
+            ],
+          },
+        })
+        mockCoreApi.readNamespacedSecret.mockRejectedValueOnce({ code: 404 })
+        await reconciler.ensureOAuthBrokerTokenSecret(withBackgroundAccess)
+        // Witness that the issuance branch ran for gen5.
+        expect(issue).toHaveBeenCalledTimes(1)
+        expect(
+          mockCoreApi.createNamespacedSecret.mock.calls.filter(
+            ([arg]) => arg.body?.metadata?.name === SECRET_NAME
+          )
+        ).toHaveLength(1)
+
+        // The token's watch ADDED, then a queued pass still carrying gen4.
+        reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+        await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(4))
+        expect(secretDeletes()).toBe(1)
+        expect(debugSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Skipping oauth-broker-token delete'),
+          expect.objectContaining({ recipe: 'test-recipe', generation: 4 })
+        )
+
+        // Liveness witness: a newer generation that drops backgroundAccess reaps it.
+        await reconciler.ensureOAuthBrokerTokenSecret(reapRecipe(6))
+        expect(secretDeletes()).toBe(2)
+      } finally {
+        debugSpy.mockRestore()
+        issue.mockRestore()
+      }
+    })
+
+    function shortCircuitWorkflowRecipe(
+      spec: Partial<WorkflowRecipeCRD['spec']>,
+      status: WorkflowRecipeCRD['status'],
+      labels: Record<string, string>
+    ): WorkflowRecipeCRD {
+      return makeRecipe({
+        spec: {
+          agent: { provider: 'zai', model: 'glm-4.7' },
+          workloads: [],
+          steps: [{ id: 'run-qa', instruction: 'Validate the QA API workload.' }],
+          ...spec,
+        },
+        metadata: {
+          name: 'test-recipe',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-123',
+          generation: 4,
+          labels,
+        },
+        status,
+      })
+    }
+
+    const RUN_LABEL = { 'clerum.io/workflow-run-id': 'run-123' }
+
+    // Every workflow pass that returns before the first-deploy path. A triggered
+    // run (RUN_LABEL) has awaitsTriggeredRun=false; the onDemand recipe without
+    // one idles awaiting its trigger.
+    const WORKFLOW_SHORT_CIRCUITS = [
+      {
+        label: 'awaiting-trigger',
+        recipe: () =>
+          shortCircuitWorkflowRecipe(
+            { triggers: { onDemand: { allowedActors: ['user'] } } },
+            { phase: 'active' },
+            {}
+          ),
+        expected: { phase: 'active', message: 'Workflow trigger infrastructure registered' },
+      },
+      {
+        label: 'active',
+        recipe: () =>
+          shortCircuitWorkflowRecipe(
+            {},
+            { phase: 'active', workflowExecution: { phase: 'running' } },
+            RUN_LABEL
+          ),
+        expected: { phase: 'active', message: 'Workflow running' },
+      },
+      {
+        label: 'in-progress',
+        recipe: () =>
+          shortCircuitWorkflowRecipe(
+            {},
+            { phase: 'deploying', workflowExecution: { phase: 'running' } },
+            RUN_LABEL
+          ),
+        expected: { phase: 'active', message: 'Workflow running' },
+      },
+      {
+        label: 'terminal',
+        recipe: () =>
+          shortCircuitWorkflowRecipe(
+            {},
+            { phase: 'active', workflowExecution: { phase: 'completed' } },
+            RUN_LABEL
+          ),
+        expected: { phase: 'active', message: 'Workflow completed' },
+      },
+      {
+        label: 'dryRun',
+        recipe: () => shortCircuitWorkflowRecipe({ dryRun: true }, { phase: 'approved' }, {}),
+        expected: {
+          phase: 'candidate',
+          message: 'Dry-run: preview generated, no resources created',
+        },
+      },
+    ]
+
+    function installShortCircuitWorkflowReconciler(): ReturnType<typeof vi.fn> {
+      const workflowReconcile = vi.fn()
+      ;(
+        reconciler as unknown as {
+          workflowReconciler: {
+            reconcile: typeof workflowReconcile
+            validateWorkflowSpec: () => undefined
+            ensureMcpHostRuntimeCredentials?: () => Promise<void>
+          }
+        }
+      ).workflowReconciler = {
+        reconcile: workflowReconcile,
+        validateWorkflowSpec: () => undefined,
+        ensureMcpHostRuntimeCredentials: vi.fn().mockResolvedValue(undefined),
+      }
+      return workflowReconcile
+    }
+
+    // The four short-circuits the early reap in reconcileWorkflowRecipe names.
+    describe.each(WORKFLOW_SHORT_CIRCUITS.filter(({ label }) => label !== 'dryRun'))(
+      'R1-L13: the $label workflow short-circuit',
+      ({ recipe, expected }) => {
+        it('reaps a token Secret the recipe must not have, without the inner reconcile', async () => {
+          const workflowReconcile = installShortCircuitWorkflowReconciler()
+          const current = recipe()
+
+          // The watch ADDED re-arms the ledger and enqueues this reconcile.
+          reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+          const result = await reconciler.reconcile(current)
+
+          // Witness that the short-circuit was taken, not the first-deploy path.
+          expect(workflowReconcile).not.toHaveBeenCalled()
+          expect(result).toMatchObject(expected)
+          expect(secretDeletes()).toBe(1)
+
+          // The ledger still bounds it: a second pass of the same generation skips.
+          await reconciler.reconcile(current)
+          expect(secretDeletes()).toBe(1)
+        })
+      }
+    )
+
+    describe.each(WORKFLOW_SHORT_CIRCUITS)(
+      'R2-L2: the $label workflow short-circuit on a fresh process',
+      ({ recipe, expected }) => {
+        it('sends no token DELETE until a token ADDED arrives, then exactly one', async () => {
+          const workflowReconcile = installShortCircuitWorkflowReconciler()
+          const current = recipe()
+
+          // A restarted process: no token ADDED has been observed for the recipe.
+          for (let pass = 0; pass < 3; pass++) {
+            const result = await reconciler.reconcile(current)
+            // Witness that each pass took the short-circuit under test.
+            expect(result).toMatchObject(expected)
+          }
+          expect(workflowReconcile).not.toHaveBeenCalled()
+          expect(secretDeletes()).toBe(0)
+
+          // The watch relist replays ADDED for a token that really exists.
+          reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+          await reconciler.reconcile(current)
+          expect(secretDeletes()).toBe(1)
+
+          // The ledger bounds it: the next pass of the same generation skips.
+          await reconciler.reconcile(current)
+          expect(secretDeletes()).toBe(1)
+        })
+      }
+    )
+
+    function installFirstDeployWorkflow(): {
+      recipe: WorkflowRecipeCRD
+      workflowReconcile: ReturnType<typeof vi.fn>
+    } {
+      const workflowReconcile = vi.fn().mockResolvedValue({
+        phase: 'deploying',
+        message: 'Workflow infrastructure created',
+        workflowPhase: 'initializing',
+      })
+      ;(
+        reconciler as unknown as {
+          workflowReconciler: {
+            reconcile: typeof workflowReconcile
+            validateWorkflowSpec: () => undefined
+          }
+        }
+      ).workflowReconciler = { reconcile: workflowReconcile, validateWorkflowSpec: () => undefined }
+      const recipe = makeRecipe({
+        metadata: {
+          name: 'test-recipe',
+          namespace: 'sandbox-recipes',
+          uid: 'uid-123',
+          generation: 4,
+        },
+        spec: {
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
+          steps: [{ id: 'run', run: snippetRun() }],
+        },
+      })
+      return { recipe, workflowReconcile }
+    }
+
+    it('R3-L11: without a token ADDED the first-deploy pass sends no DELETE and logs the skip once, at debug', async () => {
+      const { recipe, workflowReconcile } = installFirstDeployWorkflow()
+      const skips = (spy: ReturnType<typeof vi.fn>) =>
+        spy.mock.calls.filter(
+          ([message]) =>
+            typeof message === 'string' && message.startsWith('Skipping oauth-broker-token delete')
+        )
+      const logs = captureLoggerLevels(['debug', 'info'] as const)
+      try {
+        await reconciler.reconcile(recipe)
+
+        // Witness that the pass went through deployWorkflowWorkloads.
+        expect(workflowReconcile).toHaveBeenCalledTimes(1)
+        // Witness that the reap ran and the ledger declined it, once per pass.
+        expect(skips(logs.calls.debug)).toHaveLength(1)
+        expect(skips(logs.calls.info)).toHaveLength(0)
+        expect(secretDeletes()).toBe(0)
+      } finally {
+        logs.restore()
+      }
+
+      // Liveness witness: once the watch replays the token ADDED, the next
+      // pass sends its one DELETE.
+      tokenSeen()
+      await reconciler.reconcile(recipe)
+      expect(workflowReconcile).toHaveBeenCalledTimes(2)
+      expect(secretDeletes()).toBe(1)
+    })
+
+    it('R2-L3: a first-deploy pass sends one token DELETE when it fails, and the next pass retries', async () => {
+      const { recipe, workflowReconcile } = installFirstDeployWorkflow()
+      let tokenDeletes = 0
+      mockCoreApi.deleteNamespacedSecret.mockImplementation(async ({ name }: { name: string }) => {
+        if (name !== SECRET_NAME) return {}
+        tokenDeletes += 1
+        if (tokenDeletes === 1) throw { code: 503 }
+        return {}
+      })
+      try {
+        // A token ADDED was observed, so the early reap runs in this pass.
+        reconciler.invalidateOAuthBrokerSecretLedger('test-recipe')
+        await reconciler.reconcile(recipe)
+
+        // Witness that the pass went through deployWorkflowWorkloads.
+        expect(workflowReconcile).toHaveBeenCalledTimes(1)
+        expect(secretDeletes()).toBe(1)
+
+        // The failed DELETE was not recorded, so the next pass retries it.
+        await reconciler.reconcile(recipe)
+        expect(workflowReconcile).toHaveBeenCalledTimes(2)
+        expect(secretDeletes()).toBe(2)
+      } finally {
+        mockCoreApi.deleteNamespacedSecret.mockResolvedValue({})
+      }
+    })
+  })
+
+  function ineligibleProjection(): CodexExecutionProjection {
+    return {
+      targets: [],
+      eligibleTargets: [],
+      derivedScopes: [],
+      requiresCodexProxyEgress: false,
+      driftHashInput: '',
+      catalogContentHash: null,
+      catalogRevision: null,
+      connectionRevision: null,
+      eligibility: 'ineligible',
+      reason: 'static_only',
+    }
+  }
+
+  // Replaces the WRC's inner reconciler with a real WorkflowReconciler wired
+  // to the shared API mocks.
+  function installRealInner(): WorkflowReconciler {
+    const inner = new WorkflowReconciler({
+      coreApi: mockCoreApi,
+      customApi: mockCustomApi,
+      networkingApi: mockNetworkingApi,
+      config: {
+        coordinatorImage: 'coordinator:test',
+        mcpHostImage: 'mcp-host:test',
+        wrcEndpoint: 'http://wrc.example/api',
+        sandboxNamespace: 'sandbox-recipes',
+        mcpServerNamespace: 'mcp-server',
+        imagePullPolicy: 'IfNotPresent',
+        maxWorkflowSteps: 100,
+        runtimeTokenTtlSeconds: 3600,
+        runtimeTokenRefreshBeforeSeconds: 300,
+      },
+      tokenFactory: {
+        signWrcArtifactDeleteToken: vi.fn().mockResolvedValue('t'),
+        signCoordinatorToMcpHostToken: vi.fn().mockResolvedValue('t'),
+        signCustomCoordinatorToWrcToken: vi.fn().mockResolvedValue('t'),
+        signCoordinatorToWrcToken: vi.fn().mockResolvedValue('t'),
+      },
+      pluginWorkloadSdkRevocationClient: {
+        revoke: vi.fn().mockResolvedValue({ state: 'missing', revoked: 0, fencedInvocations: 0 }),
+        finalize: vi.fn(),
+      },
+    } as never)
+    ;(reconciler as unknown as { workflowReconciler: WorkflowReconciler }).workflowReconciler =
+      inner
+    return inner
+  }
+
+  describe('G2 skipStatusPatch must not leave GFS deleted', () => {
+    const RECIPE = 'g2-recipe'
+    const GFS = `${RECIPE}-coordinator-to-gfs`
+
+    it('inner apply does not delete reserved GFS and outer skips ensure on skipStatusPatch', async () => {
+      mockNetworkingApi.listNamespacedNetworkPolicy.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: GFS,
+              namespace: 'sandbox-recipes',
+              labels: { 'clerum.io/recipe': RECIPE, 'clerum.io/managed-by': 'wrc' },
+            },
+          },
+          {
+            // Liveness witness: an ordinary catalog member that is not desired sits in
+            // the same LIST and must be deleted, so "GFS was not deleted" cannot hold
+            // just because the prune never iterated.
+            metadata: {
+              name: `${RECIPE}-mcp-host-to-grok-proxy`,
+              namespace: 'sandbox-recipes',
+              labels: { 'clerum.io/recipe': RECIPE, 'clerum.io/managed-by': 'wrc' },
+            },
+          },
+        ],
+      })
+      const inner = installRealInner()
+      const apply = (
+        inner as unknown as {
+          applyWorkflowNetworkPolicies: (...args: unknown[]) => Promise<unknown>
+        }
+      ).applyWorkflowNetworkPolicies.bind(inner)
+      vi.spyOn(inner, 'reconcile').mockImplementation(async (recipeName, recipeUid, _ns, spec) => {
+        const runtime = deriveWorkflowRuntimePlan(spec as never, {
+          recipeName: String(recipeName),
+          runtimeScopeRecipeName: String(recipeName),
+          workflowRunId: 'run-g2',
+        })
+        const projection = ineligibleProjection()
+        await apply(recipeName, recipeUid, spec, runtime, false, projection, false, {
+          ...projection,
+          requiresGrokProxyEgress: false,
+        })
+        return {
+          phase: 'active',
+          message: 'transient',
+          workflowPhase: 'running',
+          skipStatusPatch: true,
+        }
+      })
+
+      const result = await reconciler.reconcile(
+        makeRecipe({
+          metadata: {
+            name: RECIPE,
+            namespace: 'sandbox-recipes',
+            uid: 'uid-g2',
+            labels: { 'clerum.io/workflow-run-id': 'run-g2' },
+          },
+          spec: {
+            agent: { provider: 'openai', model: 'gpt-4o' },
+            steps: [{ id: 'publish', instruction: 'publish' }],
+            gfs: { publishTargets: [{ drive: 'main', target: 'out' }] },
+          },
+          status: { phase: 'pending' },
+        })
+      )
+
+      expect(result, result.message).toMatchObject({ skipStatusPatch: true })
+      expect(mockNetworkingApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith(
+        expect.objectContaining({ name: `${RECIPE}-mcp-host-to-grok-proxy` })
+      )
+      expect(mockNetworkingApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalledWith(
+        expect.objectContaining({ name: GFS })
+      )
+      expect(
+        mockNetworkingApi.createNamespacedNetworkPolicy.mock.calls.some(
+          ([arg]) => arg.body?.metadata?.name === GFS
+        )
+      ).toBe(false)
+    })
+
+    it('retryRunLaneNetworkPolicies prunes nothing: no LIST and no DELETE, reserved GFS included', async () => {
+      mockNetworkingApi.listNamespacedNetworkPolicy.mockResolvedValue({
+        items: [
+          {
+            metadata: {
+              name: GFS,
+              namespace: 'sandbox-recipes',
+              labels: { 'clerum.io/recipe': RECIPE, 'clerum.io/managed-by': 'wrc' },
+            },
+          },
+          {
+            metadata: {
+              name: `${RECIPE}-snippet-runner-egress`,
+              namespace: 'sandbox-recipes',
+              labels: { 'clerum.io/recipe': RECIPE, 'clerum.io/managed-by': 'wrc' },
+            },
+          },
+          {
+            metadata: {
+              name: `${RECIPE}-mcp-host-to-grok-proxy`,
+              namespace: 'sandbox-recipes',
+              labels: { 'clerum.io/recipe': RECIPE, 'clerum.io/managed-by': 'wrc' },
+            },
+          },
+        ],
+      })
+      const inner = installRealInner()
+
+      await inner.retryRunLaneNetworkPolicies(
+        RECIPE,
+        'uid-g2',
+        { steps: [{ id: 'publish', instruction: 'publish' }] },
+        RECIPE,
+        'run-g2'
+      )
+
+      // Liveness witness: the retry built this agent spec and applied a lane
+      // it wants, so the absent DELETEs below are the retry declining to
+      // prune mid-run, not a retry that never ran.
+      expect(
+        mockNetworkingApi.createNamespacedNetworkPolicy.mock.calls.some(
+          ([arg]) => arg.body?.metadata?.name === `${RECIPE}-coord-to-mcp-host`
+        )
+      ).toBe(true)
+      // The run's pods are live, so the retry revokes no lane: not the
+      // reserved GFS policy, not a sibling the spec no longer wants, not a
+      // Codex/Grok proxy, and not the legacy mcp-servers internet policy. It
+      // does not even LIST what a prune would find.
+      expect(mockNetworkingApi.listNamespacedNetworkPolicy).not.toHaveBeenCalled()
+      expect(mockNetworkingApi.deleteNamespacedNetworkPolicy).not.toHaveBeenCalled()
+    })
+  })
+
+  // R4-L4: a legacy mcp-servers internet policy DELETE that did not land is
+  // published as WorkflowLegacyNetworkPolicyRemoved=False/DeletePending. The
+  // in-progress, active and terminal short-circuits never reach reconcile(),
+  // so the legacy-retry writer runs before them: one DELETE per backoff window
+  // (60 s, doubling up to 1 h), a fixed requeue for the rest of the window,
+  // and the marker cleared once the policy is gone.
+  describe('R4-L4: legacy internet policy DELETE retried before the short-circuits', () => {
+    const RECIPE = 'lg-recipe'
+    const RUN_ID = 'run-lg'
+    const LEGACY = `${RECIPE}-mcp-servers-egress-internet`
+    const LEGACY_TYPE = 'WorkflowLegacyNetworkPolicyRemoved'
+    const MARKER_TYPE = 'WorkflowNetworkPoliciesConverged'
+    const T0 = new Date('2026-09-23T10:00:00.000Z').getTime()
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(T0)
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+      mockCustomApi.patchNamespacedCustomObjectStatus
+        .mockReset()
+        .mockImplementation(echoPatchedStatus)
+    })
+
+    function runScopedRecipe(status: Record<string, unknown>): WorkflowRecipeCRD {
+      return makeRecipe({
+        metadata: {
+          name: RECIPE,
+          namespace: 'sandbox-recipes',
+          uid: 'uid-lg',
+          labels: { 'clerum.io/workflow-run-id': RUN_ID },
+        },
+        spec: {
+          agent: { provider: 'openai', model: 'gpt-4o' },
+          steps: [{ id: 'research', instruction: 'run' }],
+        },
+        status: status as WorkflowRecipeCRD['status'],
+      })
+    }
+
+    function publishedFacts(prune: 'converged' | 'pending'): StatusCondition[] {
+      return networkPolicyMarkerConditions(
+        {
+          kind: 'reconcile',
+          summary: { conflicts: [], retryPending: false, prune, legacy: 'pending' },
+        },
+        [],
+        '2026-09-23T09:00:00.000Z'
+      )
+    }
+
+    function ofType(conditions: StatusCondition[] | undefined, type: string): StatusCondition[] {
+      return (conditions ?? []).filter(c => c.type === type)
+    }
+
+    function legacyDeletes(): number {
+      return mockNetworkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(
+        ([arg]) => (arg as { name: string }).name === LEGACY
+      ).length
+    }
+
+    function legacyDeleteAnswers(error: { code: number; message: string }) {
+      mockNetworkingApi.deleteNamespacedNetworkPolicy.mockImplementation(
+        async ({ name }: { name: string }) => {
+          if (name === LEGACY) throw error
+          return {}
+        }
+      )
+    }
+
+    function stubShortCircuits(inner: WorkflowReconciler) {
+      const ensureCredentials = vi
+        .spyOn(inner, 'ensureMcpHostRuntimeCredentials')
+        .mockResolvedValue(undefined)
+      vi.spyOn(inner, 'refreshRuntimeHttpEgressNetworkPolicies').mockResolvedValue({
+        conflicts: [],
+        retryPending: false,
+      })
+      const teardown = vi.spyOn(inner, 'teardownComputePodsForTerminalRun').mockResolvedValue()
+      const innerReconcile = vi.spyOn(inner, 'reconcile')
+      return { ensureCredentials, teardown, innerReconcile }
+    }
+
+    it('R4-L4: sends one legacy DELETE per backoff window from the in-progress, active and terminal short-circuits', async () => {
+      const inner = installRealInner()
+      const { ensureCredentials, teardown, innerReconcile } = stubShortCircuits(inner)
+      legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+      const conditions = publishedFacts('converged')
+      // Liveness witness: the fixture publishes the legacy fact alone.
+      expect(conditions).toMatchObject([
+        { type: LEGACY_TYPE, status: 'False', reason: 'DeletePending' },
+      ])
+
+      const inProgress = runScopedRecipe({
+        phase: 'deploying',
+        message: 'Workflow running',
+        workflowExecution: { phase: 'running' },
+        conditions,
+      })
+      const first = await reconciler.reconcile(inProgress)
+
+      // Witness: the in-progress short-circuit ran.
+      expect(ensureCredentials).toHaveBeenCalled()
+      expect(legacyDeletes()).toBe(1)
+      expect(first.requeueAfterMs).toBe(60_000)
+      expect(first.requeueFixedInterval).toBe(true)
+      expect(ofType(inProgress.status?.conditions, LEGACY_TYPE)).toMatchObject([
+        { status: 'False', reason: 'DeletePending' },
+      ])
+
+      vi.setSystemTime(T0 + 20_000)
+      const active = runScopedRecipe({
+        phase: 'active',
+        message: 'Workflow running',
+        workflowExecution: { phase: 'running' },
+        conditions,
+      })
+      const second = await reconciler.reconcile(active)
+
+      // Inside the window: no DELETE, and a requeue for the 40 s left.
+      expect(legacyDeletes()).toBe(1)
+      expect(second.requeueAfterMs).toBe(40_000)
+      expect(second.requeueFixedInterval).toBe(true)
+
+      vi.setSystemTime(T0 + 61_000)
+      const terminal = runScopedRecipe({
+        phase: 'active',
+        message: 'Workflow completed',
+        workflowExecution: { phase: 'completed' },
+        conditions,
+      })
+      const third = await reconciler.reconcile(terminal)
+
+      // Witness: the terminal branch tore the run's compute down.
+      expect(teardown).toHaveBeenCalledWith(RECIPE)
+      // Past the window: one more DELETE, and the window doubles.
+      expect(legacyDeletes()).toBe(2)
+      expect(third.requeueAfterMs).toBe(120_000)
+      expect(third.requeueFixedInterval).toBe(true)
+      expect(ofType(terminal.status?.conditions, LEGACY_TYPE)).toMatchObject([
+        { status: 'False', reason: 'DeletePending' },
+      ])
+      expect(innerReconcile).not.toHaveBeenCalled()
+    })
+
+    it('R4-L4: clears DeletePending from the active short-circuit once the legacy DELETE answers 404, and carries the prune fact', async () => {
+      const inner = installRealInner()
+      const { ensureCredentials } = stubShortCircuits(inner)
+      legacyDeleteAnswers({ code: 404, message: 'not found' })
+      const conditions = publishedFacts('pending')
+      expect(ofType(conditions, MARKER_TYPE)).toMatchObject([{ reason: 'PrunePending' }])
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+      const active = runScopedRecipe({
+        phase: 'active',
+        message: 'Workflow running',
+        workflowExecution: { phase: 'running' },
+        conditions,
+      })
+
+      const result = await reconciler.reconcile(active)
+
+      // Witness: the active short-circuit ran and sent the DELETE.
+      expect(ensureCredentials).toHaveBeenCalled()
+      expect(legacyDeletes()).toBe(1)
+      expect(ofType(active.status?.conditions, LEGACY_TYPE)).toEqual([])
+      expect(ofType(active.status?.conditions, MARKER_TYPE)).toEqual(
+        ofType(conditions, MARKER_TYPE)
+      )
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+      expect(result.requeueAfterMs).toBeUndefined()
+    })
+
+    it('R4-L4: sends no legacy DELETE from a short-circuit when no DeletePending marker is published', async () => {
+      const inner = installRealInner()
+      const { ensureCredentials } = stubShortCircuits(inner)
+      legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+      const active = runScopedRecipe({
+        phase: 'active',
+        message: 'Workflow running',
+        workflowExecution: { phase: 'running' },
+        conditions: [],
+      })
+
+      const result = await reconciler.reconcile(active)
+
+      // Witness: the active short-circuit ran.
+      expect(ensureCredentials).toHaveBeenCalled()
+      expect(result.message).toBe('Workflow running')
+      expect(legacyDeletes()).toBe(0)
+      expect(result.requeueAfterMs).toBeUndefined()
+    })
+
+    it('R4-L4: keeps the requeue a short-circuit already asked for while DeletePending stays published', async () => {
+      const inner = installRealInner()
+      stubShortCircuits(inner)
+      const retry = vi
+        .spyOn(inner, 'retryRunLaneNetworkPolicies')
+        .mockResolvedValue({ conflicts: [], retryPending: true })
+      legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+      const conditions = networkPolicyMarkerConditions(
+        {
+          kind: 'reconcile',
+          summary: { conflicts: [], retryPending: true, prune: 'converged', legacy: 'pending' },
+        },
+        [],
+        '2026-09-23T09:00:00.000Z'
+      )
+      expect(ofType(conditions, MARKER_TYPE)).toMatchObject([{ reason: 'RetryPending' }])
+      expect(ofType(conditions, LEGACY_TYPE)).toMatchObject([{ reason: 'DeletePending' }])
+      const active = runScopedRecipe({
+        phase: 'active',
+        message: 'Workflow running',
+        workflowExecution: { phase: 'running' },
+        conditions,
+      })
+
+      const result = await reconciler.reconcile(active)
+
+      // Witnesses: the apply retry ran and the legacy DELETE was sent.
+      expect(retry).toHaveBeenCalledTimes(1)
+      expect(legacyDeletes()).toBe(1)
+      expect(ofType(active.status?.conditions, LEGACY_TYPE)).toMatchObject([
+        { reason: 'DeletePending' },
+      ])
+      // The apply retry's progress requeue wins over the 60 s legacy window.
+      expect(result.requeueAfterMs).toBe(WORKFLOW_PROGRESS_REQUEUE_BASE_MS)
+      expect(result.requeueFixedInterval).toBe(false)
+    })
+
+    it('R5-J1: retries the legacy DELETE before a validation return, so DeletePending never requeues at 1 s', async () => {
+      const inner = installRealInner()
+      const { innerReconcile } = stubShortCircuits(inner)
+      legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+      const conditions = publishedFacts('converged')
+      const overLimit = makeRecipe({
+        metadata: {
+          name: RECIPE,
+          namespace: 'sandbox-recipes',
+          uid: 'uid-lg',
+          labels: { 'clerum.io/workflow-run-id': RUN_ID },
+        },
+        spec: {
+          agent: { provider: 'openai', model: 'gpt-4o' },
+          steps: Array.from({ length: 101 }, (_, i) => ({ id: `s${i}`, instruction: 'run' })),
+        },
+        status: {
+          phase: 'active',
+          message: 'Workflow running',
+          workflowExecution: { phase: 'running' },
+          conditions,
+        } as WorkflowRecipeCRD['status'],
+      })
+
+      const result = await reconciler.reconcile(overLimit)
+
+      // Witness: the pass took the spec-limit return, before reconcile().
+      expect(result.phase).toBe('failed')
+      expect(result.message).toBe('spec.steps must contain at most 100 items')
+      expect(innerReconcile).not.toHaveBeenCalled()
+      // The DELETE was sent, so the requeue is the 60 s backoff, not the 1 s floor.
+      expect(legacyDeletes()).toBe(1)
+      expect(result.requeueAfterMs).toBe(60_000)
+      expect(result.requeueFixedInterval).toBe(true)
+    })
+
+    function realWatcherBridge(
+      recipe: WorkflowRecipeCRD,
+      options: { dbRunProcessor?: { syncFromRecipeExecution: ReturnType<typeof vi.fn> } } = {}
+    ) {
+      // The surrounding ledger-only cases fake Date; this bridge drives real timers too.
+      vi.useRealTimers()
+      vi.useFakeTimers()
+      vi.setSystemTime(T0)
+      let live: WorkflowRecipeCRD | undefined = structuredClone(recipe)
+      const previousGet = mockCustomApi.getNamespacedCustomObject.getMockImplementation()!
+      mockCustomApi.getNamespacedCustomObject.mockImplementation(async args => {
+        if (args.plural !== 'workflowrecipes' || args.name !== RECIPE) return previousGet(args)
+        if (!live) throw { code: 404 }
+        return structuredClone(live)
+      })
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementation(async ({ body }) => {
+        if (!live) throw { code: 404 }
+        if (
+          body.metadata &&
+          (body.metadata.uid !== live.metadata.uid ||
+            body.metadata.resourceVersion !== live.metadata.resourceVersion)
+        ) {
+          throw { code: 409 }
+        }
+        live.status = mergeStatusPatch(live.status, body.status)
+        live.metadata.resourceVersion = String(Number(live.metadata.resourceVersion) + 1)
+        return structuredClone(live)
+      })
+      const queueFailures = vi.fn()
+      const queue = new RecipeEventQueue(queueFailures)
+      const watcher = Object.create(WorkflowRecipeWatcher.prototype) as {
+        recipes: Map<string, WorkflowRecipeCRD>
+        eventQueue: RecipeEventQueue
+        transientRetries: Map<string, { timer: ReturnType<typeof setTimeout>; attempts: number }>
+        handleRecipeEvent: (type: string, recipe: WorkflowRecipeCRD) => Promise<void>
+        clearTransientRetry: (name: string) => void
+      }
+      Object.assign(watcher, {
+        recipes: new Map(),
+        eventQueue: queue,
+        transientRetries: new Map(),
+        stopped: false,
+        traceReporter: null,
+        dbRunProcessor: options.dbRunProcessor ?? null,
+        reconciler,
+        customApi: mockCustomApi,
+      })
+      return {
+        watcher,
+        queue,
+        queueFailures,
+        current: () => live,
+        replace: (next: WorkflowRecipeCRD | undefined) => {
+          live = next
+        },
+        drain: () => queue.enqueue(RECIPE, async () => {}),
+      }
+    }
+
+    function terminalRetryRecipe(): WorkflowRecipeCRD {
+      const recipe = runScopedRecipe({
+        phase: 'active',
+        message: 'Workflow completed',
+        workflowExecution: { phase: 'completed' },
+        conditions: publishedFacts('converged'),
+        workloadInstances: { 'web-search': `${RECIPE}-web-search-run` },
+      })
+      recipe.metadata.resourceVersion = '1'
+      recipe.metadata.generation = 1
+      recipe.spec.workloads = [
+        {
+          id: 'web-search',
+          type: 'deployment',
+          image: 'web-search:test',
+          transport: { type: 'streamableHttp', path: '/mcp' },
+        },
+      ]
+      return recipe
+    }
+
+    it('R5-L3: the dedicated retry retains the pipeline namespace allowlist', async () => {
+      const inner = installRealInner()
+      const retry = vi.spyOn(inner, 'retryLegacyMcpServersInternetEgressDelete')
+      const recipe = terminalRetryRecipe()
+      recipe.metadata.namespace = 'other-namespace'
+      expect(ofType(recipe.status?.conditions, LEGACY_TYPE)).toHaveLength(1)
+      mockCustomApi.getNamespacedCustomObject.mockClear()
+      const result = await reconciler.retryPendingLegacyNetworkPolicyDeleteOnly(recipe)
+      expect(result).toEqual({})
+      expect(retry).not.toHaveBeenCalled()
+      expect(mockCustomApi.getNamespacedCustomObject).not.toHaveBeenCalled()
+      expect(legacyDeletes()).toBe(0)
+    })
+
+    it('R5-L3: the real watcher, WRC and event queue retry only legacy DELETE across 60/120/240 s windows', async () => {
+      vi.useFakeTimers()
+      const inner = installRealInner()
+      vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue()
+      const teardown = vi.spyOn(inner, 'teardownComputePodsForTerminalRun')
+      const fullReconcile = vi.spyOn(reconciler, 'reconcile')
+      legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+      const bridge = realWatcherBridge(terminalRetryRecipe())
+
+      await bridge.queue.enqueue(RECIPE, () =>
+        bridge.watcher.handleRecipeEvent('ADDED', bridge.current()!)
+      )
+
+      expect(teardown).toHaveBeenCalledTimes(1)
+      expect(legacyDeletes()).toBe(1)
+      const initialEffects = {
+        pods: mockCoreApi.deleteNamespacedPod.mock.calls.length,
+        transport: mockCustomApi.deleteNamespacedCustomObject.mock.calls.filter(
+          ([arg]) => arg.plural === 'mcpservers'
+        ).length,
+        deployments: mockAppsApi.deleteNamespacedDeployment.mock.calls.length,
+        gfs: mockNetworkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(([arg]) =>
+          arg.name.endsWith('-coordinator-to-gfs')
+        ).length,
+      }
+      expect(initialEffects.pods).toBe(3)
+      expect(initialEffects.transport).toBeGreaterThan(0)
+      expect(initialEffects.deployments).toBeGreaterThan(0)
+      expect(initialEffects.gfs).toBeGreaterThan(0)
+
+      for (const [index, delay] of [60_000, 120_000, 240_000].entries()) {
+        await vi.advanceTimersByTimeAsync(delay)
+        await bridge.drain()
+        expect(legacyDeletes()).toBe(index + 2)
+        expect(fullReconcile).toHaveBeenCalledTimes(1)
+        expect(teardown).toHaveBeenCalledTimes(1)
+        expect(mockCoreApi.deleteNamespacedPod).toHaveBeenCalledTimes(initialEffects.pods)
+        expect(mockAppsApi.deleteNamespacedDeployment).toHaveBeenCalledTimes(
+          initialEffects.deployments
+        )
+        expect(
+          mockCustomApi.deleteNamespacedCustomObject.mock.calls.filter(
+            ([arg]) => arg.plural === 'mcpservers'
+          )
+        ).toHaveLength(initialEffects.transport)
+        expect(
+          mockNetworkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(([arg]) =>
+            arg.name.endsWith('-coordinator-to-gfs')
+          )
+        ).toHaveLength(initialEffects.gfs)
+      }
+
+      // Recovery performs a conditions-only patch, preserving the workflow/SDK state.
+      const beforeRecovery = structuredClone(bridge.current()!.status)
+      legacyDeleteAnswers({ code: 404, message: 'not found' })
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+      await vi.advanceTimersByTimeAsync(480_000)
+      await bridge.drain()
+      expect(legacyDeletes()).toBe(5)
+      expect(fullReconcile).toHaveBeenCalledTimes(1)
+      expect(bridge.current()!.status?.workflowExecution).toEqual(beforeRecovery?.workflowExecution)
+      expect(bridge.current()!.status?.pluginWorkloadSdk).toEqual(beforeRecovery?.pluginWorkloadSdk)
+      expect(ofType(bridge.current()!.status?.conditions, LEGACY_TYPE)).toEqual([])
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: {
+            metadata: { uid: 'uid-lg', resourceVersion: expect.any(String) },
+            status: { conditions: expect.any(Array) },
+          },
+        }),
+        expect.anything()
+      )
+      expect(bridge.queueFailures).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Deliver the actual accepted PATCH response through the ordinary watch
+      // path. Its unchanged generation makes this a status-only MODIFIED. The
+      // terminal teardown of the ADDED pass is recorded on the run (issue #1349;
+      // that record write is resourceVersion 2), so the event only syncs the DB:
+      // no second full reconcile, and the teardown deletes are not repeated.
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+      const recoveryWatchObject = (await mockCustomApi.patchNamespacedCustomObjectStatus.mock
+        .results[0].value) as WorkflowRecipeCRD
+      expect(recoveryWatchObject).toEqual(bridge.current())
+      expect(recoveryWatchObject.metadata.resourceVersion).toBe('3')
+      expect(recoveryWatchObject.metadata.generation).toBe(1)
+      expect(recoveryWatchObject.status?.terminalRunTeardown?.completedAt).toEqual(
+        expect.any(String)
+      )
+      await bridge.queue.enqueue(RECIPE, () =>
+        bridge.watcher.handleRecipeEvent('MODIFIED', recoveryWatchObject)
+      )
+      await bridge.drain()
+      expect(fullReconcile).toHaveBeenCalledTimes(1)
+      expect(teardown).toHaveBeenCalledTimes(1)
+      expect(mockCoreApi.deleteNamespacedPod).toHaveBeenCalledTimes(initialEffects.pods)
+      expect(mockAppsApi.deleteNamespacedDeployment).toHaveBeenCalledTimes(
+        initialEffects.deployments
+      )
+      expect(
+        mockCustomApi.deleteNamespacedCustomObject.mock.calls.filter(
+          ([arg]) => arg.plural === 'mcpservers'
+        )
+      ).toHaveLength(initialEffects.transport)
+      expect(
+        mockNetworkingApi.deleteNamespacedNetworkPolicy.mock.calls.filter(([arg]) =>
+          arg.name.endsWith('-coordinator-to-gfs')
+        )
+      ).toHaveLength(initialEffects.gfs)
+      expect(legacyDeletes()).toBe(5)
+      // The event publishes nothing, so it cannot drive another watch event.
+      // No legacy timer or continuing status-write loop remains either.
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(3_600_000)
+      await bridge.drain()
+      expect(fullReconcile).toHaveBeenCalledTimes(1)
+      expect(teardown).toHaveBeenCalledTimes(1)
+      expect(legacyDeletes()).toBe(5)
+      expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+      expect(bridge.queueFailures).not.toHaveBeenCalled()
+      bridge.watcher.clearTransientRetry(RECIPE)
+    })
+
+    it('the watch events of a recorded terminal teardown only sync the DB (issue #1349)', async () => {
+      const inner = installRealInner()
+      vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue()
+      const teardown = vi.spyOn(inner, 'teardownComputePodsForTerminalRun')
+      const fullReconcile = vi.spyOn(reconciler, 'reconcile')
+      legacyDeleteAnswers({ code: 404, message: 'not found' })
+      const dbRunProcessor = { syncFromRecipeExecution: vi.fn().mockResolvedValue(undefined) }
+      const bridge = realWatcherBridge(terminalRetryRecipe(), { dbRunProcessor })
+
+      await bridge.queue.enqueue(RECIPE, () =>
+        bridge.watcher.handleRecipeEvent('ADDED', bridge.current()!)
+      )
+      await bridge.drain()
+
+      expect(fullReconcile).toHaveBeenCalledTimes(1)
+      expect(teardown).toHaveBeenCalledTimes(1)
+      // The ADDED event synced the DB before its reconcile; count only what follows.
+      dbRunProcessor.syncFromRecipeExecution.mockClear()
+      // Every status patch the pass sent, as the watch delivers them: the record
+      // patch first, then any later patch of the same pass.
+      const watchObjects = await Promise.all(
+        mockCustomApi.patchNamespacedCustomObjectStatus.mock.results.map(
+          r => r.value as Promise<WorkflowRecipeCRD>
+        )
+      )
+      const recordIndex = watchObjects.findIndex(
+        o => o.status?.terminalRunTeardown?.completedAt !== undefined
+      )
+      expect(recordIndex).toBeGreaterThanOrEqual(0)
+      const delivered = watchObjects.slice(recordIndex)
+      for (const object of delivered) {
+        await bridge.queue.enqueue(RECIPE, () =>
+          bridge.watcher.handleRecipeEvent('MODIFIED', object)
+        )
+      }
+      await bridge.drain()
+
+      expect(dbRunProcessor.syncFromRecipeExecution).toHaveBeenCalledTimes(delivered.length)
+      expect(fullReconcile).toHaveBeenCalledTimes(1)
+      expect(teardown).toHaveBeenCalledTimes(1)
+      expect(bridge.watcher.recipes.get(RECIPE)?.status?.terminalRunTeardown?.completedAt).toEqual(
+        expect.any(String)
+      )
+      expect(bridge.queueFailures).not.toHaveBeenCalled()
+      bridge.watcher.clearTransientRetry(RECIPE)
+    })
+
+    it('T2.1 a terminal run child revokes its denied workloads once, and the record event runs no pass (issue #1349)', async () => {
+      const inner = installRealInner()
+      vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue()
+      const teardown = vi.spyOn(inner, 'teardownComputePodsForTerminalRun')
+      const fullReconcile = vi.spyOn(reconciler, 'reconcile')
+      legacyDeleteAnswers({ code: 404, message: 'not found' })
+      const recipe = terminalRetryRecipe()
+      recipe.spec.workloads = [
+        {
+          ...recipe.spec.workloads![0],
+          envSecret: { name: 'ws-creds', keys: [{ secretKey: 'token', envVar: 'TOKEN' }] },
+        } as WorkloadDef,
+        {
+          id: 'db',
+          type: 'statefulset',
+          image: 'postgres:16',
+          port: 5432,
+          envSecret: {
+            name: 'db-creds',
+            keys: [{ secretKey: 'token', envVar: 'POSTGRES_PASSWORD' }],
+          },
+        } as WorkloadDef,
+      ]
+      recipe.status!.workloadInstances = {
+        ...recipe.status!.workloadInstances,
+        db: `${RECIPE}-db-run`,
+      }
+      // Both named Secrets are foreign (denied); every other Secret read is unchanged.
+      const deniedVersions: Record<string, string> = { 'ws-creds': '11', 'db-creds': '12' }
+      const otherSecretRead = mockCoreApi.readNamespacedSecret.getMockImplementation()!
+      mockCoreApi.readNamespacedSecret.mockImplementation(async (args: { name: string }) => {
+        const resourceVersion = deniedVersions[args.name]
+        if (resourceVersion === undefined) return otherSecretRead(args)
+        return {
+          metadata: { resourceVersion, labels: { 'clerum.io/owner-recipe': 'some-other-recipe' } },
+          data: { token: 'eA==' },
+        }
+      })
+      // The StatefulSet is live, rendered while db-creds was accessible.
+      await mockAppsApi.createNamespacedStatefulSet({
+        namespace: recipe.metadata.namespace,
+        body: buildStatefulSet(
+          recipe.spec.workloads[1] as Parameters<typeof buildStatefulSet>[0],
+          recipe,
+          'minimal',
+          new Map([['db-creds', { state: 'accessible', keys: new Set(['token']) }]])
+        ).statefulSet,
+      })
+      mockAppsApi.createNamespacedStatefulSet.mockClear()
+      const bridge = realWatcherBridge(recipe)
+      const deniedCondition = (result: { secretOwnershipConditions?: StatusCondition[] }) =>
+        (result.secretOwnershipConditions ?? []).find(c => c.type === 'EnvSecretOwnershipDenied')
+          ?.status
+      // Every create/delete/patch/replace the reconciler can send, by API and verb.
+      const mutatingCalls = () =>
+        Object.fromEntries(
+          (
+            [
+              ['apps', mockAppsApi],
+              ['batch', mockBatchApi],
+              ['core', mockCoreApi],
+              ['custom', mockCustomApi],
+              ['networking', mockNetworkingApi],
+            ] as Array<[string, Record<string, ReturnType<typeof vi.fn>>]>
+          ).flatMap(([api, mocks]) =>
+            Object.entries(mocks)
+              .filter(([verb]) => /^(create|delete|patch|replace)/.test(verb))
+              .map(([verb, fn]) => [`${api}.${verb}`, fn.mock.calls.length])
+          )
+        )
+
+      await bridge.queue.enqueue(RECIPE, () =>
+        bridge.watcher.handleRecipeEvent('ADDED', bridge.current()!)
+      )
+      await bridge.drain()
+
+      // Pass 1: the terminal teardown and both revocations ran and were recorded.
+      expect(fullReconcile).toHaveBeenCalledTimes(1)
+      expect(teardown).toHaveBeenCalledTimes(1)
+      const first = await fullReconcile.mock.results[0].value
+      expect(deniedCondition(first)).toBe('True')
+      expect(mockCoreApi.deleteCollectionNamespacedPod).toHaveBeenCalledTimes(1)
+      expect(mockAppsApi.patchNamespacedStatefulSet).toHaveBeenCalledTimes(1)
+      expect(
+        mockAppsApi.deleteNamespacedDeployment.mock.calls.some(([arg]) =>
+          String(arg.name).includes('web-search')
+        )
+      ).toBe(true)
+      const records = bridge.current()!.status?.secretOwnershipRevocations
+      expect(records?.['web-search']).toMatch(/^sha256:[0-9a-f]{64}$/)
+      expect(records?.['db']).toMatch(/^sha256:[0-9a-f]{64}$/)
+      expect(bridge.current()!.status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      // Pass 1 deleted the coordinator GFS policy; the API server now answers 404
+      // for it, so the read-first revocation of a later pass sends no delete.
+      expect(
+        mockNetworkingApi.deleteNamespacedNetworkPolicy.mock.calls.some(([arg]) =>
+          arg.name.endsWith('-coordinator-to-gfs')
+        )
+      ).toBe(true)
+      const otherPolicyRead = mockNetworkingApi.readNamespacedNetworkPolicy.getMockImplementation()!
+      mockNetworkingApi.readNamespacedNetworkPolicy.mockImplementation(
+        async (args: { name: string; namespace: string }) => {
+          if (args.name.endsWith('-coordinator-to-gfs')) throw { code: 404 }
+          return otherPolicyRead(args)
+        }
+      )
+      const afterFirstPass = mutatingCalls()
+      const secretReads = mockCoreApi.readNamespacedSecret.mock.calls.length
+
+      // Pass 2: a full pass on the recorded object sends nothing.
+      const second = await reconciler.reconcile(structuredClone(bridge.current()!))
+
+      // Witness: pass 2 classified the Secrets again.
+      expect(mockCoreApi.readNamespacedSecret.mock.calls.length).toBeGreaterThan(secretReads)
+      expect(mutatingCalls()).toEqual(afterFirstPass)
+      expect(second.phase).toBe(first.phase)
+      expect(second.message).toBe(first.message)
+      expect(deniedCondition(second)).toBe('True')
+
+      // The object the revocation record patch returned, delivered as the watch
+      // delivers it (status-only MODIFIED): no pass runs.
+      const watchObjects = await Promise.all(
+        mockCustomApi.patchNamespacedCustomObjectStatus.mock.results.map(
+          r => r.value as Promise<WorkflowRecipeCRD>
+        )
+      )
+      const revocationObject = watchObjects.find(
+        o => o.status?.secretOwnershipRevocations?.['db'] !== undefined
+      )
+      expect(revocationObject?.status?.terminalRunTeardown?.completedAt).toEqual(expect.any(String))
+      await bridge.queue.enqueue(RECIPE, () =>
+        bridge.watcher.handleRecipeEvent('MODIFIED', revocationObject!)
+      )
+      await bridge.drain()
+
+      expect(fullReconcile).toHaveBeenCalledTimes(2)
+      expect(mutatingCalls()).toEqual(afterFirstPass)
+      expect(bridge.queueFailures).not.toHaveBeenCalled()
+      bridge.watcher.clearTransientRetry(RECIPE)
+    })
+
+    it.each([
+      'recreated',
+      'deleted',
+      'deleting',
+      'marker-cleared',
+      'namespace-changed',
+      'name-changed',
+    ] as const)(
+      'R5-L3: a queued legacy retry drops a %s recipe after its fresh API read',
+      async change => {
+        vi.useFakeTimers()
+        const inner = installRealInner()
+        vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue()
+        const teardown = vi.spyOn(inner, 'teardownComputePodsForTerminalRun')
+        const fullReconcile = vi.spyOn(reconciler, 'reconcile')
+        legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+        const bridge = realWatcherBridge(terminalRetryRecipe())
+        await bridge.queue.enqueue(RECIPE, () =>
+          bridge.watcher.handleRecipeEvent('ADDED', bridge.current()!)
+        )
+        expect(legacyDeletes()).toBe(1)
+        expect(vi.getTimerCount()).toBe(1)
+        let release!: () => void
+        const blocker = bridge.queue.enqueue(
+          RECIPE,
+          () =>
+            new Promise<void>(resolve => {
+              release = resolve
+            })
+        )
+        await Promise.resolve()
+        await vi.advanceTimersByTimeAsync(60_000)
+        const next = structuredClone(bridge.current()!)
+        if (change === 'deleted') bridge.replace(undefined)
+        else {
+          if (change === 'recreated') next.metadata.uid = 'uid-new'
+          if (change === 'deleting') next.metadata.deletionTimestamp = new Date().toISOString()
+          if (change === 'marker-cleared') next.status!.conditions = []
+          if (change === 'namespace-changed') next.metadata.namespace = 'other-namespace'
+          if (change === 'name-changed') next.metadata.name = 'other-recipe'
+          bridge.replace(next)
+        }
+        // Leave the watcher's cache stale: the API read after the queue wait is authoritative.
+        release()
+        await blocker
+        await bridge.drain()
+        expect(legacyDeletes()).toBe(1)
+        expect(fullReconcile).toHaveBeenCalledTimes(1)
+        expect(teardown).toHaveBeenCalledTimes(1)
+        expect(bridge.queueFailures).not.toHaveBeenCalled()
+        expect(vi.getTimerCount()).toBe(0)
+        bridge.watcher.clearTransientRetry(RECIPE)
+      }
+    )
+
+    it.each(['recreated', 'deleting', 'marker-cleared'] as const)(
+      'R5-L3: the post-DELETE read refuses to publish on a %s recipe',
+      async change => {
+        const inner = installRealInner()
+        vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue()
+        const fullReconcile = vi.spyOn(reconciler, 'reconcile')
+        legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+        const bridge = realWatcherBridge(terminalRetryRecipe())
+        await bridge.queue.enqueue(RECIPE, () =>
+          bridge.watcher.handleRecipeEvent('ADDED', bridge.current()!)
+        )
+        expect(legacyDeletes()).toBe(1)
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+        mockNetworkingApi.deleteNamespacedNetworkPolicy.mockImplementation(async ({ name }) => {
+          if (name === LEGACY) {
+            const next = structuredClone(bridge.current()!)
+            if (change === 'recreated') next.metadata.uid = 'uid-new'
+            if (change === 'deleting') next.metadata.deletionTimestamp = new Date().toISOString()
+            if (change === 'marker-cleared') next.status!.conditions = []
+            bridge.replace(next)
+          }
+          return {}
+        })
+        await vi.advanceTimersByTimeAsync(60_000)
+        await bridge.drain()
+        expect(legacyDeletes()).toBe(2)
+        expect(fullReconcile).toHaveBeenCalledTimes(1)
+        expect(mockCustomApi.patchNamespacedCustomObjectStatus).not.toHaveBeenCalled()
+        expect(vi.getTimerCount()).toBe(0)
+        expect(bridge.queueFailures).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each(['recreated', 'newer-policy-facts'] as const)(
+      'R5-L3: a status conflict caused by %s retries only the fenced conditions patch',
+      async change => {
+        const inner = installRealInner()
+        vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue()
+        const fullReconcile = vi.spyOn(reconciler, 'reconcile')
+        legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+        const bridge = realWatcherBridge(terminalRetryRecipe())
+        await bridge.queue.enqueue(RECIPE, () =>
+          bridge.watcher.handleRecipeEvent('ADDED', bridge.current()!)
+        )
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+        const newerFacts = networkPolicyMarkerConditions(
+          {
+            kind: 'reconcile',
+            summary: { conflicts: [], retryPending: true, prune: 'pending', legacy: 'pending' },
+          },
+          [],
+          new Date().toISOString()
+        )
+        mockCustomApi.patchNamespacedCustomObjectStatus.mockImplementationOnce(async ({ body }) => {
+          // resourceVersion 2 is the terminal teardown record of the ADDED pass (#1349).
+          expect(body.metadata).toEqual({ uid: 'uid-lg', resourceVersion: '2' })
+          const next = structuredClone(bridge.current()!)
+          next.metadata.resourceVersion = '3'
+          if (change === 'recreated') next.metadata.uid = 'uid-new'
+          else next.status!.conditions = newerFacts
+          bridge.replace(next)
+          throw { code: 409 }
+        })
+        legacyDeleteAnswers({ code: 404, message: 'not found' })
+        await vi.advanceTimersByTimeAsync(60_000)
+        await bridge.drain()
+        expect(legacyDeletes()).toBe(2)
+        expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(4_999)
+        await bridge.drain()
+        expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1)
+        await bridge.drain()
+        expect(legacyDeletes()).toBe(2)
+        expect(fullReconcile).toHaveBeenCalledTimes(1)
+        if (change === 'recreated') {
+          expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(1)
+          expect(bridge.current()!.metadata.uid).toBe('uid-new')
+        } else {
+          expect(mockCustomApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledTimes(2)
+          expect(
+            mockCustomApi.patchNamespacedCustomObjectStatus.mock.calls[1][0].body.metadata
+          ).toEqual({ uid: 'uid-lg', resourceVersion: '3' })
+          expect(ofType(bridge.current()!.status?.conditions, LEGACY_TYPE)).toEqual([])
+          expect(ofType(bridge.current()!.status?.conditions, MARKER_TYPE)).toEqual(
+            ofType(newerFacts, MARKER_TYPE)
+          )
+          expect(bridge.current()!.status?.workflowExecution).toEqual({ phase: 'completed' })
+        }
+        expect(vi.getTimerCount()).toBe(0)
+        expect(bridge.queueFailures).not.toHaveBeenCalled()
+      }
+    )
+
+    it('R5-L3: clearing the retry while its callback waits in the real queue cancels its API work', async () => {
+      const inner = installRealInner()
+      vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue()
+      legacyDeleteAnswers({ code: 403, message: 'forbidden' })
+      const bridge = realWatcherBridge(terminalRetryRecipe())
+      await bridge.queue.enqueue(RECIPE, () =>
+        bridge.watcher.handleRecipeEvent('ADDED', bridge.current()!)
+      )
+      let release!: () => void
+      const blocker = bridge.queue.enqueue(
+        RECIPE,
+        () =>
+          new Promise<void>(resolve => {
+            release = resolve
+          })
+      )
+      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(60_000)
+      bridge.watcher.clearTransientRetry(RECIPE)
+      mockCustomApi.getNamespacedCustomObject.mockClear()
+      release()
+      await blocker
+      await bridge.drain()
+      expect(mockCustomApi.getNamespacedCustomObject).not.toHaveBeenCalled()
+      expect(legacyDeletes()).toBe(1)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(bridge.queueFailures).not.toHaveBeenCalled()
+    })
+  })
+
+  // A reconcile() prune whose DELETE did not land publishes
+  // WorkflowNetworkPoliciesConverged=False/PrunePending. That fact is not a
+  // pending retry: the mid-run retry prunes nothing, so the short-circuits
+  // must not reapply for it, and the terminal branch must keep it, because
+  // the terminal teardown removes pods, not run-lane policies. The finalizer
+  // sweep by recipe label is what removes the leftover.
+  describe('run-lane NetworkPolicy prune-pending across a run-scoped run', () => {
+    const RECIPE = 'pp-recipe'
+    const RUN_ID = 'run-pp'
+    const GFS = `${RECIPE}-coordinator-to-gfs`
+    const LEFTOVER = `${RECIPE}-mcp-host-to-grok-proxy`
+    const WRC_LABELS = { 'clerum.io/recipe': RECIPE, 'clerum.io/managed-by': 'wrc' }
+    const MARKER_TYPE = 'WorkflowNetworkPoliciesConverged'
+
+    function runScopedRecipe(status: Record<string, unknown>): WorkflowRecipeCRD {
+      return makeRecipe({
+        metadata: {
+          name: RECIPE,
+          namespace: 'sandbox-recipes',
+          uid: 'uid-pp',
+          labels: { 'clerum.io/workflow-run-id': RUN_ID },
+        },
+        spec: {
+          agent: { provider: 'openai', model: 'gpt-4o' },
+          steps: [{ id: 'research', instruction: 'run' }],
+        },
+        status: status as WorkflowRecipeCRD['status'],
+      })
+    }
+
+    function markers(conditions: StatusCondition[] | undefined): StatusCondition[] {
+      return (conditions ?? []).filter(c => c.type === MARKER_TYPE)
+    }
+
+    function deletedPolicyNames(): string[] {
+      return mockNetworkingApi.deleteNamespacedNetworkPolicy.mock.calls.map(
+        ([arg]) => (arg as { name: string }).name
+      )
+    }
+
+    // The WRC first-deploy pass with the real inner apply and prune. The
+    // leftover is live under the recipe's labels and its DELETE answers 403.
+    // The inner reconcile() is reduced to the NetworkPolicy step: the real
+    // apply-and-prune, published through the production `reconcile` marker
+    // writer. The inner suite pins that reconcile() publishes exactly that
+    // writer's conditions for its own pass summary (nit-3), so this stub
+    // cannot drift from the translation it stands in for.
+    async function failedPrunePass(inner: WorkflowReconciler) {
+      mockNetworkingApi.listNamespacedNetworkPolicy.mockResolvedValue({
+        items: [{ metadata: { name: LEFTOVER, namespace: 'sandbox-recipes', labels: WRC_LABELS } }],
+      })
+      mockNetworkingApi.deleteNamespacedNetworkPolicy.mockImplementation(
+        async ({ name }: { name: string }) => {
+          if (name === LEFTOVER) throw { code: 403, message: 'forbidden' }
+          return {}
+        }
+      )
+      const apply = (
+        inner as unknown as {
+          applyWorkflowNetworkPolicies: (...args: unknown[]) => Promise<NetworkPolicyPassSummary>
+        }
+      ).applyWorkflowNetworkPolicies.bind(inner)
+      vi.spyOn(inner, 'reconcile').mockImplementation(
+        async (recipeName, recipeUid, _ns, spec, currentStatus) => {
+          const runtime = deriveWorkflowRuntimePlan(spec as never, {
+            recipeName: String(recipeName),
+            runtimeScopeRecipeName: String(recipeName),
+            workflowRunId: RUN_ID,
+          })
+          const projection = ineligibleProjection()
+          const summary = await apply(
+            recipeName,
+            recipeUid,
+            spec,
+            runtime,
+            false,
+            projection,
+            false,
+            {
+              ...projection,
+              requiresGrokProxyEgress: false,
+            }
+          )
+          // No retry flag is owed: the pass has nothing pending but the prune.
+          expect(summary.retryPending).toBe(false)
+          return {
+            phase: 'active',
+            message: 'Workflow running',
+            workflowPhase: 'running',
+            networkPolicyOwnershipConditions: networkPolicyMarkerConditions(
+              { kind: 'reconcile', summary },
+              currentStatus?.conditions,
+              new Date().toISOString()
+            ),
+          }
+        }
+      )
+
+      const result = await reconciler.reconcile(runScopedRecipe({ phase: 'pending' }))
+      // Liveness witness: the prune reached the leftover's DELETE.
+      expect(deletedPolicyNames()).toContain(LEFTOVER)
+      mockNetworkingApi.deleteNamespacedNetworkPolicy.mockClear()
+      mockNetworkingApi.deleteNamespacedNetworkPolicy.mockImplementation(async () => ({}))
+      return result
+    }
+
+    it('publishes PrunePending from a reconcile() prune that could not delete, with no requeue', async () => {
+      const inner = installRealInner()
+
+      const result = await failedPrunePass(inner)
+
+      expect(markers(result.networkPolicyOwnershipConditions)).toMatchObject([
+        { status: 'False', reason: 'PrunePending' },
+      ])
+      expect(result.requeueAfterMs).toBeUndefined()
+    })
+
+    it('does not reapply from the in-progress short-circuit for a pending prune', async () => {
+      const inner = installRealInner()
+      const published = (await failedPrunePass(inner)).networkPolicyOwnershipConditions
+      const ensureCredentials = vi
+        .spyOn(inner, 'ensureMcpHostRuntimeCredentials')
+        .mockResolvedValue(undefined)
+      vi.spyOn(inner, 'refreshRuntimeHttpEgressNetworkPolicies').mockResolvedValue({
+        conflicts: [],
+        retryPending: false,
+      })
+      const retry = vi.spyOn(inner, 'retryRunLaneNetworkPolicies')
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+      const recipe = runScopedRecipe({
+        phase: 'deploying',
+        message: 'Workflow running',
+        workflowExecution: { phase: 'running' },
+        conditions: published,
+      })
+
+      const result = await reconciler.reconcile(recipe)
+
+      // Witness: the in-progress short-circuit ran.
+      expect(ensureCredentials).toHaveBeenCalled()
+      expect(result.message).toBe('Workflow running')
+      expect(retry).not.toHaveBeenCalled()
+      expect(result.requeueAfterMs).toBeUndefined()
+      expect(markers(recipe.status?.conditions)).toMatchObject([
+        { status: 'False', reason: 'PrunePending' },
+      ])
+    })
+
+    it('keeps the PrunePending marker through the terminal teardown, which deletes no run-lane policy', async () => {
+      const inner = installRealInner()
+      const published = (await failedPrunePass(inner)).networkPolicyOwnershipConditions
+      vi.spyOn(inner, 'ensureMcpHostRuntimeCredentials').mockResolvedValue(undefined)
+      vi.spyOn(inner, 'refreshRuntimeHttpEgressNetworkPolicies').mockResolvedValue({
+        conflicts: [],
+        retryPending: false,
+      })
+      // The real teardown runs: the "no run-lane DELETE" assertion below is
+      // only meaningful if the code that could send one executes.
+      const teardown = vi.spyOn(inner, 'teardownComputePodsForTerminalRun')
+      const retry = vi.spyOn(inner, 'retryRunLaneNetworkPolicies')
+      mockCustomApi.patchNamespacedCustomObjectStatus.mockClear()
+      const recipe = runScopedRecipe({
+        phase: 'active',
+        message: 'Workflow completed',
+        workflowExecution: { phase: 'completed' },
+        conditions: published,
+      })
+
+      // The shared core mock has no single-Pod DELETE; the teardown deletes
+      // the run's compute pods one by one.
+      const coreApi = mockCoreApi as unknown as Record<string, unknown>
+      const deletePod = vi.fn().mockResolvedValue({})
+      coreApi.deleteNamespacedPod = deletePod
+      try {
+        await reconciler.reconcile(recipe)
+      } finally {
+        delete coreApi.deleteNamespacedPod
+      }
+
+      // Witnesses: the terminal branch ran the real teardown, which deleted
+      // the run's coordinator pod.
+      expect(teardown).toHaveBeenCalledWith(RECIPE)
+      expect(deletePod).toHaveBeenCalledWith({
+        name: `${RECIPE}-coordinator`,
+        namespace: 'sandbox-recipes',
+      })
+      expect(retry).not.toHaveBeenCalled()
+      expect(deletedPolicyNames().filter(name => name !== GFS)).toEqual([])
+      expect(markers(recipe.status?.conditions)).toMatchObject([
+        { status: 'False', reason: 'PrunePending' },
+      ])
+    })
+
+    it('removes the leftover from the finalizer sweep', async () => {
+      const inner = installRealInner()
+      await failedPrunePass(inner)
+      // Only the finalizer's own calls are asserted below.
+      mockNetworkingApi.listNamespacedNetworkPolicy.mockClear()
+      mockNetworkingApi.deleteNamespacedNetworkPolicy.mockClear()
+      mockNetworkingApi.listNamespacedNetworkPolicy.mockResolvedValue({
+        items: [{ metadata: { name: LEFTOVER, namespace: 'sandbox-recipes', labels: WRC_LABELS } }],
+      })
+
+      // The shared core mock has no single-Pod DELETE; the finalizer deletes
+      // the run's pods one by one before it answers.
+      const coreApi = mockCoreApi as unknown as Record<string, unknown>
+      const deletePod = vi.fn().mockResolvedValue({})
+      coreApi.deleteNamespacedPod = deletePod
+      try {
+        await reconciler.reconcileDelete(
+          runScopedRecipe({ phase: 'active', workflowExecution: { phase: 'completed' } })
+        )
+      } finally {
+        delete coreApi.deleteNamespacedPod
+      }
+
+      // Witness: the finalizer ran the workflow cleanup.
+      expect(deletePod).toHaveBeenCalledWith({
+        name: `${RECIPE}-coordinator`,
+        namespace: 'sandbox-recipes',
+      })
+      expect(mockNetworkingApi.listNamespacedNetworkPolicy).toHaveBeenCalledWith({
+        namespace: 'sandbox-recipes',
+        labelSelector: `clerum.io/recipe=${RECIPE},clerum.io/managed-by=wrc`,
+      })
+      expect(mockNetworkingApi.deleteNamespacedNetworkPolicy).toHaveBeenCalledWith({
+        name: LEFTOVER,
+        namespace: 'sandbox-recipes',
+      })
+    })
+  })
+
   // ─── Broker-token issuance failure is non-fatal ─────────────────────────
   //
   // A transient control-api blip during reconcile (e.g. it is mid-restart)
@@ -15385,7 +21237,7 @@ describe('WorkflowRecipeReconciler', () => {
     function recipeWithBackgroundAccess(): WorkflowRecipeCRD {
       return makeRecipe({
         spec: {
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           oauthClients: [
             {
               id: 'gmail',
@@ -15793,7 +21645,7 @@ describe('WorkflowRecipeReconciler', () => {
         spec: {
           agent: { provider: 'zai', model: 'glm-4.7' },
           steps: [{ id: 'research', instruction: 'search' }],
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         },
         status: {
           phase: 'failed',
@@ -15831,7 +21683,7 @@ describe('WorkflowRecipeReconciler', () => {
             {
               id: 'app',
               type: 'deployment',
-              image: 'nginx:1.30.1-alpine',
+              image: 'nginx:1.30.7-alpine',
               port: 8080,
               egressBindings: [{ dns: 'api.example.com', port: 443 }],
             },
@@ -15962,7 +21814,7 @@ describe('WorkflowRecipeReconciler', () => {
         },
         spec: {
           steps: [{ id: 'step-1', run: snippetRun() }],
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: {
             clientNotifications: { allowedEventTypes: ['workflow.completed'] },
             allowedCallers: ['app'],
@@ -16069,7 +21921,7 @@ describe('WorkflowRecipeReconciler', () => {
         },
         spec: {
           steps: [{ id: 'step-1', run: snippetRun() }],
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
         },
         status: {
@@ -16125,7 +21977,7 @@ describe('WorkflowRecipeReconciler', () => {
       const awaitingTrigger = makeRecipe({
         spec: {
           steps: [{ id: 'step-1', instruction: 'run' }],
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         },
         status: { phase: 'active', message: CN_MESSAGE },
       })
@@ -16142,7 +21994,7 @@ describe('WorkflowRecipeReconciler', () => {
         },
         spec: {
           steps: [{ id: 'step-1', run: snippetRun() }],
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
         },
         status: { phase: 'active', message: CN_MESSAGE },
       })
@@ -16182,7 +22034,12 @@ describe('WorkflowRecipeReconciler', () => {
           policyReady: true,
           verifiedAt: '2026-08-04T00:00:00.000Z',
         },
-        networkPolicies: { conflicts: [], retryPending: false },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
       ;(
         reconciler as unknown as { config: { pluginWorkloadSdkEnabled: boolean } }
@@ -16200,7 +22057,7 @@ describe('WorkflowRecipeReconciler', () => {
           spec: {
             agent: { provider: 'zai', model: 'glm-4.7' },
             workloads: [
-              { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
             ],
             pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
           },
@@ -16227,7 +22084,12 @@ describe('WorkflowRecipeReconciler', () => {
           policyReady: true,
           verifiedAt: new Date().toISOString(),
         },
-        networkPolicies: { conflicts: [], retryPending: false },
+        networkPolicies: {
+          conflicts: [],
+          retryPending: false,
+          prune: 'converged',
+          legacy: 'removed',
+        },
       })
       ;(
         reconciler as unknown as { config: { pluginWorkloadSdkEnabled: boolean } }
@@ -16245,7 +22107,7 @@ describe('WorkflowRecipeReconciler', () => {
           spec: {
             agent: { provider: 'zai', model: 'glm-4.7' },
             workloads: [
-              { id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 },
+              { id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 },
             ],
             pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
           },
@@ -16275,7 +22137,7 @@ describe('WorkflowRecipeReconciler', () => {
       // recomputes instead of reusing, the marker never reaches the patch body.
       const recipe = makeRecipe({
         spec: {
-          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.1-alpine', port: 8080 }],
+          workloads: [{ id: 'app', type: 'deployment', image: 'nginx:1.30.7-alpine', port: 8080 }],
           pluginWorkloadSdk: { promptBridge: {}, allowedCallers: ['app'] },
         },
         status: { phase: 'active' },

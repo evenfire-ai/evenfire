@@ -17,7 +17,34 @@ import {
   workflowRecipeFromWatchObject,
 } from './k8sClient'
 import { captureLogger } from './reconciler/__tests__/captureLogger'
+import { buildOAuthBrokerTokenSecret } from './reconciler/resourceBuilder'
+import type { SecretEventType, SecretLike } from './reconciler/secretWatcher'
 import type { WorkflowRecipeCRD } from './types'
+
+// startSecretWatch builds one SecretWatcher per namespace and hands it to a
+// K8sSecretWatchLoop. Capturing that hand-off lets a test drive the REAL
+// watcher instances the client constructed, so the callback wiring is covered
+// end to end instead of being replaced by a hand-injected callback.
+const secretLoops = vi.hoisted(
+  () =>
+    [] as Array<{
+      namespace: string
+      handler: { handleEvent: (type: SecretEventType, secret: SecretLike) => void }
+    }>
+)
+vi.mock('./k8sSecretWatchLoop', () => ({
+  K8sSecretWatchLoop: class {
+    constructor(
+      _kc: unknown,
+      namespace: string,
+      handler: { handleEvent: (type: SecretEventType, secret: SecretLike) => void }
+    ) {
+      secretLoops.push({ namespace, handler })
+    }
+    async start(): Promise<void> {}
+    stop(): void {}
+  },
+}))
 
 function makeWorkflowRecipe(overrides: Partial<WorkflowRecipeCRD> = {}): WorkflowRecipeCRD {
   return {
@@ -1476,6 +1503,113 @@ describe('workload status refresh loop helpers', () => {
     })
   })
 
+  // Issue #1349 — a recorded terminal run child whose terminal pass left no
+  // workload deployed with a Secret (`noSecretBearingWorkloads`) has nothing for
+  // the ownership backstop to revoke.
+  function terminalRunChildWithSecret(
+    name: string,
+    status: Partial<NonNullable<WorkflowRecipeCRD['status']>>,
+    labels: Record<string, string> = { 'clerum.io/workflow-run-id': `run-${name}` }
+  ): WorkflowRecipeCRD {
+    return makeWorkloadRecipe({
+      metadata: { name, namespace: 'sandbox-recipes', labels },
+      spec: {
+        steps: [{ id: 'run', instruction: 'go' }],
+        workloads: [
+          {
+            id: 'api',
+            type: 'deployment',
+            image: 'clerum/api:test',
+            envSecret: { name: 'creds', keys: [{ secretKey: 'k', envVar: 'K' }] },
+          },
+        ],
+      },
+      status: {
+        phase: 'active',
+        workflowExecution: { phase: 'completed' },
+        ...status,
+      } as WorkflowRecipeCRD['status'],
+    })
+  }
+  const completedAt = '2026-11-12T10:00:00.000Z'
+
+  it('T4.3 workflowNeedsOwnershipBackstop skips a recorded terminal run child only when its teardown found no Secret-bearing workload (issue #1349)', () => {
+    const recordWithFact = { terminalRunTeardown: { completedAt, noSecretBearingWorkloads: true } }
+    expect(workflowNeedsOwnershipBackstop(terminalRunChildWithSecret('fact', recordWithFact))).toBe(
+      false
+    )
+    expect(
+      workflowNeedsOwnershipBackstop(
+        terminalRunChildWithSecret('record-only', { terminalRunTeardown: { completedAt } })
+      )
+    ).toBe(true)
+    expect(
+      workflowNeedsOwnershipBackstop(
+        terminalRunChildWithSecret('fact-without-record', {
+          terminalRunTeardown: { noSecretBearingWorkloads: true },
+        } as unknown as Partial<NonNullable<WorkflowRecipeCRD['status']>>)
+      )
+    ).toBe(true)
+    expect(
+      workflowNeedsOwnershipBackstop(
+        terminalRunChildWithSecret('running', {
+          ...recordWithFact,
+          workflowExecution: { phase: 'running' },
+        })
+      )
+    ).toBe(true)
+    expect(
+      workflowNeedsOwnershipBackstop(
+        terminalRunChildWithSecret('latched', {
+          ...recordWithFact,
+          phase: 'failed',
+          message: 'Workflow failed',
+          workflowExecution: {
+            phase: 'failed',
+            message: 'FetchError: request failed, reason: connect ETIMEDOUT 10.96.0.1:443',
+          },
+        })
+      )
+    ).toBe(true)
+    expect(
+      workflowNeedsOwnershipBackstop(terminalRunChildWithSecret('not-a-run', recordWithFact, {}))
+    ).toBe(true)
+  })
+
+  it('T4.4 the steady refresh skips a run child with the no-Secret-bearing fact and still enqueues its sibling (issue #1349)', async () => {
+    const enqueue = vi.fn((_key: string, task: () => Promise<void>) => task())
+    const refreshWorkloadStatusOnly = vi.fn().mockResolvedValue(undefined)
+    const factChild = terminalRunChildWithSecret('fact-child', {
+      terminalRunTeardown: { completedAt, noSecretBearingWorkloads: true },
+    })
+    const sibling = terminalRunChildWithSecret('sibling-child', {
+      terminalRunTeardown: { completedAt },
+    })
+
+    type InternalWatcher = {
+      recipes: Map<string, WorkflowRecipeCRD>
+      eventQueue: { enqueue: typeof enqueue }
+      refreshWorkloadStatusOnly: typeof refreshWorkloadStatusOnly
+      refreshWorkloadStatusesForSteadyRecipes: () => Promise<void>
+      stopped: boolean
+    }
+    const internal = Object.create(WorkflowRecipeWatcher.prototype) as InternalWatcher
+    internal.recipes = new Map([
+      [factChild.metadata.name, factChild],
+      [sibling.metadata.name, sibling],
+    ])
+    internal.eventQueue = { enqueue }
+    internal.refreshWorkloadStatusOnly = refreshWorkloadStatusOnly
+    internal.stopped = false
+
+    await internal.refreshWorkloadStatusesForSteadyRecipes()
+
+    // Witness: the sibling is enqueued for the ownership-only backstop.
+    expect(refreshWorkloadStatusOnly).toHaveBeenCalledWith(sibling, { ownershipOnly: true })
+    expect(enqueue).not.toHaveBeenCalledWith(factChild.metadata.name, expect.any(Function))
+    expect(enqueue).toHaveBeenCalledTimes(1)
+  })
+
   it('triggerSecretDrivenReconcile forces a full reconcile so a Secret re-label reaches the ownership gate (Issue #637)', async () => {
     // A Secret re-label does NOT bump the recipe's generation, so a plain 'MODIFIED'
     // event is status-only and short-circuits before reconcile() (and the ownership
@@ -1526,10 +1660,12 @@ describe('workload status refresh loop helpers', () => {
     type InternalWatcher = {
       recipes: Map<string, WorkflowRecipeCRD>
       reconciler: { reconcile: typeof reconcile }
+      transientRetries: Map<string, { timer: ReturnType<typeof setTimeout>; attempts: number }>
       handleRecipeEvent: (type: string, recipe: WorkflowRecipeCRD) => Promise<void>
     }
     const internal = Object.create(WorkflowRecipeWatcher.prototype) as InternalWatcher
     internal.recipes = new Map([[cached.metadata.name, cached]])
+    internal.transientRetries = new Map()
     internal.reconciler = { reconcile }
 
     await internal.handleRecipeEvent('MODIFIED', statusOnly)
@@ -1959,6 +2095,43 @@ describe('workflowNeedsTerminalRunTeardown', () => {
       )
     ).toBe(false)
   })
+
+  // Issue #1349 — a recorded teardown is not repeated; a latched child still is.
+  it('does not select a run whose terminal teardown is recorded, unless it is latched', () => {
+    const recorded = (status: Partial<NonNullable<WorkflowRecipeCRD['status']>>) =>
+      makeWorkflowRecipe({
+        metadata: {
+          name: 'recorded',
+          namespace: 'sandbox-recipes',
+          labels: { 'clerum.io/workflow-run-id': 'run-recorded' },
+        },
+        status: {
+          phase: 'active',
+          workflowExecution: { phase: 'completed' },
+          ...status,
+        } as WorkflowRecipeCRD['status'],
+      })
+
+    expect(workflowNeedsTerminalRunTeardown(recorded({}))).toBe(true)
+    expect(
+      workflowNeedsTerminalRunTeardown(
+        recorded({ terminalRunTeardown: { completedAt: '2026-11-12T10:00:00.000Z' } })
+      )
+    ).toBe(false)
+    expect(
+      workflowNeedsTerminalRunTeardown(
+        recorded({
+          phase: 'failed',
+          message: 'Workflow failed',
+          workflowExecution: {
+            phase: 'failed',
+            message: 'FetchError: request failed, reason: connect ETIMEDOUT 10.96.0.1:443',
+          },
+          terminalRunTeardown: { completedAt: '2026-11-12T10:00:00.000Z' },
+        })
+      )
+    ).toBe(true)
+  })
 })
 
 describe('status-only events drive DB sync (terminal + heartbeat)', () => {
@@ -2085,6 +2258,31 @@ describe('status-only events drive DB sync (terminal + heartbeat)', () => {
       expect(reconcile).toHaveBeenCalledWith(completed)
       // Cache is updated.
       expect(internal.recipes.get(completed.metadata.name)).toBe(completed)
+    }
+  )
+
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    'only syncs a %s run-scoped status-only event whose terminal teardown is recorded',
+    async phase => {
+      const cached = makeRunChild({
+        status: { phase: 'active', workflowExecution: { phase } },
+      })
+      const recorded = makeRunChild({
+        metadata: { resourceVersion: 'next' },
+        status: {
+          phase: 'active',
+          workflowExecution: { phase },
+          terminalRunTeardown: { completedAt: '2026-11-12T10:00:00.000Z' },
+        },
+      })
+      const { internal, reconcile, sync } = makeInternal(cached)
+
+      await internal.handleRecipeEvent('MODIFIED', recorded)
+
+      expect(sync).toHaveBeenCalledTimes(1)
+      expect(sync).toHaveBeenCalledWith(recorded)
+      expect(reconcile).not.toHaveBeenCalled()
+      expect(internal.recipes.get(recorded.metadata.name)).toBe(recorded)
     }
   )
 
@@ -2387,7 +2585,7 @@ describe('transient-result requeue (scheduleTransientRetry)', () => {
   // §5 (the regression this PR exists for): a `deploying` PROGRESS requeue uses a
   // FIXED interval and must NOT inherit the transient-ERROR exponential backoff.
   // If it did, repeated deploying sub-phase passes would grow the delay toward
-  // the 60s cap and the 240s mcp-host readiness deadline could STILL be exceeded.
+  // the 60s cap and slow every deploying sub-phase of the run.
   // Here we drive N consecutive fixed-interval requeues and assert each one fires
   // at exactly the base 5s (no growth), in direct contrast to the exponential
   // test above.
@@ -3003,6 +3201,61 @@ describe('external egress periodic refresh (issue #299 §3.2/§5)', () => {
     }
   })
 
+  // Issue #1349 — a recorded terminal run child returns before the accumulator, so
+  // the refresh skips it; an unrecorded or latched one still takes a forced pass.
+  it('refreshExternalEgressForActiveRecipes skips a terminal run child whose teardown is recorded, unless it is latched', async () => {
+    const completedAt = '2026-11-12T10:00:00.000Z'
+    const terminalRunChild = (
+      name: string,
+      status: Partial<NonNullable<WorkflowRecipeCRD['status']>>
+    ): WorkflowRecipeCRD => {
+      const parent = makeWorkloadEgressRecipe(name)
+      return makeWorkflowRecipe({
+        metadata: {
+          name,
+          namespace: 'sandbox-recipes',
+          labels: { 'clerum.io/workflow-run-id': `run-${name}` },
+        },
+        spec: {
+          ...parent.spec,
+          steps: [
+            { id: 'step-1', run: { type: 'snippet', language: 'typescript', code: 'return {}' } },
+          ],
+        },
+        status: {
+          phase: 'active',
+          workflowExecution: { phase: 'completed' },
+          ...status,
+        } as WorkflowRecipeCRD['status'],
+      })
+    }
+    const { internal, enqueue, handleRecipeEvent } = makeInternal([
+      makeWorkloadEgressRecipe('parent'),
+      terminalRunChild('child-recorded', { terminalRunTeardown: { completedAt } }),
+      terminalRunChild('child-unrecorded', {}),
+      terminalRunChild('child-recorded-latched', {
+        phase: 'failed',
+        message: 'Workflow failed',
+        workflowExecution: {
+          phase: 'failed',
+          message: 'FetchError: request failed, reason: connect ETIMEDOUT 10.96.0.1:443',
+        },
+        terminalRunTeardown: { completedAt },
+      }),
+    ])
+
+    await internal.refreshExternalEgressForActiveRecipes()
+
+    // Witness: the external-egress parent still takes a forced pass.
+    expect(handleRecipeEvent).toHaveBeenCalledWith('MODIFIED', internal.recipes.get('parent'), {
+      forceReconcile: true,
+    })
+    expect(enqueue).toHaveBeenCalledWith('child-unrecorded', expect.any(Function))
+    expect(enqueue).toHaveBeenCalledWith('child-recorded-latched', expect.any(Function))
+    expect(enqueue).not.toHaveBeenCalledWith('child-recorded', expect.any(Function))
+    expect(enqueue).toHaveBeenCalledTimes(3)
+  })
+
   it('refreshExternalEgressForActiveRecipes is a no-op while stopped', async () => {
     const { internal, enqueue } = makeInternal([makeUiEgressRecipe('with-ui-egress')])
     internal.stopped = true
@@ -3248,5 +3501,120 @@ describe('WorkflowRecipeWatcher wiring — grant-update listener lifecycle (issu
     expect(listenerStop).toHaveBeenCalledTimes(1)
     // M4: the watcher owns the dedicated pool and must close its connection.
     expect(poolEnd).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('handleOAuthBrokerTokenAdded', () => {
+  type BrokerAddedInternal = {
+    config: { sandboxNamespace: string }
+    reconciler: { invalidateOAuthBrokerSecretLedger: (recipeName: string) => void }
+    recipes: Map<string, WorkflowRecipeCRD>
+    eventQueue: { enqueue: (key: string, task: () => Promise<void>) => unknown }
+    handleOAuthBrokerTokenAdded: (namespace: string, recipeName: string) => void
+  }
+
+  function recipeWith(name: string, backgroundAccess: boolean): WorkflowRecipeCRD {
+    const recipe = makeWorkflowRecipe({ metadata: { name, namespace: 'sandbox-recipes' } })
+    recipe.spec = {
+      ...recipe.spec,
+      oauthClients: backgroundAccess
+        ? [
+            {
+              id: 'gmail',
+              provider: 'google',
+              clientIdRef: { name: 'creds', key: 'client-id' },
+              clientSecretRef: { name: 'creds', key: 'client-secret' },
+              scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+              backgroundAccess: true,
+            },
+          ]
+        : [],
+    } as WorkflowRecipeCRD['spec']
+    return recipe
+  }
+
+  function setup() {
+    const watcher = new WorkflowRecipeWatcher(
+      {
+        makeApiClient: vi.fn(() => ({})),
+      } as unknown as import('@kubernetes/client-node').KubeConfig,
+      null
+    )
+    const internal = watcher as unknown as BrokerAddedInternal
+    const invalidate = vi.fn()
+    const enqueue = vi.fn()
+    internal.reconciler = { invalidateOAuthBrokerSecretLedger: invalidate }
+    internal.eventQueue = { enqueue }
+    internal.recipes = new Map([
+      ['no-bg', recipeWith('no-bg', false)],
+      ['with-bg', recipeWith('with-bg', true)],
+    ])
+    return { internal, invalidate, enqueue }
+  }
+
+  it('re-arms the ledger and re-reconciles a recipe that must not have a broker token', () => {
+    const { internal, invalidate, enqueue } = setup()
+    internal.handleOAuthBrokerTokenAdded(internal.config.sandboxNamespace, 'no-bg')
+    expect(invalidate).toHaveBeenCalledWith('no-bg')
+    expect(enqueue).toHaveBeenCalledTimes(1)
+    expect(enqueue.mock.calls[0]?.[0]).toBe('no-bg')
+  })
+
+  it('only invalidates for an opted-in recipe: a watch reconnect replays ADDED for every token', () => {
+    const { internal, invalidate, enqueue } = setup()
+    internal.handleOAuthBrokerTokenAdded(internal.config.sandboxNamespace, 'with-bg')
+    expect(invalidate).toHaveBeenCalledWith('with-bg')
+    expect(enqueue).not.toHaveBeenCalled()
+  })
+
+  it('re-arms the ledger and enqueues nothing for a recipe not yet cached', () => {
+    // The recipe's own ADDED event is queued already; that its pass then
+    // reaps the re-armed token is pinned in reconciler.test.ts by the B3
+    // ledger test "deletes the Secret again after ADDED invalidation".
+    const { internal, invalidate, enqueue } = setup()
+    internal.handleOAuthBrokerTokenAdded(internal.config.sandboxNamespace, 'not-cached')
+    // Liveness witness: the handler ran and armed the ledger for that recipe.
+    expect(invalidate).toHaveBeenCalledWith('not-cached')
+    expect(enqueue).not.toHaveBeenCalled()
+  })
+
+  it('startSecretWatch wires each namespace watcher to the handler with its own namespace', async () => {
+    const { internal, invalidate, enqueue } = setup()
+    secretLoops.length = 0
+    await (internal as unknown as { startSecretWatch: () => Promise<void> }).startSecretWatch()
+
+    // The Secret WRC itself writes, not a hand-written copy of its labels.
+    const brokerToken = buildOAuthBrokerTokenSecret(
+      'no-bg',
+      'jwt',
+      internal.config.sandboxNamespace
+    )
+
+    // Liveness witness: the sandbox-namespace watcher exists and reaches the handler.
+    const sandbox = secretLoops.find(l => l.namespace === internal.config.sandboxNamespace)
+    expect(sandbox).toBeDefined()
+    sandbox?.handler.handleEvent('ADDED', brokerToken)
+    expect(invalidate).toHaveBeenCalledWith('no-bg')
+    expect(enqueue).toHaveBeenCalledTimes(1)
+
+    // Every other namespace's watcher is bound to ITS namespace, so the handler ignores it.
+    const others = secretLoops.filter(l => l.namespace !== internal.config.sandboxNamespace)
+    expect(others.length).toBeGreaterThan(0)
+    for (const other of others) {
+      other.handler.handleEvent('ADDED', brokerToken)
+    }
+    expect(invalidate).toHaveBeenCalledTimes(1)
+    expect(enqueue).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a same-named Secret outside the sandbox namespace', () => {
+    const { internal, invalidate, enqueue } = setup()
+    // Liveness witness: the same call in the sandbox namespace does act.
+    internal.handleOAuthBrokerTokenAdded(internal.config.sandboxNamespace, 'no-bg')
+    expect(invalidate).toHaveBeenCalledTimes(1)
+    expect(enqueue).toHaveBeenCalledTimes(1)
+    internal.handleOAuthBrokerTokenAdded('mcp-server', 'no-bg')
+    expect(invalidate).toHaveBeenCalledTimes(1)
+    expect(enqueue).toHaveBeenCalledTimes(1)
   })
 })

@@ -58,7 +58,9 @@ describe('RpcProxyClient — invokeHostMessage()', () => {
 
     const client = new RpcProxyClient()
     const payload = { content: 'Hello agent', messageId: 'm1', channelType: 'telegram' as const }
-    await client.invokeHostMessage('rpc-token', 'chatllm', payload)
+    await client.invokeHostMessage('rpc-token', 'chatllm', payload, {
+      idempotencyKey: 'fixture-idempotency-key',
+    })
 
     const [method, url, opts] = mockRequestJson.mock.calls[0] as [
       string,
@@ -69,6 +71,28 @@ describe('RpcProxyClient — invokeHostMessage()', () => {
     expect(url).toContain('chatllm/messages')
     expect(opts.token).toBe('rpc-token')
     expect(opts.body).toEqual(payload)
+  })
+
+  it('sends the Idempotency-Key header equal to the option', async () => {
+    mockRequestJson.mockResolvedValueOnce({ taskId: 'task-1', status: 'pending' })
+
+    const client = new RpcProxyClient()
+    await client.invokeHostMessage(
+      'rpc-token',
+      'chatllm',
+      { content: 'Hello agent' },
+      { async: true, idempotencyKey: 'fixture-idempotency-key' }
+    )
+
+    expect(mockRequestJson).toHaveBeenCalledTimes(1)
+    const [method, url, opts] = mockRequestJson.mock.calls[0] as [
+      string,
+      string,
+      { headers?: Record<string, string> },
+    ]
+    expect(method).toBe('POST')
+    expect(url).toBe('http://localhost:8094/api/v1/rpc/hosts/chatllm/messages?async=true')
+    expect(opts.headers).toEqual({ 'Idempotency-Key': 'fixture-idempotency-key' })
   })
 })
 
@@ -207,6 +231,58 @@ describe('RpcProxyClient — openTaskProgressStream()', () => {
 })
 
 describe('RpcProxyClient — renameSession() (spec 15 Fase B)', () => {
+  it.each([
+    {
+      status: 403,
+      body: JSON.stringify({
+        error: 'Forbidden: user cannot access this host',
+        code: 'host_access_revoked',
+      }),
+      marked: true,
+    },
+    {
+      status: 403,
+      body: JSON.stringify({
+        error: 'Forbidden: user cannot access this host',
+        code: 'host_access_denied',
+      }),
+      marked: false,
+    },
+    {
+      status: 403,
+      body: JSON.stringify({ error: 'Forbidden: user cannot access this host' }),
+      marked: false,
+    },
+    { status: 403, body: JSON.stringify({ error: 'host_access_revoked' }), marked: false },
+    {
+      status: 403,
+      body: JSON.stringify({ error: 'Forbidden: missing rename scope' }),
+      marked: false,
+    },
+    { status: 403, body: 'Forbidden: user cannot access this host', marked: false },
+    {
+      status: 503,
+      body: JSON.stringify({
+        error: 'Forbidden: user cannot access this host',
+        code: 'host_access_revoked',
+      }),
+      marked: false,
+    },
+  ])(
+    'marks Host-wide revocation only for a 403 whose body carries code host_access_revoked ($status, $marked)',
+    async ({ status, body, marked }) => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status })))
+      const client = new RpcProxyClient()
+      const error = await client
+        .renameSession('rpc-token', 'chatllm', 'chatllm', 'chat-1', 'name')
+        .catch((caught: Error) => caught)
+      expect(error).toBeInstanceOf(Error)
+      // Liveness witness: the request reached the HTTP-error path and reported its status.
+      expect((error as Error).message).toContain(String(status))
+      expect((error as Error).message.includes('host_access_revoked')).toBe(marked)
+    }
+  )
+
   it('PATCHes the name route with the title and returns the (re-sanitized) server title', async () => {
     const fetchMock = vi
       .fn()

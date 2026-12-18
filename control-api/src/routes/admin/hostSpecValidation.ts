@@ -6,6 +6,7 @@ import {
   isLlmProviderId,
 } from '@clerum/llm-providers'
 import type { DbClient } from '../../db.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import { rootLogger } from '../../observability/logger.js'
 import { isCodexAssignmentAllowed } from '../../services/codexSubscriptionCatalog.js'
 import {
@@ -36,7 +37,9 @@ import {
 } from './modelAllowlistTolerance.js'
 import { STALE_MODEL_ASSIGNED, type StaleModelWarning } from './staleModelWarning.js'
 
-const logger = rootLogger.child({ module: 'admin-host-spec-validation' })
+/** Exported so tests can watch what Host validation logs. */
+export const hostSpecValidationLogger = rootLogger.child({ module: 'admin-host-spec-validation' })
+const logger = hostSpecValidationLogger
 
 // A Kubernetes Secret/ConfigMap data key: `[-._a-zA-Z0-9]`, max 253 chars.
 // A fallback `credentialSlot` names a key inside the chatllm-api-keys Secret, so
@@ -304,13 +307,32 @@ function validateHostArrayCaps(
   return null
 }
 
+// The approval object and its channel objects are strict: an unknown key is refused.
+const HostApprovalChannelSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    approvers: z.array(z.string()).optional(),
+    allowModeChange: z.boolean().optional(),
+  })
+  .strict()
+
 const HostApprovalSchema = z
   .object({
     defaultPolicy: z.string().optional(),
-    channels: z.any().optional(),
+    modeCeiling: z.enum(['manual', 'auto', 'allow_all']).optional(),
+    shellClassifierModel: z.string().optional(),
+    channels: z
+      .object({
+        telegram: HostApprovalChannelSchema.optional(),
+        email: HostApprovalChannelSchema.optional(),
+        slack: HostApprovalChannelSchema.optional(),
+        teams: HostApprovalChannelSchema.optional(),
+      })
+      .strict()
+      .optional(),
     tools: z.record(z.string(), z.boolean()).optional(),
   })
-  .passthrough()
+  .strict()
   .optional()
 
 export interface HostSpecValidationDeps {
@@ -369,9 +391,11 @@ export interface HostSpecValidationContext {
    * discipline as `tolerations`: the validator only fills the sink on ACCEPT; the
    * caller returns it in the success body only after the write persists — a write
    * rejected by a later gate carries no warning. Independent of `stored`: warnings
-   * apply on both create (all assignments new) and update.
+   * apply on both create (all assignments new) and update. The sink is the
+   * route's whole `warnings` list, so it is typed as every Host write warning;
+   * this validator adds only `StaleModelWarning`s.
    */
-  warnings?: StaleModelWarning[]
+  warnings?: HostWriteWarning[]
 }
 
 // spec.lifecycle follows the facade's contract for optional spec objects,
@@ -381,8 +405,8 @@ export interface HostSpecValidationContext {
 // strips it from the CR — absent means disabled. Control UI must always echo
 // the full spec it read (get -> edit -> update); the round-trip regression in
 // test/routes.resources.test.ts pins that guarantee. When present, lifecycle
-// must be an object carrying a boolean `stateless`; unknown extra keys pass
-// through, matching the HostApprovalSchema idiom above.
+// must be an object carrying a boolean `stateless`; the lifecycle object keeps
+// its own passthrough, so unknown extra keys are accepted.
 //
 // AP-6 (docs/architecture/stateless-invariants.md): the echo alone cannot
 // protect against a STALE echo — a form saved after the CR changed would
@@ -398,10 +422,24 @@ const HostLifecycleSchema = z
   .passthrough()
   .optional()
 
+// Helper sub-agents switch. Strict: an unknown key is a typo that would
+// otherwise be stored and silently ignored. Bounds mirror the CRD schema.
+const HostSubAgentsSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    helperTimeoutSeconds: z.number().int().min(30).max(900).optional(),
+    helperApprovalCards: z.boolean().optional(),
+  })
+  .strict()
+  .optional()
+
 /**
  * Validate a Host spec before it reaches the K8s API.
  *
- * - `spec.approval`: defensive zod shape check (unchanged behavior).
+ * - `spec.approval`: modeCeiling and per-channel allowModeChange, plus the existing policy fields.
+ *   Their shape only: the warnings of a change that caps an active Telegram,
+ *   Slack or Teams channel come from `hostApprovalCappingWarnings`, which the
+ *   routes call after this check.
  * - `spec.lifecycle` (stateless agents): optional object carrying a boolean
  *   `stateless`; absent means disabled (the admin facade full-replaces the CR,
  *   so Control UI must echo the full spec it read).
@@ -460,6 +498,17 @@ export async function validateHostSpec(
       for (const issue of result.error.issues) {
         structuralErrors.push({
           field: ['spec', 'lifecycle', ...issue.path].join('.'),
+          message: issue.message,
+        })
+      }
+    }
+  }
+  if (spec.subAgents !== undefined) {
+    const result = HostSubAgentsSchema.safeParse(spec.subAgents)
+    if (!result.success) {
+      for (const issue of result.error.issues) {
+        structuralErrors.push({
+          field: ['spec', 'subAgents', ...issue.path].join('.'),
           message: issue.message,
         })
       }
@@ -1013,4 +1062,361 @@ async function validateLlmPolicy(
   }
 
   return null
+}
+
+/** A messaging channel whose sessions mcp-host runs at a fixed `allow_all` approval mode. */
+export type FixedModeChannel = 'telegram' | 'slack' | 'teams'
+
+/**
+ * Channel arrays of a CommunicationChannel whose sessions mcp-host runs at a
+ * fixed `allow_all` approval mode: `spec.telegram`, `spec.slack`, `spec.teams`
+ * (charts/clerum-crds/crds/communicationchannel.yaml). Email is not one of them.
+ * Also the order of their warnings.
+ */
+const FIXED_MODE_CHANNEL_KEYS: readonly FixedModeChannel[] = ['telegram', 'slack', 'teams']
+
+/** The name of each channel in a warning message. */
+const FIXED_MODE_CHANNEL_NAMES: Record<FixedModeChannel, string> = {
+  telegram: 'Telegram',
+  slack: 'Slack',
+  teams: 'Teams',
+}
+
+const ACTIVE_FIXED_MODE_CHANNEL_SUFFIX =
+  'while a Telegram, Slack or Teams channel is active for this Host'
+
+export const APPROVAL_CEILING_LOWERED = 'approval_ceiling_lowered' as const
+
+/**
+ * The non-blocking warning of a Host write that lowers `spec.approval.modeCeiling`
+ * while a Telegram, Slack or Teams channel of the Host is active. The write is
+ * accepted: lowering the ceiling is the kill switch. Its sessions in those
+ * channels, which run at allow_all with no approval step, get approval cards
+ * again. Returned in the success body's `warnings` beside `StaleModelWarning`s
+ * and the other capping warnings; a client tells them apart by `code`.
+ */
+export interface ApprovalCeilingLoweredWarning {
+  code: typeof APPROVAL_CEILING_LOWERED
+  field: 'spec.approval.modeCeiling'
+  message: string
+}
+
+export const APPROVAL_POLICY_RESTRICTED = 'approval_policy_restricted' as const
+
+/**
+ * The non-blocking warning of a Host write that makes `spec.approval.defaultPolicy`
+ * more restricting while a Telegram, Slack or Teams channel of the Host is
+ * active. The write is accepted; the Telegram, Slack and Teams sessions of
+ * owners the policy does not allow get approval cards again.
+ */
+export interface ApprovalPolicyRestrictedWarning {
+  code: typeof APPROVAL_POLICY_RESTRICTED
+  field: 'spec.approval.defaultPolicy'
+  message: string
+}
+
+export const APPROVAL_CHANNEL_CAPPED = 'approval_channel_capped' as const
+
+/** The mode switch of a Telegram, Slack or Teams channel. */
+export type ApprovalChannelSwitchField =
+  `spec.approval.channels.${FixedModeChannel}.allowModeChange`
+
+/**
+ * The non-blocking warning of a Host write that newly sets `allowModeChange:
+ * false` for Telegram, Slack or Teams while a Telegram, Slack or Teams channel
+ * of the Host is active. The write is accepted; that channel's sessions of the
+ * Host get approval cards again.
+ */
+export interface ApprovalChannelCappedWarning {
+  code: typeof APPROVAL_CHANNEL_CAPPED
+  field: ApprovalChannelSwitchField
+  message: string
+}
+
+export const APPROVAL_CHANNELS_UNCHECKED = 'approval_channels_unchecked' as const
+
+/**
+ * The non-blocking warning of a Host write with a capping change when
+ * control-api could not list the CommunicationChannels: it cannot tell whether
+ * a Telegram, Slack or Teams channel of the Host is active. The write is
+ * accepted, with one such warning per checked change on that change's field,
+ * so the kill switch keeps working while the list fails; if such a channel is
+ * active, its sessions get approval cards again. It stands in for the change's
+ * active-channel warning, so a write carries the active-channel warnings or the
+ * unchecked ones, never both.
+ */
+export interface ApprovalChannelsUncheckedWarning {
+  code: typeof APPROVAL_CHANNELS_UNCHECKED
+  field: 'spec.approval.modeCeiling' | 'spec.approval.defaultPolicy' | ApprovalChannelSwitchField
+  message: string
+}
+
+/** Every warning `hostApprovalCappingWarnings` answers. */
+export type ApprovalCappingWarning =
+  | ApprovalCeilingLoweredWarning
+  | ApprovalPolicyRestrictedWarning
+  | ApprovalChannelCappedWarning
+  | ApprovalChannelsUncheckedWarning
+
+/** Every warning a Host create or update can answer with, in its `warnings` list. */
+export type HostWriteWarning = StaleModelWarning | ApprovalCappingWarning
+
+const CEILING_LOWERED_WARNING: ApprovalCeilingLoweredWarning = {
+  code: APPROVAL_CEILING_LOWERED,
+  field: 'spec.approval.modeCeiling',
+  message: `spec.approval.modeCeiling is lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+}
+
+const CHANNELS_UNCHECKED_WARNING: ApprovalChannelsUncheckedWarning = {
+  code: APPROVAL_CHANNELS_UNCHECKED,
+  field: 'spec.approval.modeCeiling',
+  message:
+    'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
+}
+
+const POLICY_RESTRICTED_WARNING: ApprovalPolicyRestrictedWarning = {
+  code: APPROVAL_POLICY_RESTRICTED,
+  field: 'spec.approval.defaultPolicy',
+  message: `spec.approval.defaultPolicy limits who runs above Manual ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the Telegram, Slack and Teams sessions of owners it does not allow will get approval cards again`,
+}
+
+const POLICY_UNCHECKED_WARNING: ApprovalChannelsUncheckedWarning = {
+  code: APPROVAL_CHANNELS_UNCHECKED,
+  field: 'spec.approval.defaultPolicy',
+  message:
+    'spec.approval.defaultPolicy limits who runs above Manual, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, the sessions of owners it does not allow will get approval cards again',
+}
+
+function channelSwitchField(channel: FixedModeChannel): ApprovalChannelSwitchField {
+  return `spec.approval.channels.${channel}.allowModeChange`
+}
+
+function channelCappedWarning(channel: FixedModeChannel): ApprovalChannelCappedWarning {
+  const field = channelSwitchField(channel)
+  return {
+    code: APPROVAL_CHANNEL_CAPPED,
+    field,
+    message: `${field} is false ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the ${FIXED_MODE_CHANNEL_NAMES[channel]} sessions of this Host will get approval cards again`,
+  }
+}
+
+function channelUncheckedWarning(channel: FixedModeChannel): ApprovalChannelsUncheckedWarning {
+  const field = channelSwitchField(channel)
+  return {
+    code: APPROVAL_CHANNELS_UNCHECKED,
+    field,
+    message: `${field} is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its ${FIXED_MODE_CHANNEL_NAMES[channel]} sessions will get approval cards again`,
+  }
+}
+
+/**
+ * How long the CommunicationChannel list may run before a capping write
+ * continues with `approval_channels_unchecked`. The list runs before the model
+ * lock, so this bound does not hold that lock or a carrier connection.
+ */
+export const HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS = 10_000
+
+/** The one gateway read `hasActiveFixedModeChannel` needs. */
+export interface CommunicationChannelLister {
+  listResource(
+    plural: 'communicationchannels',
+    namespace: string,
+    signal?: AbortSignal
+  ): Promise<unknown[]>
+}
+
+/**
+ * True when a CommunicationChannel in `namespace` belongs to `hostName`
+ * (`spec.hostRef` is the Host's metadata.name, as in hostOverviewService) and
+ * has a non-empty `spec.telegram`, `spec.slack` or `spec.teams` array. Empty
+ * arrays and Email entries do not count.
+ *
+ * The namespace is required and explicit: `listResource(plural, '*')` skips a
+ * namespace whose list fails, while a named namespace lets the error reach the
+ * caller. `hostApprovalCappingWarnings` then accepts the write with
+ * `ApprovalChannelsUncheckedWarning` for each checked change, instead of
+ * reading a failed list as no active channel. `signal` aborts that list; the
+ * Host routes pass a timeout, and a timeout is the same failed list.
+ */
+export async function hasActiveFixedModeChannel(
+  gateway: CommunicationChannelLister,
+  namespace: string,
+  hostName: string,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const items = await gateway.listResource('communicationchannels', namespace, signal)
+  return items.some(item => {
+    if (!isPlainObject(item) || !isPlainObject(item.spec)) return false
+    const spec = item.spec
+    if (spec.hostRef !== hostName) return false
+    return FIXED_MODE_CHANNEL_KEYS.some(key => {
+      const entries = spec[key]
+      return Array.isArray(entries) && entries.length > 0
+    })
+  })
+}
+
+export interface HostApprovalCappingInput {
+  /**
+   * The spec the write proposes. The Host routes read the channel list from
+   * it before `validateHostSpec`, and they return these warnings only after
+   * that validation has accepted the spec and the write has persisted.
+   */
+  incoming: Record<string, unknown>
+  /** The stored spec on update; `undefined` on create (the unset baseline). */
+  stored: Record<string, unknown> | undefined
+  /** The Host's metadata.name, handed to the lookup. */
+  hostName: string
+  /**
+   * Called once, and only when the write makes a checked change. A throw is
+   * logged, and each checked change answers its unchecked-channels warning.
+   */
+  hasActiveFixedModeChannel: (hostName: string) => Promise<boolean>
+}
+
+/** `spec.approval` when it is a plain object; any other value reads as unset. */
+function approvalBlock(
+  spec: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  const approval = spec?.approval
+  return isPlainObject(approval) ? approval : undefined
+}
+
+/**
+ * Ceiling rank as mcp-host reads it for Telegram, Slack and Teams sessions, the
+ * sessions the lowered-ceiling warning is about: unset is `allow_all`, and a
+ * present value that is not a mode (`null` included) is `manual`. mcp-host
+ * reads an unset ceiling as `manual` for every other session.
+ */
+function ceilingRank(approval: Record<string, unknown> | undefined): number {
+  const ceiling = approval?.modeCeiling === undefined ? 'allow_all' : approval.modeCeiling
+  switch (ceiling) {
+    case 'allow_all':
+      return 2
+    case 'auto':
+      return 1
+    default:
+      return 0
+  }
+}
+
+/**
+ * How far `defaultPolicy` restricts messaging-channel owners, as mcp-host reads
+ * it (`readApproverPolicy`): unset (absent, null, empty) and `channel_users` add
+ * no check (0), `designated_approvers` allows only listed approvers (1), and
+ * `cli_only` or any other value refuses every owner (2).
+ */
+function approverPolicyRank(approval: Record<string, unknown> | undefined): number {
+  const policy = approval?.defaultPolicy
+  if (policy === undefined || policy === null || policy === '' || policy === 'channel_users') {
+    return 0
+  }
+  return policy === 'designated_approvers' ? 1 : 2
+}
+
+/**
+ * Whether the channel's mode switch is already off in this approval block:
+ * `allowModeChange: false`, or a present `channels` or channel entry that is not
+ * a plain object (mcp-host caps that channel at manual).
+ */
+function channelSwitchOff(
+  approval: Record<string, unknown> | undefined,
+  channel: FixedModeChannel
+): boolean {
+  const channels = approval?.channels
+  if (channels === undefined) return false
+  if (!isPlainObject(channels)) return true
+  const entry = channels[channel]
+  if (entry === undefined) return false
+  if (!isPlainObject(entry)) return true
+  return entry.allowModeChange === false
+}
+
+/**
+ * The warnings of a Host write that would cap the Telegram, Slack or Teams
+ * sessions of a Host while one of those channels is active. mcp-host runs those
+ * sessions at `allow_all`, and each checked change caps them:
+ *
+ * - a lower `spec.approval.modeCeiling`: `ApprovalCeilingLoweredWarning`;
+ * - a more restricting `defaultPolicy`: `ApprovalPolicyRestrictedWarning`;
+ * - `allowModeChange: false` newly set for Telegram, Slack or Teams:
+ *   `ApprovalChannelCappedWarning`.
+ *
+ * The write is accepted in every case, with one warning per checked change, in
+ * the order ceiling, policy, then Telegram, Slack, Teams. The routes return them
+ * in the success body only after the write persists.
+ *
+ * Only a change for the worse against `stored` is checked, so a Host that
+ * already stores such a value re-saves unchanged, with no warning. With no
+ * checked change the channel list is not read; otherwise it is read once.
+ *
+ * A failed channel list does not stop the write: the failure is logged, and
+ * each checked change answers `ApprovalChannelsUncheckedWarning` on its own
+ * field instead. A write carries the active-channel warnings or the unchecked
+ * ones, never both.
+ */
+/**
+ * Whether `hostApprovalCappingWarnings` will read the channel list for this
+ * pair. The Host update route uses it to run that list before the model lock,
+ * then compares again under the lock against the fresh spec.
+ */
+export function hostApprovalCappingNeedsLookup(
+  incoming: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined
+): boolean {
+  const incomingBlock = approvalBlock(incoming)
+  const storedBlock = approvalBlock(stored)
+  if (ceilingRank(incomingBlock) < ceilingRank(storedBlock)) return true
+  if (approverPolicyRank(incomingBlock) > approverPolicyRank(storedBlock)) return true
+  return FIXED_MODE_CHANNEL_KEYS.some(
+    channel => channelSwitchOff(incomingBlock, channel) && !channelSwitchOff(storedBlock, channel)
+  )
+}
+
+export async function hostApprovalCappingWarnings(
+  input: HostApprovalCappingInput
+): Promise<ApprovalCappingWarning[]> {
+  const incoming = approvalBlock(input.incoming)
+  const stored = approvalBlock(input.stored)
+  // Each checked change, in warning order: its warning while a channel is
+  // active, and the one that stands in for it when the list fails.
+  const changes: Array<{
+    active: ApprovalCappingWarning
+    unchecked: ApprovalChannelsUncheckedWarning
+  }> = []
+  if (ceilingRank(incoming) < ceilingRank(stored)) {
+    changes.push({ active: CEILING_LOWERED_WARNING, unchecked: CHANNELS_UNCHECKED_WARNING })
+  }
+  if (approverPolicyRank(incoming) > approverPolicyRank(stored)) {
+    changes.push({ active: POLICY_RESTRICTED_WARNING, unchecked: POLICY_UNCHECKED_WARNING })
+  }
+  for (const channel of FIXED_MODE_CHANNEL_KEYS) {
+    if (channelSwitchOff(incoming, channel) && !channelSwitchOff(stored, channel)) {
+      changes.push({
+        active: channelCappedWarning(channel),
+        unchecked: channelUncheckedWarning(channel),
+      })
+    }
+  }
+  if (changes.length === 0) return []
+
+  let active: boolean
+  try {
+    active = await input.hasActiveFixedModeChannel(input.hostName)
+  } catch (err) {
+    // Only the warnings depend on this read, and every capping change is
+    // accepted, the lower ceiling of the kill switch included (owner decision
+    // M2 on #1828): accept the write, log the failure, and tell the caller the
+    // channels were not checked.
+    logger.warn(
+      {
+        event: 'host_approval_channel_lookup_failed',
+        hostName: input.hostName,
+        err: safeErrorLogMessage(err),
+      },
+      'CommunicationChannel lookup failed; accepting the write with an unchecked-channels warning for each capping change'
+    )
+    return changes.map(change => ({ ...change.unchecked }))
+  }
+  return active ? changes.map(change => ({ ...change.active })) : []
 }

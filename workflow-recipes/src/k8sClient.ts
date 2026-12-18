@@ -42,12 +42,15 @@ import {
 } from './reconciler/resourceBuilder'
 import { SecretReverseIndex } from './reconciler/secretReverseIndex'
 import { SecretWatcher } from './reconciler/secretWatcher'
+import { createWorkflowRunAuthorityCheckpointer } from './reconciler/workflowActionCheckpointClient'
 import {
   type ReconcileResult,
   TRANSIENT_REQUEUE_BASE_MS,
   TRANSPORT_NETWORK_CONDITION_TYPE,
   WorkflowRecipeReconciler,
   hasPendingTransportNetworkReadiness,
+  hasTerminalRunTeardownRecord,
+  isWorkflowLatchedByTransientError,
 } from './reconciler/workflowRecipeReconciler'
 import {
   type StatusCondition,
@@ -436,7 +439,8 @@ export function workflowNeedsRuntimeCredentialRefresh(recipe: WorkflowRecipeCRD)
   return (
     workflowPhase === 'initializing' ||
     workflowPhase === 'running' ||
-    workflowPhase === 'recovering'
+    workflowPhase === 'recovering' ||
+    workflowPhase === 'authorization_paused'
   )
 }
 
@@ -478,10 +482,30 @@ export function workflowNeedsInfrastructureReconcile(recipe: WorkflowRecipeCRD):
 }
 
 export function workflowNeedsTerminalRunTeardown(recipe: WorkflowRecipeCRD): boolean {
-  const isWorkflow = (recipe.spec.steps ?? []).length > 0
-  if (!isWorkflow || recipe.metadata.deletionTimestamp) return false
-  if (!recipe.metadata.labels?.['clerum.io/workflow-run-id']?.trim()) return false
+  if (!isTerminalRunChild(recipe)) return false
+  // Issue #1349 — once the terminal teardown is recorded, a status-only event
+  // (including the record's own patch) only needs the DB sync. A latched child
+  // falls through to the deploy path, as at the base, and is still forced.
+  return !hasTerminalRunTeardownRecord(recipe) || isWorkflowLatchedByTransientError(recipe)
+}
 
+/**
+ * Issue #1349 — a terminal run child whose teardown is recorded and that is not
+ * latched. Its passes return from the terminal block before the deploy path, so a
+ * forced pass on a timer only repeats what the recorded pass already did.
+ */
+function isRecordedTerminalRunChild(recipe: WorkflowRecipeCRD): boolean {
+  return (
+    isTerminalRunChild(recipe) &&
+    hasTerminalRunTeardownRecord(recipe) &&
+    !isWorkflowLatchedByTransientError(recipe)
+  )
+}
+
+/** A run-scoped workflow child whose execution phase is terminal and that is not being deleted. */
+function isTerminalRunChild(recipe: WorkflowRecipeCRD): boolean {
+  if ((recipe.spec.steps ?? []).length === 0 || recipe.metadata.deletionTimestamp) return false
+  if (!recipe.metadata.labels?.['clerum.io/workflow-run-id']?.trim()) return false
   const workflowPhase = recipe.status?.workflowExecution?.phase
   return (
     workflowPhase === 'completed' || workflowPhase === 'failed' || workflowPhase === 'cancelled'
@@ -524,12 +548,21 @@ export function recipeReferencesNamedSecrets(recipe: WorkflowRecipeCRD): boolean
  * workflow was revoked solely by the event-driven SecretWatcher, with no
  * deterministic timer fallback if a watch event was delayed or coalesced. This gate
  * lets such workflow recipes through to an OWNERSHIP-ONLY re-reconcile (no workload
- * status patch), reusing the already-hardened steady-state revocation path
- * (`revokeOrRequeueSteadyWorkflow`).
+ * status patch). Every steady short-circuit of that reconcile runs the steady
+ * ownership enforcer (`enforceActiveWorkflowSecretOwnership`).
  */
 export function workflowNeedsOwnershipBackstop(recipe: WorkflowRecipeCRD): boolean {
   if (recipe.metadata.deletionTimestamp) return false
   if ((recipe.spec.steps ?? []).length === 0) return false
+  // Issue #1349 — a recorded terminal run child whose terminal pass found no
+  // workload left deployed with a Secret has nothing for the backstop to revoke.
+  // Secret changes still reach it through the SecretWatcher.
+  if (
+    isRecordedTerminalRunChild(recipe) &&
+    recipe.status?.terminalRunTeardown?.noSecretBearingWorkloads === true
+  ) {
+    return false
+  }
   return recipeReferencesNamedSecrets(recipe)
 }
 
@@ -701,7 +734,11 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
   // result or DELETE.
   private transientRetries = new Map<
     string,
-    { timer: ReturnType<typeof setTimeout>; attempts: number }
+    {
+      timer: ReturnType<typeof setTimeout>
+      attempts: number
+      recipeUid?: string
+    }
   >()
   private static readonly TRANSIENT_RETRY_MAX_MS = 60_000
 
@@ -719,6 +756,7 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
         pool,
         runPollMs: this.config.db.runPollMs,
         createChildRecipe: this.makeChildRecipeCreator(),
+        checkpointAuthority: createWorkflowRunAuthorityCheckpointer(),
         childRecipeExists: this.makeChildRecipeExists(),
         onRunStarted: runId => {
           this.traceReporter?.enqueueWorkflowLifecycle({
@@ -907,12 +945,45 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
       ]),
     ]
     for (const namespace of watchedNamespaces) {
-      const handler = new SecretWatcher(this.secretReverseIndex, name =>
-        this.triggerSecretDrivenReconcile(name)
+      const handler = new SecretWatcher(
+        this.secretReverseIndex,
+        name => this.triggerSecretDrivenReconcile(name),
+        10_000,
+        recipeName => this.handleOAuthBrokerTokenAdded(namespace, recipeName)
       )
       const loop = new K8sSecretWatchLoop(this.kc, namespace, handler)
       this.secretWatchLoops.push(loop)
       await loop.start()
+    }
+  }
+
+  /**
+   * B3(a): a broker token Secret appeared. The token lives only in the sandbox
+   * namespace, so an ADDED for a same-named Secret elsewhere is ignored.
+   *
+   * The delete ledger is always re-armed. A recipe with no backgroundAccess
+   * client must not have the token at all, so it is also re-reconciled to reap
+   * it: the broker rotation loop skips such recipes and the ownership backstop
+   * only covers recipes that reference named Secrets, so nothing else would
+   * issue the delete before the next CRD event. An opted-in recipe legitimately
+   * owns its token and only invalidates, because a watch reconnect replays
+   * ADDED for every broker token and must not force a reconcile storm.
+   *
+   * A recipe not yet in the cache is only re-armed, not enqueued. At startup
+   * `startWatch` returns once the watch is open, without waiting for the
+   * queued recipe ADDED events to run, and the Secret watch starts right
+   * after, so a token ADDED can land first. The recipe's own queued event then reconciles with
+   * the ledger armed. A pass that returns before the token reap leaves the
+   * token to the next one that reaches it: after a CRD event, a recipe watch
+   * restart replaying ADDED, or a Secret watch reconnect replaying the token
+   * ADDED once the recipe is cached.
+   */
+  private handleOAuthBrokerTokenAdded(namespace: string, recipeName: string): void {
+    if (namespace !== this.config.sandboxNamespace) return
+    this.reconciler.invalidateOAuthBrokerSecretLedger(recipeName)
+    const recipe = this.recipes.get(recipeName)
+    if (recipe && !recipeHasBackgroundAccessClient(recipe)) {
+      this.triggerSecretDrivenReconcile(recipeName)
     }
   }
 
@@ -927,7 +998,8 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
     if (!recipe) return
     // Issue #637 — a Secret re-label does NOT bump the recipe's metadata.generation,
     // so a plain 'MODIFIED' event is classified status-only and short-circuits BEFORE
-    // reconcile() (and thus before the ownership gate `revokeOrRequeueSteadyWorkflow`).
+    // reconcile() (and thus before the steady ownership enforcer
+    // `enforceActiveWorkflowSecretOwnership`, which every steady short-circuit runs).
     // forceReconcile makes the event-driven revocation actually re-evaluate ownership;
     // without it a foreign re-label is only caught by the slower 30s periodic backstop,
     // not the ~10s watcher debounce this path exists to provide.
@@ -1022,8 +1094,13 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
     options: { forceReconcile?: boolean } = {}
   ): Promise<void> {
     if (type === 'ADDED' || type === 'MODIFIED') {
+      const scheduledUid = this.transientRetries.get(recipe.metadata.name)?.recipeUid
+      if (scheduledUid && scheduledUid !== recipe.metadata.uid) {
+        this.clearTransientRetry(recipe.metadata.name)
+      }
       let dbSyncAttempted = false
       if (recipe.metadata.deletionTimestamp) {
+        this.clearTransientRetry(recipe.metadata.name)
         // Resource is being deleted — cleanup cross-namespace resources, then remove finalizer.
         createLogger('wrc', recipe.metadata.name).info('Cleaning up recipe finalizer', {
           name: recipe.metadata.name,
@@ -1148,7 +1225,8 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
           this.scheduleTransientRetry(
             recipe.metadata.name,
             result.requeueAfterMs,
-            result.requeueFixedInterval ?? false
+            result.requeueFixedInterval ?? false,
+            result.requeueOperation
           )
         } else {
           this.clearTransientRetry(recipe.metadata.name)
@@ -1227,23 +1305,44 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
    *   waiting on a Pod we created): FIXED `delay = baseMs` with `attempts` RESET
    *   to 0. Progress is not an error and must not inherit the error backoff
    *   curve — exponential growth would stretch the poll cadence toward the cap
-   *   and re-expose the 240s mcp-host readiness deadline this requeue beats.
+   *   and delay each deploying sub-phase of a run by up to that long.
    *   Resetting attempts means a later GENUINE transient error starts backoff
    *   fresh from base rather than from a counter inflated by normal progress.
    *
    * Exposed for tests via the watcher's event path.
    */
-  private scheduleTransientRetry(name: string, baseMs: number, fixedInterval = false): void {
+  private scheduleTransientRetry(
+    name: string,
+    baseMs: number,
+    fixedInterval = false,
+    operation?: ReconcileResult['requeueOperation']
+  ): void {
     const existing = this.transientRetries.get(name)
     // Fixed-interval (progress) requeues reset the backoff counter; transient
     // (error) requeues grow it.
     const attempts = fixedInterval ? 0 : (existing?.attempts ?? 0)
     if (existing) clearTimeout(existing.timer)
+    const owner = operation ? this.recipes.get(name) : undefined
+    if (operation && (!owner?.metadata.uid || owner.metadata.deletionTimestamp)) {
+      this.transientRetries.delete(name)
+      return
+    }
     const delay = fixedInterval
       ? baseMs
       : Math.min(baseMs * 2 ** attempts, WorkflowRecipeWatcher.TRANSIENT_RETRY_MAX_MS)
     const timer = setTimeout(() => {
       if (this.stopped) return
+      if (operation && owner) {
+        void this.eventQueue.enqueue(name, () =>
+          this.retryPendingLegacyNetworkPolicyDelete(
+            name,
+            owner.metadata.namespace,
+            owner.metadata.uid!,
+            timer
+          )
+        )
+        return
+      }
       const cached = this.recipes.get(name)
       if (!cached) {
         this.transientRetries.delete(name)
@@ -1265,10 +1364,87 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
     // transient-error requeues preserve a growing attempt count so they back off.
     // NOTE: a fixed 5s interval × N concurrent deploying runs is N/5 reconciles
     // per second. We accept that load tradeoff for prompt progress; the inner
-    // reconcile advances past the waiting state once the awaited Pod succeeds,
-    // and the 240s readiness deadline / dbRunProcessor max-duration paths
-    // terminate any run permanently stuck in deploying, so this is bounded.
-    this.transientRetries.set(name, { timer, attempts: fixedInterval ? 0 : attempts + 1 })
+    // reconcile advances past the waiting state once the awaited Pod succeeds.
+    // The mcp-host readiness wait for a pod ends at that pod's 240s deadline,
+    // measured from the later of the run start and that pod's creation (or, for
+    // a pod being deleted, its deletionTimestamp). While no pod has the name
+    // there is no deadline, and the next pass creates the pod. dbRunProcessor
+    // fails a run that exceeds its max_duration_seconds when one is set.
+    this.transientRetries.set(name, {
+      timer,
+      attempts: fixedInterval ? 0 : attempts + 1,
+      ...(operation ? { recipeUid: owner!.metadata.uid } : {}),
+    })
+  }
+
+  /**
+   * Runs after the recipe's queue wait. The API read is authoritative for UID,
+   * deletion and policy markers; this callback never invokes the full recipe
+   * pipeline, token reap or terminal runtime teardown.
+   */
+  private async retryPendingLegacyNetworkPolicyDelete(
+    name: string,
+    namespace: string,
+    uid: string,
+    timer: ReturnType<typeof setTimeout>
+  ): Promise<void> {
+    const current = () => !this.stopped && this.transientRetries.get(name)?.timer === timer
+    if (!current()) return
+    try {
+      const apiObject = (await this.customApi.getNamespacedCustomObject({
+        group: CRD_GROUP,
+        version: CRD_VERSION,
+        namespace,
+        plural: WORKFLOWRECIPE_PLURAL,
+        name,
+      })) as WorkflowRecipeWatchObject
+      if (!current()) return
+      if (
+        apiObject.metadata.name !== name ||
+        apiObject.metadata.namespace !== namespace ||
+        apiObject.metadata.uid !== uid ||
+        apiObject.metadata.deletionTimestamp
+      ) {
+        this.clearTransientRetry(name)
+        return
+      }
+      const latest = workflowRecipeFromWatchObject(apiObject, namespace)
+      const result = await this.reconciler.retryPendingLegacyNetworkPolicyDeleteOnly(latest)
+      if (!current()) return
+      const cached = this.recipes.get(name)
+      if (!cached || cached.metadata.uid !== uid || cached.metadata.deletionTimestamp) {
+        this.clearTransientRetry(name)
+        return
+      }
+      if (result.requeueAfterMs) {
+        this.scheduleTransientRetry(
+          name,
+          result.requeueAfterMs,
+          true,
+          'legacy-network-policy-delete'
+        )
+      } else {
+        this.clearTransientRetry(name)
+      }
+    } catch (error) {
+      if (!current()) return
+      if (getErrorCode(error) === 404) {
+        this.clearTransientRetry(name)
+        return
+      }
+      createLogger('wrc', name).error('Legacy NetworkPolicy delete retry failed', {
+        name,
+        err: error,
+      })
+      // A status conflict or transient API failure keeps this same narrow
+      // operation on the existing bounded error backoff; it cannot replay runtime cleanup.
+      this.scheduleTransientRetry(
+        name,
+        TRANSIENT_REQUEUE_BASE_MS,
+        false,
+        'legacy-network-policy-delete'
+      )
+    }
   }
 
   private clearTransientRetry(name: string): void {
@@ -1357,7 +1533,11 @@ export class WorkflowRecipeWatcher implements WorkflowRecipeProvider {
     const started = Date.now()
     const selected = [...this.recipes.keys()].filter(name => {
       const recipe = this.recipes.get(name)
-      return recipe ? recipeHasExternalExactHostEgress(recipe) : false
+      // A recorded, non-latched terminal run child returns before the egress
+      // accumulator runs, so a forced pass cannot fold a new DNS snapshot.
+      return recipe
+        ? recipeHasExternalExactHostEgress(recipe) && !isRecordedTerminalRunChild(recipe)
+        : false
     })
     if (selected.length === 0) return
 

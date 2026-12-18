@@ -1,19 +1,25 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
+import { isDeepStrictEqual } from 'node:util'
 import {
   type AdministrativeOutcomeReporter,
   BoundedAdministrativeOutcomeReporter,
 } from '../src/administrativeOutcomeReporter'
+import { config } from '../src/config'
 import { mintHostGfsToken } from '../src/gfsHostBinding'
 import {
   DEFAULT_FIRST_PARTY_WORKFLOW_CONTROL_SCOPES,
   HostFleetReconcileError,
   HostReconciler,
   OAUTH_USER_TOKEN_SCOPE,
+  RPC_PROXY_EDGE_PROTOCOL_LABEL,
+  RPC_PROXY_EDGE_PROTOCOL_V1,
+  RpcProxyEdgeCohortBarrierError,
   resolveRuntimeControlScopes,
   resolveWorkflowControlScopes,
 } from '../src/hostReconciler'
 import type { InfrastructureTelemetryReporter } from '../src/infrastructureTelemetryReporter'
+import { K8sRequestTimeoutError } from '../src/k8s/k8sRequestDeadline'
 import { HostContextLogger } from '../src/logger'
 import { issueMcpHostRuntimeTokens } from '../src/mcpHostRuntimeTokenIssuerClient'
 import { registry } from '../src/metrics'
@@ -37,6 +43,7 @@ vi.mock('../src/config', () => ({
     controlPlaneNamespace: 'control-plane',
     hostNamespace: 'mcp-host',
     rpcProxyNamespace: 'rpc-proxy',
+    hostRpcProxyEdgeProtocol: 'signed-assertion-v1',
     channelsNamespace: 'channels',
     hostFullReconcileConcurrency: 2,
     channelReaderImage: 'clerum/channel-reader:test',
@@ -171,6 +178,7 @@ function createReconciler(
     coreApi: asCoreApi(coreApi),
     networkingApi: asNetworkingApi(networkingApi),
     rbacApi: asRbacApi(rbacApi),
+    isCommunicationChannelCacheSynced: () => true,
     infrastructureTelemetryReporter: options.infrastructureTelemetryReporter,
     administrativeOutcomeReporter: options.administrativeOutcomeReporter,
     newTelemetryOccurrenceId: options.newTelemetryOccurrenceId,
@@ -183,6 +191,367 @@ function createReconciler(
 }
 
 describe('HostReconciler', () => {
+  describe('RPC Proxy edge protocol barrier on Host Deployment writes', () => {
+    const rpcProxyRead = { name: 'rpc-proxy', namespace: 'rpc-proxy' }
+    const rpcProxyPodList = { namespace: 'rpc-proxy', labelSelector: 'app=rpc-proxy' }
+
+    function rpcProxyDeployment(templateLabel: string | undefined): k8s.V1Deployment {
+      return {
+        metadata: { name: 'rpc-proxy', namespace: 'rpc-proxy', generation: 3 },
+        spec: {
+          selector: { matchLabels: { app: 'rpc-proxy' } },
+          template: {
+            metadata: {
+              labels: templateLabel ? { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: templateLabel } : {},
+            },
+          },
+        },
+        status: { observedGeneration: 3 },
+      }
+    }
+
+    /** Route Deployment reads: rpc-proxy gets `proxy`, the Host gets `host` (404 when null). */
+    function routeDeploymentReads(
+      appsApi: ReturnType<typeof createMockAppsApi>,
+      proxy: k8s.V1Deployment,
+      host: k8s.V1Deployment | null
+    ) {
+      appsApi.readNamespacedDeployment.mockImplementation(
+        async ({ name, namespace }: { name: string; namespace: string }) => {
+          if (name === 'rpc-proxy' && namespace === 'rpc-proxy') return structuredClone(proxy)
+          if (host === null) throw { code: 404 }
+          return structuredClone(host)
+        }
+      )
+    }
+
+    function existingHostDeployment(
+      reconciler: HostReconciler,
+      templateLabel: string
+    ): k8s.V1Deployment {
+      const existing = structuredClone(reconciler.buildDeployment(makeHost()))
+      existing.metadata = { ...existing.metadata, resourceVersion: '9', uid: 'deployment-uid' }
+      existing.spec!.template.metadata!.labels![RPC_PROXY_EDGE_PROTOCOL_LABEL] = templateLabel
+      return existing
+    }
+
+    it.each([
+      [
+        'a template without the protocol label',
+        rpcProxyDeployment(undefined),
+        [],
+        'Deployment "rpc-proxy" pod template label clerum.io/rpc-proxy-edge-protocol is absent, expected "signed-assertion-v1"',
+      ],
+      [
+        'a template on a retired protocol value',
+        rpcProxyDeployment('dedicated-header-v1'),
+        [],
+        'Deployment "rpc-proxy" pod template label clerum.io/rpc-proxy-edge-protocol is "dedicated-header-v1", expected "signed-assertion-v1"',
+      ],
+      [
+        'an unobserved generation',
+        { ...rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1), status: { observedGeneration: 2 } },
+        [],
+        'Deployment "rpc-proxy" status.observedGeneration 2 is below metadata.generation 3',
+      ],
+      [
+        'a running pod without the protocol label',
+        rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1),
+        [
+          {
+            metadata: { name: 'rpc-proxy-old', labels: { app: 'rpc-proxy' } },
+            status: { phase: 'Running' },
+          },
+        ],
+        '1 non-terminal pod(s) without clerum.io/rpc-proxy-edge-protocol=signed-assertion-v1: rpc-proxy-old',
+      ],
+    ] satisfies Array<[string, k8s.V1Deployment, k8s.V1Pod[], string]>)(
+      'refuses to create a Host Deployment while the RPC Proxy cohort has %s',
+      async (_case, proxy, pods, blocker) => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        routeDeploymentReads(appsApi, proxy, null)
+        coreApi.listNamespacedPod.mockResolvedValue({ items: pods })
+
+        const blocked = (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+        await expect(blocked).rejects.toThrow('strict MCP Host rollout is blocked')
+        await expect(blocked).rejects.toMatchObject({
+          name: 'RpcProxyEdgeCohortBarrierError',
+          reason: 'cohort-not-ready',
+          message: `RPC Proxy edge protocol cohort is not fully on signed-assertion-v1; strict MCP Host rollout is blocked: ${blocker}`,
+        })
+
+        expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+        expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+        expect(appsApi.createNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+
+    it('creates a labelled Host Deployment once the RPC Proxy cohort carries the protocol', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      routeDeploymentReads(appsApi, rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1), null)
+      coreApi.listNamespacedPod.mockResolvedValue({
+        items: [
+          {
+            metadata: { labels: { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: RPC_PROXY_EDGE_PROTOCOL_V1 } },
+            status: { phase: 'Running' },
+          },
+        ],
+      })
+
+      await (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+      expect(appsApi.createNamespacedDeployment).toHaveBeenCalledOnce()
+      const created = appsApi.createNamespacedDeployment.mock.calls[0]![0].body as k8s.V1Deployment
+      expect(created.spec?.template.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL]).toBe(
+        'signed-assertion-v1'
+      )
+    })
+
+    it.each(['legacy-headers', 'dedicated-header-v1'])(
+      'refuses to move a Host Deployment labelled %s onto the protocol while the RPC Proxy cohort lacks it',
+      async retired => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        routeDeploymentReads(
+          appsApi,
+          rpcProxyDeployment(retired),
+          existingHostDeployment(reconciler, retired)
+        )
+
+        await expect(
+          (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+        ).rejects.toThrow('strict MCP Host rollout is blocked')
+
+        expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+        expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+        expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+
+    it('moves a Host Deployment onto the protocol once the RPC Proxy cohort carries it', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      routeDeploymentReads(
+        appsApi,
+        rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1),
+        existingHostDeployment(reconciler, 'dedicated-header-v1')
+      )
+
+      await (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+      expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
+    })
+
+    it('replaces an already labelled Host Deployment without reading the RPC Proxy cohort', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      const existing = existingHostDeployment(reconciler, RPC_PROXY_EDGE_PROTOCOL_V1)
+      existing.spec!.template.spec!.terminationGracePeriodSeconds = 120
+      routeDeploymentReads(appsApi, rpcProxyDeployment(undefined), existing)
+
+      await (reconciler as any).ensureDeployment(makeHost(), [], undefined)
+
+      expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+        namespace: 'mcp-host',
+        name: 'alpha-host',
+      })
+      expect(appsApi.readNamespacedDeployment).not.toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).not.toHaveBeenCalledWith(rpcProxyPodList)
+    })
+
+    it('replaces a held Host Deployment that keeps its retired template without reading the RPC Proxy cohort', async () => {
+      const { reconciler, appsApi, coreApi } = createReconciler()
+      const existing = existingHostDeployment(reconciler, 'legacy-headers')
+      existing.metadata!.labels![RPC_PROXY_EDGE_PROTOCOL_LABEL] = 'legacy-headers'
+      existing.spec!.replicas = 0
+      routeDeploymentReads(appsApi, rpcProxyDeployment('dedicated-header-v1'), existing)
+
+      await expect(
+        (reconciler as any).ensureDeployment(makeHost(), [], undefined, {
+          stateless: true,
+          state: 'suspended',
+          suspensionBlocked: true,
+          allowScaleUpDuringHold: true,
+        })
+      ).resolves.toBe(true)
+
+      expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
+      const replaced = appsApi.replaceNamespacedDeployment.mock.calls[0]![0]
+        .body as k8s.V1Deployment
+      expect(replaced.spec?.replicas).toBe(1)
+      expect(replaced.spec?.template.metadata?.labels?.[RPC_PROXY_EDGE_PROTOCOL_LABEL]).toBe(
+        'legacy-headers'
+      )
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+        namespace: 'mcp-host',
+        name: 'alpha-host',
+      })
+      expect(appsApi.readNamespacedDeployment).not.toHaveBeenCalledWith(rpcProxyRead)
+      expect(coreApi.listNamespacedPod).not.toHaveBeenCalledWith(rpcProxyPodList)
+    })
+
+    const blockedPrefix = 'RPC Proxy edge protocol cohort cannot be read:'
+    const rbacHint =
+      '. HCC needs get on deployments/rpc-proxy and list on pods in namespace "rpc-proxy", ' +
+      'granted by Role and RoleBinding "host-context-controller-rpc-proxy-runtime" to ' +
+      'ServiceAccount control-plane/host-context-controller, declared in deploy/base/rpc-proxy/rbac.yaml'
+    const readFailures: Array<{
+      case: string
+      read: 'deployment' | 'pods'
+      failure: () => unknown
+      reason: 'deployment-read-failed' | 'pod-list-failed'
+      statusCode: number | undefined
+      message: string
+    }> = [
+      {
+        case: 'the RPC Proxy Deployment read answers 403',
+        read: 'deployment',
+        failure: () => ({ code: 403 }),
+        reason: 'deployment-read-failed',
+        statusCode: 403,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with HTTP 403; strict MCP Host rollout is blocked${rbacHint}`,
+      },
+      {
+        case: 'the RPC Proxy Deployment read answers 404',
+        read: 'deployment',
+        failure: () => ({ code: 404 }),
+        reason: 'deployment-read-failed',
+        statusCode: 404,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with HTTP 404; strict MCP Host rollout is blocked. No Deployment "rpc-proxy" exists in namespace "rpc-proxy"; check CONTEXT_MAPPER_RPC_PROXY_NAMESPACE`,
+      },
+      {
+        case: 'the RPC Proxy Deployment read answers 500',
+        read: 'deployment',
+        failure: () => ({ response: { statusCode: 500 } }),
+        reason: 'deployment-read-failed',
+        statusCode: 500,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with HTTP 500; strict MCP Host rollout is blocked`,
+      },
+      {
+        case: 'the RPC Proxy Deployment read times out',
+        read: 'deployment',
+        failure: () => new K8sRequestTimeoutError('AppsV1Api.readNamespacedDeployment', 30_000),
+        reason: 'deployment-read-failed',
+        statusCode: undefined,
+        message: `${blockedPrefix} reading Deployment "rpc-proxy" in namespace "rpc-proxy" failed with no HTTP status; strict MCP Host rollout is blocked`,
+      },
+      {
+        case: 'the RPC Proxy pod list answers 403',
+        read: 'pods',
+        failure: () => ({ code: 403 }),
+        reason: 'pod-list-failed',
+        statusCode: 403,
+        message: `${blockedPrefix} listing pods "app=rpc-proxy" in namespace "rpc-proxy" failed with HTTP 403; strict MCP Host rollout is blocked${rbacHint}`,
+      },
+      {
+        case: 'the RPC Proxy pod list answers 404',
+        read: 'pods',
+        failure: () => ({ code: 404 }),
+        reason: 'pod-list-failed',
+        statusCode: 404,
+        message: `${blockedPrefix} listing pods "app=rpc-proxy" in namespace "rpc-proxy" failed with HTTP 404; strict MCP Host rollout is blocked`,
+      },
+    ]
+
+    /** Fail one cohort read; the other answers a ready cohort, the Host read answers `host`. */
+    function failCohortRead(
+      appsApi: ReturnType<typeof createMockAppsApi>,
+      coreApi: ReturnType<typeof createMockCoreApi>,
+      row: (typeof readFailures)[number],
+      failure: unknown,
+      host: k8s.V1Deployment | null
+    ) {
+      if (row.read === 'deployment') {
+        appsApi.readNamespacedDeployment.mockImplementation(
+          async ({ name, namespace }: { name: string; namespace: string }) => {
+            if (name === 'rpc-proxy' && namespace === 'rpc-proxy') throw failure
+            if (host === null) throw { code: 404 }
+            return structuredClone(host)
+          }
+        )
+      } else {
+        routeDeploymentReads(appsApi, rpcProxyDeployment(RPC_PROXY_EDGE_PROTOCOL_V1), host)
+        coreApi.listNamespacedPod.mockRejectedValue(failure)
+      }
+    }
+
+    async function expectNamedReadFailure(
+      blocked: Promise<unknown>,
+      row: (typeof readFailures)[number],
+      failure: unknown,
+      appsApi: ReturnType<typeof createMockAppsApi>,
+      coreApi: ReturnType<typeof createMockCoreApi>
+    ) {
+      const error = await blocked.then(
+        value => ({ resolved: value }),
+        (rejection: unknown) => rejection
+      )
+      expect(error).toMatchObject({
+        name: 'RpcProxyEdgeCohortBarrierError',
+        reason: row.reason,
+        message: row.message,
+      })
+      expect(error).toBeInstanceOf(RpcProxyEdgeCohortBarrierError)
+      expect((error as RpcProxyEdgeCohortBarrierError).statusCode).toBe(row.statusCode)
+      expect((error as RpcProxyEdgeCohortBarrierError).cause).toBe(failure)
+      expect(error).not.toHaveProperty('code')
+      expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith(rpcProxyRead)
+      if (row.read === 'deployment') {
+        expect(coreApi.listNamespacedPod).not.toHaveBeenCalledWith(rpcProxyPodList)
+      } else {
+        expect(coreApi.listNamespacedPod).toHaveBeenCalledWith(rpcProxyPodList)
+      }
+    }
+
+    it.each(readFailures)(
+      'refuses to create a Host Deployment with a named error when $case',
+      async row => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        const failure = row.failure()
+        failCohortRead(appsApi, coreApi, row, failure, null)
+
+        await expectNamedReadFailure(
+          (reconciler as any).ensureDeployment(makeHost(), [], undefined),
+          row,
+          failure,
+          appsApi,
+          coreApi
+        )
+        expect(appsApi.createNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each(readFailures)(
+      'refuses to move a Host Deployment onto the protocol with a named error when $case',
+      async row => {
+        const { reconciler, appsApi, coreApi } = createReconciler()
+        const failure = row.failure()
+        failCohortRead(
+          appsApi,
+          coreApi,
+          row,
+          failure,
+          existingHostDeployment(reconciler, 'dedicated-header-v1')
+        )
+
+        await expectNamedReadFailure(
+          (reconciler as any).ensureDeployment(makeHost(), [], undefined),
+          row,
+          failure,
+          appsApi,
+          coreApi
+        )
+        expect(appsApi.readNamespacedDeployment).toHaveBeenCalledWith({
+          namespace: 'mcp-host',
+          name: 'alpha-host',
+        })
+        expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
+      }
+    )
+  })
+
   it('keys GFS lifecycle evidence by namespace/name/uid and refuses a missing uid (#696)', () => {
     const helper = HostReconciler as unknown as {
       gfsLifecycleEvidenceKey(host: Pick<HostCRD, 'namespace' | 'name' | 'uid'>): string | undefined
@@ -1523,7 +1892,9 @@ describe('HostReconciler — per-Host RBAC scaffolding', () => {
     rbacApi.createNamespacedRole.mockRejectedValueOnce({ code: 409 })
     // Race: the first absence is superseded by a conflicting creator.
     rbacApi.readNamespacedRole.mockRejectedValueOnce({ code: 404 })
-    rbacApi.readNamespacedRole.mockImplementation(async () => {
+    rbacApi.readNamespacedRole.mockImplementation(async ({ name }: { name: string }) => {
+      // Only the per-Host config-reader Role races here; the channel-reader Role is absent.
+      if (name !== 'host-alpha-host-config-reader') throw { code: 404 }
       const desired = rbacApi.createNamespacedRole.mock.calls[0][0].body as {
         metadata?: { labels?: Record<string, string> }
         rules?: Array<{ resources?: string[]; verbs?: string[]; resourceNames?: string[] }>
@@ -1562,14 +1933,21 @@ describe('HostReconciler — per-Host RBAC scaffolding', () => {
 
   it('replaces a live Role that has no rules (fail-open-to-write)', async () => {
     const { reconciler, rbacApi } = createReconciler()
-    rbacApi.createNamespacedRole.mockRejectedValueOnce({ code: 409 })
-    rbacApi.readNamespacedRole.mockResolvedValue({
-      metadata: {
-        name: 'host-alpha-host-config-reader',
-        namespace: 'mcp-host',
-        uid: 'role-uid',
-        resourceVersion: '7',
-      },
+    rbacApi.createNamespacedRole.mockImplementation(async ({ body }: { body: k8s.V1Role }) => {
+      if (body.metadata?.name === 'host-alpha-host-config-reader') throw { code: 409 }
+      return body
+    })
+    rbacApi.readNamespacedRole.mockImplementation(async ({ name }: { name: string }) => {
+      // Only the per-Host config-reader Role is live; the channel-reader Role is absent.
+      if (name !== 'host-alpha-host-config-reader') throw { code: 404 }
+      return {
+        metadata: {
+          name: 'host-alpha-host-config-reader',
+          namespace: 'mcp-host',
+          uid: 'role-uid',
+          resourceVersion: '7',
+        },
+      }
     })
 
     await reconciler.reconcile(makeHost({ spec: { secretRef: 'rotated-secret' } } as never))
@@ -1609,14 +1987,18 @@ describe('HostReconciler — per-Host RBAC scaffolding', () => {
 describe('buildChannelReaderDeployment', () => {
   it('returns Deployment with name channel-reader-<host>', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     expect(dep.metadata?.name).toBe('channel-reader-alpha-host')
     expect(dep.metadata?.namespace).toBe('channels')
   })
 
   it('sets management labels', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost({ name: 'agent-a' }), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(
+      makeHost({ name: 'agent-a' }),
+      '',
+      0
+    )
     // app.kubernetes.io/name MUST be per-Host (channel-reader-<host>) to
     // avoid collision with the static Deployment's selector which matches
     // supersets (see comment in buildChannelReaderDeployment).
@@ -1635,14 +2017,18 @@ describe('buildChannelReaderDeployment', () => {
 
   it('sets CLERUM_HOST_REF env to the host name', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost({ name: 'agent-a' }), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(
+      makeHost({ name: 'agent-a' }),
+      '',
+      0
+    )
     const env = dep.spec!.template!.spec!.containers[0].env!
     expect(env).toContainEqual({ name: 'CLERUM_HOST_REF', value: 'agent-a' })
   })
 
   it('injects CLERUM_NAMESPACE via downward API fieldRef metadata.namespace', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const env = dep.spec!.template!.spec!.containers[0].env!
     expect(env).toContainEqual({
       name: 'CLERUM_NAMESPACE',
@@ -1652,7 +2038,7 @@ describe('buildChannelReaderDeployment', () => {
 
   it('does not inject direct control-api credentials into channel-reader', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const env = dep.spec!.template!.spec!.containers[0].env!
     const envFrom = dep.spec!.template!.spec!.containers[0].envFrom ?? []
     const rendered = JSON.stringify({ env, envFrom })
@@ -1668,7 +2054,8 @@ describe('buildChannelReaderDeployment', () => {
     // (mcp-server here / mcp-host-<slug> in MCC), NOT the channels namespace.
     const dep = (reconciler as any).buildChannelReaderDeployment(
       makeHost({ name: 'agent-a', namespace: 'mcp-host-agent-a' }),
-      ''
+      '',
+      0
     )
     const env = dep.spec!.template!.spec!.containers[0].env!
     expect(env).toContainEqual({
@@ -1679,14 +2066,14 @@ describe('buildChannelReaderDeployment', () => {
 
   it('mounts envFrom on configMapRef clerum-channel-reader-config', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const envFrom = dep.spec!.template!.spec!.containers[0].envFrom!
     expect(envFrom).toContainEqual({ configMapRef: { name: 'clerum-channel-reader-config' } })
   })
 
   it('sets clerum.io/credentials-revision annotation when revision is provided', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), 'abc123')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), 'abc123', 0)
     expect(dep.spec?.template?.metadata?.annotations).toMatchObject({
       'clerum.io/credentials-revision': 'abc123',
     })
@@ -1694,14 +2081,14 @@ describe('buildChannelReaderDeployment', () => {
 
   it('omits credentials-revision annotation when revision is empty (initial create)', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const ann = dep.spec?.template?.metadata?.annotations ?? {}
     expect(ann['clerum.io/credentials-revision']).toBeUndefined()
   })
 
   it('runs as non-root with read-only filesystem', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const sc = dep.spec!.template!.spec!.containers[0].securityContext!
     expect(sc).toMatchObject({
       allowPrivilegeEscalation: false,
@@ -1716,7 +2103,7 @@ describe('buildChannelReaderDeployment', () => {
     // and seccompProfile=RuntimeDefault are required alongside the existing
     // allowPrivilegeEscalation/runAsNonRoot fields.
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const sc = dep.spec!.template!.spec!.containers[0].securityContext!
     expect(sc).toMatchObject({
       allowPrivilegeEscalation: false,
@@ -1731,7 +2118,7 @@ describe('buildChannelReaderDeployment', () => {
 
   it('uses imagePullPolicy from config', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     expect(dep.spec!.template!.spec!.containers[0].imagePullPolicy).toBe('IfNotPresent')
   })
 
@@ -1739,7 +2126,7 @@ describe('buildChannelReaderDeployment', () => {
     // Channel-reader keeps its internal notification token path separate and no
     // longer receives per-host JWT files for direct mcp-host runtime calls.
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     const envNames = (dep.spec?.template?.spec?.containers?.[0]?.env ?? []).map(
       (e: { name: string }) => e.name
     )
@@ -1754,44 +2141,57 @@ describe('buildChannelReaderDeployment', () => {
     ).toEqual([])
   })
 
-  it('sets replicas to 0 when countCommunicationChannels returns 0 (default)', () => {
+  it('sets replicas to 0 when the Host has no CommunicationChannel', () => {
     const { reconciler } = createReconciler()
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0)
     expect(dep.spec.replicas).toBe(0)
   })
 
-  it('sets replicas to 1 when countCommunicationChannels returns 1+', () => {
+  it('sets replicas to 1 when the Host has a CommunicationChannel', () => {
     const { reconciler } = createReconciler()
-    reconciler.setCountCommunicationChannels(() => 1)
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 1)
     expect(dep.spec.replicas).toBe(1)
   })
 
-  it('passes host.name to countCommunicationChannels (not a global sum)', () => {
-    // Regression guard: if the count was accidentally summed across hosts,
-    // alpha-host would see 5 instead of 3. The replica is still 1 either
-    // way, but the per-host count must be passed through faithfully so
-    // future metrics (clerum_channel_reader_replicas{host=}) remain
-    // host-scoped.
+  it('takes the reader inventory of the Host it is given (not a global list)', () => {
     const { reconciler } = createReconciler()
     const captured: string[] = []
-    reconciler.setCountCommunicationChannels(host => {
+    reconciler.setFindCommunicationChannelsByHostRef(host => {
       captured.push(host)
-      return host === 'alpha-host' ? 3 : 5
+      return host === 'alpha-host'
+        ? [
+            { name: 'cc-1', namespace: 'channels', spec: { hostRef: 'alpha-host' } },
+            {
+              name: 'cc-2',
+              namespace: 'channels',
+              spec: {
+                hostRef: 'alpha-host',
+                credentialsSecretRef: { name: 'cc-cc-2-credentials' },
+              },
+            },
+            {
+              name: 'cc-3',
+              namespace: 'channels',
+              spec: { hostRef: 'alpha-host', credentialsSecretRef: { name: 'sec-a' } },
+            },
+          ]
+        : []
     })
-    ;(reconciler as any).buildChannelReaderDeployment(makeHost(), '')
+    const snapshot = (reconciler as any).takeReaderSnapshot('alpha-host')
     expect(captured).toEqual(['alpha-host'])
+    expect(snapshot).toMatchObject({ ccCount: 3, secretNames: ['cc-cc-2-credentials'] })
   })
 })
 
 describe('reconcileChannelReaderDeployment', () => {
+  const NO_CHANNELS = { ccCount: 0, secretNames: [], channels: [] }
   it('creates Deployment when absent (createNamespacedDeployment succeeds)', async () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     appsApi.createNamespacedDeployment.mockResolvedValue({})
     appsApi.readNamespacedDeployment.mockRejectedValueOnce({ code: 404 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
 
     expect(appsApi.createNamespacedDeployment).toHaveBeenCalledWith({
       namespace: 'channels',
@@ -1810,7 +2210,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockResolvedValue({})
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledWith({
       name: 'channel-reader-a',
@@ -1825,7 +2225,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const existing = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     const deploymentSpec = existing.spec
     if (!deploymentSpec?.template.spec) throw new Error('expected channel-reader PodSpec')
@@ -1884,7 +2284,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.readNamespacedDeployment.mockResolvedValue(existing)
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
   })
@@ -1893,7 +2293,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const existing = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     existing.metadata = { ...existing.metadata, resourceVersion: '42' }
     existing.spec!.strategy = { type: 'Recreate' }
@@ -1902,7 +2302,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockResolvedValue({})
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
   })
@@ -1911,7 +2311,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const existing = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     existing.metadata = { ...existing.metadata, resourceVersion: '42' }
     existing.spec!.template.metadata = {
@@ -1926,7 +2326,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockResolvedValue({})
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
     const replacement = appsApi.replaceNamespacedDeployment.mock.calls[0][0]
@@ -1943,12 +2343,12 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const stale = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     stale.metadata = { ...stale.metadata, resourceVersion: '42' }
     stale.spec!.template.spec!.containers[0].image = 'clerum/channel-reader:stale'
     const converged = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     converged.metadata = { ...converged.metadata, resourceVersion: '43' }
 
@@ -1957,7 +2357,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockRejectedValueOnce({ code: 409 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(host)
+    await (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
 
     expect(appsApi.readNamespacedDeployment).toHaveBeenCalledTimes(2)
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
@@ -1967,7 +2367,7 @@ describe('reconcileChannelReaderDeployment', () => {
     const { reconciler, appsApi, coreApi } = createReconciler()
     const host = makeHost({ name: 'a' })
     const stale = structuredClone(
-      (reconciler as any).buildChannelReaderDeployment(host, '')
+      (reconciler as any).buildChannelReaderDeployment(host, '', 0)
     ) as k8s.V1Deployment
     stale.metadata = { ...stale.metadata, resourceVersion: '42' }
     stale.spec!.template.spec!.containers[0].image = 'clerum/channel-reader:stale'
@@ -1983,9 +2383,9 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.replaceNamespacedDeployment.mockRejectedValueOnce({ code: 409 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await expect((reconciler as any).reconcileChannelReaderDeployment(host)).rejects.toThrow(
-      /ownership changed to host "other-host"/
-    )
+    await expect(
+      (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
+    ).rejects.toThrow(/ownership changed to host "other-host"/)
 
     expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
   })
@@ -1997,16 +2397,12 @@ describe('reconcileChannelReaderDeployment', () => {
     coreApi.readNamespacedSecret.mockResolvedValue({
       data: { 'telegram-bot-token': Buffer.from('tok-1').toString('base64') },
     })
-    // Seed the CC cache so computeChannelReaderRevisionForHost finds a Secret ref
-    reconciler.setFindCommunicationChannelsByHostRef(() => [
-      {
-        name: 'cc-a',
-        namespace: 'channels',
-        spec: { hostRef: 'a', credentialsSecretRef: { name: 'channel-reader-a-credentials' } },
-      },
-    ])
-
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    // The reader snapshot names the Secret the revision hashes.
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), {
+      ccCount: 1,
+      secretNames: ['cc-cc-a-credentials'],
+      channels: [{ name: 'cc-a', namespace: 'channels', secretName: 'cc-cc-a-credentials' }],
+    })
 
     const call = appsApi.createNamespacedDeployment.mock.calls[0][0]
     const ann = call.body.spec.template.metadata.annotations
@@ -2025,7 +2421,7 @@ describe('reconcileChannelReaderDeployment', () => {
     })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
 
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
 
     expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
   })
@@ -2036,7 +2432,7 @@ describe('reconcileChannelReaderDeployment', () => {
     appsApi.readNamespacedDeployment.mockRejectedValue({ code: 404 })
     coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
     await expect(
-      (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
+      (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), NO_CHANNELS)
     ).rejects.toMatchObject({ code: 404 })
     expect(appsApi.replaceNamespacedDeployment).not.toHaveBeenCalled()
   })
@@ -2049,7 +2445,11 @@ describe('reconcile / reconcileDelete with channel-reader', () => {
       .spyOn(reconciler as any, 'reconcileChannelReaderDeployment')
       .mockResolvedValue(undefined)
     await reconciler.reconcile(makeHost({ name: 'a' }))
-    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ name: 'a' }), expect.any(Function))
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'a' }),
+      { ccCount: 0, secretNames: [], channels: [] },
+      expect.any(Function)
+    )
   })
 
   it('reconcileDelete(name, ns) deletes channel-reader-<name> Deployment in channels ns', async () => {
@@ -2082,6 +2482,8 @@ describe('reconcile / reconcileDelete with channel-reader', () => {
     })
   })
 })
+
+type ReaderListApis = Pick<ReturnType<typeof createReconciler>, 'coreApi' | 'rbacApi'>
 
 describe('orphan sweep on fullReconcile (channel-reader)', () => {
   it('deletes channel-reader Deployments without a matching Host', async () => {
@@ -2208,6 +2610,56 @@ describe('orphan sweep on fullReconcile (channel-reader)', () => {
     expect(deleteBundle).toHaveBeenCalledWith('orphan', 'mcp-host')
     expect(deleteBundle).not.toHaveBeenCalledWith('a', 'mcp-host')
   })
+
+  it.each([
+    ['ServiceAccount', (apis: ReaderListApis) => apis.coreApi.listNamespacedServiceAccount],
+    ['Role', (apis: ReaderListApis) => apis.rbacApi.listNamespacedRole],
+    ['RoleBinding', (apis: ReaderListApis) => apis.rbacApi.listNamespacedRoleBinding],
+  ] as const)(
+    'deletes the owning Host bundle for an orphan discovered only via a channel-reader %s',
+    async (_kind, pickList) => {
+      const getObj = vi.fn().mockRejectedValue({ code: 404 })
+      const { reconciler, coreApi, rbacApi } = createReconciler({
+        customApi: { getNamespacedCustomObject: getObj },
+      })
+      reconciler.setHostWatchAuthority(() => ({ known: true, generation: 1 }))
+      reconciler.setResolveCurrentHost(name => (name === 'a' ? makeHost({ name }) : undefined))
+      const readerLabels = (host: string) => ({
+        'clerum.io/component': 'channel-reader',
+        'clerum.io/host': host,
+        'clerum.io/managed-by': 'host-context-controller',
+      })
+      const list = pickList({ coreApi, rbacApi })
+      list.mockImplementation(({ namespace }: { namespace: string }) =>
+        Promise.resolve(
+          namespace === 'channels'
+            ? {
+                items: [
+                  { metadata: { name: 'channel-reader-a', labels: readerLabels('a') } },
+                  { metadata: { name: 'channel-reader-orphan', labels: readerLabels('orphan') } },
+                ],
+              }
+            : { items: [] }
+        )
+      )
+      const deleteBundle = vi
+        .spyOn(reconciler as any, 'deleteHostRuntimeResources')
+        .mockResolvedValue(undefined)
+
+      await reconciler.fullReconcile([])
+
+      expect(list).toHaveBeenCalledWith(
+        expect.objectContaining({
+          namespace: 'channels',
+          labelSelector:
+            'clerum.io/managed-by=host-context-controller,clerum.io/component=channel-reader',
+        })
+      )
+      expect(getObj).toHaveBeenCalledWith(expect.objectContaining({ name: 'orphan' }))
+      expect(deleteBundle).toHaveBeenCalledWith('orphan', 'mcp-host')
+      expect(deleteBundle).not.toHaveBeenCalledWith('a', 'mcp-host')
+    }
+  )
 
   it('defers the orphan bundle and deletes nothing when watch authority is unknown', async () => {
     // §10.5 gate proven on purpose: unknown watch authority short-circuits the
@@ -2411,64 +2863,18 @@ describe('resolveWorkflowControlScopes (F25)', () => {
   })
 })
 
-// ── B2: CC cache-sync gate on replica decision ─────────────────────────────
-describe('buildChannelReaderDeployment — B2 CC cache-sync gate', () => {
-  it('sets replicas to 1 when cache is synced and CC count is 1', () => {
-    // When the CC cache has completed its initial list and the host has 1+ CCs,
-    // the Deployment should be created with replicas=1.
+describe('buildChannelReaderDeployment replicas', () => {
+  it('derives replicas from the channel count it is given', () => {
     const { reconciler } = createReconciler()
-    reconciler.setCountCommunicationChannels(() => 1)
-    reconciler.setIsCommunicationChannelCacheSynced(() => true)
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', undefined)
-    expect(dep.spec.replicas).toBe(1)
-  })
-
-  it('preserves replicas=1 when cache is NOT synced and an existing Deployment has replicas=1', () => {
-    // When the CC cache is still empty (startup / load failure) AND we know the
-    // existing Deployment had replicas=1, we MUST NOT scale to 0 — the channel-reader
-    // is live and scaling it down would drop inbound messages.
-    const { reconciler } = createReconciler()
-    // ccCacheSyncedFn returns false (unsynced)
-    reconciler.setIsCommunicationChannelCacheSynced(() => false)
-    // countCommunicationChannels returns 0 (cache empty)
-    reconciler.setCountCommunicationChannels(() => 0)
-    const dep = (reconciler as any).buildChannelReaderDeployment(makeHost(), '', 1)
-    expect(dep.spec.replicas).toBe(1)
-  })
-})
-
-describe('reconcileChannelReaderDeployment — B2: preserve replicas on unsynced cache (409 path)', () => {
-  it('keeps replicas=1 on the replace body when cache is unsynced and existing Deployment has replicas=1', async () => {
-    // Scenario: HCC restarts mid-flight. CC cache is still loading (unsynced).
-    // The existing live Deployment has replicas=1 (channel-reader is running).
-    // reconcileChannelReaderDeployment must NOT scale it to 0.
-    const { reconciler, appsApi, coreApi } = createReconciler()
-
-    // Force the 409 → read-existing → replace path
-    appsApi.createNamespacedDeployment.mockRejectedValue({ code: 409 })
-    appsApi.readNamespacedDeployment.mockResolvedValue({
-      metadata: {
-        name: 'channel-reader-a',
-        namespace: 'channels',
-        resourceVersion: '77',
-        labels: { 'clerum.io/host': 'a' },
-      },
-      spec: { replicas: 1 },
-    })
-    appsApi.replaceNamespacedDeployment.mockResolvedValue({})
-    coreApi.readNamespacedSecret.mockRejectedValue({ code: 404 })
-
-    // CC cache is unsynced; count returns 0
-    reconciler.setIsCommunicationChannelCacheSynced(() => false)
-    reconciler.setCountCommunicationChannels(() => 0)
-
-    await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }))
-
-    // The replace call body must carry replicas=1, not 0
-    expect(appsApi.replaceNamespacedDeployment).toHaveBeenCalledOnce()
-    const replaceBody = appsApi.replaceNamespacedDeployment.mock.calls[0][0]
-      .body as k8s.V1Deployment
-    expect(replaceBody.spec?.replicas).toBe(1)
+    expect((reconciler as any).buildChannelReaderDeployment(makeHost(), '', 1).spec.replicas).toBe(
+      1
+    )
+    expect((reconciler as any).buildChannelReaderDeployment(makeHost(), '', 3).spec.replicas).toBe(
+      1
+    )
+    expect((reconciler as any).buildChannelReaderDeployment(makeHost(), '', 0).spec.replicas).toBe(
+      0
+    )
   })
 })
 
@@ -2630,15 +3036,24 @@ describe('HostReconciler oauth:user-token runtime scope provisioning', () => {
 
   it('fails closed (no oauth:user-token) when the oauth-server probe throws', async () => {
     vi.mocked(issueMcpHostRuntimeTokens).mockClear()
-    const { reconciler } = createReconciler()
-    reconciler.setHostFrontsOAuthServer(async () => {
-      throw new Error('context read failed')
-    })
+    const warnSpy = vi.spyOn(HostContextLogger.prototype, 'warn')
+    try {
+      const { reconciler } = createReconciler()
+      reconciler.setHostFrontsOAuthServer(async () => {
+        throw new Error('context read failed')
+      })
 
-    await reconciler.reconcile(makeHost())
+      await reconciler.reconcile(makeHost())
 
-    expect(lastIssuedScopes()).toEqual([...DEFAULT_FIRST_PARTY_WORKFLOW_CONTROL_SCOPES].sort())
-    expect(lastIssuedScopes()).not.toContain('oauth:user-token')
+      expect(lastIssuedScopes()).toEqual([...DEFAULT_FIRST_PARTY_WORKFLOW_CONTROL_SCOPES].sort())
+      expect(lastIssuedScopes()).not.toContain('oauth:user-token')
+      // A new Host has no retained grant to preserve, so the unknown answer
+      // fails closed at issuance, and says so.
+      const retryWarn = warnSpy.mock.calls.find(([msg]) => String(msg).includes('after retries'))
+      expect(retryWarn?.[1]).toMatchObject({ attempts: 3, err: 'context read failed' })
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 
   it('toggling oauth-server presence changes the runtime-token scope hash (drift re-issues)', () => {
@@ -2670,27 +3085,38 @@ describe('HostReconciler oauth:user-token runtime scope provisioning', () => {
   })
 })
 
-describe('HostReconciler.frontsOAuthServer transient-blip retry (R4-M9)', () => {
+describe('HostReconciler.observeFrontsOAuthServer transient-blip retry (R4-M9)', () => {
   // The oauth-server probe is exercised through the REAL reconciler built by
   // createReconciler() and the REAL setHostFrontsOAuthServer setter — no
-  // hand-minted value. We assert on the private method directly (rather than the
-  // full reconcile) on purpose: the deployment drift guard
-  // (ensureCurrentRuntimeTokenScope) re-mints the token when the scope hash
-  // changes mid-reconcile, so a probe that throws once and then returns `true`
-  // would be MASKED at the public issuance observable — the guard would re-mint
-  // with the recovered `true` value, hiding the collapse. The boolean returned by
-  // frontsOAuthServer IS the observable whose flip drives the churn this fixes.
-  const callFronts = (reconciler: HostReconciler, host: HostCRD): Promise<boolean> =>
+  // hand-minted value. We assert on the private observation directly (rather
+  // than the full reconcile) on purpose: the deployment drift guard
+  // (ensureCurrentRuntimeTokenScope) re-reads the observation mid-reconcile, so
+  // a probe that throws once and then returns `true` would be MASKED at the
+  // public issuance observable. The observation IS the value whose flip drives
+  // the churn this fixes; what an unobserved answer means is decided by its
+  // callers and covered at the reconcile level.
+  const observeFronts = (
+    reconciler: HostReconciler,
+    host: HostCRD
+  ): Promise<
+    | { observed: true; frontsOAuthServer: boolean }
+    | { observed: false; attempts: number; error: unknown }
+  > =>
     (
       reconciler as unknown as {
-        frontsOAuthServer(host: HostCRD): Promise<boolean>
+        observeFrontsOAuthServer(
+          host: HostCRD
+        ): Promise<
+          | { observed: true; frontsOAuthServer: boolean }
+          | { observed: false; attempts: number; error: unknown }
+        >
       }
-    ).frontsOAuthServer(host)
+    ).observeFrontsOAuthServer(host)
 
   it('absorbs a transient throw: probe throws once then returns true → true (blip smoothed)', async () => {
-    // Regression case (T3): against the pre-fix head the throw collapses to
-    // `false` and this assertion fails. With the bounded retry the second
-    // attempt returns the authoritative `true`.
+    // Regression case (T3): without the bounded retry the throw is reported as
+    // unobserved and this assertion fails. With the retry the second attempt
+    // returns the authoritative `true`.
     const { reconciler } = createReconciler()
     let calls = 0
     reconciler.setHostFrontsOAuthServer(async () => {
@@ -2699,7 +3125,10 @@ describe('HostReconciler.frontsOAuthServer transient-blip retry (R4-M9)', () => 
       return true
     })
 
-    await expect(callFronts(reconciler, makeHost())).resolves.toBe(true)
+    await expect(observeFronts(reconciler, makeHost())).resolves.toEqual({
+      observed: true,
+      frontsOAuthServer: true,
+    })
     expect(calls).toBe(2)
   })
 
@@ -2713,29 +3142,367 @@ describe('HostReconciler.frontsOAuthServer transient-blip retry (R4-M9)', () => 
       return false
     })
 
-    await expect(callFronts(reconciler, makeHost())).resolves.toBe(false)
+    await expect(observeFronts(reconciler, makeHost())).resolves.toEqual({
+      observed: true,
+      frontsOAuthServer: false,
+    })
     expect(calls).toBe(1)
   })
 
-  it('fails closed after exhausting retries: probe always throws → false, N attempts, warn logged', async () => {
-    const warnSpy = vi.spyOn(HostContextLogger.prototype, 'warn')
-    try {
-      const { reconciler } = createReconciler()
-      let calls = 0
-      reconciler.setHostFrontsOAuthServer(async () => {
-        calls += 1
-        throw new Error('sustained apiserver outage')
-      })
+  it('reports an unobserved answer after exhausting retries instead of collapsing it to false', async () => {
+    const { reconciler } = createReconciler()
+    let calls = 0
+    const outage = new Error('sustained apiserver outage')
+    reconciler.setHostFrontsOAuthServer(async () => {
+      calls += 1
+      throw outage
+    })
 
-      await expect(callFronts(reconciler, makeHost())).resolves.toBe(false)
-      // Retried up to the bounded ceiling (fix uses 3 total attempts); pre-fix
-      // head would call the probe exactly once.
-      expect(calls).toBe(3)
-      const retryWarn = warnSpy.mock.calls.find(([msg]) => String(msg).includes('after retries'))
-      expect(retryWarn).toBeDefined()
-      expect(retryWarn?.[1]).toMatchObject({ attempts: 3 })
-    } finally {
-      warnSpy.mockRestore()
+    await expect(observeFronts(reconciler, makeHost())).resolves.toEqual({
+      observed: false,
+      attempts: 3,
+      error: outage,
+    })
+    // Retried up to the bounded ceiling (3 total attempts).
+    expect(calls).toBe(3)
+  })
+})
+
+describe('Host Deployment pull Secret from config', () => {
+  it('sets imagePullSecrets on the Host Deployment only for a non-empty Secret name', () => {
+    const original = config.hostImagePullSecretName
+    onTestFinished(() => {
+      config.hostImagePullSecretName = original
+    })
+    const { reconciler } = createReconciler()
+
+    config.hostImagePullSecretName = ''
+    const none = reconciler.buildDeployment(makeHost()).spec!.template!.spec!
+    expect(none.imagePullSecrets).toBeUndefined()
+    // Witness: the Deployment was built from this config.
+    expect(none.containers.find(c => c.name === 'mcp-host')?.image).toBe('clerum/mcp-host:0.6.0')
+
+    config.hostImagePullSecretName = 'regcred'
+    const named = reconciler.buildDeployment(makeHost()).spec!.template!.spec!
+    expect(named.imagePullSecrets).toEqual([{ name: 'regcred' }])
+  })
+})
+
+describe('Host workspace PVC StorageClass from config', () => {
+  // Like the apiserver's ValidatePersistentVolumeClaimUpdate for a claim with no volumeName: the
+  // spec is immutable, apart from volumeName and a nil class moving to a class, "" included. Only
+  // the class a beta annotation names can replace a nil one. The apiserver defaults volumeMode
+  // before it compares. This mock also refuses dropping the annotation, which upstream allows in
+  // that upgrade: it can only refuse more than the apiserver, and ensurePvc keeps annotations.
+  const BETA_CLASS_ANNOTATION = 'volume.beta.kubernetes.io/storage-class'
+  const immutablePvcSpec = ({
+    storageClassName: _class,
+    volumeName: _volume,
+    volumeMode,
+    ...rest
+  }: k8s.V1PersistentVolumeClaimSpec) => ({ ...rest, volumeMode: volumeMode ?? 'Filesystem' })
+  const apiserverPvcReplace =
+    (live: k8s.V1PersistentVolumeClaim) =>
+    async ({ body }: { body: k8s.V1PersistentVolumeClaim }) => {
+      const liveClass = live.spec!.storageClassName
+      const sentClass = body.spec!.storageClassName
+      const betaClass = live.metadata?.annotations?.[BETA_CLASS_ANNOTATION]
+      const classAllowed =
+        sentClass === liveClass ||
+        (liveClass === undefined && (betaClass === undefined || sentClass === betaClass))
+      const allowed =
+        classAllowed &&
+        body.metadata?.annotations?.[BETA_CLASS_ANNOTATION] === betaClass &&
+        isDeepStrictEqual(immutablePvcSpec(body.spec!), immutablePvcSpec(live.spec!))
+      if (!allowed) {
+        throw Object.assign(new Error('spec is immutable after creation'), { code: 422 })
+      }
+      return body
     }
+
+  it('omits storageClassName from the workspace PVC when no class is configured', () => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    const { reconciler } = createReconciler()
+    const buildPvc = (host: HostCRD): k8s.V1PersistentVolumeClaim =>
+      (reconciler as unknown as { buildPvc(h: HostCRD): k8s.V1PersistentVolumeClaim }).buildPvc(
+        host
+      )
+
+    config.hostWorkspaceStorageClassName = undefined
+    const unset = buildPvc(makeHost()).spec!
+    expect(unset).not.toHaveProperty('storageClassName')
+    // Witness: the claim was built and inspected.
+    expect(unset.accessModes).toEqual(['ReadWriteOnce'])
+    expect(unset.resources?.requests?.storage).toBe('10Gi')
+
+    config.hostWorkspaceStorageClassName = 'standard-rwo'
+    expect(buildPvc(makeHost()).spec!.storageClassName).toBe('standard-rwo')
+  })
+
+  it('keeps an explicit empty storageClassName on the workspace PVC', () => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    const { reconciler } = createReconciler()
+
+    config.hostWorkspaceStorageClassName = ''
+    const spec = (
+      reconciler as unknown as { buildPvc(h: HostCRD): k8s.V1PersistentVolumeClaim }
+    ).buildPvc(makeHost()).spec!
+    // "" disables dynamic provisioning; it must not be dropped like an unset class.
+    expect(spec).toHaveProperty('storageClassName', '')
+  })
+
+  // 'standard-rwo' is the class the DefaultStorageClass admission plugin set on a claim created
+  // without one. "" is a claim an earlier CONTEXT_MAPPER_HOST_WORKSPACE_STORAGE_CLASS="" left
+  // behind: the apiserver refuses "" -> nil as it refuses any other class change.
+  it.each(['standard-rwo', ''])(
+    'keeps the live class %j when it replaces an unbound PVC and no class is configured',
+    async liveClass => {
+      const original = config.hostWorkspaceStorageClassName
+      onTestFinished(() => {
+        config.hostWorkspaceStorageClassName = original
+      })
+      config.hostWorkspaceStorageClassName = undefined
+      const { reconciler, coreApi } = createReconciler()
+      // Pending (WaitForFirstConsumer, or a suspended Host), so it has no volumeName.
+      const live: k8s.V1PersistentVolumeClaim = {
+        metadata: {
+          name: 'alpha-host-workspace',
+          namespace: 'mcp-host',
+          uid: 'pvc-uid',
+          labels: {
+            'clerum.io/host': 'alpha-host',
+            'clerum.io/managed-by': 'host-context-controller',
+          },
+          resourceVersion: '7',
+        },
+        spec: {
+          storageClassName: liveClass,
+          volumeMode: 'Filesystem',
+          accessModes: ['ReadWriteOnce'],
+          resources: { requests: { storage: '10Gi' } },
+        },
+        status: { phase: 'Pending' },
+      }
+      coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+      coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+      await expect(
+        (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+      ).resolves.toBe(true)
+      expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+      const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+      expect(body.spec.storageClassName).toBe(liveClass)
+      expect(body.metadata.resourceVersion).toBe('7')
+    }
+  )
+
+  it.each([undefined, 'standard-rwo'])(
+    'keeps the live annotations and finalizers when it replaces an unbound PVC (configured class %s)',
+    async configuredClass => {
+      const original = config.hostWorkspaceStorageClassName
+      onTestFinished(() => {
+        config.hostWorkspaceStorageClassName = original
+      })
+      config.hostWorkspaceStorageClassName = configuredClass
+      const { reconciler, coreApi } = createReconciler()
+      // A Pending claim as other controllers leave it: the scheduler's
+      // selected-node, the provisioner annotation and the pvc-protection finalizer.
+      const liveAnnotations = {
+        'volume.kubernetes.io/selected-node': 'node-a',
+        'volume.kubernetes.io/storage-provisioner': 'pd.csi.storage.gke.io',
+      }
+      const live: k8s.V1PersistentVolumeClaim = {
+        metadata: {
+          name: 'alpha-host-workspace',
+          namespace: 'mcp-host',
+          uid: 'pvc-uid',
+          labels: {
+            'clerum.io/host': 'alpha-host',
+            'clerum.io/managed-by': 'host-context-controller',
+          },
+          annotations: { ...liveAnnotations },
+          finalizers: ['kubernetes.io/pvc-protection'],
+          resourceVersion: '7',
+        },
+        spec: {
+          storageClassName: 'standard-rwo',
+          volumeMode: 'Filesystem',
+          accessModes: ['ReadWriteOnce'],
+          resources: { requests: { storage: '10Gi' } },
+        },
+        status: { phase: 'Pending' },
+      }
+      coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+      coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+      await expect(
+        (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+      ).resolves.toBe(true)
+      // Liveness witness: the unbound-claim replace ran.
+      expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+      const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+      expect(body.metadata.annotations).toEqual(liveAnnotations)
+      expect(body.metadata.finalizers).toEqual(['kubernetes.io/pvc-protection'])
+      expect(body.metadata.labels).toEqual({
+        'clerum.io/managed-by': 'host-context-controller',
+        'clerum.io/host': 'alpha-host',
+      })
+      expect(body.metadata.resourceVersion).toBe('7')
+      expect(body.spec.storageClassName).toBe('standard-rwo')
+    }
+  )
+
+  it.each([
+    { configuredClass: undefined, sentClass: undefined },
+    { configuredClass: 'class-a', sentClass: 'class-a' },
+  ])(
+    'replaces an unbound PVC that has no live class (configured class $configuredClass)',
+    async ({ configuredClass, sentClass }) => {
+      const original = config.hostWorkspaceStorageClassName
+      onTestFinished(() => {
+        config.hostWorkspaceStorageClassName = original
+      })
+      config.hostWorkspaceStorageClassName = configuredClass
+      const { reconciler, coreApi } = createReconciler()
+      // A claim the cluster left without a class: no default StorageClass when it
+      // was created, so the apiserver still allows nil -> class on update.
+      const live: k8s.V1PersistentVolumeClaim = {
+        metadata: {
+          name: 'alpha-host-workspace',
+          namespace: 'mcp-host',
+          uid: 'pvc-uid',
+          labels: {
+            'clerum.io/host': 'alpha-host',
+            'clerum.io/managed-by': 'host-context-controller',
+          },
+          resourceVersion: '7',
+        },
+        spec: {
+          volumeMode: 'Filesystem',
+          accessModes: ['ReadWriteOnce'],
+          resources: { requests: { storage: '10Gi' } },
+        },
+        status: { phase: 'Pending' },
+      }
+      coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+      coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+      await expect(
+        (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+      ).resolves.toBe(true)
+      expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+      const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+      expect(body.spec.storageClassName).toBe(sentClass)
+      expect(body.metadata.resourceVersion).toBe('7')
+    }
+  )
+
+  it('sends the configured class, not the live one, and fails the pass when the apiserver refuses it (#1310)', async () => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    config.hostWorkspaceStorageClassName = 'class-a'
+    const { reconciler, coreApi } = createReconciler()
+    const live: k8s.V1PersistentVolumeClaim = {
+      metadata: {
+        name: 'alpha-host-workspace',
+        namespace: 'mcp-host',
+        uid: 'pvc-uid',
+        labels: {
+          'clerum.io/host': 'alpha-host',
+          'clerum.io/managed-by': 'host-context-controller',
+        },
+        resourceVersion: '7',
+      },
+      spec: {
+        storageClassName: 'class-b',
+        volumeMode: 'Filesystem',
+        accessModes: ['ReadWriteOnce'],
+        resources: { requests: { storage: '10Gi' } },
+      },
+      status: { phase: 'Pending' },
+    }
+    coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+    coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+    await expect(
+      (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+    ).resolves.toBe(false)
+    // Liveness witness: the unbound-claim replace ran. Overwriting the configured
+    // class with the live one would hide the configured/live mismatch (#1310).
+    expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+    const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+    expect(body.spec.storageClassName).toBe('class-a')
+  })
+
+  it.each<{
+    name: string
+    spec: k8s.V1PersistentVolumeClaimSpec
+    annotations: Record<string, string>
+    resolves: boolean
+  }>([
+    {
+      name: 'a size the Pending claim does not have',
+      spec: { resources: { requests: { storage: '5Gi' } } },
+      annotations: {},
+      resolves: false,
+    },
+    {
+      name: 'a class that differs from the beta annotation',
+      spec: {},
+      annotations: { [BETA_CLASS_ANNOTATION]: 'class-b' },
+      resolves: false,
+    },
+    {
+      name: 'the class the beta annotation names',
+      spec: {},
+      annotations: { [BETA_CLASS_ANNOTATION]: 'class-a' },
+      resolves: true,
+    },
+  ])('sends $name and the pass follows the apiserver', async ({ spec, annotations, resolves }) => {
+    const original = config.hostWorkspaceStorageClassName
+    onTestFinished(() => {
+      config.hostWorkspaceStorageClassName = original
+    })
+    config.hostWorkspaceStorageClassName = 'class-a'
+    const { reconciler, coreApi } = createReconciler()
+    const live: k8s.V1PersistentVolumeClaim = {
+      metadata: {
+        name: 'alpha-host-workspace',
+        namespace: 'mcp-host',
+        uid: 'pvc-uid',
+        labels: {
+          'clerum.io/host': 'alpha-host',
+          'clerum.io/managed-by': 'host-context-controller',
+        },
+        annotations,
+        resourceVersion: '7',
+      },
+      spec: {
+        volumeMode: 'Filesystem',
+        accessModes: ['ReadWriteOnce'],
+        resources: { requests: { storage: config.hostWorkspaceStorageSize } },
+        ...spec,
+      },
+      status: { phase: 'Pending' },
+    }
+    coreApi.readNamespacedPersistentVolumeClaim.mockResolvedValue(live)
+    coreApi.replaceNamespacedPersistentVolumeClaim.mockImplementation(apiserverPvcReplace(live))
+
+    await expect(
+      (reconciler as unknown as { ensurePvc(h: HostCRD): Promise<boolean> }).ensurePvc(makeHost())
+    ).resolves.toBe(resolves)
+    // Liveness witness: the unbound-claim replace ran, with what buildPvc sends.
+    expect(coreApi.replaceNamespacedPersistentVolumeClaim).toHaveBeenCalledOnce()
+    const [{ body }] = coreApi.replaceNamespacedPersistentVolumeClaim.mock.calls[0]
+    expect(body.spec.storageClassName).toBe('class-a')
+    expect(body.spec.resources.requests.storage).toBe(config.hostWorkspaceStorageSize)
   })
 })

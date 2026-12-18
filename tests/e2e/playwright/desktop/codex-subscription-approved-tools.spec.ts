@@ -3,7 +3,7 @@
  * connector -> visible Control UI login/configuration/approval -> isolated
  * Desktop login/chat -> persisted MCP receipt -> visible revocation -> denial.
  * Every transition checks UI/state and the saved binding or actual MCP result.
- * E2E_GUARDIAN_ENTRY_POINT: Control UI starts at its application root.
+ * Entry contract: Control UI starts at its application root.
  * E2E_GUARDIAN_IPC_FLOW: Desktop uses real main-process login and chat IPC.
  * Completed messages and MCP evidence replace renderer response waits. Tests
  * never inject IPC calls or authentication. Only the external OAuth and model
@@ -122,13 +122,17 @@ async function openAgentChat(desktop: Page, scenario: Scenario) {
   await expect(
     desktop.getByRole('button', { name: 'Switch chat agent', exact: true })
   ).toContainText(scenario.agentDisplayName)
-  await desktop.getByRole('button', { name: 'Model — Select model', exact: true }).click()
-  // The menu labels an option with the allowlist entry's displayName and
-  // falls back to the model id when there is none (ModelSelector.tsx:276).
-  // Which of the two renders depends on catalog metadata this test does not
-  // own: the deterministic upstream serves a display_name of its own. Keying
-  // on the testid (ModelSelector.tsx:269) anchors this to the same id the
-  // Control UI step bound, instead of to a label sourced outside this spec.
+  // A new chat already shows the Host default on the chip, so match any
+  // model label. Picking that same model only closes the menu without
+  // writing a selection; the chip assertion below still pins the model.
+  await desktop.getByRole('button', { name: /^Model — / }).click()
+  // ModelSelector labels an option with the allowlist entry's displayName and
+  // falls back to the model id when there is none. Which of the two renders
+  // depends on catalog metadata this test does not own: the deterministic
+  // upstream serves a display_name of its own. Keying on the
+  // `model-option-<id>` testid ModelSelector puts on each option anchors this
+  // to the same id the Control UI step bound, instead of to a label sourced
+  // outside this spec.
   const modelOption = desktop.getByTestId(`model-option-${scenario.modelName}`)
   await expect(modelOption).toHaveCount(1)
   await modelOption.click()
@@ -153,8 +157,14 @@ async function receiptApproval(page: Page, scenario: Scenario, previousCalls: nu
 test('unauthenticated agent route guard prevents connector use', async ({ page }) => {
   const scenario = cases[0]!
   const before = await readEvidence(scenario)
-  // Negative protected-route guard: direct navigation must not open the editor.
+  const protectedRoute = `/agents/${scenario.agentName}/connectors`
+  const protectedRouteRequest = page.waitForRequest(
+    request => request.isNavigationRequest() && new URL(request.url()).pathname === protectedRoute
+  )
+  // E2E_GUARDIAN_NAVIGATION: fixture-agent-route-guard — prepared agent route stays protected
   await page.goto(`/agents/${scenario.agentName}/connectors`)
+  const visitedRoute = await protectedRouteRequest
+  expect(new URL(visitedRoute.url()).pathname).toBe(protectedRoute)
   await expect(page.getByLabel('Username or email')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Add connector', exact: true })).toHaveCount(0)

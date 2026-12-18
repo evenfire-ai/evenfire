@@ -45,11 +45,26 @@ export enum LlmErrorCode {
   ControlPlaneUnavailable = 'LLM_CONTROL_PLANE_UNAVAILABLE',
   /**
    * Issue #720 — a subscription proxy reported `upstream_rejected`: the
-   * provider answered a 4xx the proxy has no specific code for (Grok 402/403
-   * entitlement, 404, 409, 422). The same request gets the same answer, so it
-   * is not retryable and never fails over.
+   * provider answered a 4xx the proxy has no specific code for (400, Grok
+   * 402/403 entitlement, 404, 409, 422). #1433 — also an HTTP 400 on a
+   * provider call that no body code maps elsewhere: an OpenAI-family or
+   * Anthropic API-key 400 (`errorClassification.ts`); any numeric HTTP 400
+   * the Vertex SDK surfaces, which includes the Google token endpoint's
+   * `invalid_grant` for a bad service-account key (#1437), and the statuses
+   * `INVALID_ARGUMENT` and `FAILED_PRECONDITION`
+   * (`drivers/googleGenerative.ts`); and a Bedrock `ValidationException` or
+   * unmodeled HTTP 400 (`drivers/bedrockConverse.ts`). Not retryable, and
+   * never a failover trigger.
    */
   UpstreamRejected = 'LLM_UPSTREAM_REJECTED',
+  /**
+   * Issue #1433 — the Host refused a request before dispatch because its text
+   * cannot be sent as written: repairing invalid Unicode (lone UTF-16
+   * surrogates) would make two keys of one object equal
+   * (`llm/wellFormedRequestText.ts`). Nothing left the process; the same
+   * request is refused again, so it is not retryable and never fails over.
+   */
+  RequestTextRejected = 'LLM_REQUEST_TEXT_REJECTED',
   /** One model response asked for more tool calls than the provider contract allows. */
   ToolCallLimitExceeded = 'LLM_TOOL_CALL_LIMIT_EXCEEDED',
   /**
@@ -87,6 +102,14 @@ export enum LlmErrorCode {
    * succeed, the user must choose another model.
    */
   ModelNotAllowed = 'LLM_MODEL_NOT_ALLOWED',
+  /**
+   * The model kept stopping at its output limit in the middle of a tool call,
+   * so the call's arguments were incomplete and the calls of the cut responses
+   * were not executed (calls from earlier, complete responses may have run). Raised by
+   * the tool-use loop once its truncation budget is spent. Terminal: the same
+   * request reproduces the cut, so it is never retryable and never fails over.
+   */
+  OutputTruncated = 'LLM_OUTPUT_TRUNCATED',
 }
 
 /**
@@ -121,6 +144,8 @@ export enum FileReferenceErrorCode {
   /** The file changed since the reference was taken. */
   Stale = 'FILE_REFERENCE_STALE',
   NotAFile = 'FILE_REFERENCE_NOT_A_FILE',
+  /** A location reference names a file, not a folder. */
+  NotAFolder = 'FILE_REFERENCE_NOT_A_FOLDER',
   TooLarge = 'FILE_REFERENCE_TOO_LARGE',
   /** The Host cannot serve this reference (no `gfs.read` scope, or not a GFS source). */
   Unsupported = 'FILE_REFERENCE_UNSUPPORTED',

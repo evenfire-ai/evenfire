@@ -1,4 +1,17 @@
-export type WorkspaceTabKind = 'chat' | 'app' | 'files' | 'settings' | 'preview'
+export type WorkspaceTabKind =
+  | 'chat'
+  | 'app'
+  | 'files'
+  | 'settings'
+  | 'preview'
+  | 'editor'
+  | 'sessions'
+
+/** Opaque references only; protected file metadata remains in the live editor owner. */
+export type EditorTabPayload = {
+  workspaceIncarnation: string
+  entryIncarnation: string
+}
 
 export type SettingsSection = 'connectors' | 'agents' | 'plugins' | 'settings'
 
@@ -37,6 +50,19 @@ export type PreviewTabPayload = {
   fileKind: 'image' | 'markdown' | 'video'
   mimeType?: string
   byteLength: number
+  resourceVersion?: number
+  /** Incremented by generic entity invalidation to remount the preview body. */
+  reloadVersion?: number
+  /** Fail-closed shell for deletion, denial, or a file that is no longer previewable. */
+  unavailable?: boolean
+}
+
+/**
+ * The cross-agent session list. `agentFilter` narrows the table to one agent's
+ * sessions by its reference (`null` = every agent).
+ */
+export type SessionsTabPayload = {
+  agentFilter: string | null
 }
 
 /**
@@ -44,10 +70,14 @@ export type PreviewTabPayload = {
  * `chat` carries `chat`, `app` carries `app`, `settings` carries `settings`,
  * `files` carries `files` (its live gfsUri; multi-instance by path, §3 —
  * supersedes R8's single instance), and `preview` carries `preview` (a file
- * preview, multi-instance by gfsUri — spec 18 §3.B.1).
+ * preview, multi-instance by gfsUri — spec 18 §3.B.1), `editor` carries
+ * only the workspace and entry incarnation needed to find its live owner,
+ * and `sessions` carries `sessions` (the single cross-agent session list).
  */
 export type WorkspaceTab = {
   id: string
+  /** Stable identity for one blank-chat lifetime, independent of tab labels. */
+  draftOwnerId?: string
   kind: WorkspaceTabKind
   title: string
   chat?: ChatTabPayload
@@ -55,6 +85,8 @@ export type WorkspaceTab = {
   settings?: SettingsTabPayload
   files?: FilesTabPayload
   preview?: PreviewTabPayload
+  editor?: EditorTabPayload
+  sessions?: SessionsTabPayload
 }
 
 /**
@@ -66,6 +98,8 @@ export type WorkspaceTabsState = {
   tabs: WorkspaceTab[]
   activeTabId: string | null
 }
+
+export type OpenEditorTabInput = EditorTabPayload & { id: string }
 
 export type OpenChatTabInput = {
   id: string
@@ -105,6 +139,12 @@ export type OpenPreviewTabInput = {
   fileKind: 'image' | 'markdown' | 'video'
   mimeType?: string
   byteLength: number
+  resourceVersion?: number
+}
+
+export type OpenSessionsTabInput = {
+  id: string
+  agentFilter: string | null
 }
 
 /**

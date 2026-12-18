@@ -2,7 +2,6 @@
 # Contract tests for the public local Minikube T0/T1/T2 tooling.
 set -euo pipefail
 set +x
-set +u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 MINIKUBE_DIR="$ROOT/scripts/minikube"
@@ -13,9 +12,6 @@ T2="$MINIKUBE_DIR/t2.sh"
 T0="$MINIKUBE_DIR/t0.sh"
 GFS_FILTER="$MINIKUBE_DIR/filter-gfs-resources.py"
 COMMON="$MINIKUBE_DIR/t2-common.sh"
-TMP_ROOT="$TMPDIR"
-if [ -z "$TMP_ROOT" ]; then TMP_ROOT=/tmp; fi
-set -u
 
 for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minikube-profile-readiness.sh" "$COMMON" "$PREFLIGHT" "$T2" "$T1" "$T0" \
   "$ROOT/scripts/e2e/real-postgres-local-preflight.sh" \
@@ -26,6 +22,7 @@ for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minik
   "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-scenarios.sh" \
+  "$ROOT/scripts/tests/test-branch-profile-lifecycle.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-proxy-runtime.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-control-api-runtime.sh" \
   "$ROOT/scripts/tests/test-minikube-image-capability-fixture.sh" \
@@ -39,6 +36,7 @@ for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minik
   "$ROOT/scripts/tests/test-minikube-mutation-boundary.sh" \
   "$ROOT/scripts/tests/test-minikube-targeted-gfs-sync.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-lock-race.sh" \
+  "$ROOT/scripts/tests/test-minikube-t2-lock-arrival.sh" \
   "$ROOT/scripts/tests/test-minikube-t1-gfs-restore.sh" \
   "$ROOT/scripts/tests/test-real-postgres-local-preflight.sh" \
   "$ROOT/scripts/tests/test-minikube-t1-docker-boundary.sh" \
@@ -51,25 +49,125 @@ for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minik
   "$ROOT/scripts/tests/test-minikube-pre-gate-shadow.sh" \
   "$ROOT/scripts/tests/test-minikube-fenced-recovery-render.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-process-owner.sh" \
+  "$ROOT/scripts/tests/test-minikube-t1-reporter-report.sh" \
   "$ROOT/scripts/tests/test-minikube-explicit-context.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-evidence.sh" \
   "$ROOT/scripts/tests/test-minikube-targeted-health.sh" \
   "$ROOT/scripts/tests/test-minikube-t2-port-forward-refresh.sh"; do
   bash -n "$file"
 done
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-t2-contract.XXXXXX")"
+scenarios_pid=
+docker_env_pid=
+auth_build_pid=
+cleanup() {
+  local pid
+  for pid in "$scenarios_pid" "$docker_env_pid" "$auth_build_pid"; do
+    [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "$scenarios_pid" "$docker_env_pid" "$auth_build_pid"; do
+    [ -z "$pid" ] || wait "$pid" || true
+  done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Keep child logs and caches under the contract's EXIT cleanup.
+export TMPDIR="$tmp"
+
+# These suites own their temporary repositories and mock cluster/Docker
+# state. Run them while the remaining contracts execute, using the existing
+# deadline runner to reap their process groups if this check is interrupted.
+node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-transition-scenarios -- \
+  bash "$ROOT/scripts/tests/test-minikube-t2-scenarios.sh" >"$tmp/scenarios.out" 2>&1 &
+scenarios_pid=$!
+node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-docker-cli -- \
+  bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh" >"$tmp/docker-env.out" 2>&1 &
+docker_env_pid=$!
+# Keep these suites in order and give their fixtures the parent's cleanup.
+# The trailing slash is deliberate: macOS sets TMPDIR with one, and a suite
+# that builds `${TMPDIR}/name` then holds `//` in its paths. Passing it here
+# runs that shape on every host, not only on macOS.
+mkdir "$tmp/fixtures"
+TMPDIR="$tmp/fixtures/" node "$MINIKUBE_DIR/run-with-deadline.mjs" \
+  --timeout-seconds 1200 --label t0-auth-and-build -- \
+  bash -euo pipefail -c 'bash "$1"; bash "$2"; bash "$3"; "$4"' bash \
+  "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh" \
+  "$ROOT/scripts/tests/test-minikube-sync-auth-key-durable.sh" \
+  "$ROOT/scripts/tests/test-minikube-build-section-headers.sh" \
+  "$ROOT/scripts/tests/test-minikube-pull-images.sh" >"$tmp/auth-build.out" 2>&1 &
+auth_build_pid=$!
+
+# shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
+source "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+(
+  minikube_test_fixture_repo_init "$ROOT" "$tmp/mcp-unit-fixture"
+  trap minikube_test_assert_host_unchanged EXIT
+  export T2_PROJECT_DIR="$MINIKUBE_TEST_PROJECT_DIR"
+  unit_bin="$tmp/mcp-unit-bin"
+  mkdir -p "$unit_bin" "$T2_PROJECT_DIR/tests/contracts" \
+    "$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest" "$T2_PROJECT_DIR/rpc-proxy/dist" \
+    "$T2_PROJECT_DIR/control-api/node_modules"
+  cp "$ROOT/tests/contracts/certification-inputs.json" "$T2_PROJECT_DIR/tests/contracts/"
+  printf 'node_modules/\ndist/\n' >"$T2_PROJECT_DIR/.gitignore"
+  git -C "$T2_PROJECT_DIR" add .gitignore tests/contracts/certification-inputs.json
+  git -C "$T2_PROJECT_DIR" commit -qm 'declare fixture test inputs'
+  cat >"$unit_bin/npm" <<'EOF'
+#!/bin/sh
+[ "$1" = test ] || exit 2
+exit "${MCP_FIXTURE_TEST_STATUS:-0}"
+EOF
+  chmod +x "$unit_bin/npm"
+  export PATH="$unit_bin:$PATH"
+  unit_check="$MINIKUBE_DIR/mcp-unit-inputs.mjs"
+  unit_receipt="$tmp/mcp-unit.receipt"
+  printf 'artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
+  printf 'dependency\n' >"$T2_PROJECT_DIR/control-api/node_modules/check.cjs"
+  if MCP_FIXTURE_TEST_STATUS=23 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"; then
+    echo 'FAIL: MCP Host unit handoff did not propagate a failing npm test' >&2
+    exit 1
+  fi
+  [ ! -s "$unit_receipt" ]
+  T2_RUN_ID=t0 MANPATH=/fixture/man-t0 VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
+  unit_inputs="$(cat "$unit_receipt")"
+  printf 'new duration\n' >"$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest/results.json"
+  T2_RUN_ID=pre-gate IMAGE_SOURCE=local HOST_CRD_SCHEMA_PROBE_REF=fixture MANPATH=/fixture/man-pre-gate VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
+  if VITEST_MAX_WORKERS=2 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different worker environment' >&2
+    exit 1
+  fi
+  printf 'changed artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
+  if VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different producer artifact' >&2
+    exit 1
+  fi
+  VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
+  unit_inputs="$(cat "$unit_receipt")"
+  VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
+  printf 'changed dependency\n' >"$T2_PROJECT_DIR/control-api/node_modules/check.cjs"
+  if VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different Control API dependency' >&2
+    exit 1
+  fi
+)
+echo 'PASS: MCP Host unit handoff requires successful tests and matching inputs'
+
 "$ROOT/scripts/tests/test-minikube-t1-port-forward-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t2-process-owner.sh"
+"$ROOT/scripts/tests/test-minikube-t1-reporter-report.sh"
+CODEX_SCRATCH_ROOT="$tmp" node --test "$ROOT/scripts/tests/password-recovery-suite-contract.test.mjs"
 "$ROOT/scripts/tests/test-minikube-explicit-context.sh"
 "$ROOT/scripts/tests/test-minikube-t2-evidence.sh"
 "$ROOT/scripts/tests/test-minikube-targeted-health.sh"
 "$ROOT/scripts/tests/test-minikube-t2-port-forward-refresh.sh"
 "$ROOT/scripts/tests/test-minikube-filter-gfs-resources.sh"
 "$ROOT/scripts/tests/test-minikube-t1-docker-boundary.sh"
-"$ROOT/scripts/tests/test-minikube-pull-images.sh"
 "$ROOT/scripts/tests/test-minikube-k8s-api-egress-policy.sh"
 "$ROOT/scripts/tests/test-minikube-writer-recovery-state.sh"
 "$ROOT/scripts/tests/test-minikube-fenced-recovery-render.sh"
-python3 - "$GFS_FILTER" "$TMP_ROOT" <<'PY'
+python3 - "$GFS_FILTER" "$tmp" <<'PY'
 import os
 import py_compile
 import sys
@@ -88,16 +186,36 @@ finally:
         pass
 PY
 grep -Fq 't0.sh' "$T2"
+# T1 keeps durable reporter evidence (structure and results, no free text) and
+# fails when it cannot be written.
+grep -Fq 't1-reporter-projection.py' "$T1"
+grep -Fq 'T1 reporter evidence could not be persisted' "$T1"
 grep -Fq 'T0_SHELLCHECK=PASS' "$T0"
 grep -Fq 'npm run build' "$T0"
 grep -Fq 'npm test' "$T0"
-grep -Fq 'if [ "${#package_dirs[@]}" -gt 0 ]' "$T0"
+grep -Fq 'if [ -n "$package_list" ]' "$T0"
 grep -Fq 'Ready pod owner ReplicaSet could not be verified' "$ROOT/deploy/scripts/lib/gfs-credential-rollout.sh"
 grep -Fq 'treating marker as stale' "$ROOT/scripts/minikube/pre-gate-sync.sh"
 for identity_file in "$COMMON" "$ROOT/scripts/minikube/sync-auth-key.sh" "$ROOT/scripts/minikube/require-t2-mutation-lock.sh" "$ROOT/scripts/minikube/pre-gate-sync.sh"; do
   grep -Fq 't2_worktree_id' "$identity_file"
 done
 grep -Fq 'bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh"' "$T2"
+# run_t0 runs under the lease owner but does not hold the lease, so its children
+# must not inherit the pinned origin/dev: t2_resolve_origin_dev refuses a pin
+# without T2_SKIP_LOCK=true. Every child starts through t2_run_outside_lease;
+# T0 receives origin/dev explicitly as T0_ORIGIN_DEV.
+# Continuation lines are joined so a wrapped command is checked as one line.
+run_t0_body="$(awk '/^run_t0\(\) \{/{f=1} !f{next} sub(/\\$/, ""){buf=buf $0; next} {print buf $0; buf=""} /^\}/{exit}' "$T2")"
+[ -n "$run_t0_body" ] || { printf 'FAIL: run_t0 not found in t2.sh\n' >&2; exit 1; }
+unwrapped_t0_children="$(printf '%s\n' "$run_t0_body" | grep -E '^[[:space:]]*(bash |T0_PROJECT_DIR=)' | grep -Ev '^[[:space:]]*bash -n ' || true)"
+[ -z "$unwrapped_t0_children" ] || {
+  printf 'FAIL: run_t0 starts a child without t2_run_outside_lease:\n%s\n' "$unwrapped_t0_children" >&2
+  exit 1
+}
+[ "$(printf '%s\n' "$run_t0_body" | grep -Ec '^[[:space:]]*t2_run_outside_lease ')" -eq 4 ] || {
+  printf 'FAIL: run_t0 must start t0.sh, T2_T0_COMMAND, the contract test and the setup-handoff test through t2_run_outside_lease\n' >&2
+  exit 1
+}
 
 required_codes="DEVELOPMENT_SCOPE_REQUIRED PROFILE_OWNERSHIP_MISMATCH PROFILE_BUSY PROFILE_LOCK_REQUIRED HEAD_MARKER_MISMATCH IMAGE_MANIFEST_MISMATCH BOOTSTRAP_REQUIRED CERTIFICATION_REQUIRED SECRET_MISSING CONFIGMAP_MISSING POSTGRES_NOT_READY REAL_PG_REQUIRED_BUT_UNAVAILABLE REAL_PG_SUITE_FAILED REAL_PG_REPORT_INCOMPLETE UNSUPPORTED_T1_CONCURRENCY ZERO_TESTS_EXECUTED PORT_FORWARD_CONFLICT NP08_HCC_AUTHORIZATION_FAILED PLAYWRIGHT_FAILED"
 for code in $required_codes; do
@@ -362,6 +480,24 @@ if [ -z "$post_runtime_process_check_line" ] || [ -z "$complete_pass_line" ] ||
   echo 'FAIL: T2 does not revalidate port-forward ownership before complete PASS' >&2
   exit 1
 fi
+# t2_evidence_init opens every evidence file with `preflight RUNNING`. The
+# planner closes it; each certification writer must close it too, or a PASS
+# attestation keeps a phase whose latest status reads as still running.
+preflight_plan_body="$(awk '/^run_preflight_plan\(\) \{$/,/^\}$/' "$T2")"
+if [ -z "$preflight_plan_body" ] ||
+   ! grep -Fq 't2_evidence_write preflight PASS' <<<"$preflight_plan_body"; then
+  echo 'FAIL: T2 certification evidence never closes the preflight phase opened by t2_evidence_init' >&2
+  exit 1
+fi
+# awk prints an empty line number when nothing matches, so the explicit FAIL
+# below reports the gap instead of pipefail ending the script silently.
+t1_evidence_init_line="$(awk '$0 == "  t2_evidence_init" { line = NR } END { print line }' "$T1")"
+t1_preflight_pass_line="$(awk 'index($0, "t2_evidence_write preflight PASS") { line = NR } END { print line }' "$T1")"
+if [ -z "$t1_evidence_init_line" ] || [ -z "$t1_preflight_pass_line" ] ||
+   [ "$t1_preflight_pass_line" -le "$t1_evidence_init_line" ]; then
+  echo 'FAIL: T1 certification evidence never closes the preflight phase opened by t2_evidence_init' >&2
+  exit 1
+fi
 if ! grep -Fq 'instead of already-synced' "$T2"; then
   echo 'FAIL: final T2 preflight does not require already-synced' >&2
   exit 1
@@ -398,11 +534,51 @@ if grep -Fq 'ADMIN_DSN=' "$COMMON" "$PREFLIGHT"; then
   exit 1
 fi
 
-tmp="$(mktemp -d "$TMP_ROOT/evenfire-t2-contract.XXXXXX")"
-cleanup() {
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
+# The parent T2 record names the T1 evidence it relies on: a stubbed T1 child
+# prints a passing result, the real run_t1 parses it, and the PASS detail that
+# t2_evidence_init's record receives must end with that evidence path.
+ops6_project="$tmp/t1-evidence-project"
+mkdir -p "$ops6_project/scripts/e2e"
+cp "$T1_LOCAL_PREFLIGHT" "$ops6_project/scripts/e2e/real-postgres-local-preflight.sh"
+cat >"$ops6_project/scripts/e2e/minikube-real-postgres.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'invoked\n' >"$OPS6_STUB_MARKER"
+printf 'T1_STATUS=PASS\nT1_TESTS=3\nT1_PASSED_TESTS=3\nT1_PENDING_TESTS=0\n'
+printf 'T1_EXPECTED_FILES=2\nT1_REPORTED_FILES=2\nT1_DURATION_SECONDS=1\n'
+printf 'T1_EVIDENCE=%s\n' "$OPS6_CHILD_EVIDENCE"
+EOF
+ops6_child_evidence="$ops6_project/child-evidence/evidence.json"
+if ! T2_PROJECT_DIR="$ops6_project" T2_EVIDENCE_ROOT="$tmp/t1-evidence-records" T2_TMP_ROOT="$tmp" \
+  T2_HEAD=0123456789abcdef T2_RUN_T1=true MINIKUBE_PROFILE=clerum-t1-evidence T2_CONTEXT=clerum-t1-evidence \
+  OPS6_STUB_MARKER="$tmp/t1-evidence-stub-invoked" OPS6_CHILD_EVIDENCE="$ops6_child_evidence" \
+  bash -c '
+    source "$1"
+    t2_evidence_init
+    run_t1
+    printf "%s\n" "$T2_EVIDENCE_FILE" >"$2"
+  ' bash "$T2" "$tmp/t1-evidence-record-path" >"$tmp/t1-evidence-run.out" 2>&1; then
+  cat "$tmp/t1-evidence-run.out" >&2
+  echo 'FAIL: run_t1 did not accept the stubbed passing T1 result' >&2
+  exit 1
+fi
+if [ ! -f "$tmp/t1-evidence-stub-invoked" ] || ! grep -Fxq "T1_EVIDENCE=$ops6_child_evidence" "$tmp/t1-evidence-run.out"; then
+  echo 'FAIL: the stubbed T1 child did not run or did not print T1_EVIDENCE=' >&2
+  exit 1
+fi
+python3 - "$(cat "$tmp/t1-evidence-record-path")" "$ops6_child_evidence" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+record = json.loads(Path(sys.argv[1]).read_text())
+expected_suffix = "; t1Evidence=" + sys.argv[2]
+last = record["phases"][-1]
+assert last["name"] == "T1" and last["status"] == "PASS", last
+assert last["detail"].endswith(expected_suffix), last["detail"]
+assert record["phase"] == "T1" and record["detail"] == last["detail"], record
+PY
+
 T2_LOCK_ROOT="$tmp/locks" MINIKUBE_PROFILE=clerum-test-contract T2_CONTEXT=clerum-test-contract \
 T2_PROJECT_DIR="$ROOT" T2_BRANCH=test/minikube-contract T2_HEAD=0123456789abcdef \
 T2_ORIGIN_DEV=0123456789abcdef T2_MERGE_BASE=0123456789abcdef \
@@ -410,6 +586,7 @@ bash -c '
   source "$1"
   parsed="$(t2_get_name control-plane/control-postgres)"
   test "$parsed" = "control-plane	control-postgres"
+  T2_ORIGIN_DEV=0123456789abcdef0123456789abcdef01234567
   t2_lock_acquire
   t2_lock_release
 ' bash "$COMMON"
@@ -428,6 +605,7 @@ T2_WORKTREE_ID=contract-worktree \
 bash -c '
   common="$1"
   source "$common"
+  T2_ORIGIN_DEV=0123456789abcdef0123456789abcdef01234567
   t2_lock_acquire
   token="$T2_LOCK_TOKEN"
   export T2_PROJECT_DIR T2_BRANCH T2_HEAD T2_ORIGIN_DEV T2_MERGE_BASE
@@ -461,7 +639,7 @@ EOF
 if T2_LOCK_ROOT="$tmp/locks" MINIKUBE_PROFILE=busy-profile T2_CONTEXT=busy-profile \
   T2_PROJECT_DIR="$ROOT" T2_BRANCH=test/minikube-contract T2_HEAD=0123456789abcdef \
   T2_ORIGIN_DEV=0123456789abcdef T2_MERGE_BASE=0123456789abcdef \
-  bash -c 'source "$1"; t2_lock_acquire' bash "$COMMON" 2>"$tmp/busy.err"; then
+  bash -c 'source "$1"; T2_ORIGIN_DEV=0123456789abcdef0123456789abcdef01234567; t2_lock_acquire' bash "$COMMON" 2>"$tmp/busy.err"; then
   echo 'FAIL: live profile owner was replaced' >&2
   exit 1
 fi
@@ -471,12 +649,26 @@ mkdir -p "$tmp/locks/empty-profile.lock"
 if T2_LOCK_ROOT="$tmp/locks" MINIKUBE_PROFILE=empty-profile T2_CONTEXT=empty-profile \
   T2_PROJECT_DIR="$ROOT" T2_BRANCH=test/minikube-contract T2_HEAD=0123456789abcdef \
   T2_ORIGIN_DEV=0123456789abcdef T2_MERGE_BASE=0123456789abcdef \
-  bash -c 'source "$1"; t2_lock_acquire' bash "$COMMON" 2>"$tmp/empty.err"; then
+  bash -c 'source "$1"; T2_ORIGIN_DEV=0123456789abcdef0123456789abcdef01234567; t2_lock_acquire' bash "$COMMON" 2>"$tmp/empty.err"; then
   echo 'FAIL: an ownerless profile lock was reclaimed' >&2
   exit 1
 fi
 grep -Fq 'PROFILE_BUSY' "$tmp/empty.err"
 grep -Fq 'orphaned' "$tmp/empty.err"
+
+# The lease owner pins origin/dev for its children, so it cannot take the
+# lease without one.
+if T2_LOCK_ROOT="$tmp/locks" MINIKUBE_PROFILE=clerum-unpinned T2_CONTEXT=clerum-unpinned \
+  T2_PROJECT_DIR="$ROOT" T2_BRANCH=test/minikube-contract T2_HEAD=0123456789abcdef \
+  bash -c 'source "$1"; t2_lock_acquire' bash "$COMMON" 2>"$tmp/unpinned.err"; then
+  echo 'FAIL: a lease owner without origin/dev acquired the lock' >&2
+  exit 1
+fi
+grep -Fq 'DEVELOPMENT_SCOPE_REQUIRED: the lease owner has no origin/dev to pin' "$tmp/unpinned.err"
+if [ -e "$tmp/locks/clerum-unpinned.lock" ]; then
+  echo 'FAIL: an unpinned lease owner left a lock behind' >&2
+  exit 1
+fi
 
 cert_root="$tmp/certifications"
 mkdir -p "$cert_root/prior" "$cert_root/current"
@@ -600,6 +792,8 @@ for exit_code in 1 2 7 126 137; do
     source "$1"
     PROJECT_DIR="$T1_EXIT_ROOT"
     T1_TMP_DIR="$(mktemp -d)"
+    # Production T1 always calls t2_evidence_init before any suite runs.
+    T2_EVIDENCE_DIR="$T1_TMP_DIR/evidence"
     trap '\''rm -rf "$T1_TMP_DIR"'\'' EXIT
     list_real_pg_files() {
       printf "%s\\n" "$T1_EXIT_ROOT/control-api/test/fake.realPostgres.test.ts"
@@ -634,6 +828,73 @@ if T2_PUBLIC_BASE_REF=nonexistent-ref-for-contract \
   exit 1
 fi
 
+fixture_repo="$tmp/public-fixture-repo"
+mkdir -p "$fixture_repo/control-api/test" "$fixture_repo/external-rest-api/src/__tests__"
+git init -q -b dev "$fixture_repo"
+git -C "$fixture_repo" config user.email test@example.invalid
+git -C "$fixture_repo" config user.name boundary-test
+printf 'base\n' >"$fixture_repo/README.md"
+git -C "$fixture_repo" add README.md
+git -C "$fixture_repo" commit -q -m base
+fixture_base="$(git -C "$fixture_repo" rev-parse HEAD)"
+{
+  printf '%s\n' "const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL ?? 'postgresql://postgres@127.0.0.1/postgres'"
+  printf '%s\n' "const databaseUrl = 'postgresql://postgres@127.0.0.7:5432/postgres'"
+  printf '%s\n' "const localDatabaseUrl = 'postgresql://localhost/tracing_test'"
+  printf '%s\n' "const issued = { token: 'synthetic-replacement-token', password: 'synthetic-valid-password' }"
+  printf '%s\n' "const callbackUrl = 'http://127.0.0.1:36148/callback'"
+} >"$fixture_repo/control-api/test/example.realPostgres.integration.test.ts"
+if ! T2_PUBLIC_ROOT="$fixture_repo" T2_PUBLIC_BASE_REF="$fixture_base" \
+  bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh"; then
+  echo 'FAIL: public boundary rejected synthetic source/test fixtures' >&2
+  exit 1
+fi
+
+assert_public_boundary_rejects_source_fixture() {
+  local name="$1" source_line="$2" expected_reason="$3"
+  local case_repo="$tmp/public-source-${name}"
+  mkdir -p "$case_repo/control-api/test"
+  git init -q -b dev "$case_repo"
+  git -C "$case_repo" config user.email test@example.invalid
+  git -C "$case_repo" config user.name boundary-test
+  printf 'base\n' >"$case_repo/README.md"
+  git -C "$case_repo" add README.md
+  git -C "$case_repo" commit -q -m base
+  local case_base
+  case_base="$(git -C "$case_repo" rev-parse HEAD)"
+  printf '%s\n' "$source_line" >"$case_repo/control-api/test/sourceFixture.test.ts"
+  if T2_PUBLIC_ROOT="$case_repo" T2_PUBLIC_BASE_REF="$case_base" \
+    bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" \
+    >"$tmp/${name}.out" 2>"$tmp/${name}.err"; then
+    echo "FAIL: public boundary accepted unsafe source fixture: $name" >&2
+    exit 1
+  fi
+  grep -Fq "$expected_reason" "$tmp/${name}.err"
+}
+
+assert_public_boundary_rejects_source_fixture \
+  nearby-admin-url \
+  "const adminUrl = 'postgresql://postgres@database.""internal/catalog'" \
+  'private PostgreSQL URL'
+assert_public_boundary_rejects_source_fixture \
+  nearby-example \
+  "const example = 'postgresql://postgres@10.""20.30.40/catalog'" \
+  'private PostgreSQL URL'
+assert_public_boundary_rejects_source_fixture \
+  later-private-url \
+  "const urls = ['postgresql://localhost/catalog', 'postgresql://database.""internal/catalog']" \
+  'private PostgreSQL URL'
+assert_public_boundary_rejects_source_fixture \
+  credentialed-loopback \
+  "const fixture = 'postgresql://app:""secret@127.0.0.1/catalog'" \
+  'credentialed PostgreSQL URL'
+# A test path does not exempt a credential value: only the shared fixture
+# marker convention (for example a `synthetic-` value) does.
+assert_public_boundary_rejects_source_fixture \
+  unmarked-test-credential \
+  "const issued = { pass""word: 'valid-password' }" \
+  'credential assignment'
+
 public_repo="$tmp/public-repo"
 mkdir -p "$public_repo"
 git init -q -b dev "$public_repo"
@@ -649,6 +910,36 @@ if T2_PUBLIC_ROOT="$public_repo" T2_PUBLIC_BASE_REF="$public_base" \
   echo 'FAIL: public boundary ignored a secret in an untracked file' >&2
   exit 1
 fi
+malicious_repo="$tmp/public-malicious-repo"
+mkdir -p "$malicious_repo"
+git init -q -b dev "$malicious_repo"
+git -C "$malicious_repo" config user.email test@example.invalid
+git -C "$malicious_repo" config user.name boundary-test
+printf 'base\n' >"$malicious_repo/README.md"
+git -C "$malicious_repo" add README.md
+git -C "$malicious_repo" commit -q -m base
+malicious_base="$(git -C "$malicious_repo" rev-parse HEAD)"
+# Split literals keep these values out of this script's own diff, which the
+# boundary scans; the materialized file holds them whole.
+printf '%s\n' \
+  'DATABASE_URL=postgresql://db_user:''prod_password@127.0.0.1/postgres' \
+  'PUBLIC_CALLBACK=http://127.0.0.1:18443/status' \
+  'pass''word: "ProdCustomerPassword123"' \
+  'Authorization: Bear''er abcdefghijklmnopqrstuvwxyz1234567890' \
+  '-----BEGIN PRIVATE'' KEY-----' \
+  >"$malicious_repo/materialized.txt"
+printf 'empty\n' >"$malicious_repo/.env"
+if T2_PUBLIC_ROOT="$malicious_repo" T2_PUBLIC_BASE_REF="$malicious_base" \
+  bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" 2>"$tmp/malicious-public.err"; then
+  echo 'FAIL: public boundary accepted materialized private boundary values' >&2
+  exit 1
+fi
+grep -Fq 'credentialed PostgreSQL URL' "$tmp/malicious-public.err"
+grep -Fq 'private runtime URL' "$tmp/malicious-public.err"
+grep -Fq 'credential assignment' "$tmp/malicious-public.err"
+grep -Fq 'bearer token' "$tmp/malicious-public.err"
+grep -Fq 'private key' "$tmp/malicious-public.err"
+grep -Fq 'sensitive file name' "$tmp/malicious-public.err"
 
 # A logger test asserts the redaction marker under a secret-named key; that is
 # not a credential. A real value, or one that merely contains the marker, is.
@@ -692,7 +983,119 @@ for leaked in \
     exit 1
   fi
 done
-bash "$ROOT/scripts/tests/test-minikube-t2-scenarios.sh"
+# A key that is the content of a string literal ending in `=` or `:` is test
+# data, not an assignment: the quote after it closes that literal, so the text
+# up to the next quote is code. A real assignment later on the line, or a key
+# inside a literal of the other quote type, is still a credential.
+string_key="password="
+printf "const shape = { label: '%s', value: '%s' }\n" "$string_key" "$marker_value" >"$marker_repo/client.ts"
+if ! T2_PUBLIC_ROOT="$marker_repo" T2_PUBLIC_BASE_REF="$marker_base" \
+  bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" >"$tmp/marker-boundary.out" 2>"$tmp/marker-boundary.err"; then
+  echo 'FAIL: public boundary read a key inside a string literal as a credential assignment' >&2
+  cat "$tmp/marker-boundary.err" >&2
+  exit 1
+fi
+if ! grep -Fxq 'PUBLIC_BOUNDARY_PASS' "$tmp/marker-boundary.out"; then
+  echo 'FAIL: public boundary accepted the string-literal key without reporting PUBLIC_BOUNDARY_PASS' >&2
+  exit 1
+fi
+for leaked in \
+  "const shape = { label: '$string_key', password: '$marker_value' }" \
+  "const line = \"$string_key'$marker_value'\"" \
+  "// it's $string_key'$marker_value'"; do
+  printf '%s\n' "$leaked" >"$marker_repo/client.ts"
+  if T2_PUBLIC_ROOT="$marker_repo" T2_PUBLIC_BASE_REF="$marker_base" \
+    bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" 2>"$tmp/marker-boundary.err"; then
+    echo "FAIL: public boundary accepted a credential assignment ($leaked)" >&2
+    exit 1
+  fi
+  if ! grep -Fq -- '- client.ts: credential assignment' "$tmp/marker-boundary.err"; then
+    echo "FAIL: public boundary rejected ($leaked) for another reason" >&2
+    cat "$tmp/marker-boundary.err" >&2
+    exit 1
+  fi
+done
+bearer_repo="$tmp/public-bearer-fixture-repo"
+mkdir -p "$bearer_repo"
+git init -q -b dev "$bearer_repo"
+git -C "$bearer_repo" config user.email test@example.invalid
+git -C "$bearer_repo" config user.name boundary-test
+printf 'base\n' >"$bearer_repo/README.md"
+git -C "$bearer_repo" add README.md
+git -C "$bearer_repo" commit -q -m base
+bearer_base="$(git -C "$bearer_repo" rev-parse HEAD)"
+bearer_fixture_path='tests/e2e/playwright/profile-ui-recovery-fixture.mjs'
+bearer_other_path='tests/e2e/playwright/other-fixture.mjs'
+bearer_value='synthetic-profile-recovery-token'
+bearer_prefix='Bearer '
+bearer_marker='PUBLIC_SYNTHETIC_BEARER_FIXTURE'
+exact_bearer_line="const syntheticBearer = '${bearer_prefix}${bearer_value}' // $bearer_marker"
+bearer_fixtures_dir="$bearer_repo/tests/e2e/playwright"
+mkdir -p "$bearer_fixtures_dir"
+printf '%s\n' "$exact_bearer_line" >"$bearer_repo/$bearer_fixture_path"
+if ! T2_PUBLIC_ROOT="$bearer_repo" T2_PUBLIC_BASE_REF="$bearer_base" \
+  bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" >"$tmp/bearer-boundary.out" 2>"$tmp/bearer-boundary.err"; then
+  echo 'FAIL: public boundary rejected the exact marked synthetic bearer fixture' >&2
+  cat "$tmp/bearer-boundary.err" >&2
+  exit 1
+fi
+if ! grep -Fxq 'PUBLIC_BOUNDARY_PASS' "$tmp/bearer-boundary.out"; then
+  echo 'FAIL: marked synthetic bearer fixture passed without PUBLIC_BOUNDARY_PASS' >&2
+  exit 1
+fi
+reject_bearer_fixture() {
+  local relative_path="$1"
+  shift
+  local fixture="$bearer_repo/$relative_path"
+  rm -f -- "$bearer_repo/$bearer_fixture_path" "$bearer_repo/$bearer_other_path"
+  mkdir -p "$(dirname "$fixture")"
+  printf '%s\n' "$@" >"$fixture"
+  if T2_PUBLIC_ROOT="$bearer_repo" T2_PUBLIC_BASE_REF="$bearer_base" \
+    bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" \
+      >"$tmp/bearer-boundary.out" 2>"$tmp/bearer-boundary.err"; then
+    echo "FAIL: public boundary accepted an unauthorized bearer fixture at $relative_path" >&2
+    exit 1
+  fi
+  if ! grep -Fq -- "- $relative_path: bearer token" "$tmp/bearer-boundary.err"; then
+    echo "FAIL: public boundary rejected $relative_path for another reason" >&2
+    cat "$tmp/bearer-boundary.err" >&2
+    exit 1
+  fi
+}
+unmarked_bearer_line="const syntheticBearer = '${bearer_prefix}${bearer_value}'"
+reject_bearer_fixture "$bearer_fixture_path" "$unmarked_bearer_line"
+reject_bearer_fixture "$bearer_other_path" "$exact_bearer_line"
+altered_bearer_line="const syntheticBearer = '${bearer_prefix}${bearer_value}-altered' // $bearer_marker"
+reject_bearer_fixture "$bearer_fixture_path" "$altered_bearer_line"
+extra_bearer_value='synthetic-added-token-value'
+extra_bearer_line="const extraBearer = '${bearer_prefix}${extra_bearer_value}'"
+reject_bearer_fixture "$bearer_fixture_path" "$exact_bearer_line" "$extra_bearer_line"
+case_variant_repo="$tmp/public-bearer-case-variant-repo"
+mkdir -p "$case_variant_repo"
+git init -q -b dev "$case_variant_repo"
+git -C "$case_variant_repo" config user.email test@example.invalid
+git -C "$case_variant_repo" config user.name boundary-test
+printf 'base\n' >"$case_variant_repo/README.md"
+git -C "$case_variant_repo" add README.md
+git -C "$case_variant_repo" commit -q -m base
+case_variant_base="$(git -C "$case_variant_repo" rev-parse HEAD)"
+case_variant_path='Tests/E2E/Playwright/profile-ui-recovery-fixture.mjs'
+mkdir -p "$(dirname "$case_variant_repo/$case_variant_path")"
+printf '%s\n' "$exact_bearer_line" >"$case_variant_repo/$case_variant_path"
+if T2_PUBLIC_ROOT="$case_variant_repo" T2_PUBLIC_BASE_REF="$case_variant_base" \
+  bash "$ROOT/scripts/tests/test-minikube-t2-public-boundary.sh" \
+    >"$tmp/bearer-case-variant-boundary.out" 2>"$tmp/bearer-case-variant-boundary.err"; then
+  echo 'FAIL: public boundary accepted the case-variant synthetic bearer fixture path' >&2
+  exit 1
+fi
+if ! grep -Fq -- "- $case_variant_path: bearer token" "$tmp/bearer-case-variant-boundary.err"; then
+  echo 'FAIL: case-variant fixture was rejected for another reason' >&2
+  cat "$tmp/bearer-case-variant-boundary.err" >&2
+  exit 1
+fi
+echo 'PASS: public boundary accepts only the exact marked synthetic bearer fixture'
+echo 'PASS: public boundary reads a string-literal key as data and still rejects real assignments'
+
 bash "$ROOT/scripts/tests/test-minikube-t2-proxy-runtime.sh"
 bash "$ROOT/scripts/tests/test-minikube-t2-control-api-runtime.sh"
 bash "$ROOT/scripts/tests/test-minikube-profile-readiness.sh"
@@ -702,18 +1105,26 @@ bash "$ROOT/scripts/tests/test-minikube-gfs-provision-order.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-sync-state.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-restore.sh"
 python3 "$ROOT/scripts/tests/test-discover-configmap-key-consumers-properties.py"
-bash "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh"
-bash "$ROOT/scripts/tests/test-minikube-sync-auth-key-durable.sh"
 bash "$ROOT/scripts/tests/test-minikube-mutation-boundary.sh"
 bash "$ROOT/scripts/tests/test-minikube-targeted-gfs-sync.sh"
 bash "$ROOT/scripts/tests/test-minikube-t2-lock-race.sh"
 bash "$ROOT/scripts/tests/test-minikube-t1-gfs-restore.sh"
 bash "$ROOT/scripts/tests/test-real-postgres-local-preflight.sh"
 bash "$ROOT/scripts/tests/test-minikube-port-forward-owner.sh"
-bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh"
 bash "$ROOT/scripts/tests/test-minikube-build-images-hardening.sh"
-bash "$ROOT/scripts/tests/test-minikube-build-section-headers.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-shadow.sh"
 
 bash "$ROOT/scripts/tests/test-minikube-image-capability-fixture.sh"
+
+contract_status=0
+wait "$scenarios_pid" || contract_status=$?
+scenarios_pid=
+cat "$tmp/scenarios.out"
+wait "$docker_env_pid" || contract_status=$?
+docker_env_pid=
+cat "$tmp/docker-env.out"
+wait "$auth_build_pid" || contract_status=$?
+auth_build_pid=
+cat "$tmp/auth-build.out"
+[ "$contract_status" -eq 0 ] || exit "$contract_status"
 printf 'PASS: local Minikube T0/T1/T2 contract checks\n'

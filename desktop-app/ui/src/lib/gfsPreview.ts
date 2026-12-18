@@ -11,6 +11,7 @@ import { gfsVideoPreviewMimeType } from './gfsVideoPreview'
  * "previewable, and as what" (spec 18 §3.B.2).
  */
 export type GfsPreviewResource = Pick<GfsDriveResource, 'bytes' | 'gfsUri' | 'name'> &
+  Partial<Pick<GfsDriveResource, 'version'>> &
   ({ kind: 'image'; mimeType: string } | { kind: 'markdown' } | { kind: 'video'; mimeType: string })
 
 /**
@@ -22,7 +23,8 @@ export type GfsPreviewResource = Pick<GfsDriveResource, 'bytes' | 'gfsUri' | 'na
  * falls back to download).
  */
 export function resolveGfsPreview(
-  resource: Pick<GfsDriveResource, 'bytes' | 'gfsUri' | 'name'>
+  resource: Pick<GfsDriveResource, 'bytes' | 'gfsUri' | 'name'> &
+    Partial<Pick<GfsDriveResource, 'version'>>
 ): GfsPreviewResource | null {
   const imageMimeType = gfsImagePreviewMimeType(resource.name)
   if (imageMimeType) {
@@ -32,10 +34,17 @@ export function resolveGfsPreview(
       mimeType: imageMimeType,
       name: resource.name,
       bytes: resource.bytes,
+      ...(resource.version !== undefined ? { version: resource.version } : {}),
     }
   }
   if (isGfsMarkdownPreviewFile(resource.name)) {
-    return { gfsUri: resource.gfsUri, kind: 'markdown', name: resource.name, bytes: resource.bytes }
+    return {
+      gfsUri: resource.gfsUri,
+      kind: 'markdown',
+      name: resource.name,
+      bytes: resource.bytes,
+      ...(resource.version !== undefined ? { version: resource.version } : {}),
+    }
   }
   const videoMimeType = gfsVideoPreviewMimeType(resource.name)
   if (videoMimeType) {
@@ -45,6 +54,7 @@ export function resolveGfsPreview(
       mimeType: videoMimeType,
       name: resource.name,
       bytes: resource.bytes,
+      ...(resource.version !== undefined ? { version: resource.version } : {}),
     }
   }
   return null
@@ -58,4 +68,33 @@ export function isGfsPreviewFile(fileName: string): boolean {
     isGfsMarkdownPreviewFile(fileName) ||
     gfsVideoPreviewMimeType(fileName) !== null
   )
+}
+
+export type GfsResourceOpenTarget =
+  | { kind: 'preview'; preview: GfsPreviewResource }
+  | { kind: 'files'; gfsUri: string }
+
+/**
+ * Where a resolved GFS resource opens inside the app: previewable files in a
+ * preview, everything else (folders, non-previewable files) in the files
+ * browser at the resolved `gfsUri`.
+ */
+export function gfsResourceOpenTarget(resource: {
+  gfsUri: string
+  name: string
+  kind: string
+  bytes?: number | null
+  version?: number
+}): GfsResourceOpenTarget {
+  // Only a file can be previewable: a folder named `notes.md` still opens in the browser.
+  const preview =
+    resource.kind === 'file'
+      ? resolveGfsPreview({
+          gfsUri: resource.gfsUri,
+          name: resource.name,
+          bytes: resource.bytes ?? 0,
+          version: resource.version,
+        })
+      : null
+  return preview ? { kind: 'preview', preview } : { kind: 'files', gfsUri: resource.gfsUri }
 }

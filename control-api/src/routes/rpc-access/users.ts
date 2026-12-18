@@ -1,5 +1,5 @@
 import express, { Router } from 'express'
-import type { Request } from 'express'
+import type { Request, Response } from 'express'
 import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
@@ -14,6 +14,7 @@ import {
   resolveInvocableMcpServersForContexts,
 } from '../../services/access/mcpInvocable.js'
 import {
+  type AuthorizedRpcHostAccess,
   type RpcHostAccessDenialReason,
   type RpcHostAccessDirectory,
   authorizeRpcHostAccess,
@@ -24,6 +25,10 @@ import {
   DirectRunBindingConflictError,
 } from '../../services/tracing/directRunAttributionBindingService.js'
 import { parseDirectRunBindingRequest } from '../../services/tracing/directRunBindingRequest.js'
+import {
+  HostEdgeAssertionBindingError,
+  issueHostEdgeAssertion,
+} from '../../utils/auth/hostEdgeAssertion.js'
 
 type RpcAccessUsersRouterOptions = {
   bindingService: Pick<DirectRunAttributionBindingService, 'bind'>
@@ -48,14 +53,51 @@ const HOST_ACCESS_SCOPES = [
 
 type RpcAuthedRequest = Request & { rpcAuth?: RpcAccessClaims }
 
-function logHostAccessDenial(
+/**
+ * Response header that tells rpc-proxy why control-api denied Host access. The
+ * 403 body stays exactly `{"error":"Forbidden"}` (a pinned 21-byte contract);
+ * the reason travels out of band so rpc-proxy can tell removed access from
+ * other denials. Scope denials from the auth middleware carry no such header.
+ */
+export const HOST_ACCESS_DENIAL_REASON_HEADER = 'x-host-access-denial-reason'
+
+function denyHostAccess(
   req: RpcAuthedRequest,
+  res: Response,
   reason: RpcHostAccessDenialReason | 'claims_missing'
 ): void {
   req.log?.warn(
     { event: 'rpc_host_access_denied', reason },
     'rpc host access denied by control-plane authority'
   )
+  res.setHeader(HOST_ACCESS_DENIAL_REASON_HEADER, reason)
+  res.status(403).json({ error: 'Forbidden' })
+}
+
+/**
+ * Signs the Host edge assertion for an authorized V1 Host access. Every claim comes from the
+ * verified RPC token or from the authorized connection; the lifetime ends no later than the
+ * token. Returns null, after answering 401 as for an expired token, when the token ends in the
+ * second of issue.
+ */
+function issueV1HostEdgeAssertion(
+  res: Response,
+  claims: RpcAccessClaims,
+  connection: AuthorizedRpcHostAccess
+): string | null {
+  try {
+    return issueHostEdgeAssertion({
+      v: 1,
+      sub: claims.sub,
+      host: `${config.hostsNamespace}/${connection.hostRef}`,
+      expBound: claims.exp,
+      fields: { teamId: claims.teamId, scopes: claims.scopes },
+    })
+  } catch (error) {
+    if (!(error instanceof HostEdgeAssertionBindingError)) throw error
+    res.status(401).json({ error: 'Unauthorized' })
+    return null
+  }
 }
 
 async function bindDirectRunWithinBudget(
@@ -131,7 +173,8 @@ export function createRpcAccessUsersRouter(
           config.mcpServersNamespace,
           userContexts.contextIds,
           req.params.userId,
-          { query: (text, values) => pool.query(text, values) }
+          { query: (text, values) => pool.query(text, values) },
+          config.contextsNamespace
         )
         res.status(200).json({
           userId: req.params.userId,
@@ -160,6 +203,7 @@ export function createRpcAccessUsersRouter(
           gateway,
           {
             mcpServersNamespace: config.mcpServersNamespace,
+            contextsNamespace: config.contextsNamespace,
             hostsNamespace: config.hostsNamespace,
             agentNames,
             userId: req.params.userId,
@@ -187,8 +231,7 @@ export function createRpcAccessUsersRouter(
         const hostRef = String(req.params.hostRef || '').trim()
         const claims = req.rpcAuth
         if (!claims) {
-          logHostAccessDenial(req, 'claims_missing')
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, 'claims_missing')
           return
         }
         const authorization = await authorizeRpcHostAccess(
@@ -199,11 +242,12 @@ export function createRpcAccessUsersRouter(
           directory
         )
         if (!authorization.authorized) {
-          logHostAccessDenial(req, authorization.reason)
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, authorization.reason)
           return
         }
-        res.status(200).json(authorization.connection)
+        const edgeAssertion = issueV1HostEdgeAssertion(res, claims, authorization.connection)
+        if (edgeAssertion === null) return
+        res.status(200).json({ ...authorization.connection, edgeAssertion })
       } catch (error) {
         next(error)
       }
@@ -221,8 +265,7 @@ export function createRpcAccessUsersRouter(
         const claims = req.rpcAuth
         const binding = parseDirectRunBindingRequest(req.body)
         if (!claims) {
-          logHostAccessDenial(req, 'claims_missing')
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, 'claims_missing')
           return
         }
         if (!binding) {
@@ -238,10 +281,12 @@ export function createRpcAccessUsersRouter(
           directory
         )
         if (!authorization.authorized) {
-          logHostAccessDenial(req, authorization.reason)
-          res.status(403).json({ error: 'Forbidden' })
+          denyHostAccess(req, res, authorization.reason)
           return
         }
+        // Signed before the binding, so a token that has no lifetime left records nothing.
+        const edgeAssertion = issueV1HostEdgeAssertion(res, claims, authorization.connection)
+        if (edgeAssertion === null) return
 
         const bindingStatus = await bindDirectRunWithinBudget(
           bindingService,
@@ -259,6 +304,7 @@ export function createRpcAccessUsersRouter(
           res.status(200).json({
             ...authorization.connection,
             bindingStatus: 'recorded',
+            edgeAssertion,
           })
           return
         }
@@ -277,6 +323,7 @@ export function createRpcAccessUsersRouter(
         res.status(200).json({
           ...authorization.connection,
           bindingStatus: 'unavailable',
+          edgeAssertion,
         })
       } catch (error) {
         next(error)

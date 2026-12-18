@@ -1,8 +1,29 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { type SessionKey, serializeSessionKey } from '../../../session/types'
 import { ConversationError } from '../../errors'
+import { UnifiedApprovalGateController } from '../../extensions/mcpApprovalGateController'
+import type { ToolRegistry } from '../../interfaces'
 import { ConversationState, PendingApproval } from '../../types'
 import { ConversationManager } from '../conversation'
+
+/** Ordinary-consent fixtures come from the real producer, including scope. */
+function ordinaryApproval(fixture: PendingApproval): PendingApproval {
+  const registry: ToolRegistry = { get: () => null, register: () => {}, listDefinitions: () => [] }
+  const gate = new UnifiedApprovalGateController(registry, {
+    defaultPolicy: 'channel_users',
+    channels: {},
+    tools: { [fixture.tool_name]: true },
+  })
+  const result = gate.beforeTool(fixture.tool_name, fixture.parameters)
+  if (typeof result !== 'object') throw new Error('Ordinary approval producer did not suspend')
+  return {
+    ...result.approval,
+    request_id: fixture.request_id,
+    tool_call_id: fixture.tool_call_id,
+    description: fixture.description,
+    context_snapshot: fixture.context_snapshot,
+  }
+}
 
 describe('ConversationManager — state machine', () => {
   let manager: ConversationManager
@@ -218,61 +239,70 @@ describe('ConversationManager — approval transitions', () => {
     expect(conv.state).toBe(ConversationState.Processing)
   })
 
-  it('should add MCP server prefix to auto_approved_tools on any approval', async () => {
+  it('should not add an MCP server prefix or the tool name on a plain approval', async () => {
     const conv = await manager.getOrCreate('user-1')
     await manager.startTurn(conv, 'Insert data', 'test-task')
 
-    await manager.suspendForApproval(conv, {
-      request_id: 'req-1',
-      tool_name: 'mongodb-server__insert_many',
-      parameters: { collection: 'test' },
-      description: 'MongoDB insert',
-      tool_call_id: 'tc_1',
-      context_snapshot: [],
-    })
+    await manager.suspendForApproval(
+      conv,
+      ordinaryApproval({
+        request_id: 'req-1',
+        tool_name: 'mongodb-server__insert_many',
+        parameters: { collection: 'test' },
+        description: 'MongoDB insert',
+        tool_call_id: 'tc_1',
+        context_snapshot: [],
+      })
+    )
 
-    // Approve without alwaysApprove — should still add server prefix
+    // Approve without alwaysApprove — must not allowlist the server or the tool
     await manager.approve(conv, false)
-    expect(conv.auto_approved_tools.has('mongodb-server')).toBe(true)
-    // Individual tool name should NOT be in the set (only server prefix)
+    expect(conv.auto_approved_tools.has('mongodb-server')).toBe(false)
     expect(conv.auto_approved_tools.has('mongodb-server__insert_many')).toBe(false)
   })
 
-  it('should add both server prefix and tool name on alwaysApprove for MCP tool', async () => {
+  it('should add only the exact tool name, not the server prefix, on alwaysApprove', async () => {
     const conv = await manager.getOrCreate('user-2')
     await manager.startTurn(conv, 'List tables', 'test-task')
 
-    await manager.suspendForApproval(conv, {
-      request_id: 'req-2',
-      tool_name: 'airtable-server__list_tables',
-      parameters: {},
-      description: 'Airtable list',
-      tool_call_id: 'tc_2',
-      context_snapshot: [],
-    })
+    await manager.suspendForApproval(
+      conv,
+      ordinaryApproval({
+        request_id: 'req-2',
+        tool_name: 'airtable-server__list_tables',
+        parameters: {},
+        description: 'Airtable list',
+        tool_call_id: 'tc_2',
+        context_snapshot: [],
+      })
+    )
 
     await manager.approve(conv, true)
-    expect(conv.auto_approved_tools.has('airtable-server')).toBe(true)
+    expect(conv.auto_approved_tools.has('airtable-server')).toBe(false)
     expect(conv.auto_approved_tools.has('airtable-server__list_tables')).toBe(true)
   })
 
   it('should NOT add server prefix for non-MCP tools (no __ separator)', async () => {
     const conv = await manager.getOrCreate('user-3')
-    await manager.startTurn(conv, 'Run shell', 'test-task')
+    await manager.startTurn(conv, 'Trigger a workflow', 'test-task')
 
-    await manager.suspendForApproval(conv, {
-      request_id: 'req-3',
-      tool_name: 'shell_exec',
-      parameters: { command: 'ls' },
-      description: 'Shell command',
-      tool_call_id: 'tc_3',
-      context_snapshot: [],
-    })
+    // workflow_trigger is a non-MCP tool outside SESSION_SCOPED_APPROVAL_TOOLS.
+    await manager.suspendForApproval(
+      conv,
+      ordinaryApproval({
+        request_id: 'req-3',
+        tool_name: 'workflow_trigger',
+        parameters: { recipe: 'report' },
+        description: 'Workflow trigger',
+        tool_call_id: 'tc_3',
+        context_snapshot: [],
+      })
+    )
 
-    // Non-MCP tool: approve adds wildcard "*" for "approve once, run all" within this turn
+    // A plain approval must not allowlist '*' or the exact tool name
     await manager.approve(conv, false)
-    expect(conv.auto_approved_tools.has('*')).toBe(true)
-    expect(conv.auto_approved_tools.has('shell_exec')).toBe(false) // individual tool NOT added without alwaysApprove
+    expect(conv.auto_approved_tools.has('*')).toBe(false)
+    expect(conv.auto_approved_tools.has('shell_exec')).toBe(false)
   })
 
   it('should transition AwaitingApproval → Idle on deny, clearing pending approval', async () => {
@@ -292,6 +322,137 @@ describe('ConversationManager — approval transitions', () => {
     await manager.deny(conv)
     expect(conv.state).toBe(ConversationState.Idle)
     expect(conv.pending_approval).toBeUndefined()
+  })
+
+  it('records a denied tool and clears it when that tool is later approved', async () => {
+    const conv = await manager.getOrCreate('user-deny-stick')
+    await manager.startTurn(conv, 'Run shell', 'test-task')
+
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-deny-stick',
+      tool_name: 'shell_exec',
+      parameters: { command: 'ls' },
+      description: 'Shell command',
+      tool_call_id: 'tc_deny_stick',
+      context_snapshot: [],
+    })
+
+    await manager.deny(conv, { userId: 'user-a' })
+    expect(conv.denials?.has('shell_exec')).toBe(true)
+    expect(conv.denials?.get('shell_exec')).toBe('user-a')
+
+    await manager.startTurn(conv, 'Run shell again', 'test-task-2')
+    expect(conv.denials?.has('shell_exec')).toBe(true)
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-deny-stick-2',
+      tool_name: 'shell_exec',
+      parameters: { command: 'ls' },
+      description: 'Shell command',
+      tool_call_id: 'tc_deny_stick_2',
+      context_snapshot: [],
+    })
+
+    await manager.approve(conv, false, 'user-b')
+    expect(conv.denials?.has('shell_exec')).toBe(true)
+    expect(conv.auto_approved_tools.has('shell_exec')).toBe(false)
+
+    await manager.completeTurn(conv, 'still blocked')
+    await manager.startTurn(conv, 'Run shell as the denier', 'test-task-3')
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-deny-stick-3',
+      tool_name: 'shell_exec',
+      parameters: { command: 'ls' },
+      description: 'Shell command',
+      tool_call_id: 'tc_deny_stick_3',
+      context_snapshot: [],
+      authorization_scope: 'turn_tools',
+    })
+    await manager.approve(conv, true, 'user-a')
+    expect(conv.denials?.has('shell_exec')).toBe(false)
+    expect(conv.auto_approved_tools.has('shell_exec')).toBe(true)
+  })
+
+  it('a denial revokes an earlier Always approve, and approving once does not bring it back', async () => {
+    const conv = await manager.getOrCreate('user-revoke')
+    conv.auto_approved_tools.add('shell_exec')
+    await manager.startTurn(conv, 'Run shell', 'task-1')
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-revoke-1',
+      tool_name: 'shell_exec',
+      parameters: { command: 'rm -rf /tmp/x' },
+      description: 'Guardrail requires approval',
+      tool_call_id: 'tc-1',
+      context_snapshot: [],
+    })
+
+    await manager.deny(conv, { userId: 'user-revoke' })
+    expect(conv.auto_approved_tools.has('shell_exec')).toBe(false)
+
+    await manager.startTurn(conv, 'Run shell again', 'task-2')
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-revoke-2',
+      tool_name: 'shell_exec',
+      parameters: { command: 'ls' },
+      description: 'x',
+      tool_call_id: 'tc-2',
+      context_snapshot: [],
+    })
+    await manager.approve(conv, false, 'user-revoke')
+
+    expect(conv.denials?.has('shell_exec')).toBe(false)
+    expect(conv.auto_approved_tools.has('shell_exec')).toBe(false)
+  })
+
+  it('a timeout does not revoke an earlier Always approve', async () => {
+    const conv = await manager.getOrCreate('user-timeout-keep')
+    conv.auto_approved_tools.add('shell_exec')
+    await manager.startTurn(conv, 'Run shell', 'task-1')
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-timeout-keep',
+      tool_name: 'shell_exec',
+      parameters: {},
+      description: 'x',
+      tool_call_id: 'tc-1',
+      context_snapshot: [],
+    })
+
+    await manager.deny(conv, { record: false })
+
+    expect(conv.auto_approved_tools.has('shell_exec')).toBe(true)
+  })
+
+  it('does not allowlist a card that does not allow Always approve', async () => {
+    const conv = await manager.getOrCreate('user-forced')
+    await manager.startTurn(conv, 'Schedule it', 'task-1')
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-forced',
+      tool_name: 'cron_manage',
+      parameters: { action: 'create' },
+      description: 'forced',
+      tool_call_id: 'tc-1',
+      context_snapshot: [],
+      authorization_scope: 'exact_invocation',
+    })
+
+    await manager.approve(conv, true, 'user-forced')
+
+    expect(conv.state).toBe(ConversationState.Processing)
+    expect(conv.auto_approved_tools.has('cron_manage')).toBe(false)
+  })
+
+  it('an approval timeout does not record a denial', async () => {
+    const conv = await manager.getOrCreate('user-timeout')
+    await manager.startTurn(conv, 'Run shell', 'test-task')
+    await manager.suspendForApproval(conv, {
+      request_id: 'req-timeout',
+      tool_name: 'shell_exec',
+      parameters: { command: 'ls' },
+      description: 'Shell command',
+      tool_call_id: 'tc_timeout',
+      context_snapshot: [],
+    })
+    await manager.deny(conv, { record: false })
+    expect(conv.denials?.has('shell_exec')).toBeFalsy()
   })
 })
 
@@ -352,80 +513,130 @@ describe('ConversationManager — session key routing', () => {
   })
 })
 
-describe('ConversationManager — approve-once wildcard lifecycle', () => {
+describe('ConversationManager — wildcard is not written and is cleared on startTurn', () => {
   let manager: ConversationManager
 
   beforeEach(() => {
     manager = new ConversationManager()
   })
 
-  it("approve() adds wildcard '*' to auto_approved_tools", async () => {
+  it("approve() does not add wildcard '*'", async () => {
     const conv = await manager.getOrCreate('user-wc-1')
     await manager.startTurn(conv, 'Do something', 'test-task')
 
-    await manager.suspendForApproval(conv, {
-      request_id: 'req-wc-1',
-      tool_name: 'shell_exec',
-      parameters: { command: 'echo hi' },
-      description: 'Shell',
-      tool_call_id: 'tc_wc_1',
-      context_snapshot: [],
-    })
+    await manager.suspendForApproval(
+      conv,
+      ordinaryApproval({
+        request_id: 'req-wc-1',
+        tool_name: 'workflow_trigger',
+        parameters: { recipe: 'report' },
+        description: 'Workflow trigger',
+        tool_call_id: 'tc_wc_1',
+        context_snapshot: [],
+      })
+    )
 
     await manager.approve(conv, false)
-    expect(conv.auto_approved_tools.has('*')).toBe(true)
-  })
-
-  it("startTurn() clears the wildcard '*'", async () => {
-    const conv = await manager.getOrCreate('user-wc-2')
-
-    // Turn 1: approve to get wildcard
-    await manager.startTurn(conv, 'First message', 'test-task')
-    await manager.suspendForApproval(conv, {
-      request_id: 'req-wc-2',
-      tool_name: 'shell_exec',
-      parameters: {},
-      description: 'Shell',
-      tool_call_id: 'tc_wc_2',
-      context_snapshot: [],
-    })
-    await manager.approve(conv, false)
-    expect(conv.auto_approved_tools.has('*')).toBe(true)
-
-    // Complete turn 1, then start turn 2
-    await manager.completeTurn(conv, 'Done')
-    await manager.startTurn(conv, 'Second message', 'test-task')
-
-    // Wildcard should be cleared
     expect(conv.auto_approved_tools.has('*')).toBe(false)
   })
 
-  it('after approve + startTurn, wildcard is gone but MCP server-prefix approvals persist', async () => {
+  it('after approve and startTurn, wildcard and MCP server prefix stay absent', async () => {
     const conv = await manager.getOrCreate('user-wc-3')
 
     // Turn 1: approve an MCP tool
     await manager.startTurn(conv, 'Use database', 'test-task')
-    await manager.suspendForApproval(conv, {
-      request_id: 'req-wc-3',
-      tool_name: 'mongodb-server__find',
-      parameters: { collection: 'test' },
-      description: 'MongoDB find',
-      tool_call_id: 'tc_wc_3',
-      context_snapshot: [],
-    })
+    await manager.suspendForApproval(
+      conv,
+      ordinaryApproval({
+        request_id: 'req-wc-3',
+        tool_name: 'mongodb-server__find',
+        parameters: { collection: 'test' },
+        description: 'MongoDB find',
+        tool_call_id: 'tc_wc_3',
+        context_snapshot: [],
+      })
+    )
     await manager.approve(conv, false)
 
-    // Both wildcard and server prefix should be present
-    expect(conv.auto_approved_tools.has('*')).toBe(true)
-    expect(conv.auto_approved_tools.has('mongodb-server')).toBe(true)
+    expect(conv.auto_approved_tools.has('*')).toBe(false)
+    expect(conv.auto_approved_tools.has('mongodb-server')).toBe(false)
 
     // Complete turn 1, start turn 2
     await manager.completeTurn(conv, 'Found results')
     await manager.startTurn(conv, 'Another query', 'test-task')
 
-    // Wildcard gone, but server-prefix persists across turns
     expect(conv.auto_approved_tools.has('*')).toBe(false)
-    expect(conv.auto_approved_tools.has('mongodb-server')).toBe(true)
+    expect(conv.auto_approved_tools.has('mongodb-server')).toBe(false)
+  })
+})
+
+describe('ConversationManager — session-scoped tool approvals', () => {
+  let manager: ConversationManager
+
+  beforeEach(() => {
+    manager = new ConversationManager()
+  })
+
+  function sessionToolApproval(toolName: string, requestId: string): PendingApproval {
+    return ordinaryApproval({
+      request_id: requestId,
+      tool_name: toolName,
+      parameters: {},
+      description: toolName,
+      tool_call_id: `tc_${requestId}`,
+      context_snapshot: [],
+    })
+  }
+
+  it.each(['shell_exec', 'http_request', 'cron_manage'] as const)(
+    'a plain approve() of %s stores the tool for the current task only, without a wildcard',
+    async toolName => {
+      const conv = await manager.getOrCreate(`user-session-plain-${toolName}`)
+      await manager.startTurn(conv, 'Run a session tool', 'test-task')
+      await manager.suspendForApproval(conv, sessionToolApproval(toolName, `req-${toolName}`))
+
+      await manager.approve(conv, false)
+
+      expect(conv.state).toBe(ConversationState.Processing)
+      expect(conv.task_approved_tools).toEqual(new Set([toolName]))
+      expect(conv.auto_approved_tools).toEqual(new Set())
+    }
+  )
+
+  it.each(['shell_exec', 'http_request', 'cron_manage'] as const)(
+    'an "always" approve() of %s stores the tool for later tasks, without a wildcard',
+    async toolName => {
+      const conv = await manager.getOrCreate(`user-session-always-${toolName}`)
+      await manager.startTurn(conv, 'Run a session tool', 'test-task')
+      await manager.suspendForApproval(conv, sessionToolApproval(toolName, `req-${toolName}`))
+
+      await manager.approve(conv, true)
+
+      expect(conv.state).toBe(ConversationState.Processing)
+      expect(conv.auto_approved_tools).toEqual(new Set([toolName]))
+      expect(conv.task_approved_tools).toBeUndefined()
+    }
+  )
+
+  it('startTurn clears plain session-scoped approvals and keeps "always" ones', async () => {
+    const conv = await manager.getOrCreate('user-session-turns')
+    await manager.startTurn(conv, 'First message', 'test-task')
+    await manager.suspendForApproval(conv, sessionToolApproval('mongodb-server__find', 'req-m'))
+    await manager.approve(conv, false)
+    await manager.suspendForApproval(conv, sessionToolApproval('shell_exec', 'req-s'))
+    await manager.approve(conv, false)
+    await manager.suspendForApproval(conv, sessionToolApproval('http_request', 'req-h'))
+    await manager.approve(conv, true)
+
+    // The MCP approval ran that call only; the session approvals store their names.
+    expect(conv.auto_approved_tools).toEqual(new Set(['http_request']))
+    expect(conv.task_approved_tools).toEqual(new Set(['shell_exec']))
+
+    await manager.completeTurn(conv, 'Done')
+    await manager.startTurn(conv, 'Second message', 'test-task')
+
+    expect(conv.auto_approved_tools).toEqual(new Set(['http_request']))
+    expect(conv.task_approved_tools).toEqual(new Set())
   })
 })
 

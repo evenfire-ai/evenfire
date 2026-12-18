@@ -77,7 +77,7 @@ const REMOTE_CLIENT_ID = remoteServerCr().spec.oauth.id
 function remoteReader(): McpServerOAuthReader {
   return {
     read: vi.fn(async () => {
-      const resolved = resolveServerOAuthSubject(remoteServerCr())
+      const resolved = resolveServerOAuthSubject(remoteServerCr(), 'consent')
       if (!resolved) return null
       return { namespace: MCP_NS, ...resolved } as McpServerOAuthSubject
     }),
@@ -122,10 +122,9 @@ function remoteState() {
 
 function remoteInput(): CallbackInput {
   return {
-    oauthClientId: 'remote', // stable segment, not the client id
+    target: { kind: 'remote-shared', origin: 'https://control.example.com' },
     code: 'AUTH_CODE',
     state: remoteState(),
-    redirectUri: 'https://control.example.com/api/v1/oauth-callback/remote',
     // RFC 9207 issuer echoed by the authorization response; matches the pinned
     // `issForCallback` so the mix-up defence passes and the exchange proceeds.
     iss: 'https://mcp.sentry.dev',
@@ -146,7 +145,7 @@ describe('handleOAuthCallback — remote exchange is IP-pinned (DEC-17, T3)', ()
       db: db as unknown as CallbackDeps['db'],
       recipeReader: { read: vi.fn(async () => null) },
       mcpServerReader: remoteReader(),
-      userContextsReader: vi.fn(async () => ({ contextIds: ['ctx-A'] })),
+      userServerAccessReader: vi.fn(async () => true),
       secretReader: { read: vi.fn(async () => ({})) } as unknown as CallbackDeps['secretReader'],
       fetchFn: fetchFn as unknown as typeof fetch,
       stateSecret: STATE_SECRET,
@@ -196,7 +195,7 @@ describe('baked mcp exchange stays on fetchFn (byte-identical, T5c)', () => {
         },
       },
     }
-    const resolved = resolveServerOAuthSubject(bakedServer)
+    const resolved = resolveServerOAuthSubject(bakedServer, 'consent')
     if (!resolved) throw new Error('fixture: baked resolve returned null')
     const subject = { namespace: MCP_NS, ...resolved } as McpServerOAuthSubject
 
@@ -215,7 +214,7 @@ describe('baked mcp exchange stays on fetchFn (byte-identical, T5c)', () => {
       db: db as unknown as CallbackDeps['db'],
       recipeReader: { read: vi.fn(async () => null) },
       mcpServerReader: { read: vi.fn(async () => subject) },
-      userContextsReader: vi.fn(async () => ({ contextIds: ['ctx-A'] })),
+      userServerAccessReader: vi.fn(async () => true),
       secretReader: {
         read: vi.fn(async () => ({ 'client-id': 'CID', 'client-secret': 'CSEC' })),
       } as unknown as CallbackDeps['secretReader'],
@@ -226,7 +225,11 @@ describe('baked mcp exchange stays on fetchFn (byte-identical, T5c)', () => {
     }
 
     const input: CallbackInput = {
-      oauthClientId: 'google-drive',
+      target: {
+        kind: 'client',
+        id: 'google-drive',
+        redirectUri: 'https://control.example.com/api/v1/oauth-callback/google-drive',
+      },
       code: 'AUTH_CODE',
       state: signOAuthState(STATE_SECRET, {
         subjectKind: 'mcp',
@@ -236,7 +239,6 @@ describe('baked mcp exchange stays on fetchFn (byte-identical, T5c)', () => {
         grantKind: 'user',
         background: false,
       } as Parameters<typeof signOAuthState>[1]),
-      redirectUri: 'https://control.example.com/api/v1/oauth-callback/google-drive',
     }
 
     const result = await handleOAuthCallback(input, deps)

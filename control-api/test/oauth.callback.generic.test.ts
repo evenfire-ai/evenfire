@@ -63,7 +63,7 @@ function genericCr(confidential: boolean) {
 function genericReader(confidential: boolean): McpServerOAuthReader {
   return {
     read: vi.fn(async () => {
-      const resolved = resolveServerOAuthSubject(genericCr(confidential))
+      const resolved = resolveServerOAuthSubject(genericCr(confidential), 'consent')
       if (!resolved) return null
       return { namespace: MCP_NS, ...resolved } as McpServerOAuthSubject
     }),
@@ -94,7 +94,11 @@ function recordingTransport(responseJson: string, status = 200) {
 
 function genericInput(): CallbackInput {
   return {
-    oauthClientId: CLIENT_ID,
+    target: {
+      kind: 'client',
+      id: CLIENT_ID,
+      redirectUri: 'https://control.example.com/api/v1/oauth-callback/my-generic-client',
+    },
     code: 'AUTH_CODE',
     state: signOAuthState(STATE_SECRET, {
       subjectKind: 'mcp',
@@ -104,7 +108,6 @@ function genericInput(): CallbackInput {
       grantKind: 'user',
       background: false,
     } as Parameters<typeof signOAuthState>[1]),
-    redirectUri: 'https://control.example.com/api/v1/oauth-callback/my-generic-client',
   }
 }
 
@@ -114,7 +117,7 @@ function baseDeps(overrides: Partial<CallbackDeps>): CallbackDeps {
       query: vi.fn().mockResolvedValue({ rows: [], rowCount: 1 }),
     } as unknown as CallbackDeps['db'],
     recipeReader: { read: vi.fn(async () => null) },
-    userContextsReader: vi.fn(async () => ({ contextIds: ['ctx-A'] })),
+    userServerAccessReader: vi.fn(async () => true),
     fetchFn: (async () => {
       throw new Error('generic lane must NOT use fetchFn (DEC-17)')
     }) as unknown as typeof fetch,

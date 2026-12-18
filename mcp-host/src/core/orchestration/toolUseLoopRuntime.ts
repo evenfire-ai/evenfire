@@ -1,4 +1,4 @@
-import type { TaskBrakeTrip } from '../../budget/taskBrake'
+import { type TaskBrakeTrip, TaskBrakeTripError } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { clerumCompactionTotal } from '../extensions/contextManager'
 import type {
@@ -106,6 +106,9 @@ export async function callReasoningForIteration(
     }
 
     let result = await callReasoning()
+    // A call the per-task brake refused never reached the provider. It is not
+    // retryable, so no retry follows it.
+    const reachedProvider = !(result.type === 'error' && result.error instanceof TaskBrakeTripError)
     if (
       result.type === 'error' &&
       isRetryableLlmTransportError(result.error) &&
@@ -121,11 +124,14 @@ export async function callReasoningForIteration(
     // Latency attribution — one event per reasoning roundtrip (covers the
     // single transport retry above when it fires). Consumed by the
     // TaskExecutor [TurnTiming] recorder; with no subscriber this is a no-op.
-    config.events.emit({
-      type: 'llm:completed',
-      data: { iteration, durationMs: Date.now() - callStartedAt },
-      timestamp: new Date(),
-    })
+    // A refused call is not reported as a model call.
+    if (reachedProvider) {
+      config.events.emit({
+        type: 'llm:completed',
+        data: { iteration, durationMs: Date.now() - callStartedAt },
+        timestamp: new Date(),
+      })
+    }
     return { result, continuingFromToolResults }
   } finally {
     if (heartbeatInterval) clearInterval(heartbeatInterval)
@@ -171,9 +177,9 @@ export function responseResult(
 
 /**
  * User-facing message returned when the P2 per-task budget brake trips. The
- * brake fires BETWEEN iterations (before the next LLM call), so any work
- * already produced (tool results, attachments) is preserved and returned
- * alongside this notice.
+ * brake fires before an LLM call is sent (between iterations, or for a helper
+ * once its model slot is granted), so any work already produced (tool results,
+ * attachments) is preserved and returned alongside this notice.
  */
 export const TASK_BUDGET_BRAKE_MESSAGE =
   'This task reached its per-task usage budget and was stopped before the next ' +
@@ -206,6 +212,32 @@ export function taskBrakeResult(
     reason: 'task_budget',
     message: TASK_BUDGET_BRAKE_MESSAGE,
     iterations: iteration,
+    attachments: attachments.length > 0 ? attachments : undefined,
+  }
+}
+
+/**
+ * A15 U1 — a trusted tool result ended the turn (`ToolResult.stopTurn`). Like
+ * the task brake, the task completes normally: `message` is the reply and the
+ * attachments collected so far are kept. No further model call is made.
+ */
+export function turnStopResult(
+  config: LoopConfig,
+  iterations: number,
+  message: string,
+  attachments: Attachment[]
+): LoopResult {
+  logger.info({ iterations }, 'Turn stopped by a tool result')
+  config.events.emit({
+    type: 'loop:completed',
+    data: { iteration: iterations, resultType: 'turn_stop' },
+    timestamp: new Date(),
+  })
+  return {
+    type: 'exhaustion',
+    reason: 'turn_stop',
+    message,
+    iterations,
     attachments: attachments.length > 0 ? attachments : undefined,
   }
 }

@@ -53,13 +53,12 @@ vi.mock('@modelcontextprotocol/sdk/client/sse.js', async () => {
 // The SDK is mocked, so no real transport fetch runs; keep the SSRF guard off DNS.
 vi.mock('../../core/net/ssrf', () => ({
   SsrfBlockedError: class SsrfBlockedError extends Error {},
-  resolvePinnedPublicIp: vi.fn(async () => '203.0.113.10'),
+  resolvePinnedPublicIp: vi.fn(async () => '93.184.216.34'),
 }))
 
 function remoteOauthUserServer(name = 'calendar'): McpServerInfo {
   return {
     name,
-    contextRef: 'ctx-1',
     transport: { type: 'streamableHttp', url: `https://${name}.example.com/mcp` },
     authKind: 'oauth-user',
     remote: true,
@@ -142,6 +141,7 @@ function depsFor(
     workspaceService: undefined,
     modelName: 'test-model',
     approvalConfig: undefined,
+    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
     config: {
       maxTaskDuration: 300000,
       maxToolCallsPerTask: 10,

@@ -1,10 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Response as ExpressResponse } from 'express'
+import { ActionAuthorityCheckpointError } from '../../actionAuthorityV2.js'
+import type { AuthorizedActionV2 } from '../../actionAuthorityV2.js'
+import { config } from '../../config.js'
 import type { ResolvedServerConnection, RpcAccessClaims, RpcScope } from '../../types.js'
 import type { HostWakeApiResponse } from '../controlApiRestService.js'
+import { UpstreamHostError } from '../mcpHostRestService.js'
+import { UpstreamBodyReadError } from '../upstreamBody.js'
 import {
   WakeAndHoldCoordinator,
   type WakeCoordinatorDeps,
+  describeErrorForLog,
   isHostDownNetworkError,
   isHostDrainingError,
   respondWithWakeAndHold,
@@ -66,6 +72,17 @@ function holdParams(overrides?: { hostRef?: string; tokenExpMs?: number; scopes?
     claims: holdClaims(hostRef, tokenExpMs, overrides?.scopes),
     rpcAccessToken: 'rpc-token',
   }
+}
+
+function authorizedActionV2(hostRef = 'chatllm'): AuthorizedActionV2 {
+  return {
+    claims: {
+      sub: '10000000-0000-4000-8000-000000000001',
+      sid: '20000000-0000-4000-8000-000000000002',
+      accessPathId: `ap1_${'a'.repeat(43)}`,
+    },
+    checkpoint: { destination: { kind: 'host', ref: `mcp-host/${hostRef}` } },
+  } as AuthorizedActionV2
 }
 
 let warnSpy: ReturnType<typeof vi.spyOn>
@@ -304,6 +321,37 @@ describe('kill-switch and poll-source failure while held', () => {
     await pending
   })
 
+  it('recheckpoints every v2 wake retrigger and fails closed on stale authority', async () => {
+    const { coordinator, requestWake, probeReady } = makeCoordinator()
+    requestWake
+      .mockResolvedValueOnce({ kind: 'wake-requested', wakeGeneration: 1 })
+      .mockResolvedValueOnce({
+        kind: 'authority',
+        status: 409,
+        code: 'access_path_stale',
+      })
+    probeReady.mockResolvedValue(false)
+    const action = authorizedActionV2()
+
+    const pending = coordinator.hold({ ...holdParams(), authorizedActionV2: action })
+    await vi.advanceTimersByTimeAsync(RETRIGGER_MS)
+
+    await expect(pending).resolves.toEqual({
+      kind: 'authority',
+      status: 409,
+      code: 'access_path_stale',
+    })
+    expect(requestWake).toHaveBeenCalledTimes(2)
+    expect(requestWake).toHaveBeenNthCalledWith(1, 'chatllm', 'rpc-token', {
+      authorizedActionV2: action,
+      wakeReason: 'message_retry',
+    })
+    expect(requestWake).toHaveBeenNthCalledWith(2, 'chatllm', 'rpc-token', {
+      authorizedActionV2: action,
+      wakeReason: 'message_retry',
+    })
+  })
+
   it('skips a retrigger whose wake authorization has expired, keeps holding, and does not settle', async () => {
     // Drive the guard through the class's OWN injectable clock (deps.now, read
     // via this.now()) rather than mutating global time. That is how the rest of
@@ -425,6 +473,62 @@ describe('host error classification', () => {
     })
     expect(isHostDownNetworkError(upstream)).toBe(false)
   })
+
+  // ADV-HCC-1: the wrapper's message embeds the body failure's text, which can
+  // itself read like a down host ("read ECONNRESET", "socket hang up"). The
+  // headers arrived, so it is still never a down-host signal.
+  it('never classifies a body failure after the headers as a down host', () => {
+    const bodyFailure = new Error('read ECONNRESET')
+    // Witness: the same failure raised before fetch() resolved IS a down host.
+    expect(isHostDownNetworkError(bodyFailure)).toBe(true)
+
+    expect(isHostDownNetworkError(new UpstreamBodyReadError(bodyFailure))).toBe(false)
+    expect(isHostDownNetworkError(new UpstreamBodyReadError(new Error('socket hang up')))).toBe(
+      false
+    )
+  })
+})
+
+describe('describeErrorForLog', () => {
+  const HOST_BODY = '{"error":"boom","detail":"user-content-describe-marker"}'
+
+  it('names an UpstreamHostError by status and never by its message', () => {
+    const error = new UpstreamHostError(500, HOST_BODY)
+    // Witness: the message really carries the Host body this helper must drop.
+    expect(error.message).toContain('user-content-describe-marker')
+
+    const described = describeErrorForLog(error)
+
+    expect(described).toBe('UpstreamHostError status=500')
+    expect(described).not.toContain('user-content')
+  })
+
+  it('names a network failure by the code on its cause', () => {
+    const error = new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } })
+
+    expect(describeErrorForLog(error)).toBe('TypeError code=ECONNREFUSED')
+  })
+
+  it('names a body failure after the headers by the code of the read it wraps', () => {
+    const read = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+
+    expect(describeErrorForLog(new UpstreamBodyReadError(read))).toBe(
+      'UpstreamBodyReadError code=ECONNRESET'
+    )
+  })
+
+  it('keeps only identifier characters of a name and code', () => {
+    const error = Object.assign(new Error('x'), {
+      name: 'Bad\nName {"body"}',
+      code: 'E_CODE\r\n<script>',
+    })
+
+    expect(describeErrorForLog(error)).toBe('BadNamebody code=E_CODEscript')
+  })
+
+  it('reports a thrown non-Error by its type only', () => {
+    expect(describeErrorForLog('raw upstream text user-content')).toBe('non-error type=string')
+  })
 })
 
 describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => {
@@ -474,11 +578,12 @@ describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => 
   function respondOptions(
     coordinator: WakeAndHoldCoordinator,
     res: FakeRes,
-    attemptUpstream: () => Promise<void>,
+    attemptUpstream: (timeoutMs: number, deadlineMs: number) => Promise<void>,
     overrides?: {
       hostRef?: string
       host?: ResolvedServerConnection
       respondLegacy?: (error: unknown) => void
+      retryUntilDeadline?: boolean
     }
   ) {
     const hostRef = overrides?.hostRef ?? 'chatllm'
@@ -489,6 +594,7 @@ describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => 
       claims: holdClaims(hostRef, Date.now() + 3_600_000),
       rpcAccessToken: 'rpc-token',
       attemptUpstream,
+      retryUntilDeadline: overrides?.retryUntilDeadline,
       respondLegacy:
         overrides?.respondLegacy ??
         ((_error: unknown) => {
@@ -559,7 +665,7 @@ describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => 
     expect(requestWake.mock.calls.length).toBe(wakeCalls)
   })
 
-  it('(c) an unresolved proceed still walks the short retry schedule exactly as today', async () => {
+  it('(c) an unresolved proceed retries availability until admission succeeds', async () => {
     const { coordinator, requestWake } = makeCoordinator()
     requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
 
@@ -571,13 +677,296 @@ describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => 
       .mockImplementationOnce(async () => {
         res.status(200).json({ success: true, taskId: 't-3' })
       })
-    const pending = respondWithWakeAndHold(respondOptions(coordinator, res, attemptUpstream))
+    const pending = respondWithWakeAndHold(
+      respondOptions(coordinator, res, attemptUpstream, { retryUntilDeadline: true })
+    )
 
-    await vi.advanceTimersByTimeAsync(1_250) // 0ms + 250ms + 1000ms schedule
+    await vi.advanceTimersByTimeAsync(750) // 0ms + 250ms + 750ms attempts
     await pending
     expect(attemptUpstream).toHaveBeenCalledTimes(3) // pre-resolution retries are the feature
     expect(res.statusCode).toBe(200)
     expect(coordinator.trackedCoordinationCount()).toBe(0)
+  })
+
+  it('active wake response keeps trying until late upstream admission succeeds within the hold', async () => {
+    const { coordinator, requestWake, probeReady } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+
+    const res = makeRes()
+    let upstreamAdmits = false
+    const attemptUpstream = vi.fn(async () => {
+      if (!upstreamAdmits) throw upstreamDrainingError()
+      res.status(200).json({ success: true, taskId: 't-late-admission' })
+    })
+    const pending = respondWithWakeAndHold(
+      respondOptions(coordinator, res, attemptUpstream, { retryUntilDeadline: true })
+    )
+
+    await vi.advanceTimersByTimeAsync(1_250)
+    expect(attemptUpstream).toHaveBeenCalledTimes(3)
+    expect(res.headersSent).toBe(false)
+    expect(probeReady).not.toHaveBeenCalled()
+    expect(coordinator.trackedCoordinationCount()).toBe(0)
+
+    upstreamAdmits = true
+    await vi.advanceTimersByTimeAsync(500)
+    await pending
+    expect(attemptUpstream).toHaveBeenCalledTimes(4)
+    expect(res.statusCode).toBe(200)
+    await vi.advanceTimersByTimeAsync(MAX_HOLD_MS * 3)
+    expect(attemptUpstream).toHaveBeenCalledTimes(4)
+  })
+
+  it('returns host_waking at the absolute deadline without a later admission attempt', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attemptUpstream = vi.fn().mockRejectedValue(upstreamDrainingError())
+    const pending = respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, attemptUpstream, { retryUntilDeadline: true }),
+      deadlineMs: Date.now() + 2_500,
+    })
+
+    // Attempts at 0, 250 and 750 ms; at 1750 ms only 750 ms remain, below the
+    // admission floor, so no fourth attempt is made.
+    await vi.advanceTimersByTimeAsync(2_500)
+    await pending
+    expect(attemptUpstream).toHaveBeenCalledTimes(3)
+    expect(res.statusCode).toBe(503)
+    expect(res.body).toMatchObject({ code: 'host_waking', hostRef: 'chatllm' })
+    await vi.advanceTimersByTimeAsync(MAX_HOLD_MS)
+    expect(attemptUpstream).toHaveBeenCalledTimes(3)
+  })
+
+  it('passes each admission retry only the remaining hold budget', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attemptUpstream = vi.fn(async (_timeoutMs: number) => {
+      throw upstreamDrainingError()
+    })
+    const pending = respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, attemptUpstream, { retryUntilDeadline: true }),
+      deadlineMs: Date.now() + 1_500,
+    })
+
+    await vi.advanceTimersByTimeAsync(1_500)
+    await pending
+
+    expect(attemptUpstream.mock.calls.map(([timeoutMs]) => timeoutMs)).toEqual([1_500, 1_250])
+    expect(res.statusCode).toBe(503)
+  })
+
+  it('caps an admission retry timeout at the configured upstream timeout', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attemptUpstream = vi.fn(async (_timeoutMs: number) => {
+      res.status(200).json({ success: true, taskId: 't-capped' })
+    })
+    const deadlineMs = Date.now() + config.upstreamTimeoutMs + 5_000
+    const pending = respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, attemptUpstream),
+      deadlineMs,
+    })
+
+    await pending
+
+    expect(attemptUpstream).toHaveBeenCalledWith(config.upstreamTimeoutMs, deadlineMs)
+    expect(res.statusCode).toBe(200)
+  })
+
+  // R1-M13: the retry floor sat at 100 ms, below the upstream's admission
+  // latency, so a retry with a sliver of budget timed out AFTER the upstream
+  // applied the request (applied-once + 504). Below the floor the caller gets a
+  // retryable 503 instead.
+  it('skips an admission retry when less than the 1 s floor remains', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attemptUpstream = vi.fn(async (_timeoutMs: number) => {})
+    const pending = respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, attemptUpstream),
+      deadlineMs: Date.now() + 999,
+    })
+
+    await pending
+
+    expect(attemptUpstream).not.toHaveBeenCalled()
+    expect(res.statusCode).toBe(503)
+    expect(res.body).toMatchObject({ code: 'host_waking' })
+  })
+
+  it('lets a deliberately short upstream timeout retry below the 1 s floor', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attemptUpstream = vi.fn(async (_timeoutMs: number) => {
+      res.status(200).json({ ok: true })
+    })
+    const previous = config.upstreamTimeoutMs
+    config.upstreamTimeoutMs = 300
+    try {
+      const pending = respondWithWakeAndHold({
+        ...respondOptions(coordinator, res, attemptUpstream),
+        deadlineMs: Date.now() + 400,
+      })
+      await pending
+    } finally {
+      config.upstreamTimeoutMs = previous
+    }
+
+    expect(attemptUpstream).toHaveBeenCalledTimes(1)
+    expect(attemptUpstream.mock.calls[0]![0]).toBe(300)
+    expect(res.statusCode).toBe(200)
+  })
+
+  // R1-M12: without an idempotency key every extra POST is a duplicate side
+  // effect, so a route that does not opt in gets ONE retry after the wake.
+  it('re-issues a non-idempotent request at most once, then answers host_waking', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attemptUpstream = vi.fn(async (_timeoutMs: number) => {
+      throw upstreamDrainingError()
+    })
+    const pending = respondWithWakeAndHold(respondOptions(coordinator, res, attemptUpstream))
+
+    await vi.advanceTimersByTimeAsync(MAX_HOLD_MS)
+    await pending
+
+    expect(attemptUpstream).toHaveBeenCalledTimes(1)
+    expect(res.statusCode).toBe(503)
+    expect(res.body).toMatchObject({ code: 'host_waking', hostRef: 'chatllm' })
+    await vi.advanceTimersByTimeAsync(MAX_HOLD_MS * 3)
+    expect(attemptUpstream).toHaveBeenCalledTimes(1)
+  })
+
+  it('opting in with retryUntilDeadline keeps re-issuing until the host admits the request', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attemptUpstream = vi
+      .fn()
+      .mockRejectedValueOnce(upstreamDrainingError())
+      .mockRejectedValueOnce(upstreamDrainingError())
+      .mockImplementationOnce(async () => {
+        res.status(200).json({ ok: true })
+      })
+    const pending = respondWithWakeAndHold(
+      respondOptions(coordinator, res, attemptUpstream, { retryUntilDeadline: true })
+    )
+
+    await vi.advanceTimersByTimeAsync(750)
+    await pending
+
+    expect(attemptUpstream).toHaveBeenCalledTimes(3)
+    expect(res.statusCode).toBe(200)
+  })
+
+  it('reauthorizes before a v2 upstream retry and preserves stale as a typed failure', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const action = authorizedActionV2()
+    const stale = Object.assign(new Error('access_path_stale'), {
+      name: 'ActionAuthorityCheckpointError',
+      status: 409,
+      code: 'access_path_stale',
+    })
+    const reauthorizeV2 = vi.fn().mockRejectedValue(stale)
+    const attemptUpstream = vi.fn()
+
+    await respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, attemptUpstream),
+      authorizedActionV2: action,
+      reauthorizeV2,
+    })
+
+    expect(reauthorizeV2).toHaveBeenCalledTimes(1)
+    expect(attemptUpstream).not.toHaveBeenCalled()
+    expect(res.statusCode).toBe(409)
+    expect(res.body).toEqual({ error: 'access_path_stale' })
+  })
+
+  it('coalesces two v2 waiters without sharing their request-local admission receipts', async () => {
+    const { coordinator, requestWake, probeReady } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'wake-requested', wakeGeneration: 2 })
+    probeReady.mockResolvedValueOnce(false).mockResolvedValue(true)
+
+    const resA = makeRes()
+    const resB = makeRes()
+    const reauthorizeA = vi.fn(async () => {})
+    const reauthorizeB = vi.fn(async () => {})
+    const attemptA = vi.fn(async () => resA.status(200).json({ success: true }))
+    const attemptB = vi.fn(async () => resB.status(200).json({ success: true }))
+    const actionA = authorizedActionV2()
+    const actionB = authorizedActionV2()
+    const pendingA = respondWithWakeAndHold({
+      ...respondOptions(coordinator, resA, attemptA),
+      authorizedActionV2: actionA,
+      reauthorizeV2: reauthorizeA,
+    })
+    const pendingB = respondWithWakeAndHold({
+      ...respondOptions(coordinator, resB, attemptB),
+      authorizedActionV2: actionB,
+      reauthorizeV2: reauthorizeB,
+    })
+
+    expect(coordinator.trackedCoordinationCount()).toBe(1)
+    expect(requestWake).toHaveBeenCalledOnce()
+    const wakeAction = requestWake.mock.calls[0]?.[2]?.authorizedActionV2
+    expect(wakeAction).toBe(actionA)
+    expect(wakeAction).not.toHaveProperty('hostMessageAdmission')
+    expect(wakeAction).not.toHaveProperty('hostMessageAdmissionReceipt')
+    expect(wakeAction).not.toHaveProperty('sendNonce')
+
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    await Promise.all([pendingA, pendingB])
+
+    expect(reauthorizeA).toHaveBeenCalledOnce()
+    expect(reauthorizeB).toHaveBeenCalledOnce()
+    expect(attemptA).toHaveBeenCalledOnce()
+    expect(attemptB).toHaveBeenCalledOnce()
+    expect(resA.statusCode).toBe(200)
+    expect(resB.statusCode).toBe(200)
+    expect(coordinator.trackedCoordinationCount()).toBe(0)
+  })
+
+  it('preserves Host-message admission 429 metadata from a v2 wake retry checkpoint', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const action = authorizedActionV2()
+    const reauthorizeV2 = vi.fn().mockRejectedValue(
+      new ActionAuthorityCheckpointError(429, 'Too Many Requests', undefined, {
+        retryAfterSeconds: 19,
+        headers: {
+          'Retry-After': '19',
+          'X-RateLimit-Limit': '60',
+          'X-RateLimit-Remaining': '0',
+          'X-RateLimit-Reset': '1780000019',
+        },
+      })
+    )
+    const attemptUpstream = vi.fn()
+
+    await respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, attemptUpstream),
+      authorizedActionV2: action,
+      reauthorizeV2,
+    })
+
+    expect(reauthorizeV2).toHaveBeenCalledOnce()
+    expect(attemptUpstream).not.toHaveBeenCalled()
+    expect(res.statusCode).toBe(429)
+    expect(res.body).toEqual({ error: 'Too Many Requests', retryAfterSeconds: 19 })
+    expect(res.headers).toMatchObject({
+      'Retry-After': '19',
+      'X-RateLimit-Limit': '60',
+      'X-RateLimit-Remaining': '0',
+      'X-RateLimit-Reset': '1780000019',
+    })
   })
 
   it('(d) two concurrent holds for different hosts do not cross-cancel each other', async () => {
@@ -658,6 +1047,30 @@ describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => 
     expect(coordinator.trackedCoordinationCount()).toBe(0)
   })
 
+  it('logs a Host failure raised after the response was committed by status, without its body', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const marker = 'user-content-post-response-marker'
+
+    const res = makeRes()
+    const attemptUpstream = vi.fn(async () => {
+      res.status(200).json({ success: true, taskId: 't-committed' })
+      throw new UpstreamHostError(500, `{"error":"boom","detail":"${marker}"}`)
+    })
+    const pending = respondWithWakeAndHold(respondOptions(coordinator, res, attemptUpstream))
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await pending
+    const lines = [...warnSpy.mock.calls, ...debugSpy.mock.calls].map(args => args.join(' '))
+    const suppressed = lines.filter(line =>
+      line.includes('wake-hold post-response failure suppressed (already resolved) host=chatllm')
+    )
+    // Witness: the post-response branch ran and logged exactly once.
+    expect(suppressed).toHaveLength(1)
+    expect(lines.filter(line => line.includes(marker))).toEqual([])
+    expect(suppressed[0]).toContain('error=UpstreamHostError status=500')
+  })
+
   it('refuses to park a request whose response is already committed, loudly and without waking', async () => {
     const { coordinator, requestWake } = makeCoordinator()
     const res = makeRes()
@@ -671,6 +1084,31 @@ describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => 
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('wake-hold refused: response already committed')
     )
+    expect(coordinator.trackedCoordinationCount()).toBe(0)
+  })
+
+  it('suppresses a hold outcome after another path commits the response', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    let finishWake!: (value: HostWakeApiResponse) => void
+    requestWake.mockImplementation(
+      () =>
+        new Promise(resolve => {
+          finishWake = resolve
+        })
+    )
+    const res = makeRes()
+    const attemptUpstream = vi.fn(async () => {})
+    const respondLegacy = vi.fn()
+    const pending = respondWithWakeAndHold(
+      respondOptions(coordinator, res, attemptUpstream, { respondLegacy })
+    )
+
+    res.status(200).json({ success: true })
+    finishWake({ kind: 'active', wakeGeneration: null })
+    await pending
+    expect(attemptUpstream).not.toHaveBeenCalled()
+    expect(respondLegacy).not.toHaveBeenCalled()
+    expect(res.statusCode).toBe(200)
     expect(coordinator.trackedCoordinationCount()).toBe(0)
   })
 

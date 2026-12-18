@@ -4,6 +4,7 @@ import {
   activeWorkspaceTab,
   closeWorkspaceTab,
   createEmptyWorkspaceTabsState,
+  createFilesTab,
   createWorkspaceTabsState,
   cycleWorkspaceTab,
   firstWorkspaceTab,
@@ -15,6 +16,7 @@ import {
   openPreviewTab,
   openSettingsTab,
   reconcileWorkspaceChatTab,
+  refreshPreviewTab,
   reorderWorkspaceTab,
   selectLastWorkspaceTab,
   selectWorkspaceTab,
@@ -43,9 +45,17 @@ const agentForChat = (chatId: string) => `agent:${chatId}`
 describe('workspaceTabs — construction and empty state', () => {
   it('boots with a single active blank chat tab (§5 boot seed)', () => {
     const state = createWorkspaceTabsState('boot', 'alpha')
+    const draftOwnerId = state.tabs[0]?.draftOwnerId
+    expect(draftOwnerId).toEqual(expect.any(String))
     expect(state).toEqual({
       tabs: [
-        { id: 'boot', kind: 'chat', title: 'New chat', chat: { agentRef: 'alpha', chatId: null } },
+        {
+          id: 'boot',
+          draftOwnerId,
+          kind: 'chat',
+          title: 'New chat',
+          chat: { agentRef: 'alpha', chatId: null },
+        },
       ],
       activeTabId: 'boot',
     })
@@ -286,6 +296,30 @@ describe('workspaceTabs — files multi-instance by path (mini-spec 06 §3)', ()
     state = openFilesTab(state, { id: 'f-root-again' })
     expect(state.tabs.filter(t => t.kind === 'files')).toHaveLength(3)
     expect(state.activeTabId).toBe('f-root')
+  })
+
+  it('can reserve an independent Files destination without repurposing an inactive root', () => {
+    let state = openFilesTab(createWorkspaceTabsState('chat'), {
+      id: 'files-root',
+      path: null,
+      title: 'Existing root',
+    })
+    state = selectWorkspaceTab(state, 'chat')
+
+    const next = createFilesTab(state, { id: 'deep-link-owner', path: null })
+
+    expect(next.activeTabId).toBe('deep-link-owner')
+    expect(next.tabs.filter(tab => tab.kind === 'files')).toHaveLength(2)
+    expect(next.tabs.find(tab => tab.id === 'files-root')).toMatchObject({
+      id: 'files-root',
+      title: 'Existing root',
+      files: { path: null },
+    })
+    expect(next.tabs.find(tab => tab.id === 'deep-link-owner')).toMatchObject({
+      id: 'deep-link-owner',
+      kind: 'files',
+      files: { path: null },
+    })
   })
 
   it('aligns the title when focusing an existing path', () => {
@@ -687,15 +721,275 @@ describe('workspaceTabs — preview multi-instance by gfsUri (spec 18 §3.B.1)',
       })
     )
   })
+
+  it('property: preview versions never regress under duplicate or out-of-order refetches', () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.integer({ min: 1, max: 100 }), { minLength: 1, maxLength: 30 }),
+        versions => {
+          let state = createEmptyWorkspaceTabsState()
+          state = openPreviewTab(state, {
+            id: 'preview-stable',
+            gfsUri: 'gfs://main/versioned',
+            fileKind: 'markdown',
+            byteLength: 1,
+            resourceVersion: 0,
+          })
+          const initial = refreshPreviewTab(state, 'gfs://main/versioned', {
+            status: 'available',
+            title: 'version-0.md',
+            fileKind: 'markdown',
+            byteLength: 1,
+            resourceVersion: 0,
+          })
+          let current = initial
+          const duplicate = refreshPreviewTab(initial, 'gfs://main/versioned', {
+            status: 'available',
+            title: 'version-0.md',
+            fileKind: 'markdown',
+            byteLength: 1,
+            resourceVersion: 0,
+          })
+          expect(duplicate).toBe(initial)
+          const ordered = [Math.max(...versions), ...versions]
+          for (const version of ordered) {
+            const previous = current
+            const next = refreshPreviewTab(previous, 'gfs://main/versioned', {
+              status: 'available',
+              title: `version-${version}.md`,
+              fileKind: 'markdown',
+              byteLength: version,
+              resourceVersion: version,
+            })
+            const observedVersion = next.tabs.find(tab => tab.id === 'preview-stable')?.preview
+              ?.resourceVersion
+            const previousVersion = previous.tabs.find(tab => tab.id === 'preview-stable')?.preview
+              ?.resourceVersion
+            expect(observedVersion).toBeGreaterThanOrEqual(previousVersion ?? 0)
+            if (version < (previousVersion ?? 0)) expect(next).toBe(previous)
+            current = next
+          }
+          expect(
+            current.tabs.find(tab => tab.id === 'preview-stable')?.preview?.resourceVersion
+          ).toBe(Math.max(...versions))
+        }
+      )
+    )
+  })
+
+  it('preserves stable tab identity, active selection, and unrelated tabs on refresh', () => {
+    let state = createEmptyWorkspaceTabsState()
+    state = openPreviewTab(state, {
+      id: 'target-preview',
+      gfsUri: 'gfs://main/target',
+      fileKind: 'image',
+      mimeType: 'image/png',
+      byteLength: 3,
+      resourceVersion: 1,
+    })
+    state = openPreviewTab(state, {
+      id: 'other-preview',
+      gfsUri: 'gfs://main/other',
+      fileKind: 'video',
+      mimeType: 'video/mp4',
+      byteLength: 9,
+      resourceVersion: 2,
+    })
+    const unrelated = state.tabs.find(tab => tab.id === 'other-preview')
+    const inactiveRefresh = refreshPreviewTab(state, 'gfs://main/target', {
+      status: 'available',
+      title: 'renamed.md',
+      fileKind: 'markdown',
+      byteLength: 15,
+      resourceVersion: 3,
+    })
+
+    expect(inactiveRefresh.activeTabId).toBe('other-preview')
+    expect(inactiveRefresh.tabs.find(tab => tab.id === 'target-preview')).toMatchObject({
+      id: 'target-preview',
+      title: 'renamed.md',
+      preview: { gfsUri: 'gfs://main/target', resourceVersion: 3, fileKind: 'markdown' },
+    })
+    expect(inactiveRefresh.tabs.find(tab => tab.id === 'other-preview')).toBe(unrelated)
+
+    const active = selectWorkspaceTab(inactiveRefresh, 'target-preview')
+    const activeRefresh = refreshPreviewTab(active, 'gfs://main/target', {
+      status: 'available',
+      title: 'renamed-again.md',
+      fileKind: 'markdown',
+      byteLength: 16,
+      resourceVersion: 4,
+    })
+    expect(activeRefresh.activeTabId).toBe('target-preview')
+    expect(activeRefresh.tabs.find(tab => tab.id === 'target-preview')?.title).toBe(
+      'renamed-again.md'
+    )
+  })
+
+  it('makes duplicate refreshes idempotent and keeps an explicit unavailable shell', () => {
+    let state = createEmptyWorkspaceTabsState()
+    state = openPreviewTab(state, {
+      id: 'preview-stable',
+      gfsUri: 'gfs://main/revoked',
+      fileKind: 'image',
+      mimeType: 'image/png',
+      byteLength: 44,
+      resourceVersion: 8,
+    })
+    const unavailable = refreshPreviewTab(state, 'gfs://main/revoked', {
+      status: 'unavailable',
+      shellTitle: 'File unavailable',
+    })
+    expect(unavailable.tabs.find(tab => tab.id === 'preview-stable')).toMatchObject({
+      id: 'preview-stable',
+      title: 'File unavailable',
+      preview: { unavailable: true, reloadVersion: 1 },
+    })
+    expect(
+      refreshPreviewTab(unavailable, 'gfs://main/revoked', {
+        status: 'unavailable',
+        shellTitle: 'File unavailable',
+      })
+    ).toBe(unavailable)
+
+    const revoked = refreshPreviewTab(state, 'gfs://main/revoked', {
+      status: 'unavailable',
+      shellTitle: 'Preview unavailable',
+    })
+    expect(revoked.tabs.find(tab => tab.id === 'preview-stable')).toMatchObject({
+      id: 'preview-stable',
+      title: 'Preview unavailable',
+      preview: { unavailable: true, reloadVersion: 1 },
+    })
+
+    const restored = refreshPreviewTab(unavailable, 'gfs://main/revoked', {
+      status: 'available',
+      title: 'restored.png',
+      fileKind: 'image',
+      mimeType: 'image/png',
+      byteLength: 45,
+      resourceVersion: 9,
+    })
+    expect(restored.tabs.find(tab => tab.id === 'preview-stable')).toMatchObject({
+      id: 'preview-stable',
+      title: 'restored.png',
+      preview: { reloadVersion: 2, resourceVersion: 9 },
+    })
+    expect(restored.tabs.find(tab => tab.id === 'preview-stable')?.preview).not.toHaveProperty(
+      'unavailable'
+    )
+  })
+
+  it('restores the same version only from the current authorized refresh', () => {
+    let state = createEmptyWorkspaceTabsState()
+    state = openPreviewTab(state, {
+      id: 'preview-stable',
+      gfsUri: 'gfs://main/revoked',
+      fileKind: 'image',
+      mimeType: 'image/png',
+      byteLength: 44,
+      resourceVersion: 8,
+    })
+    const unavailable = refreshPreviewTab(state, 'gfs://main/revoked', {
+      status: 'unavailable',
+      shellTitle: 'File unavailable',
+    })
+    const staleRefresh = {
+      status: 'available' as const,
+      title: 'restored.png',
+      fileKind: 'image' as const,
+      mimeType: 'image/png',
+      byteLength: 44,
+      resourceVersion: 8,
+      isCurrentGeneration: () => false,
+    }
+
+    expect(refreshPreviewTab(unavailable, 'gfs://main/revoked', staleRefresh)).toBe(unavailable)
+
+    const currentRefresh = {
+      ...staleRefresh,
+      isCurrentGeneration: () => true,
+    }
+    const restored = refreshPreviewTab(unavailable, 'gfs://main/revoked', currentRefresh)
+    expect(restored.tabs.find(tab => tab.id === 'preview-stable')).toMatchObject({
+      id: 'preview-stable',
+      title: 'restored.png',
+      preview: { resourceVersion: 8, reloadVersion: 2 },
+    })
+    expect(restored.tabs.find(tab => tab.id === 'preview-stable')?.preview).not.toHaveProperty(
+      'unavailable'
+    )
+  })
+
+  it('restores a deleted-and-recreated resource whose authoritative version restarted lower', () => {
+    let state = createEmptyWorkspaceTabsState()
+    state = openPreviewTab(state, {
+      id: 'preview-stable',
+      gfsUri: 'gfs://main/recreated',
+      fileKind: 'markdown',
+      byteLength: 40,
+      resourceVersion: 8,
+    })
+    const unavailable = refreshPreviewTab(state, 'gfs://main/recreated', {
+      status: 'unavailable',
+      shellTitle: 'File unavailable',
+    })
+
+    const restored = refreshPreviewTab(unavailable, 'gfs://main/recreated', {
+      status: 'available',
+      title: 'recreated.md',
+      fileKind: 'markdown',
+      byteLength: 12,
+      resourceVersion: 1,
+    })
+
+    expect(restored.activeTabId).toBe(unavailable.activeTabId)
+    const tab = restored.tabs.find(tab => tab.id === 'preview-stable')
+    expect(tab?.title).toBe('recreated.md')
+    expect(tab?.preview).toMatchObject({ resourceVersion: 1, reloadVersion: 2 })
+    expect(tab?.preview).not.toHaveProperty('unavailable')
+  })
+
+  it('focuses a preview from a stale row without replacing its newer metadata', () => {
+    let state = openFilesTab(createEmptyWorkspaceTabsState(), { id: 'files' })
+    state = openPreviewTab(state, {
+      id: 'preview-current',
+      gfsUri: 'gfs://main/versioned',
+      title: 'current.md',
+      fileKind: 'markdown',
+      byteLength: 80,
+      resourceVersion: 8,
+    })
+    const current = state
+    state = openFilesTab(state, { id: 'files-again' })
+
+    const focused = openPreviewTab(state, {
+      id: 'preview-stale',
+      gfsUri: 'gfs://main/versioned',
+      title: 'stale.md',
+      fileKind: 'markdown',
+      byteLength: 12,
+      resourceVersion: 3,
+    })
+
+    expect(focused.activeTabId).toBe('preview-current')
+    expect(focused.tabs).toBe(current.tabs)
+    expect(focused.tabs.find(tab => tab.id === 'preview-current')).toMatchObject({
+      title: 'current.md',
+      preview: { byteLength: 80, resourceVersion: 8 },
+    })
+  })
 })
 
 describe('workspaceTabs — new chat (blank) with kind guard', () => {
   it('reuses the active blank chat tab (aligns the agent)', () => {
     let state = createWorkspaceTabsState('boot', null)
+    const originalDraftOwnerId = state.tabs[0]?.draftOwnerId
     state = newChatTab(state, 'unused', 'alpha')
     expect(state.tabs).toHaveLength(1)
     expect(state.tabs[0]).toEqual({
       id: 'boot',
+      draftOwnerId: originalDraftOwnerId,
       kind: 'chat',
       title: 'New chat',
       chat: { agentRef: 'alpha', chatId: null },
@@ -1086,17 +1380,29 @@ describe('workspaceTabs — reconcile (chat sub-slice, §3)', () => {
     title: titleArb,
   })
 
-  it('the active tab always reflects the displayed chat; no duplicate persisted tabs', () => {
+  it('preserves an addressed mismatched blank and otherwise reflects the displayed chat', () => {
     fc.assert(
       fc.property(fc.array(activeArb, { maxLength: 40 }), events => {
         let state = createWorkspaceTabsState('seed', 'alpha')
         let counter = 0
         for (const event of events) {
+          const previous = state
+          const previousActive = activeWorkspaceTab(previous)
+          const mismatchedBlank =
+            event.chatId === null &&
+            previousActive?.kind === 'chat' &&
+            previousActive.chat?.chatId === null &&
+            previousActive.chat.agentRef != null &&
+            previousActive.chat.agentRef !== event.agentRef &&
+            Boolean(previousActive.draftOwnerId)
           state = reconcileWorkspaceChatTab(state, event, `gen-${counter++}`)
           const active = activeWorkspaceTab(state)
           expect(active?.kind).toBe('chat')
-          expect(active?.chat?.agentRef).toBe(event.agentRef)
-          expect(active?.chat?.chatId).toBe(event.chatId)
+          if (mismatchedBlank) expect(state).toBe(previous)
+          else {
+            expect(active?.chat?.agentRef).toBe(event.agentRef)
+            expect(active?.chat?.chatId).toBe(event.chatId)
+          }
           const seen = new Set<string>()
           for (const tab of state.tabs) {
             if (tab.kind !== 'chat' || tab.chat?.chatId == null) continue
@@ -1162,12 +1468,23 @@ describe('workspaceTabs — reconcile (chat sub-slice, §3)', () => {
 
           let counter = 0
           for (const event of events) {
+            const previous = state
+            const previousActive = activeWorkspaceTab(previous)
+            const mismatchedBlank =
+              event.chatId === null &&
+              previousActive?.kind === 'chat' &&
+              previousActive.chat?.chatId === null &&
+              previousActive.chat.agentRef != null &&
+              previousActive.chat.agentRef !== event.agentRef &&
+              Boolean(previousActive.draftOwnerId)
             state = reconcileWorkspaceChatTab(state, event, `n-${counter++}`)
             const active = activeWorkspaceTab(state)
-            // Documented contract: focus re-homes onto the chat tab.
             expect(active?.kind).toBe('chat')
-            expect(active?.chat?.agentRef).toBe(event.agentRef)
-            expect(active?.chat?.chatId).toBe(event.chatId)
+            if (mismatchedBlank) expect(state).toBe(previous)
+            else {
+              expect(active?.chat?.agentRef).toBe(event.agentRef)
+              expect(active?.chat?.chatId).toBe(event.chatId)
+            }
             // The non-chat seed is never dropped by chat reconciliation.
             expect(state.tabs.some(t => t.id === seedTab.id && t.kind === seedTab.kind)).toBe(true)
           }

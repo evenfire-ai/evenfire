@@ -1,43 +1,27 @@
 'use client'
 
-import { useAuth } from '@components/AuthContext'
+import { useEffect } from 'react'
+import { useRouter } from 'next/navigation'
 import { AuthGate } from '@components/AuthGate'
+import { PROFILE_ROUTES } from '@constants/routes'
 
-function HomeContent() {
-  const { authState } = useAuth()
-  const me = authState.me
-  const displayName = me?.profile?.displayName || me?.name || me?.email || 'there'
+// The root URL is the signed-out login landing and the /?inviteToken= entry
+// (handled by ProfileAppFrame before this page mounts). Signed-in users land
+// on the Social channels section.
+function RootLandingRedirect() {
+  const router = useRouter()
 
-  return (
-    <section className="cu-page-stack">
-      <div className="cu-card">
-        <div className="cu-card__body">
-          <p className="eyebrow">Evenfire Profile</p>
-          <h2 className="page-title page-title--large">Welcome, {displayName}</h2>
-          <p className="body-copy">You are signed in to your Evenfire profile.</p>
-        </div>
-      </div>
+  useEffect(() => {
+    router.replace(PROFILE_ROUTES.channels.root)
+  }, [router])
 
-      <div className="cu-card">
-        <div className="cu-card__body cu-profile-summary">
-          <div>
-            <span className="form-field__label">User</span>
-            <div>{displayName}</div>
-          </div>
-          <div>
-            <span className="form-field__label">Email</span>
-            <div>{me?.email}</div>
-          </div>
-        </div>
-      </div>
-    </section>
-  )
+  return null
 }
 
 export default function Page() {
   return (
     <AuthGate>
-      <HomeContent />
+      <RootLandingRedirect />
     </AuthGate>
   )
 }

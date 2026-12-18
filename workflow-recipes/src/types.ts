@@ -515,7 +515,7 @@ export interface PluginWorkloadSdkSpec {
     maxRequestContentBytes?: number
     /** Max parallel promptBridge calls per workload; default 5. */
     maxConcurrentInvocations?: number
-    /** Rate limit per workload; platform default 120 when unset (ENV CONTROL_API_PLUGIN_SDK_PROMPTBRIDGE_PER_MIN, issue #348). */
+    /** Rate limit per workload; platform default 600 when unset (ENV CONTROL_API_PLUGIN_SDK_PROMPTBRIDGE_PER_MIN, issue #348). */
     maxInvocationsPerMinute?: number
     /** How long invocation results are queryable; default 24. */
     resultRetentionHours?: number
@@ -530,7 +530,7 @@ export interface PluginWorkloadSdkSpec {
     allowedUserRefs?: boolean
     /** @deprecated Accepted for compatibility; no longer enforced (issue #348). Platform per-minute rate limits apply. */
     maxNotificationsPerRun?: number
-    /** Rate limit per workload; platform default 150 when unset (ENV CONTROL_API_PLUGIN_SDK_NOTIFICATIONS_PER_MIN, issue #348). */
+    /** Rate limit per workload; platform default 750 when unset (ENV CONTROL_API_PLUGIN_SDK_NOTIFICATIONS_PER_MIN, issue #348). */
     maxNotificationsPerMinute?: number
     /** Default 256. */
     maxTitleBytes?: number
@@ -705,6 +705,7 @@ export interface WorkflowRecipeSpec {
     schedule?: {
       cron: string
       timezone?: string
+      concurrencyPolicy?: 'Forbid' | 'Replace' | 'Allow'
       suspend?: boolean
     }
   }
@@ -783,6 +784,22 @@ export interface WorkflowRecipeStatus {
    * recipes in a shared namespace. See issue #571.
    */
   resourceInstances?: Record<string, string>
+
+  // ─── Run-scoped teardown and revocation records (issue #1349) ───────
+  /**
+   * Written when a run-scoped recipe's terminal compute teardown completed.
+   * Removed (whole object) before the run is deployed again.
+   * `noSecretBearingWorkloads` is set by the terminal pass when no workload that
+   * names a Secret remained deployed with it.
+   */
+  terminalRunTeardown?: { completedAt: string; noSecretBearingWorkloads?: boolean }
+  /**
+   * Workload id → digest of the denied Secret versions the workload was torn down
+   * for. An entry is removed before its workload is rendered with the denied refs
+   * again. A denied StatefulSet is kept and still follows the spec, without the
+   * denied refs.
+   */
+  secretOwnershipRevocations?: Record<string, string>
 
   // ─── Plugin Workload SDK ────────────────────────────────────────────
   /** Validated SDK capability projection — read by control-api at runtime. */

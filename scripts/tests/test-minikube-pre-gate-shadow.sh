@@ -127,7 +127,9 @@ exit 0
 STUB
   cat > "$d/bin/make" <<'STUB'
 #!/usr/bin/env bash
-printf 'make %s\n' "$*" >>"${TEST_LOG_FILE:?}"
+printf 'make %s T2_SKIP_LOCK=%s T2_LOCK_TOKEN_SET=%s\n' \
+  "$*" "${T2_SKIP_LOCK:-false}" "$([ -n "${T2_LOCK_TOKEN:-}" ] && printf true || printf false)" \
+  >>"${TEST_LOG_FILE:?}"
 exit 0
 STUB
   chmod +x "$d/bin/docker" "$d/bin/minikube" "$d/bin/kubectl" "$d/bin/make"
@@ -156,6 +158,14 @@ STUB
   # deletes this file again.
   cp "$d/repo/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template" \
     "$d/repo/deploy/overlays/minikube/patches/k8s-api-ip.yaml"
+  # patches/profile-ui-origin.yaml is generated the same way, by the real
+  # generator, for a shared profile and against an empty profile cache so the
+  # developer's own profiles never leak in.
+  rm -f "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  CLERUM_PROFILE_CACHE_ROOT="$d/profile-cache" \
+    env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL \
+    bash "$d/repo/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context clerum-test --overlay-dir "$d/repo/deploy/overlays/minikube" >/dev/null
   cat > "$d/repo/scripts/minikube/build-images.sh" <<'STUB'
 #!/usr/bin/env bash
 printf 'build-images %s\n' "$*" >>"${TEST_LOG_FILE:?}"
@@ -366,12 +376,13 @@ assert_a_full_sync_in_ghcr_mode_repulls_instead_of_building_everything() {
   prepare_repo "$d"
   out="$(
     PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
-    IMAGE_SOURCE=ghcr IMAGE_TAG="$PIN_TAG" \
+      IMAGE_SOURCE=ghcr IMAGE_TAG="$PIN_TAG" T2_LOCK_TOKEN=test-token \
       run_incremental "$d" 'INCREMENTAL_REPULL_ALL=true; INCREMENTAL_TARGETS=("control-api|control-plane|control-api"); incremental_build_images'
   )"
   rc=$?
   if [ "$rc" -eq 0 ] \
      && grep -Fq "make minikube-pull-images" "$d/ops.log" \
+     && grep -Fq 'make minikube-pull-images T2_SKIP_LOCK=true T2_LOCK_TOKEN_SET=true' "$d/ops.log" \
      && ! grep -Fq "make minikube-build-images" "$d/ops.log" \
      && grep -Fq "docker tag $(local_ref_for_image control-api) ghcr.io/evenfire-ai/control-api:${PIN_TAG}" "$d/ops.log"; then
     pass "a ghcr full sync re-pulls the release set, then shadows the changed set on top"
@@ -388,16 +399,110 @@ assert_local_mode_still_builds_everything_on_a_full_image_build() {
   prepare_repo "$d"
   out="$(
     PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
-    IMAGE_SOURCE=local IMAGE_TAG="" \
+      IMAGE_SOURCE=local IMAGE_TAG="" T2_LOCK_TOKEN=test-token \
       run_incremental "$d" 'INCREMENTAL_FULL_IMAGE_BUILD=true; incremental_build_images'
   )"
   rc=$?
   if [ "$rc" -eq 0 ] \
      && grep -Fq "make minikube-build-images" "$d/ops.log" \
+     && grep -Fq 'make minikube-build-images T2_SKIP_LOCK=true T2_LOCK_TOKEN_SET=true' "$d/ops.log" \
      && ! grep -Fq "make minikube-pull-images" "$d/ops.log"; then
     pass "local mode still builds every image when the change cannot be targeted"
   else
     fail "expected a full local build and no pull; rc=$rc log=$(cat "$d/ops.log") out=$out"
+  fi
+  cleanup_fixture "$d"
+}
+
+# pre-gate-sync acquires the profile lock itself before it sources this file.
+# minikube-build-images and minikube-pull-images wrap their body in
+# with-t2-mutation-lock.sh, which acquires the lock unless T2_SKIP_LOCK=true;
+# called without the inherited lease they find the lock held by their own
+# parent and refuse with PROFILE_BUSY. Both calls must pass the parent's lease,
+# exactly as the minikube-deploy-crds / minikube-deploy-all calls do.
+assert_full_image_calls_inherit_the_parent_profile_lock() {
+  local d out_local out_ghcr rc_local rc_ghcr build_line pull_line
+  d="$(mktemp -d)"
+  prepare_repo "$d"
+  cat > "$d/bin/make" <<'STUB'
+#!/usr/bin/env bash
+printf 'make %s T2_SKIP_LOCK=%s T2_LOCK_TOKEN=%s\n' "$*" "${T2_SKIP_LOCK:-}" "${T2_LOCK_TOKEN:-}" >>"${TEST_LOG_FILE:?}"
+exit 0
+STUB
+  chmod +x "$d/bin/make"
+  # The parent's state after t2_lock_acquire: it owns the lock, so its own
+  # T2_SKIP_LOCK is empty and its token is exported.
+  out_local="$(
+    PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
+    IMAGE_SOURCE=local IMAGE_TAG="" T2_SKIP_LOCK="" T2_LOCK_TOKEN="parent-lease-token" \
+      run_incremental "$d" 'INCREMENTAL_FULL_IMAGE_BUILD=true; incremental_build_images'
+  )"
+  rc_local=$?
+  out_ghcr="$(
+    PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
+    IMAGE_SOURCE=ghcr IMAGE_TAG="$PIN_TAG" T2_SKIP_LOCK="" T2_LOCK_TOKEN="parent-lease-token" \
+      run_incremental "$d" 'INCREMENTAL_REPULL_ALL=true; INCREMENTAL_TARGETS=(); incremental_build_images'
+  )"
+  rc_ghcr=$?
+  build_line="$(grep -c '^make minikube-build-images ' "$d/ops.log")"
+  pull_line="$(grep -c '^make minikube-pull-images ' "$d/ops.log")"
+  # Liveness: each lock-wrapped target was called exactly once. Only then does
+  # the lease assertion mean anything.
+  if [ "$rc_local" -eq 0 ] && [ "$rc_ghcr" -eq 0 ] \
+     && [ "$build_line" = 1 ] && [ "$pull_line" = 1 ] \
+     && grep -Fqx "make minikube-build-images T2_SKIP_LOCK=true T2_LOCK_TOKEN=parent-lease-token" "$d/ops.log" \
+     && grep -Fqx "make minikube-pull-images T2_SKIP_LOCK=true T2_LOCK_TOKEN=parent-lease-token" "$d/ops.log"; then
+    pass "full-image build and re-pull inherit the parent's profile lock"
+  else
+    fail "expected build/pull to carry T2_SKIP_LOCK=true and the parent token; rc_local=$rc_local rc_ghcr=$rc_ghcr log=$(cat "$d/ops.log") out_local=$out_local out_ghcr=$out_ghcr"
+  fi
+  cleanup_fixture "$d"
+}
+
+# The minikube-verify-images recipe runs `build-images.sh --verify-only` with no
+# mutation-lock wrapper, and build-images.sh returns from
+# require_inherited_mutation_lease before any lease check when --verify-only is
+# set. T2_SKIP_LOCK / T2_LOCK_TOKEN on that call would therefore be ignored and
+# would read as if it needed the lease, so it is called without them. This test
+# checks the call sites and the Makefile recipe text only (the --verify-only
+# flag is present and no mutation-lock wrapper is); it does not run
+# build-images.sh, so the script-side skip is not asserted here. If the recipe
+# ever gains a lock wrapper, the recipe check below fails and the call must pass
+# the lease like the build and pull calls above.
+assert_verify_images_is_called_without_the_lock_lease() {
+  local d out_local out_ghcr rc_local rc_ghcr verify_calls bare_calls recipe
+  recipe="$(awk '/^minikube-verify-images:/{f=1;next} f&&/^[^\t]/{exit} f' "$REPO_ROOT/Makefile")"
+  d="$(mktemp -d)"
+  prepare_repo "$d"
+  cat > "$d/bin/make" <<'STUB'
+#!/usr/bin/env bash
+printf 'make %s T2_SKIP_LOCK=%s\n' "$*" "${T2_SKIP_LOCK:-}" >>"${TEST_LOG_FILE:?}"
+exit 0
+STUB
+  chmod +x "$d/bin/make"
+  out_local="$(
+    PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
+    IMAGE_SOURCE=local IMAGE_TAG="" T2_SKIP_LOCK="" T2_LOCK_TOKEN="parent-lease-token" \
+      run_incremental "$d" 'INCREMENTAL_FULL_IMAGE_BUILD=true; incremental_build_images'
+  )"
+  rc_local=$?
+  out_ghcr="$(
+    PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
+    IMAGE_SOURCE=ghcr IMAGE_TAG="$PIN_TAG" T2_SKIP_LOCK="" T2_LOCK_TOKEN="parent-lease-token" \
+      run_incremental "$d" 'INCREMENTAL_REPULL_ALL=true; INCREMENTAL_TARGETS=(); incremental_build_images'
+  )"
+  rc_ghcr=$?
+  verify_calls="$(grep -c '^make minikube-verify-images ' "$d/ops.log")"
+  bare_calls="$(grep -Fxc 'make minikube-verify-images T2_SKIP_LOCK=' "$d/ops.log")"
+  # Liveness: one verify call per path (full build and re-pull), and the recipe
+  # is the verify-only build script, before the absence of a lease means anything.
+  if [ "$rc_local" -eq 0 ] && [ "$rc_ghcr" -eq 0 ] \
+     && [ "$verify_calls" = 2 ] && [ "$bare_calls" = 2 ] \
+     && grep -Fq 'build-images.sh --verify-only' <<< "$recipe" \
+     && ! grep -Fq 'mutation-lock' <<< "$recipe"; then
+    pass "verify-images takes no lock and is called without the lock lease"
+  else
+    fail "expected two verify-images calls without T2_SKIP_LOCK and a lock-free recipe; rc_local=$rc_local rc_ghcr=$rc_ghcr verify=$verify_calls bare=$bare_calls log=$(cat "$d/ops.log") recipe=$recipe out_local=$out_local out_ghcr=$out_ghcr"
   fi
   cleanup_fixture "$d"
 }
@@ -899,10 +1004,11 @@ assert_a_render_copy_carries_the_generated_api_ip_patch() {
   rc=$?
   if [ "$rc" -eq 0 ] \
      && [ -d "$out" ] \
-     && [ -f "${out}/../minikube/patches/k8s-api-ip.yaml" ]; then
-    pass "the tag-override render copy carries the generated k8s-api-ip.yaml"
+     && [ -f "${out}/../minikube/patches/k8s-api-ip.yaml" ] \
+     && [ -f "${out}/../minikube/patches/profile-ui-origin.yaml" ]; then
+    pass "the tag-override render copy carries the generated k8s-api-ip.yaml and profile-ui-origin.yaml"
   else
-    fail "expected the copy to carry patches/k8s-api-ip.yaml; rc=$rc out=$out"
+    fail "expected the copy to carry both generated patches; rc=$rc out=$out"
   fi
   cleanup_fixture "$d"
 }
@@ -931,6 +1037,66 @@ assert_a_render_copy_without_the_generated_api_ip_patch_fails_with_a_remedy() {
     fail "expected a named, actionable failure; rc=$rc out=$out"
   fi
   cleanup_fixture "$d"
+}
+
+# Same for the generated Profile UI origin patch: a copy without it would fail
+# inside kustomize on a temp path. Name the file and the command that writes it.
+assert_a_render_copy_without_the_profile_ui_origin_patch_fails_with_a_remedy() {
+  local d out rc
+  d="$(mktemp -d)"
+  prepare_repo "$d"
+  write_manifest "$d" '{"generated":"g1","imageSource":"ghcr","imageTag":"latest","images":{}}'
+  rm -f "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  out="$(bash "$d/repo/scripts/minikube/image-mode.sh" --render-dir 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ] \
+     && grep -Fq "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml" <<< "$out" \
+     && grep -Fq 'render-profile-ui-origin-patch.sh ensure' <<< "$out"; then
+    pass "a copy missing the profile-ui-origin patch fails naming the file and how to regenerate it"
+  else
+    fail "expected a named, actionable failure for profile-ui-origin.yaml; rc=$rc out=$out"
+  fi
+  cleanup_fixture "$d"
+}
+
+# pre-gate-sync writes the Profile UI origin patch for its profile after the T2
+# identity checks and before anything resolves the render dir (the copy is
+# taken from the working tree). With PRE_GATE_SYNC_CONFIG_ONLY -- how tests
+# source it over a real checkout -- it must not touch the patch at all.
+assert_pre_gate_sync_writes_the_origin_patch_only_outside_config_only() {
+  local f="$REPO_ROOT/scripts/minikube/pre-gate-sync.sh" problems="" identity ensure render guard_open guard_close
+  local d out rc before after
+  identity="$(grep -n '^  t2_profile_context_identity_check$' "$f" | head -1 | cut -d: -f1)"
+  ensure="$(grep -n 'render-profile-ui-origin-patch.sh" ensure' "$f" | head -1 | cut -d: -f1)"
+  render="$(grep -n 'PRE_GATE_RENDER_DIR="$(image_mode_render_dir' "$f" | head -1 | cut -d: -f1)"
+  guard_open="$(grep -n '^if \[ "\$PRE_GATE_SYNC_CONFIG_ONLY" != true \]; then$' "$f" | head -1 | cut -d: -f1)"
+  guard_close="$(awk -v start="$guard_open" 'NR > start && /^fi$/ { print NR; exit }' "$f")"
+  [[ -n "$identity" && -n "$ensure" && -n "$render" && -n "$guard_open" && -n "$guard_close" ]] \
+    || problems+="could not locate identity/ensure/render/guard lines; "
+  if [ -z "$problems" ]; then
+    [ "$ensure" -gt "$identity" ] || problems+="ensure runs before the T2 identity checks; "
+    [ "$ensure" -lt "$render" ] || problems+="ensure runs after the render dir is resolved; "
+    [[ "$ensure" -gt "$guard_open" && "$ensure" -lt "$guard_close" ]] \
+      || problems+="ensure is outside the PRE_GATE_SYNC_CONFIG_ONLY guard; "
+    grep -Fq -- '--overlay-dir "${PROJECT_DIR}/deploy/overlays/minikube"' <<<"$(sed -n "${ensure},$((ensure + 1))p" "$f")" \
+      || problems+="ensure does not name the working-tree overlay; "
+  fi
+  d="$(mktemp -d)"
+  prepare_repo "$d"
+  write_manifest "$d" '{"generated":"g1","imageSource":"local","images":{}}'
+  printf '# developer patch, must survive\n' >"$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  before="$(shasum -a 256 "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml" | awk '{print $1}')"
+  out="$(run_pre_gate_config "$d")"
+  rc=$?
+  after="$(shasum -a 256 "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml" | awk '{print $1}')"
+  [ "$rc" -eq 0 ] && grep -Fq 'renderDir=' <<< "$out" || problems+="config-only run did not reach its seam (rc=$rc); "
+  [ "$before" = "$after" ] || problems+="a config-only run rewrote the origin patch; "
+  cleanup_fixture "$d"
+  if [ -z "$problems" ]; then
+    pass "pre-gate-sync writes the origin patch after identity, before the render dir, never in config-only runs"
+  else
+    fail "$problems out=$out"
+  fi
 }
 
 # The pinned path renders the committed overlay in place, so it must NOT be
@@ -1044,13 +1210,15 @@ assert_empty_incremental_docker_env_fails_closed() {
   local d out rc=0
   d="$(mktemp -d)"
   prepare_repo "$d"
-  export TEST_EMPTY_DOCKER_ENV=1
-  out="$(run_incremental "$d" 'incremental_use_minikube_docker')" || rc=$?
-  unset TEST_EMPTY_DOCKER_ENV
-  if [ "$rc" -ne 0 ] && grep -Fq 'DOCKER_ENV_UNRESOLVED' <<<"$out"; then
+  out="$(
+    PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" TEST_EMPTY_DOCKER_ENV=1 \
+      run_incremental "$d" 'incremental_use_minikube_docker'
+  )" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -Fq 'DOCKER_ENV_UNRESOLVED' <<<"$out" \
+     && grep -Fq 'minikube -p clerum-test docker-env' "$d/ops.log"; then
     pass "empty incremental minikube docker-env output fails closed"
   else
-    fail "incremental docker-env returned success without a Docker host: rc=$rc out=$out"
+    fail "expected the empty docker-env stub to fail closed: rc=$rc out=$out"
   fi
   cleanup_fixture "$d"
 }
@@ -1076,6 +1244,8 @@ assert_an_empty_shadow_set_is_reported_as_release_only
 assert_a_failed_retag_fails_the_pre_gate
 assert_a_full_sync_in_ghcr_mode_repulls_instead_of_building_everything
 assert_local_mode_still_builds_everything_on_a_full_image_build
+assert_full_image_calls_inherit_the_parent_profile_lock
+assert_verify_images_is_called_without_the_lock_lease
 assert_an_unmapped_change_hard_fails_in_ghcr_mode_with_a_remedy
 assert_an_unresolvable_baseline_hard_fails_in_ghcr_mode
 assert_the_release_image_revision_label_supplies_the_missing_baseline
@@ -1096,6 +1266,8 @@ assert_the_render_dir_resolver_follows_the_recorded_mode
 assert_an_overridden_tag_renders_from_a_copy_carrying_that_tag
 assert_a_render_copy_carries_the_generated_api_ip_patch
 assert_a_render_copy_without_the_generated_api_ip_patch_fails_with_a_remedy
+assert_a_render_copy_without_the_profile_ui_origin_patch_fails_with_a_remedy
+assert_pre_gate_sync_writes_the_origin_patch_only_outside_config_only
 assert_the_pinned_render_dir_is_not_gated_on_the_generated_patch
 assert_an_unknown_image_source_is_rejected
 assert_a_targeted_build_carries_the_recorded_coordinate_forward

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { VisualDeliveryLimits } from './deliveryLimits'
 
 /** Admission limits for source reads, distinct from outbound download limits. */
 export const VISUAL_INPUT_LIMITS = Object.freeze({
@@ -60,6 +61,7 @@ export type ImageInputCapability =
       provider: string
       model: string
       evidence: string
+      deliveryLimits?: VisualDeliveryLimits | null
     }
   | { status: 'unsupported' | 'unknown' }
 
@@ -110,6 +112,12 @@ export class VisualInputBudget {
 
   get remainingReadBytes(): number {
     return this.readLimit - this.consumed
+  }
+
+  /** Resident bytes a new image may still take: none once closed or overflowed. */
+  get remainingResidentBytes(): number {
+    if (this.closed || this.ledger.externalOverflow) return 0
+    return this.residentLimit - this.ledger.resident
   }
 
   get isClosed(): boolean {

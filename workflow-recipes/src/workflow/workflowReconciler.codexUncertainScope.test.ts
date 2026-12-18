@@ -16,7 +16,13 @@ const crashRecoveryMocks = vi.hoisted(() => ({
   evaluateCrashRecovery: vi.fn().mockReturnValue({ action: 'none', message: 'Pod is healthy' }),
   getContainerWaitingReason: vi.fn().mockResolvedValue(undefined),
   getPodPhase: vi.fn().mockResolvedValue(undefined),
-  getPodReadiness: vi.fn().mockResolvedValue({ ready: true, phase: 'Running', uid: 'pod-uid-1' }),
+  getPodPresence: vi.fn(async (api: unknown, name: string, namespace: string) => {
+    const phase = await crashRecoveryMocks.getPodPhase(api, name, namespace)
+    return phase === undefined ? { kind: 'absent' as const } : { kind: 'present' as const, phase }
+  }),
+  getPodReadiness: vi
+    .fn()
+    .mockResolvedValue({ kind: 'present', ready: true, phase: 'Running', uid: 'pod-uid-1' }),
   isRecoverableContainerWaitingReason: vi.fn(() => false),
 }))
 
@@ -268,6 +274,7 @@ describe('Codex scope under an undecidable catalog', () => {
     vi.clearAllMocks()
     crashRecoveryMocks.getPodPhase.mockResolvedValue(undefined)
     crashRecoveryMocks.getPodReadiness.mockResolvedValue({
+      kind: 'present',
       ready: true,
       phase: 'Running',
       uid: 'pod-uid-1',
@@ -408,6 +415,7 @@ describe('Codex allowlist view across interleaved recipes', () => {
     vi.clearAllMocks()
     crashRecoveryMocks.getPodPhase.mockResolvedValue(undefined)
     crashRecoveryMocks.getPodReadiness.mockResolvedValue({
+      kind: 'present',
       ready: true,
       phase: 'Running',
       uid: 'pod-uid-1',

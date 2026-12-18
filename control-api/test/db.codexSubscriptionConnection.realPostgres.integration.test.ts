@@ -48,12 +48,15 @@ describeRealPostgres('Codex subscription connection on real PostgreSQL', () => {
   }, 60_000)
 
   afterAll(async () => {
-    await pool?.end()
-    if (adminPool) {
-      await adminPool
-        .query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
-        .catch(() => undefined)
-      await adminPool.end()
+    try {
+      await pool?.end()
+      if (adminPool) {
+        await adminPool
+          .query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+          .catch(() => undefined)
+      }
+    } finally {
+      await adminPool?.end()
     }
   })
 
@@ -82,7 +85,7 @@ describeRealPostgres('Codex subscription connection on real PostgreSQL', () => {
         refreshToken: 'second-refresh',
         accountFingerprint: 'fp-two',
       })
-    ).rejects.toThrow(/duplicate|unique/i)
+    ).rejects.toMatchObject({ code: '23505' })
 
     const count = await pool.query<{ count: string }>(
       `SELECT COUNT(*)::text AS count FROM codex_subscription_connections WHERE revoked_at IS NULL`

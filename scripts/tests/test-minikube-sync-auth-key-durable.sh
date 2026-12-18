@@ -2,9 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-auth-durable.XXXXXX")"
 source "${ROOT}/scripts/tests/lib/minikube-fixture-repo.sh"
 
+# Cover interruptions during fixture setup, before the host check is ready.
+trap 'rm -rf "${TMP_DIR}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 minikube_test_fixture_repo_init "${ROOT}" "${TMP_DIR}"
 cleanup() {
   local status=$?
@@ -43,11 +47,13 @@ PROFILE=fake
 CONTEXT=fake
 WORKTREE_ID=${T2_TEST_WORKTREE_ID}
 LOCK_KEY=${T2_TEST_LOCK_KEY}
+ORIGIN_DEV=${MINIKUBE_TEST_ORIGIN_DEV}
 TOKEN=${T2_LOCK_TOKEN}
 PID=$$
 PROCESS_START=${T2_PROCESS_START}
 EOF
 export T2_PROJECT_DIR="${MINIKUBE_TEST_PROJECT_DIR}" T2_PROFILE=fake T2_CONTEXT=fake T2_LOCK_ROOT T2_LOCK_TOKEN
+export T2_PINNED_ORIGIN_DEV="${MINIKUBE_TEST_ORIGIN_DEV}"
 
 # The discovery helper resolves target-key provenance from a sanitized view of
 # the exact ConfigMaps and Secrets referenced by candidate containers. These

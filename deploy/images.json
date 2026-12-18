@@ -20,12 +20,17 @@
       "rooted": true,
       "source_paths": [
         "control-api/**",
+        "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-recipe-capability-policy/**",
         "packages/image-policy/**",
+        "packages/jwt-key-policy/**",
         "packages/display-field/**",
         "packages/llm-provider-attempt-contract/**",
-        "packages/grok-provider-attempt-contract/**"
+        "packages/llm-providers/**",
+        "packages/grok-provider-attempt-contract/**",
+        "packages/session-catalog-contract/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -39,7 +44,9 @@
         "packages/workflow-recipe-capability-policy/**",
         "packages/display-field/**",
         "packages/frontend-components/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/llm-providers/**",
+        "scripts/qa-recorder/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -47,7 +54,8 @@
     {
       "name": "external-rest-api",
       "path": "external-rest-api",
-      "source_paths": ["external-rest-api/**"],
+      "rooted": true,
+      "source_paths": ["external-rest-api/**", "packages/jwt-key-policy/**", "packages/desktop-app-links/**"],
       "published": true,
       "deployed_to_minikube": true
     },
@@ -57,10 +65,12 @@
       "rooted": true,
       "source_paths": [
         "host-context-controller/**",
+        "packages/session-catalog-contract/**",
         "packages/workflow-recipe-capability-policy/**",
         "packages/image-policy/**",
         "packages/network-policy-core/**",
-        "packages/codex-catalog-projection/**"
+        "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -71,10 +81,14 @@
       "rooted": true,
       "source_paths": [
         "mcp-host/**",
+        "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -86,10 +100,14 @@
       "rooted": true,
       "source_paths": [
         "mcp-host/**",
+        "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -101,10 +119,14 @@
       "rooted": true,
       "source_paths": [
         "mcp-host/**",
+        "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -116,10 +138,14 @@
       "rooted": true,
       "source_paths": [
         "mcp-host/**",
+        "packages/action-context-contracts/**",
+        "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": false
@@ -134,7 +160,8 @@
     {
       "name": "gfs-controller",
       "path": "gfs-controller",
-      "source_paths": ["gfs-controller/**"],
+      "rooted": true,
+      "source_paths": ["gfs-controller/**", "packages/action-context-contracts/**"],
       "published": true,
       "deployed_to_minikube": true
     },
@@ -160,7 +187,8 @@
     {
       "name": "rpc-proxy",
       "path": "rpc-proxy",
-      "source_paths": ["rpc-proxy/**"],
+      "rooted": true,
+      "source_paths": ["rpc-proxy/**", "packages/action-context-contracts/**", "packages/jwt-key-policy/**"],
       "published": true,
       "deployed_to_minikube": true
     },
@@ -170,6 +198,8 @@
       "rooted": true,
       "source_paths": [
         "workflow-recipes/**",
+        "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -177,6 +207,7 @@
         "packages/network-policy-core/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
         "scripts/e2e/**",
         "tests/e2e/fixtures/**"
@@ -191,6 +222,8 @@
       "rooted": true,
       "source_paths": [
         "workflow-recipes/**",
+        "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -198,6 +231,7 @@
         "packages/network-policy-core/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
         "scripts/e2e/**",
         "tests/e2e/fixtures/**"
@@ -211,6 +245,8 @@
       "rooted": true,
       "source_paths": [
         "workflow-recipes/**",
+        "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -218,6 +254,7 @@
         "packages/network-policy-core/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
         "scripts/e2e/**",
         "tests/e2e/fixtures/**"
@@ -232,6 +269,8 @@
       "rooted": true,
       "source_paths": [
         "workflow-recipes/**",
+        "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -239,6 +278,7 @@
         "packages/network-policy-core/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
+        "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
         "scripts/e2e/**",
         "tests/e2e/fixtures/**"
@@ -256,7 +296,8 @@
     {
       "name": "workspace-files-controller",
       "path": "workspace-files-controller",
-      "source_paths": ["workspace-files-controller/**"],
+      "rooted": true,
+      "source_paths": ["workspace-files-controller/**", "packages/action-context-contracts/**"],
       "published": true,
       "deployed_to_minikube": true
     },

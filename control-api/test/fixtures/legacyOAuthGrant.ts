@@ -19,7 +19,11 @@ import { vi } from 'vitest'
 import { config } from '../../src/config.js'
 import type { DbClient } from '../../src/db.js'
 import type { PinnedTransport } from '../../src/http/pinnedFetch.js'
-import { type McpServerOAuthSubject, handleOAuthCallback } from '../../src/oauth/callback.js'
+import {
+  type CallbackTarget,
+  type McpServerOAuthSubject,
+  handleOAuthCallback,
+} from '../../src/oauth/callback.js'
 import { type DiscoveryResult, discoverRemoteOAuth } from '../../src/oauth/discovery.js'
 import {
   type McpServerOAuthSpecInput,
@@ -114,7 +118,6 @@ export async function installServer(
       metadata: { name },
       spec: {
         enabled: true,
-        contextRef: CONTEXT,
         auth: { type: 'oauth' },
         transport: { url: `http://${name}.${NS}.svc:3000/mcp` },
         oauth,
@@ -143,6 +146,7 @@ export function readerKey(server: ServerCR, userId?: string): OAuthGrantKey {
     mcpServerName: server.metadata.name,
     mcpServersNamespace: NS,
     userId,
+    contextId: CONTEXT,
   })
   if (!key) throw new Error('fixture: no grant key')
   return key
@@ -164,9 +168,19 @@ function tokenResponse(tokens: ConsentTokens) {
   }
 }
 
-function consentInput(name: string, userId: string) {
+/**
+ * The consent request the mint would have signed: a context-scope server's state
+ * carries the Context it was validated for, a per-user one carries none.
+ */
+function consentInput(name: string, userId: string, server: ServerCR, target?: CallbackTarget) {
+  const contextScoped =
+    (server.spec as { oauth?: { grantScope?: unknown } }).oauth?.grantScope === 'context'
   return {
-    oauthClientId: OAUTH_ID,
+    target: target ?? {
+      kind: 'client' as const,
+      id: OAUTH_ID,
+      redirectUri: `https://control.example.com/api/v1/oauth-callback/${OAUTH_ID}`,
+    },
     code: `code-${name}-${userId}`,
     state: signOAuthState(STATE_SECRET, {
       subjectKind: 'mcp',
@@ -175,8 +189,8 @@ function consentInput(name: string, userId: string) {
       oauthClientId: OAUTH_ID,
       grantKind: 'user',
       background: false,
+      ...(contextScoped ? { contextId: CONTEXT } : {}),
     }),
-    redirectUri: `https://control.example.com/api/v1/oauth-callback/${OAUTH_ID}`,
   }
 }
 
@@ -203,7 +217,8 @@ export async function legacyConsent(
         text: async () => JSON.stringify(tokenResponse(tokens)),
       }) as Response
   )
-  const result = await handleOAuthCallback(consentInput(name, userId), {
+  const current = (await gateway.getResource('mcpservers', name, NS)) as ServerCR
+  const result = await handleOAuthCallback(consentInput(name, userId, current), {
     db,
     recipeReader: { read: async () => null },
     secretReader: { read: async () => ({ 'client-id': 'CID', 'client-secret': 'CSEC' }) },
@@ -211,11 +226,12 @@ export async function legacyConsent(
       async read(serverName): Promise<McpServerOAuthSubject | null> {
         const cr = (await gateway.getResource('mcpservers', serverName, NS)) as ServerCR
         const { uid: _preIdentityPodNeverReadIt, ...metadata } = cr.metadata
-        const resolved = resolveServerOAuthSubject({ ...cr, metadata })
+        const resolved = resolveServerOAuthSubject({ ...cr, metadata }, 'consent')
         return resolved ? { namespace: NS, ...resolved } : null
       },
     },
-    userContextsReader: async () => ({ contextIds: [CONTEXT] }),
+    contextAccessReader: async () => true,
+    userServerAccessReader: async () => true,
     fetchFn: fetchFn as unknown as typeof fetch,
     stateSecret: STATE_SECRET,
     encryptionKey,
@@ -239,8 +255,15 @@ export async function currentConsent(
   /** RFC 9207 `iss` of the authorization response; the remote lane requires it. */
   iss?: string
 ): Promise<void> {
+  // Each lane's own callback URL, as its authorize URL registers it: a remote server
+  // always consents on a remote URI (the shared one here, as `iss` is supplied).
+  const cr = (await gateway.getResource('mcpservers', name, NS)) as ServerCR
+  const target: CallbackTarget | undefined =
+    (cr.spec as { oauth?: { source?: unknown } }).oauth?.source === 'remote'
+      ? { kind: 'remote-shared', origin: 'https://control.example.com' }
+      : undefined
   const result = await handleOAuthCallback(
-    { ...consentInput(name, userId), iss },
+    { ...consentInput(name, userId, cr, target), iss },
     {
       db,
       recipeReader: { read: async () => null },
@@ -248,11 +271,12 @@ export async function currentConsent(
       mcpServerReader: {
         async read(serverName): Promise<McpServerOAuthSubject | null> {
           const cr = (await gateway.getResource('mcpservers', serverName, NS)) as ServerCR
-          const resolved = resolveServerOAuthSubject(cr)
+          const resolved = resolveServerOAuthSubject(cr, 'consent')
           return resolved ? { namespace: NS, ...resolved } : null
         },
       },
-      userContextsReader: async () => ({ contextIds: [CONTEXT] }),
+      contextAccessReader: async () => true,
+      userServerAccessReader: async () => true,
       fetchFn: (async () => {
         throw new Error('remote/generic consent must not use fetchFn')
       }) as unknown as typeof fetch,

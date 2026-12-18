@@ -15,6 +15,7 @@ export type DesktopCommandEligibility =
   | 'searchable-content'
   | 'composer-available'
   | 'app-mounted'
+  | 'editor-work-available'
   | 'not-busy'
 
 export type SemanticShortcutBinding = {
@@ -45,6 +46,7 @@ export type DesktopCommandRuntimeContext = {
   composerAvailable: boolean
   appMounted: boolean
   applicationBusy: boolean
+  editorWorkAvailable: boolean
 }
 
 function tabSelectCommand<const Id extends `tabs.select${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8}`>(
@@ -223,6 +225,20 @@ const definitions = [
     actionOwner: 'renderer',
     visibleInPalette: true,
     visibleInSettings: true,
+  },
+  {
+    id: 'editor.unsavedEdits',
+    label: 'Unsaved edits…',
+    description: 'Resolve an unsaved editor draft that is out of view.',
+    group: 'Workspace',
+    order: 105,
+    defaultBinding: null,
+    sources: ['host'],
+    eligibility: 'editor-work-available',
+    modalPolicy: 'block',
+    actionOwner: 'renderer',
+    visibleInPalette: true,
+    visibleInSettings: false,
   },
   {
     id: 'settings.open',
@@ -445,6 +461,7 @@ export function isDesktopCommandEligible(
   }
   if (command.eligibility === 'searchable-content') return context.searchableContent
   if (command.eligibility === 'app-mounted') return context.appMounted
+  if (command.eligibility === 'editor-work-available') return context.editorWorkAvailable
   if (command.eligibility === 'not-busy') return !context.applicationBusy
   return context.composerAvailable
 }

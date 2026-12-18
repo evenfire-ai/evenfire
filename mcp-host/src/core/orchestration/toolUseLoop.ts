@@ -1,6 +1,8 @@
-import { evaluateTaskBrake } from '../../budget/taskBrake'
+import { TaskBrakeTripError, evaluateTaskBrake } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { projectGfsApproval } from '../../visualInput/suspension'
+import { copyPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
+import { LlmError, LlmErrorCode } from '../errors'
 import type {
   Attachment,
   ChatMessage,
@@ -25,13 +27,14 @@ import {
   shouldRecoverWorkflowTriggerTextResponse,
 } from './toolUseLoopIntentRecovery'
 import { validateToolLinkages } from './toolUseLoopLinkages'
-import { appendToolResults } from './toolUseLoopMessages'
+import { appendToolResults, loopInjectedUserMessage, markLoopInjected } from './toolUseLoopMessages'
 import {
   callReasoningForIteration,
   exhaustionResult,
   manageMessagesForIteration,
   responseResult,
   taskBrakeResult,
+  turnStopResult,
 } from './toolUseLoopRuntime'
 import { executeToolCalls } from './toolUseLoopToolBatch'
 import {
@@ -44,6 +47,12 @@ import {
   buildWorkflowTriggerImmediateFallbackResponse,
   buildWorkflowTriggerNonRunFallbackWhenResponseOmitsClarification,
 } from './toolUseLoopWorkflowTriggerFallbacks'
+import {
+  logToolCallsTruncated,
+  truncatedToolCallMessages,
+  truncationBudgetSpent,
+  truncationOutputTokens,
+} from './truncatedToolCalls'
 
 export { executeSingleTool } from './toolUseLoopSingleTool'
 export { buildOutputPreview, extractInputPreview } from './toolUseLoopPreviews'
@@ -77,6 +86,10 @@ export async function runToolUseLoop(
   let workflowArtifactTextResponseRecovered = false
   let workflowTriggerTextResponseRecovered = false
   let workflowTriggerAfterListTextResponseRecovered = false
+  // Per invocation: a resume after approval calls the loop again and starts
+  // from zero, so the human who approves bounds the reset.
+  let consecutiveTruncations = 0
+  let truncationsThisTurn = 0
   const collectedAttachments: Attachment[] = []
   const userRequestText = latestUserText(initialMessages)
 
@@ -143,6 +156,16 @@ export async function runToolUseLoop(
       )
       if (continuingFromToolResults) lastToolResults = null
       if (config.abortSignal?.aborted) return { type: 'cancelled', reason: 'signal_aborted' }
+      // The brake can also refuse the call at dispatch: a helper's model port
+      // checks again once its model slot is granted. That ends the loop as the
+      // check above does, never as a model error.
+      if (result.type === 'error' && result.error instanceof TaskBrakeTripError) {
+        return taskBrakeResult(config, iteration, result.error.trip, collectedAttachments)
+      }
+
+      if (result.type !== 'truncated_tool_calls' && result.type !== 'error') {
+        consecutiveTruncations = 0
+      }
 
       switch (result.type) {
         case 'text': {
@@ -186,6 +209,7 @@ export async function runToolUseLoop(
             Array.isArray(lastCompletedToolResultsForFallback) &&
             lastCompletedToolResultsForFallback.some(result => result.name === 'workflow_list')
           if (
+            config.workflowTriggerRecovery !== false &&
             continuingFromToolResults &&
             !workflowTriggerAfterListTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -198,11 +222,11 @@ export async function runToolUseLoop(
               'recovering workflow trigger text response after workflow_list'
             )
             messages.push({ role: 'assistant', content: result.content })
-            messages.push({
-              role: 'user',
-              content:
-                'The previous assistant response listed or described workflows but did not trigger the requested workflow. The user asked to run a named workflow recipe and provided any business inputs in the original message. Call workflow_trigger for that workflow with those inputs when it is available, or use workflow tools to prove it is not available. Do not only summarize workflow_list.',
-            })
+            messages.push(
+              loopInjectedUserMessage(
+                'The previous assistant response listed or described workflows but did not trigger the requested workflow. The user asked to run a named workflow recipe and provided any business inputs in the original message. Call workflow_trigger for that workflow with those inputs when it is available, or use workflow tools to prove it is not available. Do not only summarize workflow_list.'
+              )
+            )
             continue
           }
 
@@ -222,15 +246,16 @@ export async function runToolUseLoop(
               'recovering workflow list text response without tool call'
             )
             messages.push({ role: 'assistant', content: result.content })
-            messages.push({
-              role: 'user',
-              content:
-                'The previous assistant response answered a workflow recipe list request without calling workflow_list. Use workflow_list now and answer only from its current results. Do not reuse prior conversation workflow names.',
-            })
+            messages.push(
+              loopInjectedUserMessage(
+                'The previous assistant response answered a workflow recipe list request without calling workflow_list. Use workflow_list now and answer only from its current results. Do not reuse prior conversation workflow names.'
+              )
+            )
             continue
           }
 
           if (
+            config.workflowTriggerRecovery !== false &&
             !continuingFromToolResults &&
             !workflowTriggerTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -242,11 +267,11 @@ export async function runToolUseLoop(
               'recovering workflow trigger text response without tool call'
             )
             messages.push({ role: 'assistant', content: result.content })
-            messages.push({
-              role: 'user',
-              content:
-                'The previous assistant response did not trigger the requested workflow. The user asked to trigger a workflow recipe by name. Use workflow_trigger for the requested workflow and target when it is available, or use the workflow tools to prove that it is not available. Do not create or report a workflow run without workflow_trigger.',
-            })
+            messages.push(
+              loopInjectedUserMessage(
+                'The previous assistant response did not trigger the requested workflow. The user asked to trigger a workflow recipe by name. Use workflow_trigger for the requested workflow and target when it is available, or use the workflow tools to prove that it is not available. Do not create or report a workflow run without workflow_trigger.'
+              )
+            )
             continue
           }
 
@@ -261,15 +286,17 @@ export async function runToolUseLoop(
               'recovering workflow artifact text response without tool call'
             )
             messages.push({ role: 'assistant', content: result.content })
-            messages.push({
-              role: 'user',
-              content:
-                'The previous assistant response did not retrieve the requested workflow result artifact. The user asked for an existing workflow result artifact by name. Use workflow_result for the named workflow, or use the workflow tools to prove that it is unavailable. Do not invent artifact URLs, proof values, or run outputs.',
-            })
+            messages.push(
+              loopInjectedUserMessage(
+                'The previous assistant response did not retrieve the requested workflow result artifact. The user asked for an existing workflow result artifact by name. Use workflow_result for the named workflow, or use the workflow tools to prove that it is unavailable. Do not invent artifact URLs, proof values, or run outputs.'
+              )
+            )
             continue
           }
 
           if (loopController.shouldAccept(result.content, iteration)) {
+            // A final answer ends the turn a redirect waited on: nothing to count.
+            config.conversation.git_redirect_pending = false
             return responseResult(
               config,
               iteration,
@@ -281,7 +308,12 @@ export async function runToolUseLoop(
           }
 
           const nudgeMsg = loopController.onTextRejected(result.content, iteration)
-          if (nudgeMsg) messages.push({ role: 'assistant', content: result.content }, nudgeMsg)
+          if (nudgeMsg) {
+            messages.push(
+              { role: 'assistant', content: result.content },
+              markLoopInjected(nudgeMsg)
+            )
+          }
           continue
         }
 
@@ -307,11 +339,11 @@ export async function runToolUseLoop(
               )
             }
 
-            messages.push({
-              role: 'user',
-              content:
-                'The user asked to list workflow recipes, not trigger one. Do not call workflow_trigger for workflow availability questions. Use workflow_list and answer only from its results.',
-            })
+            messages.push(
+              loopInjectedUserMessage(
+                'The user asked to list workflow recipes, not trigger one. Do not call workflow_trigger for workflow availability questions. Use workflow_list and answer only from its results.'
+              )
+            )
             continue
           }
 
@@ -321,11 +353,11 @@ export async function runToolUseLoop(
             result.calls.some(call => call.name === 'workflow_trigger')
           ) {
             workflowArtifactIntentRecovered = true
-            messages.push({
-              role: 'user',
-              content:
-                'The previous tool choice would trigger a workflow, but the user asked for an existing workflow result artifact. Do not call workflow_trigger for result, artifact, output, or download requests. Use workflow_result for the named workflow.',
-            })
+            messages.push(
+              loopInjectedUserMessage(
+                'The previous tool choice would trigger a workflow, but the user asked for an existing workflow result artifact. Do not call workflow_trigger for result, artifact, output, or download requests. Use workflow_result for the named workflow.'
+              )
+            )
             continue
           }
 
@@ -333,6 +365,10 @@ export async function runToolUseLoop(
             role: 'assistant',
             content: result.content ?? '',
             tool_calls: result.calls,
+            reasoning_content: result.reasoning_content,
+            ...(result.provider_continuation
+              ? { provider_continuation: result.provider_continuation }
+              : {}),
           })
 
           for (const message of messages) {
@@ -341,7 +377,7 @@ export async function runToolUseLoop(
                 config.visualInput?.budget.observeExternalImage(part.data)
             }
           }
-          const { toolResults, pendingApproval, cancelled } = await executeToolCalls(
+          const { toolResults, pendingApproval, cancelled, stopTurn } = await executeToolCalls(
             result.calls,
             config,
             iteration,
@@ -365,7 +401,24 @@ export async function runToolUseLoop(
                 ...collectedAttachments,
               ]
             }
-            return { type: 'need_approval', approval: projectGfsApproval(pendingApproval) }
+            return {
+              type: 'need_approval',
+              approval: copyPendingApprovalDisplayNameOverride(
+                pendingApproval,
+                projectGfsApproval(pendingApproval)
+              ),
+            }
+          }
+          if (stopTurn) {
+            // A15 U1 — a trusted tool ended the turn: keep the batch's results
+            // and attachments, make no further model call.
+            appendToolResults(
+              messages,
+              toolResults,
+              collectedAttachments,
+              config.imageSourceIdentity === true
+            )
+            return turnStopResult(config, iteration + 1, stopTurn.message, collectedAttachments)
           }
 
           const workflowFallbackResults = toolResults.filter(
@@ -412,6 +465,67 @@ export async function runToolUseLoop(
           continue
         }
 
+        case 'truncated_tool_calls': {
+          consecutiveTruncations++
+          truncationsThisTurn++
+          const terminal = truncationBudgetSpent({
+            consecutive: consecutiveTruncations,
+            thisTurn: truncationsThisTurn,
+          })
+          // The model is the one that served the call, so the provider must be too.
+          const provider = config.servedProviderName?.() ?? config.providerName
+          logToolCallsTruncated({
+            provider,
+            model: result.model,
+            toolNames: result.calls.map(call => call.name),
+            iteration,
+            consecutive: consecutiveTruncations,
+            thisTurn: truncationsThisTurn,
+            outcome: terminal ? 'terminal' : 'recovered',
+          })
+          if (terminal) {
+            // Returned directly rather than through handleLoopErrorRecovery: no
+            // workflow fallback may turn a cut write into a reply.
+            return {
+              type: 'error',
+              error: new LlmError(
+                `Model output was cut at its output limit while emitting tool calls ${truncationsThisTurn} time(s) this turn; the tool calls in the cut responses were not executed`,
+                provider ?? 'unknown',
+                LlmErrorCode.OutputTruncated,
+                false
+              ),
+            }
+          }
+
+          // The partial payload is not replayed: it would only spend context
+          // and invite the model to continue the same oversized call.
+          messages.push({
+            role: 'assistant',
+            content: result.content ?? '',
+            tool_calls: result.calls.map(call => ({ ...call, arguments: {} })),
+            reasoning_content: result.reasoning_content,
+          })
+          const texts = truncatedToolCallMessages(result.calls, {
+            isAvailable: name => toolRegistry.get(name) !== null,
+            outputTokens: truncationOutputTokens(result.usage, result.usage_reported),
+          })
+          const truncatedResults: ToolResult[] = result.calls.map((call, index) => ({
+            tool_call_id: call.id,
+            name: call.name,
+            content: texts[index],
+            is_error: true,
+          }))
+          appendToolResults(
+            messages,
+            truncatedResults,
+            collectedAttachments,
+            config.imageSourceIdentity === true
+          )
+          lastToolResults = truncatedResults
+          validateToolLinkages(messages)
+          continue
+        }
+
         case 'need_approval':
           logger.info({ component: 'Loop', iterations: iteration + 1 }, 'Loop requires approval')
           return { type: 'need_approval', approval: projectGfsApproval(result.approval) }
@@ -426,6 +540,7 @@ export async function runToolUseLoop(
             messages,
             iteration,
             userRequestText,
+            workflowTriggerRecovery: config.workflowTriggerRecovery,
           })
 
           if (recovery.type === 'continue') {
@@ -457,6 +572,11 @@ export async function runToolUseLoop(
             'Loop failed'
           )
           return { type: 'error', error: result.error }
+        }
+
+        default: {
+          const _exhaustive: never = result
+          void _exhaustive
         }
       }
     }

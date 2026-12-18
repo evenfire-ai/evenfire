@@ -36,12 +36,31 @@ export interface RemoteDetectedEndpoints {
   registration?: string
 }
 
+/**
+ * Hosts (hostname plus any non-default port) of the AS endpoints an install
+ * would trust. Reported only for a
+ * `per-server` callback (no RFC 9207 `iss`), where the same-site rule is all that
+ * ties them to the issuer and cannot tell two hosts of one domain apart.
+ */
+export interface RemoteAsEndpointHosts {
+  authorization: string
+  token: string
+  registration?: string
+}
+
 export interface RemoteDetectedQuirks {
   /** D-8: token goes in the request body, not the Authorization header. */
   bearerInBody: boolean
   /** D-8: AS advertises refresh; fail-closed false means periodic re-consent. */
   supportsRefresh: boolean
 }
+
+/**
+ * Closed authorization-server profile control-api recognised from the pinned issuer.
+ * `entra-v2` (a Microsoft Entra ID tenant): RFC 8707 `resource` is not sent and
+ * `offline_access` is always requested.
+ */
+export type RemoteAsProfile = 'entra-v2'
 
 /** The `detected` prefill returned by POST /discover (200). */
 export interface RemoteDetected {
@@ -51,12 +70,44 @@ export interface RemoteDetected {
   resource: string
   issuer: string
   issForCallback?: string
+  asProfile?: RemoteAsProfile
+  /** First advertised scope that would mint a token for another API (warning only). */
+  scopeAudienceViolation?: string
+  /** Advertised scopes whose API cannot be tied to the server; the install needs them confirmed. */
+  unverifiedScopes?: string[]
+  /** The advertised scopes name no resource of the server (sign-in scopes only). */
+  scopeAudienceMissing?: true
+  asEndpointHosts?: RemoteAsEndpointHosts
   scopes: string[]
   quirks: RemoteDetectedQuirks
 }
 
+/**
+ * Which OAuth callback an install would register: the shared one when the AS
+ * returns `iss` (RFC 9207), otherwise one of the server's own.
+ */
+export type RemoteCallbackVariant = 'shared' | 'per-server'
+
+/** The `/discover` view of the callback an install from this result would use. */
+export interface RemoteCallbackPreview {
+  /**
+   * Whether the deployment has a usable public callback base URL. `false` blocks every
+   * `per-server` install. On `shared` only a pre-registered install proceeds (its URI
+   * falls back to the request Host at consent); shared CIMD and DCR still answer 503.
+   */
+  configured: boolean
+  variant: RemoteCallbackVariant
+  /**
+   * Redirect URI the install would register. Per-server URIs carry the literal
+   * placeholders `{serverName}` and, for DCR, `{installId}` (minted at install).
+   */
+  redirectUriTemplate?: string
+}
+
 export interface DiscoverRemoteRequest {
   baseUrl: string
+  /** A Microsoft Entra ID tenant authority, sent only after a `tenant_required` answer. */
+  authorizationServer?: string
 }
 
 /**
@@ -97,11 +148,12 @@ export interface DiscoverRemoteResponse {
    * control-api older than the probe (a missing `transport` never blocks).
    */
   transport?: RemoteTransportProbe
+  /** Absent on a control-api older than the per-server callback. */
+  callback?: RemoteCallbackPreview
 }
 
 export interface InstallRemoteRequest {
   serverName: string
-  contextRef: string
   baseUrl: string
   mode: RemoteInstallMode
   /** Pre-registered confidential only. */
@@ -109,17 +161,36 @@ export interface InstallRemoteRequest {
   /** Pre-registered confidential only (sensitive). */
   clientSecret?: string
   grantScope?: RemoteGrantScope
+  /** The authorization server the detection used (the Entra tenant authority). */
+  authorizationServer?: string
+  /** Full override of the requested scopes; absent means the advertised ones. */
+  scopes?: string[]
+  /** The exact unverifiable scopes the operator confirmed as this server's API. */
+  confirmedUnverifiedScopes?: string[]
 }
 
 export interface InstallRemoteResponse {
   serverName: string
   namespace: string
-  contextRef: string
-  contextUpdated: true
   clientMode: RemoteClientMode
   registrationMode: RemoteRegistrationMode
+  callbackVariant?: RemoteCallbackVariant
+  /**
+   * The redirect URI the AS must hold. Authoritative over the `/discover` preview:
+   * the AS may have changed its RFC 9207 support in between.
+   */
+  redirectUri?: string
   clientSecretName?: string
 }
+
+/** Why a DCR registration response was refused after the client was minted. */
+export type RemoteDcrRejectionKind =
+  | 'redirect_uris_mismatch'
+  | 'redirect_uris_missing'
+  | 'client_id_is_cimd_identity'
+
+/** What already uses a pre-registered client_id (409 `oauth_client_id_in_use`). */
+export type RemoteClientIdConflict = 'cimd_client' | 'remote_server' | 'dynamic_client'
 
 /**
  * Detail of the new install-time `400 { error: 'transport_unreachable' }`,
@@ -148,3 +219,18 @@ export type RemoteDiscoveryErrorKind =
   | 'redirect_blocked'
   | 'prm_resource_mismatch'
   | 'issuer_mismatch'
+  | 'as_endpoints_cross_site'
+  | 'tenant_required'
+  | 'authorization_server_override_rejected'
+
+/**
+ * Detail of the `tenant_required` discovery error: the server signs in through Microsoft
+ * Entra ID's multi-tenant authority, so the operator must name the tenant.
+ * `tenantAuthorityTemplate` carries a literal `{tenantId}` placeholder.
+ */
+export interface RemoteTenantRequiredDetail {
+  kind: 'tenant_required'
+  authorizationServer: string
+  tenantAuthorityTemplate: string
+  detail: string
+}

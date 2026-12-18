@@ -3,49 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderHook } from '@testing-library/react'
 import { useChatStore } from '../useChatStore'
 
-describe('useChatStore remote request cache', () => {
+describe('useChatStore remote requests', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     delete (window as { clerum?: unknown }).clerum
-  })
-
-  it('shares an in-flight session page and clears it at an identity boundary', async () => {
-    const listSessions = vi.fn(async () => ({ items: [] }))
-    Object.defineProperty(window, 'clerum', {
-      configurable: true,
-      value: { rpc: { listSessions } },
-    })
-    const { result } = renderHook(() => useChatStore())
-
-    await Promise.all([
-      result.current.listSessions('cache-test-host', { limit: 50 }),
-      result.current.listSessions('cache-test-host', { limit: 50 }),
-    ])
-    expect(listSessions).toHaveBeenCalledTimes(1)
-
-    result.current.clearCachedRemoteData()
-    await result.current.listSessions('cache-test-host', { limit: 50 })
-    expect(listSessions).toHaveBeenCalledTimes(2)
-  })
-
-  it('does not reuse remote session cache entries across cache scopes', async () => {
-    const listSessions = vi.fn(async () => ({ items: [] }))
-    Object.defineProperty(window, 'clerum', {
-      configurable: true,
-      value: { rpc: { listSessions } },
-    })
-    const { result } = renderHook(() => useChatStore())
-
-    result.current.setRemoteCacheScope('authenticated:team-a')
-    await result.current.listSessions('cache-test-host', { limit: 50 })
-    await result.current.listSessions('cache-test-host', { limit: 50 })
-
-    expect(listSessions).toHaveBeenCalledTimes(1)
-
-    result.current.setRemoteCacheScope('authenticated:team-b')
-    await result.current.listSessions('cache-test-host', { limit: 50 })
-
-    expect(listSessions).toHaveBeenCalledTimes(2)
   })
 
   // #654 M12 — the host-model catalog has exactly one cache, in

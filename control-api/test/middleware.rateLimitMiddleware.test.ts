@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
-import { MemoryStore } from 'express-rate-limit'
+import { MemoryStore, rateLimit } from 'express-rate-limit'
 import { createHash } from 'node:crypto'
 import request from 'supertest'
 import type { RateLimitCheck } from '../src/services/rateLimiterService.js'
@@ -69,6 +69,66 @@ describe('rateLimitMiddleware backend-unavailable policy', () => {
   beforeEach(() => {
     checkAndIncrement.mockReset()
     hits.inc.mockReset()
+  })
+
+  it.each([1, LIMIT + 1])(
+    'publishes authoritative ledger headers after a fresh edge (count %i)',
+    async count => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(resetMs - 30_000)
+      try {
+        checkAndIncrement.mockResolvedValue(available(count))
+        const app = express()
+        app.get(
+          '/limited',
+          rateLimit({
+            windowMs: 60_000,
+            limit: 100,
+            standardHeaders: 'draft-7',
+            legacyHeaders: false,
+          }),
+          rateLimitMiddleware({
+            bucketType: 'unit_bucket',
+            maxPerMinute: LIMIT,
+            getBucketKey: () => 'unit:key',
+            onBackendUnavailable: 'closed',
+          }),
+          (_req, res) => res.sendStatus(204)
+        )
+        const response = await request(app).get('/limited')
+        expect(response.status).toBe(count <= LIMIT ? 204 : 429)
+        const remaining = Math.max(0, LIMIT - count)
+        expect(response.headers.ratelimit).toBe(`limit=${LIMIT}, remaining=${remaining}, reset=30`)
+        expect(response.headers['ratelimit-policy']).toBe(`${LIMIT};w=60`)
+        expect(response.headers['x-ratelimit-limit']).toBe(String(LIMIT))
+        expect(response.headers['x-ratelimit-remaining']).toBe(String(remaining))
+        if (count > LIMIT) expect(response.headers['retry-after']).toBe('30')
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it('removes stale edge quota metadata when the authoritative backend cannot count', async () => {
+    checkAndIncrement.mockResolvedValue(unavailable())
+    const app = express()
+    app.get(
+      '/limited',
+      rateLimit({ windowMs: 60_000, limit: 100, standardHeaders: 'draft-7', legacyHeaders: false }),
+      rateLimitMiddleware({
+        bucketType: 'unit_bucket',
+        maxPerMinute: LIMIT,
+        getBucketKey: () => 'unit:key',
+        onBackendUnavailable: 'closed',
+      }),
+      (_req, res) => res.sendStatus(204)
+    )
+    const response = await request(app).get('/limited')
+    expect(response.status).toBe(503)
+    expect(response.headers.ratelimit).toBeUndefined()
+    expect(response.headers['ratelimit-policy']).toBeUndefined()
+    expect(response.headers['x-ratelimit-limit']).toBeUndefined()
+    expect(response.headers['retry-after']).toBe('2')
   })
 
   it("'closed' answers 503 with Retry-After when the backend cannot count the request", async () => {
@@ -145,7 +205,12 @@ describe('rateLimitMiddleware backend-unavailable policy', () => {
     const retryAfterSeconds = Number(denied.headers['retry-after'])
     expect(retryAfterSeconds).toBeGreaterThanOrEqual(1)
     expect(retryAfterSeconds).toBeLessThanOrEqual(60)
-    expect(denied.body).toEqual({ error: 'Too Many Requests', retryAfterSeconds })
+    expect(denied.body).toEqual({
+      error: 'Too Many Requests',
+      code: 'rate_limited',
+      message: `This request limit has been reached. Try again in ${retryAfterSeconds} seconds.`,
+      retryAfterSeconds,
+    })
     expect(denied.headers['x-ratelimit-limit']).toBe(String(LIMIT))
     expect(denied.headers['x-ratelimit-remaining']).toBe('0')
     expect(Number(denied.headers['x-ratelimit-reset'])).toBeGreaterThan(Date.now() / 1000)
@@ -408,5 +473,95 @@ describe('rateLimitMiddleware denial log', () => {
       maxPerMinute: LIMIT,
     })
     expect(JSON.stringify(warn.mock.calls)).not.toContain(desktopUserId)
+  })
+})
+
+describe('rateLimitMiddleware deadlineSignal (C12 P4)', () => {
+  beforeEach(() => {
+    checkAndIncrement.mockReset()
+    hits.inc.mockReset()
+  })
+
+  function deadlineApp(onBackendUnavailable: 'process-memory' | 'closed', signal: AbortSignal) {
+    const handler = vi.fn((_req: express.Request, res: express.Response) => {
+      res.status(204).end()
+    })
+    const deadlineSignal = vi.fn(() => signal)
+    const app = express()
+    app.get(
+      '/limited',
+      (req, _res, next) => {
+        ;(req as unknown as { log: { warn: () => void } }).log = { warn: vi.fn() }
+        next()
+      },
+      rateLimitMiddleware({
+        bucketType: 'unit_bucket',
+        maxPerMinute: LIMIT,
+        getBucketKey: () => 'unit:key',
+        onBackendUnavailable,
+        deadlineSignal,
+      }),
+      handler
+    )
+    return { app, handler, deadlineSignal }
+  }
+
+  it("applies 'process-memory' when the deadline aborts before Postgres answers", async () => {
+    const controller = new AbortController()
+    // The limiter never answers; the deadline aborts once it was consulted.
+    checkAndIncrement.mockImplementation(() => {
+      queueMicrotask(() => controller.abort('deadline'))
+      return new Promise<RateLimitCheck>(() => undefined)
+    })
+    const { app, handler, deadlineSignal } = deadlineApp('process-memory', controller.signal)
+
+    const response = await request(app).get('/limited')
+
+    expect(response.status).toBe(204)
+    // Witness: the Postgres limiter was consulted, and the in-memory counter
+    // counted this request (remaining LIMIT - 1, the fallback metric).
+    expect(checkAndIncrement).toHaveBeenCalledExactlyOnceWith('unit:key', LIMIT)
+    expect(deadlineSignal).toHaveBeenCalledTimes(1)
+    expect(response.headers['x-ratelimit-remaining']).toBe(String(LIMIT - 1))
+    expect(hits.inc).toHaveBeenCalledExactlyOnceWith(
+      { bucket_type: 'unit_bucket', result: 'fallback_allowed' },
+      1
+    )
+    expect(handler).toHaveBeenCalledTimes(1)
+  })
+
+  it("applies 'closed' (503) when the deadline has already aborted", async () => {
+    const controller = new AbortController()
+    controller.abort('deadline')
+    checkAndIncrement.mockImplementation(() => new Promise<RateLimitCheck>(() => undefined))
+    const { app, handler } = deadlineApp('closed', controller.signal)
+
+    const response = await request(app).get('/limited')
+
+    expect(response.status).toBe(503)
+    expect(response.body).toEqual({ error: 'rate_limit_unavailable', retryAfterSeconds: 2 })
+    // Witness: the limiter was consulted before the deadline answer.
+    expect(checkAndIncrement).toHaveBeenCalledTimes(1)
+    expect(hits.inc).toHaveBeenCalledExactlyOnceWith(
+      { bucket_type: 'unit_bucket', result: 'unavailable' },
+      1
+    )
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('keeps the Postgres decision when the limiter answers before the deadline', async () => {
+    const controller = new AbortController()
+    checkAndIncrement.mockResolvedValue(available(LIMIT + 1))
+    const { app, handler } = deadlineApp('process-memory', controller.signal)
+
+    const response = await request(app).get('/limited')
+
+    expect(response.status).toBe(429)
+    expect(hits.inc).toHaveBeenCalledExactlyOnceWith(
+      { bucket_type: 'unit_bucket', result: 'denied' },
+      1
+    )
+    expect(handler).not.toHaveBeenCalled()
+    expect(controller.signal.aborted).toBe(false)
   })
 })

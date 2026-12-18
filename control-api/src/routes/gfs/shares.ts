@@ -1,4 +1,5 @@
 import type { Request, Response, Router } from 'express'
+import { config } from '../../config.js'
 import { pool, withTransaction } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
@@ -40,7 +41,7 @@ export function registerGfsShareRoutes(router: Router): void {
   // Per-admin token bucket, same shape as the folder-grant routes above.
   const sharesRateLimit = rateLimitMiddleware({
     bucketType: 'gfs_shares',
-    maxPerMinute: 30,
+    maxPerMinute: config.adminGfsSharesPerMin,
     getBucketKey: req => {
       const sub = (req as { adminAuth?: { sub?: string } }).adminAuth?.sub
       return sub ? `gfsshares:${sub}` : null
@@ -163,6 +164,7 @@ export async function writeGfsShareBatchInTransaction(
          (drive, resource_id, subject_type, subject_id, permissions, include_descendants, created_by)
        SELECT $1, $2::uuid, input.subject_type, input.subject_id, $5::text[], $6, $7
          FROM unnest($3::text[], $4::text[]) AS input(subject_type, subject_id)
+        ORDER BY input.subject_type, input.subject_id
        ON CONFLICT (drive, resource_id, subject_type, subject_id)
        DO UPDATE SET permissions = EXCLUDED.permissions,
                      include_descendants = EXCLUDED.include_descendants,

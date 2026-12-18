@@ -12,10 +12,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
-import { parseSessionsListResult } from '../../../../../src/rpcProxyClient'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import type { ChatIndex } from '../../../../../src/types'
-import { MAX_RENAME_SYNC_ATTEMPTS } from '../useChatListController'
+import { MAX_RENAME_SYNC_ATTEMPTS, deletedChatIdsForScope } from '../useChatListController'
 import { renderController } from './__fixtures__/controllerHarness'
+import { ipcGenericForbidden, ipcHostAccessRevoked, ipcHttpError } from './__fixtures__/ipcErrors'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -24,6 +25,9 @@ let clerum: MockClerum
 
 beforeEach(() => {
   clerum = installMockClerum()
+  // The renamed chats are server sessions: the catalog lists them (without a
+  // title unless a test says otherwise), so a published head keeps their rows.
+  serveCatalog([{ chatId: 'c1' }, { chatId: 'c2' }])
 })
 
 afterEach(() => {
@@ -38,7 +42,7 @@ afterEach(() => {
 
 const NOW = '2026-09-12T00:00:00.000Z'
 
-function localIndex(chats: Array<{ id: string; title: string }>): ChatIndex {
+function localIndex(chats: Array<{ id: string; title: string; origin?: 'local' }>): ChatIndex {
   return {
     version: 1,
     lastActiveChatId: null,
@@ -49,9 +53,46 @@ function localIndex(chats: Array<{ id: string; title: string }>): ChatIndex {
       createdAt: NOW,
       updatedAt: NOW,
       messageCount: 0,
+      ...(c.origin ? { origin: c.origin } : {}),
     })),
   }
 }
+
+describe('scoped deletion visibility', () => {
+  // Same identity as main's `sameChatDeletionIdentity`: environment + user. A
+  // deletion confirmed under one team keeps holding after a team switch.
+  it('filters tombstones by environment and user, across team switches', () => {
+    const index: ChatIndex = {
+      ...localIndex([]),
+      deletedChatTombstones: [
+        {
+          chatId: 'team-a-delete',
+          authorityScope: { environmentKey: 'env-1', userId: 'user-1', teamId: 'team-a' },
+        },
+        {
+          chatId: 'other-environment-delete',
+          authorityScope: { environmentKey: 'env-2', userId: 'user-1', teamId: 'team-a' },
+        },
+        {
+          chatId: 'other-user-delete',
+          authorityScope: { environmentKey: 'env-1', userId: 'user-2', teamId: 'team-a' },
+        },
+      ],
+    }
+
+    for (const teamId of ['team-a', 'team-b', null]) {
+      expect(
+        deletedChatIdsForScope(index, { environmentKey: 'env-1', userId: 'user-1', teamId })
+      ).toEqual(['team-a-delete'])
+    }
+    expect(
+      deletedChatIdsForScope(index, { environmentKey: 'env-2', userId: 'user-1', teamId: null })
+    ).toEqual(['other-environment-delete'])
+    expect(
+      deletedChatIdsForScope(index, { environmentKey: 'env-1', userId: 'user-2', teamId: 'x' })
+    ).toEqual(['other-user-delete'])
+  })
+})
 
 function titleInList(current: { chatList: Array<{ id: string; title: string }> }, id: string) {
   return current.chatList.find(c => c.id === id)?.title
@@ -91,7 +132,10 @@ async function flushMicrotasks(): Promise<void> {
  * unconfirmed optimistic title, and the catalog loader resetting the optimistic
  * title from the persisted index on the next poll).
  */
-function wireStatefulIndex(c: MockClerum, chats: Array<{ id: string; title: string }>) {
+function wireStatefulIndex(
+  c: MockClerum,
+  chats: Array<{ id: string; title: string; origin?: 'local' }>
+) {
   const idx = localIndex(chats)
   c.chat.getIndex.mockImplementation(async () => ({
     ...idx,
@@ -103,21 +147,97 @@ function wireStatefulIndex(c: MockClerum, chats: Array<{ id: string; title: stri
   })
 }
 
-/** Parse a raw wire payload through the real producer parser (T1), matching the
- *  shape listSessions actually resolves to in production. */
-function reportedSessions(chats: Array<{ chatId: string; title?: string }>) {
-  return parseSessionsListResult({
-    items: chats.map(c => ({
-      agent: 'agent-x',
-      chatId: c.chatId,
-      turnCount: 1,
-      lastActivityAt: NOW,
-      ...(c.title !== undefined ? { title: c.title } : {}),
-    })),
-  })
+/** The sessions the session catalog lists for agent-x; its pages are encoded by
+ *  the contract's producer (T1). */
+function serveCatalog(chats: Array<{ chatId: string; title?: string }>) {
+  clerum.catalogServer.setRows(
+    chats.map(c => dbRow('agent-x', c.chatId, Date.parse(NOW), { title: c.title ?? null }))
+  )
 }
 
 describe('rename pending queue (spec 15 §2.5)', () => {
+  // R2-B1: the rename and read failures are the real RpcProxyClient rejections
+  // wrapped the way Electron IPC wraps them.
+  it.each([
+    {
+      label: 'exact Host denial',
+      renameError: () => ipcHostAccessRevoked('rpc:renameSession'),
+      readError: null,
+      shouldRevoke: true,
+      shouldBeUncertain: false,
+    },
+    {
+      label: 'operation-scope denial',
+      renameError: () => ipcGenericForbidden('rpc:renameSession'),
+      readError: null,
+      shouldRevoke: false,
+      shouldBeUncertain: false,
+    },
+    {
+      label: 'read also denied',
+      renameError: () => ipcGenericForbidden('rpc:renameSession'),
+      readError: () => ipcGenericForbidden('rpc:getHostStatus'),
+      shouldRevoke: false,
+      shouldBeUncertain: true,
+    },
+    {
+      label: 'read revoked',
+      renameError: () => ipcGenericForbidden('rpc:renameSession'),
+      readError: () => ipcHostAccessRevoked('rpc:getHostStatus'),
+      shouldRevoke: true,
+      shouldBeUncertain: false,
+    },
+    {
+      // A failed probe that is not an authorization answer is no data about
+      // access (a sleeping host answers 500, or 504 on a timeout): the rename
+      // is refused without holding the host.
+      label: 'read unavailable',
+      renameError: () => ipcGenericForbidden('rpc:renameSession'),
+      readError: () =>
+        ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+          error: 'Internal Server Error',
+        }),
+      shouldRevoke: false,
+      shouldBeUncertain: false,
+    },
+  ])(
+    '$label applies the transcript authority decision',
+    async ({ renameError, readError, shouldRevoke, shouldBeUncertain }) => {
+      const revoked = new Set<string>()
+      const uncertain = new Set<string>()
+      const renameFailure = await renameError()
+      const readFailure = readError ? await readError() : null
+      clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'c1', title: 'old' }]))
+      clerum.rpc.renameSession.mockRejectedValue(renameFailure)
+      serveCatalog([{ chatId: 'c1', title: 'old' }])
+      if (readFailure !== null) clerum.rpc.getHostStatus.mockRejectedValue(readFailure)
+      const { result, spies } = renderController({
+        selectedAgent: 'agent-x',
+        agentNames: ['agent-x'],
+        onHostAccessRevoked: agentRef => revoked.add(agentRef),
+        onHostAuthorityUncertain: agentRef => uncertain.add(agentRef),
+        isHostAccessBlocked: agentRef => revoked.has(agentRef),
+      })
+      await waitFor(() => expect(titleInList(result.current, 'c1')).toBe('old'))
+      await act(async () => {
+        await result.current.handleRenameChatForAgent('agent-x', 'c1', 'new')
+      })
+      // Liveness witness: the rename reached the producer.
+      expect(clerum.rpc.renameSession).toHaveBeenCalledWith('agent-x', 'agent-x', 'c1', 'new')
+      expect(revoked.has('agent-x')).toBe(shouldRevoke)
+      expect(uncertain.has('agent-x')).toBe(shouldBeUncertain)
+      if (shouldRevoke) expect(result.current.chatList).toEqual([])
+      else if (shouldBeUncertain) expect(titleInList(result.current, 'c1')).toBe('new')
+      else {
+        expect(titleInList(result.current, 'c1')).toBe('old')
+        expect(spies.pushToast).toHaveBeenCalledWith(
+          'You do not have permission to rename this chat.',
+          'error'
+        )
+      }
+    }
+  )
+
   it('200: optimistic local title + RPC sync (hostRef===agent===agentRef), no toast', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'c1', title: 'old' }]))
     clerum.rpc.renameSession.mockResolvedValue({ title: 'renamed' })
@@ -196,11 +316,7 @@ describe('rename pending queue (spec 15 §2.5)', () => {
   it('T5: a pending (404) rename WINS over a server title on the next poll (case E protects C)', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'c1', title: 'old' }]))
     // The server reports a DIFFERENT title for the same session.
-    clerum.rpc.listSessions.mockResolvedValue({
-      items: [
-        { agent: 'agent-x', chatId: 'c1', turnCount: 1, lastActivityAt: NOW, title: 'server' },
-      ],
-    })
+    serveCatalog([{ chatId: 'c1', title: 'server' }])
     // First rename 404s (session not materialized yet), retry succeeds.
     clerum.rpc.renameSession
       .mockRejectedValueOnce(new Error('Rename session failed (404)'))
@@ -222,7 +338,7 @@ describe('rename pending queue (spec 15 §2.5)', () => {
 
     // Next poll reports c1 → the queue retries the 404'd rename.
     await act(async () => {
-      rerender({ agentNames: ['agent-x'] })
+      rerender({ agentNames: ['agent-x', 'agent-y'] })
     })
     await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))
     // Still shows the rename (never clobbered by the server title).
@@ -246,17 +362,7 @@ describe('rename pending queue (spec 15 §2.5)', () => {
   it('T5: a rename in device A is seen by a fresh client B with no cache (server-authoritative)', async () => {
     // Fresh client: empty local cache. The server reports the renamed title.
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockResolvedValue({
-      items: [
-        {
-          agent: 'agent-x',
-          chatId: 'c1',
-          turnCount: 1,
-          lastActivityAt: NOW,
-          title: 'renamed on A',
-        },
-      ],
-    })
+    serveCatalog([{ chatId: 'c1', title: 'renamed on A' }])
 
     const { result } = renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
 
@@ -270,7 +376,7 @@ describe('rename pending queue — concurrency (spec 15 §2.5)', () => {
   it('does not fire a duplicate PATCH when a poll lands during an in-flight rename', async () => {
     const inFlight = deferred<{ title: string }>()
     clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'c1', title: 'old' }]))
-    clerum.rpc.listSessions.mockResolvedValue(reportedSessions([{ chatId: 'c1' }]))
+    serveCatalog([{ chatId: 'c1' }])
     clerum.rpc.renameSession.mockReturnValue(inFlight.promise)
 
     const { result, rerender } = renderController({
@@ -290,11 +396,11 @@ describe('rename pending queue — concurrency (spec 15 §2.5)', () => {
     // trick drives a retry in the 404 case — see the T5 test — so it does invoke
     // flushPendingRenames; here the in-flight guard must make it a no-op.)
     await act(async () => {
-      rerender({ agentNames: ['agent-x'] })
+      rerender({ agentNames: ['agent-x', 'agent-y'] })
       await flushMicrotasks()
     })
     await act(async () => {
-      rerender({ agentNames: ['agent-x'] })
+      rerender({ agentNames: ['agent-x', 'agent-y'] })
       await flushMicrotasks()
     })
 
@@ -307,16 +413,13 @@ describe('rename pending queue — concurrency (spec 15 §2.5)', () => {
     })
   })
 
-  // FIX 2: renaming the same chat twice before the first PATCH resolves. The
-  // second rename's pending marker must survive the first (stale) 200, so the
-  // newer optimistic title keeps its case-E protection and is not clobbered.
   it('a stale 200 from the first rename does not drop the second rename’s protection', async () => {
     const first = deferred<{ title: string }>()
     const second = deferred<{ title: string }>()
     wireStatefulIndex(clerum, [{ id: 'c1', title: 'old' }])
     // The server keeps reporting a DIFFERENT title — it must never win while a
     // rename is pending.
-    clerum.rpc.listSessions.mockResolvedValue(reportedSessions([{ chatId: 'c1', title: 'server' }]))
+    serveCatalog([{ chatId: 'c1', title: 'server' }])
     clerum.rpc.renameSession
       .mockImplementationOnce(() => first.promise)
       .mockImplementationOnce(() => second.promise)
@@ -415,7 +518,7 @@ describe('rename pending queue — concurrency (spec 15 §2.5)', () => {
   it('does not roll back to a blank title when there was no cached previous title', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
     // Server reports the chat so it lands in the list as a server-only entry.
-    clerum.rpc.listSessions.mockResolvedValue(reportedSessions([{ chatId: 'c1', title: 'server' }]))
+    serveCatalog([{ chatId: 'c1', title: 'server' }])
     clerum.rpc.renameSession.mockRejectedValue(new Error('Rename session failed (400)'))
 
     const { result, spies } = renderController({
@@ -480,7 +583,7 @@ describe('rename pending queue — user-identity teardown (spec 15 §2.5 / R1-H1
   it('preserves the pending queue across a team-switch of the same user and keeps syncing', async () => {
     wireStatefulIndex(clerum, [{ id: 'c1', title: 'old' }])
     // Server reports a DIFFERENT title — it must never win while a rename is pending.
-    clerum.rpc.listSessions.mockResolvedValue(reportedSessions([{ chatId: 'c1', title: 'server' }]))
+    serveCatalog([{ chatId: 'c1', title: 'server' }])
     // First attempt fails offline; the retry after the team-switch succeeds.
     clerum.rpc.renameSession
       .mockRejectedValueOnce(new Error('fetch failed'))
@@ -500,9 +603,14 @@ describe('rename pending queue — user-identity teardown (spec 15 §2.5 / R1-H1
     expect(titleInList(result.current, 'c1')).toBe('renamed')
     expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(1)
 
-    // Same user, different team: the queue survives and the offline entry retries.
+    // Same user, different team: the queue survives, and the offline entry
+    // retries on the next reconnect.
     await act(async () => {
       rerender({ currentTeamId: 'team-2' })
+      await flushMicrotasks()
+    })
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
       await flushMicrotasks()
     })
     await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))
@@ -606,12 +714,14 @@ describe('rename pending queue — bounded retry (spec 15 §2.5 / R1-M1)', () =>
   // once the session materializes in a poll the rename MUST still sync. Asserts the
   // observable (T4): the PATCH is emitted after materialization and the entry drains.
   it('a 404-while-materializing rename survives online churn and syncs on the poll', async () => {
-    wireStatefulIndex(clerum, [{ id: 'c1', title: 'old' }])
+    // A chat created on this device and not sent yet: the catalog does not list
+    // it, and it stays listed as a local draft.
+    wireStatefulIndex(clerum, [{ id: 'c1', title: 'old', origin: 'local' }])
     // Session not materialized yet: the poll lists nothing; the first rename 404s,
     // the retry (once it materializes) succeeds. Churn never calls renameSession
     // (in-flight is skipped on `online`), so mockRejectedValueOnce cleanly models
     // "first PATCH 404s, next PATCH 200".
-    clerum.rpc.listSessions.mockResolvedValue(reportedSessions([]))
+    serveCatalog([])
     clerum.rpc.renameSession
       .mockRejectedValueOnce(new Error('Rename session failed (404)'))
       .mockResolvedValue({ title: 'renamed' })
@@ -643,15 +753,12 @@ describe('rename pending queue — bounded retry (spec 15 §2.5 / R1-M1)', () =>
     }
     expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(1)
 
-    // The session materializes. Swap in a fresh listSessions source (a new function
-    // ref invalidates useChatStore's TTL catalog cache) that now reports c1, then a
-    // cross-agent poll (agentNames rerender) reports the session present and the
+    // The session materializes: the catalog now lists c1, and a change of the
+    // access list forces a head that reports the session present, so the
     // in-flight rename finally syncs.
-    clerum.rpc.listSessions = vi.fn(async () =>
-      reportedSessions([{ chatId: 'c1', title: 'server' }])
-    )
+    serveCatalog([{ chatId: 'c1', title: 'server' }])
     await act(async () => {
-      rerender({ agentNames: ['agent-x'] })
+      rerender({ agentNames: ['agent-x', 'agent-y'] })
       await flushMicrotasks()
     })
     await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(2))

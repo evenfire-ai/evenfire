@@ -10,11 +10,17 @@ import {
 } from '@testing-library/react'
 import {
   apiSend,
+  deleteMcpSecret,
   deleteRecipeSecret,
   getMcpServers,
   getRecipeSecrets,
   getRecipes,
+  listMcpSecrets,
 } from '../../lib/api'
+import {
+  buildDirectCrdMcpServerReference,
+  buildRegistryMcpServerReference,
+} from '../../test/fixtures/mcpServer'
 import { buildSecretSummary } from '../../test/fixtures/secretSummary'
 import { SecretsTable } from '../SecretsTable'
 import { ToastProvider } from '../Toast'
@@ -31,26 +37,36 @@ vi.mock('../../lib/api', async () => {
   return {
     ...actual,
     apiSend: vi.fn(),
+    deleteMcpSecret: vi.fn(),
     deleteRecipeSecret: vi.fn(),
     getMcpServers: vi.fn(),
     getRecipeSecrets: vi.fn(),
     getRecipes: vi.fn(),
+    listMcpSecrets: vi.fn(),
   }
 })
 
 const apiSendMock = vi.mocked(apiSend)
+const deleteMcpSecretMock = vi.mocked(deleteMcpSecret)
 const deleteRecipeSecretMock = vi.mocked(deleteRecipeSecret)
 const getMcpServersMock = vi.mocked(getMcpServers)
 const getRecipeSecretsMock = vi.mocked(getRecipeSecrets)
 const getRecipesMock = vi.mocked(getRecipes)
+const listMcpSecretsMock = vi.mocked(listMcpSecrets)
 
 // apiSend is the shared write path for every scope in this table, so its state
 // is reset for the whole file rather than per describe.
 beforeEach(() => {
   apiSendMock.mockReset()
   apiSendMock.mockResolvedValue(undefined as never)
+  deleteMcpSecretMock.mockReset()
+  deleteMcpSecretMock.mockResolvedValue(undefined as never)
   deleteRecipeSecretMock.mockReset()
   deleteRecipeSecretMock.mockResolvedValue(undefined as never)
+  // The provisioned listing defaults to empty; connector tests that care
+  // about unreferenced secrets or delete identity override it explicitly.
+  listMcpSecretsMock.mockReset()
+  listMcpSecretsMock.mockResolvedValue({ items: [] })
 })
 
 function renderTable(
@@ -77,11 +93,17 @@ function renderTable(
   )
 }
 
-// The LLM update modal is the only surface that can retire a stored data key.
-// These assert the WRITE it produces: without `removeKeys` in the payload the
-// row disappears from the editor while the key survives in the Secret.
-describe('SecretsTable — LLM secret update payload', () => {
+describe('SecretsTable — LLM secret update entry point', () => {
   const SECRET = 'chatllm-api-keys'
+
+  beforeEach(() => {
+    mockReplace.mockClear()
+    mockPush.mockClear()
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
 
   function renderLlmTable(keys: string[]) {
     return rtlRender(
@@ -99,12 +121,6 @@ describe('SecretsTable — LLM secret update payload', () => {
     )
   }
 
-  function openUpdateModal(keys: string[]) {
-    renderLlmTable(keys)
-    fireEvent.click(screen.getByRole('button', { name: `Actions for LLM secret ${SECRET}` }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
-  }
-
   it('shows the providers whose complete credentials are stored in each secret', () => {
     renderLlmTable(['openai-api-key', 'claude-api-key'])
 
@@ -113,183 +129,15 @@ describe('SecretsTable — LLM secret update payload', () => {
     expect(within(providers).getByText('Anthropic')).toBeInTheDocument()
   })
 
-  const sectionFor = (label: string) =>
-    screen.getByText(label, { selector: '.cu-llm-cred-group__title' }).closest('section')!
-
-  const removeExtraSlotIn = (label: string) =>
-    fireEvent.click(
-      within(sectionFor(label)).getByRole('button', { name: 'Remove extra credential slot' })
-    )
-
-  const save = () => fireEvent.click(screen.getByRole('button', { name: 'Update secret' }))
-
-  const replaceOpenAiKey = () =>
-    fireEvent.click(screen.getByRole('button', { name: 'Replace OpenAI API key' }))
-
-  // Retirement is irreversible, so the save goes through a danger confirm. The
-  // dialog is scoped by role — the LLM modal has its own "Cancel" button.
-  async function resolveRemovalConfirm(action: 'Remove and save' | 'Cancel') {
-    const dialog = await screen.findByRole('alertdialog')
-    fireEvent.click(within(dialog).getByRole('button', { name: action }))
-  }
-
-  beforeEach(() => {
-    mockReplace.mockClear()
-    mockPush.mockClear()
-  })
-
-  afterEach(() => {
-    cleanup()
-  })
-
-  it('sends removeKeys for a retire-only edit once the removal is confirmed', async () => {
-    openUpdateModal(['claude-api-key-fb1', 'openai-api-key'])
-    removeExtraSlotIn('Anthropic')
-    save()
-
-    // Nothing is written until the operator confirms.
-    await resolveRemovalConfirm('Remove and save')
-
-    await waitFor(() => {
-      expect(apiSendMock).toHaveBeenCalledWith('PUT', '/api/v1/admin/secrets', {
-        name: SECRET,
-        merge: true,
-        stringData: {},
-        removeKeys: ['claude-api-key-fb1'],
-      })
-    })
-    // Retiring a key IS an edit: the "provide at least one API key" gate must
-    // not swallow it.
-    expect(screen.queryAllByText(/Provide at least one API key/i)).toHaveLength(0)
-  })
-
-  it('writes nothing when the removal confirmation is cancelled', async () => {
-    openUpdateModal(['claude-api-key-fb1', 'openai-api-key'])
-    removeExtraSlotIn('Anthropic')
-    save()
-
-    await resolveRemovalConfirm('Cancel')
-
-    await waitFor(() => {
-      expect(screen.queryByRole('alertdialog')).toBeNull()
-    })
-    expect(apiSendMock).not.toHaveBeenCalled()
-    // The edit is still open and still queued — cancelling the confirm is not
-    // cancelling the edit.
-    expect(screen.getByRole('button', { name: 'Update secret' })).toBeInTheDocument()
-  })
-
-  it('sends written values and retired keys in the same merge write', async () => {
-    openUpdateModal(['claude-api-key-fb1', 'openai-api-key'])
-    replaceOpenAiKey()
-    fireEvent.change(screen.getByLabelText(/^OpenAI API key/i), { target: { value: 'sk-live' } })
-    removeExtraSlotIn('Anthropic')
-    save()
-    await resolveRemovalConfirm('Remove and save')
-
-    await waitFor(() => {
-      expect(apiSendMock).toHaveBeenCalledWith('PUT', '/api/v1/admin/secrets', {
-        name: SECRET,
-        merge: true,
-        stringData: { 'openai-api-key': 'sk-live' },
-        removeKeys: ['claude-api-key-fb1'],
-      })
-    })
-  })
-
-  it('omits removeKeys — and the confirm — when nothing was retired', async () => {
-    openUpdateModal(['openai-api-key'])
-    replaceOpenAiKey()
-    fireEvent.change(screen.getByLabelText(/^OpenAI API key/i), { target: { value: 'sk-live' } })
-    save()
-
-    await waitFor(() => {
-      expect(apiSendMock).toHaveBeenCalledWith('PUT', '/api/v1/admin/secrets', {
-        name: SECRET,
-        merge: true,
-        stringData: { 'openai-api-key': 'sk-live' },
-      })
-    })
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-  })
-
-  it('writes the key instead of retiring it when a removed slot is re-created', async () => {
-    // End-to-end of the delete-then-recreate hole: the payload must WRITE
-    // claude-api-key-fb1, never retire it — retirement-wins server-side would
-    // otherwise delete the key and discard the value typed for it.
-    openUpdateModal(['claude-api-key-fb1', 'openai-api-key'])
-    removeExtraSlotIn('Anthropic')
-    fireEvent.click(
-      within(sectionFor('Anthropic')).getByRole('button', { name: /Add credential slot/i })
-    )
-    const anthropic = sectionFor('Anthropic')
-    fireEvent.change(within(anthropic).getByLabelText(/Extra credential slot key name/i), {
-      target: { value: 'claude-api-key-fb1' },
-    })
-    fireEvent.change(within(anthropic).getByLabelText(/Extra credential slot value/i), {
-      target: { value: 'sk-ant-new' },
-    })
-    save()
-
-    await waitFor(() => {
-      expect(apiSendMock).toHaveBeenCalledWith('PUT', '/api/v1/admin/secrets', {
-        name: SECRET,
-        merge: true,
-        stringData: { 'claude-api-key-fb1': 'sk-ant-new' },
-      })
-    })
-    // No retirement left to confirm.
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-  })
-
-  it('blocks retiring every stored key instead of letting the server 400', async () => {
-    openUpdateModal(['claude-api-key-fb1'])
-    removeExtraSlotIn('Anthropic')
-    save()
-
-    await waitFor(() => {
-      expect(
-        screen.getAllByText(/Removing every key would leave the secret empty/i).length
-      ).toBeGreaterThan(0)
-    })
-    // Refused before the confirm — no point asking about a write that cannot
-    // succeed.
-    expect(screen.queryByRole('alertdialog')).toBeNull()
-    expect(apiSendMock).not.toHaveBeenCalled()
-  })
-
-  it('still blocks a save that neither writes nor retires anything', () => {
-    openUpdateModal(['openai-api-key'])
-    save()
-
-    // Surfaced both in the panel strip and inside the modal.
-    expect(screen.getAllByText(/Provide at least one API key/i).length).toBeGreaterThan(0)
-    expect(apiSendMock).not.toHaveBeenCalled()
-  })
-
-  it('drops queued removals when the modal is closed and reopened', async () => {
-    // Regression guard: a stale `removedKeys` would delete keys belonging to
-    // whichever secret is edited next.
-    renderLlmTable(['claude-api-key-fb1', 'openai-api-key'])
-    fireEvent.click(screen.getByRole('button', { name: `Actions for LLM secret ${SECRET}` }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
-    removeExtraSlotIn('Anthropic')
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  it('navigates from the Update action to the full-screen secret editor', () => {
+    renderLlmTable(['openai-api-key'])
 
     fireEvent.click(screen.getByRole('button', { name: `Actions for LLM secret ${SECRET}` }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
-    replaceOpenAiKey()
-    fireEvent.change(screen.getByLabelText(/^OpenAI API key/i), { target: { value: 'sk-live' } })
-    save()
 
-    await waitFor(() => {
-      expect(apiSendMock).toHaveBeenCalledWith('PUT', '/api/v1/admin/secrets', {
-        name: SECRET,
-        merge: true,
-        stringData: { 'openai-api-key': 'sk-live' },
-      })
-    })
-    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(mockPush).toHaveBeenCalledWith(`/secrets/llm/${SECRET}/edit`)
+    // The editor moved to its own route — no stacked modal remains here.
+    expect(screen.queryByRole('button', { name: 'Update secret' })).not.toBeInTheDocument()
   })
 })
 
@@ -307,23 +155,15 @@ describe('SecretsTable — connector marketplace source', () => {
   })
 
   it('derives registryEntries from catalog-id/version ANNOTATIONS (org-scoped install)', async () => {
+    const connector = buildRegistryMcpServerReference({
+      name: 'newtenantwf-conn',
+      catalogId: '@newtenantwf/conn',
+      catalogVersion: '1.0.0',
+    })
+    expect(connector.spec?.managed).toBe(true)
+    expect(connector.spec?.envSecret?.keys).toEqual([{ secretKey: 'api-key', envVar: 'api-key' }])
     getMcpServersMock.mockResolvedValue({
-      items: [
-        {
-          metadata: {
-            name: 'newtenantwf-conn',
-            annotations: {
-              'clerum.io/catalog-id': '@newtenantwf/conn',
-              'clerum.io/catalog-version': '1.0.0',
-            },
-            labels: {
-              'clerum.io/managed-by': 'control-api',
-              'clerum.io/server-mode': 'local',
-            },
-          },
-          spec: { envSecret: { name: 'newtenantwf-conn-credentials' } },
-        },
-      ],
+      items: [connector],
     })
 
     renderTable()
@@ -331,22 +171,22 @@ describe('SecretsTable — connector marketplace source', () => {
     await waitFor(() => {
       expect(screen.getByText(/@newtenantwf\/conn@1\.0\.0/)).toBeTruthy()
     })
+    const row = screen.getByText('newtenantwf-conn-credentials').closest('tr')!
+    expect(within(row).getByText('1 server(s): newtenantwf-conn')).toBeInTheDocument()
   })
 
   it('still derives registryEntries from LABELS for legacy (pre-annotation) installs', async () => {
     getMcpServersMock.mockResolvedValue({
       items: [
-        {
-          metadata: {
-            name: 'legacy-conn',
-            labels: {
-              'clerum.io/catalog-id': 'mcp-filesystem',
-              'clerum.io/catalog-version': '2.3.0',
-              'clerum.io/managed-by': 'control-api',
-            },
+        buildDirectCrdMcpServerReference({
+          name: 'legacy-conn',
+          secretName: 'legacy-conn-credentials',
+          labels: {
+            'clerum.io/catalog-id': 'mcp-filesystem',
+            'clerum.io/catalog-version': '2.3.0',
+            'clerum.io/managed-by': 'control-api',
           },
-          spec: { envSecret: { name: 'legacy-conn-credentials' } },
-        },
+        }),
       ],
     })
 
@@ -360,21 +200,19 @@ describe('SecretsTable — connector marketplace source', () => {
   it('prefers ANNOTATIONS over LABELS when both are present', async () => {
     getMcpServersMock.mockResolvedValue({
       items: [
-        {
-          metadata: {
-            name: 'both-conn',
-            annotations: {
-              'clerum.io/catalog-id': '@org/new',
-              'clerum.io/catalog-version': '9.9.9',
-            },
-            labels: {
-              'clerum.io/catalog-id': 'stale',
-              'clerum.io/catalog-version': '0.0.1',
-              'clerum.io/managed-by': 'control-api',
-            },
+        buildDirectCrdMcpServerReference({
+          name: 'both-conn',
+          secretName: 'both-conn-credentials',
+          annotations: {
+            'clerum.io/catalog-id': '@org/new',
+            'clerum.io/catalog-version': '9.9.9',
           },
-          spec: { envSecret: { name: 'both-conn-credentials' } },
-        },
+          labels: {
+            'clerum.io/catalog-id': 'stale',
+            'clerum.io/catalog-version': '0.0.1',
+            'clerum.io/managed-by': 'control-api',
+          },
+        }),
       ],
     })
 
@@ -384,6 +222,35 @@ describe('SecretsTable — connector marketplace source', () => {
       expect(screen.getByText(/@org\/new@9\.9\.9/)).toBeTruthy()
     })
     expect(screen.queryByText(/stale@0\.0\.1/)).toBeNull()
+  })
+
+  it('lists a newly created connector secret that no server references yet', async () => {
+    getMcpServersMock.mockResolvedValue({
+      items: [
+        buildDirectCrdMcpServerReference({
+          name: 'attached-conn',
+          secretName: 'attached-conn-credentials',
+        }),
+      ],
+    })
+    listMcpSecretsMock.mockResolvedValue({
+      items: [
+        { name: 'attached-conn-credentials', keys: ['api-key'] },
+        { name: 'brand-new-conn-credentials', keys: ['api-key'] },
+      ],
+    })
+
+    renderTable()
+
+    const freshRow = await waitFor(() => {
+      const row = screen.getByText('brand-new-conn-credentials').closest('tr')!
+      expect(row).toBeTruthy()
+      return row
+    })
+    expect(within(freshRow).getByText('Not yet attached to a connector.')).toBeInTheDocument()
+    expect(within(freshRow).getByText('Created manually or source unknown.')).toBeInTheDocument()
+    const attachedRow = screen.getByText('attached-conn-credentials').closest('tr')!
+    expect(within(attachedRow).getByText('1 server(s): attached-conn')).toBeInTheDocument()
   })
 })
 
@@ -604,6 +471,253 @@ describe('SecretsTable — recipe pending refs', () => {
   })
 })
 
+describe('SecretsTable — connector row actions', () => {
+  beforeEach(() => {
+    getMcpServersMock.mockReset()
+    getRecipeSecretsMock.mockReset()
+    getRecipesMock.mockReset()
+    mockReplace.mockClear()
+    mockPush.mockClear()
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  function mockConnectorRow(identity?: { uid?: string; resourceVersion?: string }) {
+    getMcpServersMock.mockResolvedValue({
+      items: [
+        buildDirectCrdMcpServerReference({
+          name: 'linear-conn',
+          secretName: 'linear-credentials',
+          annotations: {
+            'clerum.io/catalog-id': 'mcp-linear',
+            'clerum.io/catalog-version': '1.4.0',
+          },
+        }),
+      ],
+    })
+    if (identity) {
+      listMcpSecretsMock.mockResolvedValue({
+        items: [{ name: 'linear-credentials', keys: ['api-key'], ...identity }],
+      })
+    }
+  }
+
+  async function openRowMenu() {
+    const trigger = await screen.findByRole('button', {
+      name: 'Actions for connector secret linear-credentials',
+    })
+    fireEvent.click(trigger)
+  }
+
+  it('offers Update and enabled Delete, and no create-flow Add, on an existing secret', async () => {
+    mockConnectorRow({
+      uid: 'uid-linear-1',
+      resourceVersion: '42',
+    })
+    renderTable()
+    await openRowMenu()
+
+    expect(screen.getByRole('menuitem', { name: 'Update' })).toBeEnabled()
+    expect(screen.getByRole('menuitem', { name: /^Delete/ })).toBeEnabled()
+    // The Secret exists (the listing returned it); the create flow would 409.
+    expect(screen.queryByRole('menuitem', { name: 'Add' })).toBeNull()
+  })
+
+  it('routes Add to the create flow only for a referenced but missing secret', async () => {
+    getMcpServersMock.mockResolvedValue({
+      items: [
+        buildDirectCrdMcpServerReference({
+          name: 'ghost-conn',
+          secretName: 'ghost-credentials',
+        }),
+      ],
+    })
+    renderTable()
+
+    const trigger = await screen.findByRole('button', {
+      name: 'Actions for connector secret ghost-credentials',
+    })
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Add' }))
+
+    expect(mockPush).toHaveBeenCalledWith('/secrets/new?scope=mcp&name=ghost-credentials')
+  })
+
+  it('deletes a connector secret through its live identity after confirmation', async () => {
+    mockConnectorRow({
+      uid: 'uid-linear-1',
+      resourceVersion: '42',
+    })
+    deleteMcpSecretMock.mockResolvedValue({ name: 'linear-credentials', namespace: 'mcp-servers' })
+    renderTable()
+    await openRowMenu()
+
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Delete/ }))
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => {
+      expect(deleteMcpSecretMock).toHaveBeenCalledWith('linear-credentials', {
+        uid: 'uid-linear-1',
+        resourceVersion: '42',
+      })
+    })
+  })
+
+  it('keeps Delete disabled without a listing-provided identity', async () => {
+    mockConnectorRow()
+    renderTable()
+    await openRowMenu()
+
+    const deleteAction = screen.getByRole('menuitem', { name: /^Delete/ })
+    expect(deleteAction).toHaveAttribute('aria-disabled', 'true')
+    expect(
+      screen.getByText('Refresh to load this Secret identity before deleting it.')
+    ).toBeInTheDocument()
+
+    fireEvent.click(deleteAction)
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(apiSendMock).not.toHaveBeenCalled()
+  })
+
+  it('navigates Update to the connector secret edit page for its attached connector', async () => {
+    mockConnectorRow()
+    renderTable()
+    await openRowMenu()
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
+
+    expect(mockPush).toHaveBeenCalledWith(
+      '/secrets/connector/linear-credentials/edit?server=linear-conn'
+    )
+  })
+
+  it('navigates Update without a server filter when several connectors share the secret', async () => {
+    getMcpServersMock.mockResolvedValue({
+      items: [
+        buildDirectCrdMcpServerReference({ name: 'conn-a', secretName: 'shared-credentials' }),
+        buildDirectCrdMcpServerReference({ name: 'conn-b', secretName: 'shared-credentials' }),
+      ],
+    })
+    renderTable()
+
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Actions for connector secret shared-credentials' })
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
+
+    expect(mockPush).toHaveBeenCalledWith('/secrets/connector/shared-credentials/edit')
+  })
+
+  it('keeps a non-canonical Secret reference distinct from its trimmed name', async () => {
+    getMcpServersMock.mockResolvedValue({
+      items: [
+        buildDirectCrdMcpServerReference({
+          name: 'canonical-conn',
+          secretName: 'linear-credentials',
+        }),
+        buildDirectCrdMcpServerReference({
+          name: 'stale-conn',
+          secretName: '  linear-credentials  ',
+        }),
+      ],
+    })
+    renderTable()
+
+    const malformedIdentity = await screen.findByText(
+      (_, element) =>
+        element?.tagName === 'CODE' && element.textContent === '"  linear-credentials  "'
+    )
+    const malformedRow = malformedIdentity.closest('tr')!
+    const canonicalRow = screen.getByText('linear-credentials').closest('tr')!
+    expect(within(malformedRow).getByText('1 server(s): stale-conn')).toBeInTheDocument()
+    expect(within(canonicalRow).getByText('1 server(s): canonical-conn')).toBeInTheDocument()
+    expect(within(canonicalRow).queryByText(/stale-conn/)).not.toBeInTheDocument()
+
+    fireEvent.click(within(malformedRow).getByRole('button'))
+    expect(screen.getByRole('menuitem', { name: /^Add/ })).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
+    expect(mockPush).toHaveBeenCalledWith(
+      '/secrets/connector/%20%20linear-credentials%20%20/edit?server=stale-conn'
+    )
+    expect(apiSendMock).not.toHaveBeenCalled()
+  })
+
+  it('still prefills the create flow from the row Add action', async () => {
+    mockConnectorRow()
+    renderTable()
+    await openRowMenu()
+
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Add' }))
+
+    expect(mockPush).toHaveBeenCalledWith(
+      '/secrets/new?scope=mcp&name=linear-credentials&registryEntry=mcp-linear&registryVersion=1.4.0'
+    )
+  })
+
+  it('does not leak the internal connector lifecycle note', async () => {
+    getMcpServersMock.mockResolvedValue({ items: [] })
+    renderTable()
+
+    await screen.findByText('No connector secrets found.')
+    expect(screen.queryByText(/Connector secret lifecycle/i)).toBeNull()
+    expect(screen.queryByText(/requires backend API support/i)).toBeNull()
+  })
+})
+
+describe('SecretsTable — recipe missing-secret hint copy', () => {
+  beforeEach(() => {
+    getMcpServersMock.mockReset()
+    getRecipeSecretsMock.mockReset()
+    getRecipesMock.mockReset()
+    mockReplace.mockClear()
+    mockPush.mockClear()
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('separates "Add" and "on" in the missing-secret hint (BUG-26)', async () => {
+    getRecipeSecretsMock.mockResolvedValue({ items: [] })
+    getRecipesMock.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: 'hint-recipe' },
+          spec: {
+            steps: [
+              {
+                id: 'snippet',
+                run: {
+                  type: 'snippet',
+                  capabilities: {
+                    secrets: [{ secretRef: { name: 'hint-creds', key: 'apiKey' } }],
+                  },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    })
+
+    renderTable('recipe')
+
+    const hint = await waitFor(() => {
+      const match = screen
+        .getAllByText((_, element) => element?.classList.contains('cu-banner') ?? false)
+        .find(element =>
+          (element.textContent ?? '').replace(/\s+/g, ' ').includes('Click Add on a Missing row')
+        )
+      if (!match) throw new Error('missing-secret hint banner not rendered yet')
+      return match
+    })
+    expect(hint.textContent?.replace(/\s+/g, ' ')).not.toMatch(/Addon/)
+  })
+})
+
 describe('SecretsTable — LLM empty state', () => {
   it('shows LLM API Keys and LLM Subscriptions as sibling top-level scopes', async () => {
     rtlRender(
@@ -631,5 +745,36 @@ describe('SecretsTable — LLM empty state', () => {
     expect(screen.getByRole('tab', { name: 'Connector' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Recipe' })).toBeInTheDocument()
     expect(screen.queryByRole('tab', { name: 'API-KEY' })).not.toBeInTheDocument()
+  })
+})
+
+// ─── Connector Secret management guidance ───────────────────────────────────
+//
+// Reusable connector Secrets are assigned from a connector's Credentials tab
+// (Change assigned Secret) or during connector creation. The Connectors scope
+// header is where operators look first, so it carries that pointer instead of
+// the generic one-liner.
+describe('SecretsTable — connector Secret management guidance', () => {
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('points at assignment from creation and the Credentials tab in the Connectors scope', () => {
+    renderTable('mcp')
+
+    expect(
+      screen.getByText(
+        /Create reusable connector Secrets here\. Assign them when creating a connector or from its Credentials tab using Change assigned Secret\./
+      )
+    ).toBeInTheDocument()
+  })
+
+  it('keeps the generic subtitle outside the Connectors scope', () => {
+    renderTable('recipe')
+
+    expect(
+      screen.getByText('Manage LLM, connector, and recipe credentials in one place.')
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Change assigned Secret/)).not.toBeInTheDocument()
   })
 })

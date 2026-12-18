@@ -1,11 +1,57 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
+import type {
+  EditorCandidateInput,
+  EditorReadInput,
+  EditorSaveInput,
+  EditorWorkspaceFence,
+} from './gfs/editorAuthority.js'
 import type { PluginConsentRequest } from './pluginSdkProtocol.js'
 import type {
+  BrowserSignInSnapshot,
+  BrowserSignInStartResult,
+  DeepLinkAcknowledgmentAuthority,
+  DesktopRuntimeConfigHandoffSelection,
+  GfsResourceDeepLinkEnvelope,
+  GfsWatchEvent,
+  GfsWatchSubscriptionRequest,
+  GfsWatchSubscriptionResult,
   HostMessageRequest,
+  LoginMethodsAnswer,
   ProfileSettingsOpenOptions,
   SandboxUiDeepLinkEnvelope,
+  SandboxUiReleasedEvent,
+  UpdateNotificationPreferencesInput,
 } from './types.js'
+
+type SandboxUiQueuedDeepLinkEnvelope = SandboxUiDeepLinkEnvelope & {
+  userNavigationGenerationAtActivation: number
+}
+type SandboxUiSessionInvalidation = {
+  sessionGeneration: number
+  appDeepLinkMinimumId: number
+  gfsDeepLinkMinimumId: number
+}
+
+function parseSandboxUiSessionInvalidation(value: unknown): SandboxUiSessionInvalidation | null {
+  if (!value || typeof value !== 'object') return null
+  const event = value as Record<string, unknown>
+  if (
+    !Number.isSafeInteger(event.sessionGeneration) ||
+    Number(event.sessionGeneration) < 0 ||
+    !Number.isSafeInteger(event.appDeepLinkMinimumId) ||
+    Number(event.appDeepLinkMinimumId) < 1 ||
+    !Number.isSafeInteger(event.gfsDeepLinkMinimumId) ||
+    Number(event.gfsDeepLinkMinimumId) < 1
+  ) {
+    return null
+  }
+  return {
+    sessionGeneration: Number(event.sessionGeneration),
+    appDeepLinkMinimumId: Number(event.appDeepLinkMinimumId),
+    gfsDeepLinkMinimumId: Number(event.gfsDeepLinkMinimumId),
+  }
+}
 
 // Sandboxed Electron preloads cannot load relative runtime modules. Keep this
 // allowlist self-contained and pin it to the authoritative registry in
@@ -29,6 +75,7 @@ const DESKTOP_COMMAND_IDS = new Set<DesktopCommandId>([
   'search.current',
   'composer.focus',
   'commands.open',
+  'editor.unsavedEdits',
   'settings.shortcuts',
   'settings.open',
   'auth.logout',
@@ -43,6 +90,62 @@ const DESKTOP_COMMAND_IDS = new Set<DesktopCommandId>([
   'app.refresh',
   'app.backToApps',
 ])
+
+/**
+ * Producer-side cancellation wiring (folder-zip Stop, R1-M1): a cancellable
+ * invoke carries a requestId; if the caller's signal aborts, main aborts the
+ * in-flight request. An already-aborted signal never starts producer work —
+ * no invoke, no gfs:abort event (R2-L3). Kept INLINE: the sandboxed preload
+ * must stay free of relative value imports (self-containment contract).
+ */
+const GFS_ABORTED_BEFORE_INVOKE = 'GFS_ABORTED_BEFORE_INVOKE'
+
+type GfsAbortSubscription = (onAbort: () => void) => (() => void) | null
+
+function cancellableGfsInvoke<T>(
+  channel: string,
+  payload: Record<string, unknown>,
+  subscribeAbort?: GfsAbortSubscription
+): Promise<T> {
+  if (!subscribeAbort) return ipcRenderer.invoke(channel, payload) as Promise<T>
+
+  const requestId = crypto.randomUUID()
+  let invokeDispatched = false
+  let abortPending = false
+  let abortSent = false
+  let completed = false
+  const onAbort = () => {
+    if (completed || abortSent) return
+    if (!invokeDispatched) {
+      abortPending = true
+      return
+    }
+    abortSent = true
+    ipcRenderer.send('gfs:abort', { requestId })
+  }
+
+  const unsubscribe = subscribeAbort(onAbort)
+  if (!unsubscribe) return Promise.reject(new Error(GFS_ABORTED_BEFORE_INVOKE))
+
+  let invocation: Promise<T>
+  try {
+    invocation = ipcRenderer.invoke(channel, { ...payload, requestId }) as Promise<T>
+  } catch (error) {
+    completed = true
+    unsubscribe()
+    throw error
+  }
+  invokeDispatched = true
+  if (abortPending && !abortSent) {
+    abortSent = true
+    ipcRenderer.send('gfs:abort', { requestId })
+  }
+
+  return Promise.resolve(invocation).finally(() => {
+    completed = true
+    unsubscribe()
+  })
+}
 
 function isDesktopCommandId(value: unknown): value is DesktopCommandId {
   return typeof value === 'string' && DESKTOP_COMMAND_IDS.has(value as DesktopCommandId)
@@ -68,21 +171,52 @@ const clerum = Object.freeze({
   },
   auth: {
     getSessionState: () => ipcRenderer.invoke('auth:getSessionState'),
+    getSessionGeneration: () => ipcRenderer.invoke('auth:getSessionGeneration'),
     getDependenciesHealth: () => ipcRenderer.invoke('auth:getDependenciesHealth'),
     getRuntimeConfigState: () => ipcRenderer.invoke('auth:getRuntimeConfigState'),
     selectRuntimeConfig: (optionId: string) =>
       ipcRenderer.invoke('auth:selectRuntimeConfig', { optionId }),
+    selectRuntimeConfigForHandoff: (optionId: string, expectedSessionGeneration: number) =>
+      ipcRenderer.invoke('auth:selectRuntimeConfigForHandoff', {
+        optionId,
+        expectedSessionGeneration,
+      }) as Promise<DesktopRuntimeConfigHandoffSelection>,
     clearRuntimeConfigSelection: () => ipcRenderer.invoke('auth:clearRuntimeConfigSelection'),
-    saveRuntimeConfig: (config: {
-      externalRestApiBaseUrl: string
-      rpcProxyBaseUrl?: string
-      appName?: string
-    }) => ipcRenderer.invoke('auth:saveRuntimeConfig', config),
+    saveRuntimeConfig: (
+      config: {
+        externalRestApiBaseUrl: string
+        rpcProxyBaseUrl?: string
+        appName?: string
+      },
+      expectedSessionGeneration?: number
+    ) =>
+      ipcRenderer.invoke(
+        'auth:saveRuntimeConfig',
+        expectedSessionGeneration === undefined ? config : { ...config, expectedSessionGeneration }
+      ),
     deleteRuntimeConfig: (optionId: string) =>
       ipcRenderer.invoke('auth:deleteRuntimeConfig', { optionId }),
     googleLogin: (idToken: string) => ipcRenderer.invoke('auth:googleLogin', { idToken }),
     passwordLogin: (email: string, password: string) =>
       ipcRenderer.invoke('auth:passwordLogin', { email, password }),
+    getLoginMethods: () =>
+      ipcRenderer.invoke('auth:getLoginMethods') as Promise<LoginMethodsAnswer>,
+    startBrowserSignIn: () =>
+      ipcRenderer.invoke('auth:startBrowserSignIn') as Promise<BrowserSignInStartResult>,
+    cancelBrowserSignIn: () =>
+      ipcRenderer.invoke('auth:cancelBrowserSignIn') as Promise<BrowserSignInSnapshot>,
+    getBrowserSignInState: () =>
+      ipcRenderer.invoke('auth:getBrowserSignInState') as Promise<BrowserSignInSnapshot>,
+    acknowledgeBrowserSignInResult: (attemptId: number) =>
+      ipcRenderer.invoke('auth:acknowledgeBrowserSignInResult', {
+        attemptId,
+      }) as Promise<BrowserSignInSnapshot>,
+    onBrowserSignInChanged: (callback: (snapshot: BrowserSignInSnapshot) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, snapshot: BrowserSignInSnapshot) =>
+        callback(snapshot)
+      ipcRenderer.on('auth:browserSignInResult', listener)
+      return () => ipcRenderer.off('auth:browserSignInResult', listener)
+    },
     diagnoseLoginBackend: () => ipcRenderer.invoke('auth:diagnoseLoginBackend'),
     probeLocalhostReachable: () => ipcRenderer.invoke('auth:probeLocalhostReachable'),
     openDeploymentDocs: () => ipcRenderer.invoke('auth:openDeploymentDocs'),
@@ -109,7 +243,10 @@ const clerum = Object.freeze({
     ) => {
       const listener = (
         _event: Electron.IpcRendererEvent,
-        payload: { externalRestApiBaseUrl: string; appName?: string }
+        payload: {
+          externalRestApiBaseUrl: string
+          appName?: string
+        }
       ) => callback(payload)
       ipcRenderer.on('auth:desktopEnvironmentSetup', listener)
       return () => ipcRenderer.off('auth:desktopEnvironmentSetup', listener)
@@ -123,6 +260,11 @@ const clerum = Object.freeze({
       ipcRenderer.on('auth:externalLogout', listener)
       return () => ipcRenderer.off('auth:externalLogout', listener)
     },
+    onSessionCleared: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on('auth:sessionCleared', listener)
+      return () => ipcRenderer.off('auth:sessionCleared', listener)
+    },
     logout: () => ipcRenderer.invoke('auth:logout'),
   },
   team: {
@@ -133,16 +275,79 @@ const clerum = Object.freeze({
     switch: (teamId: string) => ipcRenderer.invoke('team:switch', { teamId }),
   },
   gfs: {
+    getUserNavigationGeneration: (): number | null =>
+      ipcRenderer.sendSync('gfs:getUserNavigationGeneration'),
+    advanceUserNavigationGeneration: (): number | null =>
+      ipcRenderer.sendSync('gfs:advanceUserNavigationGeneration'),
+    listPendingDeepLinks: () => ipcRenderer.invoke('gfs:listPendingDeepLinks'),
+    clearPendingDeepLinks: () => ipcRenderer.invoke('gfs:clearPendingDeepLinks'),
+    acknowledgeDeepLink: (id: number, authority?: DeepLinkAcknowledgmentAuthority) =>
+      ipcRenderer.invoke('gfs:acknowledgeDeepLink', {
+        id,
+        ...(authority !== undefined ? { authority } : {}),
+      }),
+    onDeepLink: (callback: (link: GfsResourceDeepLinkEnvelope) => void) => {
+      const listener = (_event: unknown, payload: GfsResourceDeepLinkEnvelope) => callback(payload)
+      ipcRenderer.on('gfs:deepLink', listener)
+      return () => ipcRenderer.off('gfs:deepLink', listener)
+    },
+    copyDeepLink: (uri: string) => ipcRenderer.invoke('gfs:copyDeepLink', { uri }),
+    editorSave: (input: EditorSaveInput) => ipcRenderer.invoke('gfs:editorSave', input),
+    editorResolve: (input: EditorCandidateInput) => ipcRenderer.invoke('gfs:editorResolve', input),
+    editorRead: (input: EditorReadInput) => ipcRenderer.invoke('gfs:editorRead', input),
     resolve: (uri: string) => ipcRenderer.invoke('gfs:resolve', { uri }),
-    download: (uri: string) => ipcRenderer.invoke('gfs:download', { uri }),
+    resolveWithEditorEvidence: (uri: string, editorWorkspace: EditorWorkspaceFence) =>
+      ipcRenderer.invoke('gfs:resolve', { uri, editorWorkspace }),
+    resolveForNavigation: (uri: string) => ipcRenderer.invoke('gfs:resolveForNavigation', { uri }),
+    download: (
+      uri: string,
+      options?: { maxBytes?: number; subscribeAbort?: GfsAbortSubscription }
+    ) =>
+      cancellableGfsInvoke(
+        'gfs:download',
+        { uri, maxBytes: options?.maxBytes },
+        options?.subscribeAbort
+      ),
     downloadPreview: (uri: string, maxBytes: number) =>
       ipcRenderer.invoke('gfs:downloadPreview', { uri, maxBytes }),
     listAccessible: (drive?: string, cursor?: string) =>
       ipcRenderer.invoke('gfs:listAccessible', { drive, cursor }),
-    listChildren: (resourceId: string, drive?: string, cursor?: string) =>
-      ipcRenderer.invoke('gfs:listChildren', { resourceId, drive, cursor }),
+    listChildren: (
+      resourceId: string,
+      drive?: string,
+      cursor?: string,
+      options?: { subscribeAbort?: GfsAbortSubscription }
+    ) =>
+      cancellableGfsInvoke(
+        'gfs:listChildren',
+        { resourceId, drive, cursor },
+        options?.subscribeAbort
+      ),
     affordances: (resourceId: string, drive?: string) =>
       ipcRenderer.invoke('gfs:affordances', { resourceId, drive }),
+    zipStream: {
+      start: () => ipcRenderer.invoke('gfs:zipStream:start'),
+      append: (jobId: string, name: string, bytes: ArrayBuffer) =>
+        ipcRenderer.invoke('gfs:zipStream:append', { jobId, name, bytes }),
+      // The folder-zip transfer (R1-H2): the MAIN process fetches the
+      // resource and writes it into the archive chunk by chunk, so the payload
+      // never crosses this boundary. The walk's stop signal rides along as a
+      // requestId, exactly like the other cancellable GFS calls.
+      appendFromUri: (
+        jobId: string,
+        name: string,
+        uri: string,
+        options?: { maxBytes?: number; subscribeAbort?: GfsAbortSubscription }
+      ) =>
+        cancellableGfsInvoke(
+          'gfs:zipStream:appendFromUri',
+          { jobId, name, uri, maxBytes: options?.maxBytes },
+          options?.subscribeAbort
+        ),
+      finish: (jobId: string, suggestedName: string) =>
+        ipcRenderer.invoke('gfs:zipStream:finish', { jobId, suggestedName }),
+      abort: (jobId: string) => ipcRenderer.invoke('gfs:zipStream:abort', { jobId }),
+    },
     createFolder: (parentResourceId: string, name: string, drive?: string) =>
       ipcRenderer.invoke('gfs:createFolder', { parentResourceId, name, drive }),
     createFile: (parentResourceId: string, name: string, encodedData: string, drive?: string) =>
@@ -197,8 +402,22 @@ const clerum = Object.freeze({
     getPathForFile: (file: File) => webUtils.getPathForFile(file),
     renameResource: (resourceId: string, newName: string, drive?: string, ifMatch?: number) =>
       ipcRenderer.invoke('gfs:renameResource', { resourceId, newName, drive, ifMatch }),
-    moveResource: (resourceId: string, destinationId: string, drive?: string, ifMatch?: number) =>
-      ipcRenderer.invoke('gfs:moveResource', { resourceId, destinationId, drive, ifMatch }),
+    moveResource: (
+      resourceId: string,
+      destinationId: string,
+      drive: string | undefined,
+      ifMatch: number | undefined,
+      newName: string | undefined,
+      expectedSessionGeneration: number
+    ) =>
+      ipcRenderer.invoke('gfs:moveResource', {
+        resourceId,
+        destinationId,
+        expectedSessionGeneration,
+        drive,
+        ifMatch,
+        newName,
+      }),
     deleteResource: (resourceId: string, drive?: string, ifMatch?: number) =>
       ipcRenderer.invoke('gfs:deleteResource', { resourceId, drive, ifMatch }),
     grant: (
@@ -290,12 +509,49 @@ const clerum = Object.freeze({
         status: string
       }>,
   },
+  gfsWatch: {
+    /**
+     * Registers this window with the GFS watch and sends its first list. The
+     * event listener is installed before the first request, so an event main
+     * emits while it is in flight (an access change during a reopen) still
+     * arrives. `sessionExpired` tells a window that mounts after the session
+     * already expired, before any event could reach it.
+     */
+    open: async (onEvent: (event: GfsWatchEvent) => void, initial: GfsWatchSubscriptionRequest) => {
+      const listener = (_event: unknown, payload: unknown) => {
+        if (payload && typeof payload === 'object') onEvent(payload as GfsWatchEvent)
+      }
+      ipcRenderer.on('gfsWatch:event', listener)
+      const setSubscriptions = async (
+        request: GfsWatchSubscriptionRequest
+      ): Promise<GfsWatchSubscriptionResult> => {
+        const result = (await ipcRenderer.invoke('gfsWatch:setSubscriptions', {
+          keys: request.keys,
+          userId: request.userId,
+        })) as Partial<GfsWatchSubscriptionResult> | null
+        return { sessionExpired: result?.sessionExpired === true }
+      }
+      let first: GfsWatchSubscriptionResult
+      try {
+        first = await setSubscriptions(initial)
+      } catch (error) {
+        ipcRenderer.removeListener('gfsWatch:event', listener)
+        throw error
+      }
+      return {
+        sessionExpired: first.sessionExpired,
+        setSubscriptions,
+        close: async () => {
+          ipcRenderer.removeListener('gfsWatch:event', listener)
+          await ipcRenderer.invoke('gfsWatch:stop')
+        },
+      }
+    },
+  },
   notificationPreferences: {
     get: () => ipcRenderer.invoke('notificationPreferences:get'),
-    update: (payload: {
-      preferredMedium: 'telegram' | 'slack' | null
-      channelFallbackEnabled: boolean
-    }) => ipcRenderer.invoke('notificationPreferences:update', payload),
+    update: (payload: UpdateNotificationPreferencesInput) =>
+      ipcRenderer.invoke('notificationPreferences:update', payload),
   },
   socialChannels: {
     getSummary: () => ipcRenderer.invoke('socialChannels:getSummary'),
@@ -322,10 +578,19 @@ const clerum = Object.freeze({
     ) => ipcRenderer.invoke('rpc:invokeHostMessage', { hostRef, payload, hostRefs, options }),
     getTaskResult: (hostRef: string, taskId: string, hostRefs?: string[]) =>
       ipcRenderer.invoke('rpc:getTaskResult', { hostRef, taskId, hostRefs }),
-    getHostStatus: (hostRef: string, hostRefs?: string[]) =>
-      ipcRenderer.invoke('rpc:getHostStatus', { hostRef, hostRefs }),
-    prewarmHost: (hostRef: string, hostRefs?: string[]) =>
-      ipcRenderer.invoke('rpc:prewarmHost', { hostRef, hostRefs }),
+    getHostStatus: (hostRef: string, hostRefs?: string[], options?: { timeoutMs?: number }) =>
+      ipcRenderer.invoke('rpc:getHostStatus', {
+        hostRef,
+        hostRefs,
+        timeoutMs: options?.timeoutMs,
+      }),
+    wakeHost: (hostRef: string, options?: { fresh?: boolean; hostRefs?: string[] }) =>
+      ipcRenderer.invoke('rpc:wakeHost', {
+        hostRef,
+        hostRefs: options?.hostRefs,
+        fresh: options?.fresh === true,
+      }),
+    invalidateWake: (hostRef: string) => ipcRenderer.invoke('rpc:invalidateWake', { hostRef }),
     getHostActivity: (
       hostRef: string,
       limit?: number,
@@ -411,7 +676,11 @@ const clerum = Object.freeze({
       taskId: string,
       toolCallId: string,
       hostRefs?: string[],
-      options?: { teamId?: string | null }
+      options?: {
+        teamId?: string | null
+        alwaysApprove?: boolean
+        shellAction?: 'once' | 'command' | 'shell'
+      }
     ) =>
       ipcRenderer.invoke('rpc:approveToolCall', {
         hostRef,
@@ -474,6 +743,12 @@ const clerum = Object.freeze({
     // process scopes the write token to this single host.
     renameSession: (hostRef: string, agent: string, chatId: string, title: string) =>
       ipcRenderer.invoke('rpc:renameSession', { hostRef, agent, chatId, title }),
+    setApprovalMode: (
+      hostRef: string,
+      agent: string,
+      chatId: string,
+      mode: 'manual' | 'auto' | 'allow_all'
+    ) => ipcRenderer.invoke('rpc:setApprovalMode', { hostRef, agent, chatId, mode }),
     getTokenMetadata: () => ipcRenderer.invoke('rpc:getTokenMetadata'),
     // U5 (mcp-oauth reactive consent): "Connect <server>" — open the provider
     // authorize-URL for a task that suspended with `connect_required`. Host-bound
@@ -535,6 +810,12 @@ const clerum = Object.freeze({
     minimize: () => ipcRenderer.invoke('window:minimize'),
     toggleMaximize: () => ipcRenderer.invoke('window:toggleMaximize'),
     close: () => ipcRenderer.invoke('window:close'),
+    showEditorClosePrompt: (promptId: string) =>
+      ipcRenderer.invoke('editor:closePrompt', { promptId }) as Promise<{
+        kind: 'resolve' | 'cancelled'
+      }>,
+    cancelEditorClosePrompt: (promptId: string) =>
+      ipcRenderer.invoke('editor:cancelClosePrompt', { promptId }) as Promise<boolean>,
     onVisibilityChange: (callback: (state: { visible: boolean; focused: boolean }) => void) => {
       const listener = (
         _event: Electron.IpcRendererEvent,
@@ -576,16 +857,23 @@ const clerum = Object.freeze({
   },
   chat: {
     list: (agentRef: string) => ipcRenderer.invoke('chat:list', { agentRef }),
-    create: (agentRef: string, chatId: string) =>
-      ipcRenderer.invoke('chat:create', { agentRef, chatId }),
-    rename: (agentRef: string, chatId: string, title: string) =>
-      ipcRenderer.invoke('chat:rename', { agentRef, chatId, title }),
-    delete: (agentRef: string, chatId: string) =>
-      ipcRenderer.invoke('chat:delete', { agentRef, chatId }),
+    create: (agentRef: string, chatId: string, options?: import('./types.js').ChatCreateOptions) =>
+      ipcRenderer.invoke('chat:create', { agentRef, chatId, options }),
+    rename: (agentRef: string, chatId: string, title: string, bindingGeneration: number) =>
+      ipcRenderer.invoke('chat:rename', { agentRef, chatId, title, bindingGeneration }),
+    getBindingGeneration: () => ipcRenderer.invoke('chat:bindingGeneration'),
+    captureDeleteFence: (expectedAuthorityScope: import('./types.js').ChatAuthorityScope) =>
+      ipcRenderer.invoke('chat:captureDeleteFence', { expectedAuthorityScope }),
+    delete: (agentRef: string, chatId: string, fence: import('./types.js').ChatDeleteFence) =>
+      ipcRenderer.invoke('chat:delete', { version: 3, agentRef, chatId, fence }),
     loadMessages: (agentRef: string, chatId: string, limit?: number, offset?: number) =>
       ipcRenderer.invoke('chat:loadMessages', { agentRef, chatId, limit, offset }),
     appendMessages: (agentRef: string, chatId: string, messages: unknown[]) =>
       ipcRenderer.invoke('chat:appendMessages', { agentRef, chatId, messages }),
+    upsertMessages: (agentRef: string, chatId: string, messages: unknown[]) =>
+      ipcRenderer.invoke('chat:upsertMessages', { agentRef, chatId, messages }),
+    removeMessages: (agentRef: string, chatId: string, messageIds: string[]) =>
+      ipcRenderer.invoke('chat:removeMessages', { agentRef, chatId, messageIds }),
     replaceMessages: (
       agentRef: string,
       chatId: string,
@@ -602,12 +890,25 @@ const clerum = Object.freeze({
     setLastActive: (agentRef: string, chatId: string) =>
       ipcRenderer.invoke('chat:setLastActive', { agentRef, chatId }),
     getIndex: (agentRef: string) => ipcRenderer.invoke('chat:getIndex', { agentRef }),
-    reconcileServerSessions: (
-      agentRef: string,
-      sessions: Array<{ chatId: string; lastActivityAt?: string }>
-    ) => ipcRenderer.invoke('chat:reconcileSessions', { agentRef, sessions }),
-    dismissOnboarding: (agentRef: string) =>
-      ipcRenderer.invoke('chat:dismissOnboarding', { agentRef }),
+    listTombstones: () => ipcRenderer.invoke('chat:listTombstones'),
+    listUnackedTombstones: (scope: import('./types.js').ChatAuthorityScope) =>
+      ipcRenderer.invoke('chat:listUnackedTombstones', { scope }),
+    ackTombstones: (
+      scope: import('./types.js').ChatAuthorityScope,
+      acks: import('./types.js').ChatTombstoneAck[]
+    ) => ipcRenderer.invoke('chat:ackTombstones', { scope, acks }),
+    markServerAcknowledged: (
+      scope: import('./types.js').ChatAuthorityScope,
+      marks: import('./types.js').ChatServerAcknowledgement[]
+    ) => ipcRenderer.invoke('chat:markServerAcknowledged', { scope, marks }),
+  },
+  catalog: {
+    listSessions: (query?: import('./types.js').CatalogSessionsQuery) =>
+      ipcRenderer.invoke('catalog:listSessions', { query }),
+    hideSessions: (
+      scope: import('./types.js').ChatAuthorityScope,
+      items: import('./types.js').CatalogHideItem[]
+    ) => ipcRenderer.invoke('catalog:hideSessions', { scope, items }),
   },
   sandboxUi: {
     listApps: () => ipcRenderer.invoke('sandboxUi:listApps'),
@@ -620,15 +921,20 @@ const clerum = Object.freeze({
       defaultPath?: string
       routePath?: string
       bounds: { x: number; y: number; width: number; height: number; dpr?: number }
+      launchId: string
     }) => ipcRenderer.invoke('sandboxUi:open', args),
-    close: () => ipcRenderer.invoke('sandboxUi:close'),
-    reload: () => ipcRenderer.invoke('sandboxUi:reload'),
-    getLocation: () => ipcRenderer.invoke('sandboxUi:getLocation'),
+    // Closes that launch's view only if it is still the live one.
+    close: (args: { launchId: string }) => ipcRenderer.invoke('sandboxUi:close', args),
+    // Reloads that launch's view in place only if it is still the live one.
+    reload: (args: { launchId: string }) => ipcRenderer.invoke('sandboxUi:reload', args),
     copyDeepLink: (teamId?: string) => ipcRenderer.invoke('sandboxUi:copyDeepLink', { teamId }),
     listPendingDeepLinks: () => ipcRenderer.invoke('sandboxUi:listPendingDeepLinks'),
     clearPendingDeepLinks: () => ipcRenderer.invoke('sandboxUi:clearPendingDeepLinks'),
-    acknowledgeDeepLink: (id: number) =>
-      ipcRenderer.invoke('sandboxUi:acknowledgeDeepLink', { id }),
+    acknowledgeDeepLink: (id: number, authority?: DeepLinkAcknowledgmentAuthority) =>
+      ipcRenderer.invoke('sandboxUi:acknowledgeDeepLink', {
+        id,
+        ...(authority !== undefined ? { authority } : {}),
+      }),
     setBounds: (bounds: { x: number; y: number; width: number; height: number; dpr?: number }) =>
       ipcRenderer.invoke('sandboxUi:setBounds', { bounds }),
     setVisible: (visible: boolean) => ipcRenderer.invoke('sandboxUi:setVisible', { visible }),
@@ -674,24 +980,47 @@ const clerum = Object.freeze({
       ipcRenderer.on('sandboxUi:findResult', listener)
       return () => ipcRenderer.off('sandboxUi:findResult', listener)
     },
-    onDeepLink: (callback: (args: SandboxUiDeepLinkEnvelope) => void) => {
-      const listener = (_event: unknown, args: SandboxUiDeepLinkEnvelope) => callback(args)
+    onDeepLink: (callback: (args: SandboxUiQueuedDeepLinkEnvelope) => void) => {
+      const listener = (_event: unknown, args: SandboxUiQueuedDeepLinkEnvelope) => callback(args)
       ipcRenderer.on('sandboxUi:deepLink', listener)
       return () => ipcRenderer.off('sandboxUi:deepLink', listener)
     },
-    onClosed: (callback: (args: { appRef: string }) => void) => {
-      const listener = (_event: unknown, args: { appRef: string }) => callback(args)
-      ipcRenderer.on('sandboxUi:closed', listener)
-      return () => ipcRenderer.off('sandboxUi:closed', listener)
+    onSessionInvalidated: (callback: (event: SandboxUiSessionInvalidation) => void) => {
+      const listener = (_event: unknown, payload: unknown) => {
+        const event = parseSandboxUiSessionInvalidation(payload)
+        if (event) callback(event)
+      }
+      ipcRenderer.on('sandboxUi:sessionInvalidated', listener)
+      return () => ipcRenderer.off('sandboxUi:sessionInvalidated', listener)
     },
-    onRefreshError: (callback: (args: { appRef: string; message: string }) => void) => {
-      const listener = (_event: unknown, args: { appRef: string; message: string }) =>
-        callback(args)
+    onReleased: (callback: (args: SandboxUiReleasedEvent) => void) => {
+      const listener = (_event: unknown, args: SandboxUiReleasedEvent) => callback(args)
+      ipcRenderer.on('sandboxUi:released', listener)
+      return () => ipcRenderer.off('sandboxUi:released', listener)
+    },
+    onRefreshError: (
+      callback: (args: { appRef: string; launchId: string; message: string }) => void
+    ) => {
+      const listener = (
+        _event: unknown,
+        args: { appRef: string; launchId: string; message: string }
+      ) => callback(args)
       ipcRenderer.on('sandboxUi:refreshError', listener)
       return () => ipcRenderer.off('sandboxUi:refreshError', listener)
     },
-    onTitleChanged: (callback: (args: { appRef: string; title: string }) => void) => {
-      const listener = (_event: unknown, args: { appRef: string; title: string }) => callback(args)
+    onRefreshRecovered: (callback: (args: { appRef: string; launchId: string }) => void) => {
+      const listener = (_event: unknown, args: { appRef: string; launchId: string }) =>
+        callback(args)
+      ipcRenderer.on('sandboxUi:refreshRecovered', listener)
+      return () => ipcRenderer.off('sandboxUi:refreshRecovered', listener)
+    },
+    onTitleChanged: (
+      callback: (args: { appRef: string; launchId: string; title: string }) => void
+    ) => {
+      const listener = (
+        _event: unknown,
+        args: { appRef: string; launchId: string; title: string }
+      ) => callback(args)
       ipcRenderer.on('sandboxUi:titleChanged', listener)
       return () => ipcRenderer.off('sandboxUi:titleChanged', listener)
     },
@@ -713,11 +1042,23 @@ const clerum = Object.freeze({
       return () => ipcRenderer.off('pluginSdk:consentCancelled', listener)
     },
     onOpenGfsResource: (
-      callback: (args: { gfsUri: string; name: string; kind: string; bytes: number | null }) => void
+      callback: (args: {
+        gfsUri: string
+        name: string
+        kind: string
+        bytes: number | null
+        version?: number
+      }) => void
     ) => {
       const listener = (
         _event: unknown,
-        args: { gfsUri: string; name: string; kind: string; bytes: number | null }
+        args: {
+          gfsUri: string
+          name: string
+          kind: string
+          bytes: number | null
+          version?: number
+        }
       ) => callback(args)
       ipcRenderer.on('pluginSdk:openGfsResource', listener)
       return () => ipcRenderer.off('pluginSdk:openGfsResource', listener)

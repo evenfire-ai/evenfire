@@ -7,7 +7,6 @@ const authTokenMock = vi.hoisted(() => ({ verifyRpcToken: vi.fn() }))
 const serviceMock = vi.hoisted(() => ({
   resolveHostConnectionForUser: vi.fn(),
 }))
-
 vi.mock('../authToken.js', () => authTokenMock)
 vi.mock('../services/mcpProxyService.js', () => serviceMock)
 
@@ -135,7 +134,10 @@ describe('GET /rpc/hosts/:hostRef/models — passthrough to mcp-host', () => {
   })
 
   it('returns 403 if the user cannot access the host', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
     await request(makeApp())
       .get('/rpc/hosts/other-host/models')
       .set('authorization', 'Bearer user-token')
@@ -175,7 +177,7 @@ describe('POST /rpc/hosts/:hostRef/model — set per-session model', () => {
     const res = await request(makeApp())
       .post('/rpc/hosts/chatllm/model')
       .set('authorization', 'Bearer user-token')
-      .send({ chatId: 'c1', model: 'claude-haiku-4-5', expectedRevision: 2 })
+      .send({ chatId: ' c1 ', model: ' claude-haiku-4-5 ', expectedRevision: 2 })
       .expect(200)
 
     expect(res.body).toEqual(upstream)
@@ -241,7 +243,10 @@ describe('POST /rpc/hosts/:hostRef/model — set per-session model', () => {
   })
 
   it('returns 403 if the user cannot access the host', async () => {
-    serviceMock.resolveHostConnectionForUser.mockResolvedValue(null)
+    serviceMock.resolveHostConnectionForUser.mockResolvedValue({
+      denied: true,
+      code: 'host_access_denied',
+    })
     await request(makeApp())
       .post('/rpc/hosts/other-host/model')
       .set('authorization', 'Bearer user-token')
