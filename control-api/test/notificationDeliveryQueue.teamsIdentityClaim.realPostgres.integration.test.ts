@@ -13,6 +13,7 @@ import {
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
 import {
   enqueueApprovalRequestedNotification,
+  enqueueApprovalUpdatedNotification,
   enqueuePluginWorkloadSdkNotification,
 } from '../src/services/notificationEmitter.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
@@ -177,11 +178,20 @@ describeRealPostgres('Teams delivery claim and terminal through identities', () 
     )
   }
 
-  async function requestedDelivery(input: {
+  /**
+   * An approval request whose payload carries the binding, in the given
+   * status, with the trigger intent of the Host that started it.
+   */
+  async function approvalFromHost(input: {
     hostRef: string
     audience: Audience
     binding: Binding
-  }): Promise<string> {
+    status: 'pending' | 'approved' | 'consumed'
+  }): Promise<{
+    approvalRequestId: string
+    expiresAt: string
+    payload: { message: string; metadata: { workflowTrigger: { providerBinding: Binding } } }
+  }> {
     const payload = {
       message: 'Approve the recipe run',
       metadata: { workflowTrigger: { providerBinding: input.binding } },
@@ -190,10 +200,11 @@ describeRealPostgres('Teams delivery claim and terminal through identities', () 
       `INSERT INTO workflow_approval_requests
          (recipe_namespace, recipe_name, expires_at, status, target_user_id, target_team_id,
           payload, idempotency_key)
-       VALUES ($1, 'recipe', now() + INTERVAL '1 hour', 'pending', $2, $3, $4, $5)
+       VALUES ($1, 'recipe', now() + INTERVAL '1 hour', $2, $3, $4, $5, $6)
        RETURNING id, expires_at`,
       [
         SANDBOX_NS,
+        input.status,
         'userId' in input.audience ? input.audience.userId : null,
         'teamId' in input.audience ? input.audience.teamId : null,
         JSON.stringify(payload),
@@ -207,6 +218,18 @@ describeRealPostgres('Teams delivery claim and terminal through identities', () 
        VALUES ($1, $2, 'recipe', $3)`,
       [approvalRequestId, SANDBOX_NS, input.hostRef]
     )
+    return { approvalRequestId, expiresAt: approval.rows[0].expires_at, payload }
+  }
+
+  async function requestedDelivery(input: {
+    hostRef: string
+    audience: Audience
+    binding: Binding
+  }): Promise<string> {
+    const { approvalRequestId, expiresAt, payload } = await approvalFromHost({
+      ...input,
+      status: 'pending',
+    })
     await enqueueApprovalRequestedNotification(pool as unknown as DbClient, {
       approvalRequestId,
       recipeNamespace: SANDBOX_NS,
@@ -215,9 +238,56 @@ describeRealPostgres('Teams delivery claim and terminal through identities', () 
         ? { targetUserId: input.audience.userId }
         : { targetTeamId: input.audience.teamId }),
       payload,
-      expiresAt: approval.rows[0].expires_at,
+      expiresAt,
     })
     return producedDelivery(`${approvalRequestId}:approval.requested`)
+  }
+
+  // The real producer (enqueueApprovalUpdatedNotification) writes the row.
+  async function updatedDelivery(input: {
+    hostRef: string
+    userId: string
+    binding: Binding
+  }): Promise<string> {
+    const { approvalRequestId } = await approvalFromHost({
+      hostRef: input.hostRef,
+      audience: { userId: input.userId },
+      binding: input.binding,
+      status: 'approved',
+    })
+    await enqueueApprovalUpdatedNotification(pool as unknown as DbClient, {
+      approvalRequestId,
+      recipeNamespace: SANDBOX_NS,
+      recipeName: 'recipe',
+      targetUserId: input.userId,
+      status: 'approved',
+    })
+    return producedDelivery(`${approvalRequestId}:approval.updated:approved`)
+  }
+
+  // The workflow_runs trigger (notify_workflow_run_update) writes the row
+  // when the run reaches a final phase.
+  async function runCompletedDelivery(input: {
+    hostRef: string
+    userId: string
+    binding: Binding
+  }): Promise<string> {
+    const { approvalRequestId } = await approvalFromHost({
+      hostRef: input.hostRef,
+      audience: { userId: input.userId },
+      binding: input.binding,
+      status: 'consumed',
+    })
+    const run = await pool.query<{ run_id: string }>(
+      `INSERT INTO workflow_runs
+         (recipe_namespace, recipe_name, phase, actor_type, trigger_source, approval_request_id)
+       VALUES ($1, 'recipe', 'Running', 'user', 'onDemand', $2)
+       RETURNING run_id`,
+      [SANDBOX_NS, approvalRequestId]
+    )
+    const runId = run.rows[0].run_id
+    await pool.query(`UPDATE workflow_runs SET phase = 'Succeeded' WHERE run_id = $1`, [runId])
+    return producedDelivery(`workflow.run.completed:${runId}:Succeeded`)
   }
 
   /** A user opted in to the channel fallback, with no stored preferred medium. */
@@ -457,6 +527,52 @@ describeRealPostgres('Teams delivery claim and terminal through identities', () 
     const delivery = await requestedDelivery({
       hostRef: s.hostRef,
       audience: { userId },
+      binding: binding(s),
+    })
+    const app = routeApp(await gatewayOwning({ [s.ref]: s.hostRef }))
+
+    const rows = await claimed(app, s.hostRef, s.ref, s.tenant)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      id: delivery,
+      medium: 'teams',
+      providerUserId: accountId,
+      providerWorkspaceId: s.tenant,
+      providerChannelId: s.conversation,
+      serviceUrl: SERVICE_URL,
+    })
+    expect(await deliveryState(delivery)).toMatchObject({ status: 'retrying', attempts: 1 })
+  })
+
+  it('an approval.updated delivery claimed through a Teams identity carries the origin address', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    const accountId = objectId()
+    await createTeamsIdentity({ userId, tenant: s.tenant, accountId })
+    const delivery = await updatedDelivery({ hostRef: s.hostRef, userId, binding: binding(s) })
+    const app = routeApp(await gatewayOwning({ [s.ref]: s.hostRef }))
+
+    const rows = await claimed(app, s.hostRef, s.ref, s.tenant)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      id: delivery,
+      medium: 'teams',
+      providerUserId: accountId,
+      providerWorkspaceId: s.tenant,
+      providerChannelId: s.conversation,
+      serviceUrl: SERVICE_URL,
+    })
+    expect(await deliveryState(delivery)).toMatchObject({ status: 'retrying', attempts: 1 })
+  })
+
+  it('a workflow.run.completed delivery claimed through a Teams identity carries the origin address', async () => {
+    const s = scenario()
+    const userId = await createUser()
+    const accountId = objectId()
+    await createTeamsIdentity({ userId, tenant: s.tenant, accountId })
+    const delivery = await runCompletedDelivery({
+      hostRef: s.hostRef,
+      userId,
       binding: binding(s),
     })
     const app = routeApp(await gatewayOwning({ [s.ref]: s.hostRef }))
