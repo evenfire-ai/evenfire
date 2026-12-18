@@ -711,7 +711,8 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     }>
     expect(claimed.map(row => row.id).sort()).toEqual([acked, failed].sort())
     // The claim records the medium of an approval delivery and no channel: the
-    // claimed channel is recorded only for a Slack plugin delivery.
+    // claimed channel is recorded only for a plugin delivery claimed through a
+    // medium with an adapter (Slack, Teams).
     const recorded = await pool.query<{
       id: string
       claimedMedium: string | null
@@ -958,6 +959,21 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
         providerChannelId: conversation,
         providerWorkspaceId: tenant,
       })
+      expect(await state()).toMatchObject({ status: 'retrying', attempts: 1 })
+
+      // While the claim's lease holds, a second claim by the same ref returns
+      // nothing: the leased Teams delivery is not handed out again.
+      const leased = await request(app)
+        .get('/workflow-approval-notifications/deliveries')
+        .query({
+          medium: 'teams',
+          providerWorkspaceId: tenant,
+          communicationChannelRef: ref,
+          limit: '10',
+        })
+        .set('Authorization', `Bearer ${token}`)
+      expect(leased.status).toBe(200)
+      expect(leased.body.deliveries).toEqual([])
       expect(await state()).toMatchObject({ status: 'retrying', attempts: 1 })
 
       const fields = {
