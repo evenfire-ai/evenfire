@@ -1029,8 +1029,10 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 This release links a Slack sender to the Evenfire user with the same email,
 except guests, bots and deactivated accounts, adds migrations
 `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
-`0165_external_channel_remembered_senders` and
-`0166_workflow_approval_link_code_unique`, and gives each communication channel
+`0165_external_channel_remembered_senders`,
+`0166_workflow_approval_link_code_unique`,
+`0167_communication_channel_thread_participation` and
+`0169_workflow_approval_link_code_limits`, and gives each communication channel
 in a conversation its own agent session. Follow this order.
 
 Before you upgrade:
@@ -1081,8 +1083,10 @@ Roll the images in this order:
 
 1. control-api. A migration Job applies migrations
    `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
-   `0165_external_channel_remembered_senders` and
-   `0166_workflow_approval_link_code_unique` before the new image rolls out.
+   `0165_external_channel_remembered_senders`,
+   `0166_workflow_approval_link_code_unique`,
+   `0167_communication_channel_thread_participation` and
+   `0169_workflow_approval_link_code_limits` before the new image rolls out.
    control-api runs one replica with the `Recreate` strategy, so the old and the
    new pod never serve at the same time. The old image can still serve the
    migrated schema: from the end of the migration Job until the rollout replaces
@@ -1094,18 +1098,36 @@ Roll the images in this order:
 
    Migration `0166_workflow_approval_link_code_unique` lets one unfinished
    Slack or Teams verification in Profile hold a six-digit code of its medium at
-   a time. Telegram verifications work in another way and are not covered. The
-   migration ends the unfinished verifications that share a code with another
-   one; those users start verification again in Profile. While the old image
-   serves the migrated schema, starting a verification can fail with a server
-   error when the drawn code is still held by an unfinished one, including an
-   expired one; no account is linked to the wrong user, and the user starts
-   again. A Slack code that the old image confirms on the migrated schema links
-   only that conversation: after the upgrade, unless email linking links them,
-   the person's other conversations are not linked, and approval requests for
-   workflow runs asked for in a Slack conversation do not reach them in Slack.
-   An approval request that is not tied to a conversation can still be sent to
-   the confirmed conversation. They fix both by linking again with a code.
+   a time. The migration ends the unfinished verifications that share a code
+   with another one; those users start verification again in Profile. While the
+   old image serves the migrated schema, starting a verification can fail with
+   a server error when the drawn code is still held by an unfinished one,
+   including an expired one; no account is linked to the wrong user, and the
+   user starts again. A Slack code that the old image confirms on the migrated
+   schema links only that conversation: after the upgrade, unless email linking
+   links them, the person's other conversations are not linked, and approval
+   requests for workflow runs asked for in a Slack conversation do not reach
+   them in Slack. An approval request that is not tied to a conversation can
+   still be sent to the confirmed conversation. They fix both by linking again
+   with a code.
+
+   Migration `0169_workflow_approval_link_code_limits` records the Host that
+   issued each Telegram verification and lets one unfinished Telegram
+   verification in Profile hold a six-digit code at a time. It ends every
+   unfinished Telegram verification; no row is deleted, and those users start
+   verification again in Profile. Its first statement adds a column, so reads
+   and writes of that table wait from that statement until the migration
+   commits. While the old control-api image serves the migrated schema, from
+   the end of the migration Job until the rollout and after a rollback, it can
+   still start and finish Telegram verifications with the codes it issues. A
+   user whose code the other image refuses starts again in Profile. After the
+   upgrade, a Telegram code is confirmed only through a Host that owned the
+   channel of the verification when the code was issued: control-api finds
+   only the verifications issued by the caller's Hosts, then checks with one
+   read of that channel that the caller still owns it. A code issued before
+   its channel moved to another Host is not found through the new Host; the
+   user starts again in Profile. A confirmed code then records the Telegram
+   target on the same channel, and that update reads the channel again.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`

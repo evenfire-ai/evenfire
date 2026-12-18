@@ -128,6 +128,7 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
       '0166_workflow_approval_link_code_unique',
       '0167_communication_channel_thread_participation',
       '0168_session_catalog',
+      '0169_workflow_approval_link_code_limits',
     ])
   })
 

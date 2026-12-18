@@ -9,6 +9,7 @@ import {
 } from '../src/migrations/workflowApprovalLinkCodeUnique.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
+  LINK_SESSION_CODE_UNAVAILABLE,
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
@@ -392,7 +393,7 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
 
     // More held codes than attempts, so a sixth draw would also be forced.
     await expect(create(userB, Array(8).fill(CODE_C))).rejects.toThrow(
-      'link_session_code_unavailable'
+      LINK_SESSION_CODE_UNAVAILABLE
     )
 
     expect(draws).toHaveBeenCalledTimes(5)

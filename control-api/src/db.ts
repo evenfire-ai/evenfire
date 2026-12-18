@@ -41,6 +41,10 @@ import {
   applyNotificationPreferredMediumAllowsTeams,
 } from './migrations/notificationPreferredMediumAllowsTeams.js'
 import {
+  WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
+  applyWorkflowApprovalLinkCodeLimits,
+} from './migrations/workflowApprovalLinkCodeLimits.js'
+import {
   WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
   applyWorkflowApprovalLinkCodeUnique,
 } from './migrations/workflowApprovalLinkCodeUnique.js'
@@ -7084,6 +7088,10 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     version: SESSION_CATALOG_MIGRATION,
     apply: applySessionCatalogSchema,
     lockRetries: 2,
+  },
+  {
+    version: WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
+    apply: applyWorkflowApprovalLinkCodeLimits,
   },
 ]
 

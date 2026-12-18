@@ -5,6 +5,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
 import { type DbClient, initDb } from '../src/db.js'
 import {
+  LINK_SESSION_CODE_UNAVAILABLE,
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
@@ -270,7 +271,7 @@ describeRealPostgres('Link session codes, reference model (real PostgreSQL)', ()
         })
         return { result: `code ${session.nonce as Code}`, id: session.id }
       } catch (error) {
-        if (error instanceof Error && error.message === 'link_session_code_unavailable') {
+        if (error instanceof Error && error.message === LINK_SESSION_CODE_UNAVAILABLE) {
           return { result: 'unavailable' }
         }
         throw error

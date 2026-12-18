@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import jwt from 'jsonwebtoken'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
@@ -56,9 +57,16 @@ vi.mock('../src/services/notificationDeliveryQueueService.js', async importOrigi
 vi.mock('../src/services/workflowApprovalMediumOperationalIdentityService.js', () => ({
   findVerifiedOperationalMediumAccount: vi.fn(),
 }))
-vi.mock('../src/services/workflowApprovalMediumTelegramProviderEventService.js', () => ({
-  confirmTelegramProviderEventChallenge: vi.fn(),
-}))
+vi.mock(
+  '../src/services/workflowApprovalMediumTelegramProviderEventService.js',
+  async importOriginal => {
+    const actual =
+      await importOriginal<
+        typeof import('../src/services/workflowApprovalMediumTelegramProviderEventService.js')
+      >()
+    return { ...actual, confirmTelegramProviderEventChallenge: vi.fn() }
+  }
+)
 vi.mock('../src/services/workflowApprovalMediumTelegramVerificationService.js', () => ({
   userCanAccessTelegramCommunicationChannel: vi.fn(),
 }))
@@ -2463,7 +2471,34 @@ describe('User Approval Request Routes', () => {
   })
 
   describe('POST /api/v1/workflow-approval-mediums/telegram/challenges/confirm-provider-event', () => {
+    const telegramSenderKeys: string[] = []
+    // Set by a test that counts its sender key with the real limiter.
+    let realTelegramSenderLimiter = false
+
+    beforeEach(() => {
+      telegramSenderKeys.length = 0
+      realTelegramSenderLimiter = false
+      const actualCount = vi.mocked(rateLimiterService.checkAndIncrement).getMockImplementation()
+      vi.mocked(rateLimiterService.checkAndIncrement).mockImplementation(
+        async (key, max, ...rest) => {
+          if (realTelegramSenderLimiter || !key.startsWith('telegram-code-confirm:')) {
+            return actualCount!(key, max, ...rest)
+          }
+          telegramSenderKeys.push(key)
+          return {
+            allowed: true,
+            count: 1,
+            remaining: max - 1,
+            resetMs: Date.now() + 60_000,
+            windowStartMs: Date.now(),
+            backendAvailable: true,
+          }
+        }
+      )
+    })
+
     it('confirms Telegram provider-event challenges with the mcp-host workflow-control JWT', async () => {
+      // The confirm service is mocked: this test pins the arguments the route passes it.
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(
         workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
@@ -2499,6 +2534,7 @@ describe('User Approval Request Routes', () => {
         workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
       ).toHaveBeenCalledWith({
         gateway,
+        callerHostRefs: [SANDBOX_CALLER],
         code: '123456',
         providerUserId: '123456',
         providerChannelId: '123456',
@@ -2507,6 +2543,37 @@ describe('User Approval Request Routes', () => {
         providerChannelHandle: null,
         providerTarget,
       })
+      expect(telegramSenderKeys).toEqual([`telegram-code-confirm:${SANDBOX_CALLER}:123456`])
+    })
+
+    it('answers 503 rate_limit_unavailable when the sender limiter cannot count', async () => {
+      realTelegramSenderLimiter = true
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approval-mediums/telegram/challenges/confirm-provider-event')
+        .set('Authorization', `Bearer ${auth}`)
+        .send({
+          code: '123456',
+          providerUserId: '123456',
+          providerChannelId: '123456',
+          providerChannelType: 'private',
+          providerTarget: {
+            hostRef: SHARED_HOST,
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'groupevenfire',
+          },
+        })
+
+      expect(res.status).toBe(503)
+      expect(res.body).toMatchObject({ error: 'rate_limit_unavailable' })
+      // Witness: the sender limiter ran before the Host limiter.
+      const keys = vi.mocked(rateLimiterService.checkAndIncrement).mock.calls.map(call => call[0])
+      expect(keys).toContain(`telegram-code-confirm:${SANDBOX_CALLER}:123456`)
+      expect(keys).not.toContain(`code-confirm-host:${SANDBOX_CALLER}`)
+      expect(
+        workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
+      ).not.toHaveBeenCalled()
     })
   })
 
@@ -2623,10 +2690,92 @@ describe('User Approval Request Routes', () => {
         .set('Authorization', `Bearer ${auth}`)
         .send(slackBody)
       expect(communicationChannelReads()).toEqual([['communicationchannels', 'cc-a', 'channels']])
+      expect(confirmSenderKeys).toEqual([
+        `link-session-confirm:${SANDBOX_CALLER}:slack:channels/cc-a:U123`,
+      ])
       expect(
         workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
       ).toHaveBeenCalledTimes(1)
     })
+
+    it.each([
+      {
+        expectedStatus: 403,
+        expectedBody: {
+          error: 'communicationchannels "cc-a" is forbidden',
+          correlationId: expect.any(String),
+        },
+        makeError: () =>
+          new ApiException(
+            403,
+            'Forbidden',
+            {
+              kind: 'Status',
+              apiVersion: 'v1',
+              status: 'Failure',
+              message: 'communicationchannels "cc-a" is forbidden',
+              reason: 'Forbidden',
+              code: 403,
+            },
+            { 'content-type': 'application/json' }
+          ),
+      },
+      {
+        expectedStatus: 500,
+        expectedBody: expect.objectContaining({ error: 'Internal Server Error' }),
+        makeError: () =>
+          new ApiException(
+            500,
+            'Internal Server Error',
+            {
+              kind: 'Status',
+              apiVersion: 'v1',
+              status: 'Failure',
+              message: 'etcdserver: request timed out',
+              reason: 'InternalError',
+              code: 500,
+            },
+            { 'content-type': 'application/json' }
+          ),
+      },
+      {
+        expectedStatus: 500,
+        expectedBody: expect.objectContaining({ error: 'Internal Server Error' }),
+        makeError: () => new Error('Namespace not allowed: channels'),
+      },
+    ])(
+      'answers the error of a failed owner read by its class after counting the sender',
+      async ({ expectedStatus, expectedBody, makeError }) => {
+        const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+        const senderKey = `link-session-confirm:${SANDBOX_CALLER}:slack:channels/cc-a:U123`
+        const hostKey = `code-confirm-host:${SANDBOX_CALLER}`
+        const getResource = vi.spyOn(gateway, 'getResource')
+        gateway.failGetResource('communicationchannels', makeError())
+
+        const res = await request(app)
+          .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
+          .set('Authorization', `Bearer ${auth}`)
+          .send(slackBody)
+
+        expect(res.status).toBe(expectedStatus)
+        expect(res.body).toEqual(expectedBody)
+        expect(confirmSenderKeys).toEqual([senderKey])
+        const checkedKeys = vi
+          .mocked(rateLimiterService.checkAndIncrement)
+          .mock.calls.map(call => call[0])
+        expect(checkedKeys.filter(key => key === hostKey)).toHaveLength(1)
+        const senderPosition = checkedKeys.indexOf(senderKey)
+        const hostPosition = checkedKeys.indexOf(hostKey)
+        expect(senderPosition).toBeGreaterThanOrEqual(0)
+        expect(hostPosition).toBeGreaterThan(senderPosition)
+        expect(
+          getResource.mock.calls.filter(([plural]) => plural === 'communicationchannels')
+        ).toEqual([['communicationchannels', 'cc-a', 'channels']])
+        expect(
+          workflowApprovalMediumLinkSessionService.confirmMediumLinkSessionFromReader
+        ).not.toHaveBeenCalled()
+      }
+    )
 
     it('passes the reader channel ref to channel-scoped link-session confirmation', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
@@ -2655,7 +2804,9 @@ describe('User Approval Request Routes', () => {
         })
       )
       // The sender's attempts are counted per channel.
-      expect(confirmSenderKeys).toEqual(['link-session-confirm:slack:channels/cc-a:U123'])
+      expect(confirmSenderKeys).toEqual([
+        `link-session-confirm:${SANDBOX_CALLER}:slack:channels/cc-a:U123`,
+      ])
     })
 
     it('links a Teams conversation without a thread reply choice', async () => {
