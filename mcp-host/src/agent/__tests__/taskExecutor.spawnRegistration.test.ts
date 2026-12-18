@@ -534,7 +534,7 @@ describe('helper approval cards on the executor', () => {
     ['the flag off', 'rpc', ON, true, true],
     ['no broker wired', 'rpc', CARDS_ON, false, true],
   ] as const)(
-    'with %s the spawn keeps the stage 1 behaviour',
+    'guard: with %s the spawn keeps the stage 1 behaviour',
     async (_name, channelType, subAgents, wired, gateAsks) => {
       const request = settlesAs({ kind: 'expired' })
       const { parent } = await setup({
