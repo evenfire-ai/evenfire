@@ -532,6 +532,8 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   let maxAccessReads = 0
   let roundCount = 0
   const decisionOutcomes = new Map<string, number>()
+  // Solo deletes of a disabled row whose end of the identity was predicted and checked.
+  const predictedDeleteEnds: Record<Medium, number> = { slack: 0, teams: 0 }
 
   function personOf(userId: string): Person {
     const index = userIds.indexOf(userId)
@@ -1340,6 +1342,12 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     const otherBefore = otherMedium ? await mediumRows(otherMedium) : null
     const solo = round.ops.length === 1 && round.env === null
     const soloBefore = solo ? await mediumRows(opMedium(round.ops[0]!)!) : null
+    // A solo delete of a disabled row: whether an active row of its key
+    // existed before the round.
+    const soloDeleteAcct =
+      solo && round.ops[0]!.kind === 'deleteDisabledRow' ? round.ops[0]!.acct : null
+    const activeRowBeforeDelete =
+      soloDeleteAcct === null ? null : (await rowOfKey(soloDeleteAcct, 'active')) !== null
 
     interleaver = new Interleaver(scheduler)
     const current = interleaver
@@ -1519,9 +1527,24 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       expect([before, undefined, ...linkers]).toContain(after)
     }
 
-    // The blocked accounts: an unlink, a removal or a delete blocks the
-    // account until a code confirm links it again. While blocked, no
-    // identity of the account is active.
+    // A solo delete of a disabled row by the person who holds its key, with no
+    // active row of the key before the round, ends that identity (X23), on
+    // both media.
+    if (soloDeleteAcct !== null && activeRowBeforeDelete === false) {
+      const result = opResults[0]!
+      if (
+        result.kind === 'removed' &&
+        result.removed &&
+        holderStart.get(soloDeleteAcct) === result.owner
+      ) {
+        expect(holderEnd.get(soloDeleteAcct)).toBeUndefined()
+        predictedDeleteEnds[mediumOf(soloDeleteAcct)] += 1
+      }
+    }
+
+    // The blocked accounts: an unlink, a removal or a delete that ended the
+    // identity blocks the account until a code confirm links it again. While
+    // blocked, no identity of the account is active.
     for (const acct of ACCOUNTS) {
       const blockedNow = round.ops.some((op, index) => {
         const result = opResults[index]!
@@ -1532,7 +1555,6 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           return (
             result.kind === 'removed' &&
             result.removed &&
-            mediumOf(acct) === 'slack' &&
             op.acct === acct &&
             round.env?.kind !== 'retire' &&
             holderStart.has(acct) &&
@@ -1792,6 +1814,46 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     ]
     expect(missing, JSON.stringify(reached)).toEqual([])
   }, 900_000)
+
+  // The seeded command runs do not reach a solo delete of a disabled row whose
+  // holder owns it with no active row of the key left, so these rounds drive
+  // that state through the same round checks.
+  it.each(MEDIA)(
+    'a %s delete of a disabled row by the holder of its key ends the identity and blocks the key',
+    async medium => {
+      const acct = ACCOUNTS_OF[medium][0]
+      const ch = CHANNELS_OF[medium][0]
+      const endsBefore = predictedDeleteEnds[medium]
+      await fc.assert(
+        fc.asyncProperty(fc.scheduler(), async scheduler => {
+          await setupRun({
+            access: { TA: [0, 1, 2], TB: [0, 1, 2], SA: [0, 1, 2], SB: [0, 1, 2] },
+            grants: { own: [0, 1, 2], other: [0, 1, 2] },
+          })
+          const model: Model = { holder: new Map(), blocked: new Set() }
+          const rounds: Round[] = [
+            { ops: [{ kind: 'confirm', person: 0, acct, ch, upper: false }], env: null },
+            { ops: [], env: { kind: 'deleteChannel', ch } },
+            { ops: [{ kind: 'deleteDisabledRow', acct }], env: null },
+          ]
+          for (const round of rounds) await runRound(round, model, scheduler)
+          expect(model.holder.has(acct)).toBe(false)
+          expect(model.blocked.has(acct)).toBe(true)
+          const ended = await pool.query(
+            `SELECT user_id, disabled_reason, disabled_at IS NULL AS active
+               FROM external_channel_identities`
+          )
+          expect(ended.rows).toEqual([
+            { user_id: userIds[0], disabled_reason: 'user_unlink', active: false },
+          ])
+        }),
+        { numRuns: 1, seed: SEED }
+      )
+      // Witness: the round check predicted the end and checked it.
+      expect(predictedDeleteEnds[medium]).toBe(endsBefore + 1)
+    },
+    120_000
+  )
 
   // -------------------------------------------------------------------------
   // Two pool clients.
