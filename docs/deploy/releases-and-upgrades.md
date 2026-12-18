@@ -1306,9 +1306,6 @@ until you rebuild the catalog once. Do these steps in order:
    elif ! KEY=$(openssl rand -hex 32) || [ "${#KEY}" -ne 64 ]; then
      echo "could not generate the key: nothing written" >&2
    else
-     # printf is a shell builtin: the key goes through stdin, never through
-     # kubectl's command line. The resourceVersion read above makes the API
-     # server refuse the patch with a conflict if the Secret changed since.
      printf '{"metadata":{"resourceVersion":"%s"},"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' \
          "${STATE%% *}" "$KEY" \
        | kubectl --context "$KCTX" -n control-plane patch secret control-api-secrets \
@@ -1317,8 +1314,13 @@ until you rebuild the catalog once. Do these steps in order:
    fi
    ```
 
-   The guard leaves an existing key alone: overwriting it is an unplanned
-   rotation that makes every stored title unreadable. It writes nothing when
+   `printf` is a shell builtin, so the key goes to `kubectl` through stdin
+   and never appears on a command line. The patch carries the
+   `resourceVersion` it read, so the API server refuses it with a conflict
+   if the Secret changed since. The block has no comments because a zsh
+   without `interactivecomments`, the macOS default, would not read them as
+   comments. The guard leaves an existing key alone: overwriting it is an
+   unplanned rotation that makes every stored title unreadable. It writes nothing when
    it cannot read the Secret or generate the key. If the patch fails with a
    conflict, the Secret changed between the read and the write: run the block
    again, and it leaves a key that is now set alone. `$KEY` is set only
