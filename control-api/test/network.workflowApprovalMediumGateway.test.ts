@@ -48,4 +48,24 @@ describe('workflow approval medium gateway routes', () => {
     expect(route).not.toContain('proxy_set_header x-service-token $http_x_service_token;')
     expect(gatewayConf).not.toContain('/api/v1/admin/workflow-approval-mediums')
   })
+
+  it('lets the Host reach the Slack context sender check through the gateway', () => {
+    const gatewayConf = docContaining(
+      yamlDocs(readBaseControlPlaneConfigmaps()),
+      'name: nginx-workflow-approval-gateway'
+    )
+    // The path the Host's control client sends, read from its source.
+    const client = readFileSync(
+      new URL('../../mcp-host/src/workflow/providerSlackContextSendersClient.ts', import.meta.url),
+      'utf-8'
+    )
+    const sent = client.match(/SLACK_CONTEXT_SENDERS_CONTROL_PATH\s*=\s*'([^']+)'/)
+    expect(sent?.[1]).toBe('/api/v1/workflow-approval-mediums/slack/context-senders')
+
+    const route = locationBlock(gatewayConf, `location = ${sent![1]} {`)
+    expect(route).toContain('limit_except POST')
+    expect(route).toContain('proxy_pass http://control_api_upstream;')
+    expect(route).toContain('proxy_set_header Authorization $http_authorization;')
+    expect(route).not.toContain('proxy_set_header x-service-token $http_x_service_token;')
+  })
 })
