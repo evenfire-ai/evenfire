@@ -313,8 +313,9 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(unavailable.body).toEqual({
       code: 'slack_app_check_unavailable',
       error:
-        'Slack did not answer while this save checked that no other External channel uses the ' +
-        'same Slack app. This request saved nothing. Try again.',
+        'Slack did not answer, or control-api could not list the other External channels, while ' +
+        'this save checked that no other External channel uses the same Slack app. This request ' +
+        'saved nothing. Try again.',
     })
     expect(fake.requests.map(entry => entry.token)).toEqual([silentToken])
     expect(mergeSecret).not.toHaveBeenCalled()
@@ -539,8 +540,9 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     const unavailable = {
       code: 'slack_app_check_unavailable',
       error:
-        'Slack did not answer while this save checked that no other External channel uses the ' +
-        'same Slack app. This request saved nothing. Try again.',
+        'Slack did not answer, or control-api could not list the other External channels, while ' +
+        'this save checked that no other External channel uses the same Slack app. This request ' +
+        'saved nothing. Try again.',
     }
     const cases = [
       {
