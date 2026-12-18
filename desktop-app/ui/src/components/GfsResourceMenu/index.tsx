@@ -1,4 +1,12 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
@@ -129,6 +137,7 @@ function belowOrAboveTop(anchorRect: AnchorRect, height: number, viewportHeight:
 }
 
 export function GfsResourceMenu({
+  ref,
   resourceName,
   actions,
   anchor,
@@ -173,6 +182,12 @@ export function GfsResourceMenu({
   // cannot stand in for that move: Chromium fires them on layout changes and
   // scrolls while the pointer is still.
   const shareHoverArmedRef = useRef(false)
+  const openMenu = useCallback(() => {
+    if (open) return
+    shareHoverArmedRef.current = false
+    setOpen(true)
+  }, [open])
+  useImperativeHandle(ref, () => ({ open: openMenu }), [openMenu])
   const [panelPosition, setPanelPosition] = useState<{ left: number; top: number } | null>(null)
   const [submenuPosition, setSubmenuPosition] = useState<{ left: number; top: number } | null>(null)
   const panelPositioned = panelPosition !== null
@@ -572,8 +587,7 @@ export function GfsResourceMenu({
             if (open) {
               dismissMenu()
             } else {
-              shareHoverArmedRef.current = false
-              setOpen(true)
+              openMenu()
             }
           }}
           ref={triggerRef}

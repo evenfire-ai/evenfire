@@ -686,7 +686,7 @@ describe('AuthPage: the login screen from main’s model (design §10.1)', () =>
   it('starts at provider selection after changing environments', () => {
     const config = makeAuthValue().runtimeConfigState
     if (!config) throw new Error('The test requires a configured environment')
-    const page = (envKey: string, loginScreen: LoginMethodsModel) => (
+    const page = (envKey: string, loginScreen: AuthContextValue['loginScreen']) => (
       <AuthContext.Provider
         value={makeAuthValue({ loginScreen, runtimeConfigState: { ...config, envKey } })}
       >

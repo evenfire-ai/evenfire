@@ -5746,6 +5746,7 @@ export function App() {
                                           activePreviewPayload && (
                                             <FilePreviewPage
                                               key={activePreviewTabId ?? 'preview'}
+                                              appearance={themeMode}
                                               gfsUri={activePreviewPayload.gfsUri}
                                               fileName={activePreviewTab?.title ?? 'Preview'}
                                               fileKind={activePreviewPayload.fileKind}
