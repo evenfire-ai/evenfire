@@ -858,10 +858,11 @@ async function insertProjectedAccountRow(
         })
       : null
   if (adapter.accountRowKey.column === 'provider_directory_user_id') {
-    // Migration 0169 disables every active Teams row without a directory id,
-    // because the directory-id readers cannot match it. The previous image
-    // keeps writing such rows after the migration (during the rollout and
-    // after a rollback), and 0169 never runs again. Such a row holds the
+    // Migration 0169_workflow_approval_medium_directory_user_id disables every
+    // active Teams row without a directory id, because the directory-id readers
+    // cannot match it. The previous image keeps writing such rows after the
+    // migration (during the rollout and after a rollback), and that migration
+    // never runs again. Such a row holds the
     // unique key of the insert below while staying invisible to those readers,
     // so it is disabled here the same way, with its preferences cleared. Only
     // the one row of this insert's key is touched, and never a row that has a
