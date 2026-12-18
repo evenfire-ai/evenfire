@@ -56,6 +56,15 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
 /** Most `users.info` calls one context read keeps in flight. */
 export const SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY = 8
 /**
+ * Most `users.info` calls one context read makes (C-UI1). Slack limits
+ * `users.info` (Tier 4, "100+ per minute") per method, workspace and app, so
+ * the budget is shared with control-api's own `users.info` callers; at 50 one
+ * read, or two at once, stays inside it. Cached answers do not count. A sender
+ * past the cap gets no answer on this read and is excluded; a later read,
+ * once earlier answers are cached, can include it.
+ */
+export const SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ = 50
+/**
  * How long a `users.info` answer of a context read is kept: the longest time a
  * demoted or deactivated member stays included, or a promoted guest stays
  * excluded. Same lifetime as control-api's bot identity cache.
@@ -324,8 +333,9 @@ export class SlackAdapter implements ChannelAdapter {
   /** Bounded client for `assistant.threads.setStatus` only; set and cleared with `client`. */
   private statusClient: WebClient | null = null
   /**
-   * Bounded client for the context reads (`conversations.history` and
-   * `conversations.replies`) only; set and cleared with `client`. Built with
+   * Bounded client for the context reads (`conversations.history`,
+   * `conversations.replies` and their `users.info` lookups) only; set and
+   * cleared with `client`. Built with
    * SLACK_FILE_INFO_CLIENT_OPTIONS, so a rate-limited page is rejected at once
    * and a stalled one gives up, instead of holding the conversation queue.
    */
@@ -527,23 +537,27 @@ export class SlackAdapter implements ChannelAdapter {
   /**
    * `users.info` for the senders a context read left unclassified, on the
    * bounded read client, at most SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY calls
-   * in flight. The answer has a key for every id asked: the account flags, or
-   * `null` when Slack answers `user_not_found` / `user_not_visible`. Any other
-   * failure stops new calls, waits for the calls in flight and rejects with
-   * the first failure. Answers (`null` included) are kept for this connection
-   * for SLACK_CONTEXT_USER_ACCOUNT_TTL_MS; a failed call is never kept.
+   * in flight. Every id with a kept answer gets it; of the others, only the
+   * first SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ, in the order given, are
+   * asked (C-UI1), and an id past the cap gets no key in the answer. An asked
+   * id gets the account flags, or `null` when Slack answers `user_not_found` /
+   * `user_not_visible`. Any other failure stops new calls, waits for the calls
+   * in flight and rejects with the first failure. Answers (`null` included)
+   * are kept for this connection for SLACK_CONTEXT_USER_ACCOUNT_TTL_MS; a
+   * failed call is never kept.
    */
   async readUserAccounts(
     userIds: readonly string[]
   ): Promise<Map<string, SlackContextUserAccount | null>> {
     const accounts = new Map<string, SlackContextUserAccount | null>()
     const now = Date.now()
-    const misses: string[] = []
+    const uncached: string[] = []
     for (const userId of new Set(userIds)) {
       const kept = this.contextUserAccounts.get(userId)
       if (kept && kept.expiresAt > now) accounts.set(userId, kept.account)
-      else misses.push(userId)
+      else uncached.push(userId)
     }
+    const misses = uncached.slice(0, SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ)
     const state: { next: number; failed: boolean; failure: unknown } = {
       next: 0,
       failed: false,

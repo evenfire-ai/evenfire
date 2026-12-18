@@ -1246,6 +1246,136 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
   })
 })
 
+/**
+ * C-UI1: one read asks `users.info` about at most 50 uncached senders. The
+ * literal 50 is the owner's decision; the tests do not import the constant,
+ * so a base without the cap fails on the call count, not on a missing export.
+ */
+const LOOKUP_CAP = 50
+
+/** `count` distinct ids of unlinked senders, none of them in the classification directory. */
+function crowdIds(count: number, prefix = 'U0CROWD'): string[] {
+  return Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(3, '0')}`)
+}
+
+function fullMemberBodies(ids: readonly string[]): Record<string, object> {
+  return Object.fromEntries(ids.map(id => [id, usersInfoBody(id)]))
+}
+
+describe('slackContextRead users.info cap per read (C-UI1)', () => {
+  it('T-UI1-1: 60 uncached ids make exactly 50 users.info calls, on the first 50 in the order given', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const ids = crowdIds(60)
+    serveUsers(readClient.users.info, fullMemberBodies(ids))
+
+    const accounts = await adapter.readUserAccounts(ids)
+
+    // Witness: the lookups ran (50 calls, not 0), in the order given.
+    expect(readClient.users.info).toHaveBeenCalledTimes(LOOKUP_CAP)
+    expect(readClient.users.info.mock.calls.map(([args]) => args.user)).toEqual(
+      ids.slice(0, LOOKUP_CAP)
+    )
+    expect([...accounts.keys()]).toEqual(ids.slice(0, LOOKUP_CAP))
+    for (const id of ids.slice(0, LOOKUP_CAP)) expect(accounts.get(id)).toEqual(fullMember())
+    for (const id of ids.slice(LOOKUP_CAP)) expect(accounts.has(id)).toBe(false)
+  })
+
+  it('T-UI1-2: cached answers do not count against the cap: 30 cached + 60 uncached make 50 calls and 80 keys', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const cached = crowdIds(30, 'U0KEPT')
+    const uncached = crowdIds(60)
+    serveUsers(readClient.users.info, fullMemberBodies([...cached, ...uncached]))
+    await adapter.readUserAccounts(cached)
+    expect(readClient.users.info).toHaveBeenCalledTimes(30)
+    readClient.users.info.mockClear()
+
+    // The cached ids come first: a cap that counted them would ask only 20.
+    const accounts = await adapter.readUserAccounts([...cached, ...uncached])
+
+    expect(readClient.users.info).toHaveBeenCalledTimes(LOOKUP_CAP)
+    expect(readClient.users.info.mock.calls.map(([args]) => args.user)).toEqual(
+      uncached.slice(0, LOOKUP_CAP)
+    )
+    expect(accounts.size).toBe(30 + LOOKUP_CAP)
+    expect([...accounts.keys()].sort()).toEqual(
+      [...cached, ...uncached.slice(0, LOOKUP_CAP)].sort()
+    )
+    for (const id of uncached.slice(LOOKUP_CAP)) expect(accounts.has(id)).toBe(false)
+  })
+
+  it('T-UI1-3: a channel read with 55 unresolved full members keeps the 50 newest senders and counts the 5 oldest', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const senders = crowdIds(55)
+    serveUsers(readClient.users.info, fullMemberBodies(senders))
+    const userAccounts = vi.spyOn(adapter, 'readUserAccounts')
+    // Sender i posts message i (oldest first); sender 0 also posts the newest
+    // message, so it ranks first by its newest message, not by first appearance.
+    const oldestFirst = [
+      ...senders.map((id, index) => msg(index + 1, id, `${id} says`)),
+      msg(100, senders[0]!, `${senders[0]} again`),
+    ]
+    const mention = msg(200, MEMBER_IDS[0], 'the mention')
+    const readHistory = vi.fn<NonNullable<SlackContextReadSources['readHistory']>>(async () =>
+      [mention, ...oldestFirst].reverse()
+    )
+
+    const body = await readOk(
+      input({ kind: 'channel', inboundThreadTs: null, messageTs: mention.ts }),
+      {
+        readHistory,
+        contextSenders: classifier().contextSenders,
+        userAccounts: adapter.readUserAccounts.bind(adapter),
+      }
+    )
+
+    const newestFirst = [senders[0]!, ...senders.slice(1).reverse()]
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    expect(userAccounts.mock.calls[0]![0]).toEqual(newestFirst)
+    expect(readClient.users.info.mock.calls.map(([args]) => args.user)).toEqual(
+      newestFirst.slice(0, LOOKUP_CAP)
+    )
+    const omitted = newestFirst.slice(LOOKUP_CAP)
+    expect(omitted).toEqual([senders[5], senders[4], senders[3], senders[2], senders[1]])
+    // Witness: the kept rows, every one an unlinked full member among the 50.
+    expect(body.messages).toHaveLength(LOOKUP_CAP + 1)
+    expect(new Set(body.messages.map(message => message.author))).toEqual(
+      new Set(['workspace_member'])
+    )
+    expect(new Set(body.messages.map(message => message.authorId))).toEqual(
+      new Set(newestFirst.slice(0, LOOKUP_CAP))
+    )
+    expect(body.omittedOutside).toBe(5)
+    for (const id of omitted) expect(JSON.stringify(body)).not.toContain(`${id} says`)
+  })
+
+  it('T-UI1-3b: a thread read ranks a sender seen only in the root last, past the cap', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const rootSender = 'U0ROOTONLY1'
+    const replySenders = crowdIds(51)
+    serveUsers(readClient.users.info, fullMemberBodies([rootSender, ...replySenders]))
+    const userAccounts = vi.spyOn(adapter, 'readUserAccounts')
+    const thread = [
+      { ts: ROOT_TS, user: rootSender, text: 'root says' },
+      ...replySenders.map((id, index) => msg(index + 1, id, `${id} says`)),
+    ]
+
+    const body = await readOk(input(), {
+      readThread: threadPages([thread]),
+      contextSenders: classifier().contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    })
+
+    const newestFirst = [...[...replySenders].reverse(), rootSender]
+    expect(userAccounts.mock.calls[0]![0]).toEqual(newestFirst)
+    expect(readClient.users.info).toHaveBeenCalledTimes(LOOKUP_CAP)
+    // Witness: the 50 newest repliers are kept; the oldest replier and the
+    // root-only sender are past the cap and counted.
+    expect(body.messages.map(message => message.authorId)).toEqual(replySenders.slice(1))
+    expect(body.messages.some(message => message.root)).toBe(false)
+    expect(body.omittedOutside).toBe(2)
+  })
+})
+
 describe('slackContextRead allowlisted bots need a bot post (X-L1 a)', () => {
   it('T-L1a-1: an allowlisted id is external_bot on a post with bot_id and counted on one without', () => {
     const window = {
