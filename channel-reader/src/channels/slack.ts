@@ -4,7 +4,13 @@
 import { WebClient } from '@slack/web-api'
 import { config } from '../config'
 import { logCaughtError } from '../safeLog'
-import { type SlackContextRawMessage, SlackContextReadError } from '../slackContextRead'
+import {
+  SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
+  SLACK_CONTEXT_REPLIES_PAGE_LIMIT,
+  SLACK_CONTEXT_THREAD_MAX_PAGES,
+  type SlackContextRawMessage,
+  SlackContextReadError,
+} from '../slackContextRead'
 import {
   AdapterCredentials,
   Attachment,
@@ -45,9 +51,6 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   retryConfig: { retries: 0 },
   rejectRateLimitedCalls: true,
 }
-
-/** Page size of the context read calls (`conversations.history` / `replies`). */
-export const SLACK_CONTEXT_PAGE_LIMIT = 200
 
 const SLACK_STATUS_TIMEOUT_MS = 5_000
 /**
@@ -426,7 +429,7 @@ export class SlackAdapter implements ChannelAdapter {
       const client = this.currentReadClient()
       const response = await client.conversations.history({
         channel: channelId,
-        limit: SLACK_CONTEXT_PAGE_LIMIT,
+        limit: SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
         ...(cursor ? { cursor } : {}),
       })
       this.assertReadClientCurrent(client)
@@ -438,9 +441,11 @@ export class SlackAdapter implements ChannelAdapter {
 
   /**
    * Read `conversations.replies` of the thread `threadTs` to its end, following
-   * `response_metadata.next_cursor` until Slack returns none, and hand every
-   * page to `onPage`, which keeps the rolling window. A failed page fails the
-   * whole read.
+   * `response_metadata.next_cursor` until Slack returns none, at most
+   * `SLACK_CONTEXT_THREAD_MAX_PAGES` pages of `SLACK_CONTEXT_REPLIES_PAGE_LIMIT`,
+   * and hand every page to `onPage`, which keeps the rolling window. A thread
+   * that still has a cursor after the last page fails as `thread_too_long`
+   * before the next page is requested. A failed page fails the whole read.
    */
   async readThread(
     channelId: string,
@@ -448,15 +453,20 @@ export class SlackAdapter implements ChannelAdapter {
     onPage: (messages: readonly SlackContextRawMessage[]) => void
   ): Promise<void> {
     let cursor: string | undefined
+    let pages = 0
     do {
+      if (pages === SLACK_CONTEXT_THREAD_MAX_PAGES) {
+        throw new SlackContextReadError('thread_too_long', 'thread_page_cap')
+      }
       const client = this.currentReadClient()
       const response = await client.conversations.replies({
         channel: channelId,
         ts: threadTs,
-        limit: SLACK_CONTEXT_PAGE_LIMIT,
+        limit: SLACK_CONTEXT_REPLIES_PAGE_LIMIT,
         ...(cursor ? { cursor } : {}),
       })
       this.assertReadClientCurrent(client)
+      pages += 1
       onPage(slackContextPageMessages(response))
       cursor = response.response_metadata?.next_cursor || undefined
     } while (cursor)

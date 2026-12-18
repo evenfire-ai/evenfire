@@ -527,8 +527,10 @@ export interface ChannelAdapter {
   ): Promise<ChannelAttachmentDownloadResult>
 
   /**
-   * Slack only: page `conversations.replies` of one thread to its end for a
-   * context read, handing every page to `onPage`. Rejects when a page fails.
+   * Slack only: page `conversations.replies` of one thread to its end, at most
+   * `SLACK_CONTEXT_THREAD_MAX_PAGES` pages, for a context read, handing every
+   * page to `onPage`. Rejects when a page fails or the thread is longer
+   * (`thread_too_long`).
    */
   readThread?(
     channelId: string,

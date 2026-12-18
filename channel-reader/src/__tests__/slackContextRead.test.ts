@@ -4,8 +4,10 @@
  * rows run through a real SlackAdapter whose WebClient is a stub.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { SLACK_CONTEXT_PAGE_LIMIT, SlackAdapter } from '../channels/slack'
+import { SlackAdapter } from '../channels/slack'
 import {
+  MAX_SLACK_CONTEXT_MAX_MESSAGES,
+  SLACK_CONTEXT_MAX_SENDER_IDS,
   SLACK_CONTEXT_MAX_TEXT_CHARS,
   type SlackChannelContextV1,
   type SlackContextRawMessage,
@@ -137,14 +139,14 @@ async function connectedAdapter() {
   return { adapter, readClient: slackState.instances[3]! }
 }
 
-/** `messages` newest first, served by a history stub in pages of 200 with cursors. */
+/** `messages` newest first, served by a history stub in pages of the call's `limit`, with cursors. */
 function serveHistory(
   history: ReturnType<typeof vi.fn>,
   messagesNewestFirst: SlackContextRawMessage[]
 ): void {
-  history.mockImplementation(async (args: { cursor?: string }) => {
+  history.mockImplementation(async (args: { cursor?: string; limit: number }) => {
     const start = args.cursor ? Number(args.cursor) : 0
-    const end = start + SLACK_CONTEXT_PAGE_LIMIT
+    const end = start + args.limit
     return {
       ok: true,
       messages: messagesNewestFirst.slice(start, end),
@@ -277,6 +279,28 @@ describe('slackContextRead', () => {
     expect(twoPages.omittedEarlier).toBe(1)
   })
 
+  it('a channel window keeps one message per ts when history pages repeat one (Z-L3)', () => {
+    const trigger = ts(9_999)
+    const window = slackChannelWindow(
+      [msg(3, MEMBER_IDS[0]), msg(2, MEMBER_IDS[1]), msg(2, MEMBER_IDS[1]), msg(1, MEMBER_IDS[2])],
+      trigger,
+      3
+    )
+    expect(window.messages.map(message => message.ts)).toEqual([ts(1), ts(2), ts(3)])
+    expect(window.omittedEarlier).toBe(0)
+  })
+
+  it('a reply that rolled off the window does not re-enter it when a later page repeats it (Z-L4)', () => {
+    const window = new SlackThreadWindow(ROOT_TS, ts(9_999), 2)
+    const [r1, r2, r3, r4] = [1, 2, 3, 4].map(index => msg(index, MEMBER_IDS[0]))
+    window.addPage([r1!, r2!, r3!, r4!])
+    window.addPage([r1!, r2!])
+
+    const result = window.result()
+    expect(result.messages.map(message => message.ts)).toEqual([ts(3), ts(4)])
+    expect(result.omittedEarlier).toBe(2)
+  })
+
   it('window at read time (R73): (a) messages after the trigger are read; (b) an old edited mention reads the newest N only', () => {
     const trigger = ts(10)
     // (a) thread: two replies posted after the trigger and before the read.
@@ -304,7 +328,7 @@ describe('slackContextRead', () => {
     expect(old.omittedEarlier).toBe(0)
   })
 
-  it('channel of non-members (R11): 6 history calls at N = 1000, omittedOutside 1000, empty selection', async () => {
+  it('channel of non-members (R11): 2 history calls at N = 1000, omittedOutside 1000, empty selection', async () => {
     const { adapter, readClient } = await connectedAdapter()
     const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
     // 1,200 posts from non-members, newest first, then the mention on top.
@@ -322,10 +346,10 @@ describe('slackContextRead', () => {
       }
     )
 
-    expect(readClient.conversations.history).toHaveBeenCalledTimes(6)
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
     expect(readClient.conversations.history.mock.calls[0]![0]).toEqual({
       channel: CHANNEL_ID,
-      limit: 200,
+      limit: 999,
     })
     expect(readClient.conversations.replies).not.toHaveBeenCalled()
     expect(requests).toHaveLength(1)
@@ -337,6 +361,32 @@ describe('slackContextRead', () => {
       omittedOutside: 1000,
       omittedEarlier: 0,
     })
+  })
+
+  it('a channel read at N = 1000 makes 2 history calls of 999 and keeps the newest 1000 (Z-M6)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
+    const posts = Array.from({ length: 3000 }, (_, index) =>
+      msg(4000 - index, MEMBER_IDS[index % 3])
+    )
+    serveHistory(readClient.conversations.history, [mention, ...posts])
+
+    const body = await readOk(
+      input({ kind: 'channel', inboundThreadTs: null, messageTs: mention.ts, maxMessages: 1000 }),
+      {
+        readHistory: adapter.readHistory.bind(adapter),
+        contextSenders: classifier().contextSenders,
+      }
+    )
+
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
+    expect(readClient.conversations.history.mock.calls.map(([args]) => args)).toEqual([
+      { channel: CHANNEL_ID, limit: 999 },
+      { channel: CHANNEL_ID, limit: 999, cursor: '999' },
+    ])
+    expect(body.messages).toHaveLength(1000)
+    expect(body.messages[0]!.ts).toBe(ts(3001))
+    expect(body.messages.at(-1)!.ts).toBe(ts(4000))
   })
 
   it('character stop (R12): paging is unchanged and the newest included messages are kept up to 256,000', async () => {
@@ -355,8 +405,8 @@ describe('slackContextRead', () => {
       }
     )
 
-    // The same 6 calls as R11: the stop runs after paging and classification.
-    expect(readClient.conversations.history).toHaveBeenCalledTimes(6)
+    // The same 2 calls as R11: the stop runs after paging and classification.
+    expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
     const kept = Math.floor(SLACK_CONTEXT_MAX_TEXT_CHARS / 300)
     expect(body.messages).toHaveLength(kept)
     expect(body.omittedEarlier).toBe(1000 - kept)
@@ -393,8 +443,8 @@ describe('slackContextRead', () => {
     expect(units).toBe(240_000)
     expect(bytes).toBe(720_000)
     // X7's local bounds (its validator is the integrator's half): at most
-    // 10,001 messages and 1,100,000 UTF-8 bytes of text.
-    expect(body.messages.length).toBeLessThanOrEqual(10_001)
+    // 1,001 messages and 1,100,000 UTF-8 bytes of text.
+    expect(body.messages.length).toBeLessThanOrEqual(1_001)
     expect(bytes).toBeLessThanOrEqual(1_100_000)
 
     // A message that brings the kept text to exactly 256,000 is kept; the next
@@ -423,6 +473,54 @@ describe('slackContextRead', () => {
     expect(exactBytes).toBe(SLACK_CONTEXT_MAX_TEXT_CHARS * 3)
     expect(exactBytes).toBeLessThanOrEqual(1_100_000)
   })
+
+  // Oldest first: m1 (10,000), x (excluded), m2, m3, m4 (100,000 each). Newest
+  // first, m4 and m3 fit, m2 does not; m1 would fit after the stop but must not
+  // be kept: the kept window is contiguous. x sits between the stop and m1, so
+  // an excluded message neither resets the stop nor counts as omittedEarlier.
+  const stopWindow = () => ({
+    m1: msg(1, MEMBER_IDS[1], 's'.repeat(10_000)),
+    x: msg(2, NON_MEMBER_ID, 'n'),
+    m2: msg(3, MEMBER_IDS[1], 'L'.repeat(100_000)),
+    m3: msg(4, MEMBER_IDS[1], 'L'.repeat(100_000)),
+    m4: msg(5, MEMBER_IDS[1], 'L'.repeat(100_000)),
+  })
+
+  it.each([
+    {
+      scope: 'thread' as const,
+      readInput: () => input(),
+      sources: (): SlackContextReadSources => {
+        const { m1, x, m2, m3, m4 } = stopWindow()
+        return {
+          readThread: threadPages([
+            [{ ts: ROOT_TS, user: MEMBER_IDS[0], text: 'r' }, m1, x, m2, m3, m4],
+          ]),
+        }
+      },
+      keptTs: [ROOT_TS, ts(4), ts(5)],
+    },
+    {
+      scope: 'channel' as const,
+      readInput: () => input({ kind: 'channel', inboundThreadTs: null }),
+      sources: (): SlackContextReadSources => {
+        const { m1, x, m2, m3, m4 } = stopWindow()
+        return { readHistory: async () => [m4, m3, m2, x, m1] }
+      },
+      keptTs: [ts(4), ts(5)],
+    },
+  ])(
+    'character stop is contiguous ($scope, B-03): once a message does not fit, no older one is kept',
+    async ({ readInput, sources, keptTs }) => {
+      const { requests, contextSenders } = classifier()
+      const body = await readOk(readInput(), { ...sources(), contextSenders })
+
+      expect(requests).toHaveLength(1)
+      expect(body.messages.map(message => message.ts)).toEqual(keptTs)
+      expect(body.omittedEarlier).toBe(2)
+      expect(body.omittedOutside).toBe(1)
+    }
+  )
 
   it('classification (R20-R23): included texts kept, excluded texts dropped, a bad answer refuses the read', async () => {
     const thread = [
@@ -579,6 +677,82 @@ describe('slackContextRead', () => {
     )
   })
 
+  /**
+   * A replies stub that serves `pages` pages of 1000 replies, each but the
+   * last with a cursor (`pages` Infinity: always a cursor). It throws on call
+   * 12, so a read with no page cap ends instead of looping.
+   */
+  function serveLongThread(replies: ReturnType<typeof vi.fn>, pages: number): void {
+    let calls = 0
+    replies.mockImplementation(async () => {
+      calls += 1
+      if (calls === 12) throw new Error('replies stub: call 12 means the page cap did not hold')
+      const first = (calls - 1) * 1000 + 1
+      const messages = Array.from({ length: 1000 }, (_, index) =>
+        msg(first + index, MEMBER_IDS[(first + index) % 3])
+      )
+      return {
+        ok: true,
+        messages:
+          calls === 1
+            ? [{ ts: ROOT_TS, user: MEMBER_IDS[0], text: 'root' }, ...messages]
+            : messages,
+        ...(calls < pages ? { response_metadata: { next_cursor: `page-${calls + 1}` } } : {}),
+      }
+    })
+  }
+
+  it('a thread longer than 10 pages of 1000 fails as thread_too_long after 10 calls (Z-M5)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveLongThread(readClient.conversations.replies, Infinity)
+    const { contextSenders } = classifier()
+
+    const result = await readSlackContext(input({ messageTs: ts(20_000) }), {
+      readThread: adapter.readThread.bind(adapter),
+      contextSenders,
+    })
+
+    expect(result).toMatchObject({ ok: false, reason: 'thread_too_long' })
+    // Witness and cost bound: exactly 10 pages were requested, each of 1000.
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(10)
+    for (const [args] of readClient.conversations.replies.mock.calls) {
+      expect(args).toMatchObject({ channel: CHANNEL_ID, ts: ROOT_TS, limit: 1000 })
+    }
+    expect(contextSenders).not.toHaveBeenCalled()
+  })
+
+  it('a thread of exactly 10 pages is read: 10 calls and the newest N replies (Z-M5)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveLongThread(readClient.conversations.replies, 10)
+    const { contextSenders } = classifier()
+
+    const body = await readOk(input({ messageTs: ts(20_000) }), {
+      readThread: adapter.readThread.bind(adapter),
+      contextSenders,
+    })
+
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(10)
+    for (const [args] of readClient.conversations.replies.mock.calls) {
+      expect(args).toMatchObject({ limit: 1000 })
+    }
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    const replies = body.messages.filter(message => !message.root)
+    expect(body.messages[0]).toMatchObject({ ts: ROOT_TS, root: true })
+    expect(replies).toHaveLength(1000)
+    expect(replies[0]!.ts).toBe(ts(9_001))
+    expect(replies.at(-1)!.ts).toBe(ts(10_000))
+    expect(body.omittedEarlier).toBe(9_000)
+  })
+
+  it('thread_too_long has its own reply text; the other reasons keep theirs (Z-M5)', () => {
+    expect(slackContextFailureReplyText('thread_too_long')).toBe(
+      'This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel.'
+    )
+    expect(slackContextFailureReplyText('rate_limited')).toBe(
+      'I could not read this conversation (rate_limited). Mention me again.'
+    )
+  })
+
   it('a page that fails after an earlier page succeeded fails the whole read (R16)', async () => {
     const { adapter, readClient } = await connectedAdapter()
     readClient.conversations.replies
@@ -603,12 +777,40 @@ describe('slackContextRead', () => {
     expect(contextSenders).not.toHaveBeenCalled()
   })
 
-  it('over 1000 distinct senders makes no classification call (R19)', async () => {
-    const replies = Array.from({ length: 1000 }, (_, index) =>
+  // N at its highest and the sender bound, as numbers; the first test below
+  // pins the exported constants to them.
+  const HIGHEST_N = 1000
+  const SENDER_BOUND = HIGHEST_N + 1
+
+  it('the sender bound is N at its highest plus the thread root (B-02)', () => {
+    expect(MAX_SLACK_CONTEXT_MAX_MESSAGES).toBe(HIGHEST_N)
+    expect(SLACK_CONTEXT_MAX_SENDER_IDS).toBe(MAX_SLACK_CONTEXT_MAX_MESSAGES + 1)
+  })
+
+  it('a thread read at the highest N with a root and N replies from N + 1 distinct senders is classified in one call (R19, B-02)', async () => {
+    const replies = Array.from({ length: HIGHEST_N }, (_, index) =>
       msg(index + 1, `U0S${String(index).padStart(6, '0')}`)
     )
-    const { contextSenders } = classifier()
-    const result = await readSlackContext(input(), {
+    const { requests, contextSenders } = classifier()
+    const result = await readSlackContext(input({ maxMessages: HIGHEST_N }), {
+      readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
+      contextSenders,
+    })
+    expect(result).toMatchObject({ ok: true })
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(requests[0]!.senderIds).toHaveLength(SENDER_BOUND)
+    expect(requests[0]!.senderIds).toContain('U0ROOTONLY1')
+  })
+
+  it('over the sender bound makes no classification call (R19 guard)', async () => {
+    // This maxMessages is above what config accepts: only a direct caller can
+    // pass it. It keeps the guard pinned.
+    const maxMessages = SENDER_BOUND
+    const replies = Array.from({ length: maxMessages }, (_, index) =>
+      msg(index + 1, `U0S${String(index).padStart(6, '0')}`)
+    )
+    const { requests, contextSenders } = classifier()
+    const result = await readSlackContext(input({ maxMessages }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
       contextSenders,
     })
@@ -618,12 +820,14 @@ describe('slackContextRead', () => {
       detail: 'distinct_senders_over_bound',
     })
     expect(contextSenders).not.toHaveBeenCalled()
-    // Witness: the same thread with one sender fewer is classified.
-    const fewer = await readSlackContext(input(), {
+    // Witness: the same thread with one reply fewer is classified, with the
+    // bound's number of ids.
+    const fewer = await readSlackContext(input({ maxMessages }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies.slice(1)]]),
       contextSenders,
     })
     expect(fewer.ok).toBe(true)
     expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(requests[0]!.senderIds).toHaveLength(SENDER_BOUND)
   })
 })

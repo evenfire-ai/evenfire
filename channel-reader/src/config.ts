@@ -2,6 +2,7 @@
  * Configuration settings loaded from environment variables.
  */
 import { logCaughtError } from './safeLog'
+import { MAX_SLACK_CONTEXT_MAX_MESSAGES } from './slackContextRead'
 import { CommunicationChannelSpec } from './types'
 
 export interface Config {
@@ -65,7 +66,7 @@ export interface Config {
 
   /**
    * N, the number of newest messages one Slack context read keeps, every sender
-   * counted (CLERUM_SLACK_CONTEXT_MAX_MESSAGES; default 1000, at most 10,000).
+   * counted (CLERUM_SLACK_CONTEXT_MAX_MESSAGES; default and maximum 1000).
    */
   slackContextMaxMessages: number
 }
@@ -146,8 +147,6 @@ function getPositiveIntWithDefault(key: string, defaultValue: number, maxValue: 
 
 /** Default N of a Slack context read (D2). */
 export const DEFAULT_SLACK_CONTEXT_MAX_MESSAGES = 1000
-/** Highest N: the Host accepts at most this many messages plus the thread root. */
-export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 10_000
 
 const perConversationQueueMaxDepth = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_DEPTH')
 const conversationQueueMaxTotal = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_TOTAL')
