@@ -984,7 +984,6 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     ),
     { numRuns: 60 }
   )
-  console.log('model counters', JSON.stringify(counts))
   // Witness: every command kind, every request kind and every ending ran, both
   // the success path and a message row were checked at rest, and each class of
   // the C6 model section was reached.
