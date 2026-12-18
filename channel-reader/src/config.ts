@@ -62,6 +62,12 @@ export interface Config {
   // provider signature verification. Empty token disables the listener.
   channelReaderHandoffPort: number
   channelReaderHandoffToken: string
+
+  /**
+   * N, the number of newest messages one Slack context read keeps, every sender
+   * counted (CLERUM_SLACK_CONTEXT_MAX_MESSAGES; default 1000, at most 10,000).
+   */
+  slackContextMaxMessages: number
 }
 
 function getEnv(key: string, defaultValue?: string): string | undefined {
@@ -113,6 +119,35 @@ function getRequiredPositiveInt(key: string): number {
   }
   return parsed
 }
+
+/**
+ * Read an optional positive integer: unset gives `defaultValue`. A set value is
+ * held to the rule of getRequiredPositiveInt (the empty string included) and
+ * must not exceed `maxValue`; anything else throws at module load naming the
+ * key. Unlike getEnvInt, an invalid value never turns into the default.
+ */
+function getPositiveIntWithDefault(key: string, defaultValue: number, maxValue: number): number {
+  const value = process.env[key]
+  if (value === undefined) return defaultValue
+  if (!/^[1-9][0-9]*$/.test(value)) {
+    throw new Error(
+      `[Config] ${key} must be a positive integer when set (got ${JSON.stringify(value)})`
+    )
+  }
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`[Config] ${key} must be a safe integer (got ${JSON.stringify(value)})`)
+  }
+  if (parsed > maxValue) {
+    throw new Error(`[Config] ${key} must be at most ${maxValue} (got ${JSON.stringify(value)})`)
+  }
+  return parsed
+}
+
+/** Default N of a Slack context read (D2). */
+export const DEFAULT_SLACK_CONTEXT_MAX_MESSAGES = 1000
+/** Highest N: the Host accepts at most this many messages plus the thread root. */
+export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 10_000
 
 const perConversationQueueMaxDepth = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_DEPTH')
 const conversationQueueMaxTotal = getRequiredPositiveInt('CLERUM_CONVERSATION_QUEUE_MAX_TOTAL')
@@ -237,4 +272,9 @@ export const config: Config = {
   conversationQueueMaxTotal,
   channelReaderHandoffPort: getEnvInt('CLERUM_CHANNEL_READER_HANDOFF_PORT', 8099),
   channelReaderHandoffToken: getEnv('CLERUM_CHANNEL_READER_HANDOFF_TOKEN', '')!,
+  slackContextMaxMessages: getPositiveIntWithDefault(
+    'CLERUM_SLACK_CONTEXT_MAX_MESSAGES',
+    DEFAULT_SLACK_CONTEXT_MAX_MESSAGES,
+    MAX_SLACK_CONTEXT_MAX_MESSAGES
+  ),
 }
