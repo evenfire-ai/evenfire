@@ -80,6 +80,44 @@ export type ChannelAttachmentReceiptV1 =
       }
     }
 
+/** Who wrote one message of a Slack context read, as channel-reader classified it. */
+export type ChannelContextAuthor =
+  | 'member'
+  | 'this_bot'
+  | 'evenfire_bot'
+  | 'evenfire_notice'
+  | 'external_bot'
+
+export interface ChannelContextMessage {
+  ts: string
+  author: ChannelContextAuthor
+  authorId: string
+  text: string
+  /**
+   * The notice kind channel-reader read from an Evenfire notice marker; it
+   * sends it only with `author: 'evenfire_notice'`. The Host checks its type
+   * only and renders it on notice lines.
+   */
+  noticeKind?: string
+  /** The thread root, kept only when its sender is included. */
+  root?: true
+}
+
+/**
+ * The Slack conversation a mention was sent in, read by channel-reader before
+ * the hand-off. Only included senders' text is present; excluded senders are
+ * counted in `omittedOutside`. The Host renders it as model-only input.
+ */
+export interface ChannelContext {
+  kind: 'slack.context.v1'
+  scope: 'thread' | 'channel'
+  messages: ChannelContextMessage[]
+  /** Messages of excluded senders: counted, text dropped. */
+  omittedOutside: number
+  /** Included messages left out at the character stop or the read bound. */
+  omittedEarlier: number
+}
+
 export interface IncomingMessage {
   content: string
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
@@ -107,6 +145,14 @@ export interface IncomingMessage {
    * same turn. Rejected/stripped on `channelType === 'rpc'`.
    */
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
+  /**
+   * The Slack conversation of a mention, read by channel-reader. Accepted only
+   * from the `channel-reader` caller on a Slack message with `providerIdentity`
+   * (`validateChannelContext`); refused on every other caller and channel. It
+   * reaches the model only through the loop's model-only projection; the
+   * durable approval row does not keep it (`sourceMessageForResume`).
+   */
+  channelContext?: ChannelContext
   /**
    * Server-owned: live verified linked user ID resolved on external channel
    * admission BEFORE `MessageQueue.admit`. Client input is always discarded.

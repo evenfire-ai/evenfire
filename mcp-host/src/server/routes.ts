@@ -25,6 +25,7 @@ import {
 } from '../runtime/actionAuthority'
 import { serializeSessionKey } from '../session/types'
 import { parseChannelAttachmentMetaHeader } from './channelAttachmentIngest'
+import { validateChannelContext } from './channelContextValidation'
 import { getRuntimeCallerContext, runtimeActionTargetMatches } from './edgeRuntimeAuth'
 import { badRequest, json } from './httpUtils'
 import type {
@@ -536,6 +537,10 @@ export async function handleMessageRoute(
         )
         return
       }
+      if (message.channelContext !== undefined) {
+        badRequest(res, 'channelContext is not allowed on rpc channel')
+        return
+      }
       const caller = getRuntimeCallerContext(req)
       if (caller?.caller === 'rpc-proxy' && caller.userId) {
         const metadata =
@@ -668,6 +673,24 @@ export async function handleMessageRoute(
           )
         ) {
           badRequest(res, 'Invalid attachmentIngestErrors payload')
+          return
+        }
+      }
+      if (message.channelContext !== undefined) {
+        if (
+          caller.caller !== 'channel-reader' ||
+          message.channelType !== 'slack' ||
+          !message.providerIdentity
+        ) {
+          badRequest(
+            res,
+            'channelContext is accepted only from channel-reader on a Slack message with providerIdentity'
+          )
+          return
+        }
+        const channelContext = validateChannelContext(message.channelContext)
+        if (!channelContext.ok) {
+          badRequest(res, channelContext.reason)
           return
         }
       }
