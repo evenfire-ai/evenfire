@@ -122,6 +122,12 @@ export type HarnessChannelType =
   | 'cli'
   | typeof HARNESS_UNKNOWN_CHANNEL_TYPE
 
+/** A card a turn opened: the task it belongs to and its request id. */
+export interface HarnessCard {
+  taskId: string
+  requestId: string
+}
+
 /** An extra chat in multi-chat mode: its own sender and channel. */
 export interface HarnessChatSpec {
   sender: string
@@ -658,9 +664,10 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
   let messageSeq = 0
   const progressEvents: Array<{ type: string; data?: Record<string, unknown> }> = []
   let currentTaskId: string | undefined
-  const cardWaiters: Array<() => void> = []
-  /** `suspended` events no `waitForCard` call has taken yet, in order. */
-  let unclaimedCards = 0
+  const cardWaiters: Array<{ taskId: string; resolve: (card: HarnessCard) => void }> = []
+  const cardKeys = new Set<string>()
+  /** Cards no `waitForCard` call has taken yet, in arrival order. */
+  const unclaimedCards: HarnessCard[] = []
 
   async function liveConversation(chatName?: string): Promise<Conversation> {
     const chat = chatOf(chatName)
@@ -782,10 +789,17 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
     ensureReporter(taskId, lifecycle, new BasicSafety()).subscribe(event => {
       progressEvents.push(event as unknown as { type: string; data?: Record<string, unknown> })
       if (event.type === 'suspended') {
-        // Hand the card to the oldest waiter, else keep it for the next call.
-        const wake = cardWaiters.shift()
-        if (wake) wake()
-        else unclaimedCards += 1
+        const data = (event as unknown as { data: { taskId: string; requestId: string } }).data
+        // A re-emit of a card (the broker re-sends the front card when its
+        // waiting count changes) carries the same key and is not a new card.
+        const key = `${data.taskId}\u0000${data.requestId}`
+        if (!cardKeys.has(key)) {
+          cardKeys.add(key)
+          const card = { taskId: data.taskId, requestId: data.requestId }
+          const at = cardWaiters.findIndex(w => w.taskId === card.taskId)
+          if (at >= 0) cardWaiters.splice(at, 1)[0]!.resolve(card)
+          else unclaimedCards.push(card)
+        }
       }
     })
     let settled: Promise<void>
@@ -814,15 +828,16 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
   }
 
   /**
-   * Resolves with the oldest `suspended` event no earlier call took, whether it
-   * happened before or after this call; with none waiting, on the next one.
+   * Resolves with the oldest card of a task (default: the current turn's) that
+   * no earlier call took, whether it became visible before or after this call.
+   * Cards are keyed by task and request id, so a re-emit is not a new card, and
+   * a task's waiter never receives another task's card.
    */
-  function waitForCard(): Promise<void> {
-    if (unclaimedCards > 0) {
-      unclaimedCards -= 1
-      return Promise.resolve()
-    }
-    return new Promise(resolve => cardWaiters.push(resolve))
+  function waitForCard(taskId = currentTaskId): Promise<HarnessCard> {
+    if (taskId === undefined) throw new Error('waitForCard before any turn started')
+    const at = unclaimedCards.findIndex(card => card.taskId === taskId)
+    if (at >= 0) return Promise.resolve(unclaimedCards.splice(at, 1)[0]!)
+    return new Promise(resolve => cardWaiters.push({ taskId, resolve }))
   }
 
   /**

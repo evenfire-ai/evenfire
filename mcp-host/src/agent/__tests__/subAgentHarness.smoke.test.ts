@@ -4,7 +4,9 @@
  * makes a manual connector call, which opens the parent's own approval card.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BasicSafety } from '../../core/safety'
 import type { ToolCall } from '../../core/types'
+import { ensureReporter } from '../../progress/sseProgressReporter'
 import {
   HARNESS_SENDER,
   HARNESS_UNKNOWN_CHANNEL_TYPE,
@@ -52,10 +54,12 @@ describe('sub-agent harness: turns that wait on a card', () => {
       ...cardOptions,
       script: { parent: [[connectorCall('c1')], 'parent after'], helpers: {} },
     })
-    const card = harness.waitForCard()
     const started = await harness.startTurn()
     expect(started.taskId).toBe(harness.currentTaskId)
-    await card
+    // The turn has not reached its card yet, so this waits for it.
+    expect(harness.agent.getPendingApprovals()).toEqual([])
+    const card = await harness.waitForCard()
+    expect(card.taskId).toBe(started.taskId)
     await started.settled
     expect(harness.agent.getPendingApprovals()).toHaveLength(1)
     expect(harness.toolSpy('jira__create').count).toBe(0)
@@ -77,6 +81,43 @@ describe('sub-agent harness: turns that wait on a card', () => {
       new Promise<string>(resolve => setTimeout(() => resolve('none'), 50)),
     ])
     expect(await second).toBe('none')
+  })
+
+  it('waitForCard does not hand out a re-emitted card twice', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      script: { parent: [[connectorCall('c1')], 'parent after'], helpers: {} },
+    })
+    const started = await harness.startTurn()
+    const first = await harness.waitForCard()
+    await started.settled
+    const reporter = ensureReporter(started.taskId, harness.lifecycle, new BasicSafety())
+    // The broker re-sends its front card with a new display name.
+    reporter.emitSuspended('Helper a: re-sent (1 more waiting)', first.requestId)
+    reporter.emitSuspended('Helper b: new card', 'request-new')
+    const second = await harness.waitForCard()
+    expect(second.requestId).toBe('request-new')
+  })
+
+  it('waitForCard never hands one turn another turn card', async () => {
+    harness = createSubAgentHarness({
+      ...cardOptions,
+      maxConcurrent: 2,
+      chats: { other: { sender: 'harness-other-user' } },
+      script: {
+        parent: [[connectorCall('c1')], [connectorCall('c2')], 'parent after', 'parent after'],
+        helpers: {},
+      },
+    })
+    // The first turn's card is left open and never waited on.
+    const first = await harness.startTurn()
+    await first.settled
+    const second = await harness.startTurn('another chat', { chat: 'other' })
+    const card = await harness.waitForCard()
+    expect(card.taskId).toBe(second.taskId)
+    expect(card.taskId).not.toBe(first.taskId)
+    // The first turn's card is still there for its own task.
+    expect((await harness.waitForCard(first.taskId)).taskId).toBe(first.taskId)
   })
 
   it('decide approves the parent card through the route path and the call runs once', async () => {
