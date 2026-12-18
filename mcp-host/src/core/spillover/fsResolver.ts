@@ -45,10 +45,11 @@ export class FsSpilloverResolver implements SpilloverResolver {
    * downstream `resolve()` carries `ctx` in its payload. The contexts form
    * one stack for every caller of this resolver, and calls can overlap: the
    * helpers of a spawn resolve their approved calls concurrently through
-   * their executor's resolver. When two calls overlap, the first to finish
-   * pops the other's context, and an error reads whichever context is on
-   * top, so an `ApprovalExpiredError` can carry another call's `task_id`,
-   * `request_id` and `tool_name`. Only those labels can be wrong: which ref
+   * their executor's resolver. When two calls overlap, a call that finishes
+   * pops whichever context is on top, which can be the other call's, and an
+   * error reads whichever context is on top when it is thrown, so an
+   * `ApprovalExpiredError` can carry another call's `task_id`, `request_id`
+   * and `tool_name`. Only those labels can be wrong: which ref
    * resolves, and whether it throws, never depends on the context.
    * `runHelper` does not read the payload, and the parent's resume reads
    * only `user_message`.
