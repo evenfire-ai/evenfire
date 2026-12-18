@@ -1,5 +1,6 @@
 import React from 'react'
 import { flushSync } from 'react-dom'
+import { HostWakeProvider } from '@contexts/HostWakeContext'
 import { ShellOverlayProvider } from '@contexts/ShellOverlayContext'
 import { TabReferenceSuggestionContext } from '@contexts/TabReferenceSuggestionContext'
 import type { TabReferenceSuggestionValue } from '@contexts/TabReferenceSuggestionContext.types'
@@ -14,6 +15,7 @@ import {
   NotificationsContext,
   WorkspaceActionsProvider,
 } from '@contexts/index'
+import { hashKey } from '@tanstack/react-query'
 import { AppHeader } from '@components/AppHeader'
 import { BootSplash } from '@components/BootSplash'
 import { ChatDrawer } from '@components/ChatDrawer'
@@ -24,6 +26,7 @@ import { CommandPalette } from '@components/CommandPalette'
 import { Button, StatusBanner, ToastStack } from '@components/Common'
 import { CompactNavigationToggle } from '@components/CompactNavigationToggle'
 import { ConfirmDialog } from '@components/ConfirmDialog'
+import { EditorLoadingSkeleton } from '@components/EditorLoadingSkeleton'
 import { GfsActionHost } from '@components/GfsActionHost'
 import { useGfsActionOverlay } from '@components/GfsActionHost/overlay'
 import { GfsImagePreview } from '@components/GfsImagePreview'
@@ -67,9 +70,21 @@ import { useTabReferenceSuggestion } from '@hooks/useTabReferenceSuggestion'
 import { useWindowFocusBridge } from '@hooks/useWindowFocusBridge'
 import { createChatLinkActivation } from '@lib/chatLinkActivation'
 import type { ChatLocalMatch } from '@lib/chatLocalSearch'
-import { buildLoadedChatSemanticModels } from '@lib/chatMessageSemantics'
-import { releaseComposerDraftForWorkspaceTab } from '@lib/composerDraftStore'
+import { ChatSemanticFailureOwner } from '@lib/chatSemanticFailures'
+import {
+  hasComposerAttachmentOwnerContent,
+  hasComposerDraftForWorkspaceOwner,
+  isComposerDraftOwnerAttachmentLive,
+  releaseComposerDraftForWorkspaceTab,
+} from '@lib/composerDraftStore'
 import { findConversationEntry, openConversationTitle } from '@lib/conversationEntry'
+import { EditorCandidateController } from '@lib/editor/controller'
+import { isCurrentEditorTab as checkCurrentEditorTab } from '@lib/editor/currentEditorTab'
+import { editorDocumentOwner } from '@lib/editor/documentOwner'
+import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
+import { attachEditorTab } from '@lib/editor/navigationAttachment'
+import { EditorPresentationMount } from '@lib/editor/presentationMount'
+import type { EditorEntry } from '@lib/editor/registry.types'
 import type { Launch, LaunchId, LaunchOutcome } from '@lib/embedOwnership.types'
 import { createEmbedOwnershipMachine } from '@lib/embedOwnershipMachine'
 import type { EmbedRefreshErrorEvent } from '@lib/embedOwnershipMachine.types'
@@ -86,8 +101,10 @@ import type { GfsPreviewResource } from '@lib/gfsPreview'
 import { retireClosedGfsPreviewOwners } from '@lib/gfsPreviewRetryOwnership'
 import type { GfsResourceNavigationRequest } from '@lib/gfsResourceNavigationIntent'
 import { gfsSessionScope } from '@lib/gfsSessionAuthority'
+import { readGfsAccessState } from '@lib/gfsSessionAuthority'
 import { buildGfsWatchKeys, gfsWatchKey } from '@lib/gfsWatchKeys'
 import { purgeGfsSessionCache, refetchGfsAccess, refetchGfsRoots } from '@lib/gfsWatchReaction'
+import { presentationLifetimeFor } from '@lib/presentationLifetime'
 import { desktopQueryClient } from '@lib/queryClient'
 import {
   canProcessSandboxUiDeepLinks,
@@ -136,8 +153,10 @@ import {
 } from '@lib/workspaceTabs'
 import type { WorkspaceTab, WorkspaceTabsState } from '@lib/workspaceTabs.types'
 import { AgentsPage } from '@pages/AgentsPage'
+import { AllSessionsPage } from '@pages/AllSessionsPage'
 import { AuthPage } from '@pages/AuthPage'
 import { ChatPage } from '@pages/ChatPage'
+import { EditorWorkspacePage } from '@pages/EditorWorkspacePage'
 import { FilePreviewPage } from '@pages/FilePreviewPage'
 import { FilesPage } from '@pages/FilesPage'
 import { McpServersPage } from '@pages/McpServersPage'
@@ -162,6 +181,7 @@ import {
   isDesktopCommandEligible,
   platformFromNavigator,
 } from '../../src/desktopCommands'
+import { type EditorSaveInput, editorServiceBinding } from '../../src/gfs/editorAuthority'
 
 type PendingSandboxUiDeepLinkLaunch = {
   linkId: number
@@ -201,7 +221,10 @@ const SANDBOX_UI_DEEP_LINK_CLOSE_RETRY_MESSAGE =
 const ACTIVE_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab' }
 // Closing a tab launches the app tab its commit activated, never one that was
 // already active (a failed one must wait for an explicit gesture).
-const ACTIVATED_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab', onlyIfActivated: true }
+const ACTIVATED_TAB_LAUNCH: EmbedLaunchPlan = {
+  kind: 'activeTab',
+  onlyIfActivated: true,
+}
 
 function hasBlockingDesktopDialog(): boolean {
   return Boolean(
@@ -289,9 +312,82 @@ function DesktopUpdateRequiredDialog({
   )
 }
 
+function isSameWorkspaceTabForGesture(visible: WorkspaceTab, live: WorkspaceTab): boolean {
+  if (visible.id !== live.id || visible.kind !== live.kind) return false
+  if (visible.kind !== 'chat') return true
+  return (
+    visible.draftOwnerId === live.draftOwnerId &&
+    visible.chat?.chatId === live.chat?.chatId &&
+    (visible.chat?.chatId == null || visible.chat.agentRef === live.chat?.agentRef)
+  )
+}
+
 export function App() {
   const vm = useAppController()
   const queryClient = desktopQueryClient
+  const editorOwner = editorDocumentOwner(document)
+  const editorOwnerRevision = React.useSyncExternalStore(
+    editorOwner.subscribe,
+    editorOwner.getSnapshot,
+    editorOwner.getSnapshot
+  )
+  const editorAccessScope = gfsSessionScope({
+    isAuthenticated: vm.isAuthenticated,
+    me: vm.me,
+    runtimeConfigState: vm.runtimeConfigState,
+  })
+  const editorAccessGeneration = vm.sessionGeneration
+  const editorAccessKey = React.useMemo(
+    () =>
+      editorAccessScope && isGfsSessionGeneration(editorAccessGeneration)
+        ? desktopQueryKeys.gfsAccessState(editorAccessScope, editorAccessGeneration)
+        : null,
+    [editorAccessGeneration, editorAccessScope]
+  )
+  const subscribeEditorAccess = React.useCallback(
+    (listener: () => void) => {
+      if (!editorAccessKey) return () => {}
+      const keyHash = hashKey(editorAccessKey)
+      return queryClient.getQueryCache().subscribe(event => {
+        if (event.query.queryHash === keyHash) listener()
+      })
+    },
+    [editorAccessKey, queryClient]
+  )
+  const editorAccessSnapshot = React.useCallback(
+    () => readGfsAccessState(queryClient, editorAccessScope, editorAccessGeneration),
+    [editorAccessGeneration, editorAccessScope, queryClient]
+  )
+  const editorAccessState = React.useSyncExternalStore(
+    subscribeEditorAccess,
+    editorAccessSnapshot,
+    editorAccessSnapshot
+  )
+  const editorCandidateController = React.useMemo(
+    () => new EditorCandidateController(editorOwner),
+    [editorOwner]
+  )
+  const editorPresentationMountRef = React.useRef<EditorPresentationMount | null>(null)
+  if (!editorPresentationMountRef.current)
+    editorPresentationMountRef.current = new EditorPresentationMount()
+  const editorPresentationMount = editorPresentationMountRef.current
+  const editorSignalsRevisionRef = React.useRef(0)
+  const editorWatchSignalListeners = React.useRef(new Set<() => void>())
+  const editorCloseDecisionRevision = React.useRef(0)
+  const holdEditorCloseDecision = React.useCallback(
+    (workspaceId: string, entryId: string) => {
+      editorCloseDecisionRevision.current += 1
+      return editorOwner.holdCloseDecision(workspaceId, entryId)
+    },
+    [editorOwner]
+  )
+  const editorAuthorityRevisionRef = React.useRef({ key: '', revision: 0 })
+  const editorAttributionRevisionRef = React.useRef({ key: '', revision: 0 })
+  const editorLiveStateRef = React.useRef({
+    vm,
+    workspaceTabs: vm.workspaceTabs,
+  })
+  editorLiveStateRef.current = { vm, workspaceTabs: vm.workspaceTabs }
   // Electron never fires `visibilitychange` on OS-window switching; bridge
   // DOM focus/blur so focus-aware query revalidation actually runs.
   useWindowFocusBridge()
@@ -364,6 +460,170 @@ export function App() {
   const [activeGfsDeepLink, setActiveGfsDeepLink] =
     React.useState<GfsResourceNavigationRequest | null>(null)
   const [gfsRouteDialogRequestId, setGfsRouteDialogRequestId] = React.useState(0)
+  const [editorCloseTarget, setEditorCloseTarget] = React.useState<{
+    tabId: string | null
+    workspaceId: string
+    entryId: string
+    source: 'tab' | 'document'
+    presentationIntent?: number
+    closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
+  } | null>(null)
+  const [editorCloseRiskAcknowledged, setEditorCloseRiskAcknowledged] = React.useState<{
+    workspaceId: string
+    entryId: string
+    revision: number
+  } | null>(null)
+  const editorClosePromptRef = React.useRef<{
+    promptId: string
+    workspaceId: string
+    entryId: string
+    entry: NonNullable<ReturnType<typeof editorOwner.getLiveEntryForLifecycle>>
+    closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
+    navigationIntent: number
+  } | null>(null)
+  React.useEffect(() => {
+    if (
+      !editorCloseTarget ||
+      editorOwner.classifyEntry(editorCloseTarget.workspaceId, editorCloseTarget.entryId) === 'live'
+    )
+      return
+    editorCloseTarget.closeHold?.release()
+    setEditorCloseTarget(current => (current === editorCloseTarget ? null : current))
+    setEditorCloseRiskAcknowledged(current =>
+      current?.workspaceId === editorCloseTarget.workspaceId &&
+      current.entryId === editorCloseTarget.entryId
+        ? null
+        : current
+    )
+  }, [editorCloseTarget, editorOwner, editorOwnerRevision])
+  React.useLayoutEffect(
+    () => (editorCloseTarget ? editorCloseTarget.closeHold.release : undefined),
+    [editorCloseTarget, editorOwner]
+  )
+  React.useEffect(() => {
+    const request = (event: Event) => {
+      if (
+        editorCloseTarget ||
+        editorClosePromptRef.current ||
+        editorOwner.hasEditorCloseInteraction() ||
+        hasBlockingDesktopDialog()
+      )
+        return
+      const live = editorLiveStateRef.current
+      const currentTabs = live.vm.getWorkspaceTabsSnapshot?.() ?? live.workspaceTabs
+      const activeWorkspaceTab =
+        currentTabs.tabs.find(tab => tab.id === currentTabs.activeTabId) ?? null
+      const selectedEditorEntry =
+        activeWorkspaceTab?.kind === 'editor' ? activeWorkspaceTab.editor?.entryIncarnation : null
+      const requested = (event as CustomEvent<unknown>).detail
+      const detailTarget =
+        requested && typeof requested === 'object' && 'target' in requested
+          ? (requested as { target?: unknown }).target
+          : requested
+      const requestedTarget =
+        detailTarget &&
+        typeof detailTarget === 'object' &&
+        typeof (detailTarget as { workspaceId?: unknown }).workspaceId === 'string' &&
+        typeof (detailTarget as { entryId?: unknown }).entryId === 'string'
+          ? (detailTarget as { workspaceId: string; entryId: string })
+          : null
+      const requestedIntent =
+        requested &&
+        typeof requested === 'object' &&
+        typeof (requested as { navigationIntent?: unknown }).navigationIntent === 'number'
+          ? (requested as { navigationIntent: number }).navigationIntent
+          : null
+      if (requestedIntent !== null && !live.vm.isNavigationIntentCurrent(requestedIntent)) return
+      const target = requestedTarget ?? editorOwner.captureCloseTarget(selectedEditorEntry)
+      if (target && editorOwner.classifyEntry(target.workspaceId, target.entryId) === 'absent')
+        return
+      if (!target) return
+      const entry = editorOwner.getLiveEntryForLifecycle(target.workspaceId, target.entryId)
+      if (!entry) return
+      const promptId = crypto.randomUUID()
+      const closeHold = holdEditorCloseDecision(target.workspaceId, target.entryId)
+      const navigationIntent = requestedIntent ?? live.vm.navigationIntentSequence
+      editorClosePromptRef.current = { promptId, ...target, entry, closeHold, navigationIntent }
+      void window.clerum.window.showEditorClosePrompt(promptId).then(
+        result => {
+          const pending = editorClosePromptRef.current
+          if (!pending || pending.promptId !== promptId) return
+          editorClosePromptRef.current = null
+          const lifecycleEntry = editorOwner.getLiveEntryForLifecycle(
+            pending.workspaceId,
+            pending.entryId
+          )
+          if (
+            result.kind !== 'resolve' ||
+            !live.vm.isNavigationIntentCurrent(pending.navigationIntent) ||
+            editorOwner.classifyEntry(pending.workspaceId, pending.entryId) === 'absent' ||
+            (lifecycleEntry !== null && lifecycleEntry !== pending.entry)
+          ) {
+            pending.closeHold.release()
+            return
+          }
+          setEditorCloseRiskAcknowledged(null)
+          setEditorCloseTarget({
+            workspaceId: pending.workspaceId,
+            entryId: pending.entryId,
+            tabId: null,
+            source: 'document',
+            closeHold: pending.closeHold,
+            presentationIntent: pending.navigationIntent,
+          })
+        },
+        error => {
+          if (editorClosePromptRef.current?.promptId === promptId) {
+            editorClosePromptRef.current.closeHold.release()
+            editorClosePromptRef.current = null
+          }
+          globalThis.reportError(
+            new Error('The editor close prompt could not be presented', {
+              cause: error,
+            })
+          )
+        }
+      )
+    }
+    window.addEventListener('editor:close-resolution-requested', request)
+    return () => window.removeEventListener('editor:close-resolution-requested', request)
+  }, [editorCloseTarget, editorOwner, holdEditorCloseDecision])
+  React.useEffect(() => {
+    const unsubscribe = editorOwner.subscribe(() => {
+      const pending = editorClosePromptRef.current
+      if (!pending || editorOwner.classifyEntry(pending.workspaceId, pending.entryId) === 'live')
+        return
+      editorClosePromptRef.current = null
+      pending.closeHold.release()
+      void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
+        globalThis.reportError(
+          new Error('The editor close prompt could not be canceled', {
+            cause: error,
+          })
+        )
+      })
+    })
+    return () => {
+      unsubscribe()
+    }
+  }, [editorOwner])
+  React.useEffect(
+    () => () => {
+      const pending = editorClosePromptRef.current
+      editorClosePromptRef.current = null
+      if (pending) {
+        pending.closeHold.release()
+        void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
+          globalThis.reportError(
+            new Error('The editor close prompt could not be canceled', {
+              cause: error,
+            })
+          )
+        })
+      }
+    },
+    []
+  )
   const [sandboxUiDeepLinkRetryTick, setSandboxUiDeepLinkRetryTick] = React.useState(0)
   // The universal tab store lives in the controller (single writer; `vm.navItem`
   // is its projection). App composes the strip/reveal/reconcile over it.
@@ -371,9 +631,11 @@ export function App() {
   const visibleWorkspaceTabs = React.useMemo(
     () =>
       workspaceTabs.tabs.map(tab =>
-        tab.kind === 'chat' && tab.chat?.agentRef && vm.isHostAccessBlocked(tab.chat.agentRef)
-          ? { ...tab, title: 'Conversation unavailable' }
-          : tab
+        tab.kind === 'editor'
+          ? { ...tab, title: 'Editor' }
+          : tab.kind === 'chat' && tab.chat?.agentRef && vm.isHostAccessBlocked(tab.chat.agentRef)
+            ? { ...tab, title: 'Conversation unavailable' }
+            : tab
       ),
     [workspaceTabs.tabs, vm.hostAuthorityRevision, vm.isHostAccessBlocked]
   )
@@ -476,6 +738,81 @@ export function App() {
   availableSandboxUiAppsRef.current = availableSandboxUiApps
   const setWorkspaceTabsRef = React.useRef(setWorkspaceTabs)
   setWorkspaceTabsRef.current = setWorkspaceTabs
+  const editorExternalAuthorityKey = React.useCallback(() => {
+    const live = editorLiveStateRef.current
+    const workspace = editorOwner.getWorkspace()
+    const receipt = editorOwner.capture()
+    const scope = gfsSessionScope({
+      isAuthenticated: live.vm.isAuthenticated,
+      me: live.vm.me,
+      runtimeConfigState: live.vm.runtimeConfigState,
+    })
+    const generation = live.vm.sessionGeneration
+    return JSON.stringify([
+      receipt.resetFence,
+      receipt.bindingFence,
+      receipt.readFence,
+      receipt.publicationSequence,
+      workspace?.workspace.identity.workspaceIncarnation ?? null,
+      scope,
+      generation,
+      readGfsAccessState(queryClient, scope, generation),
+    ])
+  }, [editorOwner, queryClient])
+  const editorAuthorityRevision = React.useCallback(() => {
+    const key = editorExternalAuthorityKey()
+    const revision = editorAuthorityRevisionRef.current
+    if (revision.key !== key) {
+      revision.key = key
+      revision.revision += 1
+    }
+    return revision.revision
+  }, [editorExternalAuthorityKey])
+  const editorAttributionRevision = React.useCallback(() => {
+    const live = editorLiveStateRef.current
+    const workspace = editorOwner.getWorkspace()
+    const receipt = editorOwner.capture()
+    const scope = gfsSessionScope({
+      isAuthenticated: live.vm.isAuthenticated,
+      me: live.vm.me,
+      runtimeConfigState: live.vm.runtimeConfigState,
+    })
+    const key = JSON.stringify([
+      receipt.resetFence,
+      receipt.bindingFence,
+      receipt.publicationSequence,
+      workspace?.workspace.identity.workspaceIncarnation ?? null,
+      scope,
+      live.vm.sessionGeneration,
+    ])
+    const revision = editorAttributionRevisionRef.current
+    if (revision.key !== key) {
+      revision.key = key
+      revision.revision += 1
+    }
+    return revision.revision
+  }, [editorOwner])
+  const subscribeEditorSignals = React.useCallback(
+    (listener: () => void) => {
+      const notify = () => {
+        editorSignalsRevisionRef.current += 1
+        editorAuthorityRevision()
+        editorAttributionRevision()
+        listener()
+      }
+      const unsubscribeOwner = editorOwner.subscribe(notify)
+      const unsubscribeQueries = queryClient.getQueryCache().subscribe(notify)
+      const watchListeners = editorWatchSignalListeners.current
+      watchListeners.add(notify)
+      return () => {
+        watchListeners.delete(notify)
+        unsubscribeQueries()
+        unsubscribeOwner()
+      }
+    },
+    [editorAttributionRevision, editorAuthorityRevision, editorOwner, queryClient]
+  )
+  const editorSignalsSnapshot = React.useCallback(() => editorSignalsRevisionRef.current, [])
 
   // The app chrome tied to a live embed: what it was opened from and the shell
   // overlays raised over it.
@@ -512,7 +849,10 @@ export function App() {
         waiter?.resolve('failed')
       },
       onOwnerRefreshError: event =>
-        setEmbedRefreshError({ launchId: event.launchId, message: event.message }),
+        setEmbedRefreshError({
+          launchId: event.launchId,
+          message: event.message,
+        }),
       // The machine already drops recoveries of a launch that lost the embed;
       // matching the launch here keeps one from ever clearing another's error.
       onOwnerRefreshRecovered: event =>
@@ -571,7 +911,12 @@ export function App() {
   if (embedLifetimeRef.current === null) {
     let resolveUnmounted: () => void = () => {}
     const unmounted = new Promise<void>(resolve => (resolveUnmounted = resolve))
-    embedLifetimeRef.current = { mounts: 0, disposed: false, unmounted, resolveUnmounted }
+    embedLifetimeRef.current = {
+      mounts: 0,
+      disposed: false,
+      unmounted,
+      resolveUnmounted,
+    }
   }
   React.useEffect(() => {
     const lifetime = embedLifetimeRef.current!
@@ -726,7 +1071,10 @@ export function App() {
   // session) where the old one stood. It never comes from a re-click, which
   // leaves a live view alone.
   const relaunchActiveApp = React.useCallback(() => {
-    activateAndLaunch(state => state, undefined, { kind: 'activeTab', replace: true })
+    activateAndLaunch(state => state, undefined, {
+      kind: 'activeTab',
+      replace: true,
+    })
   }, [activateAndLaunch])
 
   // Refresh reloads a mounted view in place, so the app keeps its session
@@ -752,13 +1100,34 @@ export function App() {
   // pending-selection machine, §4 — never reimplemented); app tabs are launched
   // by the seam from the committed store, not here; DOM tabs (files/settings)
   // render from the derived `navItem`, so this only drops the app chrome.
+  // `clicked`: the user picked this very tab. Only then is a blank chat tab's
+  // agent a choice to wake its host; a reveal that follows a close, a keyboard
+  // tab command or a composer shortcut shows a tab the implicit default may
+  // have seeded, so it does not wake.
   const revealWorkspaceTab = React.useCallback(
     (
       tab: WorkspaceTab | undefined,
       inDrawer = chatDrawerVisibleRef.current,
-      navigationIntentAlreadyStarted = false
+      navigationIntentAlreadyStarted = false,
+      clicked = false
     ) => {
-      if (!tab || tab.kind === 'files' || tab.kind === 'settings' || tab.kind === 'preview') {
+      if (
+        !tab ||
+        tab.kind === 'files' ||
+        tab.kind === 'settings' ||
+        tab.kind === 'preview' ||
+        tab.kind === 'editor'
+      ) {
+        if (!inDrawer) leaveSandboxForChat()
+        return
+      }
+      if (tab.kind === 'sessions') {
+        // All sessions has no chat drawer, so revealing it from the strip, a
+        // neighbor close or a tab shortcut closes the drawer intent the same way
+        // a full-screen chat reveal does below. A surviving intent would make the
+        // next row opened from the list land in a drawer that is not there, and
+        // leave an empty drawer with a blank chat when the user returns to Files.
+        setChatDrawerOpen(false)
         if (!inDrawer) leaveSandboxForChat()
         return
       }
@@ -768,6 +1137,7 @@ export function App() {
       const navigationIntentOption = navigationIntentAlreadyStarted
         ? { navigationIntentAlreadyStarted: true }
         : {}
+      const blankWakeOption = clicked ? {} : { wake: false }
       if (inDrawer) {
         // Swap the shared <ChatPage>'s conversation in place, keeping the live
         // app mounted and the `apps` route active. A blank tab with no agent
@@ -783,7 +1153,13 @@ export function App() {
                   keepNavItem: true,
                   ...navigationIntentOption,
                 }
-              : { selectLatest: false, keepNavItem: true, ...navigationIntentOption }
+              : {
+                  selectLatest: false,
+                  keepNavItem: true,
+                  workspaceTabId: tab.id,
+                  ...navigationIntentOption,
+                  ...blankWakeOption,
+                }
           )
         }
         return
@@ -800,8 +1176,13 @@ export function App() {
         vm.handleSelectChatAgent(
           agentRef,
           chatId
-            ? { chatId, title: tab.title, selectLatest: false, ...navigationIntentOption }
-            : { selectLatest: false, ...navigationIntentOption }
+            ? {
+                chatId,
+                title: tab.title,
+                selectLatest: false,
+                ...navigationIntentOption,
+              }
+            : { selectLatest: false, ...navigationIntentOption, ...blankWakeOption }
         )
       } else {
         vm.handleNavSelect(DESKTOP_ROUTES.chat)
@@ -814,42 +1195,103 @@ export function App() {
   // then reveal its content.
   const handleSelectWorkspaceTab = React.useCallback(
     (id: string) => {
-      const tab = workspaceTabsRef.current.tabs.find(candidate => candidate.id === id)
-      if (!tab) return
+      const visible = workspaceTabsRef.current.tabs.find(candidate => candidate.id === id)
+      const tab = vm.getWorkspaceTabs().tabs.find(candidate => candidate.id === id)
+      if (!visible || !tab || !isSameWorkspaceTabForGesture(visible, tab)) return
       vm.beginUserNavigationIntent()
       // Re-clicking the active app tab relaunches it only when its view is gone;
       // a live view is left as it is (Refresh is the explicit reload).
       activateAndLaunch(
         state => selectWorkspaceTab(state, id),
-        () => revealWorkspaceTab(tab, false, true),
+        () => revealWorkspaceTab(tab, false, true, true),
         ACTIVE_TAB_LAUNCH
       )
     },
-    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent]
+    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
   )
 
   // Drawer switcher selection: reveal the chat IN the drawer (keepNavItem), never
   // stealing focus from the active app tab.
   const handleSelectDrawerChatTab = React.useCallback(
     (id: string) => {
-      const tab = workspaceTabsRef.current.tabs.find(
+      const visible = workspaceTabsRef.current.tabs.find(
         candidate => candidate.id === id && candidate.kind === 'chat'
       )
-      if (tab) {
+      const tab = vm.getWorkspaceTabs().tabs.find(candidate => candidate.id === id)
+      if (visible && tab && isSameWorkspaceTabForGesture(visible, tab)) {
         vm.beginUserNavigationIntent()
-        revealWorkspaceTab(tab, true, true)
+        revealWorkspaceTab(tab, true, true, true)
       }
     },
-    [revealWorkspaceTab, vm.beginUserNavigationIntent]
+    [revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
+  )
+
+  const canCloseWorkspaceTab = React.useCallback((_tab: WorkspaceTab) => true, [])
+  const canCommitWorkspaceTabClose = React.useCallback(
+    (tab: WorkspaceTab, closeDecisionToken?: symbol) => {
+      if (
+        tab.kind === 'editor' &&
+        editorOwner.hasEditorCloseInteraction() &&
+        (!closeDecisionToken || !editorOwner.canCompleteCloseDecision(closeDecisionToken))
+      )
+        return false
+      if (
+        tab.kind !== 'editor' ||
+        !tab.editor ||
+        vm.classifyEditorEntry(tab.editor.workspaceIncarnation, tab.editor.entryIncarnation) ===
+          'absent'
+      )
+        return true
+      const entry = editorOwner.getLiveEntryForLifecycle(
+        tab.editor.workspaceIncarnation,
+        tab.editor.entryIncarnation
+      )
+      return !entry || !entry.value.reader.hasUnresolvedText()
+    },
+    [editorOwner, vm.classifyEditorEntry]
   )
 
   const handleCloseWorkspaceTab = React.useCallback(
-    (id: string) => {
-      const current = workspaceTabsRef.current
+    (id: string, closeDecisionToken?: symbol) => {
+      const visibleTab = workspaceTabsRef.current.tabs.find(tab => tab.id === id)
+      const current = vm.getWorkspaceTabs()
+      const target = current.tabs.find(tab => tab.id === id)
+      if (!visibleTab || !target || !isSameWorkspaceTabForGesture(visibleTab, target)) return
+      if (!canCloseWorkspaceTab(target)) return
+      if (
+        target.kind === 'editor' &&
+        editorOwner.hasEditorCloseInteraction() &&
+        (!closeDecisionToken || !editorOwner.canCompleteCloseDecision(closeDecisionToken))
+      )
+        return
+      if (target.kind === 'editor' && target.editor) {
+        const entry = editorOwner.getLiveEntryForLifecycle(
+          target.editor.workspaceIncarnation,
+          target.editor.entryIncarnation
+        )
+        if (entry?.value.reader.hasUnresolvedText()) {
+          setEditorCloseRiskAcknowledged(null)
+          setEditorCloseTarget({
+            tabId: id,
+            workspaceId: target.editor.workspaceIncarnation,
+            entryId: target.editor.entryIncarnation,
+            source: 'tab',
+            closeHold: holdEditorCloseDecision(
+              target.editor.workspaceIncarnation,
+              target.editor.entryIncarnation
+            ),
+          })
+          if (current.activeTabId !== id) {
+            vm.beginUserNavigationIntent()
+            activateAndLaunch(state => selectWorkspaceTab(state, id))
+          }
+          return
+        }
+      }
       const wasActive = current.activeTabId === id
       const projected = closeWorkspaceTab(current, id)
       if (projected === current) return
-      releaseComposerDraftForWorkspaceTab(id)
+      releaseComposerDraftForWorkspaceTab(target.draftOwnerId ?? id)
       if (wasActive || activeGfsDeepLinkRef.current?.ownerTabId === id) {
         vm.beginUserNavigationIntent()
       }
@@ -858,12 +1300,35 @@ export function App() {
       // launched is decided on the commit, not on App's last render: a pending
       // update may have made the closed tab the active one.
       activateAndLaunch(
-        state => closeWorkspaceTab(state, id),
+        state => {
+          const target = state.tabs.find(tab => tab.id === id)
+          return target && canCommitWorkspaceTabClose(target, closeDecisionToken)
+            ? closeWorkspaceTab(state, id)
+            : state
+        },
         wasActive ? () => revealWorkspaceTab(activeWorkspaceTab(projected), false) : undefined,
         ACTIVATED_TAB_LAUNCH
       )
+      const committed = vm.getWorkspaceTabsSnapshot?.() ?? workspaceTabsRef.current
+      if (target.kind === 'editor' && target.editor && !committed.tabs.some(tab => tab.id === id)) {
+        const entry = editorOwner.getLiveEntryForLifecycle(
+          target.editor.workspaceIncarnation,
+          target.editor.entryIncarnation
+        )
+        if (entry) editorOwner.retireReadEntry(target.editor.workspaceIncarnation, entry)
+      }
     },
-    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent]
+    [
+      activateAndLaunch,
+      revealWorkspaceTab,
+      vm.beginUserNavigationIntent,
+      vm.getWorkspaceTabs,
+      vm.getWorkspaceTabsSnapshot,
+      canCloseWorkspaceTab,
+      canCommitWorkspaceTabClose,
+      editorOwner,
+      holdEditorCloseDecision,
+    ]
   )
 
   // Session-only strip reorder (drag & drop / keyboard). It never changes the
@@ -876,7 +1341,8 @@ export function App() {
   )
 
   const handleNewWorkspaceChatTab = React.useCallback(() => {
-    const sourceTab = vm.activeWorkspaceTab
+    const liveWorkspaceTabs = vm.getWorkspaceTabs()
+    const sourceTab = activeWorkspaceTab(liveWorkspaceTabs)
     const agentRef = vm.selectedAgent
     vm.beginUserNavigationIntent()
     const sourceHasResource = Boolean(
@@ -885,12 +1351,15 @@ export function App() {
     )
     if (sourceHasResource) {
       const destination = prepareNewChatWorkspaceTab(
-        workspaceTabsRef.current,
+        liveWorkspaceTabs,
         nextChatTabId(),
         agentRef,
-        chatDrawerDivertableRef.current
+        chatDrawerDivertableRef.current,
+        undefined,
+        ownerId =>
+          hasComposerDraftForWorkspaceOwner(ownerId) || hasComposerAttachmentOwnerContent(ownerId)
       )
-      if (prefillNewConversationWithGfsResource(sourceTab, agentRef, destination.tabId)) {
+      if (prefillNewConversationWithGfsResource(sourceTab, agentRef, destination.draftOwnerId)) {
         workspaceTabsRef.current = destination.state
         setWorkspaceTabs(destination.state)
       }
@@ -929,6 +1398,7 @@ export function App() {
     nextChatTabId,
     setWorkspaceTabs,
     vm.clearAppsPicker,
+    vm.getWorkspaceTabs,
     vm.beginUserNavigationIntent,
     vm.activeWorkspaceTab,
     vm.handleSelectChatAgent,
@@ -940,6 +1410,162 @@ export function App() {
     setGfsRouteDialogRequestId(requestId)
     vm.openFilesSection(null)
   }, [vm.openFilesSection])
+
+  const isCurrentEditorEntry = React.useCallback(
+    (entry: EditorEntry<DocumentEditorEntry>) => {
+      const live = editorLiveStateRef.current.vm
+      const workspace = editorOwner.getWorkspace()
+      const identity = workspace?.workspace.identity
+      const scope = gfsSessionScope({
+        isAuthenticated: live.isAuthenticated,
+        me: live.me,
+        runtimeConfigState: live.runtimeConfigState,
+      })
+      const service = identity?.editorService
+      const currentConfig = live.runtimeConfigState?.currentConfig
+      const currentService =
+        currentConfig && live.runtimeConfigState
+          ? editorServiceBinding(
+              live.runtimeConfigState.envKey,
+              currentConfig.externalRestApiBaseUrl,
+              currentConfig.rpcProxyBaseUrl ?? ''
+            )
+          : null
+      return Boolean(
+        identity &&
+        workspace &&
+        scope &&
+        live.isAuthenticated === true &&
+        Number.isSafeInteger(live.sessionGeneration) &&
+        live.sessionGeneration! >= workspace.workspace.generationFloor &&
+        live.me?.id === identity.accountId &&
+        currentService?.environmentKey === service?.environmentKey &&
+        currentService?.restRouteBase === service?.restRouteBase &&
+        currentService?.configuredRpcOrigin === service?.configuredRpcOrigin &&
+        entry.workspaceId === identity.workspaceIncarnation &&
+        editorOwner.getLiveEntryForLifecycle(entry.workspaceId, entry.id) === entry
+      )
+    },
+    [editorOwner]
+  )
+
+  const handleEditGfsResource = React.useCallback(
+    async (resource: { gfsUri: string; name: string }) => {
+      const intent = vm.beginUserNavigationIntent()
+      const admittedWorkspace = editorOwner.getWorkspace()?.workspace
+      const workspaceIncarnation = admittedWorkspace?.identity.workspaceIncarnation ?? null
+      const currentAuthority = (entry?: EditorEntry<DocumentEditorEntry>) => {
+        if (entry) return isCurrentEditorEntry(entry)
+        const live = editorLiveStateRef.current.vm
+        const workspace = editorOwner.getWorkspace()
+        const identity = workspace?.workspace.identity
+        const scope = gfsSessionScope({
+          isAuthenticated: live.isAuthenticated,
+          me: live.me,
+          runtimeConfigState: live.runtimeConfigState,
+        })
+        const service = identity?.editorService
+        const currentConfig = live.runtimeConfigState?.currentConfig
+        const currentService =
+          currentConfig && live.runtimeConfigState
+            ? editorServiceBinding(
+                live.runtimeConfigState.envKey,
+                currentConfig.externalRestApiBaseUrl,
+                currentConfig.rpcProxyBaseUrl ?? ''
+              )
+            : null
+        if (
+          !identity ||
+          !workspace ||
+          !scope ||
+          !workspaceIncarnation ||
+          identity.workspaceIncarnation !== workspaceIncarnation ||
+          live.isAuthenticated !== true ||
+          !Number.isSafeInteger(live.sessionGeneration) ||
+          live.sessionGeneration! < workspace.workspace.generationFloor ||
+          live.me?.id !== identity.accountId ||
+          currentService?.environmentKey !== service?.environmentKey ||
+          currentService?.restRouteBase !== service?.restRouteBase ||
+          currentService?.configuredRpcOrigin !== service?.configuredRpcOrigin
+        )
+          return false
+        return identity.workspaceIncarnation === workspaceIncarnation
+      }
+      if (!workspaceIncarnation || !currentAuthority()) {
+        vm.pushToast('The file is not available in the current signed-in workspace.', 'error')
+        return
+      }
+      let admittedEntry: EditorEntry<DocumentEditorEntry> | null = null
+      const result = await editorCandidateController.edit({
+        uri: resource.gfsUri,
+        isIntentCurrent: () => editorLiveStateRef.current.vm.isNavigationIntentCurrent(intent),
+        canRead: () => currentAuthority(admittedEntry ?? undefined),
+        canExpose: () => currentAuthority(admittedEntry ?? undefined),
+        sourceReplacementCloseFence: () =>
+          editorOwner.hasCloseDecisionHold() ? null : editorCloseDecisionRevision.current,
+        captureDisplayFence: () => {
+          const receipt = editorOwner.capture()
+          const entry = admittedEntry
+          const live = editorLiveStateRef.current.vm
+          const scope = gfsSessionScope({
+            isAuthenticated: live.isAuthenticated,
+            me: live.me,
+            runtimeConfigState: live.runtimeConfigState,
+          })
+          const generation = live.sessionGeneration
+          const key =
+            entry && scope && generation !== null
+              ? desktopQueryKeys.gfsAffordances(
+                  scope,
+                  entry.key.resourceId,
+                  entry.key.drive,
+                  generation
+                )
+              : null
+          const queryState = key ? queryClient.getQueryState(key) : undefined
+          const data = queryState?.data
+          const updateCount = queryState?.dataUpdateCount
+          const current = () => {
+            const now = editorOwner.capture()
+            const sameOwner =
+              now.slot === receipt.slot &&
+              now.resetFence === receipt.resetFence &&
+              now.bindingFence === receipt.bindingFence &&
+              now.readFence === receipt.readFence &&
+              now.publicationSequence === receipt.publicationSequence
+            const nowState = key ? queryClient.getQueryState(key) : undefined
+            const currentLive = editorLiveStateRef.current.vm
+            const nowScope = gfsSessionScope({
+              isAuthenticated: currentLive.isAuthenticated,
+              me: currentLive.me,
+              runtimeConfigState: currentLive.runtimeConfigState,
+            })
+            return Boolean(
+              scope &&
+              generation !== null &&
+              currentAuthority(entry ?? undefined) &&
+              currentLive.sessionGeneration === generation &&
+              nowScope === scope &&
+              sameOwner &&
+              nowState?.data === data &&
+              nowState?.dataUpdateCount === updateCount
+            )
+          }
+          return { current, release: current }
+        },
+      })
+      if (result.kind !== 'admitted') {
+        if (result.kind === 'failure')
+          vm.pushToast('The file could not be opened in the editor.', 'error')
+        return
+      }
+      admittedEntry = result.entry
+      vm.clearAppsPicker()
+      const attached = attachEditorTab(vm, editorOwner, result, intent)
+      if (attached.kind !== 'attached') vm.pushToast('The editor tab could not be opened.', 'error')
+    },
+    [editorCandidateController, editorOwner, isCurrentEditorEntry, queryClient, vm]
+  )
 
   const handleGfsRouteDialogRequestHandled = React.useCallback((requestId: number) => {
     setGfsRouteDialogRequestId(current => (current === requestId ? 0 : current))
@@ -981,6 +1607,12 @@ export function App() {
         selectLatest: false,
         keepNavItem: true,
       })
+    } else if (lastChatTab?.chat?.agentRef && !lastChatTab.chat.chatId) {
+      vm.handleSelectChatAgent(lastChatTab.chat.agentRef, {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: lastChatTab.id,
+      })
     } else if (vm.selectedAgent) {
       // Re-reveal the current drawer chat in place.
       vm.handleSelectChatAgent(vm.selectedAgent, {
@@ -993,8 +1625,9 @@ export function App() {
   }, [vm.activeChatId, vm.handleSelectChatAgent, vm.lastActiveChatTabId, vm.selectedAgent])
 
   const closeChatDrawer = React.useCallback(() => {
+    vm.invalidateComposerViewIntent?.()
     setChatDrawerOpen(false)
-  }, [])
+  }, [vm.invalidateComposerViewIntent])
 
   const toggleChatDrawer = React.useCallback(() => {
     if (chatDrawerVisibleRef.current) {
@@ -1085,7 +1718,13 @@ export function App() {
   const handleSelectChatAgentWithTabs = React.useCallback(
     (
       agentName: string,
-      options: { selectLatest?: boolean; chatId?: string; isRemote?: boolean; title?: string } = {}
+      options: {
+        selectLatest?: boolean
+        chatId?: string
+        title?: string
+        wake?: boolean
+        workspaceTabId?: string
+      } = {}
     ) => {
       // The controller's handleSelectChatAgent owns the tab store now (it
       // activates the matching chat tab so `navItem` derives to `chat` in the
@@ -1093,12 +1732,28 @@ export function App() {
       // is visible, selection swaps the drawer's chat in place (`keepNavItem`)
       // instead of navigating to full-screen and tearing the live app down.
       vm.clearAppsPicker()
+      const drawerBlank = chatDrawerVisibleRef.current
+        ? vm
+            .getWorkspaceTabs()
+            .tabs.find(
+              tab =>
+                tab.id === vm.lastActiveChatTabId &&
+                tab.kind === 'chat' &&
+                tab.chat?.chatId === null
+            )
+        : undefined
       vm.handleSelectChatAgent(
         agentName,
-        chatDrawerVisibleRef.current ? { ...options, keepNavItem: true } : options
+        chatDrawerVisibleRef.current
+          ? {
+              ...options,
+              ...(options.workspaceTabId || !drawerBlank ? {} : { workspaceTabId: drawerBlank.id }),
+              keepNavItem: true,
+            }
+          : options
       )
     },
-    [vm.clearAppsPicker, vm.handleSelectChatAgent]
+    [vm.clearAppsPicker, vm.getWorkspaceTabs, vm.handleSelectChatAgent, vm.lastActiveChatTabId]
   )
   const bootSplashLoading = vm.booting || vm.initialExperienceLoading
   const isAgentChatView =
@@ -1110,8 +1765,12 @@ export function App() {
   // maps to the chat home, so it is not available there either. It is an
   // orthogonal boolean axis over the universal store's chat sub-slice /
   // <ChatPage> — never a second tab store, never a foreground/background module.
+  // All sessions is excluded like a chat tab: a row opens its chat full screen,
+  // and a drawer over the list would show a chat that the list does not own.
   const drawerAvailable =
-    vm.activeWorkspaceTab !== undefined && vm.activeWorkspaceTab.kind !== 'chat'
+    vm.activeWorkspaceTab !== undefined &&
+    vm.activeWorkspaceTab.kind !== 'chat' &&
+    vm.activeWorkspaceTab.kind !== 'sessions'
   // The drawer coexists with a NATIVE app embed only on the live `apps` route.
   // This narrower predicate keeps the embed-specific machinery (anti-flash
   // bounds gate, embed-measured top, wider content floor) scoped to app tabs; on
@@ -1145,6 +1804,13 @@ export function App() {
   // observing the re-widen, turning "suppressed" into "never returns".
   const chatDrawerDivertable = drawerAvailable && !chatDrawerResize.panelTooNarrow
   chatDrawerVisibleRef.current = chatDrawerVisible
+  const previousChatDrawerVisibleRef = React.useRef(chatDrawerVisible)
+  React.useLayoutEffect(() => {
+    if (previousChatDrawerVisibleRef.current && !chatDrawerVisible) {
+      vm.invalidateComposerViewIntent?.()
+    }
+    previousChatDrawerVisibleRef.current = chatDrawerVisible
+  }, [chatDrawerVisible, vm.invalidateComposerViewIntent])
   chatDrawerDivertableRef.current = chatDrawerDivertable
   // Effective ready gate (§A2): app tabs wait for the embed's bounds ack
   // (`chatDrawerReady`, flipped by handleSandboxUiBoundsApplied); DOM tabs are
@@ -1175,22 +1841,10 @@ export function App() {
     return {
       agentName: vm.selectedAgent,
       chatId: vm.activeChatId,
-      title: openConversationTitle(
-        vm.chatList,
-        vm.latestChatSessions,
-        vm.selectedAgent,
-        vm.activeChatId
-      ),
+      title: openConversationTitle(vm.sessionUnion, vm.selectedAgent, vm.activeChatId),
       teamId: vm.currentTeamId || undefined,
     }
-  }, [
-    vm.activeChatId,
-    vm.chatList,
-    vm.currentTeamId,
-    vm.latestChatSessions,
-    vm.navItem,
-    vm.selectedAgent,
-  ])
+  }, [vm.activeChatId, vm.currentTeamId, vm.navItem, vm.selectedAgent, vm.sessionUnion])
   activeConversationOriginRef.current = activeConversationOrigin
 
   /**
@@ -1301,6 +1955,8 @@ export function App() {
   // at activation (keyed by tab id via a ref) so the live location updates the
   // page reports back don't re-arm FilesPage's open-once seed effect.
   const activeFilesTab = vm.activeWorkspaceTab?.kind === 'files' ? vm.activeWorkspaceTab : undefined
+  const activeSessionsTab =
+    vm.activeWorkspaceTab?.kind === 'sessions' ? vm.activeWorkspaceTab : undefined
   const activeFilesTabId = activeFilesTab?.id ?? null
   const activeGfsDeepLinkForFiles =
     activeGfsDeepLink?.ownerTabId === activeFilesTabId &&
@@ -1314,7 +1970,10 @@ export function App() {
     path: null,
   })
   if (filesSeedRef.current.id !== activeFilesTabId) {
-    filesSeedRef.current = { id: activeFilesTabId, path: activeFilesTab?.files?.path ?? null }
+    filesSeedRef.current = {
+      id: activeFilesTabId,
+      path: activeFilesTab?.files?.path ?? null,
+    }
   }
   const filesSeedPath = filesSeedRef.current.path
   // Keep browser updates tied to the files tab and navigation intent that own
@@ -1391,7 +2050,6 @@ export function App() {
     scope: previewSessionScope,
     generation: previewSessionGeneration,
   }
-
   const refreshOpenPreview = React.useCallback(
     async (gfsUri: string, fromRetry = false) => {
       const ownsAuthority = () =>
@@ -1419,7 +2077,24 @@ export function App() {
       const isCurrentGeneration = () =>
         previewRefreshGenerationRef.current.get(gfsUri) === generation && ownsAuthority()
       try {
-        const resource = await window.clerum.gfs.resolve(gfsUri)
+        const editorWorkspace = editorOwner.getWorkspace()?.workspace
+        let resource: Awaited<ReturnType<typeof window.clerum.gfs.resolve>>
+        if (editorWorkspace) {
+          const resolved = await window.clerum.gfs.resolveWithEditorEvidence(
+            gfsUri,
+            editorWorkspace.identity
+          )
+          if (!isCurrentGeneration()) return
+          if (resolved.editorEvidence === 'session_expired')
+            editorOwner.purgeReadEntries(editorWorkspace.identity.workspaceIncarnation)
+          if (resolved.legacy.kind === 'error') throw new Error(resolved.legacy.message)
+          resource = {
+            ...resolved.legacy.resource,
+            pathCache: resolved.legacy.resource.pathCache ?? null,
+          }
+        } else {
+          resource = await window.clerum.gfs.resolve(gfsUri)
+        }
         if (!isCurrentGeneration()) return
         const preview =
           resource.kind === 'file'
@@ -1552,6 +2227,11 @@ export function App() {
     previewSessionScope,
     previewSessionGeneration,
   ])
+  const editorWatchSessionKeyRef = React.useRef(gfsWatchSessionKey)
+  editorWatchSessionKeyRef.current = gfsWatchSessionKey
+  React.useLayoutEffect(() => {
+    for (const notify of editorWatchSignalListeners.current) notify()
+  }, [gfsWatchSessionKey])
   React.useEffect(
     () => () => {
       for (const timer of previewRetryTimersRef.current.values()) {
@@ -1580,18 +2260,88 @@ export function App() {
   const activeFilesLocation = shownLocation?.kind === 'files' ? shownLocation.location : null
   const activeFilesLocationKind = activeFilesLocation?.kind === 'file' ? 'file' : 'dir'
   const activeFilesLocationUri = activeFilesLocation?.gfsUri ?? null
+  const watchEditorTab =
+    vm.navItem === DESKTOP_ROUTES.editor && vm.activeWorkspaceTab?.kind === 'editor'
+      ? vm.activeWorkspaceTab
+      : null
+  const watchEditorEntry = watchEditorTab?.editor
+    ? editorOwner.getLiveEntryForLifecycle(
+        watchEditorTab.editor.workspaceIncarnation,
+        watchEditorTab.editor.entryIncarnation
+      )
+    : null
+  const attachedEditorEntries = React.useMemo(
+    () =>
+      vm.workspaceTabs.tabs.flatMap(tab => {
+        if (tab.kind !== 'editor' || !tab.editor) return []
+        const entry = editorOwner.getLiveEntryForLifecycle(
+          tab.editor.workspaceIncarnation,
+          tab.editor.entryIncarnation
+        )
+        return entry ? [entry] : []
+      }),
+    [editorOwner, vm.workspaceTabs.tabs]
+  )
+  const editorEntriesByWatchKey = React.useMemo(() => {
+    const entries = new Map<string, typeof attachedEditorEntries>()
+    for (const entry of attachedEditorEntries) {
+      const uri = `gfs://${entry.key.drive}/${entry.key.resourceId.replace(/-/g, '').toLowerCase()}`
+      const key = gfsWatchKey('file', uri)
+      if (!key) continue
+      const matches = entries.get(key) ?? []
+      matches.push(entry)
+      entries.set(key, matches)
+    }
+    return entries
+  }, [attachedEditorEntries])
+  const watchEditorUri = watchEditorEntry
+    ? `gfs://${watchEditorEntry.key.drive}/${watchEditorEntry.key.resourceId.replace(/-/g, '').toLowerCase()}`
+    : null
+  const editorWatchState = React.useRef(
+    new WeakMap<
+      EditorEntry<DocumentEditorEntry>,
+      { sequence: number; rejectedSession: string | null }
+    >()
+  )
+  const deliverEditorWatch = React.useCallback(
+    (key: string, rejected: boolean) => {
+      if (editorWatchSessionKeyRef.current !== gfsWatchSessionKey) return
+      for (const entry of editorEntriesByWatchKey.get(key) ?? []) {
+        const previous = editorWatchState.current.get(entry)
+        const sequence = previous?.sequence ?? 0
+        if (sequence >= Number.MAX_SAFE_INTEGER) continue
+        const next = sequence + 1
+        const wasRejected = previous?.rejectedSession === gfsWatchSessionKey
+        editorWatchState.current.set(entry, {
+          sequence: next,
+          rejectedSession: rejected ? gfsWatchSessionKey : null,
+        })
+        const signal = editorSignalsRevisionRef.current
+        editorOwner.deliverWatch(entry.workspaceId, entry.id, entry.key, next)
+        if (wasRejected !== rejected && editorSignalsRevisionRef.current === signal) {
+          for (const notify of editorWatchSignalListeners.current) notify()
+        }
+      }
+    },
+    [editorEntriesByWatchKey, editorOwner, gfsWatchSessionKey]
+  )
   const gfsWatchKeys = React.useMemo(
     () =>
       buildGfsWatchKeys([
+        { kind: 'file', uri: watchEditorUri },
         { kind: 'file', uri: activeWatchedPreviewUri },
         { kind: 'file', uri: pluginGfsPreview?.gfsUri },
         { kind: activeFilesLocationKind, uri: activeFilesLocationUri },
-        ...sidebarWatchedFolderUris.map(uri => ({ kind: 'dir' as const, uri })),
+        ...sidebarWatchedFolderUris.map(uri => ({
+          kind: 'dir' as const,
+          uri,
+        })),
       ]),
     [
       activeFilesLocationKind,
       activeFilesLocationUri,
       activeWatchedPreviewUri,
+      watchEditorUri,
       pluginGfsPreview?.gfsUri,
       sidebarWatchedFolderUris,
     ]
@@ -1660,7 +2410,10 @@ export function App() {
     [vm.addSuggestedFileReference, vm.addSuggestedLocationReference, vm.pushToast]
   )
   const tabReferenceSuggestionValue = React.useMemo<TabReferenceSuggestionValue>(
-    () => ({ candidate: tabReferenceSuggestion.candidate, accept: acceptTabReference }),
+    () => ({
+      candidate: tabReferenceSuggestion.candidate,
+      accept: acceptTabReference,
+    }),
     [acceptTabReference, tabReferenceSuggestion.candidate]
   )
 
@@ -1668,15 +2421,26 @@ export function App() {
     keys: gfsWatchKeys,
     userId: vm.isAuthenticated ? (vm.me?.id ?? null) : null,
     sessionKey: gfsWatchSessionKey,
+    onApplicableSessionExpired: () => {
+      const owner = editorDocumentOwner(document)
+      const workspace = owner.getWorkspace()
+      if (workspace) owner.purgeReadEntries(workspace.workspace.identity.workspaceIncarnation)
+    },
     onEvent: event => {
       switch (event.type) {
         case 'changed':
         case 'resync':
           for (const uri of fileUrisOfWatchEvent(event)) invalidateTabReference(uri)
-          for (const key of event.keys) reactToGfsWatchKey(key)
+          for (const key of event.keys) {
+            deliverEditorWatch(key, false)
+            reactToGfsWatchKey(key)
+          }
           return
         case 'rejected':
-          for (const key of event.keys) reactToGfsWatchKey(key)
+          for (const key of event.keys) {
+            deliverEditorWatch(key, true)
+            reactToGfsWatchKey(key)
+          }
           return
         case 'accessChanged':
           // Roots and open sharing dialogs re-read. Watched keys are not
@@ -1702,6 +2466,494 @@ export function App() {
     vm.activeWorkspaceTab?.kind === 'preview' ? vm.activeWorkspaceTab : undefined
   const activePreviewTabId = activePreviewTab?.id ?? null
   const activePreviewPayload = activePreviewTab?.preview ?? null
+  const activeEditorTab =
+    vm.activeWorkspaceTab?.kind === 'editor' ? vm.activeWorkspaceTab : undefined
+  const activeEditorWorkspace = editorOwner.getWorkspace()
+  const activeEditorEntry =
+    activeEditorTab?.editor && activeEditorWorkspace
+      ? editorOwner.getLiveEntryForLifecycle(
+          activeEditorTab.editor.workspaceIncarnation,
+          activeEditorTab.editor.entryIncarnation
+        )
+      : null
+  const activeEditorBinding = React.useMemo(
+    () =>
+      activeEditorEntry
+        ? {
+            entry: activeEditorEntry,
+            name: activeEditorEntry.value.name ?? 'Editor',
+            isCurrent: () => isCurrentEditorEntry(activeEditorEntry),
+          }
+        : null,
+    [activeEditorEntry, isCurrentEditorEntry]
+  )
+  const activeEditorVisible = Boolean(
+    activeEditorEntry &&
+    activeEditorBinding?.isCurrent() &&
+    activeEditorEntry.value.reader.presentation().kind === 'visible'
+  )
+  const editorPresentationOwner = React.useRef<{
+    token: symbol
+    entry: EditorEntry<DocumentEditorEntry>
+    binding: NonNullable<typeof activeEditorBinding>
+  } | null>(null)
+  const [editorPresentationRecovery, setEditorPresentationRecovery] = React.useState(0)
+  const editorPresentationHostRef = React.useRef<HTMLDivElement | null>(null)
+  const [editorPresentationHost, setEditorPresentationHost] = React.useState<HTMLDivElement | null>(
+    null
+  )
+  const setEditorPresentationHostRef = React.useCallback((host: HTMLDivElement | null) => {
+    editorPresentationHostRef.current = host
+    setEditorPresentationHost(host)
+  }, [])
+  const isEditorTabCurrent = React.useCallback(
+    (entry: EditorEntry<DocumentEditorEntry>, binding: { isCurrent(): boolean }) => {
+      const live = editorLiveStateRef.current.vm
+      const workspace = editorOwner.getWorkspace()
+      return checkCurrentEditorTab({
+        readSnapshot: live.getWorkspaceTabsSnapshot,
+        isTargetActive: state => {
+          const active = state.tabs.find(tab => tab.id === state.activeTabId)
+          return (
+            active?.kind === 'editor' &&
+            active.editor?.workspaceIncarnation === entry.workspaceId &&
+            active.editor.entryIncarnation === entry.id
+          )
+        },
+        navigationIntent: live.navigationIntentSequence,
+        isNavigationIntentCurrent: live.isNavigationIntentCurrent,
+        isRouteCurrent: () => live.navItem === DESKTOP_ROUTES.editor,
+        isBindingCurrent: () => {
+          const currentWorkspace = editorOwner.getWorkspace()
+          return Boolean(
+            binding.isCurrent() &&
+            currentWorkspace?.workspace === workspace?.workspace &&
+            currentWorkspace?.registry === workspace?.registry &&
+            workspace?.registry.getById(entry.workspaceId, entry.id) === entry
+          )
+        },
+        isVisible: () => entry.value.reader.view().kind === 'visible',
+      })
+    },
+    [editorOwner]
+  )
+  const startEditorSave = React.useCallback(
+    (
+      entry: EditorEntry<DocumentEditorEntry>,
+      binding: { isCurrent(): boolean },
+      intent: 'ordinary' | 'recovery' = 'ordinary'
+    ) => {
+      const workspace = editorOwner.getWorkspace()?.workspace.identity
+      if (!workspace) return
+      entry.value.reader.startSave({
+        intent,
+        budgetMs: 300_000,
+        canSave: () => isEditorTabCurrent(entry, binding),
+        eligibilityRevision: editorAuthorityRevision,
+        canAttribute: () => binding.isCurrent(),
+        attributionRevision: editorAttributionRevision,
+        send: (snapshot, budget) => {
+          const request: EditorSaveInput = {
+            workspace,
+            entryIncarnation: entry.id,
+            requestId: crypto.randomUUID(),
+            drive: entry.key.drive,
+            resourceId: entry.key.resourceId,
+            ...budget,
+            text: snapshot.text,
+            codec: snapshot.codec,
+            ifMatch: snapshot.ifMatch,
+          }
+          return window.clerum.gfs.editorSave(request)
+        },
+      })
+    },
+    [editorAttributionRevision, editorAuthorityRevision, editorOwner, isEditorTabCurrent]
+  )
+  React.useLayoutEffect(() => {
+    if (
+      !activeEditorEntry ||
+      !activeEditorBinding?.isCurrent() ||
+      activeEditorEntry.value.reader.status() !== 'idle'
+    )
+      return
+    activeEditorEntry.value.reader.start()
+  }, [activeEditorBinding, activeEditorEntry, vm.editorWorkspaceRevision])
+  React.useLayoutEffect(() => {
+    if (
+      !activeEditorEntry ||
+      !activeEditorBinding ||
+      !activeEditorTab ||
+      !activeEditorVisible ||
+      !editorPresentationHostRef.current
+    )
+      return
+    const entry = activeEditorEntry
+    const binding = activeEditorBinding
+    const current = () => isEditorTabCurrent(entry, binding)
+    const save = (intent?: 'ordinary' | 'recovery') =>
+      startEditorSave(entry, binding, intent ?? 'ordinary')
+    const resolveConflict = (receipt: object) => {
+      if (!entry.value.reader.continueObserved(receipt, current)) return
+    }
+    const presented = editorPresentationMount.present(
+      editorPresentationHostRef.current,
+      <EditorWorkspacePage
+        entry={entry}
+        name={binding.name}
+        isCurrent={current}
+        subscribe={subscribeEditorSignals}
+        snapshot={editorSignalsSnapshot}
+        hasCloseDecisionHold={editorOwner.hasCloseDecisionHold}
+        isFileWatchRejected={() =>
+          editorWatchState.current.get(entry)?.rejectedSession === editorWatchSessionKeyRef.current
+        }
+        eligibilityRevision={editorAuthorityRevision}
+        save={save}
+        retry={() => {
+          if (current()) entry.value.reader.startReload()
+        }}
+        resolveConflict={resolveConflict}
+      />,
+      current,
+      subscribeEditorSignals
+    )
+    const token = presented ? editorPresentationMount.currentToken() : null
+    if (token) editorPresentationOwner.current = { token, entry, binding }
+    return () => {
+      if (token) {
+        editorPresentationMount.conceal(token)
+        if (editorPresentationOwner.current?.token === token) editorPresentationOwner.current = null
+      }
+    }
+  }, [
+    activeEditorBinding,
+    activeEditorEntry,
+    activeEditorTab?.id,
+    activeEditorVisible,
+    editorAuthorityRevision,
+    editorAccessState,
+    editorPresentationHostRef,
+    editorPresentationMount,
+    editorPresentationRecovery,
+    editorSignalsSnapshot,
+    isEditorTabCurrent,
+    startEditorSave,
+    subscribeEditorSignals,
+  ])
+  React.useLayoutEffect(() => {
+    if (!editorPresentationHost || !activeEditorEntry || !activeEditorBinding) return
+    const current = () => isEditorTabCurrent(activeEditorEntry, activeEditorBinding)
+    const owner = editorPresentationOwner.current
+    const token = editorPresentationMount.currentToken()
+    if (token) {
+      if (
+        owner?.token === token &&
+        owner.entry === activeEditorEntry &&
+        owner.binding === activeEditorBinding
+      )
+        editorPresentationMount.rehost(editorPresentationHost, token, current)
+      return
+    }
+    if (editorPresentationHost.isConnected && activeEditorVisible && current())
+      setEditorPresentationRecovery(revision => revision + 1)
+  }, [
+    activeEditorBinding,
+    activeEditorEntry,
+    activeEditorVisible,
+    editorPresentationHost,
+    editorPresentationMount,
+    isEditorTabCurrent,
+  ])
+
+  const editorCloseDialog = (() => {
+    if (!editorCloseTarget) return null
+    const tabs = vm.getWorkspaceTabsSnapshot?.() ?? workspaceTabs
+    const tab = editorCloseTarget.tabId
+      ? tabs.tabs.find(
+          candidate =>
+            candidate.id === editorCloseTarget.tabId &&
+            candidate.kind === 'editor' &&
+            candidate.editor?.workspaceIncarnation === editorCloseTarget.workspaceId &&
+            candidate.editor.entryIncarnation === editorCloseTarget.entryId
+        )
+      : null
+    const entry = editorOwner.getLiveEntryForLifecycle(
+      editorCloseTarget.workspaceId,
+      editorCloseTarget.entryId
+    )
+    if ((editorCloseTarget.source === 'tab' && !tab) || !entry) return null
+    const reader = entry.value.reader
+    const projection = reader.presentation()
+    const visible = projection.kind === 'visible'
+    const compositionPending = reader.captureComposition() !== null
+    const unresolved = reader.hasUnresolvedText()
+    const writeRestricted = reader.writeRestrictionState().active
+    const saveRisk = reader.captureSaveRisk()
+    const remoteRisk = saveRisk.requiresWarning
+    const riskAcknowledged =
+      editorCloseRiskAcknowledged?.workspaceId === editorCloseTarget.workspaceId &&
+      editorCloseRiskAcknowledged.entryId === editorCloseTarget.entryId &&
+      editorCloseRiskAcknowledged.revision === saveRisk.revision
+    const closeCurrent = () => {
+      const current = vm.getWorkspaceTabsSnapshot?.() ?? workspaceTabsRef.current
+      const currentTab = editorCloseTarget.tabId
+        ? current.tabs.find(candidate => candidate.id === editorCloseTarget.tabId)
+        : null
+      return (
+        editorOwner.getLiveEntryForLifecycle(
+          editorCloseTarget.workspaceId,
+          editorCloseTarget.entryId
+        ) === entry &&
+        (editorCloseTarget.source === 'document' ||
+          Boolean(
+            currentTab?.kind === 'editor' &&
+            currentTab.editor?.workspaceIncarnation === editorCloseTarget.workspaceId &&
+            currentTab.editor.entryIncarnation === editorCloseTarget.entryId
+          ))
+      )
+    }
+    const revealTab =
+      editorCloseTarget.source === 'document' && visible
+        ? workspaceTabsRef.current.tabs.find(
+            candidate =>
+              candidate.kind === 'editor' &&
+              candidate.editor?.workspaceIncarnation === editorCloseTarget.workspaceId &&
+              candidate.editor.entryIncarnation === editorCloseTarget.entryId
+          )
+        : undefined
+    const closeResolvedTab = () => {
+      if (!closeCurrent() || reader.hasUnresolvedText()) return
+      setEditorCloseTarget(null)
+      setEditorCloseRiskAcknowledged(null)
+      if (editorCloseTarget.tabId)
+        handleCloseWorkspaceTab(editorCloseTarget.tabId, editorCloseTarget.closeHold.token)
+    }
+    if (!visible) {
+      return (
+        <ConfirmDialog
+          title="Editor unavailable"
+          body={
+            <>
+              <p>
+                The editor contents are concealed, so no file name or text is shown. Retry current
+                access or cancel to keep the draft.
+              </p>
+              <Button
+                onClick={() => {
+                  if (closeCurrent())
+                    editorOwner.requestConcealedProof(
+                      editorCloseTarget.workspaceId,
+                      editorCloseTarget.entryId
+                    )
+                }}
+              >
+                Retry current access
+              </Button>
+              {remoteRisk && <p>An earlier Save may still finish on the server.</p>}
+              {remoteRisk && (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={riskAcknowledged}
+                    onChange={event =>
+                      setEditorCloseRiskAcknowledged(
+                        event.currentTarget.checked
+                          ? {
+                              workspaceId: editorCloseTarget.workspaceId,
+                              entryId: editorCloseTarget.entryId,
+                              revision: reader.captureSaveRisk().revision,
+                            }
+                          : null
+                      )
+                    }
+                  />
+                  I understand the earlier Save may still change the file.
+                </label>
+              )}
+            </>
+          }
+          cancelLabel="Keep editor work"
+          confirmLabel={
+            compositionPending ? 'Abandon unfinished composition' : 'Abandon hidden editor work'
+          }
+          onCancel={() => {
+            setEditorCloseTarget(null)
+            setEditorCloseRiskAcknowledged(null)
+          }}
+          onConfirm={() => {
+            if (compositionPending) {
+              const receipt = editorOwner.captureEntryComposition(
+                editorCloseTarget.workspaceId,
+                editorCloseTarget.entryId
+              )
+              if (receipt)
+                editorOwner.abandonEntryComposition(
+                  editorCloseTarget.workspaceId,
+                  editorCloseTarget.entryId,
+                  receipt
+                )
+              return
+            }
+            if (!closeCurrent() || (remoteRisk && !riskAcknowledged)) return
+            const receipt = editorOwner.captureHiddenAbandonment(
+              editorCloseTarget.workspaceId,
+              editorCloseTarget.entryId,
+              editorAuthorityRevision
+            )
+            if (!receipt) return
+            const applied = editorOwner.applyHiddenAbandonment(
+              editorCloseTarget.workspaceId,
+              editorCloseTarget.entryId,
+              receipt,
+              riskAcknowledged,
+              closeCurrent
+            )
+            if (applied) {
+              setEditorCloseTarget(null)
+              setEditorCloseRiskAcknowledged(null)
+              if (editorCloseTarget.tabId)
+                handleCloseWorkspaceTab(editorCloseTarget.tabId, editorCloseTarget.closeHold.token)
+            }
+          }}
+          tone="danger"
+        />
+      )
+    }
+    const activeBinding = activeEditorEntry === entry ? activeEditorBinding : null
+    return (
+      <ConfirmDialog
+        title={
+          editorCloseTarget.source === 'document'
+            ? 'Resolve editor work before closing'
+            : unresolved
+              ? 'Resolve editor work before closing'
+              : 'Close editor tab?'
+        }
+        body={
+          <>
+            <p>
+              {unresolved
+                ? writeRestricted
+                  ? `Unsaved work in ${projection.name}. Write access could not be confirmed. Attempt Save may modify the file; Discard restores the saved local base.`
+                  : `Unsaved work in ${projection.name}. Save is a real conditional file write. Discard restores the saved local base.`
+                : editorCloseTarget.source === 'document'
+                  ? 'The selected editor work is saved.'
+                  : `The work in ${projection.name} is saved. You can close this editor tab.`}
+            </p>
+            {compositionPending && (
+              <p>
+                The editor has unfinished text composition. Abandoning it keeps previously accepted
+                text.
+              </p>
+            )}
+            {remoteRisk && (
+              <>
+                <p>
+                  An earlier Save may still finish on the server after its local result became
+                  uncertain.
+                </p>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={riskAcknowledged}
+                    onChange={event =>
+                      setEditorCloseRiskAcknowledged(
+                        event.currentTarget.checked
+                          ? {
+                              workspaceId: editorCloseTarget.workspaceId,
+                              entryId: editorCloseTarget.entryId,
+                              revision: reader.captureSaveRisk().revision,
+                            }
+                          : null
+                      )
+                    }
+                  />
+                  I understand the earlier Save may still change the file.
+                </label>
+              </>
+            )}
+            {revealTab && (
+              <Button
+                onClick={() => {
+                  const intent = editorCloseTarget.presentationIntent
+                  if (
+                    intent === undefined ||
+                    !vm.isNavigationIntentCurrent(intent) ||
+                    !closeCurrent() ||
+                    editorOwner.getLiveEntryForLifecycle(
+                      editorCloseTarget.workspaceId,
+                      editorCloseTarget.entryId
+                    ) !== entry
+                  )
+                    return
+                  vm.beginUserNavigationIntent()
+                  setEditorCloseTarget(null)
+                  setEditorCloseRiskAcknowledged(null)
+                  activateAndLaunch(state => selectWorkspaceTab(state, revealTab.id))
+                }}
+              >
+                Reveal
+              </Button>
+            )}
+            {unresolved && !compositionPending && (
+              <Button
+                disabled={
+                  !activeBinding?.isCurrent() ||
+                  reader.hasActiveSave() ||
+                  reader.sourceRestrictionState() !== null
+                }
+                onClick={() => {
+                  if (closeCurrent() && activeBinding?.isCurrent())
+                    startEditorSave(entry, activeBinding, writeRestricted ? 'recovery' : 'ordinary')
+                }}
+              >
+                {writeRestricted ? 'Attempt Save (may modify file)' : 'Save draft'}
+              </Button>
+            )}
+          </>
+        }
+        cancelLabel="Keep editing"
+        confirmLabel={
+          compositionPending
+            ? 'Abandon unfinished composition'
+            : unresolved
+              ? editorCloseTarget.source === 'document'
+                ? 'Discard draft'
+                : 'Discard and close tab'
+              : editorCloseTarget.source === 'document'
+                ? 'Continue'
+                : 'Close tab'
+        }
+        onCancel={() => {
+          setEditorCloseTarget(null)
+          setEditorCloseRiskAcknowledged(null)
+        }}
+        onConfirm={() => {
+          if (!closeCurrent()) return
+          if (compositionPending) {
+            reader.abandonVisibleComposition()
+            return
+          }
+          if (remoteRisk && !riskAcknowledged) return
+          if (unresolved) {
+            if (
+              !reader.discardVisibleDraft({
+                riskRevision: saveRisk.revision,
+                warningAcknowledged: riskAcknowledged,
+              })
+            )
+              return
+          }
+          if (editorCloseTarget.source === 'document') {
+            setEditorCloseTarget(null)
+            setEditorCloseRiskAcknowledged(null)
+          } else closeResolvedTab()
+        }}
+        tone={unresolved && !compositionPending ? 'danger' : 'primary'}
+      />
+    )
+  })()
 
   const closePluginGfsPreview = React.useCallback(() => {
     setPluginGfsPreview(null)
@@ -1983,7 +3235,12 @@ export function App() {
     ): LaunchId | null => {
       const tabId = nextChatTabId()
       return activateAndLaunch(
-        state => openAppTab(state, { id: tabId, appRef: app.appRef, title: app.label }),
+        state =>
+          openAppTab(state, {
+            id: tabId,
+            appRef: app.appRef,
+            title: app.label,
+          }),
         () => seedLaunchConversation(conversationOrigin),
         { kind: 'newTab', tabId, app }
       )
@@ -2008,6 +3265,26 @@ export function App() {
     },
     [activeConversationOrigin, sandboxUiConversationOrigin, vm.handleNavSelect]
   )
+
+  // Entering All sessions behaves like revealing a chat full screen: the list has
+  // no drawer, so the drawer intent and the app conversation origin are dropped
+  // here. If the intent survived, a chat opened from the list would leave an
+  // empty drawer and a blank chat on the next Files tab. The origin is cleared
+  // the same way every non-apps route clears it in
+  // getConversationOriginForNavigation; it is only read when no chat is active.
+  // The cost: Files (drawer open) → All sessions → Files no longer reopens it.
+  const handleOpenSessionsSection = React.useCallback(
+    (agentFilter: string | null) => {
+      setSandboxUiConversationOrigin(null)
+      setChatDrawerOpen(false)
+      vm.openSessionsSection(agentFilter)
+    },
+    [vm.openSessionsSection]
+  )
+
+  const handleShowAllSessions = React.useCallback(() => {
+    handleOpenSessionsSection(null)
+  }, [handleOpenSessionsSection])
 
   const handleOpenSandboxUiApp = React.useCallback(
     (app: ActiveSandboxUiApp) => {
@@ -2981,35 +4258,92 @@ export function App() {
   // in sync. `reconcileWorkspaceChatTab` is idempotent (returns the same
   // reference when already aligned), so this never ping-pongs with the reveal
   // paths and never drives a chat switch itself.
+  const lastChatReconciliationRef = React.useRef<{
+    workspace: typeof workspaceTabs
+    agentRef: string
+    chatId: string | null
+    title: string | undefined
+    navItem: typeof vm.navItem
+    drawerVisible: boolean
+  } | null>(null)
   React.useEffect(() => {
     if ((vm.navItem !== DESKTOP_ROUTES.chat && !chatDrawerVisible) || !vm.selectedAgent) return
     const active = {
       agentRef: vm.selectedAgent as string,
       chatId: vm.activeChatId ?? null,
-      title: findConversationEntry(
-        vm.chatList,
-        vm.latestChatSessions,
-        vm.selectedAgent,
-        vm.activeChatId
-      )?.title,
+      title: findConversationEntry(vm.sessionUnion, vm.selectedAgent, vm.activeChatId)?.title,
     }
+    const previous = lastChatReconciliationRef.current
+    if (
+      previous?.workspace === workspaceTabs &&
+      previous.agentRef === active.agentRef &&
+      previous.chatId === active.chatId &&
+      previous.title === active.title &&
+      previous.navItem === vm.navItem &&
+      previous.drawerVisible === chatDrawerVisible
+    )
+      return
     const id = nextChatTabId()
     setWorkspaceTabs(state => {
-      const reconciled = reconcileWorkspaceChatTab(state, active, id)
-      if (reconciled === state) return state
+      if (
+        state !== workspaceTabs ||
+        !vm.isNavigationIntentCurrent(vm.navigationIntentSequence) ||
+        !vm.isChatProjectionCurrent(active.agentRef, active.chatId)
+      ) {
+        return state
+      }
+      const currentActive = activeWorkspaceTab(state)
+      const addressedBlank =
+        currentActive?.kind === 'chat' && currentActive.chat?.chatId === null
+          ? currentActive
+          : chatDrawerVisible
+            ? state.tabs.find(
+                tab =>
+                  tab.id === vm.lastActiveChatTabId &&
+                  tab.kind === 'chat' &&
+                  tab.chat?.chatId === null
+              )
+            : undefined
+      if (
+        active.chatId === null &&
+        addressedBlank?.draftOwnerId &&
+        addressedBlank.chat?.agentRef != null &&
+        addressedBlank.chat.agentRef !== active.agentRef
+      )
+        return state
+      const reconciled = reconcileWorkspaceChatTab(
+        state,
+        active,
+        id,
+        ownerId =>
+          hasComposerDraftForWorkspaceOwner(ownerId) || hasComposerAttachmentOwnerContent(ownerId),
+        addressedBlank?.id
+      )
       // Drawer mode: the active tab is the app tab. Keep the chat tab reconcile
       // created/aligned (so the switcher lists it) but DON'T let it steal the
       // active slot — activating a chat tab would flip navItem to chat and tear
       // the embed down.
-      const current = activeWorkspaceTab(state)
-      if (current && current.kind !== 'chat') {
+      if (currentActive && currentActive.kind !== 'chat') {
         // Drawer mode: keep the app tab active. When reconcile only moved
-        // `activeTabId` (the tab list is unchanged), return `state` unchanged so
-        // the idempotent same-reference bail this effect relies on still holds —
-        // rebuilding an equal object would force one extra render per change.
-        return reconciled.tabs === state.tabs
-          ? state
-          : { tabs: reconciled.tabs, activeTabId: state.activeTabId }
+        // `activeTabId` (so the tab list is unchanged), preserve the exact state
+        // reference so this effect remains idempotent.
+        const result =
+          reconciled.tabs === state.tabs
+            ? state
+            : { tabs: reconciled.tabs, activeTabId: state.activeTabId }
+        lastChatReconciliationRef.current = {
+          workspace: result,
+          ...active,
+          navItem: vm.navItem,
+          drawerVisible: chatDrawerVisible,
+        }
+        return result
+      }
+      lastChatReconciliationRef.current = {
+        workspace: reconciled,
+        ...active,
+        navItem: vm.navItem,
+        drawerVisible: chatDrawerVisible,
       }
       return reconciled
     })
@@ -3017,11 +4351,15 @@ export function App() {
     chatDrawerVisible,
     nextChatTabId,
     setWorkspaceTabs,
+    workspaceTabs,
     vm.activeChatId,
-    vm.chatList,
-    vm.latestChatSessions,
     vm.navItem,
+    vm.navigationIntentSequence,
+    vm.isNavigationIntentCurrent,
+    vm.isChatProjectionCurrent,
+    vm.lastActiveChatTabId,
     vm.selectedAgent,
+    vm.sessionUnion,
   ])
 
   // Reset ephemeral UI + the workspace store when the authenticated principal
@@ -3049,6 +4387,7 @@ export function App() {
     setChatSwitcherFocusRequestId(0)
   }, [vm.authenticatedPrincipalIdentity])
 
+  const commandActiveTab = workspaceTabs.tabs.find(tab => tab.id === workspaceTabs.activeTabId)
   const desktopCommandContext = React.useMemo(
     () => ({
       tabCount: workspaceTabs.tabs.length,
@@ -3071,10 +4410,21 @@ export function App() {
       appMounted:
         vm.navItem === DESKTOP_ROUTES.apps && Boolean(activeSandboxUiApp) && sandboxUiMounted,
       applicationBusy: vm.busy,
+      editorWorkAvailable: editorOwner.hasOffscreenUnresolvedWork(
+        commandActiveTab?.kind === 'editor'
+          ? (commandActiveTab.editor?.workspaceIncarnation ?? null)
+          : null,
+        commandActiveTab?.kind === 'editor'
+          ? (commandActiveTab.editor?.entryIncarnation ?? null)
+          : null
+      ),
     }),
     [
       activeSandboxUiApp,
       chatDrawerVisible,
+      commandActiveTab,
+      editorOwner,
+      editorOwnerRevision,
       sandboxUiMounted,
       vm.activeChatId,
       vm.busy,
@@ -3114,8 +4464,14 @@ export function App() {
       }
       const command = getDesktopCommand(commandId)
       if (origin !== 'palette' && hasBlockingDesktopDialog()) return
-      const state = workspaceTabsRef.current
-      if (!isDesktopCommandEligible(command, desktopCommandContext)) return
+      const state = vm.getWorkspaceTabs()
+      if (
+        !isDesktopCommandEligible(command, {
+          ...desktopCommandContext,
+          tabCount: state.tabs.length,
+        })
+      )
+        return
       // Universal tab commands: activate a tab then reveal its content (chat load
       // / app relaunch / DOM route). `tabs.*` cycle over ALL tabs; `chat.*` are
       // chat-specific.
@@ -3142,6 +4498,26 @@ export function App() {
           setCommandPaletteReturnToSandbox(origin === 'shortcut-sandbox')
           setCommandPaletteOpen(true)
         }
+        return
+      }
+      if (commandId === 'editor.unsavedEdits') {
+        const current = workspaceTabsRef.current
+        const active = current.tabs.find(tab => tab.id === current.activeTabId)
+        const target = editorOwner.captureNextOffscreenCloseTarget(
+          active?.kind === 'editor' ? (active.editor?.workspaceIncarnation ?? null) : null,
+          active?.kind === 'editor' ? (active.editor?.entryIncarnation ?? null) : null
+        )
+        if (!target) return
+        const navigationIntent = vm.navigationIntentSequence
+        setCommandPaletteOpen(false)
+        setCommandPaletteReturnToSandbox(false)
+        requestAnimationFrame(() => {
+          window.dispatchEvent(
+            new CustomEvent('editor:close-resolution-requested', {
+              detail: { target, navigationIntent },
+            })
+          )
+        })
         return
       }
       if (origin === 'palette') {
@@ -3251,10 +4627,14 @@ export function App() {
           // belongs to the drawer's chat (selectedAgent, activeChatId). Reveal it
           // in place so focus lands on the drawer's live composer.
           if (vm.selectedAgent) {
+            // A keyboard shortcut on the agent already selected is not a choice
+            // to wake its host: without a chat it does not wake (sending handles
+            // a cold host), and with one it reuses the open chat's switch.
             vm.handleSelectChatAgent(vm.selectedAgent, {
               ...(vm.activeChatId ? { chatId: vm.activeChatId } : {}),
               selectLatest: false,
               keepNavItem: true,
+              wake: false,
             })
           }
         } else {
@@ -3302,6 +4682,7 @@ export function App() {
       vm.handleLogout,
       vm.handleSelectChatAgent,
       vm.beginUserNavigationIntent,
+      vm.getWorkspaceTabs,
       vm.isAuthenticated,
       vm.navItem,
       vm.selectedAgent,
@@ -3484,6 +4865,7 @@ export function App() {
       statusTone: vm.statusTone,
       isAuthenticated: vm.isAuthenticated,
       sessionGeneration: vm.sessionGeneration,
+      presentationLifetimeId: vm.presentationLifetimeId,
       me: vm.me,
       email: vm.email,
       password: vm.password,
@@ -3560,6 +4942,7 @@ export function App() {
       vm.hasDependencyOutage,
       vm.isAuthenticated,
       vm.sessionGeneration,
+      vm.presentationLifetimeId,
       vm.loadSession,
       vm.loginScreen,
       vm.me,
@@ -3618,11 +5001,15 @@ export function App() {
       handleOpenAgentWorkspace: vm.handleOpenAgentWorkspace,
       handleSelectChatAgent: handleSelectChatAgentWithTabs,
       handleBackToAgents: vm.handleBackToAgents,
+      // The wrapper, not vm.openSessionsSection: entering the list must also drop
+      // the drawer intent and the app conversation origin.
+      openSessionsSection: handleOpenSessionsSection,
     }),
     [
       vm.handleBackToAgents,
       vm.handleNavSelect,
       vm.handleOpenAgentWorkspace,
+      handleOpenSessionsSection,
       handleSelectChatAgentWithTabs,
       vm.agentWorkspaceAgent,
       vm.navItem,
@@ -3700,11 +5087,13 @@ export function App() {
       activeChatId: vm.activeChatId,
       chatList: vm.chatList,
       chatListLoading: vm.chatListLoading,
-      chatListMoreLoading: vm.chatListMoreLoading,
       chatListHasMoreRemoteSessions: vm.chatListHasMoreRemoteSessions,
       latestChatSessions: vm.latestChatSessions,
       latestChatSessionsLoading: vm.latestChatSessionsLoading,
-      loadMoreChatSessions: vm.loadMoreChatSessions,
+      sessionUnion: vm.sessionUnion,
+      sessionsTableFeed: vm.sessionsTableFeed,
+      heldAgentRefs: vm.heldAgentRefs,
+      mountSessionsTableFeed: vm.mountSessionsTableFeed,
       sessionStateByChatId: vm.sessionStateByChatId,
       sessionStateByChatKey: vm.sessionStateByChatKey,
     }),
@@ -3712,11 +5101,13 @@ export function App() {
       vm.activeChatId,
       vm.chatList,
       vm.chatListLoading,
-      vm.chatListMoreLoading,
       vm.chatListHasMoreRemoteSessions,
       vm.latestChatSessions,
       vm.latestChatSessionsLoading,
-      vm.loadMoreChatSessions,
+      vm.sessionUnion,
+      vm.sessionsTableFeed,
+      vm.heldAgentRefs,
+      vm.mountSessionsTableFeed,
       vm.sessionStateByChatId,
       vm.sessionStateByChatKey,
     ]
@@ -3729,20 +5120,46 @@ export function App() {
   }, [])
 
   const activeWorkspaceTabForComposer = activeWorkspaceTab(workspaceTabs)
-  const composerWorkspaceChatTabId = chatDrawerVisible
+  const drawerComposerTab = chatDrawerVisible
     ? (workspaceTabs.tabs.find(
+        tab =>
+          tab.id === vm.lastActiveChatTabId &&
+          tab.kind === 'chat' &&
+          (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
+          (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
+      ) ??
+      workspaceTabs.tabs.find(
         tab =>
           tab.kind === 'chat' &&
           (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
           (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
-      )?.id ?? null)
+      ))
+    : undefined
+  const composerWorkspaceChatTabId = chatDrawerVisible
+    ? (drawerComposerTab?.id ?? null)
     : activeWorkspaceTabForComposer?.kind === 'chat'
       ? activeWorkspaceTabForComposer.id
+      : null
+  const composerDraftOwnerId = chatDrawerVisible
+    ? drawerComposerTab?.draftOwnerId &&
+      (drawerComposerTab.chat?.chatId == null ||
+        isComposerDraftOwnerAttachmentLive(drawerComposerTab.draftOwnerId))
+      ? drawerComposerTab.draftOwnerId
+      : null
+    : activeWorkspaceTabForComposer?.kind === 'chat' &&
+        activeWorkspaceTabForComposer.draftOwnerId &&
+        (activeWorkspaceTabForComposer.chat?.chatId == null ||
+          isComposerDraftOwnerAttachmentLive(activeWorkspaceTabForComposer.draftOwnerId))
+      ? activeWorkspaceTabForComposer.draftOwnerId
       : null
   const chatComposerStateValue = React.useMemo(
     () => ({
       activeChatId: vm.activeChatId,
       workspaceChatTabId: composerWorkspaceChatTabId,
+      composerDraftOwnerId,
+      composerAttachmentOwnerKey: vm.composerAttachmentOwnerKey,
+      requiresWorkspaceDraftOwner:
+        !vm.activeChatId && (vm.navItem === DESKTOP_ROUTES.chat || chatDrawerVisible),
       composerImageAttachments: vm.composerImageAttachments,
       composerFileAttachments: vm.composerFileAttachments,
       composerFileRefusals: vm.composerFileRefusals,
@@ -3757,6 +5174,10 @@ export function App() {
     [
       vm.activeChatId,
       composerWorkspaceChatTabId,
+      composerDraftOwnerId,
+      vm.composerAttachmentOwnerKey,
+      vm.navItem,
+      chatDrawerVisible,
       vm.composerImageAttachments,
       vm.composerFileAttachments,
       vm.composerFileRefusals,
@@ -3770,10 +5191,56 @@ export function App() {
     ]
   )
 
-  const chatSemanticModels = React.useMemo(
-    () => buildLoadedChatSemanticModels(vm.activeMessages),
-    [vm.activeMessages]
+  const chatPresentationLifetime = presentationLifetimeFor(document)
+  const chatPresentationIdentity = React.useSyncExternalStore(
+    chatPresentationLifetime.subscribe,
+    chatPresentationLifetime.current,
+    chatPresentationLifetime.current
   )
+  const chatPresentationRevision = vm.chatPresentationRevision
+  const isChatPresentationCurrent = vm.isChatPresentationCurrent
+  const semanticChatId = vm.activeChatId
+  const semanticAgent = vm.selectedAgent
+  const semanticScope = vm.artifactPresentationScope
+  const semanticScopeRevision = vm.artifactPresentationRevision
+  const checkSemanticScope = vm.isArtifactPresentationScopeCurrent
+  const chatHostEpoch =
+    vm.selectedAgent && vm.getHostAuthorityEpoch ? vm.getHostAuthorityEpoch(vm.selectedAgent) : null
+  const chatSemanticOwner = React.useMemo(
+    () =>
+      new ChatSemanticFailureOwner(() =>
+        Boolean(
+          chatPresentationIdentity &&
+          chatPresentationLifetime.current() === chatPresentationIdentity &&
+          semanticAgent &&
+          semanticScope !== undefined &&
+          semanticScopeRevision !== undefined &&
+          chatHostEpoch !== null &&
+          isChatPresentationCurrent?.(semanticChatId, semanticAgent, chatPresentationRevision) &&
+          checkSemanticScope?.(semanticScope, semanticScopeRevision, semanticAgent, chatHostEpoch)
+        )
+      ),
+    [
+      chatPresentationIdentity,
+      chatPresentationLifetime,
+      semanticAgent,
+      semanticChatId,
+      semanticScope,
+      semanticScopeRevision,
+      checkSemanticScope,
+      chatHostEpoch,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+    ]
+  )
+  const chatSemanticStage = React.useMemo(
+    () => chatSemanticOwner.stage(vm.activeMessages, vm.chatMessagesLoading),
+    [chatSemanticOwner, vm.activeMessages, vm.chatMessagesLoading]
+  )
+  React.useLayoutEffect(() => {
+    chatSemanticOwner.commit(chatSemanticStage)
+  }, [chatSemanticOwner, chatSemanticStage])
+  const chatSemanticModels = chatSemanticStage.models
 
   const chatThreadStateValue = React.useMemo(
     () => ({
@@ -3788,6 +5255,16 @@ export function App() {
       progressByMessageId: vm.progressByMessageId,
       localSearchQuery: chatLocalSearchOpen ? chatLocalSearchState.query : '',
       localSearchCurrentMatch: chatLocalSearchOpen ? chatLocalSearchState.currentMatch : null,
+      artifactPresentationScope: vm.artifactPresentationScope,
+      artifactPresentationRevision: vm.artifactPresentationRevision,
+      hostAuthorityRevision: vm.hostAuthorityRevision,
+      getHostAuthorityEpoch: vm.getHostAuthorityEpoch,
+      isArtifactPresentationScopeCurrent: vm.isArtifactPresentationScopeCurrent,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+      semanticFailuresByMessageId: chatSemanticStage.failures,
+      canShowSemanticFailure: (messageId: string, source: string) =>
+        chatSemanticOwner.mayPresent(chatSemanticStage, messageId, source),
       semanticModelsByMessageId: new Map(
         chatSemanticModels.map(model => [model.messageId, model] as const)
       ),
@@ -3802,6 +5279,15 @@ export function App() {
       vm.handleLoadOlderMessages,
       vm.activityByMessageId,
       vm.progressByMessageId,
+      vm.artifactPresentationScope,
+      vm.artifactPresentationRevision,
+      vm.hostAuthorityRevision,
+      vm.getHostAuthorityEpoch,
+      vm.isArtifactPresentationScopeCurrent,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+      chatSemanticOwner,
+      chatSemanticStage,
       chatLocalSearchOpen,
       chatLocalSearchState,
       chatSemanticModels,
@@ -3900,7 +5386,7 @@ export function App() {
         <>
           <p>
             You are signed in to the REST API host{' '}
-            <strong>{pendingSwitchCurrentHost || 'unknown'}</strong>. The Profile UI link requests{' '}
+            <strong>{pendingSwitchCurrentHost || 'unknown'}</strong>. The Profile UI link requests
             the REST API host <strong>{pendingSwitchTargetHost || 'unknown'}</strong>. Switching
             will sign you out and interrupt activity in the current environment.
           </p>
@@ -3971,9 +5457,16 @@ export function App() {
   const drawerActiveChatTabId =
     chatWorkspaceTabs.find(
       tab =>
+        tab.id === vm.lastActiveChatTabId &&
         (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
         (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
-    )?.id ?? null
+    )?.id ??
+    chatWorkspaceTabs.find(
+      tab =>
+        (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
+        (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
+    )?.id ??
+    null
 
   const desktopUpdateRequiredDialog =
     vm.isAuthenticated && vm.desktopReleaseStatus?.updateRequired ? (
@@ -4020,320 +5513,405 @@ export function App() {
                           composerState={chatComposerStateValue}
                           threadState={chatThreadStateValue}
                         >
-                          <McpRuntimeProvider value={mcpRuntimeValue}>
-                            <DesktopStateProvider value={desktopStateValue}>
-                              <GfsDragSessionProvider>
-                                <GfsActionHost
-                                  pushToast={vm.pushToast}
-                                  refreshFilesLocation={refreshFilesLocation}
-                                  onActionOpenChange={gfsActionOverlay.onActionOpenChange}
-                                >
-                                  <main className="app-shell">
-                                    <SidebarNav
-                                      navItem={vm.navItem}
-                                      activeSandboxUiApp={activeSandboxUiApp}
-                                      availableSandboxUiApps={availableSandboxUiApps}
-                                      collapsed={sidebarCollapsed}
-                                      compactMode={compactNavigation}
-                                      compactMenuOpen={compactSidebarOpen}
-                                      onCompactMenuOpenChange={handleCompactSidebarOpenChange}
-                                      resize={sidebarResize}
-                                      onCollapsedChange={handleSidebarCollapsedChange}
-                                      onGfsMenuOpenChange={gfsActionOverlay.onGfsMenuOpenChange}
-                                      onNewChat={handleNewWorkspaceChatTab}
-                                      onOpenSandboxUiApp={handleOpenSandboxUiApp}
-                                      onSettingsMenuOpenChange={setSidebarSettingsMenuOpen}
-                                      onSelect={handleSidebarNavSelect}
-                                      onOpenFilesSection={vm.openFilesSection}
-                                      onOpenPreviewSection={vm.openPreviewSection}
-                                      onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
-                                      pushToast={vm.pushToast}
-                                      toggleRequestId={sidebarToggleRequestId}
-                                    />
-                                    <section
-                                      className="workspace-layout"
-                                      inert={compactSidebarOpen || undefined}
-                                    >
+                          <HostWakeProvider store={vm.hostWakeStore}>
+                            <McpRuntimeProvider value={mcpRuntimeValue}>
+                              <DesktopStateProvider value={desktopStateValue}>
+                                <GfsDragSessionProvider>
+                                  <GfsActionHost
+                                    pushToast={vm.pushToast}
+                                    refreshFilesLocation={refreshFilesLocation}
+                                    onActionOpenChange={gfsActionOverlay.onActionOpenChange}
+                                  >
+                                    <main className="app-shell">
+                                      <SidebarNav
+                                        navItem={vm.navItem}
+                                        activeSandboxUiApp={activeSandboxUiApp}
+                                        availableSandboxUiApps={availableSandboxUiApps}
+                                        collapsed={sidebarCollapsed}
+                                        compactMode={compactNavigation}
+                                        compactMenuOpen={compactSidebarOpen}
+                                        onCompactMenuOpenChange={handleCompactSidebarOpenChange}
+                                        resize={sidebarResize}
+                                        onCollapsedChange={handleSidebarCollapsedChange}
+                                        onGfsMenuOpenChange={gfsActionOverlay.onGfsMenuOpenChange}
+                                        onNewChat={handleNewWorkspaceChatTab}
+                                        onOpenSandboxUiApp={handleOpenSandboxUiApp}
+                                        onSettingsMenuOpenChange={setSidebarSettingsMenuOpen}
+                                        onSelect={handleSidebarNavSelect}
+                                        onShowAllSessions={handleShowAllSessions}
+                                        onOpenFilesSection={vm.openFilesSection}
+                                        onOpenPreviewSection={vm.openPreviewSection}
+                                        onEditFile={handleEditGfsResource}
+                                        onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
+                                        pushToast={vm.pushToast}
+                                        toggleRequestId={sidebarToggleRequestId}
+                                      />
                                       <section
-                                        ref={contentPanelRef}
-                                        className={`content-panel glass-card${
-                                          isAgentChatView ? ' content-panel--agent-chat' : ''
-                                        }${vm.navItem === DESKTOP_ROUTES.settings ? ' content-panel--settings' : ''} content-panel--titlebar-actions${
-                                          appNotificationDrawerOpen
-                                            ? ' content-panel--app-notification-drawer-open'
-                                            : ''
-                                        }${chatDrawerVisible ? ' content-panel--chat-drawer-open' : ''}`}
-                                        style={
-                                          chatDrawerVisible
-                                            ? // Only `--chat-drawer-width` lives here now: it feeds the
-                                              // universal tab-area gutter (`--app-header-utilities-width`).
-                                              // The rail's top/width are published by the RightRailShell
-                                              // itself (`--rail-*`), not inherited from the panel.
-                                              {
-                                                '--chat-drawer-width': `${chatDrawerResize.width}px`,
-                                              }
-                                            : undefined
-                                        }
+                                        className="workspace-layout"
+                                        inert={compactSidebarOpen || undefined}
                                       >
-                                        {/* Every route mounts the command-center header in the
+                                        <section
+                                          ref={contentPanelRef}
+                                          className={`content-panel glass-card${
+                                            isAgentChatView ? ' content-panel--agent-chat' : ''
+                                          }${vm.navItem === DESKTOP_ROUTES.settings ? ' content-panel--settings' : ''} content-panel--titlebar-actions${
+                                            appNotificationDrawerOpen
+                                              ? ' content-panel--app-notification-drawer-open'
+                                              : ''
+                                          }${chatDrawerVisible ? ' content-panel--chat-drawer-open' : ''}`}
+                                          style={
+                                            chatDrawerVisible
+                                              ? // Only `--chat-drawer-width` lives here now: it feeds the
+                                                // universal tab-area gutter (`--app-header-utilities-width`).
+                                                // The rail's top/width are published by the RightRailShell
+                                                // itself (`--rail-*`), not inherited from the panel.
+                                                {
+                                                  '--chat-drawer-width': `${chatDrawerResize.width}px`,
+                                                }
+                                              : undefined
+                                          }
+                                        >
+                                          {/* Every route mounts the command-center header in the
                                     window title bar via the same portal — the search
                                     pill and notification bell live in the title bar on
                                     all routes, never floating inline over the panel. */}
-                                        <TitlebarActionsPortal container={titlebarLeadingRoot}>
-                                          <CompactNavigationToggle
-                                            ref={compactSidebarTriggerRef}
-                                            expanded={compactSidebarOpen}
-                                            onClick={() =>
-                                              handleCompactSidebarOpenChange(!compactSidebarOpen)
-                                            }
-                                          />
-                                        </TitlebarActionsPortal>
-                                        <TitlebarActionsPortal container={titlebarActionsRoot}>
-                                          <AppHeader
-                                            placement="titlebar"
-                                            searchFocusRequestId={globalSearchFocusRequestId}
-                                            notificationOpenRequestId={notificationOpenRequestId}
-                                            notificationTrayMode={
-                                              notificationTrayUsesDrawer ? 'drawer' : 'overlay'
-                                            }
-                                            notificationTrayReady={notificationDrawerReady}
-                                            notificationTrayLeft={
-                                              notificationTrayUsesDrawer
-                                                ? notificationTrayLeft
-                                                : null
-                                            }
-                                            onNotificationTrayOpenChange={
-                                              setHeaderNotificationTrayOpen
-                                            }
-                                            onShellOverlayOpenChange={setHeaderShellOverlayOpen}
-                                            drawerAvailable={drawerAvailable}
-                                            chatDrawerOpen={chatDrawerVisible}
-                                            onToggleChatDrawer={toggleChatDrawer}
-                                          />
-                                        </TitlebarActionsPortal>
-                                        <ToastStack items={vm.toasts} onDismiss={vm.dismissToast} />
-                                        {sessionInvalidation && sessionInvalidationReadFailed ? (
-                                          <div
-                                            data-testid="sandbox-ui-session-revalidation-pending"
-                                            role="status"
-                                            aria-live="polite"
-                                          >
-                                            <StatusBanner tone="warn">
-                                              <span>
-                                                Could not verify pending links. Retry to check this
-                                                session.
-                                              </span>
-                                              <Button
-                                                color="neutral"
-                                                onClick={() => {
-                                                  setSessionInvalidationReadFailed(false)
-                                                  setSessionInvalidationRetryTick(
-                                                    value => value + 1
-                                                  )
-                                                }}
-                                                size="xs"
-                                                variant="outline"
-                                              >
-                                                Retry verification
-                                              </Button>
-                                            </StatusBanner>
-                                          </div>
-                                        ) : null}
-                                        {pendingSandboxUiDeepLinkRollback ? (
-                                          <div
-                                            className="app-link-rollback-pending"
-                                            data-testid="sandbox-ui-deep-link-rollback-pending"
-                                            role="status"
-                                            aria-live="polite"
-                                          >
-                                            <StatusBanner
-                                              tone="info"
-                                              text="This app link is waiting for the previous team restore to finish. It remains queued and cannot be retried yet."
+                                          <TitlebarActionsPortal container={titlebarLeadingRoot}>
+                                            <CompactNavigationToggle
+                                              ref={compactSidebarTriggerRef}
+                                              expanded={compactSidebarOpen}
+                                              onClick={() =>
+                                                handleCompactSidebarOpenChange(!compactSidebarOpen)
+                                              }
                                             />
-                                          </div>
-                                        ) : null}
-                                        {/* Single global strip: driven by the universal
+                                          </TitlebarActionsPortal>
+                                          <TitlebarActionsPortal container={titlebarActionsRoot}>
+                                            <AppHeader
+                                              placement="titlebar"
+                                              searchFocusRequestId={globalSearchFocusRequestId}
+                                              notificationOpenRequestId={notificationOpenRequestId}
+                                              notificationTrayMode={
+                                                notificationTrayUsesDrawer ? 'drawer' : 'overlay'
+                                              }
+                                              notificationTrayReady={notificationDrawerReady}
+                                              notificationTrayLeft={
+                                                notificationTrayUsesDrawer
+                                                  ? notificationTrayLeft
+                                                  : null
+                                              }
+                                              onNotificationTrayOpenChange={
+                                                setHeaderNotificationTrayOpen
+                                              }
+                                              onShellOverlayOpenChange={setHeaderShellOverlayOpen}
+                                              drawerAvailable={drawerAvailable}
+                                              chatDrawerOpen={chatDrawerVisible}
+                                              onToggleChatDrawer={toggleChatDrawer}
+                                            />
+                                          </TitlebarActionsPortal>
+                                          <ToastStack
+                                            items={vm.toasts}
+                                            onDismiss={vm.dismissToast}
+                                          />
+                                          {sessionInvalidation && sessionInvalidationReadFailed ? (
+                                            <div
+                                              data-testid="sandbox-ui-session-revalidation-pending"
+                                              role="status"
+                                              aria-live="polite"
+                                            >
+                                              <StatusBanner tone="warn">
+                                                <span>
+                                                  Could not verify pending links. Retry to check
+                                                  this session.
+                                                </span>
+                                                <Button
+                                                  color="neutral"
+                                                  onClick={() => {
+                                                    setSessionInvalidationReadFailed(false)
+                                                    setSessionInvalidationRetryTick(
+                                                      value => value + 1
+                                                    )
+                                                  }}
+                                                  size="xs"
+                                                  variant="outline"
+                                                >
+                                                  Retry verification
+                                                </Button>
+                                              </StatusBanner>
+                                            </div>
+                                          ) : null}
+                                          {pendingSandboxUiDeepLinkRollback ? (
+                                            <div
+                                              className="app-link-rollback-pending"
+                                              data-testid="sandbox-ui-deep-link-rollback-pending"
+                                              role="status"
+                                              aria-live="polite"
+                                            >
+                                              <StatusBanner
+                                                tone="info"
+                                                text="This app link is waiting for the previous team restore to finish. It remains queued and cannot be retried yet."
+                                              />
+                                            </div>
+                                          ) : null}
+                                          {/* Single global strip: driven by the universal
                                     store, visible on every route above the
                                     per-kind seam so any tab is reachable from any
                                     tab. Hidden only when the workspace is empty. */}
-                                        {workspaceTabs.tabs.length > 0 && (
-                                          <WorkspaceTabStrip
-                                            tabs={visibleWorkspaceTabs}
-                                            activeTabId={
-                                              vm.appsPickerActive ? null : workspaceTabs.activeTabId
-                                            }
-                                            onClose={handleCloseWorkspaceTab}
-                                            onReorder={handleReorderWorkspaceTab}
-                                            onSelect={handleSelectWorkspaceTab}
-                                            panelId={
-                                              vm.navItem === DESKTOP_ROUTES.chat
-                                                ? 'chat-view-panel'
-                                                : undefined
-                                            }
-                                          />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.chat &&
-                                          (workspaceTabs.tabs.length === 0 ? (
-                                            <section
-                                              className="chat-view-workspace"
-                                              aria-label="Home"
-                                            >
-                                              <div className="chat-view-surface">
-                                                <div className="workspace-home-empty">
-                                                  <h2>Nothing open</h2>
-                                                  <Button onClick={handleNewWorkspaceChatTab}>
-                                                    New chat
-                                                  </Button>
-                                                  <p className="muted">
-                                                    or open something from the sidebar
-                                                  </p>
-                                                </div>
-                                              </div>
-                                            </section>
-                                          ) : (
-                                            <ChatViewWorkspace
-                                              localSearch={
-                                                chatLocalSearchOpen ? (
-                                                  <ChatLocalSearch
-                                                    models={chatSemanticModels}
-                                                    onClose={closeChatLocalSearch}
-                                                    onSearchStateChange={
-                                                      handleChatLocalSearchStateChange
-                                                    }
-                                                  />
-                                                ) : null
+                                          {workspaceTabs.tabs.length > 0 && (
+                                            <WorkspaceTabStrip
+                                              tabs={visibleWorkspaceTabs}
+                                              activeTabId={
+                                                vm.appsPickerActive
+                                                  ? null
+                                                  : workspaceTabs.activeTabId
                                               }
-                                              surfaceId="chat-view-panel"
-                                            >
-                                              <ChatPage scrollContainerRef={contentPanelRef} />
-                                            </ChatViewWorkspace>
-                                          ))}
-                                        {vm.navItem === DESKTOP_ROUTES.agents && (
-                                          <AgentsPage scrollContainerRef={contentPanelRef} />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.files && (
-                                          <FilesPage
-                                            key={activeFilesTabId ?? 'files'}
-                                            pushToast={vm.pushToast}
-                                            titlebarLeadingTarget={titlebarLeadingRoot}
-                                            workspaceTabId={activeFilesTabId ?? undefined}
-                                            pendingGfsUri={filesSeedPath}
-                                            pendingGfsDeepLink={
-                                              activeGfsDeepLinkForFiles
-                                                ? {
-                                                    id: activeGfsDeepLinkForFiles.id,
-                                                    uri: activeGfsDeepLinkForFiles.uri,
-                                                  }
-                                                : null
-                                            }
-                                            pendingGfsDeepLinkOwnerTabId={
-                                              activeGfsDeepLinkForFiles?.ownerTabId
-                                            }
-                                            isPendingGfsDeepLinkCurrent={isActiveGfsDeepLinkCurrent}
-                                            onExplicitNavigationIntent={
-                                              vm.beginUserNavigationIntent
-                                            }
-                                            onPendingGfsDeepLinkOutcome={handleGfsDeepLinkOutcome}
-                                            registerLocationRefresh={registerFilesLocationRefresh}
-                                            onResolvedLocationChange={setFilesResolvedLocation}
-                                            onLocationChange={handleActiveFilesLocationChange}
-                                            onOpenPreview={vm.openPreviewSection}
-                                            onOpenPendingGfsPreview={openActiveGfsDeepLinkPreview}
-                                            routeDialogRequestId={gfsRouteDialogRequestId}
-                                            onRouteDialogRequestHandled={
-                                              handleGfsRouteDialogRequestHandled
-                                            }
-                                          />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.preview &&
-                                          activePreviewPayload && (
-                                            <FilePreviewPage
-                                              key={activePreviewTabId ?? 'preview'}
-                                              gfsUri={activePreviewPayload.gfsUri}
-                                              fileName={activePreviewTab?.title ?? 'Preview'}
-                                              fileKind={activePreviewPayload.fileKind}
-                                              mimeType={activePreviewPayload.mimeType}
-                                              byteLength={activePreviewPayload.byteLength}
-                                              reloadVersion={activePreviewPayload.reloadVersion}
-                                              unavailable={activePreviewPayload.unavailable}
-                                              pushToast={vm.pushToast}
-                                              onOpenRoute={handleOpenGfsRoute}
-                                              onRenameCommitted={renamedUri => {
-                                                void refreshOpenPreview(renamedUri)
-                                              }}
-                                              titlebarLeadingTarget={titlebarLeadingRoot}
+                                              onClose={handleCloseWorkspaceTab}
+                                              canClose={canCloseWorkspaceTab}
+                                              onReorder={handleReorderWorkspaceTab}
+                                              onSelect={handleSelectWorkspaceTab}
+                                              panelId={
+                                                vm.navItem === DESKTOP_ROUTES.chat
+                                                  ? 'chat-view-panel'
+                                                  : undefined
+                                              }
                                             />
                                           )}
-                                        {vm.navItem === DESKTOP_ROUTES.connectors && (
-                                          <McpServersPage />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.plugins && <WorkflowsPage />}
-                                        {vm.navItem === DESKTOP_ROUTES.apps && (
-                                          <SandboxUiPage
-                                            embed={embed}
-                                            activeAppRef={activeTabAppRef}
-                                            refreshError={embedRefreshError}
-                                            boundsRefreshKey={sandboxUiBoundsRefreshKey}
-                                            currentTeamId={vm.currentTeamId}
-                                            headerShellOverlayOpen={
-                                              headerShellOverlayOpen || commandPaletteOpen
-                                            }
-                                            sidebarShellOverlayOpen={
-                                              sidebarSettingsMenuOpen ||
-                                              compactSidebarOpen ||
-                                              gfsActionOverlay.overlayOpen
-                                            }
-                                            toastShellOverlayOpen={vm.toasts.length > 0}
-                                            deepLinkShellOverlayOpen={
-                                              sandboxUiDeepLinkDialog !== null ||
-                                              gfsDeepLinkDialog !== null
-                                            }
-                                            appRootOverlayOpen={appRootOverlayOpen}
-                                            chatShellOverlayOpen={chatShellOverlayOpen}
-                                            localSearchRequestId={sandboxLocalSearchRequestId}
-                                            titlebarLeadingContainer={titlebarLeadingRoot}
-                                            onLaunchApp={handleOpenSandboxUiApp}
-                                            onRefresh={refreshActiveApp}
-                                            onRelaunch={relaunchActiveApp}
-                                            onEmbedBoundsApplied={handleSandboxUiBoundsApplied}
-                                            onEmbedSlotTopChange={setChatDrawerEmbedTop}
-                                            onEmbedSlotRightChange={setNotificationTrayLeft}
-                                            onNotify={vm.pushToast}
-                                          />
-                                        )}
-                                        {vm.navItem === DESKTOP_ROUTES.settings && (
-                                          <SettingsPage
-                                            shortcutsFocusRequestId={settingsShortcutsRequestId}
-                                            notificationSettings={vm.notificationSettings}
-                                            desktopNotificationPermission={
-                                              vm.desktopNotificationPermission
-                                            }
-                                            themeMode={themeMode}
-                                            onNotify={vm.pushToast}
-                                            onThemeModeChange={setThemeMode}
-                                            onNotificationSoundVolumeChange={
-                                              vm.setNotificationSoundVolume
-                                            }
-                                            onPlayNotificationSoundPreview={
-                                              vm.playNotificationSoundPreview
-                                            }
-                                            onSaveNotificationSettings={vm.saveNotificationSettings}
-                                            channelNotificationPreferences={
-                                              vm.channelNotificationPreferences
-                                            }
-                                            channelNotificationPreferencesLoading={
-                                              vm.channelNotificationPreferencesLoading
-                                            }
-                                            channelNotificationPreferencesSaving={
-                                              vm.channelNotificationPreferencesSaving
-                                            }
-                                            onSaveChannelNotificationPreferences={
-                                              vm.saveChannelNotificationPreferences
-                                            }
-                                          />
-                                        )}
-                                      </section>
-                                      {/* Universal chat drawer (mini-spec 04a §B/§D):
+                                          {vm.navItem === DESKTOP_ROUTES.chat &&
+                                            (workspaceTabs.tabs.length === 0 ? (
+                                              <section
+                                                className="chat-view-workspace"
+                                                aria-label="Home"
+                                              >
+                                                <div className="chat-view-surface">
+                                                  <div className="workspace-home-empty">
+                                                    <h2>Nothing open</h2>
+                                                    <Button onClick={handleNewWorkspaceChatTab}>
+                                                      New chat
+                                                    </Button>
+                                                    <p className="muted">
+                                                      or open something from the sidebar
+                                                    </p>
+                                                  </div>
+                                                </div>
+                                              </section>
+                                            ) : (
+                                              <ChatViewWorkspace
+                                                localSearch={
+                                                  chatLocalSearchOpen ? (
+                                                    <ChatLocalSearch
+                                                      models={chatSemanticModels}
+                                                      onClose={closeChatLocalSearch}
+                                                      onSearchStateChange={
+                                                        handleChatLocalSearchStateChange
+                                                      }
+                                                    />
+                                                  ) : null
+                                                }
+                                                surfaceId="chat-view-panel"
+                                              >
+                                                <ChatPage scrollContainerRef={contentPanelRef} />
+                                              </ChatViewWorkspace>
+                                            ))}
+                                          {vm.navItem === DESKTOP_ROUTES.agents && (
+                                            <AgentsPage scrollContainerRef={contentPanelRef} />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.files && (
+                                            <FilesPage
+                                              key={activeFilesTabId ?? 'files'}
+                                              pushToast={vm.pushToast}
+                                              onEdit={handleEditGfsResource}
+                                              titlebarLeadingTarget={titlebarLeadingRoot}
+                                              workspaceTabId={activeFilesTabId ?? undefined}
+                                              pendingGfsUri={filesSeedPath}
+                                              pendingGfsDeepLink={
+                                                activeGfsDeepLinkForFiles
+                                                  ? {
+                                                      id: activeGfsDeepLinkForFiles.id,
+                                                      uri: activeGfsDeepLinkForFiles.uri,
+                                                    }
+                                                  : null
+                                              }
+                                              pendingGfsDeepLinkOwnerTabId={
+                                                activeGfsDeepLinkForFiles?.ownerTabId
+                                              }
+                                              isPendingGfsDeepLinkCurrent={
+                                                isActiveGfsDeepLinkCurrent
+                                              }
+                                              onExplicitNavigationIntent={
+                                                vm.beginUserNavigationIntent
+                                              }
+                                              onPendingGfsDeepLinkOutcome={handleGfsDeepLinkOutcome}
+                                              registerLocationRefresh={registerFilesLocationRefresh}
+                                              onResolvedLocationChange={setFilesResolvedLocation}
+                                              onLocationChange={handleActiveFilesLocationChange}
+                                              onOpenPreview={vm.openPreviewSection}
+                                              onOpenPendingGfsPreview={openActiveGfsDeepLinkPreview}
+                                              routeDialogRequestId={gfsRouteDialogRequestId}
+                                              onRouteDialogRequestHandled={
+                                                handleGfsRouteDialogRequestHandled
+                                              }
+                                            />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.preview &&
+                                            activePreviewPayload && (
+                                              <FilePreviewPage
+                                                key={activePreviewTabId ?? 'preview'}
+                                                appearance={themeMode}
+                                                gfsUri={activePreviewPayload.gfsUri}
+                                                fileName={activePreviewTab?.title ?? 'Preview'}
+                                                fileKind={activePreviewPayload.fileKind}
+                                                mimeType={activePreviewPayload.mimeType}
+                                                byteLength={activePreviewPayload.byteLength}
+                                                reloadVersion={activePreviewPayload.reloadVersion}
+                                                unavailable={activePreviewPayload.unavailable}
+                                                pushToast={vm.pushToast}
+                                                onEdit={handleEditGfsResource}
+                                                onOpenRoute={handleOpenGfsRoute}
+                                                onRenameCommitted={renamedUri => {
+                                                  void refreshOpenPreview(renamedUri)
+                                                }}
+                                                titlebarLeadingTarget={titlebarLeadingRoot}
+                                              />
+                                            )}
+                                          {vm.navItem === DESKTOP_ROUTES.editor &&
+                                            activeEditorTab &&
+                                            activeEditorEntry &&
+                                            activeEditorBinding &&
+                                            activeEditorVisible && (
+                                              <div
+                                                ref={setEditorPresentationHostRef}
+                                                className="editor-presentation-host"
+                                              />
+                                            )}
+                                          {vm.navItem === DESKTOP_ROUTES.editor &&
+                                            activeEditorTab &&
+                                            (!activeEditorTab.editor ||
+                                              !activeEditorEntry ||
+                                              !activeEditorBinding ||
+                                              !activeEditorVisible) &&
+                                            (activeEditorEntry &&
+                                            activeEditorBinding?.isCurrent() &&
+                                            activeEditorEntry.value.reader.status() ===
+                                              'loading' ? (
+                                              <EditorLoadingSkeleton
+                                                name={activeEditorBinding.name}
+                                              />
+                                            ) : (
+                                              <section
+                                                className="page"
+                                                aria-label="Editor unavailable"
+                                              >
+                                                <h2>Editor unavailable</h2>
+                                                {activeEditorEntry && activeEditorBinding ? (
+                                                  <>
+                                                    <p role="status">
+                                                      The file is unavailable until current access
+                                                      can be confirmed.
+                                                    </p>
+                                                    <Button
+                                                      onClick={() =>
+                                                        activeEditorEntry.value.reader.start()
+                                                      }
+                                                      disabled={!activeEditorBinding.isCurrent()}
+                                                    >
+                                                      Retry
+                                                    </Button>
+                                                  </>
+                                                ) : !activeEditorTab.editor ||
+                                                  editorOwner.classifyEntry(
+                                                    activeEditorTab.editor.workspaceIncarnation,
+                                                    activeEditorTab.editor.entryIncarnation
+                                                  ) === 'absent' ? (
+                                                  <Button
+                                                    onClick={() =>
+                                                      handleCloseWorkspaceTab(activeEditorTab.id)
+                                                    }
+                                                  >
+                                                    Close
+                                                  </Button>
+                                                ) : null}
+                                              </section>
+                                            ))}
+                                          {vm.navItem === DESKTOP_ROUTES.sessions && (
+                                            <AllSessionsPage
+                                              agentFilter={
+                                                activeSessionsTab?.sessions?.agentFilter ?? null
+                                              }
+                                              onAgentFilterChange={vm.setSessionsFilter}
+                                            />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.connectors && (
+                                            <McpServersPage />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.plugins && (
+                                            <WorkflowsPage />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.apps && (
+                                            <SandboxUiPage
+                                              embed={embed}
+                                              activeAppRef={activeTabAppRef}
+                                              refreshError={embedRefreshError}
+                                              boundsRefreshKey={sandboxUiBoundsRefreshKey}
+                                              currentTeamId={vm.currentTeamId}
+                                              headerShellOverlayOpen={
+                                                headerShellOverlayOpen || commandPaletteOpen
+                                              }
+                                              sidebarShellOverlayOpen={
+                                                sidebarSettingsMenuOpen ||
+                                                compactSidebarOpen ||
+                                                gfsActionOverlay.overlayOpen
+                                              }
+                                              toastShellOverlayOpen={vm.toasts.length > 0}
+                                              deepLinkShellOverlayOpen={
+                                                sandboxUiDeepLinkDialog !== null ||
+                                                gfsDeepLinkDialog !== null
+                                              }
+                                              appRootOverlayOpen={appRootOverlayOpen}
+                                              chatShellOverlayOpen={chatShellOverlayOpen}
+                                              localSearchRequestId={sandboxLocalSearchRequestId}
+                                              titlebarLeadingContainer={titlebarLeadingRoot}
+                                              onLaunchApp={handleOpenSandboxUiApp}
+                                              onRefresh={refreshActiveApp}
+                                              onRelaunch={relaunchActiveApp}
+                                              onEmbedBoundsApplied={handleSandboxUiBoundsApplied}
+                                              onEmbedSlotTopChange={setChatDrawerEmbedTop}
+                                              onEmbedSlotRightChange={setNotificationTrayLeft}
+                                              onNotify={vm.pushToast}
+                                            />
+                                          )}
+                                          {vm.navItem === DESKTOP_ROUTES.settings && (
+                                            <SettingsPage
+                                              shortcutsFocusRequestId={settingsShortcutsRequestId}
+                                              notificationSettings={vm.notificationSettings}
+                                              desktopNotificationPermission={
+                                                vm.desktopNotificationPermission
+                                              }
+                                              themeMode={themeMode}
+                                              onNotify={vm.pushToast}
+                                              onThemeModeChange={setThemeMode}
+                                              onNotificationSoundVolumeChange={
+                                                vm.setNotificationSoundVolume
+                                              }
+                                              onPlayNotificationSoundPreview={
+                                                vm.playNotificationSoundPreview
+                                              }
+                                              onSaveNotificationSettings={
+                                                vm.saveNotificationSettings
+                                              }
+                                              channelNotificationPreferences={
+                                                vm.channelNotificationPreferences
+                                              }
+                                              channelNotificationPreferencesLoading={
+                                                vm.channelNotificationPreferencesLoading
+                                              }
+                                              channelNotificationPreferencesSaving={
+                                                vm.channelNotificationPreferencesSaving
+                                              }
+                                              onSaveChannelNotificationPreferences={
+                                                vm.saveChannelNotificationPreferences
+                                              }
+                                            />
+                                          )}
+                                        </section>
+                                        {/* Universal chat drawer (mini-spec 04a §B/§D):
                                   mounted at the workspace-layout level (a sibling
                                   of the content panel), not inside the apps block,
                                   so it persists across ANY non-chat tab (R5). It
@@ -4342,85 +5920,87 @@ export function App() {
                                   universal gutter. Single global <ChatPage>/
                                   ChatSwitcher — no duplicated tab state or
                                   streams. */}
-                                      {chatDrawerVisible && (
-                                        <RightRailShell
-                                          occupant="chat-drawer"
-                                          width={chatDrawerResize.width}
-                                          top={drawerRailTop}
-                                        >
-                                          <ChatDrawer
-                                            header={
-                                              <ChatSwitcher
-                                                tabs={chatWorkspaceTabs}
-                                                activeTabId={drawerActiveChatTabId}
-                                                onSelect={handleSelectDrawerChatTab}
-                                                onNewChat={handleNewWorkspaceChatTab}
-                                                focusRequestId={chatSwitcherFocusRequestId}
-                                              />
-                                            }
-                                            onNewChat={handleNewWorkspaceChatTab}
-                                            onExpandFullScreen={expandChatDrawerToFullScreen}
-                                            onToggle={toggleChatDrawer}
-                                            containerRef={chatDrawerRef}
-                                            ready={drawerReady}
-                                            onResizeHandleMouseDown={
-                                              chatDrawerResize.onResizeHandleMouseDown
-                                            }
-                                            onResizeHandleKeyDown={
-                                              chatDrawerResize.onResizeHandleKeyDown
-                                            }
+                                        {chatDrawerVisible && (
+                                          <RightRailShell
+                                            occupant="chat-drawer"
                                             width={chatDrawerResize.width}
-                                            resizing={chatDrawerResize.isResizing}
+                                            top={drawerRailTop}
                                           >
-                                            <TabReferenceSuggestionContext.Provider
-                                              value={tabReferenceSuggestionValue}
+                                            <ChatDrawer
+                                              header={
+                                                <ChatSwitcher
+                                                  tabs={chatWorkspaceTabs}
+                                                  activeTabId={drawerActiveChatTabId}
+                                                  onSelect={handleSelectDrawerChatTab}
+                                                  onNewChat={handleNewWorkspaceChatTab}
+                                                  focusRequestId={chatSwitcherFocusRequestId}
+                                                />
+                                              }
+                                              onNewChat={handleNewWorkspaceChatTab}
+                                              onExpandFullScreen={expandChatDrawerToFullScreen}
+                                              onToggle={toggleChatDrawer}
+                                              containerRef={chatDrawerRef}
+                                              ready={drawerReady}
+                                              onResizeHandleMouseDown={
+                                                chatDrawerResize.onResizeHandleMouseDown
+                                              }
+                                              onResizeHandleKeyDown={
+                                                chatDrawerResize.onResizeHandleKeyDown
+                                              }
+                                              width={chatDrawerResize.width}
+                                              resizing={chatDrawerResize.isResizing}
                                             >
-                                              <ChatPage scrollContainerRef={chatDrawerRef} />
-                                            </TabReferenceSuggestionContext.Provider>
-                                          </ChatDrawer>
-                                        </RightRailShell>
-                                      )}
-                                    </section>
-                                  </main>
-                                  {commandPaletteOpen ? (
-                                    <CommandPalette
-                                      platform={platformFromNavigator(navigator.platform)}
-                                      isEligible={isCommandEligible}
-                                      onClose={closeCommandPalette}
-                                      onExecute={commandId =>
-                                        executeDesktopCommand(commandId, 'palette')
-                                      }
-                                      restorePreviousFocus={!commandPaletteReturnToSandbox}
-                                    />
-                                  ) : null}
-                                  {desktopUpdateRequiredDialog}
-                                  {environmentSetupConfirmationDialog}
-                                  {environmentSwitchConfirmationDialog}
-                                  {environmentSetupSuccessDialog}
-                                  {sandboxUiDeepLinkDialog}
-                                  {gfsDeepLinkDialog}
-                                  {pluginConsentPrompt ? (
-                                    <PluginConsentModal
-                                      request={pluginConsentPrompt}
-                                      onResolve={resolvePluginConsent}
-                                    />
-                                  ) : null}
-                                  {pluginGfsPreview ? (
-                                    <GfsImagePreview
-                                      key={pluginGfsPreview.gfsUri}
-                                      byteLength={pluginGfsPreview.bytes}
-                                      fileName={pluginGfsPreview.name}
-                                      gfsUri={pluginGfsPreview.gfsUri}
-                                      mimeType={pluginGfsPreview.mimeType}
-                                      reloadVersion={pluginGfsPreview.reloadVersion}
-                                      unavailable={pluginGfsPreview.unavailable}
-                                      onClose={closePluginGfsPreview}
-                                    />
-                                  ) : null}
-                                </GfsActionHost>
-                              </GfsDragSessionProvider>
-                            </DesktopStateProvider>
-                          </McpRuntimeProvider>
+                                              <TabReferenceSuggestionContext.Provider
+                                                value={tabReferenceSuggestionValue}
+                                              >
+                                                <ChatPage scrollContainerRef={chatDrawerRef} />
+                                              </TabReferenceSuggestionContext.Provider>
+                                            </ChatDrawer>
+                                          </RightRailShell>
+                                        )}
+                                      </section>
+                                    </main>
+                                    {commandPaletteOpen ? (
+                                      <CommandPalette
+                                        platform={platformFromNavigator(navigator.platform)}
+                                        isEligible={isCommandEligible}
+                                        onClose={closeCommandPalette}
+                                        onExecute={commandId =>
+                                          executeDesktopCommand(commandId, 'palette')
+                                        }
+                                        restorePreviousFocus={!commandPaletteReturnToSandbox}
+                                      />
+                                    ) : null}
+                                    {desktopUpdateRequiredDialog}
+                                    {environmentSetupConfirmationDialog}
+                                    {environmentSwitchConfirmationDialog}
+                                    {environmentSetupSuccessDialog}
+                                    {sandboxUiDeepLinkDialog}
+                                    {gfsDeepLinkDialog}
+                                    {editorCloseDialog}
+                                    {pluginConsentPrompt ? (
+                                      <PluginConsentModal
+                                        request={pluginConsentPrompt}
+                                        onResolve={resolvePluginConsent}
+                                      />
+                                    ) : null}
+                                    {pluginGfsPreview ? (
+                                      <GfsImagePreview
+                                        key={pluginGfsPreview.gfsUri}
+                                        byteLength={pluginGfsPreview.bytes}
+                                        fileName={pluginGfsPreview.name}
+                                        gfsUri={pluginGfsPreview.gfsUri}
+                                        mimeType={pluginGfsPreview.mimeType}
+                                        reloadVersion={pluginGfsPreview.reloadVersion}
+                                        unavailable={pluginGfsPreview.unavailable}
+                                        onClose={closePluginGfsPreview}
+                                      />
+                                    ) : null}
+                                  </GfsActionHost>
+                                </GfsDragSessionProvider>
+                              </DesktopStateProvider>
+                            </McpRuntimeProvider>
+                          </HostWakeProvider>
                         </AgentChatProviders>
                       </AgentActivityProvider>
                     </WorkspaceActionsProvider>

@@ -45,12 +45,12 @@ bottom of the sign-in screen. See
 
 ### Sidebar
 
-| Entry                 | What it does                                                                                                                                                                                                        |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Chat**              | Opens your chats. The **New chat** button next to it starts a chat. Expand it to see your most recent sessions. Each session has a **⋯** menu with **Rename** and **Delete** (deleted messages can't be recovered). |
-| **Apps**              | Opens the app picker. Expand it to launch an app directly.                                                                                                                                                          |
-| **EvenDrive**         | Opens your files. Expand it to see a file tree that you can browse right in the sidebar.                                                                                                                            |
-| **Settings** (bottom) | Opens a menu that shows your name and email, plus **Agents**, **Connectors**, **Plugins**, **Settings**, and **Logout**.                                                                                            |
+| Entry                 | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Chat**              | Opens your chats. The **New chat** button next to it starts a chat. Expand it to see your most recent sessions. Point at a session, or move keyboard focus to it, to show its **Rename** and **Delete** buttons (deleted messages can't be recovered). When you have more sessions than the list shows, **Show all** opens **All sessions**: every recent session across your agents, which you can narrow with the **Agent** filter. Select a row to open its chat. |
+| **Apps**              | Opens the app picker. Expand it to launch an app directly.                                                                                                                                                                                                                                                                                                                                                                                                           |
+| **EvenDrive**         | Opens your files. Expand it to see a file tree that you can browse right in the sidebar.                                                                                                                                                                                                                                                                                                                                                                             |
+| **Settings** (bottom) | Opens a menu that shows your name and email, plus **Agents**, **Connectors**, **Plugins**, **Settings**, and **Logout**.                                                                                                                                                                                                                                                                                                                                             |
 
 You can collapse the sidebar to icons with **Collapse sidebar** and bring it
 back with **Expand sidebar**.
@@ -275,8 +275,15 @@ Open Settings with **Settings → Settings** or Mod+,. It has these tabs:
   - **In App Notifications** and **Desktop notifications** each let you
     choose **Always show notifications**, **Show while I'm elsewhere in
     Evenfire**, or **Show only when I'm away from Evenfire**.
-  - **Channel fallback** chooses whether Telegram or Slack should get plugin
-    notifications when the desktop app doesn't acknowledge them in time.
+  - **Channel fallback** chooses whether Telegram, Slack or Teams should get
+    plugin notifications when the desktop app doesn't acknowledge them in time.
+    It is off by default. To turn it on, check **Allow Telegram, Slack or Teams
+    fallback when desktop delivery is unavailable** and select
+    **Save changes**, or turn it on in Profile UI under
+    **Settings → Approval channels**. Profile UI shows that tab only when your
+    account has at least one approval channel available; otherwise use this
+    setting. An older Desktop build cannot turn it on; update the app or use
+    Profile UI.
   - **Notification sound** sets the alert volume.
 - **Plugin permissions**: see [Apps and Plugins](#apps-and-plugins).
 - **Social channels**: appears only if your account has social channels

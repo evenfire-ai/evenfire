@@ -103,7 +103,7 @@ async function startAtShellCard() {
     workspaceService: undefined,
     modelName: 'claude-test',
     approvalConfig: policy,
-    approvalConfigProvider: () => ({ effective: policy, hostSpec: policy }),
+    approvalConfigProvider: () => ({ effective: policy, hostSpec: policy, hostLoaded: true }),
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: scheduler,
     taskLifecycle: lifecycle,

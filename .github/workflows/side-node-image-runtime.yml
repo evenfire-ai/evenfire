@@ -22,10 +22,12 @@ on:
       - mcp-host/Dockerfile.desktop.dockerignore
       - packages/action-context-contracts/**
       - packages/codex-catalog-projection/**
+      - packages/desktop-app-links/**
       - packages/gfs-interaction-policy/**
       - packages/grok-provider-attempt-contract/**
       - packages/llm-provider-attempt-contract/**
       - packages/llm-providers/**
+      - packages/session-catalog-contract/**
       - mcp-servers/playwright/**
       - mcp-servers/playwright/.dockerignore
       - mcp-servers/playwright/Dockerfile.dockerignore

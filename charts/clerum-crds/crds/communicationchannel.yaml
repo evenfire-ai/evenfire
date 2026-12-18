@@ -54,8 +54,11 @@ spec:
                       email-username, email-password.
                     Slack app setup also stores slack-signing-secret for signed
                     Events and Interactivity callbacks.
-                    Auto-created and named `cc-<ccname>-credentials` when credentials are
-                    set via Control UI; raw YAML may set this to share a Secret across CCs.
+                    Must name the channel's own Secret, `cc-<ccname>-credentials`, which
+                    control-api creates when credentials are set via Control UI. HCC
+                    grants the channel reader access to no other Secret: a CC that names
+                    another one gets the SecretResolved condition with status False and
+                    reason ReaderAccessNotGranted. control-api refuses to save it.
                   required: [name]
                   properties:
                     name:
@@ -216,8 +219,9 @@ spec:
                       replyOnlyWhenMentioned:
                         type: boolean
                         description: >
-                          Not read for Slack apps. Slack messages arrive through
-                          workflow-approval-request-reader, which takes this setting from
+                          Deprecated and not read. Slack messages arrive through
+                          workflow-approval-request-reader, which decides whether to answer from
+                          the mentions and the thread, not from this setting or from
                           spec.slackSettings.replyOnlyWhenMentioned.
                 slackSettings:
                   type: object
@@ -235,17 +239,23 @@ spec:
                     replyOnlyWhenMentioned:
                       type: boolean
                       description: >
-                        If true, a message in a channel or group DM is processed only when it
-                        mentions the app; a message in a 1:1 DM needs no mention. Typed approval
-                        commands (/approve, /deny) need a mention of this bot in channels and
-                        group DMs, whatever this flag says. In a 1:1 DM they need no mention; type
-                        them there with a backslash (\approve, \deny), because Slack takes a message
-                        that starts with / for a slash command. @bot /approve works everywhere.
+                        Deprecated: no longer decides whether a message is answered, and the Slack
+                        reader does not read it. A stored value is kept for a previous release,
+                        which still reads it.
+                        A message in a channel or group DM is processed when it mentions the app,
+                        or when it is a follow-up in a thread this app follows alone and names no
+                        other bot; a message in a 1:1 DM needs no mention. Typed approval commands
+                        (/approve, /deny) need a mention of this bot in channels, group DMs and
+                        threads. In a 1:1 DM they need no mention; type them there with a
+                        backslash (\approve, \deny), because Slack takes a message that starts
+                        with / for a slash command. @bot /approve works everywhere.
                     replyInThreads:
                       type: boolean
                       description: >
                         If true, Slack app responses are posted in a thread for the triggering
                         message and follow-up messages in that thread continue there.
+                        Otherwise they are posted at the top level, except that a message sent
+                        inside a thread is answered in that thread.
                 teams:
                   type: array
                   description: >
@@ -287,16 +297,17 @@ spec:
                         description: Teams conversation title captured at setup.
                       confirmedByUserId:
                         type: string
-                        description: Clerum user id that confirmed this conversation.
+                        description: Clerum user id of the latest confirmation of this conversation.
                       confirmedAt:
                         type: string
                         format: date-time
-                        description: Time this conversation was confirmed.
+                        description: Time of the first confirmation of this conversation. A later confirmation keeps it.
                       replyInThreads:
                         type: boolean
                         description: >
-                          If false, Teams bot responses are posted at the conversation root.
-                          Missing values default to replying in the source thread.
+                          If false, a top-level post is answered at the conversation root.
+                          Missing values default to replying in its thread. A message sent
+                          inside a thread is always answered in that thread.
                 teamsSettings:
                   type: object
                   description: >
@@ -316,7 +327,36 @@ spec:
                       description: Microsoft app/client ID for the Teams bot.
                     replyOnlyWhenMentioned:
                       type: boolean
-                      description: If true, process Teams messages only when the bot is mentioned.
+                      description: >
+                        Deprecated: no longer decides whether a message is answered. The Teams
+                        reader does not read it and processes Teams messages as if it were true.
+                        A stored value is kept for a previous release, which still reads it.
+            status:
+              type: object
+              description: Observed state written by host-context-controller.
+              properties:
+                conditions:
+                  type: array
+                  description: Standard K8s conditions reflecting reconciliation state.
+                  items:
+                    type: object
+                    required: [type, status]
+                    properties:
+                      type:
+                        type: string
+                        description: Condition type (e.g. SecretResolved).
+                      status:
+                        type: string
+                        enum: ["True", "False", "Unknown"]
+                      reason:
+                        type: string
+                        description: Machine-readable reason (e.g. NoSecretRef, ReaderAccessNotGranted, SecretNotFound, SecretFound, ReaderNotReconciled).
+                      message:
+                        type: string
+                        description: Human-readable explanation.
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
       additionalPrinterColumns:
         - name: Host
           type: string

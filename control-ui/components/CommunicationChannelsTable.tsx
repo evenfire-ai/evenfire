@@ -16,13 +16,16 @@ import {
   type CommunicationChannelProvider,
   communicationChannelProviderLabel,
 } from '@lib/communicationChannelProviders'
-import type { CommunicationChannelItem } from '@lib/communicationChannels'
+import {
+  type CommunicationChannelCondition,
+  type CommunicationChannelItem,
+  communicationChannelCredentialsBadge,
+} from '@lib/communicationChannels'
 import { apiSend } from '../lib/api'
 import { useConfirmDialog } from './ConfirmDialog'
 import { RowActionsMenu } from './RowActionsMenu'
 import { SectionSearchInput } from './SectionSearchInput'
 import { IconBroadcast } from './Sidebar/icons'
-import { SlackReplyToAllWarning } from './SlackReplyToAllWarning'
 import { TableHeaderRow } from './TableHeaderRow'
 import type { TableHeaderColumn } from './TableHeaderRow/types'
 import { TablePanelHeader } from './TablePanelHeader'
@@ -38,9 +41,29 @@ function summary(item: CommunicationChannelItem): string {
   return `agent: ${agent} | telegram: ${tg}, slack: ${sl}, teams: ${tm}`
 }
 
+/** The reader-credentials state of one channel, as text in a toned badge. */
+export function CommunicationChannelCredentialsBadge({
+  conditions,
+}: {
+  conditions: CommunicationChannelCondition[] | undefined
+}) {
+  const badge = communicationChannelCredentialsBadge(conditions)
+  return (
+    <span
+      className={`cu-connector-badge cu-connector-badge--status-${badge.tone}`}
+      title={badge.title}
+    >
+      {badge.label}
+    </span>
+  )
+}
+
+type ChannelSortKey = 'name' | 'agent' | 'credentials'
+
 const COMMUNICATION_CHANNEL_COLUMNS: TableHeaderColumn[] = [
   { key: 'name', label: 'Name' },
   { key: 'agent', label: 'Agent' },
+  { key: 'credentials', label: 'Credentials' },
   { key: 'actions', width: '3.5rem', align: 'right', ariaLabel: 'Actions' },
 ]
 
@@ -127,17 +150,6 @@ export function CommunicationChannelsTable({
     () => (provider ? rows.filter(({ item }) => configuredProviders(item).has(provider)) : rows),
     [rows, provider]
   )
-  // Read before the search filter, so a search never hides a channel from the
-  // warning. A row without a name is named '-', as its table cell shows it.
-  const slackReplyToAllNames = useMemo(
-    () =>
-      provider === 'slack'
-        ? providerRows
-            .filter(({ item }) => item.spec?.slackSettings?.replyOnlyWhenMentioned !== true)
-            .map(({ item }) => item.metadata?.name || '-')
-        : [],
-    [providerRows, provider]
-  )
   const filteredRows = useMemo(() => {
     if (!normalizedSearch) return providerRows
     return providerRows.filter(({ item, key }) => {
@@ -154,13 +166,14 @@ export function CommunicationChannelsTable({
         .includes(normalizedSearch)
     })
   }, [normalizedSearch, providerRows])
-  const channelSort = useTableSort<(typeof filteredRows)[number], 'name' | 'agent'>({
+  const channelSort = useTableSort<(typeof filteredRows)[number], ChannelSortKey>({
     rows: filteredRows,
     defaultKey: 'name',
     identity: row => row.key,
     accessors: {
       name: row => row.item.metadata?.name,
       agent: row => row.item.spec?.hostRef,
+      credentials: row => communicationChannelCredentialsBadge(row.item.status?.conditions).label,
     },
   })
   const columns = COMMUNICATION_CHANNEL_COLUMNS.map(column =>
@@ -169,7 +182,7 @@ export function CommunicationChannelsTable({
       : {
           ...column,
           activeDirection: channelSort.key === column.key ? channelSort.direction : null,
-          onSort: () => channelSort.sortBy(column.key as 'name' | 'agent'),
+          onSort: () => channelSort.sortBy(column.key as ChannelSortKey),
         }
   )
 
@@ -281,9 +294,6 @@ export function CommunicationChannelsTable({
             {error}
           </div>
         ) : null}
-        {slackReplyToAllNames.length > 0 ? (
-          <SlackReplyToAllWarning channelNames={slackReplyToAllNames} />
-        ) : null}
         <TableViewport className="cu-table-wrap">
           <DataTable className="eft-table cu-table cu-table--header-band cu-external-channels-table">
             <thead>
@@ -317,6 +327,11 @@ export function CommunicationChannelsTable({
                       </td>
                       <td>
                         <span className="cu-table__cell-muted">{spec.hostRef || '-'}</span>
+                      </td>
+                      <td>
+                        <CommunicationChannelCredentialsBadge
+                          conditions={item.status?.conditions}
+                        />
                       </td>
                       <td className="cu-table__cell-actions">
                         <div className="cu-table-actions">

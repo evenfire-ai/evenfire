@@ -86,6 +86,7 @@ TEST_SERVICES := \
 	packages/codex-catalog-projection \
 	packages/llm-provider-attempt-contract \
 	packages/action-context-contracts \
+	packages/session-catalog-contract \
 	packages/llm-providers \
 	packages/grok-provider-attempt-contract \
 	packages/external-channel-contracts
@@ -433,6 +434,10 @@ minikube-deploy-all-body:
 		bash scripts/minikube/require-t2-mutation-lock.sh
 	@case "$(MINIKUBE_REAPPLY_INSTANCES)" in ""|true|false) ;; *) echo "MINIKUBE_REAPPLY_INSTANCES must be true or false" >&2; exit 1 ;; esac
 	@$(MAKE) --no-print-directory minikube-detect-k8s-api-ip
+	@# The overlay renders the profile's Profile UI origin from a generated
+	@# patch; write it for THIS profile before image-mode.sh copies deploy/.
+	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
 	@# Upgrade path: adopt/validate writer and stage reader before HCC cutover.
 	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then echo "[minikube-deploy-all] GFS mutation disabled for this non-T2 sync"; fi
 	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
@@ -456,10 +461,13 @@ minikube-deploy-all-body:
 	@# pre-gate full-deployment silently flipped a ghcr cluster to local refs
 	@# with no record. image-mode.sh resolves it from what the last image
 	@# acquisition recorded. It runs HERE, after minikube-detect-k8s-api-ip
-	@# above, because an overridden tag renders from a copy of deploy/ that must
-	@# already contain the generated k8s-api-ip.yaml.
+	@# and the profile-ui-origin ensure above, because an overridden tag
+	@# renders from a copy of deploy/ that must already contain both generated
+	@# patches. The check reads the copy that is about to be applied.
 	@set -o pipefail; \
 	render_dir="$$(bash scripts/minikube/image-mode.sh --render-dir)" && \
+	bash scripts/minikube/render-profile-ui-origin-patch.sh check \
+		--context $(MINIKUBE_PROFILE) --overlay-dir "$$render_dir/../minikube" && \
 	RUBYOPT=--disable=gems ruby scripts/minikube/assert-rpc-proxy-edge-apply-safe.rb \
 		--context "$(MINIKUBE_PROFILE)" --overlay "$$render_dir" && \
 	if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
@@ -476,6 +484,12 @@ minikube-deploy-all-body:
 			echo "[minikube-deploy-all] filtered overlay contains no non-GFS resources; skipping apply"; \
 		fi; \
 	fi
+	@# The apply above merged profiles/external-rest-api back to the overlay's
+	@# literal Profile UI origin (port 3001). Rewrite it to the branch
+	@# profile's own ports at once, so a deploy that stops later still leaves
+	@# it equal to control-api-config. No-op without a branch profile
+	@# ports.env. Plain bash, not $(MAKE), so a dry run never executes it.
+	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE) --write-era-only
 	CONTEXT=$(MINIKUBE_PROFILE) bash deploy/scripts/apply-inter-service-tokens.sh
 	@# Bootstrap instances contain defaults, not the user's current Host configuration.
 	@if [ "$(MINIKUBE_REAPPLY_INSTANCES)" = "false" ]; then \
@@ -501,14 +515,6 @@ minikube-deploy-all-body:
 	@# rpc-proxy-secrets after each full overlay apply so Desktop/rpc-proxy/mcp-host
 	@# stay on the same JWT validation key.
 	@MINIKUBE_GFS_MUTATION="$(MINIKUBE_GFS_MUTATION)" $(MAKE) --no-print-directory minikube-sync-auth-key
-	@# external-rest-api's browser mutation guard compares the request Origin with
-	@# EXTERNAL_REST_API_CORS_ORIGIN, and the base manifest pins localhost:3001. A
-	@# branch profile serves Profile UI on a generated port, so the overlay apply
-	@# above would otherwise leave every profile UI login on a 403 (review C-8,
-	@# OD-8). Re-assert the profile-owned origin after the apply; the script is a
-	@# no-op without a branch profile ports.env. Plain bash, not $(MAKE), so a
-	@# dry run never executes it.
-	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE)
 	@# The pre-overlay helper migrates legacy last-applied ownership without
 	@# removing the provisioning-owned connection-string. When the GFS stack is
 	@# deployed AND control-api is Ready (migration 0048 applied), re-provision
@@ -537,6 +543,11 @@ minikube-deploy-all-body:
 	else \
 		echo "[minikube-deploy-all] skipping post-overlay GFS credential reconciliation"; \
 	fi
+	@# Read-only, and last so a failure here never skips the GFS steps above:
+	@# control-api-config, the channel-reader config and the three origin
+	@# annotations must carry the branch profile's Profile UI origin.
+	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE) \
+		--verify-cluster-origin --overlay-dir deploy/overlays/minikube
 
 .PHONY: minikube-verify-networkpolicies
 minikube-verify-networkpolicies: ## Verify rendered minikube NetworkPolicies exist in cluster
@@ -546,6 +557,8 @@ minikube-verify-networkpolicies: ## Verify rendered minikube NetworkPolicies exi
 		bash "$$profile_cache/deploy/scripts/verify-networkpolicies.sh" --overlay minikube --context $(MINIKUBE_PROFILE); \
 	else \
 		echo "Using worktree overlay: deploy"; \
+		bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+			--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube && \
 		bash deploy/scripts/verify-networkpolicies.sh --overlay minikube --context $(MINIKUBE_PROFILE); \
 	fi
 
@@ -787,7 +800,7 @@ minikube-sync-codex-subscription-url: ## Resolve branch Control UI URL and sync 
 	@bash scripts/minikube/sync-codex-subscription-control-ui-url.sh --context=$(MINIKUBE_PROFILE)
 
 .PHONY: minikube-sync-external-rest-api-cors-origin
-minikube-sync-external-rest-api-cors-origin: ## Align profiles/external-rest-api CORS origin and the desktop discovery URLs (Profile UI, REST, rpc-proxy) with a branch profile's ports
+minikube-sync-external-rest-api-cors-origin: ## Verify the branch profile's Profile UI origin in control-plane (read-only), then align profiles/external-rest-api CORS origin and desktop discovery URLs with its ports
 	@bash scripts/minikube/sync-external-rest-api-cors-origin.sh --context=$(MINIKUBE_PROFILE)
 
 # ── Minikube Port Forwards ──────────────────────────────────────────
@@ -857,6 +870,14 @@ minikube-t2-hcc-networkpolicy-lifecycle: ## Run canonical T2 with the HCC Networ
 	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-hcc-networkpolicy-lifecycle.sh' \
 		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
 
+# Per-Host channel-reader RBAC isolation on a fresh profile: each reader
+# ServiceAccount reads only its own Host's Secrets, and the CommunicationChannel
+# SecretResolved condition follows a Secret delete and restore.
+.PHONY: minikube-t2-channel-reader-rbac
+minikube-t2-channel-reader-rbac: ## Run canonical T2 with the per-Host channel-reader RBAC isolation health gate
+	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-channel-reader-rbac-isolation.sh' \
+		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
+
 .PHONY: minikube-t2-hcc-watch-recovery
 minikube-t2-hcc-watch-recovery: ## Certify PR A recovery omission, runtime repair and API-gate recovery in owned Minikube
 	@bash scripts/tests/test-hcc-watch-api-proxy.sh
@@ -878,7 +899,10 @@ minikube-t2-hcc-stateless-cache-containment: ## Opt-in branch-owned T2 cache-con
 
 # Two Slack agent apps on one Host: a fake Slack provider replays recorded
 # envelopes to the approval reader and the lane checks which bot each message
-# reaches. Set SLACK_LANE_EVIDENCE_DIR to an existing absolute directory.
+# reaches. For the run, control-api and the Host's channel-reader call the fake
+# provider instead of Slack. Set SLACK_LANE_EVIDENCE_DIR to an existing absolute
+# directory. Run `npm ci` in control-api and channel-reader first: the lane's
+# Node suite loads `yaml` and `@slack/web-api` from their node_modules.
 .PHONY: minikube-t2-slack-bot-identity
 minikube-t2-slack-bot-identity: ## Run canonical T2 with the Slack bot identity lane as its health command (fake Slack provider, two bots on one Host)
 	@bash scripts/tests/test-slack-bot-identity-lane.sh
@@ -1221,6 +1245,10 @@ minikube-db-reset-body:
 		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" \
 		bash scripts/minikube/require-t2-mutation-lock.sh
 	@if [ -z "$(CONTROL_DB_RESET_PVC_UID)" ]; then echo "ERROR: CONTROL_DB_RESET_PVC_UID=<approved UID|none> is required"; exit 1; fi
+	@# Before the destructive step: a profile whose origin cannot be resolved
+	@# stops here, with its PVC intact, instead of after the reset.
+	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
 	@reset_args="--expected-pvc-uid $(CONTROL_DB_RESET_PVC_UID)"; \
 	 if [ "$(CONTROL_DB_RESET_PVC_UID)" = "none" ]; then reset_args="--expect-no-pvc"; fi; \
 	 if [ "$(CONTROL_DB_RESET_RESUME)" = "true" ]; then reset_args="$$reset_args --resume"; fi; \

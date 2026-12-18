@@ -2,6 +2,8 @@ import type { LoginMethodsHttpAnswer, RedeemHttpAnswer } from './browserSignInMo
 import { config } from './config.js'
 import { ApiError, requestJson } from './httpClient.js'
 import {
+  CatalogHideItem,
+  CatalogSessionsQuery,
   DesktopEnvironmentDiscovery,
   DesktopReleasePolicy,
   ExternalChannelAccount,
@@ -16,6 +18,7 @@ import {
   TeamDirectoryResult,
   TeamMember,
   TeamSummary,
+  UpdateNotificationPreferencesInput,
   UserAgents,
   UserContexts,
   UserNotificationPreferences,
@@ -340,6 +343,38 @@ function markedPasswordLoginFailure(error: unknown): Error {
   )
 }
 
+/**
+ * Longest wait a catalog 429 hands the renderer. A larger `Retry-After` is still
+ * a valid header, but a delay above 2^31-1 ms makes `setTimeout` fire at once,
+ * which would turn the renderer's retry timer into a tight loop.
+ */
+export const CATALOG_RETRY_AFTER_MAX_MS = 5 * 60_000
+
+const UNVETTED_CATALOG_MARKERS = /(?:^|\s)catalogRetryAfterMs=\S*/g
+
+/**
+ * Only the message of a catalog failure crosses IPC. The renderer reads the
+ * `catalogRetryAfterMs` marker at its end, so any marker text a response body
+ * printed is removed first and only a vetted `Retry-After` of a 429 adds one.
+ */
+function markedCatalogFailure(error: unknown): unknown {
+  if (!(error instanceof ApiError)) return error
+  const message = error.message.replace(UNVETTED_CATALOG_MARKERS, '')
+  const waitMs = error.status === 429 ? catalogRetryAfterWaitMs(error.retryAfter) : null
+  const wait = waitMs === null ? '' : ` catalogRetryAfterMs=${waitMs}`
+  return new ApiError(`${message}${wait}`, error.status, error.bodyText, error.retryAfter)
+}
+
+/**
+ * A positive delta-seconds `Retry-After`, capped. Unlike the sign-in marker, a
+ * value too large for an exact integer is still a long wait: it gets the cap,
+ * not the renderer's short floor for a 429 without one.
+ */
+function catalogRetryAfterWaitMs(value: string | undefined): number | null {
+  if (!value || !/^[1-9]\d*$/.test(value)) return null
+  return Math.min(Number(value) * 1000, CATALOG_RETRY_AFTER_MAX_MS)
+}
+
 export class AuthClient {
   async health(): Promise<{ status: string }> {
     return requestJson<{ status: string }>('GET', url('/health'))
@@ -508,6 +543,35 @@ export class AuthClient {
     return requestJson<UserAgents>('GET', url('/api/v1/me/agents'), { token: sessionToken })
   }
 
+  /** One page of the caller's session catalog; the raw body is parsed by the caller. */
+  async listMySessions(sessionToken: string, query: CatalogSessionsQuery): Promise<unknown> {
+    const params = new URLSearchParams()
+    if (query.agent) params.set('agent', query.agent)
+    if (query.limit !== undefined) params.set('limit', String(query.limit))
+    if (query.cursor) params.set('cursor', query.cursor)
+    const search = params.toString()
+    try {
+      return await requestJson<unknown>(
+        'GET',
+        url(`/api/v1/me/sessions${search ? `?${search}` : ''}`),
+        { token: sessionToken }
+      )
+    } catch (error) {
+      throw markedCatalogFailure(error)
+    }
+  }
+
+  async hideMySessions(sessionToken: string, items: CatalogHideItem[]): Promise<unknown> {
+    try {
+      return await requestJson<unknown>('POST', url('/api/v1/me/sessions/hidden'), {
+        token: sessionToken,
+        body: { items },
+      })
+    } catch (error) {
+      throw markedCatalogFailure(error)
+    }
+  }
+
   async getTeamContexts(sessionToken: string): Promise<TeamContexts> {
     return requestJson<TeamContexts>('GET', url('/api/v1/team/contexts'), { token: sessionToken })
   }
@@ -591,10 +655,7 @@ export class AuthClient {
 
   async updateNotificationPreferences(
     sessionToken: string,
-    body: {
-      preferredMedium: 'telegram' | 'slack' | null
-      channelFallbackEnabled: boolean
-    }
+    body: UpdateNotificationPreferencesInput
   ): Promise<UserNotificationPreferences> {
     return requestJson<UserNotificationPreferences>(
       'PUT',

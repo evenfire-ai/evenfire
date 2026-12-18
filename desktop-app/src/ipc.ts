@@ -12,7 +12,16 @@ import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { parseFileReferenceV1, parseLocationReferenceV1 } from '@clerum/gfs-interaction-policy'
+import {
+  HIDE_REJECTION_CODES,
+  MAX_CHAT_ID,
+  MAX_CURSOR_LENGTH,
+  MAX_HOST_REF,
+  SESSION_CATALOG_MAX_LIMIT,
+  isValidHostRef,
+} from '@clerum/session-catalog-contract'
 import { AppService } from './appService.js'
+import { sanitizeChatCreateOptions } from './chatCreateOptions.js'
 import { runChatGetIndex } from './chatGetIndexHandler.js'
 import {
   getChatStoreBindingGeneration,
@@ -38,9 +47,14 @@ import {
   PLUGIN_SDK_PERMISSION_STATE_CHANNEL,
   PLUGIN_SDK_REQUEST_CHANNEL,
 } from './pluginSdkProtocol.js'
+import { CATALOG_HIDE_BATCH_MAX, codePointLength } from './sessionCatalogLimits.js'
 import {
+  type CatalogHideRejectionCode,
+  type CatalogSessionsQuery,
   type ChatAuthorityScope,
   type ChatDeleteFence,
+  type ChatServerAcknowledgement,
+  type ChatTombstoneAck,
   type DeepLinkAcknowledgmentAuthority,
   DesktopRuntimeConfig,
   GfsResourceDeepLinkEnvelope,
@@ -49,6 +63,7 @@ import {
   HostMessageRequest,
   HostStatusStreamEvent,
   TaskProgressStreamEvent,
+  type UpdateNotificationPreferencesInput,
   WorkflowNotificationStreamEvent,
 } from './types.js'
 
@@ -117,6 +132,12 @@ export function registerDeepLinkAcknowledgmentHandlers(
 
   register('sandboxUi:acknowledgeDeepLink', queues.appQueue, 'Invalid app deep-link id')
   register('gfs:acknowledgeDeepLink', queues.gfsQueue, 'Invalid EvenDrive deep-link id')
+}
+
+/** A positive whole-ms probe deadline; AppService caps it at the app request timeout. */
+function sanitizeProbeTimeoutMs(input: unknown): number | undefined {
+  if (typeof input !== 'number' || !Number.isFinite(input) || input <= 0) return undefined
+  return Math.ceil(input)
 }
 
 function sanitizeString(input: unknown): string {
@@ -266,6 +287,105 @@ function sanitizeSessionsListQuery(
     ...(rawLimit !== undefined ? { limit: Math.min(rawLimit, 100) } : {}),
     ...(cursor ? { cursor } : {}),
   }
+}
+
+/**
+ * The catalog query as control-api validates it: an agent is any Host reference
+ * (DNS-1123, up to 253 characters, which the rpc sessions rule would refuse) and
+ * the cursor is forwarded unchanged. A refused cursor carries the exact text of
+ * `sanitizeSessionsListQuery`, which the renderer classifies as a terminal cursor.
+ */
+export function sanitizeCatalogQuery(input: unknown): CatalogSessionsQuery {
+  const value =
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {}
+  const agent = value.agent
+  if (agent !== undefined && agent !== null && agent !== '' && !isValidHostRef(agent)) {
+    throw new Error('Invalid session agent')
+  }
+  const cursor = value.cursor
+  if (
+    cursor !== undefined &&
+    cursor !== null &&
+    (typeof cursor !== 'string' || cursor.length > MAX_CURSOR_LENGTH)
+  ) {
+    throw new Error('Invalid sessions cursor')
+  }
+  const rawLimit = sanitizeOptionalInteger(value.limit)
+  if (rawLimit !== undefined && rawLimit < 1) throw new Error('Invalid sessions limit')
+  return {
+    ...(typeof agent === 'string' && agent ? { agent } : {}),
+    ...(rawLimit !== undefined ? { limit: Math.min(rawLimit, SESSION_CATALOG_MAX_LIMIT) } : {}),
+    ...(typeof cursor === 'string' && cursor ? { cursor } : {}),
+  }
+}
+
+function sanitizeCatalogHideItems(input: unknown): unknown[] {
+  if (!Array.isArray(input) || input.length > CATALOG_HIDE_BATCH_MAX) {
+    throw new Error('Invalid session catalog hide batch')
+  }
+  return input
+}
+
+/**
+ * Acknowledgements name the keys `chat:listUnackedTombstones` returned, which
+ * include agents that are no Host reference (acked as `invalid_item`), so the
+ * values are only bounded strings. Every local agent folder is at most 200
+ * characters and listed chat ids are at most the catalog's limit, so the
+ * bounds refuse no key main itself listed.
+ */
+function sanitizeTombstoneAcks(input: unknown): ChatTombstoneAck[] {
+  if (!Array.isArray(input) || input.length > CATALOG_HIDE_BATCH_MAX) {
+    throw new Error('Invalid tombstone acknowledgements')
+  }
+  return input.map(item => {
+    const value =
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : {}
+    const { agent, chatId, rejectedCode } = value
+    if (
+      typeof agent !== 'string' ||
+      agent.length === 0 ||
+      agent.length > MAX_HOST_REF ||
+      typeof chatId !== 'string' ||
+      chatId.length === 0 ||
+      codePointLength(chatId) > MAX_CHAT_ID ||
+      (rejectedCode !== undefined &&
+        !(HIDE_REJECTION_CODES as readonly unknown[]).includes(rejectedCode))
+    ) {
+      throw new Error('Invalid tombstone acknowledgements')
+    }
+    return rejectedCode === undefined
+      ? { agent, chatId }
+      : { agent, chatId, rejectedCode: rejectedCode as CatalogHideRejectionCode }
+  })
+}
+
+/** The same bounds as tombstone acknowledgements: keys the renderer read from main. */
+function sanitizeServerAcknowledgements(input: unknown): ChatServerAcknowledgement[] {
+  if (!Array.isArray(input) || input.length > CATALOG_HIDE_BATCH_MAX) {
+    throw new Error('Invalid server acknowledgements')
+  }
+  return input.map(item => {
+    const value =
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : {}
+    const { agent, chatId } = value
+    if (
+      typeof agent !== 'string' ||
+      agent.length === 0 ||
+      agent.length > MAX_HOST_REF ||
+      typeof chatId !== 'string' ||
+      chatId.length === 0 ||
+      codePointLength(chatId) > MAX_CHAT_ID
+    ) {
+      throw new Error('Invalid server acknowledgements')
+    }
+    return { agent, chatId }
+  })
 }
 
 function sanitizeSessionMessagesQuery(
@@ -468,6 +588,141 @@ function senderFrameTokenOf(event: IpcMainInvokeEvent): string | null {
   }
 }
 
+function currentMainDocument(
+  event: IpcMainInvokeEvent,
+  getMainWindow: () => BrowserWindow | null
+): () => boolean {
+  const sender = event.sender
+  const frameToken = senderFrameTokenOf(event)
+  return () => {
+    try {
+      const window = getMainWindow()
+      return Boolean(
+        window &&
+        !window.isDestroyed() &&
+        window.webContents === sender &&
+        !sender.isDestroyed() &&
+        !sender.isCrashed() &&
+        frameToken &&
+        frameTokenOf(sender) === frameToken
+      )
+    } catch {
+      // A disposed frame cannot establish current document ownership.
+      return false
+    }
+  }
+}
+
+export function registerGfsResolveHandler(
+  service: Pick<AppService, 'resolveGfsUri' | 'resolveGfsUriWithEditorEvidence'>,
+  getMainWindow: () => BrowserWindow | null
+): void {
+  ipcMain.handle(
+    'gfs:resolve',
+    async (
+      event,
+      payload: {
+        uri: string
+        editorWorkspace?: Parameters<AppService['resolveGfsUriWithEditorEvidence']>[1]
+      }
+    ) => {
+      assertTrustedSender(event)
+      const uri = sanitizeString(payload?.uri)
+      if (payload?.editorWorkspace === undefined) return service.resolveGfsUri(uri)
+      return service.resolveGfsUriWithEditorEvidence(
+        uri,
+        payload.editorWorkspace,
+        currentMainDocument(event, getMainWindow)
+      )
+    }
+  )
+}
+
+/** The editor is available only to the current main-frame document of the main window. */
+export function registerEditorIpcHandlers(
+  service: Pick<AppService, 'saveEditorFile' | 'resolveEditorCandidate' | 'readEditorFile'>,
+  getMainWindow: () => BrowserWindow | null
+): void {
+  const closePrompts = new Map<
+    string,
+    {
+      controller: AbortController
+      senderId: number
+      isCurrent: () => boolean
+    }
+  >()
+  ipcMain.handle('editor:closePrompt', async (event, payload: unknown) => {
+    assertTrustedSender(event)
+    const isCurrent = currentMainDocument(event, getMainWindow)
+    const promptId = (payload as { promptId?: unknown } | null)?.promptId
+    if (typeof promptId !== 'string' || !/^[a-f0-9-]{36}$/i.test(promptId) || !isCurrent())
+      return { kind: 'cancelled' as const }
+    const win = getMainWindow()
+    if (!win || win.isDestroyed()) return { kind: 'cancelled' as const }
+    const controller = new AbortController()
+    const pending = { controller, senderId: event.sender.id, isCurrent }
+    closePrompts.set(promptId, pending)
+    const abort = () => controller.abort()
+    event.sender.once('did-navigate', abort)
+    event.sender.once('destroyed', abort)
+    try {
+      const result = await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: 'Editor work is still open',
+        message: 'Resolve editor work before closing Evenfire.',
+        detail:
+          'The close request is canceled. Return to Evenfire to resolve one editor entry, then close again.',
+        buttons: ['Resolve editor work', 'Cancel'],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+        signal: controller.signal,
+      })
+      if (!isCurrent() || controller.signal.aborted) return { kind: 'cancelled' as const }
+      return { kind: result.response === 0 ? ('resolve' as const) : ('cancelled' as const) }
+    } catch (error) {
+      if (controller.signal.aborted || !isCurrent()) return { kind: 'cancelled' as const }
+      throw error
+    } finally {
+      event.sender.off('did-navigate', abort)
+      event.sender.off('destroyed', abort)
+      if (closePrompts.get(promptId) === pending) closePrompts.delete(promptId)
+    }
+  })
+  ipcMain.handle('editor:cancelClosePrompt', async (event, payload: unknown) => {
+    assertTrustedSender(event)
+    const promptId = (payload as { promptId?: unknown } | null)?.promptId
+    if (typeof promptId !== 'string') return false
+    const pending = closePrompts.get(promptId)
+    if (!pending || pending.senderId !== event.sender.id || !pending.isCurrent()) return false
+    pending.controller.abort()
+    return true
+  })
+  const register = (
+    channel: string,
+    operation: (payload: unknown, current: () => boolean) => Promise<unknown>
+  ) => {
+    ipcMain.handle(channel, async (event, payload: unknown) => {
+      assertTrustedSender(event)
+      const current = currentMainDocument(event, getMainWindow)
+      if (!current()) return { kind: 'no_launch' }
+      return operation(payload, current)
+    })
+  }
+  register('gfs:editorSave', (payload, current) =>
+    service.saveEditorFile(payload as Parameters<AppService['saveEditorFile']>[0], current)
+  )
+  register('gfs:editorResolve', (payload, current) =>
+    service.resolveEditorCandidate(
+      payload as Parameters<AppService['resolveEditorCandidate']>[0],
+      current
+    )
+  )
+  register('gfs:editorRead', (payload, current) =>
+    service.readEditorFile(payload as Parameters<AppService['readEditorFile']>[0], current)
+  )
+}
+
 /**
  * The GFS watch IPC. The owner is the sending `webContents`, never a value of
  * the payload; the document inside it is identified by Electron's main-frame
@@ -575,7 +830,11 @@ function sanitizeDesktopNotificationActions(
     .slice(0, 3)
 }
 
-export function registerIpcHandlers(service: AppService, logout: () => Promise<number>): void {
+export function registerIpcHandlers(
+  service: AppService,
+  logout: () => Promise<number>,
+  getMainWindow: () => BrowserWindow | null = () => null
+): void {
   const streamOwnerCleanupRegistered = new Set<number>()
   const activeDesktopNotifications = new Map<string, Notification>()
   registerGfsWatchIpcHandlers(service.gfsWatch)
@@ -856,10 +1115,7 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     assertTrustedSender(event)
     return service.listTeamMembers()
   })
-  ipcMain.handle('gfs:resolve', async (event, payload: { uri: string }) => {
-    assertTrustedSender(event)
-    return service.resolveGfsUri(sanitizeString(payload?.uri))
-  })
+  registerGfsResolveHandler(service, getMainWindow)
   ipcMain.handle('gfs:resolveForNavigation', async (event, payload: { uri: string }) => {
     assertTrustedSender(event)
     return service.resolveGfsUriForNavigation(sanitizeString(payload?.uri))
@@ -1430,17 +1686,16 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
   })
   ipcMain.handle(
     'notificationPreferences:update',
-    async (
-      event,
-      payload: {
-        preferredMedium: 'telegram' | 'slack' | null
-        channelFallbackEnabled: boolean
-      }
-    ) => {
+    async (event, payload: UpdateNotificationPreferencesInput) => {
       assertTrustedSender(event)
       return service.updateNotificationPreferences({
-        preferredMedium: payload.preferredMedium,
-        channelFallbackEnabled: payload.channelFallbackEnabled,
+        ...(payload.preferredMedium !== undefined
+          ? { preferredMedium: payload.preferredMedium }
+          : {}),
+        ...(payload.channelFallbackEnabled !== undefined
+          ? { channelFallbackEnabled: payload.channelFallbackEnabled }
+          : {}),
+        ...(payload.channelFallbackOptIn === true ? { channelFallbackOptIn: true } : {}),
       })
     }
   )
@@ -1544,28 +1799,37 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
 
   ipcMain.handle(
     'rpc:getHostStatus',
-    async (event, payload: { hostRef: string; hostRefs?: string[] }) => {
+    async (event, payload: { hostRef: string; hostRefs?: string[]; timeoutMs?: number }) => {
       assertTrustedSender(event)
       const hostRef = sanitizeString(payload?.hostRef)
       if (!hostRef) throw new Error('hostRef is required')
       const hostRefs = Array.isArray(payload?.hostRefs)
         ? payload.hostRefs.map(v => String(v).trim()).filter(Boolean)
         : undefined
-      return service.getHostStatus(hostRef, hostRefs)
+      const timeoutMs = sanitizeProbeTimeoutMs(payload?.timeoutMs)
+      return timeoutMs === undefined
+        ? service.getHostStatus(hostRef, hostRefs)
+        : service.getHostStatus(hostRef, hostRefs, { timeoutMs })
     }
   )
   ipcMain.handle(
-    'rpc:prewarmHost',
-    async (event, payload: { hostRef: string; hostRefs?: string[] }) => {
+    'rpc:wakeHost',
+    async (event, payload: { hostRef: string; hostRefs?: string[]; fresh?: boolean }) => {
       assertTrustedSender(event)
       const hostRef = sanitizeString(payload?.hostRef)
       if (!hostRef) throw new Error('hostRef is required')
       const hostRefs = Array.isArray(payload?.hostRefs)
         ? payload.hostRefs.map(v => String(v).trim()).filter(Boolean)
         : undefined
-      return service.prewarmHost(hostRef, hostRefs)
+      return service.wakeHost(hostRef, { fresh: payload?.fresh === true, hostRefs })
     }
   )
+  ipcMain.handle('rpc:invalidateWake', async (event, payload: { hostRef: string }) => {
+    assertTrustedSender(event)
+    const hostRef = sanitizeString(payload?.hostRef)
+    if (!hostRef) throw new Error('hostRef is required')
+    service.invalidateWake(hostRef)
+  })
   ipcMain.handle(
     'rpc:getHostActivity',
     async (
@@ -1876,6 +2140,20 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     }
   )
 
+  ipcMain.handle('catalog:listSessions', async (event, payload: { query?: unknown }) => {
+    assertTrustedSender(event)
+    return service.listCatalogSessions(sanitizeCatalogQuery(payload?.query))
+  })
+
+  ipcMain.handle(
+    'catalog:hideSessions',
+    async (event, payload: { scope?: unknown; items?: unknown }) => {
+      assertTrustedSender(event)
+      const scope = sanitizeChatAuthorityScope(payload?.scope)
+      return service.hideCatalogSessions(scope, sanitizeCatalogHideItems(payload?.items))
+    }
+  )
+
   ipcMain.handle(
     'rpc:loadSessionMessages',
     async (
@@ -2036,13 +2314,17 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     return requireChatStore().listChats(agentRef)
   })
 
-  ipcMain.handle('chat:create', async (event, payload: { agentRef: string; chatId: string }) => {
-    assertTrustedSender(event)
-    const agentRef = sanitizeString(payload?.agentRef)
-    const chatId = sanitizeString(payload?.chatId)
-    if (!agentRef || !chatId) throw new Error('agentRef and chatId are required')
-    return requireChatStore().createChat(agentRef, chatId)
-  })
+  ipcMain.handle(
+    'chat:create',
+    async (event, payload: { agentRef: string; chatId: string; options?: unknown }) => {
+      assertTrustedSender(event)
+      const agentRef = sanitizeString(payload?.agentRef)
+      const chatId = sanitizeString(payload?.chatId)
+      if (!agentRef || !chatId) throw new Error('agentRef and chatId are required')
+      const options = sanitizeChatCreateOptions(payload?.options)
+      return requireChatStore().createChat(agentRef, chatId, options)
+    }
+  )
 
   ipcMain.handle(
     'chat:rename',
@@ -2276,33 +2558,6 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     }
   )
 
-  ipcMain.handle(
-    'chat:reconcileSessions',
-    async (
-      event,
-      payload: {
-        agentRef: string
-        sessions?: Array<{ chatId?: unknown; lastActivityAt?: unknown; title?: unknown }>
-      }
-    ) => {
-      assertTrustedSender(event)
-      const agentRef = sanitizeString(payload?.agentRef)
-      if (!agentRef) throw new Error('agentRef is required')
-      const sessions = Array.isArray(payload?.sessions)
-        ? payload.sessions
-            .map(session => ({
-              chatId: sanitizeString(session?.chatId),
-              lastActivityAt:
-                typeof session?.lastActivityAt === 'string' ? session.lastActivityAt : undefined,
-              title:
-                typeof session?.title === 'string' ? session.title.trim() || undefined : undefined,
-            }))
-            .filter(session => Boolean(session.chatId))
-        : []
-      return requireChatStore().upsertServerSessions(agentRef, sessions)
-    }
-  )
-
   ipcMain.handle('chat:getIndex', async (event, payload: { agentRef: string }) => {
     assertTrustedSender(event)
     const agentRef = sanitizeString(payload?.agentRef)
@@ -2323,12 +2578,37 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     )
   })
 
-  ipcMain.handle('chat:dismissOnboarding', async (event, payload: { agentRef: string }) => {
+  // Reads the bound store's own identity: a scope sent by the renderer is ignored.
+  ipcMain.handle('chat:listTombstones', async event => {
     assertTrustedSender(event)
-    const agentRef = sanitizeString(payload?.agentRef)
-    if (!agentRef) throw new Error('agentRef is required')
-    await requireChatStore().setOnboardingDismissed(agentRef, true)
+    return requireChatStore().listTombstones()
   })
+
+  ipcMain.handle('chat:listUnackedTombstones', async (event, payload: { scope?: unknown }) => {
+    assertTrustedSender(event)
+    return requireChatStore().listUnackedTombstones(sanitizeChatAuthorityScope(payload?.scope))
+  })
+
+  ipcMain.handle(
+    'chat:ackTombstones',
+    async (event, payload: { scope?: unknown; acks?: unknown }) => {
+      assertTrustedSender(event)
+      const scope = sanitizeChatAuthorityScope(payload?.scope)
+      await requireChatStore().ackTombstones(scope, sanitizeTombstoneAcks(payload?.acks))
+    }
+  )
+
+  ipcMain.handle(
+    'chat:markServerAcknowledged',
+    async (event, payload: { scope?: unknown; marks?: unknown }) => {
+      assertTrustedSender(event)
+      const scope = sanitizeChatAuthorityScope(payload?.scope)
+      await requireChatStore().markServerAcknowledged(
+        scope,
+        sanitizeServerAcknowledgements(payload?.marks)
+      )
+    }
+  )
 
   // ─── Workflow triggers ───
 

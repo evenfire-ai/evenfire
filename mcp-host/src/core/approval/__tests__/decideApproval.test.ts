@@ -5,6 +5,7 @@ import type { PendingApproval } from '../../types'
 import type { ApprovalMode } from '../approvalMode'
 import { type ModeDecision, decideApproval } from '../decideApproval'
 import type { GateCause } from '../gateCause'
+import { GRANT_COVERED_BY } from '../nativeApprovalCause'
 import { shellCardDescriptor } from '../shellCard'
 import type { ShellVerdict } from '../shellClassifier'
 
@@ -43,8 +44,10 @@ function grants(partial?: {
 
 function decide(input: {
   mode?: ApprovalMode
+  channelType?: string | undefined
   toolName?: string
   cause?: GateCause
+  statelessCronSchedule?: boolean
   command?: string
   classifierAvailable?: boolean
   verdict?: ShellVerdict
@@ -55,8 +58,11 @@ function decide(input: {
 }): ModeDecision {
   return decideApproval({
     mode: input.mode ?? 'manual',
+    // An explicit undefined channel stays undefined; an omitted one is rpc.
+    channelType: 'channelType' in input ? input.channelType : 'rpc',
     toolName: input.toolName ?? SHELL,
     cause: input.cause,
+    statelessCronSchedule: input.statelessCronSchedule === true,
     grants: grants(input),
     ...(input.command !== undefined ? { command: input.command } : {}),
     classifierAvailable: input.classifierAvailable === true,
@@ -361,6 +367,313 @@ describe('decideApproval', () => {
       ).toEqual({ kind: 'card', cell: 'X2', scope: 'exact_invocation' })
     }
   )
+})
+
+describe('decideApproval: git_read', () => {
+  const GIT = 'git_read'
+
+  it('auto runs a names-only git_read as A9', () => {
+    expect(
+      decideApproval({
+        mode: 'auto',
+        channelType: 'rpc',
+        toolName: GIT,
+        cause: 'ordinary',
+        statelessCronSchedule: false,
+        grants: grants(),
+        contentRead: false,
+        classifierAvailable: true,
+      })
+    ).toEqual({ kind: 'run', cell: 'A9' })
+  })
+
+  it('auto cards a git_read content read, or one not known to be names-only, as A6', () => {
+    for (const contentRead of [true, undefined]) {
+      expect(
+        decideApproval({
+          mode: 'auto',
+          channelType: 'rpc',
+          toolName: GIT,
+          cause: 'ordinary',
+          statelessCronSchedule: false,
+          grants: grants({ task: [SHELL, GIT], always: [SHELL, GIT] }),
+          ...(contentRead === undefined ? {} : { contentRead }),
+          classifierAvailable: true,
+        })
+      ).toEqual({ kind: 'card', cell: 'A6', scope: 'exact_invocation' })
+    }
+  })
+
+  it('auto cards git_read as A5 for every exact cause and admin_forced', () => {
+    for (const cause of A5_CAUSES) {
+      expect(decide({ mode: 'auto', toolName: GIT, cause })).toEqual({
+        kind: 'card',
+        cell: 'A5',
+        scope: 'exact_invocation',
+      })
+    }
+  })
+
+  it('manual cards git_read as M1 as_produced', () => {
+    expect(decide({ mode: 'manual', toolName: GIT, cause: 'ordinary' })).toEqual({
+      kind: 'card',
+      cell: 'M1',
+      scope: 'as_produced',
+    })
+  })
+
+  it('a task shell_exec grant runs git_read in manual', () => {
+    for (const cause of ['ordinary', 'admin_forced'] as const) {
+      expect(decide({ mode: 'manual', toolName: GIT, cause, task: [SHELL] })).toEqual({
+        kind: 'run',
+        cell: 'M1',
+      })
+    }
+  })
+
+  it('an always shell_exec grant runs git_read in manual', () => {
+    expect(decide({ mode: 'manual', toolName: GIT, cause: 'ordinary', always: [SHELL] })).toEqual({
+      kind: 'run',
+      cell: 'M1',
+    })
+  })
+
+  it('only a shell_exec grant covers git_read: http_request and file_read grants do not', () => {
+    expect(GRANT_COVERED_BY).toEqual({ git_read: ['shell_exec'] })
+    for (const name of [HTTP, 'file_read', 'json_transform']) {
+      expect(
+        decide({
+          mode: 'manual',
+          toolName: 'git_read',
+          cause: 'ordinary',
+          task: [name],
+          always: [name],
+        })
+      ).toEqual({ kind: 'card', cell: 'M1', scope: 'as_produced' })
+    }
+  })
+
+  it('a git_read grant does not run shell_exec', () => {
+    expect(
+      decide({ mode: 'manual', toolName: SHELL, cause: 'ordinary', task: [GIT], always: [GIT] })
+    ).toEqual({ kind: 'card', cell: 'M1', scope: 'as_produced' })
+  })
+
+  it('a shell_exec grant does not cover git_read under guardrail_ask or denied', () => {
+    for (const cause of ['guardrail_ask', 'denied'] as const) {
+      expect(
+        decide({ mode: 'manual', toolName: GIT, cause, task: [SHELL], always: [SHELL, GIT] })
+      ).toEqual({ kind: 'card', cell: 'M2', scope: 'exact_invocation' })
+    }
+  })
+
+  it('allow_all runs git_read as X1 and cards a guardrail ask as X2', () => {
+    expect(decide({ mode: 'allow_all', toolName: GIT, cause: 'ordinary' })).toEqual({
+      kind: 'run',
+      cell: 'X1',
+    })
+    expect(decide({ mode: 'allow_all', toolName: GIT, cause: 'guardrail_ask' })).toEqual({
+      kind: 'card',
+      cell: 'X2',
+      scope: 'exact_invocation',
+    })
+  })
+
+  it('a CRD false (cause none) runs git_read as N1 in every mode', () => {
+    for (const mode of MODES) {
+      expect(decide({ mode, toolName: GIT, cause: 'none' })).toEqual({ kind: 'run', cell: 'N1' })
+    }
+  })
+})
+
+describe('decideApproval in Telegram, Slack and Teams', () => {
+  const FIXED_CHANNELS = ['telegram', 'slack', 'teams'] as const
+  const MCP_TOOL = 'github__create_issue'
+  const GFS_DOWNLOAD = 'gfs_download'
+  const ALL_CAUSES: (GateCause | undefined)[] = [
+    'none',
+    'ordinary',
+    'admin_forced',
+    'cron_forced',
+    'live',
+    'denied',
+    'denials_active',
+    'guardrail_ask',
+    undefined,
+  ]
+
+  it('cancel, missing cause and none are decided before the channel', () => {
+    for (const channelType of ['slack', 'teams', 'rpc', 'telegram', 'email', undefined]) {
+      for (const toolName of [SHELL, CRON]) {
+        const statelessCronSchedule = toolName === CRON
+        expect(
+          decide({
+            mode: 'allow_all',
+            channelType,
+            toolName,
+            cause: 'guardrail_ask',
+            statelessCronSchedule,
+            verdict: 'CANCELLED',
+          })
+        ).toEqual({ kind: 'stop', cell: 'A4' })
+        expect(decide({ mode: 'allow_all', channelType, toolName, statelessCronSchedule })).toEqual(
+          { kind: 'card', cell: 'U1', scope: 'exact_invocation' }
+        )
+        expect(
+          decide({ mode: 'allow_all', channelType, toolName, cause: 'none', statelessCronSchedule })
+        ).toEqual({ kind: 'run', cell: 'N1' })
+      }
+    }
+  })
+
+  it('a Telegram, Slack or Teams session below allow_all keeps the manual and auto columns', () => {
+    const kinds = { card: 0, run: 0, classify: 0 }
+    for (const channelType of FIXED_CHANNELS) {
+      for (const mode of ['manual', 'auto'] as const) {
+        for (const cause of ALL_CAUSES) {
+          for (const toolName of [CRON, SHELL, HTTP, OTHER]) {
+            for (const statelessCronSchedule of toolName === CRON ? [false, true] : [false]) {
+              const input = {
+                mode,
+                toolName,
+                cause,
+                statelessCronSchedule,
+                command: 'ls',
+                classifierAvailable: true,
+              }
+              const decision = decide({ ...input, channelType })
+              expect(decision).toEqual(decide({ ...input, channelType: 'rpc' }))
+              if (decision.kind === 'card' || decision.kind === 'run') kinds[decision.kind] += 1
+              if (decision.kind === 'classify') kinds.classify += 1
+            }
+          }
+        }
+      }
+    }
+    expect(kinds.card).toBeGreaterThan(0)
+    expect(kinds.run).toBeGreaterThan(0)
+    expect(kinds.classify).toBeGreaterThan(0)
+  })
+
+  it('allow_all outside Telegram, Slack and Teams is unchanged', () => {
+    for (const channelType of ['rpc', 'email', 'whatsapp', undefined]) {
+      for (const toolName of NON_CRON) {
+        expect(
+          decide({ mode: 'allow_all', channelType, toolName, cause: 'guardrail_ask' })
+        ).toEqual({ kind: 'card', cell: 'X2', scope: 'exact_invocation' })
+        for (const cause of X1_CAUSES) {
+          expect(decide({ mode: 'allow_all', channelType, toolName, cause })).toEqual({
+            kind: 'run',
+            cell: 'X1',
+          })
+        }
+      }
+      expect(
+        decide({ mode: 'allow_all', channelType, toolName: CRON, cause: 'guardrail_ask' })
+      ).toEqual({ kind: 'card', cell: 'C1', scope: 'exact_invocation' })
+      expect(decide({ mode: 'allow_all', channelType, toolName: CRON, cause: 'ordinary' })).toEqual(
+        { kind: 'card', cell: 'C1', scope: 'as_produced' }
+      )
+      expect(
+        decide({ mode: 'allow_all', channelType, toolName: CRON, cause: 'ordinary', task: [CRON] })
+      ).toEqual({ kind: 'run', cell: 'C1' })
+      for (const cause of ['cron_forced', 'live', 'denied', 'denials_active'] as const) {
+        for (const statelessCronSchedule of [true, false]) {
+          expect(
+            decide({ mode: 'allow_all', channelType, toolName: CRON, cause, statelessCronSchedule })
+          ).toEqual({ kind: 'card', cell: 'C1', scope: 'exact_invocation' })
+        }
+      }
+    }
+  })
+
+  it('Telegram, Slack and Teams in allow_all deny a guardrail ask before anything else', () => {
+    for (const channelType of FIXED_CHANNELS) {
+      for (const toolName of [SHELL, HTTP, MCP_TOOL, GFS_DOWNLOAD, CRON]) {
+        for (const statelessCronSchedule of toolName === CRON ? [false, true] : [false]) {
+          expect(
+            decide({
+              mode: 'allow_all',
+              channelType,
+              toolName,
+              cause: 'guardrail_ask',
+              statelessCronSchedule,
+              task: [toolName],
+            })
+          ).toEqual({ kind: 'deny', cell: 'X3' })
+        }
+      }
+      for (const toolName of [SHELL, HTTP, MCP_TOOL, GFS_DOWNLOAD]) {
+        for (const cause of X1_CAUSES) {
+          expect(decide({ mode: 'allow_all', channelType, toolName, cause })).toEqual({
+            kind: 'run',
+            cell: 'X1',
+          })
+        }
+      }
+    }
+  })
+
+  it('Telegram, Slack and Teams in allow_all run cron_manage on a stateful Host for every cause except a guardrail ask', () => {
+    const cases: { cause: GateCause; task?: string[] }[] = [
+      { cause: 'ordinary' },
+      { cause: 'ordinary', task: [CRON] },
+      { cause: 'admin_forced' },
+      { cause: 'live' },
+      { cause: 'denied' },
+      { cause: 'denials_active' },
+    ]
+    for (const { cause, task } of cases) {
+      const input = { mode: 'allow_all' as const, toolName: CRON, cause, task }
+      for (const channelType of FIXED_CHANNELS) {
+        expect(decide({ ...input, channelType })).toEqual({ kind: 'run', cell: 'X1' })
+      }
+      expect(decide({ ...input, channelType: 'rpc' })).toMatchObject({ cell: 'C1' })
+    }
+  })
+
+  it('Telegram, Slack and Teams in allow_all refuse a stateless schedule call and run the other cron_manage actions', () => {
+    const schedule = { mode: 'allow_all' as const, toolName: CRON, statelessCronSchedule: true }
+    for (const channelType of FIXED_CHANNELS) {
+      for (const cause of [
+        'cron_forced',
+        'denied',
+        'denials_active',
+        'admin_forced',
+        'ordinary',
+      ] as const) {
+        expect(decide({ ...schedule, channelType, cause })).toEqual({ kind: 'deny', cell: 'X4' })
+      }
+      expect(decide({ ...schedule, channelType, cause: 'guardrail_ask' })).toEqual({
+        kind: 'deny',
+        cell: 'X3',
+      })
+      expect(decide({ ...schedule, channelType, cause: 'none' })).toEqual({
+        kind: 'run',
+        cell: 'N1',
+      })
+      for (const cause of ['ordinary', 'denied'] as const) {
+        expect(decide({ ...schedule, channelType, cause, statelessCronSchedule: false })).toEqual({
+          kind: 'run',
+          cell: 'X1',
+        })
+      }
+    }
+    for (const channelType of ['rpc', 'email']) {
+      for (const cause of [
+        'cron_forced',
+        'denied',
+        'denials_active',
+        'admin_forced',
+        'ordinary',
+      ] as const) {
+        expect(decide({ ...schedule, channelType, cause })).toMatchObject({
+          kind: 'card',
+          cell: 'C1',
+        })
+      }
+    }
+  })
 })
 
 describe('shellCardDescriptor', () => {

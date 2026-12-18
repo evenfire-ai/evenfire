@@ -24,7 +24,7 @@ describe('parseCorsOrigin', () => {
 
 describe('config', () => {
   it('uses the configured profile session cookie TTL default', () => {
-    expect(config.profileSessionCookieTtlSeconds).toBe(604_800)
+    expect(config.profileSessionCookieTtlSeconds).toBe(2_592_000)
   })
 
   it('preserves an explicit profile session cookie TTL override', async () => {

@@ -46,6 +46,7 @@ import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../../src/
 import type { DeepLinkAcknowledgmentAuthority } from '../../../../src/types'
 import { installAppControllerClerum } from '../../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './sandboxUiMainFake'
+import { deriveSessionUnion } from './vmSessionUnion'
 
 /**
  * Deterministic trace harness for the deep-link orchestration of `<App/>`.
@@ -368,6 +369,9 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     navigationIntentSequence,
     beginUserNavigationIntent: vi.fn(beginNavigationIntent),
     isNavigationIntentCurrent: vi.fn(sequence => sequence === navigationIntentSequence),
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     captureWorkspaceNavigation: vi.fn(() => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
@@ -396,15 +400,27 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     selectedAgentRoute: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
     nextWorkspaceTabId,
     appsPickerActive: false,
     showAppsPicker,
     clearAppsPicker,
     activateWorkspaceChatTab: noop,
+    lastActiveChatTabId: null,
+    rememberDrawerChatTab: vi.fn((id: string) => {
+      if (!controller.workspaceTabs.tabs.some(tab => tab.id === id && tab.kind === 'chat')) {
+        return false
+      }
+      controller.lastActiveChatTabId = id
+      return true
+    }),
     activeChatId: null,
     chatList: [],
     latestChatSessions: [],
+    sessionsTableFeed: null,
+    heldAgentRefs: [],
+    mountSessionsTableFeed: () => () => undefined,
     notifications: [],
     toasts: [],
     pendingApprovals: [],
@@ -449,6 +465,7 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     completeGfsResourceNavigationPreview,
     ...overrides,
   } as unknown as AppController
+  deriveSessionUnion(controller as never)
   return controller
 }
 
@@ -508,6 +525,7 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
     CHANNELS.map(channel => [channel, new Map()])
   )
   const subscriptionSequence = new Map<Channel, number>(CHANNELS.map(channel => [channel, 0]))
+  let nextDetach: { channel: Channel; run: (remaining: number) => void } | null = null
   const appListeners = new Set<Listener>()
   // Identity the controller had at the last delivery of each GFS link id.
   const deliveredIdentityById = new Map<number, string | null>()
@@ -650,6 +668,11 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
       record(`unsub ${channel}#${id}`)
       liveListeners.get(channel)!.delete(id)
       detach()
+      if (nextDetach?.channel === channel) {
+        const run = nextDetach.run
+        nextDetach = null
+        run(liveListeners.get(channel)!.size)
+      }
     }
   }
 
@@ -992,6 +1015,9 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
       },
       mark(label: string) {
         record(`mark ${label}`)
+      },
+      onNextDetach(channel: Channel, run: (remaining: number) => void) {
+        nextDetach = { channel, run }
       },
       /** Holds the delivery of the next `count` calls of `api`, after skipping `skip`. */
       gate(api: string, count = 1, skip = 0) {

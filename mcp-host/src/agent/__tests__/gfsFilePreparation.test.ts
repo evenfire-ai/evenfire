@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import { buildGfsFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import { requestedApprovalMode } from '../../core/approval/approvalMode'
 import { UnifiedApprovalGateController } from '../../core/extensions/mcpApprovalGateController'
+import type { ToolLaneGuardrail } from '../../core/guardrails'
 import type { Tool, ToolRegistry } from '../../core/interfaces'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
 import type { LoopConfig } from '../../core/orchestration/loopConfig'
@@ -174,6 +176,44 @@ describe('GFS file preparation', () => {
       { referenceId: resolution().reference.id, status: 'unavailable', code: 'approval_required' },
     ])
     expect(test.execute).not.toHaveBeenCalled()
+  })
+
+  it('file preparation reports policy_denied for a Slack allow_all guardrail ask', async () => {
+    const prepared: Record<string, unknown> = {}
+    for (const channelType of ['slack', 'rpc'] as const) {
+      const test = subject()
+      test.config.conversation = {
+        id: `preparation-${channelType}`,
+        channel_type: channelType,
+        auto_approved_tools: new Set<string>(),
+        auto_shell_grants: { wholeTool: false, commands: new Set<string>() },
+      } as Conversation
+      const decide = vi.fn<ToolLaneGuardrail['decide']>(async (_identity, params) => ({
+        decision: 'ask',
+        reasonCode: 'unmatched_ask',
+        source: 'host_rule',
+        effectiveInput: params,
+      }))
+      test.config.guardrails = { derivedFileReadDecision: () => undefined, decide }
+      // Ceiling and cap allow_all; the rpc session stored allow_all too.
+      test.config.approvalMode = {
+        storedMode: () => requestedApprovalMode(channelType, 'allow_all'),
+        ceiling: () => 'allow_all',
+        channelCap: () => 'allow_all',
+        channelType: () => channelType,
+        statelessLifecycle: () => false,
+        classifierAvailable: () => false,
+        classify: async () => 'ESCALATE',
+      }
+      prepared[channelType] = await prepareGfsFiles([resolution()], test.context)
+      expect(decide).toHaveBeenCalledTimes(1)
+      expect(test.execute).not.toHaveBeenCalled()
+    }
+    const referenceId = resolution().reference.id
+    expect(prepared.slack).toEqual([{ referenceId, status: 'unavailable', code: 'policy_denied' }])
+    expect(prepared.rpc).toEqual([
+      { referenceId, status: 'unavailable', code: 'approval_required' },
+    ])
   })
 
   it('shares input validation with the regular tool path before any preparation effect', async () => {

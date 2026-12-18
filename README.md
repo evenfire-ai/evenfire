@@ -254,12 +254,15 @@ five layers constrain what it can do:
 
 - **Approval-gated actions wait for a human.** Tool calls follow the agent's
   approval policy and the session's effective approval mode, bounded by
-  administrator limits. Calls that require review suspend until an authorized
-  person approves or denies them.
+  administrator limits. Calls that require review in that mode suspend until
+  an authorized person approves or denies them. Telegram, Slack and Teams
+  sessions run in Allow all unless an administrator limit is lower.
 - **Configurable guardrails.** Opt-in tool rules can allow, require review or
   deny a call; installed hooks can moderate model calls or redact outputs at
-  supported lifecycle points. A guardrail deny blocks the call, and a guardrail
-  ask still requires review even in Allow all mode. Guardrails complement
+  supported lifecycle points. A guardrail deny blocks the call. A guardrail ask
+  requires review in every mode, Allow all included, except in a Telegram,
+  Slack or Teams session in Allow all, which has no approval step: there the
+  call is refused. Guardrails complement
   workload isolation; they are not a sandbox.
   See [Configure guardrails](docs/how-to/configure-guardrails.md).
 - **Least privilege.** Each agent reaches only the connectors its `Context`
@@ -411,9 +414,13 @@ The code uses the internal name clerum for the same project (`clerum.io` CRDs,
 ## Community and license
 
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**: dev loop, what we accept
+- **[CLA.md](CLA.md)**: contributions stay under MPL-2.0; no agreement to sign
+- **[TRADEMARK.md](TRADEMARK.md)**: names and logos
 - **[SECURITY.md](SECURITY.md)**: private vulnerability disclosure
 - **[GOVERNANCE.md](GOVERNANCE.md)**: project governance
 - **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)**: community standards
 
 Evenfire is **open source** under the [Mozilla Public License 2.0](LICENSE)
-(MPL-2.0), an OSI-approved, file-level copyleft license.
+(MPL-2.0), an OSI-approved, file-level copyleft license. Files in this
+repository stay under that license. Keyper Labs does not relicense them under
+proprietary terms.

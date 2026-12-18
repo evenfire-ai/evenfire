@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import Database from 'better-sqlite3'
 import * as fs from 'node:fs/promises'
 import type * as http from 'node:http'
 import * as os from 'node:os'
@@ -18,6 +19,7 @@ import { SessionSearchTool } from '../core/tools/sessionSearch'
 import { SpilloverReadTool } from '../core/tools/spilloverRead'
 import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
 import { type ChatMessage, ConversationState, FinishReason } from '../core/types'
+import { prepareStatements } from '../db/statements'
 import {
   ChannelAttachmentStore,
   prepareChannelAttachmentStoreAtBoot,
@@ -227,11 +229,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       }),
     })
 
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: 'U_PROV',
-      channelType: 'slack',
-      channelId: 'D_ISO_1',
-    })
+    // The session of the identity's CommunicationChannel (channels/slack-chan).
+    const sessionKey = 'U_PROV:slack:D_ISO_1|cc=channels/slack-chan:default'
 
     try {
       // Turn 1 as User A
@@ -403,10 +402,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         finish_reason: FinishReason.ToolUse,
       }),
     })
-    pod1.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    pod1.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const res = await pod1.send({
@@ -449,10 +452,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       liveUserRef: liveUser,
       llmResponder: async () => ({ content: 'Teams approval resumed cleanly' }),
     })
-    pod2.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    pod2.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
     try {
       const listings = await pod2.storeHandle.store.loadAllPendingApprovals()
       expect(listings).toHaveLength(1)
@@ -480,8 +487,10 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     const pod1 = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
     const desktopKey = 'desktop-user-77:rpc:agent-1:chat-77'
     const channelKey = 'U_77:slack:D_77:default'
-    const endedKey = 'desktop-user-77:rpc:agent-1:chat-ended'
+    const endedKey = 'U_77:slack:D_77_ENDED:default'
+    const legacyEndedKey = 'desktop-user-77:rpc:agent-1:chat-legacy-ended'
 
+    let legacyId = ''
     try {
       const cm = pod1.agent.getConversationManager()
       // 1) Desktop rpc chat: complete Turn 1, suspend Turn 2, cancel Turn 2 (state returns to 'idle', no end stamp, #1700)
@@ -532,22 +541,54 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       chConv.activeTaskId = undefined
       await pod1.storeHandle.store.persistApprovalResolved(chConv, 'req-c2', 'cancel')
 
-      // 3) A session ended by endObsoleteApprovalSession for the same desktop prefix must be excluded.
+      // 3) A channel session ended by endObsoleteApprovalSession must be excluded
+      //    (only channel sessions end; an rpc one is refused).
       const endedConv = await cm.getOrCreate(endedKey, {
-        userId: 'desktop-user-77',
-        channelType: 'rpc',
-        channelId: 'agent-1',
-        threadId: 'chat-ended',
-        source: 'rpc',
+        userId: 'U_77',
+        channelType: 'slack',
+        channelId: 'D_77_ENDED',
+        source: 'slack',
+        linkedUserId: 'linked-user-a',
       })
       await cm.startTurn(endedConv, 'Ended chat', 'task-e1')
       await cm.completeTurn(endedConv, 'Done')
-      await pod1.storeHandle.store.endObsoleteApprovalSession!({
-        sessionKey: endedKey,
-        endReason: 'identity_revoked',
+      await expect(
+        pod1.storeHandle.store.endObsoleteApprovalSession!({
+          sessionKey: endedKey,
+          endReason: 'identity_revoked',
+        })
+      ).resolves.toEqual({ ended: true, sessionId: endedConv.id })
+
+      // 4) A Desktop chat to be ended below, as a state.db written before rpc
+      //    sessions stopped ending may hold one.
+      const legacyConv = await cm.getOrCreate(legacyEndedKey, {
+        userId: 'desktop-user-77',
+        channelType: 'rpc',
+        channelId: 'agent-1',
+        threadId: 'chat-legacy-ended',
+        source: 'rpc',
       })
+      await cm.startTurn(legacyConv, 'Legacy chat', 'task-l1')
+      await cm.completeTurn(legacyConv, 'Done')
+      legacyId = legacyConv.id
     } finally {
       await pod1.shutdown()
+    }
+
+    // The end op now refuses rpc sessions, so the row is ended with the op's
+    // own statement. Without this row the desktop listing below could not tell
+    // whether `state != 'ended'` filters anything.
+    const raw = new Database(dbPath)
+    try {
+      expect(
+        prepareStatements(raw).endSessionAtomic.run({
+          id: legacyId,
+          ended_at: Date.now() / 1000,
+          end_reason: 'identity_revoked',
+        }).changes
+      ).toBe(1)
+    } finally {
+      raw.close()
     }
 
     // Pod 2 cold reload: both cancelled-approval idle chats remain visible and retain Turn 1; ended chat is excluded!
@@ -560,6 +601,15 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       expect(summaries.map(s => s.key)).toEqual([desktopKey])
       expect(summaries[0]!.state).toBe(ConversationState.Idle)
 
+      // The channel-side bulk read skips the ended channel session too.
+      await pod2.storeHandle.store.prefetchUserSessions('U_77:slack:')
+      expect(
+        pod2.storeHandle.store
+          .listByPrefix('U_77:slack:')
+          .map(entry => entry.key)
+          .sort()
+      ).toEqual([channelKey])
+
       const reloadedDesk = await pod2.storeHandle.store.getOrLoad(desktopKey)
       expect(reloadedDesk).toBeDefined()
       expect(reloadedDesk!.turns[0]!.user_input).toBe('Desktop Turn 1 history')
@@ -570,6 +620,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
 
       const reloadedEnded = await pod2.storeHandle.store.getOrLoad(endedKey)
       expect(reloadedEnded).toBeUndefined()
+      expect(await pod2.storeHandle.store.getOrLoad(legacyEndedKey)).toBeUndefined()
     } finally {
       await pod2.shutdown()
     }
@@ -747,10 +798,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         return { content: 'User B m3 clean reply' }
       },
     })
-    stackB.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    stackB.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const m1Res = await stackB.send({
@@ -820,9 +875,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     }
   })
 
-  it('S111 (T-BR03): external-channel /mode on a session bound to another linked id stores the mode on the same session, and a fresh session is stamped with linked_user_id', async () => {
+  it('S111 (T-BR03): a Telegram approval-mode text on a session bound to another linked id gets the fixed reply and changes nothing', async () => {
     const storeHandle = makeSqliteStore({ dbPath })
     const manager = new ConversationManager(storeHandle.store)
+    const dispatch = vi.fn(async (_message: IncomingMessage) => ({
+      success: true as const,
+      status: 'completed' as const,
+      response: 'dispatched',
+    }))
     const admit = createIncomingAdmission({
       limits: { maxCount: 10, maxBytes: 16 * 1024 * 1024, maxFileBytes: 11 * 1024 * 1024 },
       queueReady: () => true,
@@ -837,7 +897,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         model: 'gpt-4o',
         modelSelectionRevision: 1,
       }),
-      dispatch: async () => ({ success: true, status: 'completed', response: 'dispatched' }),
+      dispatch,
       fileReferenceGfs: () => ({ status: 'unsupported' }),
       getConversationManager: () => manager,
       approvalSnapshot: () => ({
@@ -851,17 +911,15 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
           modeCeiling: 'allow_all',
           channels: { telegram: { enabled: true, allowModeChange: true } },
         },
+        hostLoaded: true,
       }),
       logger: { info: vi.fn(), warn: vi.fn() },
     })
 
     try {
       // (a) User A owns idle session on (telegram, chat-br03) with approval_mode = 'auto'.
-      const keyA = resolveCanonicalSessionKey({
-        sender: 'tg-br03',
-        channelType: 'telegram',
-        channelId: 'chat-br03',
-      })
+      // These messages carry no provider identity: the base key.
+      const keyA = 'tg-br03:telegram:chat-br03:default'
       const convA = await manager.getOrCreate(keyA, {
         userId: 'tg-br03',
         channelType: 'telegram',
@@ -881,8 +939,9 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         .get(convA.id) as { approval_mode: string }
       expect(before.approval_mode).toBe('auto')
 
-      // Relinked User B sends approval-mode manual: the session is keyed by
-      // sender (owner decision D1), so the mode lands on the same session.
+      // Relinked User B sends approval-mode manual. Telegram runs at allow_all,
+      // so the Host answers with the fixed reply, dispatches nothing and does
+      // not touch the session.
       const resB = await admit({
         content: 'approval-mode manual',
         channelType: 'telegram',
@@ -893,7 +952,13 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(resB.success).toBe(true)
+      expect(resB).toEqual({
+        success: true,
+        status: 'completed',
+        response:
+          'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is allow_all.',
+      })
+      expect(dispatch).not.toHaveBeenCalled()
       await storeHandle.persistQueue.drainSessionKey(keyA)
 
       const rowsA = storeHandle.worker.db
@@ -913,11 +978,12 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
           state: 'idle',
           end_reason: null,
           linked_user_id: 'user-a',
-          approval_mode: 'manual',
+          approval_mode: 'auto',
         },
       ])
 
-      // (b) First message on a brand-new chat is approval-mode manual -> row stamped linked_user_id = 'user-b'.
+      // (b) First message on a brand-new chat is approval-mode manual: the fixed
+      // reply, and admission creates no session row for it.
       const freshKey = resolveCanonicalSessionKey({
         sender: 'tg-br03-new',
         channelType: 'telegram',
@@ -933,11 +999,18 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(freshRes.success).toBe(true)
+      expect(freshRes).toEqual({
+        success: true,
+        status: 'completed',
+        response:
+          'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is allow_all.',
+      })
+      expect(dispatch).not.toHaveBeenCalled()
+      await storeHandle.persistQueue.drainSessionKey(freshKey)
       const freshRow = storeHandle.worker.db
         .prepare('SELECT state, linked_user_id FROM sessions WHERE session_key = ?')
-        .get(freshKey) as { state: string; linked_user_id: string | null }
-      expect(freshRow).toEqual({ state: 'idle', linked_user_id: 'user-b' })
+        .get(freshKey)
+      expect(freshRow).toBeUndefined()
     } finally {
       await storeHandle.shutdown()
     }
@@ -1013,10 +1086,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         liveUser ? { targetUserId: liveUser, conversationId: msg.channelId } : null,
     })
     agent.setConversationStore(storeHandle.store)
-    agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     let llmCalls = 0
     agent.setLLMProvider(
@@ -1203,11 +1280,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     const stack = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
 
     try {
-      const abortKey = resolveCanonicalSessionKey({
-        sender: 'U_BR11_ABORT',
-        channelType: 'slack',
-        channelId: 'D_BR11_ABORT',
-      })
+      // The session of slackIdentity's CommunicationChannel (channels/slack-chan).
+      const abortKey = 'U_BR11_ABORT:slack:D_BR11_ABORT|cc=channels/slack-chan:default'
       const setSpy = vi.spyOn(stack.promptCache, 'set')
       let enteredRead!: () => void
       const enteredReadPromise = new Promise<void>(resolve => {
@@ -1276,6 +1350,10 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     expect(normalizeSessionChannelId('slack', 'C123;messageid=1;extra=2')).toBe(
       'C123;messageid=1;extra=2'
     )
+    // An empty or blank id, and a Teams id that is only the suffix, map to 'default'.
+    expect(normalizeSessionChannelId('teams', '')).toBe('default')
+    expect(normalizeSessionChannelId('slack', '   ')).toBe('default')
+    expect(normalizeSessionChannelId('teams', ';messageid=1')).toBe('default')
   })
 
   it('BR-T4: IncomingMessageHandler.duplicateSuppressedResponse blocks cross-user replay while allowing same-user replay', async () => {

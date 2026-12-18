@@ -426,7 +426,7 @@ describe('hostApprovalModeStore — Host limit', () => {
     expect(readHostApprovalMode(AGENT, CHAT).effectiveMode).toBe('auto')
     expect(readHostApprovalMode(AGENT, CHAT).label).toBe('Auto-approve')
     expect(readHostApprovalMode(AGENT, CHAT).modeLimit).toBe('allow_all')
-    // The Host-wide ceiling keeps the PATCH's answer: that request started after the read.
+    // The Desktop ceiling keeps the PATCH's answer: that request started after the read.
     expect(readHostApprovalMode(AGENT, null).modeLimit).toBe('allow_all')
   })
 
@@ -500,7 +500,7 @@ describe('hostApprovalModeStore — Host limit', () => {
     // The PATCH answer applied to its own chat.
     expect(readHostApprovalMode(AGENT, CHAT).label).toBe('Auto-approve')
     expect(readHostApprovalMode(AGENT, CHAT).modeLimit).toBe('allow_all')
-    // The Host-wide ceiling keeps the refresh's answer: that request started after the PATCH.
+    // The Desktop ceiling keeps the refresh's answer: that request started after the PATCH.
     expect(readHostApprovalMode(AGENT, null).modeLimit).toBe('auto')
   })
 
@@ -527,7 +527,7 @@ describe('hostApprovalModeStore — Host limit', () => {
     expect(readSessionApproval).toHaveBeenCalledTimes(1)
     expect(readHostApprovalMode(AGENT, CHAT).label).toBe('Auto-approve')
     expect(readHostApprovalMode(AGENT, CHAT).modeLimit).toBe('allow_all')
-    // The Host-wide ceiling keeps the refresh's answer: that request started after the re-read.
+    // The Desktop ceiling keeps the refresh's answer: that request started after the re-read.
     expect(readHostApprovalMode(AGENT, null).modeLimit).toBe('auto')
   })
 

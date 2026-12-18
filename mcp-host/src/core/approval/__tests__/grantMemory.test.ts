@@ -266,3 +266,24 @@ describe('grant memory', () => {
     expect(conv.auto_shell_grants).toEqual({ wholeTool: false, commands: new Set() })
   })
 })
+
+describe('grant memory across a restart', () => {
+  it('first observation after restart does not clear; a later change clears', async () => {
+    const manager = new ConversationManager()
+    // A Slack session reloaded after a restart: no effective mode observed yet.
+    const conv = await manager.getOrCreate(`${SENDER}:slack:C1:${THREAD}`, {
+      channelType: 'slack',
+    })
+    seedGrants(conv)
+    expect(conv.last_effective_approval_mode).toBeUndefined()
+
+    expect(syncEffectiveMode(conv, 'allow_all')).toEqual({ changed: false })
+    expect(conv.last_effective_approval_mode).toBe('allow_all')
+    expect(conv.auto_shell_grants).toEqual({ wholeTool: true, commands: new Set(['ls']) })
+    expect(conv.task_approved_tools).toEqual(new Set(['http_request', 'cron_manage', 'shell_exec']))
+
+    expect(syncEffectiveMode(conv, 'manual')).toEqual({ changed: true, previous: 'allow_all' })
+    expect(conv.auto_shell_grants).toEqual({ wholeTool: false, commands: new Set() })
+    expect(conv.task_approved_tools).toEqual(new Set(['cron_manage']))
+  })
+})

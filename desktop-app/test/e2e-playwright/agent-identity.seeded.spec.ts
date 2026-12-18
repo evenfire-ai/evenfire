@@ -177,3 +177,104 @@ test('final rendered labels, composed session names, navigation and catalog refr
     )
   ).toEqual(['support-staging'])
 })
+
+/**
+ * Sidebar session rows on the production stylesheet: Rename and Delete sit in the
+ * row, visually hidden until hover or keyboard focus, and never change its height.
+ * The session list shows six rows and scrolls the rest.
+ */
+test('sidebar session rows keep one height at rest, on hover and with keyboard focus, and the list scrolls past six', async ({
+  page,
+}) => {
+  const sessions = Array.from({ length: 16 }, (_, index) => ({
+    agentRef: 'support',
+    id: `chat-${index}`,
+    title: `Session ${index}`,
+    unreadTerminal: index === 0,
+  }))
+  await seedRenderer(page, { refs: ['support'], names: { support: 'Support' }, sessions })
+  const row = page.locator('[data-testid="latest-session-row"][data-chat-id="chat-0"]')
+  const open = row.getByRole('button', { name: 'Open Session 0', exact: true })
+  const rename = row.getByRole('button', { name: 'Rename Session 0', exact: true })
+  const remove = row.getByRole('button', { name: 'Delete Session 0', exact: true })
+  const badge = row.locator('.nav-latest-session__badge')
+  const rowHeightToken = await page
+    .locator('.left-nav')
+    .evaluate(nav =>
+      parseFloat(getComputedStyle(nav).getPropertyValue('--sidebar-latest-session-row-height'))
+    )
+  const height = async () => (await row.boundingBox())!.height
+  const width = async (control: typeof rename) => (await control.boundingBox())?.width ?? 0
+  const badgeShown = () => badge.evaluate(cell => getComputedStyle(cell).display !== 'none')
+
+  // At rest the actions take no room and the state badge shows.
+  await page.mouse.move(1_400, 900)
+  const rest = {
+    height: await height(),
+    rename: await width(rename),
+    remove: await width(remove),
+    badge: await badgeShown(),
+  }
+  expect(rest.height).toBeCloseTo(rowHeightToken, 1)
+  expect(rest).toEqual({
+    height: expect.any(Number),
+    rename: expect.any(Number),
+    remove: expect.any(Number),
+    badge: true,
+  })
+  expect(rest.rename).toBeLessThanOrEqual(1)
+  expect(rest.remove).toBeLessThanOrEqual(1)
+
+  // Hover shows both actions in place of the badge, at the same row height.
+  await row.hover()
+  expect({
+    height: await height(),
+    rename: await width(rename),
+    remove: await width(remove),
+    badge: await badgeShown(),
+  }).toEqual({ height: rest.height, rename: 28, remove: 28, badge: false })
+
+  // Keyboard: Tab from the title reaches Rename, then Delete, and shows them.
+  await page.mouse.move(1_400, 900)
+  await open.focus()
+  await page.keyboard.press('Tab')
+  await expect(rename).toBeFocused()
+  expect({
+    height: await height(),
+    rename: await width(rename),
+    badge: await badgeShown(),
+  }).toEqual({ height: rest.height, rename: 28, badge: false })
+  await page.keyboard.press('Tab')
+  await expect(remove).toBeFocused()
+  expect(await width(remove)).toBe(28)
+
+  // A mouse click on the title leaves focus on the row (Chromium focuses a
+  // pressed button), but not keyboard focus: once the pointer leaves, the
+  // badge is back.
+  await open.click()
+  await page.mouse.move(1_400, 900)
+  await expect(open).toBeFocused()
+  expect({ badge: await badgeShown(), rename: await width(rename) }).toEqual({
+    badge: true,
+    rename: rest.rename,
+  })
+
+  // Rename opens the inline editor in the row.
+  await row.hover()
+  await rename.click()
+  await expect(row.getByRole('textbox', { name: 'Rename session', exact: true })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(rename).toBeFocused()
+
+  // The list previews fifteen sessions, shows six rows and scrolls the rest.
+  const list = page.locator('.nav-latest-sessions__list')
+  await expect(page.getByTestId('latest-session-row')).toHaveCount(15)
+  const box = await list.evaluate(element => ({
+    height: element.getBoundingClientRect().height,
+    scrolls: element.scrollHeight > element.clientHeight,
+  }))
+  expect(box.scrolls).toBe(true)
+  expect(box.height).toBeCloseTo(rowHeightToken * 6, 1)
+  await expect(page.getByRole('button', { name: 'Show all', exact: true })).toBeVisible()
+  await expect(page.locator('.nav-latest-sessions [role="menu"]')).toHaveCount(0)
+})

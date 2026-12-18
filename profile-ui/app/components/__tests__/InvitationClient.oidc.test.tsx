@@ -113,14 +113,12 @@ describe('InvitationClient provider sign-in', () => {
     await expectConfigurationFetchedOnce()
     const signIn = screen.getByRole('link', { name: 'Sign in' })
     expect(signIn.getAttribute('href')).toBe(PROFILE_ROUTES.login({}))
-    // Below the action panel.
-    expect(signIn.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // Above the action panel.
+    expect(form.compareDocumentPosition(signIn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(form.getAttribute('action')).toBe(PROFILE_ROUTES.oidcStart)
     expect(form.getAttribute('method')?.toLowerCase()).toBe('post')
     expect(button.getAttribute('type')).toBe('submit')
-    // The secondary variant: no primary modifier.
-    expect(button).toHaveClass('cu-btn')
-    expect(button).not.toHaveClass('cu-btn--primary')
+    expect(button).toHaveClass('cu-btn', 'cu-btn--primary', 'cu-btn--block')
   })
 
   it('posts the invitation token to /api/oidc/start', async () => {
@@ -147,6 +145,13 @@ describe('InvitationClient provider sign-in', () => {
       const { button, form } = await findProviderForm()
       await expectConfigurationFetchedOnce()
       expect(panelControl()).toBeInTheDocument()
+      if (mode === 'accept') {
+        const accept = panelControl()
+        expect(form.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(button).toHaveClass('cu-btn--primary', 'cu-btn--block')
+        expect(accept).toHaveClass('cu-btn', 'cu-btn--block')
+        expect(accept).not.toHaveClass('cu-btn--primary')
+      }
       const fields = form.querySelectorAll<HTMLInputElement>('input')
       expect(fields, mode).toHaveLength(1)
       expect(fields[0]?.type, mode).toBe('hidden')
@@ -242,7 +247,10 @@ describe('InvitationClient provider sign-in', () => {
     renderInvitation(pendingInvitation)
 
     await expectConfigurationFetchedOnce()
-    expect(screen.getByRole('button', { name: 'Accept invitation' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept invitation' })).toHaveClass('cu-btn--primary')
+    expect(screen.getByRole('button', { name: 'Accept invitation' })).not.toHaveClass(
+      'cu-btn--block'
+    )
     expect(screen.queryByRole('button', { name: /Continue with/ })).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
   })

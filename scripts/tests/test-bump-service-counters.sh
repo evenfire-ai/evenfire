@@ -186,10 +186,11 @@ else
 fi
 
 # A desktop-app-links change bumps the roots that declare it, read from the real package.json
-# files: external-rest-api, whose desktop discovery imports it, and profile-ui. control-ui and
-# rpc-proxy do not declare it and keep their counters.
+# files: external-rest-api, whose desktop discovery imports it, mcp-host, whose GFS tool results
+# carry EvenDrive web links, and profile-ui. control-ui and rpc-proxy do not declare it and keep
+# their counters.
 new_fixture links
-for root in control-ui external-rest-api profile-ui rpc-proxy desktop-app packages/desktop-app-links; do
+for root in control-ui external-rest-api mcp-host profile-ui rpc-proxy desktop-app packages/desktop-app-links; do
   mkdir -p "$root"
   cp "$REPO_ROOT/$root/package.json" "$root/"
 done
@@ -200,13 +201,13 @@ checkpoint="$(git rev-parse HEAD)"
 echo 'module.exports = { revision: 2 }' >packages/desktop-app-links/index.cjs
 commit_all 'a desktop-app-links change'
 want=''
-for root in external-rest-api profile-ui; do
+for root in external-rest-api mcp-host profile-ui; do
   version="$(version_of "$root")"
   want="$want${want:+$'\n'}$root/package.json: $version -> $(next_patch "$version")"
 done
 run_bump --since "$checkpoint"
 expect_out 'a desktop-app-links change bumps its consumers' 0 "$want"
-want_changed='external-rest-api/package.json external-rest-api/src/releaseManifest.ts profile-ui/package.json'
+want_changed='external-rest-api/package.json external-rest-api/src/releaseManifest.ts mcp-host/package.json profile-ui/package.json'
 if [ "$(changed)" = "$want_changed" ]; then
   pass
 else

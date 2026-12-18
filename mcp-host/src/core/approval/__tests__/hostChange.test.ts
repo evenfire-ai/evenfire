@@ -25,10 +25,18 @@ function policy(ceiling: 'manual' | 'allow_all', allowModeChange: boolean): Appr
 async function race(e1Approval: ApprovalConfig, e2Approval: ApprovalConfig) {
   const gate = createHostEventGate()
   let currentHost: HostCRD | null = null
-  let snapshot: ApprovalConfigSnapshot = { effective: undefined, hostSpec: undefined }
+  let snapshot: ApprovalConfigSnapshot = {
+    effective: undefined,
+    hostSpec: undefined,
+    hostLoaded: false,
+  }
   const setApprovalConfig = vi.fn(
-    (config: ApprovalConfig | undefined, hostSpec?: ApprovalConfig) => {
-      snapshot = { effective: config, hostSpec }
+    (
+      config: ApprovalConfig | undefined,
+      hostSpec: ApprovalConfig | undefined,
+      hostLoaded: boolean
+    ) => {
+      snapshot = { effective: config, hostSpec, hostLoaded }
     }
   )
   const releases: Array<() => void> = []
@@ -40,10 +48,10 @@ async function race(e1Approval: ApprovalConfig, e2Approval: ApprovalConfig) {
   )
   const commitHost = vi.fn((next: HostCRD) => {
     currentHost = next
-    setApprovalConfig(next.spec.approval, next.spec.approval)
+    setApprovalConfig(next.spec.approval, next.spec.approval, true)
   })
   const publishApproval = vi.fn((next: HostCRD) => {
-    setApprovalConfig(next.spec.approval, next.spec.approval)
+    setApprovalConfig(next.spec.approval, next.spec.approval, true)
   })
   const e1 = host('e1', e1Approval)
   const e2 = host('e2', e2Approval)
@@ -72,7 +80,7 @@ describe('applyHostChange', () => {
   it('keeps the newer ceiling when an older host event finishes last', async () => {
     const raced = await race(policy('allow_all', true), policy('manual', true))
 
-    expect(readModeCeiling(raced.snapshot)).toBe('manual')
+    expect(readModeCeiling(raced.snapshot, 'slack')).toBe('manual')
     expect(raced.currentHost).toBe(raced.e2)
     expect(raced.commitHost.mock.calls.map(call => call[0])).toEqual([raced.e2])
     expect(raced.setApprovalConfig.mock.calls.length).toBe(raced.callsAfterE2)
@@ -86,7 +94,7 @@ describe('applyHostChange', () => {
   it('keeps a channel cap at manual when a newer event turns allowModeChange off', async () => {
     const raced = await race(policy('allow_all', true), policy('allow_all', false))
 
-    expect(readModeCeiling(raced.snapshot)).toBe('allow_all')
+    expect(readModeCeiling(raced.snapshot, 'slack')).toBe('allow_all')
     expect(readChannelCap(raced.snapshot, 'slack', 'user-1')).toBe('manual')
     expect(raced.currentHost).toBe(raced.e2)
     expect(raced.commitHost.mock.calls.map(call => call[0])).toEqual([raced.e2])

@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 afterEach(() => {
@@ -19,7 +19,7 @@ it('does not join an old revision still in flight when a newer same-chat intent 
     { id: 'actual-chat-2', role: 'user', content: 'current intent history', timestamp: 1 },
   ])
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const old = deferred<void>()
   clerum.chat.setLastActive.mockImplementationOnce(() => old.promise)
   let request!: Promise<void>
@@ -34,7 +34,7 @@ it('does not join an old revision still in flight when a newer same-chat intent 
     controller.result.current.setPendingChatSelection('agent-x', 'chat-2', { deferSwitch: true })
     controller.rerender({ navItem: DESKTOP_ROUTES.chat })
   })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const error = new Error('old revision failed')
   await act(async () => {
     old.reject(error)

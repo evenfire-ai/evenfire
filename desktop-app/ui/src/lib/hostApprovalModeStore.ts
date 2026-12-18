@@ -26,13 +26,16 @@
  * Host ceiling capped by the chat's channel. The Host may store a pick above
  * it, but the picker offers only modes up to it. A chat the Host has answered
  * for uses its own snapshot. Any other chat (the blank chat, a chat whose
- * first send was not answered yet) uses the Host-wide ceiling from the latest
- * snapshot of any session of that Host, and its label is the held pick capped
- * by that ceiling. With no snapshot of the Host yet, the limit is unknown
+ * first send was not answered yet) uses the Host's Desktop ceiling from the
+ * latest snapshot of any session of that Host, and its label is the held pick
+ * capped by that ceiling. Every session Desktop reads is one of the caller's
+ * Desktop (rpc) sessions, and they all read the same ceiling: the Host's
+ * `modeCeiling`, or manual when the Host sets none. (Telegram, Slack and Teams
+ * sessions read an absent ceiling as allow_all, but Desktop never reads them.) With no snapshot of the Host yet, the limit is unknown
  * (null) and every mode is offered. `refreshHostApprovalModeLimit` re-reads
  * the limit when the picker opens, because an admin can change the ceiling at
  * any time. A refresh, a PATCH answer and the re-read after a failed PATCH
- * replace the Host-wide ceiling, unless a request that started later has
+ * replace the Desktop ceiling, unless a request that started later has
  * already answered: the server may have answered the older request before an
  * admin changed the ceiling. Start order only stands in for the order in which
  * the Host read its ceiling, so the ceiling kept is not always the newest (see
@@ -91,7 +94,7 @@ export interface HostApprovalModeTransport {
   ) => Promise<SessionApprovalSnapshot>
   readSessionApproval: (agentRef: string, chatId: string) => Promise<SessionApprovalSnapshot>
   /**
-   * The Host-wide ceiling, read from any one session of the Host. Null when the
+   * The Host's Desktop ceiling, read from any one session of the Host. Null when the
    * Host has no session to read it from.
    */
   readHostModeCeiling?: (agentRef: string) => Promise<ApprovalMode | null>
@@ -100,7 +103,7 @@ export interface HostApprovalModeTransport {
 /**
  * Where a snapshot came from. A fresh answer (a limit refresh, a PATCH answer,
  * the re-read after a failed PATCH) carries the `ceilingRequestSeq` its
- * request started at; only a fresh answer replaces a known Host-wide ceiling.
+ * request started at; only a fresh answer replaces a known Desktop ceiling.
  * A passive read (chat open, reconcile, chat list) carries none.
  */
 type SnapshotSource = { kind: 'fresh'; requestSeq: number } | { kind: 'passive' }
@@ -163,7 +166,7 @@ function freshRequest(): SnapshotSource {
 }
 
 /**
- * Host-wide ceiling per agentRef in this scope, with the `ceilingRequestSeq`
+ * Desktop ceiling per agentRef in this scope, with the `ceilingRequestSeq`
  * of the request that answered it (0 for a passive fill, which any fresh
  * answer replaces). Absent: unknown. Cleared on a scope reset.
  */
@@ -283,7 +286,7 @@ function current(entry: Entry): boolean {
 }
 
 /**
- * Records the Host-wide ceiling. A passive read fills it only while it is
+ * Records the Host's Desktop ceiling. A passive read fills it only while it is
  * unknown. A fresh answer replaces it unless a request that started later
  * has already answered, the rule the mode follows with `writeSeq`. Each
  * request has its own sequence, so no two fresh answers tie. When the value
@@ -388,8 +391,8 @@ function noteSessionRead(
   source: SnapshotSource
 ): void {
   if (!agentRef || !chatId) return
-  // The ceiling is Host-wide: a read too old for this chat's mode still
-  // says what the Host's ceiling was, unless a request that started later
+  // Every Desktop session of the Host reads the same ceiling: a read too old
+  // for this chat's mode still says what that ceiling was, unless a request that started later
   // has already answered for it.
   noteHostCeiling(agentRef, snapshot.modeCeiling, source)
   const entry = getEntry(agentRef, chatId)
