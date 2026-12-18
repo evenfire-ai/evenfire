@@ -16,8 +16,7 @@ import type {
  * Telegram groups list the configured conversations (`providerChannelIds`).
  * A Slack or Teams group lists no conversation: it carries the channel's
  * `communicationChannelRef` and its workspace (Slack, from the bound adapter's
- * `auth.test` `team_id`) or tenant (Teams, `spec.teamsSettings.tenantId`,
- * trimmed and in lower case).
+ * `auth.test` `team_id`) or tenant (Teams, `spec.teamsSettings.tenantId`).
  */
 export type ConfiguredProviderChannelGroup = {
   hostRef: string
@@ -118,10 +117,6 @@ function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
  * One Teams claim group per Teams CommunicationChannel, with the tenant of
  * `spec.teamsSettings.tenantId` and the channel's ref, and no conversation
  * ids. A Teams channel without that tenant gets no group and one warn line.
- *
- * The tenant is sent in lower case: control-api matches the claim's tenant
- * exactly against the tenant it stored from the Microsoft activity, and a
- * tenant id is a GUID, so its letter case carries no meaning.
  */
 function teamsChannelGroups(channels: CommunicationChannelCRD[]): ConfiguredProviderChannelGroup[] {
   const groups: ConfiguredProviderChannelGroup[] = []
@@ -132,7 +127,7 @@ function teamsChannelGroups(channels: CommunicationChannelCRD[]): ConfiguredProv
     const communicationChannelNamespace = channelCRD.namespace?.trim()
     const communicationChannelName = channelCRD.name?.trim()
     if (!communicationChannelNamespace || !communicationChannelName) continue
-    const providerWorkspaceId = channelCRD.spec.teamsSettings?.tenantId?.trim().toLowerCase()
+    const providerWorkspaceId = channelCRD.spec.teamsSettings?.tenantId?.trim()
     if (!providerWorkspaceId) {
       logCaughtError(
         'warn',
