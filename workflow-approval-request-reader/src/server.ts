@@ -999,6 +999,17 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const workspaceId = teamsWorkspaceFromPayload(payload)
         if (workspaceId && workspaceId !== auth.teamsTarget.providerWorkspaceId) {
+          // Every tenant downstream is byte-equal to the spec tenant because of
+          // this check, so the refusal is logged: a spec tenant typed in another
+          // letter case than Microsoft's would otherwise answer 403 with no trace.
+          // Neither tenant id is logged; `letterCaseOnly` tells that case from a
+          // wrong tenant. The comparison itself stays exact.
+          log.warn('teams_tenant_mismatch', {
+            targetId,
+            communicationChannelRef: auth.teamsTarget.communicationChannelRef,
+            letterCaseOnly:
+              workspaceId.toLowerCase() === auth.teamsTarget.providerWorkspaceId.toLowerCase(),
+          })
           writeJson(res, 403, { error: 'teams_tenant_mismatch' })
           return
         }
