@@ -382,7 +382,7 @@ describe('startup report of the one-Slack-app-per-channel rule', () => {
     }
   )
 
-  it('a network failure before Slack answers auth.test is an unreadable channel with fetch failed', async () => {
+  it('a network failure before Slack answers auth.test is an unreadable channel with errorName TypeError', async () => {
     const c = fakeSlackChannelCluster()
     const token = fixtureBotToken('a')
     c.addSlackSecret('a-credentials', token)
@@ -397,13 +397,15 @@ describe('startup report of the one-Slack-app-per-channel rule', () => {
       expect(fetchSpy.mock.calls[0]![0]).toBe(`${root}/auth.test`)
     })
 
+    // Witness: the exact line is present with the error class, not its message.
     expect(errorEvents()).toEqual([
       {
         event: 'slack_shared_workspace_startup_channel_unreadable',
         channel: 'channels/a',
-        err: 'fetch failed',
+        errorName: 'TypeError',
       },
     ])
+    expect(JSON.stringify([...error.mock.calls, ...info.mock.calls])).not.toContain('fetch failed')
     expect(infoEvents()).toEqual([
       {
         event: 'slack_shared_workspace_startup_check',
@@ -447,10 +449,10 @@ describe('startup report of the one-Slack-app-per-channel rule', () => {
       {
         event: 'slack_shared_workspace_startup_channel_unreadable',
         channel: 'channels/a',
-        err: safeErrorLogMessage(err),
+        errorName: 'Error',
       },
     ])
-    expect(typeof errorEvents()[0]!.err).toBe('string')
+    expect(typeof errorEvents()[0]!.errorName).toBe('string')
     expectNoApiserverDetail(err, error.mock.calls)
     expect(infoEvents()).toEqual([
       {

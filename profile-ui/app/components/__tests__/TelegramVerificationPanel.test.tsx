@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { AuthExpiredError, isSilentApiError } from '@lib/api'
 import type {
   ApprovalChannelTarget,
   WorkflowApprovalMediumAccount,
@@ -581,7 +582,7 @@ describe('TelegramVerificationPanel mention hint', () => {
   /** Written out, not imported: the copy is what the user reads. */
   const HINTS = {
     slack:
-      'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until another app or bot is mentioned there or one reply mentions more than 50 other users or bots.',
+      'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until another app or bot is mentioned there after that, or one reply mentions more than 50 other users or bots.',
     teams: 'Mention the Microsoft Teams bot in each channel message so it responds.',
     telegram: 'When adding the bot to a group, mention it in each message so it responds.',
   } as const
@@ -663,4 +664,104 @@ describe('TelegramVerificationPanel mention hint', () => {
       }
     }
   )
+})
+
+/**
+ * X12 (AUI-03, D5): closing the modal refreshes the accounts list; a failed
+ * refresh shows an error toast unless the API layer already handled the error.
+ */
+describe('TelegramVerificationPanel closing the modal', () => {
+  const slackTarget: ApprovalChannelTarget = {
+    id: 'slack-target-refresh',
+    medium: 'slack',
+    agentName: 'Ops agent',
+    channelName: 'Ops slack',
+    channelNamespace: 'ops',
+    botLabel: 'Fixture App',
+    botUsername: null,
+    botDeepLink: null,
+    status: 'ready',
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  function deferredRefresh() {
+    let resolve!: (accounts: WorkflowApprovalMediumAccount[]) => void
+    let reject!: (reason: unknown) => void
+    const promise = new Promise<WorkflowApprovalMediumAccount[]>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  function renderPanelAndCloseConnectModal(
+    onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>
+  ) {
+    const panel = (connectRequestCount: number) => (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={[]}
+          disabled={false}
+          medium="slack"
+          onAccountsRefresh={onAccountsRefresh}
+          onRemoveAccount={() => undefined}
+          targets={[slackTarget]}
+          connectRequestCount={connectRequestCount}
+        />
+      </ToastProvider>
+    )
+    const { rerender } = render(panel(0))
+    rerender(panel(1))
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Slack channel' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+  }
+
+  it('closing the modal reports a failed refresh', async () => {
+    const refresh = deferredRefresh()
+    const onAccountsRefresh = vi.fn(() => refresh.promise)
+    renderPanelAndCloseConnectModal(onAccountsRefresh)
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await act(async () => {
+      refresh.reject(new Error('refresh failed'))
+    })
+
+    const toastText = await screen.findByText('Could not refresh your channels.')
+    expect(toastText).toHaveClass('cu-toast__text')
+    expect(toastText.closest('.cu-toast')).toHaveClass('cu-toast--error')
+  })
+
+  it('closing the modal does not report a silent API error', async () => {
+    const silentError = new AuthExpiredError()
+    expect(isSilentApiError(silentError)).toBe(true)
+    const refresh = deferredRefresh()
+    const onAccountsRefresh = vi.fn(() => refresh.promise)
+    renderPanelAndCloseConnectModal(onAccountsRefresh)
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await act(async () => {
+      refresh.reject(silentError)
+    })
+
+    expect(screen.queryByText('Could not refresh your channels.')).not.toBeInTheDocument()
+  })
+
+  it('closing the modal does not report a successful refresh', async () => {
+    const refresh = deferredRefresh()
+    const onAccountsRefresh = vi.fn(() => refresh.promise)
+    renderPanelAndCloseConnectModal(onAccountsRefresh)
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    await act(async () => {
+      refresh.resolve([account])
+    })
+
+    expect(screen.queryByText('Could not refresh your channels.')).not.toBeInTheDocument()
+  })
 })

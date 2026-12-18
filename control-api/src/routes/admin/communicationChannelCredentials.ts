@@ -6,6 +6,10 @@ import type { K8sGateway } from '../../k8s.js'
 import { slackEmailPermissionState } from '../../services/externalChannelIdentityService.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
+  type SlackAppPerChannelVerdict,
+  checkSlackAppPerChannel,
+} from '../../services/slackSharedWorkspaceCheck.js'
+import {
   ccCredentialsSecretName,
   communicationChannelCredentialsSecretRefError,
 } from './communicationChannelSpecHelpers.js'
@@ -38,6 +42,13 @@ export function validateCommunicationChannelCredentials(
       return { ok: false, error: `credentials["${key}"] must be a string` }
     }
     const trimmed = value.trim()
+    if (key === 'slack-bot-token' && trimmed && !/^[\x21-\x7e]+$/.test(trimmed)) {
+      return {
+        ok: false,
+        error:
+          'credentials["slack-bot-token"] must contain only printable ASCII characters and no spaces',
+      }
+    }
     if (trimmed) cleaned[key] = trimmed
   }
   if (Object.keys(cleaned).length === 0) {
@@ -49,6 +60,51 @@ export function validateCommunicationChannelCredentials(
 /** The request is valid; the ref stored on the channel blocks it. */
 function sendForeignSecretRefError(res: Response, error: string): void {
   res.status(409).json({ code: 'communication_channel_credentials_secret_ref_foreign', error })
+}
+
+/**
+ * Answers a save that the one-Slack-app-per-channel check refuses, before
+ * anything is written. Returns false when the check lets the save go on.
+ * Used by the create and the credentials PUT, when the request carries
+ * `slack-bot-token`.
+ */
+export function sendSlackAppCheckRefusal(
+  res: Response,
+  namespace: string,
+  verdict: SlackAppPerChannelVerdict
+): boolean {
+  if (verdict.kind === 'unique') return false
+  if (verdict.kind === 'shared') {
+    const names = verdict.conflictingChannels
+      .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
+      .map(name => `"${name}"`)
+      .join(', ')
+    res.status(409).json({
+      code: 'slack_app_shared',
+      error:
+        `This channel's bot token belongs to the same Slack app as the External channel ${names}. ` +
+        'Each External channel needs its own Slack app. Enter the bot token of another Slack app in ' +
+        "this channel's credentials and save again.",
+      conflictingChannels: verdict.conflictingChannels,
+    })
+    return true
+  }
+  if (verdict.kind === 'ownTokenRejected') {
+    res.status(400).json({
+      code: 'slack_bot_token_rejected',
+      error: `Slack rejected this channel's bot token: ${verdict.providerError}.`,
+      providerError: verdict.providerError,
+    })
+    return true
+  }
+  res.status(503).json({
+    code: 'slack_app_check_unavailable',
+    error:
+      'Slack did not answer, or control-api could not list the other External channels, while ' +
+      'this save checked that no other External channel uses the same Slack app. This request ' +
+      'saved nothing. Try again.',
+  })
+  return true
 }
 
 export function registerCommunicationChannelCredentialsRoutes(
@@ -135,6 +191,17 @@ export function registerCommunicationChannelCredentialsRoutes(
           sendForeignSecretRefError(res, secretRefError)
           return
         }
+      }
+      const botToken = data['slack-bot-token']
+      if (botToken !== undefined) {
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name },
+          botToken
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+      }
+      if (existingSecretName) {
         await gateway.mergeSecret({
           name: existingSecretName,
           namespace: ns,

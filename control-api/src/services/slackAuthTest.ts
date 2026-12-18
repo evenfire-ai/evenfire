@@ -7,7 +7,8 @@ import { config } from '../config.js'
  * `users.info` bot read of the verify route's thread participation
  * (`slackUserIsBot`, through `createSlackUserIsBotCache`).
  * `slackAuthTest` has six callers: the startup shared-workspace check, the
- * one-app-per-channel check of a channel save (`checkSlackAppPerChannel`), the
+ * one-app-per-channel check of a create or a credentials PUT that carries a
+ * bot token (`checkSlackAppPerChannel`), the
  * reader's verify-signature route (through `createSlackBotUserIdCache`), the
  * email lookup of the External channel sender resolve, the admin
  * `slack-email-permission` route, and the Slack link-session issuance, which
@@ -53,6 +54,28 @@ function slackAuthHeaders(botToken: string): Headers {
   return headers
 }
 
+export type SlackBotTokenHeaders =
+  | { ok: true; headers: Headers }
+  | { ok: false; providerError: 'invalid_token_format' }
+
+/**
+ * The JSON request headers for a Slack bot token: `Content-Type` and the
+ * bearer `Authorization` header. A token the Fetch header layer refuses (it
+ * cannot be a header value) answers `invalid_token_format` without building
+ * headers, so no caller has to place the token in a header or receive the
+ * header layer's error, whose message quotes the header value.
+ */
+export function slackBotTokenHeaders(botToken: string): SlackBotTokenHeaders {
+  try {
+    return { ok: true, headers: slackAuthHeaders(botToken) }
+  } catch {
+    // The header layer refused the token as a header value. Its error message
+    // quotes that value, so the error is dropped on purpose and replaced by a
+    // fixed code: the token cannot be sent, whatever Slack would answer.
+    return { ok: false, providerError: 'invalid_token_format' }
+  }
+}
+
 function isTimeout(err: unknown): boolean {
   return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
 }
@@ -65,8 +88,9 @@ type SlackCallAnswer =
  * One Slack Web API call, aborted after `timeoutMs` (3000 ms unless the caller
  * names another limit). `providerError` is Slack's `error` for `ok: false`,
  * `http_<status>` for a non-2xx answer or for a 2xx answer whose body is not a
- * JSON object, or `timeout`. A network failure other than the timeout is
- * thrown to the caller.
+ * JSON object, `timeout`, or `invalid_token_format` when the request header
+ * layer refuses the token (no request is sent). A network failure other than
+ * the timeout is thrown to the caller.
  */
 async function callSlack(
   botToken: string,
@@ -74,6 +98,9 @@ async function callSlack(
   query?: URLSearchParams,
   timeoutMs: number = SLACK_AUTH_TEST_TIMEOUT_MS
 ): Promise<SlackCallAnswer> {
+  const tokenHeaders = slackBotTokenHeaders(botToken)
+  if (!tokenHeaders.ok) return tokenHeaders
+  const requestHeaders = tokenHeaders.headers
   let status: number
   let headers: Headers
   let parsed: unknown
@@ -81,7 +108,7 @@ async function callSlack(
     const root = config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')
     const response = await fetch(`${root}/${method}${query ? `?${query.toString()}` : ''}`, {
       method: method === 'auth.test' ? 'POST' : 'GET',
-      headers: slackAuthHeaders(botToken),
+      headers: requestHeaders,
       signal: AbortSignal.timeout(timeoutMs),
     })
     status = response.status
@@ -131,7 +158,9 @@ function grantedScopes(headers: Headers): string[] | null {
  * startup check calls it once per channel, the verify-signature route calls it
  * through `createSlackBotUserIdCache`, and the sender resolve, the
  * permission route and the link-session issuance for a channel without a
- * configured workspace call it once per request. Errors as `callSlack`.
+ * configured workspace call it once per request. Answers
+ * `invalid_token_format` without a request for a token the header layer
+ * refuses; errors as `callSlack`.
  */
 export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
   const answer = await callSlack(botToken, 'auth.test')
@@ -267,8 +296,9 @@ export type SlackUserIsBotCache = {
  * The key is the sha256 of the token and the user id, so the token is not
  * held. Only answers are kept (`is_bot`, and "not a bot" for `user_not_found`
  * and `user_not_visible`); a failed read and a thrown network error are never
- * kept, and the error reaches the caller. At most `maxEntries` are kept; the
- * oldest is dropped first.
+ * kept, and the error reaches the caller. Requests for one key that overlap
+ * share one call and its outcome, a failure included. At most `maxEntries` are
+ * kept; the oldest is dropped first.
  */
 export function createSlackUserIsBotCache(options: {
   ttlMs: number
@@ -278,21 +308,32 @@ export function createSlackUserIsBotCache(options: {
   // Insertion order is expiry order: every entry gets the same ttl and a key
   // is deleted before it is set again.
   const entries = new Map<string, { isBot: boolean; expiresAt: number }>()
+  const inFlight = new Map<string, Promise<SlackUserIsBotResult>>()
   return {
     async resolve(botToken, userId) {
       const key = `${createHash('sha256').update(botToken).digest('hex')}:${userId}`
       const hit = entries.get(key)
       if (hit && hit.expiresAt > Date.now()) return { ok: true, isBot: hit.isBot }
-      const result = await options.userIsBot(botToken, userId)
-      if (!result.ok) return result
-      const now = Date.now()
-      entries.delete(key)
-      for (const [oldKey, old] of entries) {
-        if (old.expiresAt > now && entries.size < options.maxEntries) break
-        entries.delete(oldKey)
+      const pending = inFlight.get(key)
+      if (pending) return pending
+      const call = (async (): Promise<SlackUserIsBotResult> => {
+        const result = await options.userIsBot(botToken, userId)
+        if (!result.ok) return result
+        const now = Date.now()
+        entries.delete(key)
+        for (const [oldKey, old] of entries) {
+          if (old.expiresAt > now && entries.size < options.maxEntries) break
+          entries.delete(oldKey)
+        }
+        entries.set(key, { isBot: result.isBot, expiresAt: now + options.ttlMs })
+        return result
+      })()
+      inFlight.set(key, call)
+      const clear = () => {
+        if (inFlight.get(key) === call) inFlight.delete(key)
       }
-      entries.set(key, { isBot: result.isBot, expiresAt: now + options.ttlMs })
-      return result
+      void call.then(clear, clear)
+      return call
     },
   }
 }

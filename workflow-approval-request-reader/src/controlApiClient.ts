@@ -34,7 +34,10 @@ const SLACK_THREAD_STATES: ReadonlySet<string> = new Set(['none', 'sole', 'share
  * its `<@…>` mentions: a string when the request asked for it (`required`), `null`
  * when it did not (`not_required`). `threadState` is the bot's state in the message's
  * thread: present when the request sent `opensThread` (every `required` request), `null`
- * otherwise. The stored `replyOnlyWhenMentioned` that control-api still sends is not read.
+ * otherwise. For a top-level message the state is the one of the thread that message
+ * starts (its own `ts` is the root), so it can be `sole`; the reader never admits a
+ * top-level message by its thread state. The stored `replyOnlyWhenMentioned` that
+ * control-api still sends is not read.
  */
 export type SlackTargetVerificationResult<
   BotUserId extends string | null = string | null,

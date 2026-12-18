@@ -29,7 +29,7 @@ send to link your account.
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)  |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
    | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
-   | `users:read`                                                       | naming DM conversations at link time (`users.info`)                  |
+   | `users:read`                                                       | naming DM conversations at link time, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
    | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer) |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`) |
 
@@ -193,6 +193,13 @@ bot acts only on a message addressed to it:
   follows it too, the thread is shared for good, and in a shared thread each
   bot answers only the replies that mention it.
 
+  Only a mention written after the bot follows the thread counts. A bot of
+  another installation that was named in the thread before this bot was
+  mentioned there does not make the thread shared: this bot answers replies
+  there without a mention until someone names another bot again. Another of our
+  bots that has a channel here follows the thread itself, and then the thread
+  is shared.
+
 A top-level message that does not mention the bot is never acted on. The
 channel's `replyOnlyWhenMentioned` option no longer decides any of this for
 Slack; a stored value is kept and not read.
@@ -218,21 +225,31 @@ Slack app share one bot user, so a mention of it would address both. The app of
 a channel is the bot `user_id` that Slack's `auth.test` returns for the
 channel's bot token, not `slackSettings.workspaceId`.
 
-control-api checks this when a channel is created with credentials and when its
-settings are saved, before anything is written:
+control-api checks this before anything is written (`checkSlackAppPerChannel`)
+whenever a create or a credentials PUT carries `slack-bot-token`, whether or
+not the channel is, or becomes, a Slack channel. It compares that token with
+the Slack channels stored in the same namespace as the channel being saved. A
+spec PUT is never checked: it sends no token, including a spec PUT that turns
+a channel into a Slack channel on a token stored earlier.
 
 - `409 slack_app_shared`: another External channel uses the same Slack app.
-  `conflictingChannels` names it, as `namespace/name`. Update the bot token of
-  one of the two channels through its credentials, then save the channel's
-  settings again.
+  `conflictingChannels` names it, as `namespace/name`. Enter the bot token of
+  another Slack app in this channel's credentials and save again.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
-  `providerError` carries Slack's error.
-- `503 slack_app_check_unavailable`: Slack did not answer the check. This
+  `providerError` is Slack's error, or `invalid_token_format` when the token
+  holds a character an HTTP header cannot carry.
+- `503 slack_app_check_unavailable`: Slack did not answer the check, or
+  control-api could not list the other channels (logged as
+  `slack_app_check_channel_list_failed`, with the error name only). This
   request saved nothing; try again.
 
-The credential routes are not checked, so a sharing made there, or one older
-than the check, is reported in the control-api log instead. Each time
-control-api starts, it runs `auth.test` once per Slack channel and logs:
+A sharing these checks do not see (a spec PUT that turns a channel into a
+Slack channel on a stored token, a Slack channel stored in another namespace,
+kubectl, GitOps, two saves at the same moment, a create without credentials
+over an existing Secret), or one older than the check, is reported in the
+control-api log at each start instead. Such
+a sharing does not block later saves of those channels. Each time control-api
+starts, it runs `auth.test` once per Slack channel and logs:
 
 - one error per pair of channels that use the same Slack app, with
   `event: slack_shared_app`, `channels` (both, as `namespace/name`) and
@@ -242,9 +259,12 @@ control-api starts, it runs `auth.test` once per Slack channel and logs:
   `channel`, `storedWorkspaceId` and `workspace`. Correct the channel's
   workspace id, or save the bot token of the right workspace;
 - one error per channel it cannot read: `slack_shared_workspace_startup_auth_test_failed`
-  (no bot token, or `auth.test` failed; `providerError` says why) or
+  (no bot token, or `auth.test` failed; `providerError` says why, and is
+  `invalid_token_format` when control-api refused to put the stored token in an
+  HTTP header, in which case no request was sent) or
   `slack_shared_workspace_startup_channel_unreadable` (the channel's Secret
-  could not be read, or a network failure before Slack answered: check DNS and
+  could not be read, or a network failure before Slack answered; the line
+  carries `errorName`, the error class, and no error message: check DNS and
   egress from control-api to Slack);
 - at the end, one `slack_shared_workspace_startup_check` line that counts
   `slackChannels`, `unreadableChannels`, `sharedAppPairs` and
@@ -645,8 +665,13 @@ app is `sole`, which control-api reads from its thread participation table. The
 app follows a thread alone once a person mentions it there, or when people
 reply under a post the app wrote, until a person names another bot there or
 another of our apps follows it too; from then on the thread is shared and each
-reply needs a mention. A top-level message that does not mention the app is
-never accepted. In a channel or group DM, typed approval commands still need
+reply needs a mention. Only a mention written after the bot follows the thread
+counts. A bot of another installation that was named in the thread before this
+bot was mentioned there does not make the thread shared: this bot answers
+replies there without a mention until someone names another bot again. Another
+of our bots that has a channel here follows the thread itself, and then the
+thread is shared. A top-level message that does not mention the app is never
+accepted. In a channel or group DM, typed approval commands still need
 the mention (see [Typed approval commands](#typed-approval-commands)). In a 1:1
 DM a typed approval command needs no mention; use the backslash form
 (`\approve`).
@@ -901,6 +926,39 @@ A reader from v0.13.0 or earlier answers Slack before `channel-reader` answers
 it. When `channel-reader` refuses a hand-off, that reader logs the refusal and
 Slack does not send the event again.
 
+### Upgrading from before Slack threads
+
+An edit of a Slack message, in DMs too, is a new event and runs the agent
+again for it: its id is `<ts>:edited:<edited.ts>`, the same for the `message`
+and `app_mention` copies of one edit, and an edit whose text did not change, or
+without `edited`, is dropped. A Slack channel stored with
+`replyOnlyWhenMentioned: false` ("All messages") now answers only a mention, a
+DM, or a reply in a thread it follows alone.
+
+Before rolling the reader back to a version from before the release that adds
+Slack threads, set `replyOnlyWhenMentioned: true` on every Slack and Teams
+channel whose stored value is not `true`. That reader answers every message of
+a channel whose stored value is not `true`; channels created since the release
+store no value, and Control UI no longer shows the option. List the values:
+
+```bash
+kubectl -n <namespace> get communicationchannels -o custom-columns=NAME:.metadata.name,SLACK:.spec.slackSettings.replyOnlyWhenMentioned,TEAMS:.spec.teamsSettings.replyOnlyWhenMentioned
+```
+
+Set it on each Slack channel whose `SLACK` value is not `true`, and on each
+Teams channel whose `TEAMS` value is not `true`:
+
+```bash
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"slackSettings":{"replyOnlyWhenMentioned":true}}}'
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"teamsSettings":{"replyOnlyWhenMentioned":true}}}'
+```
+
+Apply each patch only to a channel that already has that provider:
+`slackSettings.replyOnlyWhenMentioned` alone makes a channel a Slack channel
+for control-api (`workflowApprovalMediumSlackVerificationService.ts:149-151`),
+and `teamsSettings.replyOnlyWhenMentioned` alone makes it a Teams channel
+(`workflowApprovalMediumTeamsVerificationService.ts`).
+
 ## Troubleshooting
 
 Diagnose from the two services in the path. Everything below is visible there
@@ -926,7 +984,7 @@ you catch a wrong Request URL.
 | Slack: "didn't respond with the challenge value"                                                 | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `409 slack_signing_secret_missing`                                                               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `409 slack_bot_token_missing`                                                                    | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error. Slack treats each refusal as a failed delivery and retries it. For an app that receives 1,000 or more events per hour, Slack can disable the app's event subscriptions when more than 95% of deliveries fail within 60 minutes; they must then be re-enabled by hand in the Slack app's settings after the token is saved. Apps under 1,000 events per hour are not disabled automatically                                                                                           |
-| `502 slack_auth_test_failed`                                                                     | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, or `missing_user_id`. It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack. A bot user id read in the last 10 minutes is reused, so this error can appear up to 10 minutes after a token is revoked, and it stops on the first message after a working token is saved |
+| `502 slack_auth_test_failed`                                                                     | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, `missing_user_id`, or `invalid_token_format` when control-api refused to put the stored token in an HTTP header (no request was sent; re-save a token of printable ASCII characters without spaces). It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack. A bot user id read in the last 10 minutes is reused, so this error can appear up to 10 minutes after a token is revoked, and it stops on the first message after a working token is saved |
 | `500` from the signature check on a message or mention                                           | control-api could not reach Slack's `auth.test` (DNS, refused connection, TLS, or blocked egress). The control-api log has the error as `event: unhandled_error` with `err: fetch failed`. Check egress from control-api to Slack; the bot token is not the cause                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `502 slack_bot_user_id_missing`                                                                  | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order))                                                                                                                                                                                                                                                                                                                                                                                          |
 | `502 slack_thread_state_missing`                                                                 | control-api's verify response lacks the bot's thread state: the reader runs the release that adds Slack threads and control-api runs an older one. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. The reader log has `control-api slack target signature verify returned no thread state`. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release, or roll the reader back first (see [Upgrade order](#upgrade-order))                                                                                                                                                                            |
