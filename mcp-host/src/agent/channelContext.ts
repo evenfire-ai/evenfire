@@ -104,7 +104,9 @@ export function renderChannelContextBlock(
   const counting: string[] = []
   if (earlier > 0) counting.push(`(${earlier} earlier messages not shown)`)
   if (context.omittedOutside > 0) {
-    counting.push(`(${context.omittedOutside} messages from outside Evenfire omitted)`)
+    counting.push(
+      `(${context.omittedOutside} messages from senders who are not full workspace members or listed bots omitted)`
+    )
   }
 
   const lines = [...(rootLine ? [rootLine] : []), ...selected.map(entry => entry.line)]
