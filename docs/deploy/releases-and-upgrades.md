@@ -1256,7 +1256,7 @@ their first message, and the **Connect Teams** verification code is the
 fallback. Slack, Telegram and other rows are unchanged, and a second run of the
 migration changes nothing. A Teams row the previous image writes after the
 migration, during the rollout or after a rollback, is disabled the same way when
-that person's next Teams message is linked.
+that person's next Teams message in that conversation and channel is linked.
 
 Every Teams hop carries the object id only from this release:
 workflow-approval-request-reader reads it from the activity, and channel-reader
