@@ -1210,13 +1210,15 @@ assert_empty_incremental_docker_env_fails_closed() {
   local d out rc=0
   d="$(mktemp -d)"
   prepare_repo "$d"
-  export TEST_EMPTY_DOCKER_ENV=1
-  out="$(run_incremental "$d" 'incremental_use_minikube_docker')" || rc=$?
-  unset TEST_EMPTY_DOCKER_ENV
-  if [ "$rc" -ne 0 ] && grep -Fq 'DOCKER_ENV_UNRESOLVED' <<<"$out"; then
+  out="$(
+    PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" TEST_EMPTY_DOCKER_ENV=1 \
+      run_incremental "$d" 'incremental_use_minikube_docker'
+  )" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -Fq 'DOCKER_ENV_UNRESOLVED' <<<"$out" \
+     && grep -Fq 'minikube -p clerum-test docker-env' "$d/ops.log"; then
     pass "empty incremental minikube docker-env output fails closed"
   else
-    fail "incremental docker-env returned success without a Docker host: rc=$rc out=$out"
+    fail "expected the empty docker-env stub to fail closed: rc=$rc out=$out"
   fi
   cleanup_fixture "$d"
 }

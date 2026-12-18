@@ -1297,6 +1297,17 @@ export class SqliteConversationStore implements ConversationStore {
       },
       resolvedKey
     )
+    if (result.refused) {
+      // The session is still live on disk, so the cache keeps serving it.
+      // The session key carries user and channel ids, so only the id is logged.
+      const conversationId =
+        params.sessionId ?? (resolvedKey ? this.cache.get(resolvedKey)?.id : undefined)
+      logger.warn(
+        { conversationId, endReason: params.endReason, refused: result.refused },
+        'Refused to end a session that may not end'
+      )
+      return result
+    }
     const evictedId = result.sessionId ?? params.sessionId
     if (resolvedKey) {
       const cached = this.cache.get(resolvedKey)

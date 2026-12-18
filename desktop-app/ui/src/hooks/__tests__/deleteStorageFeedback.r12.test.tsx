@@ -50,6 +50,7 @@ function StorageDeleteSidebar() {
       onNewChat={() => undefined}
       onOpenSandboxUiApp={() => undefined}
       onSelect={nav.handleNavSelect}
+      onShowAllSessions={vi.fn()}
       onOpenFilesSection={() => undefined}
       onOpenPreviewSection={() => undefined}
       pushToast={pushToast}
@@ -57,7 +58,7 @@ function StorageDeleteSidebar() {
   )
 }
 
-async function mountStorageDelete(
+async function mountStorageSidebar(
   target = 'chat-2',
   withOtherAgent = false,
   chats = ['chat-1', 'chat-2', 'chat-3']
@@ -103,10 +104,43 @@ async function mountStorageDelete(
         item.getAttribute('data-chat-id') === target
     )
   expect(row).toBeDefined()
-  fireEvent.click(within(row!).getByRole('button', { name: /^Session options for / }))
-  fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+  return { app, clerum, handle, opener: within(row!).getByRole('button', { name: /^Delete / }) }
+}
+
+async function mountStorageDelete(
+  target = 'chat-2',
+  withOtherAgent = false,
+  chats = ['chat-1', 'chat-2', 'chat-3']
+) {
+  const mounted = await mountStorageSidebar(target, withOtherAgent, chats)
+  fireEvent.click(mounted.opener)
   await screen.findByRole('dialog', { name: 'Delete session?' })
-  return { app, clerum, handle }
+  return mounted
+}
+
+/**
+ * Holds the next `chat:captureDeleteFence` IPC until `release()`; the held call
+ * then answers what the bridge itself answers.
+ */
+function holdNextDeleteFence(clerum: Awaited<ReturnType<typeof mountStorageSidebar>>['clerum']) {
+  const gate = deferred<void>()
+  const answer = clerum.chat.captureDeleteFence.getMockImplementation()!
+  clerum.chat.captureDeleteFence.mockImplementationOnce(async (scope: unknown) => {
+    await gate.promise
+    return answer(scope)
+  })
+  return {
+    release: () =>
+      act(async () => {
+        gate.resolve()
+      }),
+  }
+}
+
+/** A mouse press focuses a <button> in Chromium; jsdom's click does not. */
+function pressButton(button: HTMLElement) {
+  button.focus()
+  fireEvent.click(button)
 }
 
 function confirmStorageDelete() {
@@ -429,8 +463,7 @@ it.each([false, true])(
 )
 
 it('returns focus to surviving navigation after the actual producer deletes the opener', async () => {
-  const { clerum } = await mountStorageDelete()
-  const opener = screen.getAllByRole('button', { name: /^Session options for / })[1]!
+  const { clerum, opener } = await mountStorageDelete()
   confirmStorageDelete()
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(clerum.chat.delete).toHaveBeenCalledTimes(1)
@@ -442,8 +475,7 @@ it('returns focus to surviving navigation after the actual producer deletes the 
 })
 
 it('returns focus to navigation after deleting the last session when replacement creation fails', async () => {
-  const { app, clerum } = await mountStorageDelete('chat-1', false, ['chat-1'])
-  const opener = screen.getByRole('button', { name: /^Session options for / })
+  const { app, clerum, opener } = await mountStorageDelete('chat-1', false, ['chat-1'])
   clerum.chat.create.mockRejectedValueOnce(new Error('fixture replacement unavailable'))
   confirmStorageDelete()
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
@@ -454,4 +486,53 @@ it('returns focus to navigation after deleting the last session when replacement
   // As in the test above, focus returns in ConfirmDialog's effect cleanup,
   // after the commit that removes the dialog.
   await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('nav-chat')))
+})
+
+it('S-18: the row leaves the list while its delete fence is captured, so Cancel returns focus to the sidebar navigation', async () => {
+  const { app, clerum, opener } = await mountStorageSidebar()
+  const fence = holdNextDeleteFence(clerum)
+  pressButton(opener)
+  expect(document.activeElement).toBe(opener)
+  // The chat goes away through the real deletion path while the sidebar's own
+  // request still waits on its fence.
+  await act(async () => {
+    const vm = app.getVm()
+    await vm.handleDeleteChatForAgent(
+      'agent-x',
+      'chat-2',
+      await vm.captureChatDeleteFence('agent-x')
+    )
+  })
+  await waitFor(() =>
+    expect(
+      document.querySelector('[data-testid="latest-session-row"][data-chat-id="chat-2"]')
+    ).toBeNull()
+  )
+  expect(opener.isConnected).toBe(false)
+
+  await fence.release()
+  const dialog = await screen.findByRole('dialog', { name: 'Delete session?' })
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  // Focus returns in ConfirmDialog's effect cleanup, after the commit that
+  // removes the dialog.
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('nav-chat')))
+})
+
+it('S-19: Cancel returns focus to the Delete button that was pressed, even if focus moved while the fence was captured', async () => {
+  const { clerum, opener } = await mountStorageSidebar()
+  const fence = holdNextDeleteFence(clerum)
+  pressButton(opener)
+  const elsewhere = screen.getByTestId('nav-files')
+  elsewhere.focus()
+  expect(document.activeElement).toBe(elsewhere)
+
+  await fence.release()
+  const dialog = await screen.findByRole('dialog', { name: 'Delete session?' })
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(opener.isConnected).toBe(true)
+  // As above, focus returns after the commit that removes the dialog.
+  await waitFor(() => expect(document.activeElement).toBe(opener))
+  expect(opener.getAttribute('aria-label')).toBe('Delete New Chat (agent-x · chat-2)')
 })

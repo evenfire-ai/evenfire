@@ -10,8 +10,6 @@ import type { ProgressStep } from '../../uiTypes'
 interface Props {
   agentRef: string
   chatId: string
-  /** Starts a fresh chat with the same agent (the running task keeps tracking). */
-  onStartNewChat: () => void
   /** Re-reconciles the chat with the server without resetting the task age. */
   onRefreshState: () => void | Promise<void>
 }
@@ -30,15 +28,15 @@ function MiniSummary({ steps }: { steps: ProgressStep[] }) {
  * D.5b time-aware nudges. Subscribes to the active chat's tracked task and, as
  * the wait grows (tiers from `useTaskTier`), proactively tells the user they can
  * step away — closing the "fire & forget + come back" loop. Renders nothing for
- * T1/T2 (short waits) and for no/terminal task. Covers both locally-started and
+ * tiers below T4 and for no/terminal task. Covers both locally-started and
  * rejoined tasks (rendered as a sibling of the thread, not inside the placeholder).
  *
- * Suspended tasks render NO nudge at all. Every T3+ nudge asserts the agent is
- * working ("still working", "taking longer than usual", "might be stuck") — all
+ * Suspended tasks render NO nudge at all. The T4 and T5 nudges assert the agent is
+ * working ("still working", "might be stuck") — all
  * false while the task is parked on an approval gate, where the blocker is the
  * user, not the agent. §AC3 freezes the tier timer at `pausedAt` so the wait
- * itself can't escalate, but a task that genuinely ran >2min BEFORE suspending
- * still enters the gate already at T3/T4/T5, so the freeze alone can't suppress
+ * itself can't escalate, but a task that genuinely ran >5min BEFORE suspending
+ * still enters the gate already at T4/T5, so the freeze alone can't suppress
  * the misleading copy — this guard does. No replacement "waiting for your
  * approval" banner: the approval card rendered above is already that affordance,
  * and duplicating it would just add noise under it.
@@ -47,7 +45,7 @@ function MiniSummary({ steps }: { steps: ProgressStep[] }) {
  * task identity and suppresses all later tiers of that same task; a new task
  * (same chat or another) starts fresh. Tier timing/thresholds are untouched.
  */
-export function NudgeArea({ agentRef, chatId, onStartNewChat, onRefreshState }: Props) {
+export function NudgeArea({ agentRef, chatId, onRefreshState }: Props) {
   const tracker = useAgentTaskTracker()
   const key = makeTaskKey(agentRef, chatId)
   const [state, setState] = useState<TaskState | undefined>(() => tracker.get(key))
@@ -85,7 +83,7 @@ export function NudgeArea({ agentRef, chatId, onStartNewChat, onRefreshState }: 
   // this tracker entry's status, and the nudge must stay out through that
   // window too.
   if (state.status === 'suspended' || state.pendingApproval) return null
-  if (tier === 'T1' || tier === 'T2') return null
+  if (tier !== 'T4' && tier !== 'T5') return null
   // Degenerate-taskId fallback (PR #859 review): keying an id-less task's
   // dismissal to the CHAT key would suppress every future task in the chat,
   // contradicting "a new task starts fresh". `startedAt` stays per-task.
@@ -104,31 +102,6 @@ export function NudgeArea({ agentRef, chatId, onStartNewChat, onRefreshState }: 
       <IconClose width={14} height={14} />
     </IconButton>
   )
-
-  if (tier === 'T3') {
-    return (
-      <div className="nudge-area" data-tier="T3">
-        <div className="nudge-area__header">
-          <StatusBanner tone="info" compact>
-            This task is taking longer than usual. You can keep working in another chat — we'll let
-            you know here when it's done.
-          </StatusBanner>
-          {dismissButton}
-        </div>
-        <div className="nudge-area__footer">
-          <Button
-            className="nudge-area-action"
-            variant="soft"
-            color="primary"
-            size="sm"
-            onClick={onStartNewChat}
-          >
-            Start a new chat
-          </Button>
-        </div>
-      </div>
-    )
-  }
 
   if (tier === 'T4') {
     const text = isWindowVisible

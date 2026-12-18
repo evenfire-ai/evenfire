@@ -2,6 +2,7 @@ import { randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { pool } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
 import {
   type VerifiedMediumAccount,
@@ -269,16 +270,12 @@ export async function userCanAccessTelegramCommunicationChannel(params: {
   channelName: string
   channelNamespace: string
 }): Promise<boolean> {
-  let channel: CommunicationChannelResource
-  try {
-    channel = (await params.gateway.getResource(
-      'communicationchannels',
-      params.channelName,
-      params.channelNamespace
-    )) as CommunicationChannelResource
-  } catch {
-    return false
-  }
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: params.channelName,
+    channelNamespace: params.channelNamespace,
+  })
+  if (!channel) return false
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
   const access = await loadTelegramTargetAccess(params.userId)

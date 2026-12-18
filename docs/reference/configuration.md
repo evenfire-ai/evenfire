@@ -62,6 +62,7 @@ Set boolean switches to the lowercase string `true`. Some services also accept
 | `TRACING_APPROVAL_PROMPT_HISTORY_ENABLED` | control-api, mcp-host   | Keep prompt history in approval traces                                                     |
 | `CLERUM_PERSONALIZATION_ENABLED`          | mcp-host                | Identity files from `CLERUM_IDENTITY_SEED` at startup when the Host has no personalization |
 | `MCP_PROXY_ENABLED`                       | mcp-host                | Route MCP traffic through mcp-proxy                                                        |
+| `spec.subAgents.enabled`                  | Host CRD (mcp-host)     | Helper sub-agents (`clerum__spawn_agent`) on interactive chats, see [Helpers](../how-to/configure-approvals.md#helpers) |
 
 ## On by default
 

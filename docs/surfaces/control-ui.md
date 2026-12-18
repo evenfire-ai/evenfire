@@ -47,26 +47,34 @@ five steps live together.
    enabling budgets, scoping one, and reading a `block` vs `warn` decision — see
    [Track usage & set budgets](../how-to/token-budgets-and-usage.md).
 
-3. **Gate it** — `HostApprovalSection` (`components/HostApprovalSection`), on
-   the host detail page. A per-tool approval editor with three settings —
-   **Default / Required / Skip** — and a risk hint whenever an override
-   loosens a tool whose built-in default is Required (for example, setting
-   `shell_exec` or `http_request` to Skip). MCP tools require approval in
-   `manual` and `auto` sessions and run without a card at `allow_all`. A native
-   tool set to Required adds no approval step to a Telegram, Slack or Teams
-   session at `allow_all`, the mode those sessions run at unless the Host
-   ceiling or the channel cap is lower (see
-   [Configure approvals](../how-to/configure-approvals.md)). Native tools
-   carry per-tool overrides, and the safe default per native tool
+3. **Gate it** — the **Approvals** tab of the agent page
+   (`components/HostApprovalsTab`, route `/agents/<name>/approval-settings`).
+   It reads every approval setting of the agent (highest mode, shell judge,
+   channel switches, approver policy, per-tool overrides) and has a
+   **Set to Manual now** button that lowers the ceiling. Its per-tool
+   editor, `HostApprovalSection` (`components/HostApprovalSection`), has three
+   settings — **Default / Required / Skip** — and a confirmation dialog that
+   lists every change that loosens approval (for example, setting
+   `shell_exec` or `http_request` to Skip). A manifest-managed agent shows a
+   banner. How it saves and what the off switch does not stop:
+   [Option C](../how-to/configure-approvals.md#option-c--the-control-ui).
+   MCP tools require approval in `manual` and `auto` sessions and run without a
+   card at `allow_all`. A native tool set to Required adds no approval step to a
+   Telegram, Slack or Teams session at `allow_all`, the mode those sessions run
+   at unless the Host ceiling or the channel cap is lower. Native tools carry
+   per-tool overrides, and the safe default per native tool
    is baked into `mcp-host`. Of the always-on native tools the
    editor lists, only `http_request` and `shell_exec` default to Required and
    the rest to Skip; conditionally-registered tools carry their own defaults
-   (`cron_manage` and the desktop `browser_open` / `browser_navigate` tools
-   also default to Required). See
+   (`cron_manage`, `git_read` and the desktop `browser_open` /
+   `browser_navigate` tools also default to Required, and `git_read` also asks
+   whenever `shell_exec` or `file_read` is Required; `cron_manage` and
+   `workflow_trigger` show as "Default (varies)" because their default depends
+   on context). See
    [Configure approvals](../how-to/configure-approvals.md).
 
-   ![Control UI per-tool approval editor on a host detail page](../assets/control-ui-approval-editor.webp)
-   _Dev cluster, demo tenant._
+   ![Control UI Approvals tab of an agent: Set to Manual now, the approval modes with the highest mode and the channels that may run above Manual, who can run above Manual from a channel, and per-tool overrides with http_request set to Skip and shell_exec Required](../assets/control-ui-approvals-tab.webp)
+   _Local cluster, demo agent._
 
 4. **Constrain it** — `EgressEditor` (`components/EgressEditor.tsx`, model in
    `lib/egressModel.ts`): closed-by-default, exact-host, exact-CIDR/IP (where

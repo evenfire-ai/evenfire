@@ -1,5 +1,6 @@
 import { type Mock, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
+import type { CommunicationChannelCRD } from '../../src/types'
 
 type MockK8sResource = Record<string, unknown>
 type MockApiMethod = Mock<(...args: any[]) => any>
@@ -66,6 +67,7 @@ export type MockRbacApi = {
   deleteNamespacedRole: MockApiMethod
   createNamespacedRoleBinding: MockApiMethod
   readNamespacedRoleBinding: MockApiMethod
+  replaceNamespacedRoleBinding: MockApiMethod
   deleteNamespacedRoleBinding: MockApiMethod
   listNamespacedRole: MockApiMethod
   listNamespacedRoleBinding: MockApiMethod
@@ -316,6 +318,8 @@ export function createMockRbacApi(): MockRbacApi {
     replaceNamespacedRole: vi.fn().mockResolvedValue({}),
     deleteNamespacedRole: vi.fn().mockResolvedValue({}),
     createNamespacedRoleBinding: vi.fn().mockResolvedValue({}),
+    // A per-Host channel-reader RoleBinding read answers as the object HCC
+    // creates: bound to the same-named Role and ServiceAccount.
     readNamespacedRoleBinding: vi.fn(
       ({ name, namespace }: { name?: string; namespace?: string } = {}) =>
         Promise.resolve({
@@ -326,8 +330,15 @@ export function createMockRbacApi(): MockRbacApi {
             resourceVersion: '1',
             labels: hccOwnedLabels(name),
           },
+          ...(name?.startsWith('channel-reader-')
+            ? {
+                roleRef: { apiGroup: 'rbac.authorization.k8s.io', kind: 'Role', name },
+                subjects: [{ kind: 'ServiceAccount', name, namespace }],
+              }
+            : {}),
         } as MockK8sResource)
     ),
+    replaceNamespacedRoleBinding: vi.fn().mockResolvedValue({}),
     deleteNamespacedRoleBinding: vi.fn().mockResolvedValue({}),
     // #827 partial-leftover discovery lists RBAC by ownership label.
     listNamespacedRole: vi.fn().mockResolvedValue({ items: [] }),
@@ -374,4 +385,22 @@ export function asRbacApi(mock: MockRbacApi): k8s.RbacAuthorizationV1Api {
 export function makeStubKc(): k8s.KubeConfig {
   const stub = new Proxy({}, { get: () => vi.fn() })
   return { makeApiClient: () => stub } as unknown as k8s.KubeConfig
+}
+
+/**
+ * The Host's CommunicationChannels as the watcher cache returns them. The watcher
+ * answers the channel count and the per-Host list from the same map
+ * (`k8sClient.ts` `countCommunicationChannels` / `findCommunicationChannelsByHostRef`),
+ * so a test that models N channels for a Host gets N cache entries here.
+ */
+export function communicationChannelsForHost(
+  hostRef: string,
+  count: number,
+  secretName?: string
+): CommunicationChannelCRD[] {
+  return Array.from({ length: count }, (_, index) => ({
+    name: `cc-${hostRef}-${index}`,
+    namespace: 'channels',
+    spec: { hostRef, ...(secretName ? { credentialsSecretRef: { name: secretName } } : {}) },
+  })) as CommunicationChannelCRD[]
 }

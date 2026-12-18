@@ -11,7 +11,9 @@ import { IncomingMessage } from '../server'
  *
  * Flows unchanged through all four user-delivery channels:
  * task.responseCallback, sync POST /messages response, async pendingTaskResults
- * polling, and the SSE progress stream's "error" event.
+ * polling, and the SSE progress stream's "error" event. A scheduled task's
+ * responseCallback stores a fixed text for the conversation and logs `message`
+ * (agent/cronDispatch.ts).
  */
 export interface TaskError {
   code: string // LlmErrorCode string, e.g. "LLM_INSUFFICIENT_QUOTA"
@@ -191,8 +193,11 @@ export interface QueueEvent {
  * - `duplicate_task_id`: this exact task id already has a lifecycle record —
  *   a re-admission of an already-admitted task. Never re-executed.
  * - `duplicate_delivery`: a different task id was already admitted for the
- *   same delivery identity (channelType:channelId:sender:messageId) and its
- *   lifecycle record is still live. Never re-executed.
+ *   same delivery identity and its lifecycle record is still live. Never
+ *   re-executed. The identity is `MessageQueue.deliveryKeyOf`: the base key
+ *   (channelType:channelId:sender:messageId, with the admitted linked user
+ *   before the messageId for an External channel), prefixed with
+ *   `<namespace>/<name>|` when the message names its receiving channel.
  */
 export type AdmissionOutcome =
   | { admitted: true }
