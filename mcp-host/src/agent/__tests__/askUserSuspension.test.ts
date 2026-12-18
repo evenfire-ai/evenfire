@@ -133,7 +133,11 @@ describe('ask_user suspension', () => {
     const enabled: Array<boolean | undefined> = []
     vi.mocked(runToolUseLoop).mockImplementation(async config => {
       enabled.push(config.askUserEnabled)
-      return { type: 'response', content: 'ok' }
+      return {
+        type: 'response',
+        content: 'ok',
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }
     })
     const background = makeTask('task-bg')
     background.background = true
@@ -184,7 +188,11 @@ describe('ask_user suspension', () => {
       if (loopCalls === 1) {
         return { type: 'need_approval', approval: questionApproval('req-release') }
       }
-      return { type: 'response', content: 'ok' }
+      return {
+        type: 'response',
+        content: 'ok',
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }
     })
 
     await agent.executeTask(task)
