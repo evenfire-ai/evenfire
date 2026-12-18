@@ -7,8 +7,11 @@
  *
  * mcp-host is not importable from this package, so the truth is its producer
  * fixture, `mcp-host/test/fixtures/wire/mcp-host-tool-approval.json`
- * (recorded by `src/core/approval/__tests__/approvalProducerFixtures.test.ts`).
- * `test/services.mcpHostNativeToolNames.test.ts` pins this list to it.
+ * (recorded by `src/core/approval/__tests__/approvalProducerFixtures.test.ts`),
+ * plus the native tools mcp-host's TaskExecutor registers outside its native
+ * registry, which that fixture does not record yet (marked below).
+ * `test/services.mcpHostNativeToolNames.test.ts` pins this list to the fixture
+ * and that named exception.
  */
 export const MCP_HOST_NATIVE_TOOL_NAMES: readonly string[] = [
   'browser_click',
@@ -44,6 +47,10 @@ export const MCP_HOST_NATIVE_TOOL_NAMES: readonly string[] = [
   'clerum__gfs_write',
   'clerum__gfs_write_from_workspace',
   'clerum__session_search',
+  // TaskExecutor registers this one outside the native registry, on a channel
+  // turn of a Host with `spec.subAgents.enabled`, so the producer fixture does
+  // not record it yet.
+  'clerum__spawn_agent',
   'clerum__spillover_read',
   'clerum__tool_call',
   'clerum__tool_describe',

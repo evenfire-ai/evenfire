@@ -356,6 +356,15 @@ incremental_classify_path() {
       incremental_add_target control-api control-plane control-api
       incremental_add_target control-ui control-plane control-ui
       ;;
+    packages/session-catalog-contract/*)
+      # The control-api (catalog ingest and wire validation), mcp-host (catalog
+      # outbox and rebuild wire) and host-context-controller (rebuild
+      # registration) Dockerfiles COPY this package, so a package-only change
+      # rebuilds exactly those three images.
+      incremental_add_target control-api control-plane control-api
+      incremental_add_target mcp-host mcp-host chatllm
+      incremental_add_target host-context-controller control-plane host-context-controller
+      ;;
     profile-ui/*) incremental_add_target profile-ui profiles profile-ui ;;
     webhook-proxy/*) incremental_add_target webhook-proxy webhook-ingress webhook-proxy ;;
     codex-llm-proxy/*) incremental_add_target codex-llm-proxy control-plane codex-llm-proxy ;;

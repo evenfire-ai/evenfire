@@ -24,6 +24,7 @@ import {
   openChatTab,
   openFilesTab,
   openPreviewTab,
+  openSessionsTab,
   openSettingsTab,
   prepareNewChatWorkspaceTab,
   publishFirstSendWorkspaceChat,
@@ -79,53 +80,83 @@ export function useNavigationController() {
     return initial
   })
   const workspaceTabsRef = useRef(workspaceTabs)
-  const setWorkspaceTabs = useCallback((action: SetStateAction<WorkspaceTabsState>) => {
-    const current = workspaceTabsRef.current
-    const proposed = typeof action === 'function' ? action(current) : action
-    const next = refreshRetiredBlankDraftOwners(proposed, isComposerDraftOwnerRetired)
-    if (next === current) return
-    if (next.activeTabId !== current.activeTabId) {
-      const previousBlankOwners = new Set(
-        current.tabs.flatMap(tab =>
-          tab.kind === 'chat' && tab.chat?.chatId == null && tab.draftOwnerId
+  const workspaceTabsCommitRef = useRef(0)
+  const getWorkspaceTabsSnapshot = useCallback(() => workspaceTabsRef.current, [])
+  /**
+   * The single tab-store commit: every writer refreshes retired blank owners and
+   * keeps the composer owner registry in step with the committed tabs.
+   */
+  const commitWorkspaceTabs = useCallback(
+    (current: WorkspaceTabsState, proposed: WorkspaceTabsState): WorkspaceTabsState => {
+      const next = refreshRetiredBlankDraftOwners(proposed, isComposerDraftOwnerRetired)
+      if (next === current) return current
+      workspaceTabsCommitRef.current += 1
+      if (next.activeTabId !== current.activeTabId) {
+        const previousBlankOwners = new Set(
+          current.tabs.flatMap(tab =>
+            tab.kind === 'chat' && tab.chat?.chatId == null && tab.draftOwnerId
+              ? [tab.draftOwnerId]
+              : []
+          )
+        )
+        const promotedOwners = next.tabs.flatMap(tab =>
+          tab.kind === 'chat' &&
+          tab.chat?.chatId &&
+          tab.draftOwnerId &&
+          previousBlankOwners.has(tab.draftOwnerId)
             ? [tab.draftOwnerId]
             : []
         )
-      )
-      const promotedOwners = next.tabs.flatMap(tab =>
-        tab.kind === 'chat' &&
-        tab.chat?.chatId &&
-        tab.draftOwnerId &&
-        previousBlankOwners.has(tab.draftOwnerId)
+        endAllComposerDraftHandoffs(promotedOwners)
+      }
+      const blankOwners = next.tabs.flatMap(tab =>
+        tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
           ? [tab.draftOwnerId]
           : []
       )
-      endAllComposerDraftHandoffs(promotedOwners)
-    }
-    const blankOwners = next.tabs.flatMap(tab =>
-      tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
-        ? [tab.draftOwnerId]
-        : []
-    )
-    const savedBindings = next.tabs.flatMap(tab =>
-      tab.kind === 'chat' && tab.chat?.chatId && tab.draftOwnerId
-        ? [{ ownerId: tab.draftOwnerId, chatId: tab.chat.chatId }]
-        : []
-    )
-    syncComposerDraftOwners(
-      blankOwners,
-      savedBindings,
-      new Map(
-        next.tabs.flatMap(tab =>
-          tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
-            ? [[tab.draftOwnerId, tab.chat?.agentRef ?? null] as const]
-            : []
+      const savedBindings = next.tabs.flatMap(tab =>
+        tab.kind === 'chat' && tab.chat?.chatId && tab.draftOwnerId
+          ? [{ ownerId: tab.draftOwnerId, chatId: tab.chat.chatId }]
+          : []
+      )
+      syncComposerDraftOwners(
+        blankOwners,
+        savedBindings,
+        new Map(
+          next.tabs.flatMap(tab =>
+            tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
+              ? [[tab.draftOwnerId, tab.chat?.agentRef ?? null] as const]
+              : []
+          )
         )
       )
-    )
-    workspaceTabsRef.current = next
-    setWorkspaceTabsState(next)
-  }, [])
+      workspaceTabsRef.current = next
+      setWorkspaceTabsState(next)
+      return next
+    },
+    []
+  )
+  const setWorkspaceTabs = useCallback(
+    (action: SetStateAction<WorkspaceTabsState>) => {
+      const current = workspaceTabsRef.current
+      commitWorkspaceTabs(current, typeof action === 'function' ? action(current) : action)
+    },
+    [commitWorkspaceTabs]
+  )
+  /** Commit only if no nested writer committed while the updater was running. */
+  const transitionWorkspaceTabs = useCallback(
+    (action: SetStateAction<WorkspaceTabsState>) => {
+      const before = workspaceTabsRef.current
+      const revision = workspaceTabsCommitRef.current
+      const proposed = typeof action === 'function' ? action(before) : action
+      if (revision !== workspaceTabsCommitRef.current) {
+        return { kind: 'superseded' as const, before, after: workspaceTabsRef.current }
+      }
+      const after = proposed === before ? before : commitWorkspaceTabs(before, proposed)
+      return { kind: 'committed' as const, before, after }
+    },
+    [commitWorkspaceTabs]
+  )
   const [navigationIntentSequence, setNavigationIntentSequence] = useState(0)
   const navigationIntentSequenceRef = useRef(0)
   const userNavigationGenerationRef = useRef<number | null>(null)
@@ -505,6 +536,30 @@ export function useNavigationController() {
     [beginUserNavigationIntent, nextWorkspaceTabId]
   )
 
+  // Open/focus the single All sessions tab, narrowed to `agentFilter` (`null` =
+  // every agent). It leaves `selectedAgent` alone: the list is not a chat, so
+  // the selection effect stays on the agent the user last worked with.
+  const openSessionsSection = useCallback(
+    (agentFilter: string | null = null) => {
+      beginUserNavigationIntent()
+      setAppsPickerActive(false)
+      const id = nextWorkspaceTabId()
+      setWorkspaceTabs(current => openSessionsTab(current, { id, agentFilter }))
+    },
+    [beginUserNavigationIntent, nextWorkspaceTabId]
+  )
+
+  // The All sessions agent selector. Changing the filter is not a navigation:
+  // starting an intent would advance the navigation generation over IPC and
+  // cancel in-flight work for a list the user is still looking at.
+  const setSessionsFilter = useCallback(
+    (agentFilter: string | null) => {
+      const id = nextWorkspaceTabId()
+      setWorkspaceTabs(current => openSessionsTab(current, { id, agentFilter }))
+    },
+    [nextWorkspaceTabId]
+  )
+
   // Open/focus a preview tab for a previewable file (spec 18 §3.B.1). Dedupes by
   // gfsUri in the store: opening the same file twice focuses its existing tab
   // instead of stacking duplicates. A direct clone of `openFilesSection`.
@@ -635,8 +690,9 @@ export function useNavigationController() {
   )
 
   // Base section navigation: every legacy `handleNavSelect(route)` call-site
-  // routes here and becomes an open/focus tab action (the single writer). For
-  // `chat`/`agents` it also clears `selectedAgent` exactly as before.
+  // routes here and becomes an open/focus tab action (the single writer).
+  // `agents` clears `selectedAgent`; `chat` keeps it only when the focused real
+  // chat belongs to the agent already selected, and clears it otherwise.
   // Returns the chat `focusChatSection` focused (for the chat route) so the
   // coordinator can load exactly that conversation; `null` for every other route
   // and for a blank/seeded chat.
@@ -651,9 +707,22 @@ export function useNavigationController() {
       const source = options.source ?? 'explicit'
       if (source === 'programmatic' && navigationIntentSequenceRef.current > 0) return null
       if (item === DESKTOP_ROUTES.chat) {
-        setSelectedAgent(null)
         setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
-        return focusChatSection(source)
+        const focused = focusChatSection(source)
+        if (focused === null) {
+          setSelectedAgent(null)
+          return null
+        }
+        // Keep the agent only when it already owns the focused chat. With the same
+        // agent, nothing else rewrites the selection, so a `null` here would commit
+        // and the ChatPage autoselect would turn it into a blank tab. With another
+        // agent it must still clear: if the focused chat's host is on an access
+        // hold, retaining the previous agent lets its selection effect load that
+        // agent's chat while the check runs. The comparison reads the queued value
+        // (updater), not the render's: a pending agent switch not yet rendered
+        // would otherwise look like the focused agent and win with this chat active.
+        setSelectedAgent(prev => (prev === focused.agentRef ? prev : null))
+        return focused
       }
       if (item === DESKTOP_ROUTES.apps) {
         showAppsPicker()
@@ -686,6 +755,8 @@ export function useNavigationController() {
     // Universal tab store.
     workspaceTabs,
     setWorkspaceTabs,
+    getWorkspaceTabsSnapshot,
+    transitionWorkspaceTabs,
     navigationIntentSequence,
     beginUserNavigationIntent,
     isNavigationIntentCurrent,
@@ -715,6 +786,8 @@ export function useNavigationController() {
     lastActiveChatTabId,
     openFilesSection,
     openPreviewSection,
+    openSessionsSection,
+    setSessionsFilter,
     // Agent/chat selection state (stays here through this slice; §4).
     selectedAgent,
     selectedAgentRoute,

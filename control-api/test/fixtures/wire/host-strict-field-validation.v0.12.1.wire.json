@@ -1,0 +1,78 @@
+{
+  "_source": {
+    "method": "CustomObjectsApi.createNamespacedCustomObject and replaceNamespacedCustomObject with fieldValidation 'Strict', namespace mcp-host, on a disposable minikube profile holding only the CRD below",
+    "client": "@kubernetes/client-node 1.4.0",
+    "kubernetesServerVersion": "v1.37.0",
+    "crd": "git show v0.12.1:charts/clerum-crds/crds/host.yaml (sha256 967f49bc…)",
+    "capturedAt": "2026-12-12T08:00:12Z"
+  },
+  "rejections": [
+    {
+      "case": "create",
+      "request": {
+        "approval": {
+          "modeCeiling": "manual"
+        }
+      },
+      "named": ["spec.approval.modeCeiling"],
+      "code": 400,
+      "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Host in version \\\"v1alpha1\\\" cannot be handled as a Host: strict decoding error: unknown field \\\"spec.approval.modeCeiling\\\"\",\"reason\":\"BadRequest\",\"code\":400}\n"
+    },
+    {
+      "case": "replaceOneApprovalPath",
+      "request": {
+        "approval": {
+          "modeCeiling": "manual"
+        }
+      },
+      "named": ["spec.approval.modeCeiling"],
+      "code": 400,
+      "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Host in version \\\"v1alpha1\\\" cannot be handled as a Host: strict decoding error: unknown field \\\"spec.approval.modeCeiling\\\"\",\"reason\":\"BadRequest\",\"code\":400}\n"
+    },
+    {
+      "case": "replaceTwoApprovalPaths",
+      "request": {
+        "approval": {
+          "modeCeiling": "auto",
+          "channels": {
+            "teams": {
+              "allowModeChange": false
+            }
+          }
+        }
+      },
+      "named": ["spec.approval.channels.teams", "spec.approval.modeCeiling"],
+      "code": 400,
+      "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Host in version \\\"v1alpha1\\\" cannot be handled as a Host: strict decoding error: unknown field \\\"spec.approval.channels.teams\\\", unknown field \\\"spec.approval.modeCeiling\\\"\",\"reason\":\"BadRequest\",\"code\":400}\n"
+    },
+    {
+      "case": "replaceOutsideApproval",
+      "request": {
+        "approval": {
+          "defaultPolicy": "cli_only"
+        },
+        "notDeclared": true
+      },
+      "named": ["spec.notDeclared"],
+      "code": 400,
+      "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Host in version \\\"v1alpha1\\\" cannot be handled as a Host: strict decoding error: unknown field \\\"spec.notDeclared\\\"\",\"reason\":\"BadRequest\",\"code\":400}\n"
+    }
+  ],
+  "accepted": [
+    {
+      "case": "createWithoutApproval",
+      "code": 201
+    },
+    {
+      "case": "replaceCopiedBlock",
+      "code": 200
+    }
+  ],
+  "ordering": {
+    "case": "replaceStaleWithUndeclared",
+    "first": "strict",
+    "code": 400,
+    "reason": "BadRequest",
+    "body": "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Host in version \\\"v1alpha1\\\" cannot be handled as a Host: strict decoding error: unknown field \\\"spec.approval.modeCeiling\\\"\",\"reason\":\"BadRequest\",\"code\":400}\n"
+  }
+}

@@ -9,6 +9,8 @@ import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
+  approvalWarningSentences,
+  fieldsUnsupportedMessage,
   notStoredMessage,
   saveTools,
 } from '@lib/hostApprovalSave'
@@ -119,6 +121,13 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
  * dialog, come before the save. Every outcome that stops the save
  * shows here, with the focus on it; the tab hears every save that ends through
  * `onSettled`, and owns loads, the success toast and the Host-changed notice.
+ * A save whose answer carries approval warnings (spec §6.9 step 10) also shows
+ * their sentences here, with its success: a notice that takes no focus and
+ * stays until the next Edit or another agent, through the tab's loads. Its
+ * polite live region is mounted with the section and stays empty until then,
+ * so the sentences are announced as they appear: a polite region inserted
+ * with its text already in it is not reliably announced. Its box takes the
+ * warning style only while it shows them.
  */
 export function HostApprovalSection({
   host,
@@ -133,6 +142,8 @@ export function HostApprovalSection({
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState<ShownMessage | null>(null)
   const [dialog, setDialog] = useState<SectionDialog | null>(null)
+  // Step 10's sentences for the approval warnings of the last save's answer.
+  const [approvalNotice, setApprovalNotice] = useState<string[] | null>(null)
   const [shownHost, setShownHost] = useState(host)
   const savingRef = useRef(false)
   const mountedRef = useRef(true)
@@ -147,10 +158,11 @@ export function HostApprovalSection({
     stateRef.current = state
   }, [host, state])
 
-  // A message or dialog belongs to the agent it was raised for.
+  // A message, notice or dialog belongs to the agent it was raised for.
   if (shownHost !== host) {
     setShownHost(host)
     setMessage(null)
+    setApprovalNotice(null)
     setDialog(null)
   }
 
@@ -188,9 +200,14 @@ export function HostApprovalSection({
     run.report(outcome)
     if (!shown) return
     switch (outcome.kind) {
-      case 'saved':
+      case 'saved': {
         section.close(run.editSession)
+        // The write landed, so the notice takes no focus. An outcome without
+        // `approvalWarnings` is a save whose answer carried none.
+        const sentences = approvalWarningSentences(outcome.approvalWarnings ?? [])
+        setApprovalNotice(sentences.length > 0 ? sentences : null)
         return
+      }
       case 'maybe':
         // The write may have landed, so this edit session's base is no longer
         // known: close it rather than let Save retry from it. The next Edit
@@ -271,6 +288,7 @@ export function HostApprovalSection({
 
   function handleEdit(): void {
     setMessage(null)
+    setApprovalNotice(null)
     section.edit()
   }
 
@@ -312,6 +330,11 @@ export function HostApprovalSection({
           onRetry={handleSave}
         />
       ) : null}
+      <div className={approvalNotice ? 'cu-banner cu-banner--warning' : undefined}>
+        <div aria-live="polite" role="status">
+          {approvalNotice ? approvalNotice.join(' ') : null}
+        </div>
+      </div>
 
       <div>
         {state.stored.host === null ? (
@@ -615,6 +638,14 @@ function OutcomeMessage({ message, messageRef, retryDisabled, onRetry }: Outcome
             ))}
           </ul>
         </>
+      )
+      break
+    case 'unsupported':
+      // The older-CRD message, in place of the field list (spec §6.4).
+      body = (
+        <p className="cu-host-approval-section__message-text">
+          {fieldsUnsupportedMessage(outcome.fields)}
+        </p>
       )
       break
     case 'not_stored':

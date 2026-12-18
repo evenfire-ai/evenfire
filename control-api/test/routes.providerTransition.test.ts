@@ -1,9 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import { ApiException } from '@kubernetes/client-node'
 import request from 'supertest'
+import { config } from '../src/config.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSlackAuthTest.js'
 
 // Same hand-crafted gateway double as routes.adminCommunicationChannelCredentials.test.ts:
 // only the K8sGateway methods the CC write paths touch.
@@ -17,7 +19,24 @@ const gatewayMock = {
   removeSecretKey: vi.fn(),
   deleteSecret: vi.fn(),
   getSecret: vi.fn(),
+  listResource: vi.fn(),
 }
+
+// A Slack save also runs the one-app-per-channel check, which asks Slack's
+// auth.test for the saved token: answer it locally.
+let fakeSlack: FakeSlackAuthTest
+let previousSlackApiRoot: string
+
+beforeAll(async () => {
+  fakeSlack = await startFakeSlackAuthTest()
+  previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = fakeSlack.baseUrl
+})
+
+afterAll(async () => {
+  config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+  await fakeSlack.close()
+})
 
 function makeApp(): express.Express {
   const app = express()
@@ -45,6 +64,9 @@ function persistedChannel(spec: Record<string, unknown>): Record<string, unknown
 describe('admin communicationchannels — provider transition validation (#312)', () => {
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
+    fakeSlack.reset()
+    // No other channel: the one-app check has nothing to compare against.
+    gatewayMock.listResource.mockResolvedValue([])
     // Echo the written spec back, the way the API server does when the CRD is
     // current. Anything less trips the pruned-provider-setting 409 instead.
     gatewayMock.updateResource.mockImplementation(
@@ -158,6 +180,7 @@ describe('admin communicationchannels — provider transition validation (#312)'
         'slack-signing-secret': 'c2ln',
       },
     })
+    fakeSlack.identity('xoxb-1', 'T0FIXTURE1', 'U0BOTA00001')
 
     const res = await request(makeApp())
       .put('/admin/communicationchannels/jose-tg')
@@ -168,9 +191,12 @@ describe('admin communicationchannels — provider transition validation (#312)'
     // so the keys can only have come from the preserved ref being read.
     expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
     expect(gatewayMock.updateResource).toHaveBeenCalled()
+    // The one-app check read the preserved Secret's token.
+    expect(fakeSlack.requests.map(entry => entry.token)).toEqual(['xoxb-1'])
   })
 
   it('POST declaring Slack with both keys in the credentials envelope → 201', async () => {
+    fakeSlack.identity('xoxb-1', 'T0FIXTURE1', 'U0BOTA00001')
     const res = await request(makeApp())
       .post('/admin/communicationchannels')
       .send({

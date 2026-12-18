@@ -5,6 +5,7 @@ import { useNotificationsContext } from '@contexts/NotificationsContext'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Button, IconButton, Pill, SelectableOption, TextInput } from '@components/Common'
+import { MarkdownFailureBoundary } from '@components/MarkdownFailureBoundary'
 import { IconChat } from '@components/SidebarNav/icons'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { useAgentsDataController } from '@hooks/domain/useAgentsDataController'
@@ -108,7 +109,12 @@ export const HeaderActions = React.memo(function HeaderActions({
     teamDirectoryHydrated,
     ensureHydrated: onEnsureTeamDirectory,
   } = useTeamsDataController()
-  const { me } = useAuthContext()
+  const { me, isAuthenticated, presentationLifetimeId } = useAuthContext()
+  const notificationAuthorityKey = JSON.stringify([
+    presentationLifetimeId,
+    me?.id ?? null,
+    String(me?.teamId ?? '').trim(),
+  ])
   const currentTeamId = String(me?.teamId ?? '').trim()
   const {
     plugins: searchPlugins,
@@ -903,9 +909,18 @@ export const HeaderActions = React.memo(function HeaderActions({
                               </p>
                             ) : (
                               <div className="notification-menu-text notification-menu-text--markdown">
-                                <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                                  {notificationPreviewText(notification.kind, notification.text)}
-                                </ReactMarkdown>
+                                <MarkdownFailureBoundary
+                                  key={notificationAuthorityKey}
+                                  revision={notificationPreviewText(
+                                    notification.kind,
+                                    notification.text
+                                  )}
+                                  active={Boolean(isAuthenticated && presentationLifetimeId)}
+                                >
+                                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                                    {notificationPreviewText(notification.kind, notification.text)}
+                                  </ReactMarkdown>
+                                </MarkdownFailureBoundary>
                               </div>
                             )}
                             <div className="notification-menu-footer">

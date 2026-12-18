@@ -195,7 +195,9 @@ describe('workflow approval request reader enrollment callbacks', () => {
       channelName: 'slack-app',
       channelNamespace: 'channels',
       botUserId: 'UBOT888',
+      // The stored option control-api still sends; the reader does not read it.
       replyOnlyWhenMentioned: true,
+      threadState: 'none',
     })
     const body = JSON.stringify({
       type: 'event_callback',
@@ -225,17 +227,23 @@ describe('workflow approval request reader enrollment callbacks', () => {
     expect(response.status).toBe(200)
     expect(verifySlackTargetSignature).toHaveBeenCalledWith(
       expect.any(Object),
-      expect.objectContaining({ targetId: SLACK_TARGET_ID, botIdentity: 'required' })
+      // A `verify` command never opens a thread.
+      expect.objectContaining({
+        targetId: SLACK_TARGET_ID,
+        botIdentity: 'required',
+        opensThread: false,
+      })
     )
     await vi.waitFor(() => {
       expect(handoffSlackEnrollmentToChannelReader).toHaveBeenCalledWith(
         expect.any(Object),
-        expect.objectContaining({
+        {
+          targetId: SLACK_TARGET_ID,
           hostRef: 'sandbox-recipes/figure-d-recipe',
           communicationChannelRef: 'channels/slack-app',
           providerWorkspaceId: 'T123',
-          replyOnlyWhenMentioned: true,
-        }),
+          replyInThreads: false,
+        },
         expect.objectContaining({
           medium: 'slack',
           nonce: '123456',

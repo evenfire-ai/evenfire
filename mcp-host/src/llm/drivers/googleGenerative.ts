@@ -16,6 +16,7 @@
  * (not even as a type) — the runtime client is injected — so the CommonJS lazy
  * require in `buildGoogleGenerativeDriver` is the only load site.
  */
+import { randomBytes } from 'node:crypto'
 import { LlmErrorCode } from '../../core/errors'
 import {
   CompletionResponse,
@@ -157,16 +158,17 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
     const parts = response.candidates?.[0]?.content?.parts ?? []
     const textContent = parts.map(p => p.text ?? '').join('') || null
 
-    // Gemini function calls carry no opaque id (it matches responses by name);
-    // synthesize a per-response id so the normalized ToolCall shape and the
-    // downstream tool loop keep working. The ids restart at `call_0` on every
-    // response, so they are unique only within one assistant turn; the
-    // round-trip (toGeminiContents) resolves them against that turn alone.
-    let callIndex = 0
+    // Gemini function calls carry no opaque id (it matches responses by name),
+    // so the driver mints one for the normalized ToolCall shape. Downstream
+    // the id keys spillover blobs and governed tool events, so it must be
+    // unique across responses, not only within one: `call_` plus 24 random
+    // hex characters, 29 in all, using only `[A-Za-z0-9_-]` (the spillover
+    // key rule). Gemini itself never sees the id; a failover hands it
+    // unchanged to the fallback provider.
     const toolCalls = parts
       .filter(p => p.functionCall)
       .map(p => ({
-        id: `call_${callIndex++}`,
+        id: `call_${randomBytes(12).toString('hex')}`,
         name: p.functionCall!.name,
         arguments: (p.functionCall!.args ?? {}) as Record<string, unknown>,
       }))
@@ -188,8 +190,9 @@ export class GoogleGenerativeDriver implements SingleTurnProvider {
    * Convert the normalized ChatMessage[] into Gemini `contents` + a joined
    * `systemInstruction`. Tool results are matched back to their function name
    * via the id→name map of the PRECEDING assistant turn (Gemini keys function
-   * responses by name, not by id). The map is per turn because the driver's
-   * synthetic ids restart at `call_0` on every response.
+   * responses by name, not by id). The map is per turn because histories
+   * stored before the driver minted random ids number the calls of every
+   * response from `call_0`.
    */
   private toGeminiContents(messages: CoreChatMessage[]): {
     systemInstruction: string

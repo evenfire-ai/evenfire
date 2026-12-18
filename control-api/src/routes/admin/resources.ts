@@ -3,11 +3,13 @@ import { config } from '../../config.js'
 import {
   type DbClient,
   advisoryLockModelNames,
+  assertCarrierTransactionAlive,
   boundCarrierTransactionIdleTimeout,
   pool,
   withTransaction,
 } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import { validateCommunicationChannelSpec } from '../../http/validateCommunicationChannelSpec.js'
 import {
@@ -23,6 +25,10 @@ import { contextAllowlist } from '../../services/access/mcpInvocable.js'
 import { disableCommunicationChannelAccounts } from '../../services/externalChannelIdentityService.js'
 import { buildApprovalChangeSummary } from '../../services/hostApprovalAudit.js'
 import { ApprovalRequiresVersionError } from '../../services/hostApprovalRules.js'
+import {
+  HostSchemaFieldsRejectedError,
+  hostSchemaFieldsRejectedBody,
+} from '../../services/hostFieldValidation.js'
 import { stripHookRefFromHosts } from '../../services/hostGuardrailRefs.js'
 import {
   K8sConflictError,
@@ -31,6 +37,10 @@ import {
 } from '../../services/resourceService.js'
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
+import {
+  type SlackAppPerChannelVerdict,
+  checkSlackAppPerChannel,
+} from '../../services/slackSharedWorkspaceCheck.js'
 import {
   ClerumResourceType,
   type ResourcePreconditions,
@@ -49,10 +59,12 @@ import {
 import { enumerateHostModelReferences } from './hostModelReferences.js'
 import { validateHostSecretRef } from './hostSecrets.js'
 import {
+  HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS,
   type HostWriteWarning,
   createHostValidationDeps,
   hasActiveFixedModeChannel,
-  hostApprovalLockIssue,
+  hostApprovalCappingNeedsLookup,
+  hostApprovalCappingWarnings,
   validateHostSpec,
 } from './hostSpecValidation.js'
 import {
@@ -143,6 +155,48 @@ function sendPrunedProviderSettingError(res: Response, field: string): void {
       `CommunicationChannel ${field} was not persisted by Kubernetes. ` +
       'Apply the latest clerum-crds before creating or updating this provider.',
   })
+}
+
+/**
+ * Answers a save that the one-Slack-app-per-channel check refuses, before
+ * anything is written. Returns false when the check lets the save go on.
+ */
+function sendSlackAppCheckRefusal(
+  res: Response,
+  namespace: string,
+  verdict: SlackAppPerChannelVerdict
+): boolean {
+  if (verdict.kind === 'notChecked' || verdict.kind === 'unique') return false
+  if (verdict.kind === 'shared') {
+    const names = verdict.conflictingChannels
+      .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
+      .map(name => `"${name}"`)
+      .join(', ')
+    res.status(409).json({
+      code: 'slack_app_shared',
+      error:
+        `This channel's bot token belongs to the same Slack app as the External channel ${names}. ` +
+        'Each External channel needs its own Slack app. Update the bot token of one of these ' +
+        "channels through its credentials (a credentials update is not refused for this), then save the channel's settings again.",
+      conflictingChannels: verdict.conflictingChannels,
+    })
+    return true
+  }
+  if (verdict.kind === 'ownTokenRejected') {
+    res.status(400).json({
+      code: 'slack_bot_token_rejected',
+      error: `Slack rejected this channel's bot token: ${verdict.providerError}.`,
+      providerError: verdict.providerError,
+    })
+    return true
+  }
+  res.status(503).json({
+    code: 'slack_app_check_unavailable',
+    error:
+      'Slack did not answer while this save checked that no other External channel uses the ' +
+      'same Slack app. This request saved nothing. Try again.',
+  })
+  return true
 }
 
 async function rollbackPrunedCommunicationChannelCreate(
@@ -598,6 +652,93 @@ export function createAdminResourcesRouter(
   const oauthEncryptionKey = deriveOAuthEncryptionKey(config.oauthEncryptionKey)
   const oauthDb: DbClient = deps.oauthDb ?? { query: (text, values) => pool.query(text, values) }
 
+  // The channel list decides capping warnings and must finish before the model
+  // lock. A list inside the lock can outlive idle_in_transaction_session_timeout:
+  // Postgres drops the lock, a concurrent disable can commit, and the Host write
+  // would still go out. A failed or timed-out list is the same unchecked warning
+  // as before. SELECT 1 runs immediately before the apiserver call. A create or
+  // replace that is already in flight can still finish after that session ends.
+  function approvalCappingWarningsForHost(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string
+  ) {
+    return hostApprovalCappingWarnings({
+      incoming: hostSpec,
+      stored,
+      hostName,
+      hasActiveFixedModeChannel: name =>
+        hasActiveFixedModeChannel(
+          gateway,
+          config.communicationChannelsNamespace,
+          name,
+          AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
+        ),
+    })
+  }
+
+  // The channel list stays before the model lock. `unchecked` means that list
+  // failed. `not-needed` means the pre-lock spec had no capping change, so no
+  // list was started. Boolean `false` means the list ran and found no active
+  // channel. The update compares again under the lock and must not start
+  // another list there.
+  type HostChannelLookup = 'not-needed' | 'unchecked' | boolean
+
+  async function readHostChannelLookup(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string
+  ): Promise<HostChannelLookup> {
+    if (!hostApprovalCappingNeedsLookup(hostSpec, stored)) return 'not-needed'
+    try {
+      return await hasActiveFixedModeChannel(
+        gateway,
+        config.communicationChannelsNamespace,
+        hostName,
+        AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
+      )
+    } catch (err) {
+      // The warning helper later sees only the stand-in error thrown under the
+      // lock. Keep the list's own failure here so a timeout and an apiserver
+      // error stay distinguishable.
+      log.warn(
+        {
+          err: safeErrorLogMessage(err),
+          host: hostName,
+          event: 'host_approval_channel_lookup_failed',
+        },
+        'CommunicationChannel list failed before the model lock'
+      )
+      return 'unchecked'
+    }
+  }
+
+  function cappingWarningsForStoredSpec(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string,
+    lookup: HostChannelLookup
+  ) {
+    return hostApprovalCappingWarnings({
+      incoming: hostSpec,
+      stored,
+      hostName,
+      hasActiveFixedModeChannel: async () => {
+        if (lookup === 'unchecked' || lookup === 'not-needed') {
+          // A list under the lock is what RP-01 removed. `not-needed` means the
+          // pre-lock spec had no capping change, so no list was started; a
+          // fresh spec that now has one is reported as unchecked.
+          throw new Error(
+            lookup === 'unchecked'
+              ? 'channel lookup failed before the model lock'
+              : 'channel lookup was not run before the model lock'
+          )
+        }
+        return lookup
+      },
+    })
+  }
+
   // Middleware: enforce namespace per resource type and audit any injection attempt.
   // Uses enforceNamespace() consistently with all other admin routers.
   router.use(RESOURCE_PATTERN, (req: Request, _res: Response, next: NextFunction) => {
@@ -637,9 +778,10 @@ export function createAdminResourcesRouter(
         credentials?: Record<string, string>
       }
       // Fase 6 soft-quarantine warnings granted during Host validation, and the
-      // approval lock's lowered-ceiling or unchecked-channels warning, returned in
-      // the 201 body only after the CR persists (below). Empty for every non-host
-      // create.
+      // capping check's approval_ceiling_lowered, approval_policy_restricted,
+      // approval_channel_capped or approval_channels_unchecked warnings, returned
+      // in the 201 body only after the CR persists (below). Empty for every
+      // non-host create.
       const hostWarnings: HostWriteWarning[] = []
 
       // FIX-A1: validate metadata.name (RFC1123) for ALL plurals BEFORE any spec
@@ -737,6 +879,14 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: 'metadata.name is required' })
           return
         }
+        // One Slack app per External channel, before anything is written: a
+        // refused create leaves no Secret behind.
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name: ccName, spec: body.spec ?? {} },
+          { source: 'request', value: credentialValidation.values['slack-bot-token'] ?? null }
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
         const createdCredential = await gateway.createSecret({
@@ -806,6 +956,13 @@ export function createAdminResourcesRouter(
       if (plural === 'hosts' && body.spec) {
         const hostSpec = body.spec
         let created: unknown
+        // Before the lock. Create compares with the unset spec. A failed or
+        // timed-out list gives each capping change approval_channels_unchecked.
+        const cappingWarnings = await approvalCappingWarningsForHost(
+          hostSpec,
+          undefined,
+          body.metadata.name
+        )
         try {
           created = await withTransaction(async db => {
             // Bound idle-in-transaction tenancy first (the lock is held across the
@@ -828,34 +985,28 @@ export function createAdminResourcesRouter(
             // (spec issue → secretRef issue) is byte-identical to before.
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
-            // Telegram, Slack and Teams sessions run at allow_all: while one of
-            // those channels is active, refuse a spec that would cap them through
-            // the policy or a channel switch, and warn on a lower ceiling.
-            // Create compares with the unset spec. A failed channel list stops a
-            // spec with a refusal candidate; one that only lowers the ceiling is
-            // written with the `approval_channels_unchecked` warning.
-            const approvalLockIssue = await hostApprovalLockIssue({
-              incoming: hostSpec,
-              stored: undefined,
-              hostName: body.metadata.name,
-              hasActiveFixedModeChannel: hostName =>
-                hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
-              warnings: hostWarnings,
-            })
-            if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
+            hostWarnings.push(...cappingWarnings)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
-            // happens only after the CR is durable.
+            // happens only after the CR is durable. The alive check runs inside
+            // the write, after the host-intent append.
             return gateway.createResource(plural, body, ns, {
               approvalChangeSummary: buildApprovalChangeSummary({
                 before: undefined,
                 after: hostSpec.approval,
                 host: body.metadata?.name,
               }),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
             })
           })
         } catch (err) {
           if (err instanceof HostSpecInvalidError) {
             res.status(422).json(err.issue)
+            return
+          }
+          // The create set spec.approval and was sent with strict field
+          // validation: the cluster's Host CRD lacks a field it carries.
+          if (err instanceof HostSchemaFieldsRejectedError) {
+            res.status(422).json(hostSchemaFieldsRejectedBody(err.paths))
             return
           }
           throw err
@@ -969,9 +1120,10 @@ export function createAdminResourcesRouter(
       // Pieza D tolerations granted during Host validation, emitted only after
       // the CR persists (below). Empty for every non-host / non-tolerated write.
       const hostTolerations: HostSpecIncoherenceToleratedEvent[] = []
-      // Fase 6 soft-quarantine warnings and the approval lock's lowered-ceiling or
-      // unchecked-channels warning, returned in the 200 body only after the CR
-      // persists (below).
+      // Fase 6 soft-quarantine warnings and the capping check's
+      // approval_ceiling_lowered, approval_policy_restricted,
+      // approval_channel_capped or approval_channels_unchecked warnings, returned
+      // in the 200 body only after the CR persists (below).
       // Empty for every non-host write and every write with nothing to warn of.
       const hostWarnings: HostWriteWarning[] = []
 
@@ -1058,25 +1210,47 @@ export function createAdminResourcesRouter(
         const hostSpec = body.spec
         // The stored CR lets the write gate tolerate a pre-existing
         // model_not_allowed incoherence this write does not worsen (Pieza D — the
-        // editability trap). Reuse the snapshot the ratchet already read above
-        // (ratchetCurrent) instead of a second getResource: for hosts the ratchet
-        // block always ran (its guard is a superset of this one), so ratchetCurrent
-        // is set, or undefined on the 404 path. If it is absent, tolerance is
-        // skipped (fail-closed: the gate behaves exactly as before this feature).
-        // This snapshot feeds tolerance, not the availability race — the write gate
-        // re-reads fresh under the lock — and the K8s resourceVersion precondition
-        // guards CR-level concurrency.
+        // editability trap). The channel list uses the ratchet snapshot, which
+        // is taken before the lock. Tolerance does not: it uses the spec read
+        // under the lock, so a version-less PUT cannot put back a model another
+        // writer already removed. A missing fresh read skips tolerance.
         const storedHostSpec: Record<string, unknown> | undefined =
           recordValue(ratchetCurrent?.spec) ?? undefined
         let updated: unknown
+        // The list is before the lock. The warning comparison is not: a
+        // version-less PUT can still succeed when its approval equals a newer
+        // stored block, and a warning built from the pre-lock snapshot would
+        // name a change this caller did not make.
+        const channelLookup = await readHostChannelLookup(hostSpec, storedHostSpec, req.params.name)
         try {
           updated = await withTransaction(async db => {
             await boundCarrierTransactionIdleTimeout(db)
             // Lock the models the INCOMING spec references — a newly added
             // reference is the only one this write can strand.
             await advisoryLockModelNames(db, hostModelLockNames(hostSpec))
+            let fresh: (MutableResourceSnapshot & { spec?: Record<string, unknown> }) | undefined
+            try {
+              fresh = (await gateway.getResource(
+                'hosts',
+                req.params.name,
+                ns
+              )) as MutableResourceSnapshot & { spec?: Record<string, unknown> }
+            } catch (err) {
+              // A missing Host still has to reach the secretRef check, which
+              // answers 422 before updateResource's 404. Same as the ratchet read.
+              if (!(err instanceof K8sNotFoundError) && extractK8sStatusCode(err) !== 404) {
+                throw err
+              }
+            }
+            const freshSpec = recordValue(fresh?.spec) ?? undefined
+            const cappingWarnings = await cappingWarningsForStoredSpec(
+              hostSpec,
+              freshSpec,
+              req.params.name,
+              channelLookup
+            )
             const issue = await validateHostSpec(hostSpec, hostValidationDeps(db), {
-              stored: storedHostSpec,
+              stored: freshSpec,
               hostRef: { namespace: ns, name: req.params.name },
               // Sink for tolerations granted by validation; emitted below ONLY
               // after the CR persists (mini-spec 01), so a secretRef 422 or a K8s
@@ -1090,28 +1264,19 @@ export function createAdminResourcesRouter(
             if (issue) throw new HostSpecInvalidError(issue)
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
-            // Same approval lock as create, against the stored spec: only a change
-            // for the worse is refused or warned of, so a Host already capped
-            // re-saves unchanged.
-            const approvalLockIssue = await hostApprovalLockIssue({
-              incoming: hostSpec,
-              stored: storedHostSpec,
-              hostName: req.params.name,
-              hasActiveFixedModeChannel: hostName =>
-                hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
-              warnings: hostWarnings,
-            })
-            if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
+            hostWarnings.push(...cappingWarnings)
+            // `fresh` was read under this lock. Reuse it so the version rule
+            // sees the same spec the warnings were built from. The alive check
+            // runs inside the write, after the host-intent append.
             return gateway.updateResource(plural, req.params.name, body, ns, {
-              // The summary is computed from the read the write is
-              // based on. Only a versioned PUT can change spec.approval (the
-              // version rule), and for it the pre-lock read above and the locked
-              // read agree, or the write conflicts. A version-less PUT leaves
-              // approval as stored, so it records no summary: one built from the
-              // pre-lock read could show another writer's change as this one's.
+              ...(fresh ? { preReadCurrent: fresh } : {}),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
+              // The summary uses the spec read under the lock, the same one the
+              // warnings used. Only a versioned PUT can change spec.approval.
+              // A version-less PUT records no summary.
               approvalChangeSummary: body.metadata?.resourceVersion
                 ? buildApprovalChangeSummary({
-                    before: recordValue(ratchetCurrent?.spec)?.approval,
+                    before: freshSpec?.approval,
                     after: hostSpec.approval,
                     host: req.params.name,
                   })
@@ -1134,6 +1299,12 @@ export function createAdminResourcesRouter(
           // from the stored block, compared literally, is refused.
           if (err instanceof ApprovalRequiresVersionError) {
             res.status(409).json({ error: 'conflict', reason: 'approval_requires_version' })
+            return
+          }
+          // The PUT changed spec.approval and was sent with strict field
+          // validation: the cluster's Host CRD lacks a field it carries.
+          if (err instanceof HostSchemaFieldsRejectedError) {
+            res.status(422).json(hostSchemaFieldsRejectedBody(err.paths))
             return
           }
           throw err
@@ -1210,6 +1381,16 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
+        // One Slack app per External channel, on the state this PUT leaves: the
+        // resulting spec and the token of the Secret its (preserved) ref names. A
+        // PUT that ends a sharing passes; one that keeps it is refused until the
+        // credentials route gives one of the channels another app's token.
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name: req.params.name, spec: updateBody.spec },
+          { source: 'storedSecret' }
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
       }
       try {
         // Only the ratchet path (hosts/contexts) has a pre-read to hand off; the

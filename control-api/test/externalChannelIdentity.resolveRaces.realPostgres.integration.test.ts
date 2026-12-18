@@ -1289,26 +1289,34 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(slack.usersInfoCalls).toBe(1)
   })
 
-  it('an email link that lost the insert to a code identity of the same user links through it although the key has an admin removal', async () => {
+  it('an email link that lost the insert to a code identity of the same user links through it although the key has an admin removal, and logs no email link', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
     slack.email = 'ana@example.test'
 
-    const linked = await emailLinkDuring(async () => {
-      await pool.query(
-        `INSERT INTO external_channel_identities
+    const logs = captureIdentityLogs()
+    let linked: RouteResult
+    try {
+      linked = await emailLinkDuring(async () => {
+        await pool.query(
+          `INSERT INTO external_channel_identities
            (user_id, medium, provider_scope_id, provider_account_id, origin, created_at,
             disabled_at, disabled_reason)
          VALUES ($1, 'slack', $2, $3, 'code', now() - interval '1 minute', now(),
                  'admin_removal'),
                 ($1, 'slack', $2, $3, 'code', now(), NULL, NULL)`,
-        [ana, WORKSPACE, SENDER]
-      )
-      await seedRow(ana, `${NS}/slack-b`, CONV2)
-    })
+          [ana, WORKSPACE, SENDER]
+        )
+        await seedRow(ana, `${NS}/slack-b`, CONV2)
+      })
+    } finally {
+      logs.restore()
+    }
 
     expect(linked).toEqual(resolved(ana))
+    // The link went through the code identity, so no email link was created.
+    expect(logs.lines).toEqual([])
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'code', disabled_reason: 'admin_removal', active: false },
       { user_id: ana, origin: 'code', disabled_reason: null, active: true },

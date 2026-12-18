@@ -127,10 +127,17 @@ const BOT_USER_ID = 'UBOTID'
  * The mocked verify-signature answer for a target. Like control-api, it carries the bot
  * user id only when the reader asks for it with `botIdentity: 'required'`.
  */
+/**
+ * The verify answer, as the real client returns it: the bot user id for a `required`
+ * request, and the thread state (`target.threadState`, `none` by default) for a request
+ * that sent `opensThread`.
+ */
 function slackTargetAnswer(target: Record<string, unknown>) {
-  return async (_cfg: unknown, params: { botIdentity: string }) => ({
-    ...target,
+  const { threadState = 'none', ...rest } = target
+  return async (_cfg: unknown, params: { botIdentity: string; opensThread?: boolean }) => ({
+    ...rest,
     botUserId: params.botIdentity === 'required' ? BOT_USER_ID : null,
+    threadState: params.opensThread === undefined ? null : threadState,
   })
 }
 
@@ -169,6 +176,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerWorkspaceId: 'T123',
         replyInThreads: false,
         replyOnlyWhenMentioned: false,
+        // The thread replies below are in a thread bot A follows alone.
+        threadState: 'sole',
         channelName: 'slack-app',
         channelNamespace: 'channels',
       })
@@ -404,7 +413,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       )
       expect(dmRes).toEqual({ status: 200, body: { ok: true } })
 
-      // 2) Channel mention-only file_share under replyOnlyWhenMentioned=true
+      // 2) Channel file_share whose text is only the bot's mention
       const mentionOnlyFileRes = await postWebhook(
         server,
         'slack',
@@ -1068,6 +1077,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerConversationId: 'a:personal-chat-1',
         providerThreadRootId: 'teams-s13-act-1',
         providerReplyToMessageId: 'teams-s13-act-1',
+        providerSourceMessageId: 'teams-s13-act-1',
         providerChannelType: 'personal',
         providerEventId: 'teams:tenant-1:a:personal-chat-1:teams-s13-act-1',
         providerMessageId: 'teams-s13-act-1',
@@ -1295,7 +1305,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         JSON.stringify({
           type: 'message',
           id: '1001',
-          text: 'root post',
+          // Outside a personal chat the reader acts only on a message that mentions the bot.
+          text: '<at>evenfire</at> root post',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1320,7 +1331,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           type: 'message',
           id: '1003',
           replyToId: '1002',
-          text: 'summarize it',
+          text: '<at>evenfire</at> summarize it',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1356,6 +1367,118 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
+  it('hands_off_a_teams_channel_root_post_and_its_replies_with_and_without_the_messageid_suffix', async () => {
+    const handoff = await startHandoffReceiver()
+    const server = createServer(makeConfig(handoff.urlTemplate))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const channelActivity = (
+      conversationId: string,
+      id: string,
+      text: string,
+      replyToId?: string
+    ) => ({
+      type: 'message',
+      id,
+      ...(replyToId ? { replyToId } : {}),
+      // Outside a personal chat the reader acts only on a message that mentions the bot.
+      text: `<at>evenfire</at> ${text}`,
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      from: { id: 'teams-user-1' },
+      conversation: { id: conversationId, conversationType: 'channel', tenantId: 'tenant-1' },
+      channelData: {
+        tenant: { id: 'tenant-1' },
+        channel: { id: '19:channel-1@thread.tacv2' },
+      },
+    })
+    const bodyOf = (providerMessageId: string) => {
+      const bodies = handoff.received
+        .map(item => item.body)
+        .filter(body => body.providerMessageId === providerMessageId)
+      expect(bodies).toHaveLength(1)
+      return bodies[0]
+    }
+
+    try {
+      for (const activity of [
+        channelActivity('19:channel-1@thread.tacv2', 'root-post-1', 'run tool 1'),
+        channelActivity(
+          '19:channel-1@thread.tacv2;messageid=root-post-1',
+          'reply-1',
+          'run tool 2',
+          'root-post-1'
+        ),
+        channelActivity('19:channel-1@thread.tacv2', 'reply-2', 'run tool 3', 'root-post-1'),
+      ]) {
+        const res = await postWebhook(
+          server,
+          'teams',
+          TEAMS_TARGET_ID,
+          JSON.stringify(activity),
+          TEAMS_HEADERS
+        )
+        expect(res).toEqual({ status: 200, body: { ok: true } })
+      }
+      await waitForCount(handoff.received, 3)
+      expect(handoff.received.map(item => item.path)).toEqual([
+        '/internal/teams/handoff',
+        '/internal/teams/handoff',
+        '/internal/teams/handoff',
+      ])
+
+      const common = {
+        kind: 'teams.message',
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'tenant-1',
+        providerChannelId: '19:channel-1@thread.tacv2',
+        providerChannelType: 'channel',
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        providerTarget: {
+          hostRef: 'host-1',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: 'teams-bot',
+        },
+      }
+      // The root post, its conversation id without the ;messageid= suffix.
+      expect(bodyOf('root-post-1')).toEqual({
+        ...common,
+        content: 'run tool 1',
+        providerConversationId: '19:channel-1@thread.tacv2',
+        providerThreadRootId: 'root-post-1',
+        providerReplyToMessageId: 'root-post-1',
+        providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:root-post-1',
+        providerMessageId: 'root-post-1',
+        providerSourceMessageId: 'root-post-1',
+      })
+      // A reply whose conversation id carries the suffix: the root comes from it.
+      expect(bodyOf('reply-1')).toEqual({
+        ...common,
+        content: 'run tool 2',
+        providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
+        providerThreadRootId: 'root-post-1',
+        providerReplyToMessageId: 'root-post-1',
+        providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:reply-1',
+        providerMessageId: 'reply-1',
+        providerSourceMessageId: 'reply-1',
+      })
+      // A reply without the suffix: its thread root is its own id, not replyToId,
+      // as channel-reader's session thread rule requires ("NEVER
+      // providerReplyToMessageId", channel-reader/src/main.ts teamsMessageFromHandoff).
+      expect(bodyOf('reply-2')).toEqual({
+        ...common,
+        content: 'run tool 3',
+        providerConversationId: '19:channel-1@thread.tacv2',
+        providerThreadRootId: 'reply-2',
+        providerReplyToMessageId: 'root-post-1',
+        providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:reply-2',
+        providerMessageId: 'reply-2',
+        providerSourceMessageId: 'reply-2',
+      })
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await handoff.close()
+    }
+  })
+
   it('uses_versioned_v1_handoff_discriminants_and_fails_closed_on_skew', async () => {
     // Simulate an older channel-reader pod that ONLY accepts legacy 'slack.message'
     // and 'teams.message', rejecting v1 attachment discriminants with 400.
@@ -1375,14 +1498,12 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       communicationChannelRef: 'channels/slack-app',
       providerWorkspaceId: 'T123',
       replyInThreads: false,
-      replyOnlyWhenMentioned: false,
     }
     const teamsTarget: TeamsTargetHandoffContext = {
       targetId: TEAMS_TARGET_ID,
       hostRef: 'host-1',
       communicationChannelRef: 'channels/teams-bot',
       providerWorkspaceId: 'tenant-1',
-      replyOnlyWhenMentioned: false,
     }
 
     try {
@@ -1504,7 +1625,6 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       communicationChannelRef: 'channels/slack-app',
       providerWorkspaceId: 'T123',
       replyInThreads: false,
-      replyOnlyWhenMentioned: true,
     }
 
     try {
@@ -1615,7 +1735,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000001',
         },
       },
-      { botUserId: 'UBOTID', stripLeadingMention: true }
+      { botUserId: 'UBOTID' }
     )
     expect(normalizedMentionOnly).toBeNull()
     const normalizedMentionOnlyMessage = normalizeSlackEventMessage(
@@ -1632,7 +1752,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           ts: '1710000800.000003',
         },
       },
-      { botUserId: 'UBOTID', stripLeadingMention: true }
+      { botUserId: 'UBOTID' }
     )
     expect(normalizedMentionOnlyMessage).toBeNull()
     const normalizedEmptyMessage = normalizeSlackEventMessage(
@@ -1837,6 +1957,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerWorkspaceId: 'T123',
         replyInThreads: true,
         replyOnlyWhenMentioned: false,
+        // The thread reply below is in a thread bot A follows alone.
+        threadState: 'sole',
         channelName: 'slack-app',
         channelNamespace: 'channels',
       })
@@ -1887,7 +2009,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           type: 'message',
           id: 'teams-br17-act-400',
           replyToId: 'teams-br17-reply-to',
-          text: 'please check',
+          text: '<at>evenfire</at> please check',
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1931,6 +2053,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         conversationId: '19:abc@thread.tacv2',
         threadConversationId: '19:abc@thread.tacv2;messageid=9001',
         replyToId: 'teams-br17-reply-to',
+        sourceMessageId: 'teams-br17-act-400',
         serviceUrl: 'https://smba.trafficmanager.net/amer/',
         text: expectedNotice,
       })
@@ -1953,7 +2076,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
             subtype: 'file_share',
             user: 'U123',
             channel: 'C123',
-            text: 'timeout test',
+            text: `<@${BOT_USER_ID}> timeout test`,
             ts: '1710000900.000003',
             files: [{ id: 'F_BR17_2', name: 'doc2.pdf', mimetype: 'application/pdf', size: 100 }],
           },
@@ -2007,7 +2130,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
             subtype: 'file_share',
             user: 'U123',
             channel: 'C123',
-            text: 'ok test',
+            text: `<@${BOT_USER_ID}> ok test`,
             ts: '1710000900.000004',
             files: [{ id: 'F_BR17_3', name: 'doc3.pdf', mimetype: 'application/pdf', size: 100 }],
           },
@@ -2081,7 +2204,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           subtype: 'file_share',
           user: 'U123',
           channel: 'C123',
-          text: 'please check',
+          // A top-level channel message is acted on only when it mentions bot A.
+          text: `<@${BOT_USER_ID}> please check`,
           ts,
           files: [{ id: `F_${eventId}`, name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }],
         },

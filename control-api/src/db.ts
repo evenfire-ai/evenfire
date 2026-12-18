@@ -7,6 +7,10 @@ import {
 import { config } from './config.js'
 import { SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG } from './data/llmCatalogLegacySeeds.js'
 import {
+  COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+  applyCommunicationChannelThreadParticipation,
+} from './migrations/communicationChannelThreadParticipation.js'
+import {
   DELIVERY_CLAIMED_MEDIUM_MIGRATION,
   applyDeliveryClaimedMedium,
 } from './migrations/deliveryClaimedMedium.js'
@@ -135,6 +139,10 @@ import {
   repairPluginWorkloadSdkLegacyGrantPolicies,
 } from './services/pluginWorkloadSdkSchema.js'
 import { applyRegistryConnectionSchema } from './services/registryConnectionSchema.js'
+import {
+  SESSION_CATALOG_MIGRATION,
+  applySessionCatalogSchema,
+} from './services/sessionCatalog/sessionCatalogSchema.js'
 
 export type DbClient = {
   query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number | null }>
@@ -7067,6 +7075,16 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     version: WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
     apply: applyWorkflowApprovalLinkCodeUnique,
   },
+  {
+    version: COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
+    apply: applyCommunicationChannelThreadParticipation,
+  },
+  {
+    // Its foreign keys to users need a lock on users, as 0159's does.
+    version: SESSION_CATALOG_MIGRATION,
+    apply: applySessionCatalogSchema,
+    lockRetries: 2,
+  },
 ]
 
 /**
@@ -7893,6 +7911,16 @@ export async function boundCarrierTransactionIdleTimeout(
   ms: number = HOST_MODEL_WRITE_CARRIER_IDLE_TIMEOUT_MS
 ): Promise<void> {
   await db.query(`SELECT set_config('idle_in_transaction_session_timeout', $1, true)`, [String(ms)])
+}
+
+/**
+ * Prove the carrier session is still in its transaction before a Kubernetes
+ * write. `idle_in_transaction_session_timeout` ends the session while this
+ * process is waiting on something else; the next statement fails. Callers must
+ * not dispatch the write after that failure.
+ */
+export async function assertCarrierTransactionAlive(db: DbTransactionClient): Promise<void> {
+  await db.query('SELECT 1')
 }
 
 /**

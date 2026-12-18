@@ -4,8 +4,10 @@ import type {
   AppTabPayload,
   OpenAppTabInput,
   OpenChatTabInput,
+  OpenEditorTabInput,
   OpenFilesTabInput,
   OpenPreviewTabInput,
+  OpenSessionsTabInput,
   OpenSettingsTabInput,
   PreviewTabPayload,
   WorkspaceTab,
@@ -159,6 +161,33 @@ function appendBlankChatTab(
     chat: { agentRef, chatId: null },
   }
   return { tabs: [...state.tabs, tab], activeTabId: id }
+}
+
+/** Reuse only the exact opaque editor owner; callers establish its live authority. */
+export function openEditorTab(
+  state: WorkspaceTabsState,
+  input: OpenEditorTabInput
+): WorkspaceTabsState {
+  if (!input.id || !input.workspaceIncarnation || !input.entryIncarnation) return state
+  const existing = state.tabs.find(
+    tab =>
+      tab.kind === 'editor' &&
+      tab.editor?.workspaceIncarnation === input.workspaceIncarnation &&
+      tab.editor.entryIncarnation === input.entryIncarnation
+  )
+  if (existing)
+    return state.activeTabId === existing.id ? state : { ...state, activeTabId: existing.id }
+  if (state.tabs.some(tab => tab.id === input.id)) return state
+  const tab: WorkspaceTab = {
+    id: input.id,
+    kind: 'editor',
+    title: 'Editor',
+    editor: {
+      workspaceIncarnation: input.workspaceIncarnation,
+      entryIncarnation: input.entryIncarnation,
+    },
+  }
+  return { tabs: [...state.tabs, tab], activeTabId: tab.id }
 }
 
 // ---- open / focus (identity rules R6–R9, spec 01 §4.1) ----------------------
@@ -651,6 +680,38 @@ export function openSettingsTab(
     kind: 'settings',
     title: title || input.section,
     settings: { section: input.section },
+  }
+  return { tabs: [...state.tabs, tab], activeTabId: input.id }
+}
+
+/**
+ * All sessions: a single instance. Opening it again focuses the existing tab and
+ * replaces its `agentFilter`, so "Show all" and a per-agent entry never stack a
+ * second list. Returns the same reference when it is already active with that
+ * filter, so a `setState` bails out.
+ */
+export function openSessionsTab(
+  state: WorkspaceTabsState,
+  input: OpenSessionsTabInput
+): WorkspaceTabsState {
+  const existing = state.tabs.find(tab => tab.kind === 'sessions')
+  if (existing) {
+    const sameFilter = (existing.sessions?.agentFilter ?? null) === input.agentFilter
+    if (sameFilter && state.activeTabId === existing.id) return state
+    return {
+      tabs: sameFilter
+        ? state.tabs
+        : state.tabs.map(tab =>
+            tab.id === existing.id ? { ...tab, sessions: { agentFilter: input.agentFilter } } : tab
+          ),
+      activeTabId: existing.id,
+    }
+  }
+  const tab: WorkspaceTab = {
+    id: input.id,
+    kind: 'sessions',
+    title: 'All sessions',
+    sessions: { agentFilter: input.agentFilter },
   }
   return { tabs: [...state.tabs, tab], activeTabId: input.id }
 }

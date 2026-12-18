@@ -3,12 +3,17 @@ import { config } from '../config.js'
 
 /**
  * Slack's `auth.test` client: the bot identity (workspace, bot user and
- * granted scopes) of a Slack bot token, and the `users.info` email lookup.
- * `slackAuthTest` has four callers: the startup shared-workspace check, the
+ * granted scopes) of a Slack bot token, the `users.info` email lookup, and the
+ * `users.info` bot read of the verify route's thread participation
+ * (`slackUserIsBot`, through `createSlackUserIsBotCache`).
+ * `slackAuthTest` has six callers: the startup shared-workspace check, the
+ * one-app-per-channel check of a channel save (`checkSlackAppPerChannel`), the
  * reader's verify-signature route (through `createSlackBotUserIdCache`), the
- * email lookup of the External channel sender resolve, and the admin
- * `slack-email-permission` route. The last two call it directly, never through
- * the cache, and are the only readers of `scopes`.
+ * email lookup of the External channel sender resolve, the admin
+ * `slack-email-permission` route, and the Slack link-session issuance, which
+ * reads the workspace of a channel that has none configured. The email lookup
+ * and the admin route call it directly, never through the cache, and are the
+ * only readers of `scopes`.
  */
 
 const SLACK_AUTH_TEST_TIMEOUT_MS = 3000
@@ -57,15 +62,17 @@ type SlackCallAnswer =
   | { ok: false; providerError: string }
 
 /**
- * One Slack Web API call, aborted after 3000 ms. `providerError` is Slack's
- * `error` for `ok: false`, `http_<status>` for a non-2xx answer or for a 2xx
- * answer whose body is not a JSON object, or `timeout`. A network failure
- * other than the timeout is thrown to the caller.
+ * One Slack Web API call, aborted after `timeoutMs` (3000 ms unless the caller
+ * names another limit). `providerError` is Slack's `error` for `ok: false`,
+ * `http_<status>` for a non-2xx answer or for a 2xx answer whose body is not a
+ * JSON object, or `timeout`. A network failure other than the timeout is
+ * thrown to the caller.
  */
 async function callSlack(
   botToken: string,
   method: 'auth.test' | 'users.info',
-  query?: URLSearchParams
+  query?: URLSearchParams,
+  timeoutMs: number = SLACK_AUTH_TEST_TIMEOUT_MS
 ): Promise<SlackCallAnswer> {
   let status: number
   let headers: Headers
@@ -75,7 +82,7 @@ async function callSlack(
     const response = await fetch(`${root}/${method}${query ? `?${query.toString()}` : ''}`, {
       method: method === 'auth.test' ? 'POST' : 'GET',
       headers: slackAuthHeaders(botToken),
-      signal: AbortSignal.timeout(SLACK_AUTH_TEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     })
     status = response.status
     headers = response.headers
@@ -122,8 +129,9 @@ function grantedScopes(headers: Headers): string[] | null {
 /**
  * One `auth.test` call for a bot token. No retry and no cache here: the
  * startup check calls it once per channel, the verify-signature route calls it
- * through `createSlackBotUserIdCache`, and the sender resolve and the
- * permission route call it once per request. Errors as `callSlack`.
+ * through `createSlackBotUserIdCache`, and the sender resolve, the
+ * permission route and the link-session issuance for a channel without a
+ * configured workspace call it once per request. Errors as `callSlack`.
  */
 export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
   const answer = await callSlack(botToken, 'auth.test')
@@ -162,6 +170,12 @@ export async function slackUsersInfoEmail(
 
 export const SLACK_BOT_USER_ID_TTL_MS = 10 * 60_000
 export const SLACK_BOT_USER_ID_MAX_ENTRIES = 1000
+/**
+ * The most other user ids the naming rule asks `users.info` about for one
+ * message. A message in a `sole` thread that names more distinct other ids
+ * shares the thread without any `users.info` call.
+ */
+export const SLACK_NAMING_RULE_MAX_OTHER_IDS = 50
 
 export type SlackBotUserIdResult =
   | { ok: true; userId: string }
@@ -201,6 +215,84 @@ export function createSlackBotUserIdCache(options: {
       }
       entries.set(key, { userId: result.userId, expiresAt: now + options.ttlMs })
       return { ok: true, userId: result.userId }
+    },
+  }
+}
+
+/**
+ * The time limit of the `users.info` read that tells whether a user named in a
+ * thread is a bot. It runs inside the reader's verify window (about 1,500 ms),
+ * which the 3000 ms of the other calls do not fit.
+ */
+export const SLACK_USER_IS_BOT_TIMEOUT_MS = 1000
+
+export type SlackUserIsBotResult =
+  | { ok: true; isBot: boolean }
+  | { ok: false; providerError: string }
+
+/**
+ * Whether a Slack user is a bot, from one `users.info` call limited to
+ * SLACK_USER_IS_BOT_TIMEOUT_MS. `user_not_found` and `user_not_visible` (a user
+ * of another organization) answer "not a bot": no bot this app can see. Every
+ * other failure is returned as `callSlack` returns it, and a network failure
+ * other than the timeout is thrown.
+ */
+export async function slackUserIsBot(
+  botToken: string,
+  userId: string
+): Promise<SlackUserIsBotResult> {
+  const answer = await callSlack(
+    botToken,
+    'users.info',
+    new URLSearchParams({ user: userId }),
+    SLACK_USER_IS_BOT_TIMEOUT_MS
+  )
+  if (!answer.ok) {
+    if (answer.providerError === 'user_not_found' || answer.providerError === 'user_not_visible') {
+      return { ok: true, isBot: false }
+    }
+    return answer
+  }
+  return { ok: true, isBot: recordValue(answer.body.user)?.is_bot === true }
+}
+
+export type SlackUserIsBotCache = {
+  resolve(botToken: string, userId: string): Promise<SlackUserIsBotResult>
+}
+
+/**
+ * Whether a Slack user is a bot, per bot token and user, kept in memory for
+ * `ttlMs` after an answer, with the bounds of `createSlackBotUserIdCache`
+ * (callers pass SLACK_BOT_USER_ID_TTL_MS and SLACK_BOT_USER_ID_MAX_ENTRIES).
+ * The key is the sha256 of the token and the user id, so the token is not
+ * held. Only answers are kept (`is_bot`, and "not a bot" for `user_not_found`
+ * and `user_not_visible`); a failed read and a thrown network error are never
+ * kept, and the error reaches the caller. At most `maxEntries` are kept; the
+ * oldest is dropped first.
+ */
+export function createSlackUserIsBotCache(options: {
+  ttlMs: number
+  maxEntries: number
+  userIsBot: (botToken: string, userId: string) => Promise<SlackUserIsBotResult>
+}): SlackUserIsBotCache {
+  // Insertion order is expiry order: every entry gets the same ttl and a key
+  // is deleted before it is set again.
+  const entries = new Map<string, { isBot: boolean; expiresAt: number }>()
+  return {
+    async resolve(botToken, userId) {
+      const key = `${createHash('sha256').update(botToken).digest('hex')}:${userId}`
+      const hit = entries.get(key)
+      if (hit && hit.expiresAt > Date.now()) return { ok: true, isBot: hit.isBot }
+      const result = await options.userIsBot(botToken, userId)
+      if (!result.ok) return result
+      const now = Date.now()
+      entries.delete(key)
+      for (const [oldKey, old] of entries) {
+        if (old.expiresAt > now && entries.size < options.maxEntries) break
+        entries.delete(oldKey)
+      }
+      entries.set(key, { isBot: result.isBot, expiresAt: now + options.ttlMs })
+      return result
     },
   }
 }
