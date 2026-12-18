@@ -1022,6 +1022,61 @@ describe('runHelper with cards: hand-back and order', () => {
   })
 })
 
+describe('runHelper with cards: a failed request', () => {
+  it.each([
+    ['rejects', true],
+    ['throws', true],
+    ['rejects', false],
+  ] as const)(
+    'a request that %s for its own reason (signal aborted: %s) is logged once and ends the helper failed/error; the slot and clock pairs hold',
+    async (how, abortFirst) => {
+      const abort = new AbortController()
+      const error = vi.spyOn(logger, 'error')
+      const warn = vi.spyOn(logger, 'warn')
+      const { loop, spy, reasoning } = makeLoop({
+        carded: { [GITHUB]: {} },
+        results: [toolCalls(call('c1', GITHUB)), text('never')],
+      })
+      const fault = new RangeError('private broker detail')
+      const stub = stubPort(() => {
+        if (abortFirst) abort.abort()
+        if (how === 'throws') throw fault
+        return Promise.reject(fault)
+      })
+
+      const r = await runHelper(input(stub.port, { signal: abort.signal }), loop)
+
+      expect(r).toMatchObject({ status: 'failed', reason: 'error', needs_approval: [] })
+      expect(spy(GITHUB)).not.toHaveBeenCalled()
+      expect(vi.mocked(reasoning.continueWithToolResults)).not.toHaveBeenCalled()
+      const failures = error.mock.calls.filter(
+        c => (c[0] as { event?: string }).event === 'helper_card_request_failed'
+      )
+      expect(failures).toEqual([
+        [
+          {
+            event: 'helper_card_request_failed',
+            task_id: 'task-77',
+            helper_key: 'jira',
+            request_id: 'req-c1',
+            error_type: 'RangeError',
+          },
+          'Helper card request failed',
+        ],
+      ])
+      expect(JSON.stringify([...error.mock.calls, ...warn.mock.calls])).not.toContain(
+        'private broker detail'
+      )
+      // Logged once: the helper's end does not log it again.
+      expect(warn.mock.calls.map(c => (c[0] as { event?: string }).event)).not.toContain(
+        'helper_failed'
+      )
+      // The slot wait still runs; with the signal aborted the retake is refused.
+      expect(stub.log).toEqual(['giveBack', 'pause', 'request', 'waiting:slot', 'retake', 'resume'])
+    }
+  )
+})
+
 describe('runHelper with cards: metrics', () => {
   it('a carded call adds no withheld sample and one card sample, with the mode at decision time', async () => {
     let mode: ApprovalMode = 'manual'

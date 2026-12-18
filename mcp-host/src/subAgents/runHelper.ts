@@ -147,6 +147,19 @@ function helperKeyOf(input: HelperRunInput): string {
   return input.helperKey ?? input.label
 }
 
+/**
+ * A card request that rejected or threw for its own reason, a broker fault,
+ * already logged as `helper_card_request_failed`. It ends the helper
+ * `failed`/`error` even when the helper's signal has also aborted, so the
+ * fault is not reported as a cancel or a timeout.
+ */
+class HelperCardRequestFailed extends Error {
+  constructor(cause: unknown) {
+    super('Helper card request failed', { cause })
+    this.name = 'HelperCardRequestFailed'
+  }
+}
+
 function errorOutcome(input: HelperRunInput, err: unknown, labelLength: number): Outcome {
   const fromSignal = signalOutcome(input)
   if (fromSignal) return fromSignal
@@ -274,7 +287,10 @@ export async function runHelper(input: HelperRunInput, loop: HelperLoop): Promis
         step.kind === 'ran' ? step.messages : refusedCallMessages(loop, approval, step.text)
     }
   } catch (err) {
-    outcome = errorOutcome(input, err, labelLength)
+    outcome =
+      err instanceof HelperCardRequestFailed
+        ? { status: 'failed', reason: 'error', answer: '' }
+        : errorOutcome(input, err, labelLength)
   }
 
   const durationMs = Date.now() - startedAt
@@ -451,6 +467,10 @@ function addSpawnDenial(cards: HelperCardPort, approval: PendingApproval): boole
  * running time, then its clock runs again. A helper has one card at a time,
  * so its slot is never retaken twice at once.
  *
+ * A request that rejects or throws is logged, and after the slot wait it
+ * ends the helper as `HelperCardRequestFailed`, also when the helper's signal
+ * aborted meanwhile.
+ *
  * The broker gets the approval object the loop produced: its display
  * override is not an enumerable property, so a copy would lose it.
  */
@@ -463,9 +483,9 @@ async function askPerson(
   const toolName = helperCardToolName(approval)
   cards.slot.giveBack()
   cards.clock.pause()
-  let outcome: HelperCardOutcome
+  let answer: { outcome: HelperCardOutcome } | { failure: HelperCardRequestFailed }
   try {
-    outcome = await cards.request({
+    const outcome = await cards.request({
       helperKey: helperKeyOf(input),
       label: input.label,
       approval,
@@ -475,17 +495,34 @@ async function askPerson(
       onSettled: settled => settleCard(input, cards, approval, settled),
       signal: input.signal,
     })
-  } finally {
-    cards.waiting('slot')
-    try {
-      await cards.slot.retake(input.signal)
-    } finally {
-      // Paired with the pause, also when the helper's signal ends the wait.
-      cards.clock.resume()
-    }
+    answer = { outcome }
+  } catch (err) {
+    logger.error(
+      {
+        event: 'helper_card_request_failed',
+        task_id: input.taskId,
+        helper_key: helperKeyOf(input),
+        request_id: approval.request_id,
+        ...errorLogFields(err),
+      },
+      'Helper card request failed'
+    )
+    answer = { failure: new HelperCardRequestFailed(err) }
   }
+  cards.waiting('slot')
+  try {
+    await cards.slot.retake(input.signal)
+  } catch (err) {
+    // The retake rejects only with the signal's reason. A request failure,
+    // already logged, is the helper's outcome and wins over it.
+    throw 'failure' in answer ? answer.failure : err
+  } finally {
+    // Paired with the pause, also when the helper's signal ends the wait.
+    cards.clock.resume()
+  }
+  if ('failure' in answer) throw answer.failure
   cards.waiting('running')
-  return outcome
+  return answer.outcome
 }
 
 /**
