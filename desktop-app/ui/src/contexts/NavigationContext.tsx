@@ -12,6 +12,7 @@ export interface NavigationContextValue {
     options?: { selectLatest?: boolean; chatId?: string; isRemote?: boolean; title?: string }
   ) => void
   handleBackToAgents: () => void
+  openSessionsSection: (agentFilter: string | null) => void
 }
 
 const NavigationContext = createContext<NavigationContextValue | null>(null)

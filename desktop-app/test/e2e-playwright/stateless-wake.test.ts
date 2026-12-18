@@ -684,8 +684,9 @@ async function nameActiveChat(
   // The row's visible agent label is its display name, so its identity is read
   // from `data-agent-ref`.
   await expect(row).toHaveAttribute('data-agent-ref', HOST_REF)
-  await row.getByRole('button', { name: /^Session options for / }).click()
-  await appPage.getByRole('menuitem', { name: 'Rename', exact: true }).click()
+  // Rename is visually hidden until the row is hovered or holds keyboard focus.
+  await row.hover()
+  await row.getByRole('button', { name: /^Rename / }).click()
   const input = appPage.getByRole('textbox', { name: 'Rename session', exact: true })
   await expect(input).toBeVisible()
   await input.fill(title)

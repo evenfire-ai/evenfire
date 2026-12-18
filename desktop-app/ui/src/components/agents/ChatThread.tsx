@@ -287,7 +287,7 @@ export function ChatThread({
   onScrollPositionChange,
   agentContextByName,
 }: ChatThreadProps) {
-  const { selectedAgent } = useNavigationContext()
+  const { selectedAgent, openSessionsSection } = useNavigationContext()
   const { decideApproval, pushToast } = useNotificationsContext()
   const activateChatLink = useChatLinkActivation()
   const handleAssistantMarkdownClick = useCallback(
@@ -335,9 +335,7 @@ export function ChatThread({
   const {
     chatList,
     chatListLoading,
-    chatListMoreLoading = false,
     chatListHasMoreRemoteSessions = false,
-    loadMoreChatSessions,
     sessionStateByChatId,
   } = useChatListContext()
   const {
@@ -457,7 +455,6 @@ export function ChatThread({
   }, [activeMessages, artifactOwner, chatBodyOwner, chatMessagesLoading, selectedAgent])
 
   const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
-  const [showAllSessions, setShowAllSessions] = useState(false)
   const [sessionMenuChatId, setSessionMenuChatId] = useState<string | null>(null)
   const sessionOptionsTriggerRef = useRef<HTMLButtonElement | null>(null)
   const deleteConfirmation = useConfirmedChatDelete()
@@ -509,7 +506,7 @@ export function ChatThread({
   )
   const hasMoreSessions =
     sortedChats.length > SESSION_PREVIEW_LIMIT || chatListHasMoreRemoteSessions
-  const visibleChats = showAllSessions ? sortedChats : sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
+  const visibleChats = sortedChats.slice(0, SESSION_PREVIEW_LIMIT)
 
   const isDedicatedAgentView = !activeChatId
 
@@ -540,25 +537,11 @@ export function ChatThread({
   }, [])
 
   useEffect(() => {
-    if (
-      chatList.length <= SESSION_PREVIEW_LIMIT &&
-      !chatListHasMoreRemoteSessions &&
-      showAllSessions
-    ) {
-      setShowAllSessions(false)
-    }
     if (sessionMenuChatId && !chatList.some(chat => chat.id === sessionMenuChatId)) {
       setSessionMenuChatId(null)
     }
     if (rename.editingKey && !chatList.some(chat => chat.id === rename.editingKey)) rename.cancel()
-  }, [
-    chatList,
-    chatListHasMoreRemoteSessions,
-    rename.cancel,
-    rename.editingKey,
-    sessionMenuChatId,
-    showAllSessions,
-  ])
+  }, [chatList, rename.cancel, rename.editingKey, sessionMenuChatId])
 
   useEffect(() => {
     if (!sessionMenuChatId) return
@@ -1316,37 +1299,14 @@ export function ChatThread({
                 <span className="agent-dedicated-sessions-meta">
                   {sortedChats.length} {sortedChats.length === 1 ? 'session' : 'sessions'}
                 </span>
-                {hasMoreSessions && !showAllSessions && (
+                {hasMoreSessions && (
                   <Button
                     color="neutral"
-                    onClick={() => setShowAllSessions(true)}
+                    onClick={() => openSessionsSection(selectedAgent)}
                     size="xs"
                     variant="text"
                   >
-                    Show more
-                  </Button>
-                )}
-                {showAllSessions && sortedChats.length > SESSION_PREVIEW_LIMIT && (
-                  <Button
-                    color="neutral"
-                    onClick={() => setShowAllSessions(false)}
-                    size="xs"
-                    variant="text"
-                  >
-                    Show less
-                  </Button>
-                )}
-                {showAllSessions && chatListHasMoreRemoteSessions && loadMoreChatSessions && (
-                  <Button
-                    color="neutral"
-                    disabled={chatListMoreLoading}
-                    onClick={() => {
-                      void loadMoreChatSessions()
-                    }}
-                    size="xs"
-                    variant="text"
-                  >
-                    {chatListMoreLoading ? 'Loading…' : 'Load more'}
+                    View all
                   </Button>
                 )}
               </div>
