@@ -604,6 +604,9 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     navigationIntentSequence,
     beginUserNavigationIntent: vi.fn(beginNavigationIntent),
     isNavigationIntentCurrent: vi.fn(sequence => sequence === navigationIntentSequence),
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     captureWorkspaceNavigation: vi.fn(() => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
@@ -629,7 +632,16 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     selectedAgentRoute: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
+    lastActiveChatTabId: null,
+    rememberDrawerChatTab: vi.fn((id: string) => {
+      if (!controller.workspaceTabs.tabs.some(tab => tab.id === id && tab.kind === 'chat')) {
+        return false
+      }
+      controller.lastActiveChatTabId = id
+      return true
+    }),
     nextWorkspaceTabId,
     appsPickerActive: false,
     showAppsPicker,
@@ -638,6 +650,10 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     activeChatId: null,
     chatList: [],
     latestChatSessions: [],
+    sessionUnion: [],
+    sessionsTableFeed: null,
+    heldAgentRefs: [],
+    mountSessionsTableFeed: () => () => undefined,
     notifications: [],
     toasts: [],
     pendingApprovals: [],
@@ -1140,9 +1156,12 @@ describe('App deep-link orchestration', () => {
       })
     )
 
+    // A shortcut on the agent already selected reveals its blank chat without
+    // waking the host: only a click on the tab is a choice to wake it.
     act(() => emitCommand?.('composer.focus'))
     expect(currentController.handleSelectChatAgent).toHaveBeenLastCalledWith('alpha', {
       selectLatest: false,
+      wake: false,
     })
   })
 

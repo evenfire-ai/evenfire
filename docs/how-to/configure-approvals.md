@@ -10,8 +10,9 @@ an MCP tool call runs with no card unless a guardrail `ask` applies; Telegram, S
 Teams sessions run at `allow_all` unless the Host ceiling or the channel cap is
 lower (see [Approval modes](#approval-modes)). The per-tool overrides below do
 not apply to MCP tools.
-Among **native** tools, five require approval by default — `shell_exec`,
-`http_request`, `cron_manage`, `browser_open`, and `browser_navigate`.
+Among **native** tools, six require approval by default — `shell_exec`,
+`http_request`, `cron_manage`, `git_read`, `browser_open`, and
+`browser_navigate`.
 `workflow_trigger` also requires approval, except when the task came from
 Telegram, Slack or Teams. Every other native tool runs without prompting. Each
 native tool can be flipped with a per-tool override on `Host.spec.approval`.
@@ -29,6 +30,63 @@ file read ask, and guardrail `file_read` rules apply to the file (see
 `tools.file_read: false` does not loosen `tools.json_transform: true`. The
 output of `json_transform` reaches the model wrapped as tool output, like
 `file_read`'s.
+
+`git_read` is read-only git in a workspace repository, without a shell. It is
+registered when a root-owned git 2.38 or newer is installed in `/usr/bin` or
+`/bin` and the shell and file tools share one workspace root. It excludes
+platform-managed paths by name, so content stored in the repository under
+another name is not excluded; that is one reason content reads show a card
+in `auto`. It refuses a
+repository whose configuration has settings it does not accept (drivers,
+filters, includes, signing tools and the like), or whose git directory or
+object stores contain a link that leads outside the workspace or does not
+resolve, or a link (other than one in `hooks`) to a file or directory outside the
+repository's git directories, or any other link into or above `hooks` or an
+object store (other than `.git/objects` itself), or an object store placed on the
+git directories. It also refuses a repository path, object-store
+alternate or index name that is not valid UTF-8, since it could not name the
+same file git opens. For `status`, and for `grep` and `diff` of the worktree, it also
+refuses an index that names paths outside the worktree, and for a worktree
+`grep` an index path whose leading directory is a link. It also refuses
+revisions in git notes history, and a revision whose name starts with `hooks/`,
+`objects/` or `modules/` (git would read it as a file in the git directory);
+a ref there is named in full, such as `refs/heads/hooks/x`. In `auto`, a call that returns only names,
+ids and metadata such as commit messages, author names and emails, blob ids, line counts, sizes and rename similarity (`status`, `log` without a
+patch, branches, tags, refs, `remote`, listings) runs with no card, and that metadata
+can describe any committed file, platform-managed paths included; a call that can return file content (`show` and `diff`, even with `name_only` or `stat`, `grep`,
+`blame`, `cat_file`, `log` with a patch or pickaxe) shows a card for that one
+call. `remote` prints each URL with its user name and password replaced by
+`***`, in every mode. Its approval follows the shell and `file_read`:
+
+- `tools.shell_exec: true` or `tools.file_read: true` also make `git_read`
+  ask. `tools.git_read: false` runs it with no card only when neither is
+  `true`.
+- In manual, an approval of `shell_exec` (for the task or always) also covers
+  `git_read`; an approval of `git_read` never covers the shell.
+- Guardrail `file_read` rules apply to the files it reads, as for
+  `json_transform` (see
+  [Configure guardrails](configure-guardrails.md#file_read-rules-cover-git_read-reads)).
+  Hooks see the call as `git_read`.
+
+The two GFS workspace upload tools read a workspace file and write it to a
+GFS drive, so their approval follows both the GFS tool that takes the same
+content inline and `file_read`:
+
+- `tools.clerum__gfs_create_file: true` or `tools.file_read: true` also make
+  `clerum__gfs_create_file_from_workspace` ask.
+- `tools.clerum__gfs_write: true` or `tools.file_read: true` also make
+  `clerum__gfs_write_from_workspace` ask.
+- A `false` on an upload tool runs it with no card only when neither of the
+  tools it follows is `true`.
+- Denying a `clerum__gfs_write` or `clerum__gfs_create_file` card does not
+  make its upload tool ask. The upload tool asks only for its own reasons: an
+  override above, a guardrail, or a denial of the upload tool itself.
+- In a scheduled (cron) task, these overrides and denials do not stop an
+  upload: it runs with no card, and only a guardrail can block it.
+- Guardrail rules on the inline tool's exact name do not cover the upload tool,
+  and `file_read` rules apply to the file it sends (see
+  [Configure guardrails](configure-guardrails.md#rules-for-the-gfs-workspace-upload-tools)).
+  Hooks see the call under the upload tool's name.
 
 Pending approvals are kept in mcp-host's conversation store. The default store
 (`CLERUM_SESSION_STORE=memory`) is in memory, so a pod restart loses them.
@@ -74,7 +132,7 @@ Example policy JSON:
 }
 ```
 
-In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has no ceiling and default channel switches, so Telegram, Slack and Teams sessions read the ceiling as `allow_all` and run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api refuses that edit if it lowers the ceiling, brings `cli_only` or `designated_approvers`, or sets `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
+In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has no ceiling and default channel switches, so Telegram, Slack and Teams sessions read the ceiling as `allow_all` and run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api accepts that edit and answers with a warning for each change that caps those sessions: a lower ceiling, `cli_only` or `designated_approvers`, or `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
 
 `defaultPolicy` values (Host CRD / runtime):
 
@@ -141,7 +199,7 @@ choice, so raising it again restores that choice.
 | Mode | What a gated call does |
 | --- | --- |
 | `manual` | Today's card. The classifier is not called. |
-| `auto` | Judges `shell_exec` on the models below. Read-only commands inside the workspace run; anything else shows the shell card. `http_request` runs with no card. Every other tool still shows a card. |
+| `auto` | Judges `shell_exec` on the models below. Read-only commands inside the workspace run; anything else shows the shell card. A typed `git` command that only lists repository state (`git status`, `git log` without a patch, branch and tag listings) is answered once with a pointer to `git_read` instead, when no guardrail rule is configured and you have not denied the shell in that session; sending it again takes the shell path. `http_request` runs with no card, and so does a `git_read` call that returns only names, ids and metadata (commit messages, authors, dates, sizes); a `git_read` call that can return file content shows a card. Every other tool still shows a card. |
 | `allow_all` | Runs every call that would have shown a card, with two exceptions that depend on the channel (see below): `cron_manage`, and a guardrail `ask` (an explicit `ask` rule, or the `unmatched_ask` default of a Host with guardrail rules). |
 
 Outside Telegram, Slack and Teams, `cron_manage` asks exactly when manual
@@ -187,16 +245,16 @@ The upgrade raises Telegram, Slack and Teams sessions on a Host with no
 ceiling to `allow_all`, up to their channel cap, including one that stored a
 mode with the old `approval-mode` command. Desktop and email sessions keep
 reading an absent ceiling as `manual`. Apply the Host CRD first. To keep cards
-in those three channels, set `modeCeiling` before upgrading control-api and
-mcp-host (the earlier control-api accepts the field), or write the Host CR
-directly (`kubectl`). Once the new control-api runs, it refuses adding
-`modeCeiling: manual` or `auto` to a Host with an active Telegram, Slack or
-Teams channel.
+in those three channels, set `modeCeiling` before upgrading mcp-host, through
+control-api or by writing the Host CR directly (`kubectl`). While a Telegram,
+Slack or Teams channel of the Host is active, control-api answers that write
+with a warning that those sessions get approval cards again.
 
 A control-api admin, or a Kubernetes principal who can write
 `hosts.clerum.io`, sets it. The mcp-host service account cannot write the Host.
 While a Telegram, Slack or Teams channel of the Host is active, control-api
-refuses a lower value (see [Kill switch](#kill-switch)). Setting `auto` or
+accepts a lower value and answers with a warning (see
+[Kill switch](#kill-switch)). Setting `auto` or
 `allow_all` accepts unattended shell on this Host, and so does leaving the
 ceiling unset on a Host with a Telegram, Slack or Teams channel, whose
 sessions then run at `allow_all`. Treat each as suitable only for a
@@ -301,39 +359,70 @@ arrives, even for a session that makes no tool call before the change is
 undone. A card answered after the change resolves under the lower
 mode.
 
-How to make the edit depends on whether the Host has an active Telegram, Slack
-or Teams channel (defined below):
-
-- No active channel: make any of these edits through control-api or by
-  writing the Host CR directly.
-- An active channel: control-api answers 422 to lowering `modeCeiling`, to a
-  more restricting `defaultPolicy` and to `allowModeChange: false` for
-  Telegram, Slack or Teams. For those edits, write the Host CR directly
-  (`kubectl edit` or `kubectl apply`); the change applies at each session's
-  next tool call. Removing an owner from a channel's `approvers` is not
-  refused and works through control-api too.
+Make any of these edits through control-api or by writing the Host CR
+directly (`kubectl edit` or `kubectl apply`). While the Host has an active
+Telegram, Slack or Teams channel (defined below), control-api stores a lower
+`modeCeiling`, a more restricting `defaultPolicy` and `allowModeChange: false`
+for Telegram, Slack or Teams, and its answer carries a warning for each
+(below). Removing an owner from a channel's `approvers` carries no warning.
 
 While a Telegram, Slack or Teams channel of the Host is active (a
 CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram`,
-`slack` or `teams` list is not empty), control-api answers 422 to a Host
-create or update that lowers `modeCeiling`, moves `defaultPolicy` to a more
-restricting value (from unset or `channel_users` to `designated_approvers` or
-`cli_only`, or from `designated_approvers` to `cli_only`), or sets
-`allowModeChange: false` for Telegram, Slack or Teams. Each refused field
-gets its own message, for example
-`spec.approval.modeCeiling cannot be lowered while a Telegram, Slack or Teams channel is active for this Host`.
+`slack` or `teams` list is not empty), control-api accepts a Host create or
+update that caps those sessions. Its answer's `warnings` list carries one
+entry for each change it checks, each with a `code`, a `field` and a
+`message`, in this order:
+
+- A lower `modeCeiling`: `code` `approval_ceiling_lowered`, `field`
+  `spec.approval.modeCeiling`, message
+  `spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again`.
+- `defaultPolicy` moved to a more restricting value (from unset or
+  `channel_users` to `designated_approvers` or `cli_only`, or from
+  `designated_approvers` to `cli_only`): `code` `approval_policy_restricted`,
+  `field` `spec.approval.defaultPolicy`, message
+  `spec.approval.defaultPolicy limits who runs above Manual while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of owners it does not allow will get approval cards again`.
+- `allowModeChange: false` set for Telegram, Slack or Teams, one entry per
+  channel in the order Telegram, Slack, Teams: `code`
+  `approval_channel_capped`, `field`
+  `spec.approval.channels.<type>.allowModeChange`, message
+  `spec.approval.channels.<type>.allowModeChange is false while a Telegram, Slack or Teams channel is active for this Host: the <Type> sessions of this Host will get approval cards again`.
+  `<type>` is `telegram`, `slack` or `teams`, and `<Type>` is `Telegram`,
+  `Slack` or `Teams`.
+
+If control-api cannot list the CommunicationChannels, it cannot tell whether
+such a channel is active. It logs the failure and still accepts the write, so
+the kill switch keeps working. Each checked change then gets an entry with
+`code` `approval_channels_unchecked` in place of its own, with that change's
+`field` and this message:
+
+- Ceiling:
+  `spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again`.
+- Policy:
+  `spec.approval.defaultPolicy limits who runs above Manual, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, the sessions of owners it does not allow will get approval cards again`.
+- Channel:
+  `spec.approval.channels.<type>.allowModeChange is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its <Type> sessions will get approval cards again`.
+
+An answer carries the active-channel entries or the
+`approval_channels_unchecked` ones, never both. A write that makes none of
+the checked changes does not list the CommunicationChannels.
+
+A warning comes only in the answer to the write that made the change. If
+**Set to Manual now** or a per-tool save gets no answer to its write and then
+finds the change on a later read, it shows no warning, though those sessions
+get cards again all the same. On a Host CRD that does not declare the field
+(`modeCeiling` on v0.12.1), control-api refuses the write with 422 and the
+answer carries no warning (see the older-CRD answer below).
 The check compares the incoming Host CR with the stored one, not the
 effective policy: an absent stored ceiling ranks `allow_all`, so adding
-`manual` or `auto` is refused, and so is copying a `cli_only` or
+`manual` or `auto` warns, and so does copying a `cli_only` or
 `designated_approvers` policy from the ConfigMap into the CR. A Host that
-already stores such a value saves unchanged. The check does not cover:
+already stores such a value saves unchanged, with no warning. No warning comes
+for:
 
 - a direct `kubectl edit` or `kubectl apply` of the Host CR, which the API
   server accepts;
 - a value set while no such channel was active, kept after one becomes active;
 - a channel that becomes active between the check and the Host write;
-- two writes at once: an API write without `metadata.resourceVersion` that
-  keeps a stored low value can revert a raise saved in between;
 - a change under a stored `designated_approvers` that removes an owner from a
   channel's `approvers`, sets that channel's `enabled: false`, or removes
   `channels` or that channel's block: the check compares `defaultPolicy`
@@ -350,7 +439,25 @@ already stores such a value saves unchanged. The check does not cover:
 
 In each of these cases the Telegram, Slack and Teams sessions run at the
 lower mode and show its cards. A channel entry that channel-reader does not
-serve still counts as active, so the check refuses for it too.
+serve still counts as active, so the check warns for it too.
+
+control-api sends a Host create that sets `spec.approval`, and a Host update
+that changes it, to the API server with strict field validation. If the
+request carries a field the cluster's Host CRD does not declare, the API
+server stores nothing, and control-api answers 422 with `error`
+`approval_field_unsupported`, `fields` and `errors`. `fields` lists each such
+path under `spec.approval`, named at its topmost undeclared key (for example
+`spec.approval.channels.teams`). `errors` has one entry per undeclared path,
+inside or outside `spec.approval`, with that path as `field` and the message
+`<path> is not in this cluster's Host schema`. The v0.12.1 Host CRD, for
+example, does not declare `modeCeiling`, `shellClassifierModel`,
+`allowModeChange` or `channels.teams`: apply the current Host CRD. When every
+undeclared field is outside `spec.approval`, the answer is the ordinary 422
+with only `errors`, on any Host CRD; the API server used to prune such a
+field. A strict-validation refusal that names no readable field gets that
+answer too, with one entry naming `spec`; any other 400 is passed through
+as before. Any other Host write is sent as before, and the API server
+still prunes a field its CRD does not declare.
 
 Check the spelling of `allowModeChange` and the channel names. The CRD drops
 an unknown key under `spec.approval.channels` instead of storing it. `kubectl
@@ -402,20 +509,308 @@ from the environment, any `OPENAI_API_KEY` enables the classifier model.
 An explicit `tools.shell_exec: true` keeps a card on every shell call in auto,
 with no classifier and no shell memory. Remove the line if auto should judge
 shell. It does not keep a card in allow-all; a guardrail `ask` rule does,
-outside Telegram, Slack and Teams, where it refuses the call instead. See
+outside Telegram, Slack and Teams, where it refuses the call instead. It
+also makes `git_read` card. See
 [Host CRD](../crds/host.md#approval-mode-ceiling).
+
+### Helpers
+
+When `spec.subAgents.enabled` is `true` on the Host, the agent can start up to
+four helpers in one call with `clerum__spawn_agent`, in a chat on a channel or
+the Desktop. At most eight helpers run on a Host at once. Each helper runs a
+short task with its own context and returns one answer. The agent decides when
+to start helpers: it starts them for a request with independent parts that each
+need several steps, and does short or dependent work itself. By default, the
+spawn call itself shows no card. A `spec.approval.tools` entry or a guardrail `ask`
+rule that names `clerum__spawn_agent` can still card it.
+
+A helper follows the chat's approval mode, with one difference. When a helper
+makes a call that would show a card, the call does not run and no card is shown
+to the person. The call is handed back to the agent in the result, as an entry
+in `needs_approval`. The agent says which helper asked for it and why, and may
+make the call itself. The person then sees the normal card. In `allow_all`, a
+helper's calls run as the chat's own do. A helper cannot start helpers or
+workflows, change schedules, or use the browser or desktop. It has no
+`memory_write` tool, and its `file_write` refuses `MEMORY.md`, `daily/` and
+`memories/`. Its `shell_exec` is not limited the same way: where the chat's
+mode lets the command run (`allow_all`, or `auto` when the classifier approves
+it), the command can change files in the person's workspace, memory files
+included, as the chat's own `shell_exec` can.
+
+A person's EvenDrive (GFS) file downloads run one at a time by default
+(`MCP_HOST_GFS_CALLER_DOWNLOAD_CONCURRENCY`, see
+[GFS large-file Host downloads](../operations/gfs-large-file-host-downloads.md)).
+Helpers that read files at the same moment can get a `download_busy` error; a
+retry succeeds once the other download ends.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `spec.subAgents.enabled` | `false` | Registers `clerum__spawn_agent` on interactive turns |
+| `spec.subAgents.helperTimeoutSeconds` | `300` | Running time of one helper, 30 to 900 seconds |
+| `spec.subAgents.helperApprovalCards` | `false` | Reserved. Accepted and ignored in this release: the call is always handed back |
+
+The switch is read live: turning it off stops new spawns without a restart.
 
 ## Option C — the Control UI
 
-The host detail page in Control UI has a per-tool approval editor
-(`HostApprovalSection`) with three settings per native tool — **Default /
-Required / Skip** — plus a risk hint when an override loosens a tool whose
-built-in default is Required (for example `shell_exec` or `http_request` set
-to Skip). Saving writes the same `spec.approval.tools` field on the `Host`
-CRD shown above; it is a front end for it, not a second mechanism. Nothing set
-here changes MCP tools: they ask in `manual` and `auto` sessions and run with
-no card at `allow_all`. See
-[Control UI](../surfaces/control-ui.md).
+Open the agent in Control UI and choose the **Approvals** tab, between
+**Access** and **Advanced** (`/agents/<name>/approval-settings`; the older
+`/agents/<name>/approvals` link redirects there). It does three things.
+
+- **Reads every approval setting.** The highest mode and what it lets run
+  (on an agent that stores none, per channel: Manual for Desktop and email,
+  Allow all for Telegram, Slack and Teams up to each channel's cap), the shell
+  judge (shown in Auto and Allow all), which channels may run above Manual
+  (Telegram, Slack and Teams do not change modes: they run at Allow all unless
+  the highest mode or that switch caps them; email may store a higher mode
+  only with its switch on),
+  who can run above Manual from a channel (the policy and, under **Listed
+  approvers only**, the people listed for each channel type, or **Blocked for
+  listed people** where that type stores `enabled: false`), and the per-tool
+  overrides. mcp-host reads a channel's `approvers` and `enabled` under that
+  policy only, so under any other one the page shows a single **Listed
+  people** row saying they are not used. Neither decides who answers an
+  approval card. The channel rows are the
+  agent's settings for each channel type, whether or not it has that channel
+  connected. Under **Listed approvers only**, approver IDs and email addresses
+  show on this page, which any admin who can open the agent can read. The
+  mode, channel and approver sections are read-only. Change
+  them on the Host as described in [Approval modes](#approval-modes); the
+  tab's **How to change these** link points there.
+- **Lowers the ceiling with one button.** **Set to Manual now** is the off
+  switch, described next.
+- **Edits per-tool overrides.** Each native tool is **Default / Required /
+  Skip**. A change that loosens approval (a tool set to Skip, or Required put
+  back to Default on a tool whose default is Skip, among others) lists each
+  loosening item in a confirmation dialog, and the save is sent only after
+  you confirm. Removing the last Required on `shell_exec` or `file_read` also
+  lists `git_read`, which follows them, wherever it would then run without a
+  card. Saving writes `spec.approval.tools` and nothing else on the
+  Host, except on a first save (below). Nothing set here changes MCP tools:
+  they ask in `manual` and `auto` sessions and run with no card at
+  `allow_all`.
+
+The per-tool editor used to live under **Advanced**; **Advanced** now holds a
+pointer to the **Approvals** tab. The Overview, Model and guardrails saves on
+the agent page read the Host's version first and refuse to save without one
+(the page says "Reload the page to save").
+
+### Set to Manual now
+
+The button writes `modeCeiling: manual` and nothing else in `spec`. It needs
+no confirmation, and it is available even when the tab could not load the
+agent's settings. It reads the Host, and if the stored ceiling is already
+`manual` it reports "Manual is saved. It was already Manual." and writes
+nothing. A block with no `modeCeiling` is not Manual: its Telegram, Slack and
+Teams sessions run at Allow all, so the button writes `manual` there too.
+
+It never creates an approval block: mcp-host would then use that block
+instead of the cluster default as a whole. On a Host with no `spec.approval`
+it writes nothing, and the page says that Desktop and email sessions are
+already Manual, that Telegram, Slack and Teams sessions run at Allow all
+because the agent has no approval settings of its own, and that this command
+stops them by adding settings that replace the cluster default for this agent:
+
+```bash
+kubectl -n <namespace> patch host <name> --type=merge \
+  -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'
+```
+
+To keep the cluster default's `defaultPolicy`, `channels` and `tools` for this
+agent, add them to the same patch (see [Dev mode](#dev-mode-no-cluster)).
+
+This command needs a Host CRD that declares `modeCeiling`. On an older CRD
+(v0.12.1) the field is unknown: depending on the client's field validation,
+`kubectl` refuses it, or the API server prunes it and the patch leaves an
+empty `spec.approval`, which replaces the cluster default for this agent and
+sets no ceiling. On that CRD Desktop and email sessions already read Manual:
+the v0.12.1 mcp-host has no approval modes, and a current mcp-host reads an
+absent ceiling as `manual` for them. Apply the current Host CRD before you run
+the command.
+
+When it writes, it sends the Host with the version it just read, and retries on a version
+conflict, a 429, a server error or no answer, starting no new attempt more
+than 20 seconds after the click. Running chats apply the lower ceiling at
+their next tool call, as in [Kill switch](#kill-switch). If it gives up after
+a write that got a server error or no answer, that write may still have
+stored Manual, so the page says "Manual may have been saved. Reload to
+check." rather than "Manual was not saved."
+
+**What it does not stop.** The message after a save lists what still runs
+without a card:
+
+- tools set to Skip, and tools that never ask (the page lists them);
+- approvals chats already gave: "Always allow" for every tool except shell, in
+  every chat; "Always allow" for shell and approvals for the rest of a task on
+  `shell_exec`, `http_request` and `git_read`, in chats that were already in
+  Manual (a shell approval also covers `git_read`);
+  `cron_manage` approvals, in every chat;
+- scheduled tasks (on stateless agents they still ask before creating or
+  enabling another schedule).
+
+[Kill switch](#kill-switch) also covers a shell command, cron job, workflow
+step or HTTP or MCP side effect already running. None of this has an effect
+if approvals are off for the cluster (below).
+
+**On a Host with an active Telegram, Slack or Teams channel** control-api
+accepts the lower ceiling and answers with a warning that those sessions get
+approval cards again (see [Kill switch](#kill-switch)). If control-api cannot
+list the CommunicationChannels, it still accepts the lower ceiling and
+answers with a warning that it could not check whether such a channel is
+active. The page shows either warning with the result, and in the message it
+leaves if you navigate away before the switch ends.
+
+**It can be refused.** The general Host save validates the whole spec, so an
+unrelated field can refuse it. One case: a Host whose spec names the
+`codex-subscription` or `grok-subscription` provider while control-api's
+`CONTROL_API_CODEX_SUBSCRIPTION_ENABLED` or
+`CONTROL_API_GROK_SUBSCRIPTION_ENABLED` is `false` (the `deploy/base` default;
+the minikube overlay sets both to `true`) is answered with 422
+`provider "..." is disabled`. The page then shows the error and this command,
+which changes only the ceiling and does not go through control-api:
+
+```bash
+kubectl -n <namespace> patch host <name> --type=json \
+  -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'
+```
+
+The patch needs `spec.approval` to exist, and sets `modeCeiling` whether or not
+the block already has one. On a Host without `spec.approval` use the merge
+patch above.
+
+**Known limit: a Host CRD rolled back.** After a rollback to a Host CRD without
+`modeCeiling`, control-api refuses the switch's write (see
+[Kill switch](#kill-switch)) and nothing is stored. The page says "Manual was
+not saved." followed by the older-CRD message, "This cluster's Host schema is
+older than this Control UI and cannot store: spec.approval.modeCeiling.
+Nothing was saved. Ask your platform team to apply the current CRDs.", and
+shows no command: on that CRD the command stores nothing either. A per-tool
+save that control-api refuses the same way shows the older-CRD message, with
+the fields it names, and keeps your draft. An API server that ignores strict
+field validation drops the ceiling instead; the page then says "This cluster's
+Host schema is older than this Control UI and did not store: modeCeiling."
+with the command. Upgrade the CRD again, then set the ceiling.
+
+### Other things to know
+
+- **Agents with no approval settings of their own.** The tab says the agent
+  uses the cluster default, which the page cannot show. mcp-host reads the
+  ceiling and the channel switches from the Host's own block only, so such an
+  agent runs Desktop and email sessions at Manual and Telegram, Slack and
+  Teams sessions at Allow all, and **Set to Manual now** shows the command
+  above instead of writing. Its first per-tool save asks you to pick who can
+  run above Manual from a channel ("Any channel user" or "Nobody (Desktop
+  only)") and writes that `defaultPolicy` with the tools. With an active
+  Telegram, Slack or Teams channel, choosing "Nobody (Desktop only)" saves,
+  and the section shows "Telegram, Slack and Teams chats that this change
+  lowers will show approval cards again." If control-api could not check for
+  such a channel, it shows "Could not check whether this agent has a
+  Telegram, Slack or Teams channel. If it has one, chats this change lowers
+  will show approval cards again." instead. The dialog warns that the cluster
+  rules stop applying for this agent and may have been stricter than the
+  values the page shows. The reason is that mcp-host uses `spec.approval` or
+  `CLERUM_APPROVAL_CONFIG` as one whole object, never a merge.
+- **Copy a stricter `CLERUM_APPROVAL_CONFIG` first.** If you made it stricter
+  than the default, copy `defaultPolicy`, `channels` and `tools` into the Host
+  with `kubectl` before that first save, as [Dev mode](#dev-mode-no-cluster)
+  describes.
+- **`CLERUM_ENABLE_APPROVAL`.** It defaults to `true` in `deploy/base` and the
+  minikube overlay (neither sets it). If it is `false` for the cluster there is
+  no approval gate, and nothing on this tab has an effect.
+- **Agents set by a deployment manifest.** A banner appears when a manifest
+  also sets `spec.approval`: a `kubectl apply` that recorded
+  `spec.approval` in its `last-applied-configuration` annotation (the banner
+  then shows the values it set), or a server-side apply that owns
+  `spec.approval` (the banner shows no values). Edits made in the tab,
+  `kubectl patch` and `kubectl edit` do not raise it. The next deploy puts the
+  manifest's values back, including a higher ceiling, so change the manifest
+  too. If a server-side apply owned only `modeCeiling`, the off switch's write
+  takes that field over: the switch's message still warns, but after a reload
+  the banner is gone, and a re-apply that forces conflicts
+  (`kubectl apply --server-side --force-conflicts`) puts the manifest's
+  ceiling back.
+- **HTTP allowlist.** In Auto, `http_request` runs with no card. Unless
+  `CLERUM_HTTP_ALLOWLIST` is set on mcp-host, it can reach any public address
+  (it refuses private ones). Neither `deploy/base` nor the minikube overlay
+  sets it. Setting `http_request` to Skip without an allowlist logs an
+  `[approval-config]` warning at startup and again on every Host change.
+- **In-flight action checks.** With `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` on
+  (off by default), any `spec.approval` change, the off switch included, makes an
+  action check bound to the earlier policy come back `access_path_stale`, so it is
+  checked again.
+- **Concurrent edits.** A Host PUT whose approval block differs from the
+  stored block, compared literally (CRD defaults and pruning are not applied),
+  must carry the `metadata.resourceVersion` it read. Without it control-api
+  answers `409 {"error":"conflict","reason":"approval_requires_version"}`. A
+  PUT that sends the stored block exactly needs no version. A PUT or create
+  with no `spec` is refused with 422. Scripts and clients that change
+  approval through the Host API must read the Host first and send its version.
+  `kubectl` is not affected.
+  - A version-less PUT must copy the stored block exactly, including the
+    values the CRD filled in by default (for example
+    `channels.<type>.allowModeChange`), or send `metadata.resourceVersion`. A
+    manifest that leaves those values out is refused without a version even
+    when it changes nothing.
+  - On a Host CRD that does not declare `modeCeiling` (v0.12.1), a
+    version-less PUT that includes `modeCeiling` is always refused with 409,
+    because the stored block never holds it. With the version it is refused
+    with `422 approval_field_unsupported`, because that CRD cannot store the
+    field (see [Kill switch](#kill-switch)). Apply the current Host CRD.
+
+### The audit line and its retention
+
+Each Host create or update through control-api that changes `spec.approval`
+writes one structured log line, event `host_approval_changed` at `info`, from
+the control-api logger. It records the Host, namespace, the admin's `operatorSub`, the
+`operationId` of the administrative operation record, and `via` (`host_put` or
+`host_create`). Then:
+
+- `fields`: old and new for `modeCeiling`, `defaultPolicy`, `shellClassifierModel`
+  and each channel's `enabled` and `allowModeChange`. A `defaultPolicy` that
+  is not one of the three CRD values is recorded as `(not a policy value)`. A
+  value that looks like a credential (a key or token name, `password`,
+  `secret`, or a known key prefix) is recorded as `(redacted)`, in the line
+  and in the stored summary.
+- `tools`: a list of `{ name, old, new }`. Changed native tools of mcp-host come
+  first, then at most 50 other changed keys, with `toolsTruncated` for the
+  rest. Names are cut to 64 characters and string values to 128. Tool names
+  are never redacted, so the line always says which tool changed.
+- `approvers`: counts added and removed per channel. Approver IDs and
+  addresses are never logged.
+- `blockRemoved` and `inheritedBefore`.
+
+String values are written with control, C1, bidirectional and line-separator
+characters as `\uXXXX` escapes.
+
+A Host create, or an update that carries a version, also stores the intended
+change as JSON in the `summary` of the administrative intent event for the
+request, readable
+through the administrative event detail in control-api's tracing API. It is
+built from the request and, for an update, the read just before the write, not
+from what the cluster stored: under an older Host CRD it can record a change
+that control-api then refuses with `422 approval_field_unsupported`; the
+operation then records a `failed` outcome, and no `host_approval_changed` line
+is written. It records the literal requested change: a
+field the request leaves out but the CRD fills in by default shows as
+`new: null` in the summary, while the `host_approval_changed` line follows what
+was stored and does not list it. It is capped at 4096 characters. If the change
+is larger, other tools are dropped first, then long string values become
+`(value too long)`, then the summary is reduced to counts marked
+`truncated: true`. The reduced summary keeps the old and new values of every
+field that decides whether a person is asked, who, and through which channel:
+the changed `modeCeiling`, `defaultPolicy`, and each channel's `enabled` and
+`allowModeChange`. `shellClassifierModel` shows only as a count, approvers
+only as totals, and every native tool entry stays. If even that cannot fit,
+control-api logs a `host_approval_summary_oversize` warning and cuts native
+tool entries from the end, counting them in `nativeToolsTruncated`; it never
+cuts those decision fields. A PUT without a version
+cannot change `spec.approval`, so it stores no summary.
+
+Retention is not set by this feature. Log lines last as long as your log
+collection keeps them; control-api does not store them. The stored `summary`
+is an administrative event, which the trace maintenance worker prunes after 90
+days ([Governed tracing](../architecture/governed-tracing.md)). Where you need
+longer evidence, keep the log line.
 
 ## Where humans approve
 

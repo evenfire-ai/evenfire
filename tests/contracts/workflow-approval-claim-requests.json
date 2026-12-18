@@ -1,0 +1,37 @@
+{
+  "description": "Slack workflow approval delivery claim, captured hop by hop from the real producers. channelReaderClaim is the request channel-reader's WorkflowApprovalCoordinator.pollNotifications sends through RPCClient.fetchDeliveries (channel-reader/test/claimRoundTrip.request.test.ts). controlApiClaim is the request mcp-host's claim route and providerWorkflowApprovalNotificationClient send to control-api for that body (mcp-host/src/workflow/__tests__/providerWorkflowApprovalNotificationClient.roundTrip.test.ts). providerBinding is the binding WorkflowTriggerTool writes for the Slack message the claim is meant to deliver for (same mcp-host file). control-api/test/notificationDeliveryQueue.claimRoundTrip.realPostgres.integration.test.ts replays controlApiClaim against the real claim route. Each producing test deep-equals its output to this file: regenerate an entry from the producing test's output, never by hand.",
+  "slackChannelPoll": {
+    "scenario": {
+      "communicationChannel": {
+        "namespace": "channels",
+        "name": "slack-cc",
+        "hostRef": "test-host"
+      },
+      "connectedTeamId": "T123",
+      "providerUserId": "U123"
+    },
+    "providerBinding": {
+      "medium": "slack",
+      "providerChannelId": "C123",
+      "providerWorkspaceId": "T123",
+      "communicationChannelRef": "channels/slack-cc"
+    },
+    "channelReaderClaim": {
+      "method": "POST",
+      "path": "/v1/runtime/workflow-approval-notifications/claim",
+      "body": {
+        "medium": "slack",
+        "providerChannelIds": [],
+        "providerWorkspaceId": "T123",
+        "communicationChannelRef": "channels/slack-cc",
+        "hostRef": "test-host",
+        "limit": 10
+      }
+    },
+    "controlApiClaim": {
+      "method": "GET",
+      "path": "/api/v1/workflow-approval-notifications/deliveries",
+      "search": "?medium=slack&limit=10&communicationChannelRef=channels%2Fslack-cc&providerWorkspaceId=T123"
+    }
+  }
+}

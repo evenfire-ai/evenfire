@@ -3,7 +3,7 @@ import cors from 'cors'
 import { STATUS_CODES } from 'node:http'
 import { config } from './config.js'
 import { ControlApiError, ControlApiPathError } from './controlApiClient.js'
-import { controlApiRetryAfterSeconds, unsignedIntegerHeader } from './http/controlApiRetry.js'
+import { controlApiRetryAfterSeconds, relayControlApiQuotaHeaders } from './http/controlApiRetry.js'
 import { invitationPasswordErrorHandler } from './http/passwordAdmissionError.js'
 import { sendPublicApiError } from './http/publicApiError.js'
 import { requireTrustedBrowserMutation } from './middleware/browserMutationGuard.js'
@@ -40,19 +40,26 @@ import { createExternalWorkflowsRouter } from './routes/workflows.js'
 // error before the canonical 4xx path is reached.
 const GFS_UPLOAD_PART_PATH = /^\/api\/v1\/me\/gfs\/uploads\/[^/]+\/parts\/[0-9]+$/i
 
+// The two routes whose JSON carries a base64 file. They skip the general parser
+// and parse their own body after requireAuth (routes/gfs.ts). Keep these patterns
+// exact: a route that skips the general parser and has no parser of its own
+// forwards an empty body. Any other spelling of these paths, such as a trailing
+// slash, keeps the general limit.
+const GFS_CREATE_CHILD_PATH = /^\/api\/v1\/me\/gfs\/resources\/[^/]+\/children$/i
+const GFS_WRITE_CONTENT_PATH = /^\/api\/v1\/me\/gfs\/resources\/[^/]+\/content$/i
+
+function parsesBodyInRoute(req: Request): boolean {
+  if (req.method === 'PUT') {
+    return GFS_UPLOAD_PART_PATH.test(req.path) || GFS_WRITE_CONTENT_PATH.test(req.path)
+  }
+  return req.method === 'POST' && GFS_CREATE_CHILD_PATH.test(req.path)
+}
+
 // Retry guidance the global handler relays from a ControlApiError. The client
 // has already filtered the upstream headers; the allowlist is repeated at this
 // last hop (as routes/gfs.ts does) so a hand-built ControlApiError cannot
 // publish arbitrary headers. `x-request-id` is never relayed here.
 const RETRY_AFTER_STATUSES = new Set([408, 425, 429, 502, 503, 504])
-const RATE_LIMIT_NUMERIC_HEADERS = [
-  'x-ratelimit-limit',
-  'x-ratelimit-remaining',
-  'x-ratelimit-reset',
-] as const
-// The IETF RateLimit fields are structured (`limit=30, remaining=0, reset=17`,
-// `30;w=60`), so they are relayed as control-api wrote them, like routes/gfs.ts.
-const RATE_LIMIT_STRUCTURED_HEADERS = ['ratelimit', 'ratelimit-policy'] as const
 
 function relayControlApiRetryHeaders(err: ControlApiError, res: Response): void {
   const headers = err.headers
@@ -60,16 +67,7 @@ function relayControlApiRetryHeaders(err: ControlApiError, res: Response): void 
     const retryAfter = controlApiRetryAfterSeconds(err)
     if (retryAfter !== undefined) res.setHeader('retry-after', String(retryAfter))
   }
-  if (err.status === 429) {
-    for (const name of RATE_LIMIT_NUMERIC_HEADERS) {
-      const value = unsignedIntegerHeader(headers[name])
-      if (value !== undefined) res.setHeader(name, String(value))
-    }
-    for (const name of RATE_LIMIT_STRUCTURED_HEADERS) {
-      const value = headers[name]
-      if (value) res.setHeader(name, value)
-    }
-  }
+  if (err.status === 429) relayControlApiQuotaHeaders(err, res)
   if (err.status === 503 && headers['cache-control']?.trim().toLowerCase() === 'no-store') {
     res.setHeader('cache-control', 'no-store')
   }
@@ -95,9 +93,12 @@ export function createApp() {
       credentials: true,
     })
   )
-  const jsonBodyParser = express.json({ limit: config.jsonBodyLimit })
+  // This parser runs before authentication, so its limit is small and it refuses
+  // compressed JSON. The clients in this repository send no compressed JSON; a body
+  // over the limit gets a 413.
+  const jsonBodyParser = express.json({ limit: config.jsonBodyLimit, inflate: false })
   app.use((req, res, next) => {
-    if (req.method === 'PUT' && GFS_UPLOAD_PART_PATH.test(req.path)) {
+    if (parsesBodyInRoute(req)) {
       next()
       return
     }

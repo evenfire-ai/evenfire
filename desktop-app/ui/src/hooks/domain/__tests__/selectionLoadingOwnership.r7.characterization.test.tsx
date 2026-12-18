@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 let clerum: MockClerum
@@ -120,7 +120,7 @@ describe('Round 7 selection loading ownership', () => {
     let switchPromise!: Promise<void>
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       await act(async () => {
         await controller.result.current.switchToChat('agent-x', 'chat-a')
       })
@@ -173,7 +173,7 @@ describe('Round 7 selection loading ownership', () => {
     const switchError = new Error('chat store write failed')
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       await clerum.chat.create('agent-x', 'chat-imperative')
       clerum.chat.setLastActive.mockRejectedValueOnce(switchError)
 
@@ -279,7 +279,7 @@ describe('Round 7 selection loading ownership', () => {
     let switchPromise!: Promise<void>
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       act(() => {
         switchPromise = controller.result.current.switchToChat('agent-x', 'chat-a')
       })
@@ -335,7 +335,7 @@ describe('Round 7 selection loading ownership', () => {
     let switchPromise!: Promise<void>
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       act(() => {
         switchPromise = controller.result.current.handleSelectChat('chat-a')
       })
@@ -395,7 +395,7 @@ describe('Round 7 selection loading ownership', () => {
     let observedError: unknown
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       act(() => {
         switchPromise = controller.result.current.handleSelectChat('chat-b')
         createPromise = controller.result.current.handleCreateChat().catch(error => {
@@ -445,7 +445,7 @@ describe('Round 7 selection loading ownership', () => {
     let createPromise!: Promise<void>
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       act(() => {
         controller.result.current.setPendingChatSelection('agent-x', 'chat-b')
         clerum.chat.create.mockReturnValueOnce(createGate.promise)
@@ -491,7 +491,7 @@ describe('Round 7 selection loading ownership', () => {
     let createPromise!: Promise<void>
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       act(() => {
         controller.result.current.setPendingChatSelection('agent-x', 'chat-b')
         clerum.chat.create.mockReturnValueOnce(createGate.promise)
@@ -541,7 +541,7 @@ describe('Round 7 selection loading ownership', () => {
     let createPromise!: Promise<void>
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       act(() => {
         controller.result.current.setPendingChatSelection('agent-x', 'chat-b')
         clerum.chat.create.mockReturnValueOnce(createGate.promise)
@@ -556,7 +556,7 @@ describe('Round 7 selection loading ownership', () => {
           currentTeamName: 'Team 2',
         })
       })
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
 
       await act(async () => {
         createGate.reject(createError)
@@ -644,7 +644,7 @@ describe('Round 7 selection loading ownership', () => {
     let createPromise!: Promise<void>
 
     try {
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       clerum.chat.getIndex.mockImplementation(agentRef => {
         routeIndexReads += 1
         if (routeIndexReads === 1) return heldIndex.promise
@@ -670,17 +670,16 @@ describe('Round 7 selection loading ownership', () => {
         expect(controller.result.current.activeChatId).toBeNull()
         expect(controller.result.current.chatMessages).toEqual([])
         expect(controller.result.current.chatMessagesLoading).toBe(false)
-        expect(controller.result.current.chatListLoading).toBe(true)
       })
 
       await act(async () => {
         heldIndex.resolve(await clerum.readIndex('agent-x'))
       })
+      await waitForLocalIndexRead()
       await waitFor(() => {
         expect(controller.result.current.activeChatId).toBeNull()
         expect(controller.result.current.chatMessages).toEqual([])
         expect(controller.result.current.chatMessagesLoading).toBe(false)
-        expect(controller.result.current.chatListLoading).toBe(false)
       })
     } finally {
       heldIndex.resolve(await clerum.readIndex('agent-x'))

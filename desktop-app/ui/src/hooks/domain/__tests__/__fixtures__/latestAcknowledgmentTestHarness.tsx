@@ -4,16 +4,8 @@ import type { RenderResult } from '@testing-library/react'
 import { SidebarNav } from '@components/SidebarNav'
 import type { SidebarNavProps } from '@components/SidebarNav/types'
 import type { useAgentChatController } from '../../useAgentChatController'
-import { resolveBug341SourceLines } from './bug341SourceMode'
-
-export {
-  instrumentLatestAcknowledgmentReact,
-  type LatestAcknowledgmentStateObserver,
-} from './latestAcknowledgmentTestInstrumentation'
 
 type Controller = ReturnType<typeof useAgentChatController>
-
-export { resolveBug341SourceLines }
 
 export type PublishSidebarContext = (read: () => Record<string, unknown>) => void
 
