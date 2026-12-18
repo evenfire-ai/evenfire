@@ -3329,6 +3329,7 @@ async function startRPCServer(): Promise<void> {
     redactToolError,
     redactTitle,
     approvalSnapshot: () => agent!.approvalSnapshot(),
+    openHelperCard: sessionKey => agent!.openHelperCardForSession(sessionKey),
     sessionModel: selections => {
       const pair = taskModelPair(selections)
       // No Host model means no task can run; 'unknown' reads as "no classifier".

@@ -1,3 +1,4 @@
+import type { SuspendedCardPayload } from '../agent/helperApprovalBroker'
 import {
   type ApprovalConfigSnapshot,
   effectiveApprovalMode,
@@ -51,6 +52,12 @@ export interface SessionRouteHandlerDeps {
    * not captured when the handler is wired.
    */
   approvalSnapshot: () => ApprovalConfigSnapshot
+  /**
+   * The card a helper sub-agent has open for this session, as its progress
+   * stream last carried it, or undefined when none is open. A helper's card is
+   * not in the parent's own approval records, so a reload reads it here.
+   */
+  openHelperCard: (sessionKey: string) => SuspendedCardPayload | undefined
   /**
    * Provider id and model name a task for this session runs with: the saved
    * selection on the Host provider, or the boot fallback while it serves. The
@@ -125,15 +132,35 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
     }
   }
 
+  // The helper card as the broker stored it (never a `shellCard`), with its
+  // input preview redacted the way parent previews are, so a secret rotated in
+  // after the card was published still does not reach the wire.
+  const projectHelperCard = (
+    card: SuspendedCardPayload
+  ): SuspendedCardPayload & { shellCard?: undefined } => {
+    const { inputPreview, ...rest } = card
+    if (!inputPreview) return rest
+    const text = redactTitle(inputPreview.text)
+    return {
+      ...rest,
+      inputPreview: { text, truncated: inputPreview.truncated || text !== inputPreview.text },
+    }
+  }
+
   // Common projection: state + active task + pending approval + lifetime token
   // totals, shared by the list and messages handlers (RPC token exposure
   // patch P1-1).
   const sessionStateView = (
     session: Conversation | ConversationSessionSummary | ConversationSessionMessages,
-    owner: string
+    owner: string,
+    sessionKey: string
   ) => {
-    const state =
-      session.state === ConversationState.Processing
+    // A helper's open card wins while it is open; the stored state stays
+    // `processing` for it. With none open, the parent's own records decide.
+    const helperCard = deps.openHelperCard(sessionKey)
+    const state = helperCard
+      ? ('awaiting_approval' as const)
+      : session.state === ConversationState.Processing
         ? ('processing' as const)
         : session.state === ConversationState.AwaitingApproval
           ? ('awaiting_approval' as const)
@@ -155,8 +182,9 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
       liveSession.pending_approval?.tool_name === approval?.tool_name
         ? liveSession.pending_approval
         : undefined
-    const pendingApproval =
-      session.state === ConversationState.AwaitingApproval && approval
+    const pendingApproval = helperCard
+      ? projectHelperCard(helperCard)
+      : session.state === ConversationState.AwaitingApproval && approval
         ? {
             requestId: approval.request_id,
             displayName:
@@ -231,7 +259,7 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
         lastActivityAt: summary.lastActivityAt.toISOString(),
         // spec 15 — omit when unset; re-redact on read (defense in depth §5).
         ...(summary.title !== undefined ? { title: redactTitle(summary.title) } : {}),
-        ...sessionStateView(summary, userSub),
+        ...sessionStateView(summary, userSub, summary.key),
       })),
       ...(nextCursor ? { nextCursor } : {}),
     }
@@ -261,7 +289,7 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
     return {
       agent: agentName,
       chatId,
-      ...sessionStateView(page, userSub),
+      ...sessionStateView(page, userSub, key),
       totalTurns: page.totalTurns,
       ...windowBounds,
       turns: turns.map(t => ({

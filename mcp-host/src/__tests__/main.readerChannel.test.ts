@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type * as http from 'node:http'
 import type { AgentStateMachine } from '../agent/stateMachine'
 import { config } from '../config'
+import { shellCardDescriptor } from '../core/approval/shellCard'
 import { NoopSafety } from '../core/safety/__tests__/noopSafety'
 import { FinishReason } from '../core/types'
 import { TaskLifecycle } from '../lifecycle/taskLifecycle'
@@ -327,4 +328,101 @@ describe('main task reads: reader callers name a non-rpc channel', () => {
       expect(namedStream.event).toBe('open')
     }
   )
+})
+
+describe('main session reads: a helper card that is open on reload', () => {
+  const AGENT_NAME = 'agent-x'
+  const CHAT = 'helper-reload-chat'
+  const PARENT = 'task-helper-reload-parent'
+
+  it('GET sessions and messages return the card of an auto shell call, without shellCard', async () => {
+    const p = await startPod()
+    const sessionKey = `${OWNER}:rpc:${AGENT_NAME}:${CHAT}`
+    const conv = await p.agent.getConversationManager().getOrCreate(sessionKey)
+    await p.agent.getConversationManager().startTurn(conv, 'run the build', PARENT)
+    // The parent turn is running its spawn call, as in the broker's own tests.
+    ;(p.agent as unknown as { activeExecutors: Map<string, unknown> }).activeExecutors.set(PARENT, {
+      executorState: 'processing',
+      pendingApproval: undefined,
+      sessionKey,
+      sourceTask: {
+        id: PARENT,
+        source: 'channel',
+        sourceMessage: {
+          content: 'run the build',
+          sender: OWNER,
+          channelType: 'rpc',
+          channelId: p.hostRef,
+          messageId: 'msg-helper-reload',
+          timestamp: new Date().toISOString(),
+          hostRef: p.hostRef,
+        },
+        priority: 'normal',
+        status: 'pending',
+        conversationHistory: [],
+        createdAt: new Date(),
+      },
+      resumeAfterApproval: vi.fn(async () => {}),
+      deny: vi.fn(async () => {}),
+      abort: vi.fn(),
+      waitForCompletion: vi.fn(async () => {}),
+    })
+    const reporter = new SseProgressReporter(PARENT, p.lifecycle, NoopSafety)
+    progressReporterRegistry.set(PARENT, reporter)
+    manualReporters.push(reporter)
+
+    const parameters = { command: 'npm run build' }
+    const outcome = p.agent.getHelperApprovalBroker().request({
+      parentTaskId: PARENT,
+      helperKey: '1-ops',
+      label: 'ops',
+      approval: {
+        request_id: 'req-helper-reload',
+        tool_name: 'shell_exec',
+        tool_kind: 'internal_tool',
+        parameters,
+        description: 'Tool "shell_exec" requires approval before execution',
+        tool_call_id: 'call-helper-reload',
+        context_snapshot: [],
+        authorization_scope: 'exact_invocation',
+        shellCard: shellCardDescriptor(parameters, { truncated: false, redacted: false }),
+      },
+      recheck: () => ({ kind: 'card' as const }),
+      onQueued: () => {},
+      onVisible: () => {},
+      onSettled: () => {},
+      signal: new AbortController().signal,
+    })
+    const stored = p.agent.openHelperCardForSession(sessionKey)
+    expect(stored?.requestId).toBe('req-helper-reload')
+
+    const list = await fetch(`${p.baseUrl}/v1/runtime/sessions`, {
+      headers: ownerHeaders(p.hostRef),
+    })
+    expect(list.status).toBe(200)
+    const listed = (await list.json()) as {
+      items: Array<{ chatId: string; state: string; pendingApproval?: unknown }>
+    }
+    const item = listed.items.find(entry => entry.chatId === CHAT)
+    expect(item?.state).toBe('awaiting_approval')
+    expect(item?.pendingApproval).toEqual(stored)
+
+    const messages = await fetch(
+      `${p.baseUrl}/v1/runtime/sessions/${AGENT_NAME}/${CHAT}/messages`,
+      { headers: ownerHeaders(p.hostRef) }
+    )
+    expect(messages.status).toBe(200)
+    const page = (await messages.json()) as { state: string; pendingApproval?: unknown }
+    expect(page.state).toBe('awaiting_approval')
+    expect(page.pendingApproval).toEqual(stored)
+    expect(page.pendingApproval).toMatchObject({
+      alwaysApproveAllowed: false,
+      inputPreview: { text: 'npm run build' },
+    })
+    expect(page.pendingApproval).not.toHaveProperty('shellCard')
+
+    // Settle the card so the pod stops cleanly.
+    await p.agent.handleDenial(OWNER, 'req-helper-reload', 'rpc', p.hostRef)
+    expect((await outcome).kind).toBe('deny')
+  })
 })
