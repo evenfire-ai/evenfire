@@ -12,7 +12,10 @@ export type GfsResourceMenuActionKey = GfsResourceActionId | 'share-access'
  */
 export type GfsResourceMenuPermissionStatus = GfsResourceMenuPermissionGateStatus
 
+export type GfsResourceMenuHandle = { open: () => void }
+
 export type GfsResourceMenuProps = {
+  ref?: React.Ref<GfsResourceMenuHandle>
   resourceName: string
   actions?: GfsResourceAction[]
   /**

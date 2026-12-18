@@ -457,15 +457,15 @@ it('keeps deferred A→B→A render results inside their accepted viewer owner',
   await waitFor(() => expect(p.pending).toHaveLength(3))
   await act(async () => p.pending[2]!.finish(await previewBytes(markdownA)))
   expect(screen.queryByRole('region', { name: 'Mermaid diagram' })).toBeNull()
-  await waitFor(() =>
-    expect(fakeMermaid.pending.map(entry => entry.source).sort()).toEqual(
-      ['flowchart LR\n  A --> Done\n', 'flowchart LR\n  B --> Done\n'].sort()
-    )
-  )
+  // B still holds the Mermaid configuration until its native render settles.
+  expect(fakeMermaid.pending.map(entry => entry.source)).toEqual(['flowchart LR\n  B --> Done\n'])
 
   await act(async () => fakeMermaid.releaseRender('flowchart LR\n  B --> Done\n'))
   expect(shownDiagrams()).toEqual([])
   expect(screen.queryByRole('region', { name: 'Mermaid diagram' })).toBeNull()
+  await waitFor(() =>
+    expect(fakeMermaid.pending.map(entry => entry.source)).toEqual(['flowchart LR\n  A --> Done\n'])
+  )
   await act(async () => fakeMermaid.releaseRender('flowchart LR\n  A --> Done\n'))
   await waitFor(() => expect(shownDiagrams()).toEqual(['flowchart LR\n  A --> Done\n']))
   expect(screen.queryByRole('region', { name: 'Mermaid diagram' })).toBeNull()

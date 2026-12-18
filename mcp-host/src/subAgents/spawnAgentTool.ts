@@ -105,6 +105,8 @@ export function validateSpawnArgs(params: Record<string, unknown>): SpawnArgsRes
 
 export const SPAWN_AGENT_DESCRIPTION = [
   `Runs 1 to ${SPAWN_MAX_TASKS} helpers in parallel, each on its own task, and returns each helper's answer.`,
+  `Use it when a request has independent parts that each need several steps, such as researching a list of companies, products, repositories or sources: start one helper per part, all in one call, and give a helper several parts when there are more than ${SPAWN_MAX_TASKS}.`,
+  'Do the work yourself for a single lookup, a short answer, or steps that depend on each other.',
   'A helper starts with no memory of this chat, so put everything it needs in task and context.',
   'Helpers have no memory_write and cannot start helpers, start workflows, change schedules, or use the browser or desktop.',
   "Without helper cards, a helper in a manual or auto chat cannot make calls that need the person's approval.",
