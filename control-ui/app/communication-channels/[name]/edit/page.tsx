@@ -658,8 +658,11 @@ export default function EditCommunicationChannelPage() {
         const errorText = saveErrorText(specError)
         const errorSentence = asSentence(errorText)
         if (specOutcome === 'refused') {
-          // The server answered before it wrote the channel: no Retry
-          // sentence, since sending the same PUT again gets the same answer.
+          // The server answered before it wrote the channel, so this message
+          // carries no Retry sentence: a refusal such as the 400 for a missing
+          // required credential needs a change to the draft or the credentials
+          // first. A 409 `resource_changed` can pass on a resend; the draft
+          // stays dirty and Save stays enabled.
           setSaveError(
             credentialsSaved
               ? withCredentialFailures(
