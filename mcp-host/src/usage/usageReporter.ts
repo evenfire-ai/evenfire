@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { logger } from '../logger'
 import {
   governedRunBatchSize,
   governedRunDroppedTotal,
@@ -193,7 +194,13 @@ class BoundedRing<T> {
 type BufferedGovernedRunEvent = {
   order: number
   event: GovernedRunEvent
+  forbiddenAttempts?: number
 }
+
+/** A 403 is retried this many times, then dropped. The first answer is not final. */
+const GOVERNED_FORBIDDEN_ATTEMPT_LIMIT = 3
+/** One refresh per window, so a wedged pod does not rotate credentials on every flush. */
+export const GOVERNED_FORBIDDEN_REFRESH_BACKOFF_MS = 30_000
 
 type GovernedBufferAdmission = {
   accepted: boolean
@@ -464,6 +471,8 @@ export class GovernedRunReporter {
   private readonly refreshOnUnauthorized: (() => Promise<void>) | undefined
   private timer: ReturnType<typeof setTimeout> | null = null
   private flushInFlight: Promise<void> | null = null
+  private refreshInFlight: Promise<void> | null = null
+  private nextForbiddenRefreshAt = 0
   private stopped = false
 
   constructor(options: GovernedRunReporterOptions) {
@@ -534,10 +543,17 @@ export class GovernedRunReporter {
     try {
       let response = await this.post(entries.map(entry => entry.event))
       if (response.status === 401 && this.refreshOnUnauthorized) {
-        await this.refreshOnUnauthorized().catch(() => undefined)
+        await this.refreshCoalesced()
         response = await this.post(entries.map(entry => entry.event))
       }
+      const recovered = await this.recoverForbidden(entries, response)
+      if (recovered.retry) {
+        governedRunFlushesTotal.inc({ result: 'retryable' })
+        return recovered.retry
+      }
+      response = recovered.response
       if (response.ok) {
+        this.nextForbiddenRefreshAt = 0
         governedRunFlushesTotal.inc({ result: 'accepted' })
         return []
       }
@@ -548,6 +564,9 @@ export class GovernedRunReporter {
       if (entries.length === 1) {
         governedRunFlushesTotal.inc({ result: 'rejected' })
         this.recordDrop(entries[0]!.event, 'permanent_rejection')
+        // The drop tests match this string. Refresh failures use the service
+        // logger; this line stays on console.warn, which the process logger
+        // adapter formats when mcp-host starts.
         console.warn(
           `[GovernedRunReporter] dropping rejected event (status=${response.status}, sourceEventId=${entries[0]!.event.sourceEventId})`
         )
@@ -566,6 +585,52 @@ export class GovernedRunReporter {
 
   private isPermanentClientError(status: number): boolean {
     return status >= 400 && status < 500 && ![401, 408, 425, 429].includes(status)
+  }
+
+  /**
+   * 403 from this route is not a final rejection: an expired access token used
+   * to surface as 403. Retry a bounded number of times and refresh at most
+   * once per backoff window. A failed refresh is logged and swallowed so the
+   * events stay queued for the post that follows.
+   */
+  private async recoverForbidden(
+    entries: readonly BufferedGovernedRunEvent[],
+    response: Response
+  ): Promise<{ response: Response; retry: BufferedGovernedRunEvent[] | null }> {
+    if (response.status !== 403) return { response, retry: null }
+    const attempts = entries.reduce((max, entry) => Math.max(max, entry.forbiddenAttempts ?? 0), 0)
+    if (attempts >= GOVERNED_FORBIDDEN_ATTEMPT_LIMIT) return { response, retry: null }
+
+    if (Date.now() >= this.nextForbiddenRefreshAt) {
+      this.nextForbiddenRefreshAt = Date.now() + GOVERNED_FORBIDDEN_REFRESH_BACKOFF_MS
+      await this.refreshCoalesced()
+      response = await this.post(entries.map(entry => entry.event))
+      if (response.status !== 403) return { response, retry: null }
+    }
+
+    const nextAttempt = attempts + 1
+    if (nextAttempt >= GOVERNED_FORBIDDEN_ATTEMPT_LIMIT) return { response, retry: null }
+    return {
+      response,
+      retry: entries.map(entry => ({ ...entry, forbiddenAttempts: nextAttempt })),
+    }
+  }
+
+  private async refreshCoalesced(): Promise<void> {
+    if (!this.refreshOnUnauthorized) return
+    if (!this.refreshInFlight) {
+      const refresh = this.refreshOnUnauthorized
+      this.refreshInFlight = Promise.resolve()
+        .then(() => refresh())
+        .catch(err => {
+          const message = err instanceof Error ? err.message : String(err)
+          logger.warn({ err: message }, 'governed run refresh failed')
+        })
+        .finally(() => {
+          this.refreshInFlight = null
+        })
+    }
+    await this.refreshInFlight
   }
 
   private post(events: readonly GovernedRunEvent[]): Promise<Response> {
