@@ -662,7 +662,7 @@ model along with the message, as context only.
   mention reads the newest messages of the channel (`conversations.history`). A
   1:1 DM is never read: only the message itself reaches the agent. A read covers
   at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
-  `channel-reader` (default 1000, at most 10,000; any other value stops the
+  `channel-reader` (default 1000, at most 1000; any other value stops the
   service at startup). The mention itself is not counted. Of the messages kept,
   the newest are passed up to 256,000 characters in all; the older ones are
   replaced by a line that counts them. The read uses the `*:history` scopes the
