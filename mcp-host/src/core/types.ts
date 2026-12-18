@@ -11,6 +11,7 @@ import type { LlmProviderId } from '@clerum/llm-providers'
 import type { IncomingMessage as HostIncomingMessage } from '../server/types'
 import type { GfsImageSource } from '../visualInput/policy'
 import type { ApprovalMode } from './approval/approvalMode'
+import type { GateCause } from './approval/gateCause'
 import type { ShellCardDescriptor } from './approval/shellCard'
 import type { AttachmentReadLedgerSnapshot } from './attachments/attachmentReadBudget'
 import type { SystemPromptParts } from './reasoning/systemPrompt'
@@ -837,6 +838,12 @@ export interface PendingApproval {
    * persisted.
    */
   reask?: 'denied' | 'denials_active'
+  /**
+   * The gate cause this card was suspended with, set by `admitToolCall`. A
+   * queued helper card's re-check keeps `guardrail_ask` from it. Internal:
+   * in memory only, never a wire field or a database column.
+   */
+  gate_cause?: GateCause
   /**
    * Shell card projection. Absent after a restart; that card is answered as once.
    * Not a database column.

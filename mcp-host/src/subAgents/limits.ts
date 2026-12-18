@@ -13,6 +13,9 @@ export const HANDBACK_MAX_ENTRIES = 8
 export const HANDBACK_ARGUMENTS_MAX_CHARS = 2000
 
 export const HOST_CAP_TEXT = `spawn_agent has reached max running helpers for this host (${HOST_MAX_RUNNING_HELPERS}/${HOST_MAX_RUNNING_HELPERS}). Wait for one to finish.`
+/** A helper's call the person already refused, or whose card expired, earlier in the same spawn. */
+export const HELPER_SPAWN_DENIED_TEXT =
+  'The person already refused this call in this run. It was not run.'
 export const WITHHELD_RESULT_TEXT =
   "This call needs the person's approval. It was not run, and it is listed for the agent."
 
