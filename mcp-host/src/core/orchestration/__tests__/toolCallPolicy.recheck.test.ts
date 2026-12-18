@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { logger } from '../../../logger'
 import { type ApprovalMode, requestedApprovalMode } from '../../approval/approvalMode'
 import type { ApprovalModeInputs, GateCause } from '../../approval/gateCause'
+import { approvalLogId } from '../../approval/grantMemory'
 import type { ShellVerdict } from '../../approval/shellClassifier'
 import { pendingApprovalWireFields } from '../../conversation/pendingApprovalView'
 import type { Decision, ToolLaneGuardrail } from '../../guardrails'
@@ -153,6 +154,13 @@ function makeConfig(options: {
   }
 }
 
+/** The fields of each L4 "Allow-all tool execution" line. */
+function l4Lines(spy: { mock: { calls: unknown[][] } }): unknown[] {
+  return spy.mock.calls
+    .map(call => call[0] as { event?: string } | undefined)
+    .filter(fields => fields?.event === 'L4')
+}
+
 async function suspendedApproval(call: ToolCall, config: LoopConfig): Promise<PendingApproval> {
   const admission = await admitToolCall(call, config, 0)
   expect(admission.kind).toBe('suspend')
@@ -200,6 +208,56 @@ describe('recheckQueuedApproval', () => {
     expect(allow.decide).toHaveBeenCalledTimes(1)
     expect(classify).not.toHaveBeenCalled()
     expect(config.conversation.guardrail_doom_loop).toEqual(counter)
+  })
+
+  it('a re-check that runs the call in allow_all (X1) writes the L4 line admission writes', async () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    let stored: ApprovalMode = 'manual'
+    const { inputs } = rpcInputs({ stored: () => stored })
+    const config = makeConfig({
+      tools: [new StubTool(CONNECTOR)],
+      approvalMode: inputs,
+      beforeTool: ordinaryGate(),
+    })
+    const approval = await suspendedApproval(
+      { id: 'call-l4', name: CONNECTOR, arguments: { q: 'open' } },
+      config
+    )
+    // Positive control: the manual admission carded the call and wrote no L4.
+    expect(l4Lines(info)).toEqual([])
+
+    stored = 'allow_all'
+    expect(recheckQueuedApproval(config, approval)).toBe('run')
+
+    expect(l4Lines(info)).toEqual([
+      {
+        event: 'L4',
+        session: approvalLogId('recheck-session'),
+        tool: CONNECTOR,
+        cause: 'ordinary',
+        mode: 'allow_all',
+      },
+    ])
+  })
+
+  it('a re-check that runs the call on a grant (M1) writes no L4 line', async () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const { inputs } = rpcInputs({ stored: () => 'manual' })
+    const config = makeConfig({
+      tools: [new StubTool(CONNECTOR)],
+      approvalMode: inputs,
+      beforeTool: ordinaryGate(),
+    })
+    const approval = await suspendedApproval(
+      { id: 'call-grant', name: CONNECTOR, arguments: {} },
+      config
+    )
+
+    // The person granted the tool for this task while the card was queued.
+    config.conversation.task_approved_tools!.add(CONNECTOR)
+    expect(recheckQueuedApproval(config, approval)).toBe('run')
+
+    expect(l4Lines(info)).toEqual([])
   })
 
   it('a guardrail ask keeps its cause: under allow_all on rpc it re-checks to card (X2)', async () => {

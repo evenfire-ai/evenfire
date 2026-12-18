@@ -412,6 +412,26 @@ function readDecision(
   })
 }
 
+/** L4: a call that runs only because the chat is in allow_all (cell X1). */
+function logAllowAllRun(
+  config: LoopConfig,
+  call: ToolCall,
+  cause: GateCause | undefined,
+  decision: ModeDecision
+): void {
+  if (decision.kind !== 'run' || decision.cell !== 'X1') return
+  logger.info(
+    {
+      event: 'L4',
+      session: approvalLogId(config.conversation.id),
+      tool: call.name,
+      cause,
+      mode: 'allow_all',
+    },
+    'Allow-all tool execution'
+  )
+}
+
 function materialize(
   decision: ModeDecision,
   call: ToolCall,
@@ -424,18 +444,7 @@ function materialize(
   if (decision.kind === 'stop' || decision.kind === 'classify') return stopAdmission(call)
   if (decision.kind === 'deny') return deniedAdmission(decision.cell, call, guardrail)
   if (decision.kind === 'run') {
-    if (decision.cell === 'X1') {
-      logger.info(
-        {
-          event: 'L4',
-          session: approvalLogId(config.conversation.id),
-          tool: call.name,
-          cause,
-          mode: 'allow_all',
-        },
-        'Allow-all tool execution'
-      )
-    }
+    logAllowAllRun(config, call, cause, decision)
     return { kind: 'execute', call, toolIdentity, ...(cause !== undefined ? { cause } : {}) }
   }
   if (decision.cell === 'U1') {
@@ -549,7 +558,8 @@ async function applyApprovalMode(
  * It calls no classifier and no guardrail hook, and it leaves the guardrail's
  * repeated-call counter alone: that is what makes it a re-check rather than a
  * new admission. A decision that needs the classifier shows the card: the
- * call was carded, so it never had an approving verdict.
+ * call was carded, so it never had an approving verdict. A run in allow_all
+ * (X1) writes the same L4 line admission writes for it.
  */
 export function recheckQueuedApproval(
   config: LoopConfig,
@@ -570,7 +580,10 @@ export function recheckQueuedApproval(
     cause = gate === 'proceed' ? 'none' : gate.cause
   }
   const decision = readDecision(config, call, cause)
-  if (decision.kind === 'run') return 'run'
+  if (decision.kind === 'run') {
+    logAllowAllRun(config, call, cause, decision)
+    return 'run'
+  }
   if (decision.kind === 'deny') return 'deny'
   // `card` or `classify`. `stop` needs a CANCELLED verdict, and none is passed.
   return 'card'
