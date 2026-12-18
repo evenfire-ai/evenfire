@@ -1,7 +1,7 @@
 /**
  * The body channel-reader sends to POST /v1/runtime/messages for a Slack
- * message with a context read: the field set of `RpcClient.sendMessage`
- * (`channel-reader/src/rpcClient.ts:544-563`) plus `channelContext`.
+ * message with a context read: the field set of `RPCClient.sendMessage` in
+ * `channel-reader/src/rpcClient.ts`, plus `channelContext`.
  *
  * The `channelContext` value is a verbatim copy of RECORDED_CHANNEL_CONTEXT in
  * `channel-reader/src/__tests__/slackContextRead.producerBody.test.ts`, which
