@@ -1,4 +1,5 @@
 import type { MermaidConfig } from 'mermaid'
+import type { ThemeMode } from '@/uiTypes'
 
 /**
  * Mermaid configuration for diagrams rendered from untrusted GFS Markdown
@@ -7,7 +8,6 @@ import type { MermaidConfig } from 'mermaid'
  * `foreignObject` HTML (some diagram types, such as journey, always draw their
  * text in `foreignObject`; under `strict` that text is sanitized);
  * `suppressErrorRendering` stops Mermaid from adding its own error graphic.
- * The fixed `neutral` theme sits on a fixed light surface in both app themes.
  *
  * `secure` lists the keys a diagram's own `%%{init}%%` directive or front
  * matter may not override. It repeats Mermaid 12.3.0's defaults (`secure`,
@@ -41,6 +41,24 @@ export const GFS_MERMAID_CONFIG: MermaidConfig = {
     'look',
   ],
 }
+
+// Tune defaults with insufficient border contrast on the diagram surfaces.
+// Mermaid's per-diagram style and class definitions continue to take precedence.
+export const GFS_MERMAID_APPEARANCE_CONFIG = {
+  light: {
+    theme: 'neutral',
+    themeVariables: {
+      gradientStart: '#626870',
+      gradientStop: '#70757d',
+      actorBorder: '#70757d',
+      actorLineColor: '#70757d',
+    },
+  },
+  dark: {
+    theme: 'dark',
+    themeVariables: { gradientStop: '#9298a2' },
+  },
+} satisfies Record<ThemeMode, MermaidConfig>
 
 /** Prefix of the element id passed to `mermaid.render`; a counter keeps it unique. */
 export const GFS_MERMAID_RENDER_ID_PREFIX = 'gfs-mermaid-'

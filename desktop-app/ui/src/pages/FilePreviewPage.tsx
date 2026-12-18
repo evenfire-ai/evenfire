@@ -66,6 +66,7 @@ function isPerResourceAccessDenial(message: string): boolean {
  * the shared revoke, never to this local `denied` state.
  */
 export function FilePreviewPage({
+  appearance,
   gfsUri,
   fileName,
   fileKind,
@@ -432,6 +433,7 @@ export function FilePreviewPage({
               {fileKind === 'markdown' ? (
                 <GfsMarkdownPreviewBody
                   key={bodyKey}
+                  appearance={appearance}
                   byteLength={byteLength}
                   contentVersion={reloadVersion}
                   manualRefreshToken={manualRefreshToken}
