@@ -9,20 +9,22 @@ import { HelperCapacity, type HelperSlot } from '../capacity'
 import { HelperModelGate } from '../modelGate'
 
 describe('HelperCapacity', () => {
-  it('admits up to the cap and partial-admits the rest', () => {
+  it('admits slots up to the cap and partial-admits the rest', () => {
     const c = new HelperCapacity(8)
-    expect(c.admit(4)).toBe(4)
-    expect(c.admit(4)).toBe(4)
-    expect(c.admit(1)).toBe(0)
-    c.release()
-    expect(c.admit(3)).toBe(1)
+    const first = c.admitSlots(4)
+    expect(first).toHaveLength(4)
+    expect(c.admitSlots(4)).toHaveLength(4)
+    expect(c.admitSlots(1)).toHaveLength(0)
+    first[0]!.release()
+    expect(c.admitSlots(3)).toHaveLength(1)
     expect(c.running).toBe(8)
   })
 
   it('defaults to 8 and never goes below zero', () => {
     const c = new HelperCapacity()
-    expect(c.admit(20)).toBe(8)
-    for (let i = 0; i < 10; i++) c.release()
+    const slots = c.admitSlots(20)
+    expect(slots).toHaveLength(8)
+    for (let i = 0; i < 10; i++) for (const slot of slots) slot.release()
     expect(c.running).toBe(0)
   })
 })
@@ -63,14 +65,15 @@ describe('HelperCapacity slots', () => {
     expect(c.running).toBe(2)
   })
 
-  it('a slot freed by an old-style release goes to the oldest waiter', async () => {
+  it('a slot freed by another slot release goes to the oldest waiter', async () => {
     const c = new HelperCapacity(1)
     const [a] = c.admitSlots(1) as [HelperSlot]
     a.giveBack()
-    expect(c.admit(1)).toBe(1)
+    const [b] = c.admitSlots(1) as [HelperSlot]
+    expect(b).toBeDefined()
     const r = a.retake(never)
-    expect(c.admit(1)).toBe(0)
-    c.release()
+    expect(c.admitSlots(1)).toHaveLength(0)
+    b.release()
     await r
     expect(a.held).toBe(true)
     expect(c.running).toBe(1)

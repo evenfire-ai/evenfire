@@ -34,18 +34,9 @@ export class HelperCapacity {
 
   constructor(private readonly max: number = HOST_MAX_RUNNING_HELPERS) {}
 
-  /** Held slots and old-style admissions together. */
+  /** Slots held now. */
   get running(): number {
     return this.count
-  }
-
-  /** Admits up to `requested` helpers and returns how many were admitted. */
-  admit(requested: number): number {
-    return this.take(requested)
-  }
-
-  release(): void {
-    this.free()
   }
 
   /** Admits up to `requested` helpers as slots that can be given back. */

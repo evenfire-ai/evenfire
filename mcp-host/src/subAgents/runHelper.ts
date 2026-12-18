@@ -73,8 +73,9 @@ export function helperSurface(channelType: string | undefined): HelperSurface {
 }
 
 /**
- * What a helper uses to ask the person for its calls. The spawn tool builds
- * one per helper, and only when cards apply.
+ * What a helper uses to ask the person for its calls: one per helper, and
+ * only when cards apply. The spawn tool builds the spawn's part
+ * (`HelperSpawnCards`); the executor adds the parent's side.
  */
 export interface HelperCardPort {
   /** The spawn's one set of calls the person refused, or whose card expired. */

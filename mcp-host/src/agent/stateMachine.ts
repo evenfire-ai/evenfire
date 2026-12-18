@@ -2174,6 +2174,7 @@ export class AgentStateMachine extends EventEmitter {
       subAgentsProvider: () => this.subAgentsSnapshot(),
       helperCapacity: this.helperCapacity,
       helperModelGate: this.helperModelGate,
+      helperCards: this.helperApprovalBroker,
       guardrailsConfig: this.guardrailsConfig,
       coreEvents: this.coreEvents,
       cronScheduler: this.cronScheduler,

@@ -31,8 +31,11 @@ import { HelperCapacity } from '../../subAgents/capacity'
 import { type SubAgentsConfig } from '../../subAgents/config'
 import { createHelperConversation } from '../../subAgents/helperConversation'
 import { HelperModelGate } from '../../subAgents/modelGate'
+import { SpawnAgentTool } from '../../subAgents/spawnAgentTool'
 import { isHelperToolAllowed } from '../../subAgents/toolPolicy'
 import { ScopedWorkspaceProvider } from '../../workspace/scopedWorkspace'
+import type { HelperCardOutcome, HelperCardRequest } from '../helperApprovalBroker'
+import type { TaskExecutionBudget } from '../taskExecutionBudget'
 import {
   TaskExecutor,
   type TaskExecutorDeps,
@@ -142,6 +145,7 @@ interface Options {
   channelType?: IncomingMessage['channelType']
   /** Wires a prompt cache and a workspace, so the cache path builds the prompt. */
   promptCache?: boolean
+  helperCards?: TaskExecutorDeps['helperCards']
 }
 
 async function setup(options: Options = {}) {
@@ -174,6 +178,7 @@ async function setup(options: Options = {}) {
     helperCapacity: new HelperCapacity(),
     helperModelGate: new HelperModelGate(),
     ...(options.noProvider ? {} : { subAgentsProvider: () => options.subAgents ?? ON }),
+    ...(options.helperCards ? { helperCards: options.helperCards } : {}),
     onApprovalNeeded: vi.fn(),
     onComplete: vi.fn(),
     onFail: vi.fn(),
@@ -394,6 +399,164 @@ describe('helpers section of the system prompt', () => {
       const turn = await firstSystemPrompt({ source, promptCache })
       expect(turn).toContain(promptCache ? '## Runtime' : 'Current date and time:')
       expect(turn).not.toContain(HELPERS_TEXT)
+    }
+  )
+})
+
+describe('helper approval cards on the executor', () => {
+  const CARDS_ON: SubAgentsConfig = { ...ON, helperApprovalCards: true }
+
+  function jiraMcp(
+    callTool = vi.fn(async () => ({ content: [{ type: 'text', text: 'ok' }], isError: false }))
+  ) {
+    return {
+      getAllTools: () => [
+        {
+          name: 'jira__search',
+          serverName: 'jira',
+          description: 'fixture',
+          inputSchema: { type: 'object', properties: {} },
+        },
+      ],
+      callTool,
+      bootstrapUserCatalog: vi.fn(async () => ({
+        candidates: 0,
+        probed: 0,
+        admitted: 0,
+        pending: 0,
+        skipped: {},
+        waitedMs: 0,
+        timedOut: false,
+      })),
+    } as unknown as McpManager
+  }
+
+  /** The helper makes the same jira call twice, one result after the other, then answers. */
+  const repeatJira: Respond = messages => {
+    if (isHelperRequest(messages)) {
+      const results = messages.filter(m => m.role === 'tool').length
+      if (results < 2) {
+        return {
+          content: null,
+          tool_calls: [
+            { id: `jira-${results + 1}`, name: 'jira__search', arguments: { query: 'open' } },
+          ],
+        }
+      }
+      return { content: 'helper done', tool_calls: null }
+    }
+    return spawnThenAnswer(messages)
+  }
+
+  /** A broker stand-in that settles each card at once, as the person or the timer would. */
+  function settlesAs(outcome: HelperCardOutcome) {
+    return vi.fn(async (req: HelperCardRequest): Promise<HelperCardOutcome> => {
+      req.onVisible()
+      await req.onSettled(outcome)
+      return outcome
+    })
+  }
+
+  async function spawnResult(execute: { mock: { results: Array<{ value: unknown }> } }) {
+    const out = (await execute.mock.results[0]!.value) as { content: string }
+    return (
+      JSON.parse(out.content) as {
+        results: Array<{ status: string; needs_approval: unknown[]; denied: unknown[] }>
+      }
+    ).results[0]!
+  }
+
+  it('after a card expires, a repeat of the call refused on arrival adds a denied entry with reason approval_timeout', async () => {
+    const request = settlesAs({ kind: 'expired' })
+    const callTool = vi.fn(async () => ({
+      content: [{ type: 'text', text: 'ok' }],
+      isError: false,
+    }))
+    const { parent, executor } = await setup({
+      channelType: 'rpc',
+      mode: 'manual',
+      subAgents: CARDS_ON,
+      mcp: jiraMcp(callTool),
+      respond: repeatJira,
+      helperCards: { request },
+    })
+    const budget = (executor as unknown as { executionBudget: TaskExecutionBudget }).executionBudget
+    const pauseClock = vi.spyOn(budget, 'pauseClock')
+    const resumeClock = vi.spyOn(budget, 'resumeClock')
+    const execute = vi.spyOn(SpawnAgentTool.prototype, 'execute')
+    await runToolUseLoop(parent, [{ role: 'user', content: 'look into it' }])
+
+    const entry = await spawnResult(execute)
+    expect(entry.denied).toEqual([
+      // The expiry.
+      { tool: 'jira__search', reason: 'approval_timeout' },
+      // The repeat, refused before the approval chain saw it.
+      { tool: 'jira__search', reason: 'approval_timeout' },
+    ])
+    expect(entry.needs_approval).toEqual([])
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request.mock.calls[0]![0]).toMatchObject({
+      parentTaskId: executor.sourceTask.id,
+      approval: expect.objectContaining({ tool_name: 'jira__search' }),
+    })
+    expect(callTool).not.toHaveBeenCalled()
+    // The only helper waited on its card: the parent's clock paused, then ran again.
+    expect(pauseClock).toHaveBeenCalledTimes(1)
+    expect(resumeClock).toHaveBeenCalledTimes(1)
+    expect(parent.toolRegistry.get(SPAWN)!.executionTimeoutMs!()).toBe(1_800_000)
+  })
+
+  it('a deny on a helper card is recorded on the parent conversation under the deciding user, and the denial list is saved', async () => {
+    const request = settlesAs({ kind: 'deny', userId: 'parent-user' })
+    const { parent, deps, conversation } = await setup({
+      channelType: 'rpc',
+      mode: 'manual',
+      subAgents: CARDS_ON,
+      mcp: jiraMcp(),
+      respond: repeatJira,
+      helperCards: { request },
+    })
+    const persistDenials = vi.spyOn(deps.conversationManager, 'persistDenials')
+    const execute = vi.spyOn(SpawnAgentTool.prototype, 'execute')
+    await runToolUseLoop(parent, [{ role: 'user', content: 'look into it' }])
+
+    expect(conversation.denials?.get('jira__search')).toBe('parent-user')
+    expect(persistDenials).toHaveBeenCalledWith(conversation)
+    expect((await spawnResult(execute)).denied).toEqual([
+      { tool: 'jira__search', reason: 'denied' },
+      { tool: 'jira__search', reason: 'denied' },
+    ])
+  })
+
+  it.each([
+    // Not an rpc turn: the gate does not ask there, so the call runs as in stage 1.
+    ['a non-Desktop turn', 'telegram', CARDS_ON, true, false],
+    ['the flag off', 'rpc', ON, true, true],
+    ['no broker wired', 'rpc', CARDS_ON, false, true],
+  ] as const)(
+    'with %s the spawn keeps the stage 1 behaviour',
+    async (_name, channelType, subAgents, wired, gateAsks) => {
+      const request = settlesAs({ kind: 'expired' })
+      const { parent } = await setup({
+        channelType,
+        mode: 'manual',
+        subAgents,
+        mcp: jiraMcp(),
+        respond: repeatJira,
+        ...(wired ? { helperCards: { request } } : {}),
+      })
+      const execute = vi.spyOn(SpawnAgentTool.prototype, 'execute')
+      await runToolUseLoop(parent, [{ role: 'user', content: 'look into it' }])
+
+      expect(request).not.toHaveBeenCalled()
+      const entry = await spawnResult(execute)
+      expect(entry.needs_approval).toEqual(
+        gateAsks
+          ? [{ tool: 'jira__search', arguments: { query: 'open' }, reason: 'approval_required' }]
+          : []
+      )
+      expect(entry.denied).toEqual([])
+      expect(parent.toolRegistry.get(SPAWN)!.executionTimeoutMs!()).toBe(330_000)
     }
   )
 })

@@ -45,6 +45,7 @@ import {
 import { compactConversation } from '../core/conversation/compaction'
 import { ConversationManager } from '../core/conversation/conversation'
 import type { SessionTokenUsage } from '../core/conversation/conversationStore'
+import { recordDenial } from '../core/conversation/denialPolicy'
 import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
 import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { deriveAutoTitle } from '../core/conversation/sessionTitle'
@@ -199,9 +200,10 @@ import {
 import { sessionChannelIdFor } from '../session/types'
 import type { HelperCapacity } from '../subAgents/capacity'
 import type { SubAgentsConfig } from '../subAgents/config'
+import { deniedEntry } from '../subAgents/helperOutcome'
 import type { HelperModelGate } from '../subAgents/modelGate'
-import { helperSurface, runHelper } from '../subAgents/runHelper'
-import { SpawnAgentTool } from '../subAgents/spawnAgentTool'
+import { type HelperCardPort, helperSurface, runHelper } from '../subAgents/runHelper'
+import { type HelperSpawnCards, SpawnAgentTool } from '../subAgents/spawnAgentTool'
 import { HelperFileWriteGuard, HelperGeneratorNaming } from '../subAgents/toolPolicy'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
@@ -227,6 +229,7 @@ import {
   gfsWorkspaceExecutionEnabled,
 } from './gfsExecutionCapability'
 import { hasLargeAvailableGfsReferences, prepareGfsFiles } from './gfsFilePreparation'
+import type { HelperCardOutcome, HelperCardRequest } from './helperApprovalBroker'
 import { buildHelperLoop } from './helperLoopBuilder'
 import type {
   HelperLoopContext,
@@ -390,6 +393,11 @@ export interface TaskExecutorDeps {
   helperCapacity?: HelperCapacity
   /** Host-wide helper model-call gate, shared by every executor of this process. */
   helperModelGate?: HelperModelGate
+  /**
+   * The state machine's helper-approval broker. Without it a spawn keeps the
+   * stage 1 behaviour, whatever `helperApprovalCards` says.
+   */
+  helperCards?: { request(req: HelperCardRequest): Promise<HelperCardOutcome> }
   guardrailsConfig?: GuardrailsConfig
   coreEvents: SimpleEventEmitter
   cronScheduler: CronScheduler | null
@@ -968,6 +976,26 @@ export class TaskExecutor {
   }
 
   /**
+   * The executor's spillover resolver for one approved call.
+   * FsSpilloverResolver attaches `ctx` to any ApprovalExpiredError it throws.
+   * Other resolver implementations (e.g. test mocks) are expected to throw
+   * their own ApprovalExpiredError directly.
+   */
+  private spilloverResolverFor(ctx: {
+    taskId: string
+    requestId: string
+    toolName: string
+  }): (m: Pick<ToolResult, 'content' | 'spillover_ref'>) => Promise<string> {
+    return async m => {
+      const resolver = this.spilloverResolver
+      if (resolver instanceof FsSpilloverResolver) {
+        return resolver.withContext(ctx, () => resolver.resolve(m))
+      }
+      return resolver.resolve(m)
+    }
+  }
+
+  /**
    * Resume execution after approval was granted.
    */
   async resumeAfterApproval(
@@ -1097,18 +1125,7 @@ export class TaskExecutor {
         requestId: approval.request_id,
         toolName: approval.tool_name,
       }
-      const resolveOnce = async (
-        m: Pick<ToolResult, 'content' | 'spillover_ref'>
-      ): Promise<string> => {
-        // FsSpilloverResolver attaches `resolveCtx` to any ApprovalExpiredError
-        // it throws. Other resolver implementations (e.g. test mocks) are
-        // expected to throw their own ApprovalExpiredError directly.
-        const resolver = this.spilloverResolver
-        if (resolver instanceof FsSpilloverResolver) {
-          return resolver.withContext(resolveCtx, () => resolver.resolve(m))
-        }
-        return resolver.resolve(m)
-      }
+      const resolveOnce = this.spilloverResolverFor(resolveCtx)
       // The batch results the frozen messages do not hold yet, resolved.
       let batchResults: ToolResult[]
       try {
@@ -3230,7 +3247,8 @@ export class TaskExecutor {
   /**
    * The helper spawn tool, on interactive channel turns with the Host switch
    * on. The tool reads the switch again on every call, so a Host edit that
-   * turns it off stops new spawns without a new registry.
+   * turns it off stops new spawns without a new registry. Each spawn reads
+   * once whether approval cards apply, and keeps that answer to its end.
    */
   private registerSpawnAgentTool(registry: ToolRegistry): void {
     const subAgents = this.deps.subAgentsProvider
@@ -3253,7 +3271,13 @@ export class TaskExecutor {
         capacity,
         safety,
         parentIterationsLeft: () => this.executionBudget.remainingIterations,
-        startHelper: async (task, helperKey, signals) => {
+        cardsApply: () => this.helperCardsApply(subAgents()),
+        // Only the clock: the image-read budget stays open while helpers wait.
+        parentClock: {
+          pause: () => this.executionBudget.pauseClock(),
+          resume: () => this.executionBudget.resumeClock(this.abortController),
+        },
+        startHelper: async (task, helperKey, signals, cards) => {
           const context = this.helperLoopContext()
           const loop = await buildHelperLoop(context, {
             helperKey,
@@ -3261,6 +3285,16 @@ export class TaskExecutor {
             task: task.task,
             context: task.context,
             signal: signals.signal,
+            ...(cards
+              ? {
+                  spawnDenials: cards.spawnDenials,
+                  // A call refused on arrival is listed with the reason the
+                  // spawn's set holds for it.
+                  onSpawnDenied: (tool: string, params: Record<string, unknown>, reason) => {
+                    cards.denied.push(deniedEntry(tool, params, reason))
+                  },
+                }
+              : {}),
           })
           return runHelper(
             {
@@ -3274,12 +3308,63 @@ export class TaskExecutor {
                 mode: () => this.helperMetricsMode(),
                 surface: helperSurface(this.task.sourceMessage?.channelType),
               },
+              ...(cards ? { cards: this.helperCardPort(cards, context.parentConversation) } : {}),
             },
             loop
           )
         },
       })
     )
+  }
+
+  /**
+   * Approval cards apply to a spawn: the Host's `helperApprovalCards` is on
+   * and this is a Desktop (`rpc`) turn. Cards also need the broker; without
+   * it the spawn keeps the stage 1 behaviour.
+   */
+  private helperCardsApply(config: SubAgentsConfig): boolean {
+    if (config.helperApprovalCards !== true) return false
+    if (this.task.sourceMessage?.channelType !== 'rpc') return false
+    if (this.deps.helperCards) return true
+    logger.warn(
+      { taskId: this.taskId },
+      'Helper approval cards are on but the broker is not wired; the spawn keeps the stage 1 behaviour'
+    )
+    return false
+  }
+
+  /**
+   * One helper's card port: the spawn's part, plus the parent's side. A card
+   * goes to the broker under this task. A deny is recorded on the parent
+   * conversation and its denial list is saved while the turn still runs. An
+   * approved call's spillover refs resolve as on the parent's resume.
+   */
+  private helperCardPort(
+    cards: HelperSpawnCards,
+    parentConversation: Conversation
+  ): HelperCardPort {
+    const broker = this.deps.helperCards
+    if (!broker) throw new Error('helperCardPort() needs the helper-approval broker')
+    // A helper has one card at a time, so the call it runs is the one it last
+    // asked about. The request is copied; its approval object is passed on
+    // as the loop produced it, because its display override is not an
+    // enumerable property.
+    let asked: PendingApproval | undefined
+    return {
+      ...cards,
+      request: req => {
+        asked = req.approval
+        return broker.request({ ...req, parentTaskId: this.taskId })
+      },
+      recordDenial: (toolName, userId) => recordDenial(parentConversation, toolName, userId),
+      persistDenials: () => this.deps.conversationManager.persistDenials(parentConversation),
+      resolveSpillover: m =>
+        this.spilloverResolverFor({
+          taskId: this.taskId,
+          requestId: asked?.request_id ?? '',
+          toolName: asked?.tool_name ?? '',
+        })(m),
+    }
   }
 
   /** The parent's effective approval mode now, as the tool policy computes it. */
