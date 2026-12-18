@@ -583,6 +583,7 @@ describe('ChannelReader Slack handoff', () => {
         communicationChannelNamespace: 'channels',
         communicationChannelName: 'slack-main',
       },
+      mentionedTargetBot: false,
       ...overrides,
     }
   }
@@ -597,13 +598,30 @@ describe('ChannelReader Slack handoff', () => {
     async ({ providerChannelId, providerChannelType, expected }) => {
       const rpc = rpcClient()
       // Deny at the authorization gate so the identity is captured without
-      // needing a Slack adapter for the reply.
+      // running the message.
       rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: false }))
+      // A deliverable Slack adapter on the channel the handoff names: without
+      // one the hand-off is refused with 503 before the enqueue (X205).
+      const adapter: ChannelAdapter = {
+        channelType: 'slack',
+        connect: vi.fn(async () => undefined),
+        disconnect: vi.fn(async () => undefined),
+        canDeliver: () => true,
+        fetchMessages: vi.fn(async () => []),
+        sendMessage: vi.fn(async () => 'status-message'),
+        editMessage: vi.fn(async () => undefined),
+      }
+      const channel = adapterTestChannel('slack', 'slack-main', {
+        namespace: 'channels',
+        hostRef: 'chatllm',
+      })
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        adapters: new Map(),
+        adapters: new Map([[channelAdapterKey('slack', channel), adapter]]),
+        channels: [channel],
       })
+      await reader.initializeAdapters(channelCredentials([channel]))
 
       const response = await reader.handleSlackHandoff(
         slackHandoff({
@@ -614,6 +632,8 @@ describe('ChannelReader Slack handoff', () => {
       )
 
       expect(response).toEqual({ ok: true })
+      // The answer is given at enqueue; the job runs on the queue.
+      await reader.flushConversationQueues()
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
       const identity = vi.mocked(rpc.authorizeProviderMessage).mock.calls[0]![0]
       expect(identity).toMatchObject({ medium: 'slack', providerChannelId })

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { handoffSlackMessageToChannelReader } from '../src/channelReaderClient.js'
 import type { ReaderConfig } from '../src/config.js'
-import { normalizeProviderMessage } from '../src/decisionHandler.js'
+import { normalizeSlackEventMessage } from '../src/decisionHandler.js'
 
 const cfg: ReaderConfig = {
   port: 0,
@@ -27,7 +27,6 @@ const slackTarget = {
   communicationChannelRef: 'channels/slack-main',
   providerWorkspaceId: 'T123',
   replyInThreads: false,
-  replyOnlyWhenMentioned: false,
 }
 
 function slackEvent(event: Record<string, unknown>) {
@@ -42,9 +41,11 @@ function slackEvent(event: Record<string, unknown>) {
 async function handoffBodyFor(payload: unknown): Promise<Record<string, unknown>> {
   const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) })
   vi.stubGlobal('fetch', fetchMock)
-  const command = normalizeProviderMessage('slack', payload)
+  const command = normalizeSlackEventMessage(payload, { botUserId: 'UAPP' })
   expect(command).not.toBeNull()
-  await expect(handoffSlackMessageToChannelReader(cfg, slackTarget, command!)).resolves.toEqual({
+  await expect(
+    handoffSlackMessageToChannelReader(cfg, slackTarget, command!, false, 5000)
+  ).resolves.toEqual({
     ok: true,
   })
   expect(fetchMock).toHaveBeenCalledTimes(1)
