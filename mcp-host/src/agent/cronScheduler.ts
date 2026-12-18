@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events'
 import { v4 as uuidv4 } from 'uuid'
+import { logger } from '../logger'
 import { MessageQueue, Task } from '../queue'
 import { statelessCronSchedulesAllowed, statelessLifecycleEnabled } from '../statelessCronPolicy'
 import { parseNextRun } from './cronExpression'
@@ -30,7 +31,7 @@ export class CronScheduler extends EventEmitter {
   start(): void {
     if (this.isRunning) return
 
-    console.log('[Cron] Starting scheduler')
+    logger.info({ component: 'Cron' }, 'Starting scheduler')
     this.isRunning = true
 
     for (const job of this.jobs.values()) {
@@ -44,7 +45,7 @@ export class CronScheduler extends EventEmitter {
   }
 
   stop(): void {
-    console.log('[Cron] Stopping scheduler')
+    logger.info({ component: 'Cron' }, 'Stopping scheduler')
     this.isRunning = false
 
     for (const timer of this.timers.values()) {
@@ -78,7 +79,7 @@ export class CronScheduler extends EventEmitter {
     // Validate schedule
     const nextRun = parseNextRun(schedule)
     if (!nextRun) {
-      console.error(`[Cron] Invalid schedule: ${schedule}`)
+      logger.error({ component: 'Cron', schedule }, 'Invalid schedule')
       return null
     }
 
@@ -95,14 +96,14 @@ export class CronScheduler extends EventEmitter {
     }
 
     this.jobs.set(job.id, job)
-    console.log(`[Cron] Created job: ${name} (${job.id}) - Schedule: ${schedule}`)
-    console.log(`[Cron]   Next run: ${nextRun.toISOString()}`)
+    logger.info({ component: 'Cron', jobId: job.id, schedule }, 'Created job')
+    logger.info({ component: 'Cron', jobId: job.id }, 'Next run scheduled')
 
     if (this.isRunning) {
       if (job.enabled) {
         this.scheduleJob(job)
       } else {
-        console.log(`[Cron] Policy kept job disabled: ${name} (${job.id})`)
+        logger.info({ component: 'Cron', jobId: job.id }, 'Policy kept job disabled')
       }
     }
 
@@ -132,7 +133,7 @@ export class CronScheduler extends EventEmitter {
       this.scheduleJob(job)
     }
 
-    console.log(`[Cron] Enabled job: ${job.name} (${jobId})`)
+    logger.info({ component: 'Cron', jobId }, 'Enabled job')
     return true
   }
 
@@ -148,7 +149,7 @@ export class CronScheduler extends EventEmitter {
       this.timers.delete(jobId)
     }
 
-    console.log(`[Cron] Disabled job: ${job.name} (${jobId})`)
+    logger.info({ component: 'Cron', jobId }, 'Disabled job')
     return true
   }
 
@@ -163,7 +164,7 @@ export class CronScheduler extends EventEmitter {
     }
 
     this.jobs.delete(jobId)
-    console.log(`[Cron] Deleted job: ${job.name} (${jobId})`)
+    logger.info({ component: 'Cron', jobId }, 'Deleted job')
 
     this.emit('cron:deleted', job)
     return true
@@ -176,48 +177,14 @@ export class CronScheduler extends EventEmitter {
       clearTimeout(timer)
       this.timers.delete(job.id)
     }
-    console.log(`[Cron] Stateless policy disabled schedule: ${job.name} (${job.id})`)
-  }
-
-  updateJob(
-    jobId: string,
-    updates: Partial<Pick<CronJob, 'name' | 'schedule' | 'task'>>
-  ): CronJob | null {
-    const job = this.jobs.get(jobId)
-    if (!job) return null
-
-    if (updates.name) job.name = updates.name
-    if (updates.task) job.task = updates.task
-
-    if (updates.schedule) {
-      const nextRun = parseNextRun(updates.schedule)
-      if (!nextRun) {
-        console.error(`[Cron] Invalid schedule: ${updates.schedule}`)
-        return null
-      }
-      job.schedule = updates.schedule
-      job.nextRun = nextRun
-    }
-
-    // Reschedule if running and enabled
-    if (this.isRunning && job.enabled) {
-      const timer = this.timers.get(jobId)
-      if (timer) {
-        clearTimeout(timer)
-        this.timers.delete(jobId)
-      }
-      this.scheduleJob(job)
-    }
-
-    console.log(`[Cron] Updated job: ${job.name} (${jobId})`)
-    return job
+    logger.info({ component: 'Cron', jobId: job.id }, 'Stateless policy disabled schedule')
   }
 
   triggerJob(jobId: string): Task | null {
     const job = this.jobs.get(jobId)
     if (!job) return null
 
-    console.log(`[Cron] Manually triggering job: ${job.name} (${jobId})`)
+    logger.info({ component: 'Cron', jobId }, 'Manually triggering job')
     return this.executeJob(job)
   }
 
@@ -228,14 +195,18 @@ export class CronScheduler extends EventEmitter {
     const runAt = job.nextRun.getTime()
     const delay = Math.max(0, runAt - now)
 
-    console.log(`[Cron] Scheduling job: ${job.name} in ${Math.round(delay / 1000)}s`)
+    logger.info(
+      { component: 'Cron', jobId: job.id, delaySeconds: Math.round(delay / 1000) },
+      'Scheduling job'
+    )
 
     // Guard against setTimeout overflow: delays > 2^31-1 ms cause Node.js
     // to silently set the timeout to 1ms, creating a runaway infinite loop.
     // Use a relay timer that wakes up at the safe max and re-checks.
     if (delay > MAX_SAFE_TIMEOUT) {
-      console.log(
-        `[Cron] Delay exceeds setTimeout max (${Math.round(delay / 86_400_000)}d), using relay timer for ${job.name}`
+      logger.info(
+        { component: 'Cron', jobId: job.id, delayDays: Math.round(delay / 86_400_000) },
+        'Delay exceeds setTimeout max; using relay timer'
       )
       const timer = setTimeout(() => {
         if (job.enabled && job.nextRun) {
@@ -262,7 +233,7 @@ export class CronScheduler extends EventEmitter {
   }
 
   private executeJob(job: CronJob): Task {
-    console.log(`[Cron] Executing job: ${job.name} (${job.id})`)
+    logger.info({ component: 'Cron', jobId: job.id }, 'Executing job')
     job.lastRun = new Date()
 
     const task = this.queue.createTaskFromCron(job.id, job.task, job.origin, 'normal')
@@ -308,10 +279,10 @@ export class CronScheduler extends EventEmitter {
         imported++
       }
 
-      console.log(`[Cron] Imported ${imported} job(s)`)
+      logger.info({ component: 'Cron', imported }, 'Imported jobs')
       return imported
     } catch (error) {
-      console.error('[Cron] Failed to import jobs:', error)
+      logger.error({ component: 'Cron', err: error }, 'Failed to import jobs')
       return 0
     }
   }

@@ -515,6 +515,39 @@ describe('TelegramVerificationPanel Teams link session', () => {
       { medium: 'teams', targetId: 'teams-target-1' },
     ])
   })
+
+  it('presents automatic recognition before the verification code fallback', async () => {
+    const panel = (connectRequestCount: number) => (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={[]}
+          disabled={false}
+          medium="teams"
+          onAccountsRefresh={vi.fn()}
+          onRemoveAccount={() => undefined}
+          targets={[teamsTarget]}
+          connectRequestCount={connectRequestCount}
+        />
+      </ToastProvider>
+    )
+    const { rerender } = render(panel(0))
+    rerender(panel(1))
+
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Microsoft Teams channel' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(mocks.createLinkSession).toHaveBeenCalledTimes(1))
+
+    expect(
+      await within(dialog).findByText(
+        'If your Teams account email matches your Profile email, the bot recognizes you automatically on your first message. Otherwise, post this verification code to link your account.'
+      )
+    ).toBeInTheDocument()
+    expect(
+      within(dialog).getByText(
+        'If your Teams account was not recognized automatically, send this one-time code in any post in that Teams channel and mention the bot. You will not need to verify each post or thread.'
+      )
+    ).toBeInTheDocument()
+  })
 })
 
 describe('TelegramVerificationPanel empty state', () => {

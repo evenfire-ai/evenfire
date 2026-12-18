@@ -153,7 +153,7 @@ export function TelegramVerificationPanel({
   const verifyTitle = `Verify your ${providerLabel} channel`
   const verifyDescription =
     medium === 'teams'
-      ? 'Prove you control the Microsoft Teams bot by posting a verification code. It only takes a minute.'
+      ? 'If your Teams account email matches your Profile email, the bot recognizes you automatically on your first message. Otherwise, post this verification code to link your account.'
       : medium === 'slack'
         ? 'Verify your Slack by sending a verification code. It only takes a minute.'
         : `Verify your ${providerLabel} by sending a verification code. It only takes a minute.`
@@ -512,9 +512,9 @@ export function TelegramVerificationPanel({
                 <p className="cu-connect-flow__description">{verifyDescription}</p>
                 {medium === 'teams' ? (
                   <p className="cu-connect-flow__description">
-                    Verify once in any post to connect the entire Teams channel. The bot will
-                    recognize you in every current and future post and thread in that channel.
-                    Personal chats are connected separately.
+                    This code links your account once. After that, the bot will recognize you in
+                    every current and future post and thread in that Teams channel. Personal chats
+                    are connected separately.
                   </p>
                 ) : null}
                 {activeTarget ? (
@@ -629,7 +629,7 @@ export function TelegramVerificationPanel({
                       <p className="cu-connect-flow__step-title">Send the verification code</p>
                       <p className="cu-connect-flow__step-text">
                         {medium === 'teams'
-                          ? 'Send this one-time code in any post in that Teams channel and mention the bot. You will not need to verify each post or thread.'
+                          ? 'If your Teams account was not recognized automatically, send this one-time code in any post in that Teams channel and mention the bot. You will not need to verify each post or thread.'
                           : medium !== 'telegram'
                             ? `Send this one-time code in that ${providerLabel} conversation. If you are using a channel, mention the app before the code.`
                             : `Send this verification code in ${providerLabel}.`}

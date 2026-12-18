@@ -10,6 +10,7 @@ import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
 import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from '../src/migrations/deliveryClaimedMedium.js'
 import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from '../src/migrations/externalChannelRememberedSenders.js'
 import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrationRunner.js'
+import { WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION } from '../src/migrations/workflowApprovalMediumDirectoryUserId.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -71,6 +72,14 @@ const migration0165 = () => {
   return migration
 }
 
+const migration0170 = () => {
+  const migration = CONTROL_API_MIGRATIONS.find(
+    candidate => candidate.version === WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION
+  )
+  if (!migration) throw new Error('0170 is not registered')
+  return migration
+}
+
 describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL)', () => {
   let adminPool: Pool
   const pools: Pool[] = []
@@ -114,9 +123,15 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
 
   // The schema 0162 leaves, plus the link-code indexes of 0166 and 0169, which
   // need none of the skipped versions. 0165 alters a table 0163 creates, so it
-  // is skipped too.
+  // is skipped too. 0170 runs after 0163 and rebuilds the indexes 0163 creates,
+  // so it is skipped too.
   async function databaseAt0162(prefix: string): Promise<Pool> {
-    const pool = await databaseWithout(prefix, [migration0163(), migration0164(), migration0165()])
+    const pool = await databaseWithout(prefix, [
+      migration0163(),
+      migration0164(),
+      migration0165(),
+      migration0170(),
+    ])
     const state = await schemaState(pool)
     expect(state).toEqual({
       identities: false,
@@ -806,12 +821,15 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
     // Every other row keeps its state; every row is not projected.
     for (const [id, row] of after) {
       expect(row.projected).toBe(false)
-      if (id === nullRef || id === nullWorkspace) continue
+      if (id === nullRef || id === nullWorkspace || id === teamsNullRef || id === teamsWithRef)
+        continue
       expect(row.disabled_at).toEqual(before.get(id)!.disabled_at)
     }
-    // Teams rows untouched.
-    expect(after.get(teamsNullRef)!.disabled_at).toBeNull()
-    expect(after.get(teamsWithRef)!.disabled_at).toBeNull()
+    // 0170 runs after 0163 on this upgraded database and disables the active
+    // Teams rows that hold no directory object id; an already disabled row
+    // keeps its state.
+    expect(after.get(teamsNullRef)!.disabled_at).not.toBeNull()
+    expect(after.get(teamsWithRef)!.disabled_at).not.toBeNull()
     expect(after.get(teamsDisabled)!.disabled_at).toEqual(new Date('2026-03-01T00:00:00Z'))
     expect(after.get(k1First)!.disabled_at).toBeNull()
     expect(after.get(k1Second)!.disabled_at).toBeNull()
@@ -889,7 +907,8 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
       code: '23505',
       constraint: 'idx_wama_active_provider_channel_identity',
     })
-    // Teams keeps the per-conversation key: another ref still conflicts.
+    // 0170 moves Teams to the per-channel key: another ref in the same
+    // conversation is accepted, and a row repeating the first ref conflicts.
     await insertAccount(pool, {
       userId: user,
       medium: 'teams',
@@ -898,6 +917,14 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
       channel: 'conv-index-check',
       ref: 'ns/teams-a',
     })
+    await insertAccount(pool, {
+      userId: user,
+      medium: 'teams',
+      providerUserId: 'aad-index-check',
+      workspace: 'tenant-index-check',
+      channel: 'conv-index-check',
+      ref: 'ns/teams-b',
+    })
     await expect(
       insertAccount(pool, {
         userId: user,
@@ -905,9 +932,12 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
         providerUserId: 'aad-index-check',
         workspace: 'tenant-index-check',
         channel: 'conv-index-check',
-        ref: 'ns/teams-b',
+        ref: 'ns/teams-a',
       })
-    ).rejects.toMatchObject({ code: '23505', constraint: 'idx_wama_active_provider_identity' })
+    ).rejects.toMatchObject({
+      code: '23505',
+      constraint: 'idx_wama_active_provider_channel_identity',
+    })
 
     // One active identity per provider key; disabled ones do not count.
     const insertIdentity = (userId: string, disabled: boolean) =>

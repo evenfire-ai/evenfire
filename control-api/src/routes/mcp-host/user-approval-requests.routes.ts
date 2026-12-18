@@ -13,6 +13,7 @@ import {
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
+import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
 import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
@@ -255,6 +256,8 @@ type ProviderIdentityParts = {
   medium: string
   providerUserId: string
   providerWorkspaceId: string | null
+  providerDirectoryUserId: string | null
+  serviceUrl: string | null
   providerChannelId: string | null
   providerChannelType: string | null
   providerEventId: string | null
@@ -343,6 +346,21 @@ function parseProviderIdentityFromBody(
   const providerTarget = parseProviderTarget(identity.providerTarget)
   const providerEventId =
     typeof identity.providerEventId === 'string' ? identity.providerEventId : null
+  const rawProviderDirectoryUserId = identity.providerDirectoryUserId
+  let providerDirectoryUserId: string | null = null
+  if (rawProviderDirectoryUserId !== undefined && rawProviderDirectoryUserId !== null) {
+    if (
+      typeof rawProviderDirectoryUserId !== 'string' ||
+      !UUID_RE.test(rawProviderDirectoryUserId.trim())
+    ) {
+      return { ok: false, status: 400, error: 'invalid_provider_directory_user_id' }
+    }
+    providerDirectoryUserId = rawProviderDirectoryUserId.trim()
+  }
+  const serviceUrl =
+    typeof identity.serviceUrl === 'string' && identity.serviceUrl.trim()
+      ? identity.serviceUrl.trim()
+      : null
 
   if (!providerUserId.trim() || (options.requireEventId && !providerEventId?.trim())) {
     return {
@@ -382,6 +400,8 @@ function parseProviderIdentityFromBody(
       medium,
       providerUserId,
       providerWorkspaceId,
+      providerDirectoryUserId,
+      serviceUrl,
       providerChannelId,
       providerChannelType,
       providerEventId,
@@ -445,7 +465,7 @@ function canAccessApprovalBinding(
   )
 }
 
-/** How long the Slack delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
+/** How long the Slack and Teams delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
 const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
 /** Link-session code confirm attempts one sender may make in one channel through one caller per limiter window. */
@@ -506,7 +526,7 @@ export function createUserApprovalRequestsRoutes(
       res.status(429).json({ error: 'telegram_code_confirm_rate_limited', retryAfterSeconds })
     },
   })
-  // channel-reader claims each polled Slack channel every cycle, so the claim,
+  // channel-reader claims each polled Slack and Teams channel every cycle, so the claim,
   // ack and fail routes keep the owner of each CommunicationChannel for a short
   // time instead of reading it from the apiserver on every request. The resolve
   // path does not use it and reads the owner live.
@@ -934,6 +954,8 @@ export function createUserApprovalRequestsRoutes(
             medium,
             providerUserId,
             providerWorkspaceId,
+            providerDirectoryUserId,
+            serviceUrl,
             providerChannelId,
             providerChannelType,
             providerTarget,
@@ -946,19 +968,24 @@ export function createUserApprovalRequestsRoutes(
             return res.status(403).json({ error: 'communication_channel_access_denied' })
           }
 
-          // Slack senders resolve through the External channel identity (account
-          // row, identity, email lookup); see resolveExternalChannelSender.
+          // Every medium with an adapter resolves through its external channel
+          // identity (account row, identity, email lookup); see
+          // resolveExternalChannelSender. Telegram keeps the account lookup here.
+          const adapter = externalChannelMediumAdapterFor(medium)
           let resolvedUserId: string
-          if (medium === 'slack') {
+          if (adapter) {
             const resolved = await resolveExternalChannelSender(
               {
                 providerUserId,
                 providerWorkspaceId,
+                providerDirectoryUserId,
+                serviceUrl,
                 providerChannelId: providerChannelId!,
                 providerChannelType,
                 providerTarget,
               },
-              { gateway }
+              { gateway },
+              adapter
             )
             if (!resolved.ok) {
               return res.status(resolved.status).json({ error: resolved.error })
@@ -974,11 +1001,13 @@ export function createUserApprovalRequestsRoutes(
                 medium,
                 providerUserId,
                 providerWorkspaceId,
+                providerDirectoryUserId,
                 providerChannelId: providerChannelId!,
                 providerChannelType,
                 providerTarget,
               },
               undefined,
+              null,
               { channelBinding: 'identity-only' }
             )
             if (!account) {
@@ -1052,14 +1081,18 @@ export function createUserApprovalRequestsRoutes(
           const callerKey = getMcpHostCallerKey(caller.claims)
           if (!(await enforceMediumResolve(req, res, callerKey))) return
 
-          // A Slack plugin delivery is addressed to a user, not to a Host: only the
-          // CommunicationChannel records its owner Host, so the caller must own the
-          // polled channel, as read within the last 30 seconds, before any
-          // delivery of it is claimed. Ack and fail check the owner of the
-          // channel the delivery was claimed through against the same cache.
+          // A medium with an adapter (Slack, Teams) claims per
+          // CommunicationChannel, and only the channel records its owner Host:
+          // the caller must own the polled channel, as read within the last 30
+          // seconds, before any delivery of it is claimed. Ack and fail check
+          // the owner of the channel the delivery was claimed through against
+          // the same cache.
+          const adapter = externalChannelMediumAdapterFor(
+            normalizeNotificationDeliveryMedium(req.query.medium)
+          )
           const communicationChannelRef = singleQueryString(req.query.communicationChannelRef)
           if (
-            normalizeNotificationDeliveryMedium(req.query.medium) === 'slack' &&
+            adapter !== null &&
             communicationChannelRef !== null &&
             !(await communicationChannelOwners.ownerIs(communicationChannelRef, callerKey))
           ) {
@@ -1074,6 +1107,7 @@ export function createUserApprovalRequestsRoutes(
             communicationChannelRef,
             hostRef: callerKey,
             limit: req.query.limit,
+            adapter,
           })
           res.status(200).json({ deliveries })
         } catch (err) {
@@ -1111,6 +1145,9 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
             hostRef: callerKey,
+            adapter: externalChannelMediumAdapterFor(
+              normalizeNotificationDeliveryMedium(body.medium)
+            ),
             ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
@@ -1149,6 +1186,9 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
             hostRef: callerKey,
+            adapter: externalChannelMediumAdapterFor(
+              normalizeNotificationDeliveryMedium(body.medium)
+            ),
             ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
@@ -1179,10 +1219,23 @@ export function createUserApprovalRequestsRoutes(
             .trim()
             .toLowerCase()
           const nonce = String(body.nonce || '').trim()
+          let providerDirectoryUserId: string | null = null
+          if (body.providerDirectoryUserId !== undefined && body.providerDirectoryUserId !== null) {
+            if (
+              typeof body.providerDirectoryUserId !== 'string' ||
+              !UUID_RE.test(body.providerDirectoryUserId.trim())
+            ) {
+              return res
+                .status(400)
+                .json({ ok: false, error: 'invalid_provider_directory_user_id' })
+            }
+            providerDirectoryUserId = body.providerDirectoryUserId.trim()
+          }
           const identityInput = {
             medium,
             providerUserId: String(body.providerUserId || '').trim(),
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
+            providerDirectoryUserId,
             providerChannelId: nullableString(body.providerChannelId),
             communicationChannelRef: nullableString(body.communicationChannelRef),
           }
@@ -1221,7 +1274,11 @@ export function createUserApprovalRequestsRoutes(
 
           if (parseOutcome.threw) throw parseOutcome.error
           const parsed = parseOutcome.parsed
-          if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error })
+          if (!parsed.ok) {
+            return res
+              .status(parsed.error === 'teams_directory_id_missing' ? 409 : 400)
+              .json({ ok: false, error: parsed.error })
+          }
           const communicationChannelRef = parsed.request.identity.communicationChannelRef
 
           // A code is confirmed only through the Host that owns its channel.
@@ -1247,6 +1304,7 @@ export function createUserApprovalRequestsRoutes(
           const result = await confirmMediumLinkSessionFromReader({
             nonce,
             identity: identityInput,
+            adapter: externalChannelMediumAdapterFor(medium),
             validateSession:
               medium === 'slack' || medium === 'teams'
                 ? async (userId, identity) => {
@@ -1303,6 +1361,7 @@ export function createUserApprovalRequestsRoutes(
                 : result.error === 'link_session_expired' ||
                     result.error === 'link_session_consumed' ||
                     result.error === 'medium_identity_already_bound' ||
+                    result.error === 'teams_directory_id_missing' ||
                     result.error === 'link_session_workspace_mismatch' ||
                     result.error === 'link_session_channel_mismatch'
                   ? 409
@@ -1563,6 +1622,7 @@ export function createUserApprovalRequestsRoutes(
             medium,
             providerUserId,
             providerWorkspaceId,
+            providerDirectoryUserId,
             providerChannelId,
             providerChannelType,
             providerEventId,
@@ -1577,6 +1637,7 @@ export function createUserApprovalRequestsRoutes(
               medium,
               providerUserId,
               providerWorkspaceId,
+              providerDirectoryUserId,
               providerChannelId,
               providerChannelType,
               providerTarget,

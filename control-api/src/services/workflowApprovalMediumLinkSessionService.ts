@@ -1,11 +1,14 @@
 import { createHash, randomInt } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
 import {
-  type SlackIdentityKey,
   deleteUnmatchedSendersOfKey,
   insertIdentity,
   selectIdentitiesOfKeyForUpdate,
 } from './externalChannelIdentityService.js'
+import type {
+  ExternalChannelIdentityKey,
+  ExternalChannelMediumAdapter,
+} from './externalChannelMediumAdapters.js'
 import {
   type MediumIdentityInput,
   type VerifiedMediumAccount,
@@ -19,6 +22,7 @@ const LINK_SESSION_CODE_ATTEMPTS = 5
 export const LINK_SESSION_CODE_UNAVAILABLE = 'link_session_code_unavailable'
 /** How long after its expiry a Slack or Teams link session row is kept. */
 const LINK_SESSION_RETENTION_HOURS = 24
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export type WorkflowApprovalLinkSession = {
   id: string
@@ -141,13 +145,24 @@ export function parseLinkSessionConfirmRequest(params: {
   if (identity.medium === 'telegram') {
     return { ok: false, error: 'telegram_target_required' }
   }
-  const { providerWorkspaceId, providerChannelId, communicationChannelRef } = identity
+  const {
+    providerWorkspaceId,
+    providerDirectoryUserId,
+    providerChannelId,
+    communicationChannelRef,
+  } = identity
   if (!providerWorkspaceId) {
     return {
       ok: false,
       error:
         identity.medium === 'slack' ? 'slack_workspace_id_required' : 'teams_tenant_id_required',
     }
+  }
+  if (providerDirectoryUserId !== null && !UUID_RE.test(providerDirectoryUserId)) {
+    return { ok: false, error: 'invalid_provider_directory_user_id' }
+  }
+  if (identity.medium === 'teams' && !providerDirectoryUserId) {
+    return { ok: false, error: 'teams_directory_id_missing' }
   }
   if (!providerChannelId) {
     return { ok: false, error: 'provider_channel_id_required' }
@@ -187,6 +202,7 @@ export function linkSessionConfirmSenderKey(
 export async function confirmMediumLinkSessionFromReader(params: {
   nonce: string
   identity: MediumIdentityInput
+  adapter: ExternalChannelMediumAdapter | null
   validateSession?: (
     userId: string,
     identity: ReturnType<typeof normalizeMediumIdentity>
@@ -195,10 +211,14 @@ export async function confirmMediumLinkSessionFromReader(params: {
   const parsed = parseLinkSessionConfirmRequest(params)
   if (!parsed.ok) return parsed
   const { nonce, identity } = parsed.request
+  if (!params.adapter || params.adapter.medium !== identity.medium) {
+    throw new Error('external_channel_medium_adapter_mismatch')
+  }
+  const adapter = params.adapter
 
   try {
     return await withTransaction(async db =>
-      confirmMediumLinkSessionInTransaction(db, nonce, identity, params.validateSession)
+      confirmMediumLinkSessionInTransaction(db, nonce, identity, adapter, params.validateSession)
     )
   } catch (err) {
     if (err instanceof ConfirmRolledBack) return err.result
@@ -221,6 +241,7 @@ async function confirmMediumLinkSessionInTransaction(
   db: DbClient,
   nonce: string,
   identity: LinkSessionConfirmRequest['identity'],
+  adapter: ExternalChannelMediumAdapter,
   validateSession?: (
     userId: string,
     identity: ReturnType<typeof normalizeMediumIdentity>
@@ -287,16 +308,16 @@ async function confirmMediumLinkSessionInTransaction(
     const validation = await validateSession(row.userId, identity)
     if (!validation.ok) return validation
   }
-  let identityWritten = false
-  if (identity.medium === 'slack' && identity.providerWorkspaceId) {
-    const identityResult = await writeCodeIdentity(db, row.userId, {
-      providerScopeId: identity.providerWorkspaceId,
-      providerAccountId: identity.providerUserId,
-    })
-    if (!identityResult.ok) return identityResult
-    identityWritten = identityResult.written
-  }
-  const accountResult = await upsertVerifiedMediumAccount(db, row.userId, identity)
+  const key = adapter.identityKey({
+    providerWorkspaceId: identity.providerWorkspaceId,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: identity.providerDirectoryUserId,
+  })
+  if (!key) throw new Error('external_channel_identity_key_missing')
+  const identityResult = await writeCodeIdentity(db, adapter, row.userId, key)
+  if (!identityResult.ok) return identityResult
+  const identityWritten = identityResult.written
+  const accountResult = await upsertVerifiedMediumAccount(db, row.userId, identity, adapter)
   if (!accountResult.ok) {
     if (identityWritten) throw new ConfirmRolledBack(accountResult)
     return accountResult
@@ -311,18 +332,19 @@ async function confirmMediumLinkSessionInTransaction(
 }
 
 /**
- * The Slack key's identity for a code confirm, before the account write.
- * Another user's active identity refuses the confirm; this user's is kept;
- * this user's `user_unlink` row is re-activated with `origin = 'code'`;
- * otherwise a new `origin = 'code'` identity is inserted. A write deletes the
- * key's unmatched rows in every channel.
+ * The key's identity for a code confirm, before the account write. Another
+ * user's active identity refuses the confirm; this user's is kept; this user's
+ * `user_unlink` row is re-activated with `origin = 'code'`; otherwise a new
+ * `origin = 'code'` identity is inserted. A write deletes the key's unmatched
+ * rows in every channel.
  */
 async function writeCodeIdentity(
   db: DbClient,
+  adapter: ExternalChannelMediumAdapter,
   userId: string,
-  key: SlackIdentityKey
+  key: ExternalChannelIdentityKey
 ): Promise<{ ok: true; written: boolean } | { ok: false; error: 'medium_identity_already_bound' }> {
-  const rows = await selectIdentitiesOfKeyForUpdate(db, key)
+  const rows = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
   const active = rows.find(candidate => candidate.disabledAt === null)
   if (active) {
     if (active.userId !== userId) return { ok: false, error: 'medium_identity_already_bound' }
@@ -339,33 +361,53 @@ async function writeCodeIdentity(
       [unlinked.id]
     )
   } else {
-    const { holder } = await insertIdentity(db, key, userId, 'code')
+    const { holder } = await insertIdentity(db, adapter, key, userId, 'code')
     if (holder !== userId) return { ok: false, error: 'medium_identity_already_bound' }
   }
-  await deleteUnmatchedSendersOfKey(db, key)
+  await deleteUnmatchedSendersOfKey(db, adapter, key)
   return { ok: true, written: true }
+}
+
+function directoryUserIdForAccount(
+  adapter: ExternalChannelMediumAdapter,
+  identity: ReturnType<typeof normalizeMediumIdentity>
+): string | null {
+  if (adapter.accountRowKey.column !== 'provider_directory_user_id') return null
+  return adapter.accountRowKey.value({
+    providerWorkspaceId: identity.providerWorkspaceId,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: identity.providerDirectoryUserId,
+  })
 }
 
 async function upsertVerifiedMediumAccount(
   db: DbClient,
   userId: string,
-  identity: ReturnType<typeof normalizeMediumIdentity>
+  identity: ReturnType<typeof normalizeMediumIdentity>,
+  adapter: ExternalChannelMediumAdapter
 ): Promise<
   | { ok: true; account: VerifiedMediumAccount }
   | { ok: false; error: 'medium_identity_already_bound' }
 > {
+  const directoryUserId = directoryUserIdForAccount(adapter, identity)
   const existing = await selectExistingVerifiedMediumAccount(db, identity)
 
   const row = existing.rows[0] as VerifiedMediumAccount | undefined
   if (row) {
-    return refreshExistingVerifiedMediumAccount(db, userId, row, identity.communicationChannelRef)
+    return refreshExistingVerifiedMediumAccount(
+      db,
+      userId,
+      row,
+      identity.communicationChannelRef,
+      directoryUserId
+    )
   }
 
   try {
     const account = await db.query(
       `INSERT INTO workflow_approval_medium_accounts
-         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at, projected)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW(), false)
+         (user_id, medium, provider_user_id, provider_directory_user_id, provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at, projected)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), false)
        RETURNING id,
                  user_id AS "userId",
                  medium,
@@ -379,6 +421,7 @@ async function upsertVerifiedMediumAccount(
         userId,
         identity.medium,
         identity.providerUserId,
+        directoryUserId,
         identity.providerWorkspaceId,
         identity.providerChannelId,
         identity.communicationChannelRef,
@@ -394,7 +437,8 @@ async function upsertVerifiedMediumAccount(
       db,
       userId,
       conflictRow,
-      identity.communicationChannelRef
+      identity.communicationChannelRef,
+      directoryUserId
     )
   }
 }
@@ -429,7 +473,7 @@ async function selectExistingVerifiedMediumAccount(
         AND provider_user_id = $2
         AND COALESCE(provider_workspace_id, '') = COALESCE($3, '')
         AND COALESCE(provider_channel_id, '') = COALESCE($4, '')
-        AND (medium <> 'slack' OR COALESCE(communication_channel_ref, '') = COALESCE($5, ''))
+        AND COALESCE(communication_channel_ref, '') = COALESCE($5, '')
         AND disabled_at IS NULL
       FOR UPDATE`,
     [
@@ -446,7 +490,8 @@ async function refreshExistingVerifiedMediumAccount(
   db: DbClient,
   userId: string,
   row: VerifiedMediumAccount,
-  communicationChannelRef: string | null
+  communicationChannelRef: string | null,
+  providerDirectoryUserId: string | null
 ): Promise<
   | { ok: true; account: VerifiedMediumAccount }
   | { ok: false; error: 'medium_identity_already_bound' }
@@ -456,6 +501,7 @@ async function refreshExistingVerifiedMediumAccount(
     `UPDATE workflow_approval_medium_accounts
         SET verified_at = NOW(),
             communication_channel_ref = $2,
+            provider_directory_user_id = $3,
             projected = false,
             updated_at = NOW()
       WHERE id = $1
@@ -468,7 +514,7 @@ async function refreshExistingVerifiedMediumAccount(
                communication_channel_ref AS "communicationChannelRef",
                display_name AS "displayName",
                disabled_at AS "disabledAt"`,
-    [row.id, communicationChannelRef]
+    [row.id, communicationChannelRef, providerDirectoryUserId]
   )
   return { ok: true, account: account.rows[0] as VerifiedMediumAccount }
 }

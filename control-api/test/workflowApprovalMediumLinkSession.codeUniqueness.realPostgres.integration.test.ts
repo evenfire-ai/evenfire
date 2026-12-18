@@ -8,6 +8,7 @@ import {
   applyWorkflowApprovalLinkCodeUnique,
 } from '../src/migrations/workflowApprovalLinkCodeUnique.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
+import { externalChannelMediumAdapterFor } from '../src/services/externalChannelMediumAdapters.js'
 import {
   LINK_SESSION_CODE_UNAVAILABLE,
   confirmMediumLinkSessionFromReader,
@@ -253,6 +254,7 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
         providerChannelId: `D0SENDER${senders}`,
         communicationChannelRef: options.channelRef ?? CHANNEL_REF,
       },
+      adapter: externalChannelMediumAdapterFor(options.medium ?? 'slack'),
     })
   }
 

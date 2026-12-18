@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { logger } from '../../logger'
 import { MessageQueue } from '../../queue/messageQueue'
 import { CronScheduler } from '../cronScheduler'
 
@@ -138,54 +139,6 @@ describe('CronScheduler — Enable / Disable', () => {
   it('should return false for enable/disable on non-existent ID', () => {
     expect(scheduler.enableJob('nope')).toBe(false)
     expect(scheduler.disableJob('nope')).toBe(false)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// CronScheduler — Update
-// ---------------------------------------------------------------------------
-
-describe('CronScheduler — Update', () => {
-  let scheduler: CronScheduler
-
-  beforeEach(() => {
-    scheduler = new CronScheduler(createMockQueue())
-  })
-
-  afterEach(() => {
-    scheduler.stop()
-  })
-
-  it('should update job name', () => {
-    const job = scheduler.createJob('old-name', '0 * * * *', 'task')
-    const updated = scheduler.updateJob(job!.id, { name: 'new-name' })
-    expect(updated).not.toBeNull()
-    expect(updated!.name).toBe('new-name')
-  })
-
-  it('should update job task', () => {
-    const job = scheduler.createJob('j', '0 * * * *', 'old-task')
-    const updated = scheduler.updateJob(job!.id, { task: 'new-task' })
-    expect(updated!.task).toBe('new-task')
-  })
-
-  it('should update schedule and recompute nextRun', () => {
-    const job = scheduler.createJob('j', '0 * * * *', 'task')
-    const oldNextRun = job!.nextRun
-    const updated = scheduler.updateJob(job!.id, { schedule: '*/10 * * * *' })
-    expect(updated!.schedule).toBe('*/10 * * * *')
-    // nextRun should be recomputed (may or may not differ, but should be a Date)
-    expect(updated!.nextRun).toBeInstanceOf(Date)
-  })
-
-  it('should return null for invalid schedule update', () => {
-    const job = scheduler.createJob('j', '0 * * * *', 'task')
-    const updated = scheduler.updateJob(job!.id, { schedule: 'bad' })
-    expect(updated).toBeNull()
-  })
-
-  it('should return null for non-existent job', () => {
-    expect(scheduler.updateJob('nope', { name: 'x' })).toBeNull()
   })
 })
 
@@ -635,5 +588,142 @@ describe('CronScheduler — hasEnabledJobs (cron×stateless D8 probe)', () => {
     const a = scheduler.createJob('a', '*/5 * * * *', 'task a')!
     scheduler.deleteJob(a.id)
     expect(scheduler.hasEnabledJobs()).toBe(false)
+  })
+})
+// ---------------------------------------------------------------------------
+// X27 — log lines name the job id, never the free-text job name
+// ---------------------------------------------------------------------------
+
+type CapturedLog = {
+  level: 'debug' | 'info' | 'warn' | 'error'
+  fields: Record<string, unknown>
+  msg: string
+}
+
+function captureCronLogs(): { lines: CapturedLog[]; clear(): void; restore(): void } {
+  const lines: CapturedLog[] = []
+  const spies: Array<{ mockRestore(): void }> = []
+  for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+    spies.push(
+      vi.spyOn(logger, level).mockImplementation((fields: Record<string, unknown>, msg: string) => {
+        lines.push({ level, fields, msg })
+      })
+    )
+  }
+  return {
+    lines,
+    clear() {
+      lines.length = 0
+    },
+    restore() {
+      for (const spy of spies) spy.mockRestore()
+    },
+  }
+}
+
+const EMAIL_JOB_NAME = 'ops.fixture@example.test'
+
+describe('CronScheduler — X27 job id log lines', () => {
+  let scheduler: CronScheduler
+  let captured: ReturnType<typeof captureCronLogs>
+
+  beforeEach(() => {
+    scheduler = new CronScheduler(createMockQueue())
+    captured = captureCronLogs()
+  })
+
+  afterEach(() => {
+    scheduler.stop()
+    captured.restore()
+    vi.useRealTimers()
+  })
+
+  function expectJobLinesFor(jobId: string, expectedMessages: string[]): void {
+    expect(captured.lines.length).toBeGreaterThan(0)
+    for (const line of captured.lines) {
+      expect(line.fields.jobId).toBe(jobId)
+      expect(JSON.stringify({ fields: line.fields, msg: line.msg })).not.toContain(EMAIL_JOB_NAME)
+    }
+    for (const message of expectedMessages) {
+      expect(captured.lines.filter(line => line.msg === message)).toHaveLength(1)
+    }
+  }
+
+  it('names the job id, not the email-like name, when a job is created', () => {
+    const job = scheduler.createJob(EMAIL_JOB_NAME, '0 * * * *', 'task')!
+
+    expectJobLinesFor(job.id, ['Created job', 'Next run scheduled'])
+  })
+
+  it('names the job id when the policy keeps a new job disabled', () => {
+    scheduler = new CronScheduler(createMockQueue(), { allowEnabledJobs: false })
+    scheduler.start()
+    captured.clear()
+    const job = scheduler.createJob(EMAIL_JOB_NAME, '0 * * * *', 'task')!
+
+    expect(job.enabled).toBe(false)
+    expectJobLinesFor(job.id, ['Created job', 'Next run scheduled', 'Policy kept job disabled'])
+  })
+
+  it('names the job id when enabled, disabled and deleted', () => {
+    const job = scheduler.createJob(EMAIL_JOB_NAME, '0 * * * *', 'task')!
+    scheduler.disableJob(job.id)
+    captured.clear()
+    expect(scheduler.enableJob(job.id)).toBe(true)
+    expectJobLinesFor(job.id, ['Enabled job'])
+
+    captured.clear()
+    expect(scheduler.disableJob(job.id)).toBe(true)
+    expectJobLinesFor(job.id, ['Disabled job'])
+
+    captured.clear()
+    expect(scheduler.deleteJob(job.id)).toBe(true)
+    expectJobLinesFor(job.id, ['Deleted job'])
+  })
+
+  it('names the job id when the stateless policy disables a schedule', () => {
+    scheduler = new CronScheduler(createMockQueue(), { allowEnabledJobs: false })
+    const job = scheduler.createJob(EMAIL_JOB_NAME, '0 * * * *', 'task')!
+    captured.clear()
+
+    expect(scheduler.enableJob(job.id)).toBe(false)
+
+    expectJobLinesFor(job.id, ['Stateless policy disabled schedule'])
+  })
+
+  it('names the job id on manual trigger and execution', () => {
+    const job = scheduler.createJob(EMAIL_JOB_NAME, '0 * * * *', 'task')!
+    captured.clear()
+
+    expect(scheduler.triggerJob(job.id)).not.toBeNull()
+
+    expectJobLinesFor(job.id, ['Manually triggering job', 'Executing job'])
+  })
+
+  it('names the job id when scheduling a job', () => {
+    scheduler.start()
+    captured.clear()
+    const job = scheduler.createJob(EMAIL_JOB_NAME, '*/5 * * * *', 'task')!
+
+    expectJobLinesFor(job.id, ['Scheduling job'])
+  })
+
+  it('names the job id on the relay timer line', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 2, 1, 12, 0, 0))
+    scheduler.start()
+    captured.clear()
+    const job = scheduler.createJob(EMAIL_JOB_NAME, '0 0 1 1 *', 'task')!
+
+    expectJobLinesFor(job.id, ['Scheduling job', 'Delay exceeds setTimeout max; using relay timer'])
+  })
+
+  it('does not expose updateJob as a scheduler member', () => {
+    expect('updateJob' in scheduler).toBe(false)
+    expect((scheduler as unknown as { updateJob?: unknown }).updateJob).toBeUndefined()
+    // Positive witness: the scheduler still creates and exposes jobs.
+    const job = scheduler.createJob('fixture-job', '0 * * * *', 'task')
+    expect(job).not.toBeNull()
+    expect(scheduler.getJob(job!.id)?.id).toBe(job!.id)
   })
 })

@@ -113,17 +113,17 @@ export function rootTeamsConversationId(value: string): string {
   return value.replace(/[;?&]messageid=[^;?&]+.*/i, '')
 }
 
+/**
+ * Exact Teams service host rule (X26): https, hostname exactly
+ * `smba.trafficmanager.net`, no credentials and no port; any path.
+ */
 export function isAllowedTeamsServiceUrl(value: string): boolean {
   try {
     const url = new URL(value.trim())
     if (url.protocol !== 'https:') return false
-    const hostname = url.hostname.toLowerCase()
-    return (
-      hostname === 'botframework.com' ||
-      hostname.endsWith('.botframework.com') ||
-      hostname === 'trafficmanager.net' ||
-      hostname.endsWith('.trafficmanager.net')
-    )
+    if (url.hostname.toLowerCase() !== 'smba.trafficmanager.net') return false
+    if (url.username || url.password || url.port) return false
+    return true
   } catch {
     return false
   }

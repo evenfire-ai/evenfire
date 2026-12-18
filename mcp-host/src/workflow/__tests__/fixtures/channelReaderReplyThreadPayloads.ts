@@ -6,6 +6,14 @@
  * `channel-reader/src/__tests__/teamsReplyThread.test.ts` (D16-T1), which assert
  * the same bodies with `toEqual`. Not hand-written: copy any change from those
  * tests.
+ *
+ * P-01: the two Teams channel "Download result" request bodies at the end are
+ * copied the same way from the output of `teamsMessageFromHandoff` +
+ * `RPCClient.downloadWorkflowResultByRun` in `teamsReplyThread.test.ts`
+ * ("P-01: download request for a Teams channel press"). channel-reader sends
+ * them with the edge headers `x-clerum-edge-channel-type`, `-channel-id` and
+ * `-sender` equal to the body's `source.channelType`, `source.channelId` and
+ * `source.sender`.
  */
 
 /** S113-b: Slack channel, `replyInThreads:false`, top-level message. */
@@ -135,3 +143,57 @@ export const TEAMS_CHANNEL_THREAD: Record<string, unknown> = {
     },
   },
 }
+
+/** P-01: Teams channel, "Download result" press on a card inside the triggering thread. */
+export const TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST = {
+  workflowRunId: '11111111-2222-4333-8444-555555555555',
+  providerIdentity: {
+    medium: 'teams',
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:placement@thread.tacv2',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:placement@thread.tacv2:f:placement-press-thread',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-cc',
+    },
+  },
+  source: {
+    channelType: 'teams',
+    channelId: '19:placement@thread.tacv2;messageid=1764500000100',
+    sender: 'teams-user-1',
+    messageId: 'f:placement-press-thread',
+    timestamp: '2026-11-30T10:00:00.000Z',
+    threadId: '1764500000100',
+  },
+} as const
+
+/** P-01: Teams channel, "Download result" press on a card that is a root post. */
+export const TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST = {
+  workflowRunId: '11111111-2222-4333-8444-555555555555',
+  providerIdentity: {
+    medium: 'teams',
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:placement@thread.tacv2',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:placement@thread.tacv2:f:placement-press-root',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-cc',
+    },
+  },
+  source: {
+    channelType: 'teams',
+    channelId: '19:placement@thread.tacv2;messageid=1764500000200',
+    sender: 'teams-user-1',
+    messageId: 'f:placement-press-root',
+    timestamp: '2026-11-30T10:00:00.000Z',
+    threadId: '1764500000200',
+  },
+} as const

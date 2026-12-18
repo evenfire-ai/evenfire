@@ -172,6 +172,52 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
     })
   })
 
+  it('R124: the previous image approval-medium account writes run on the 0170 schema', async () => {
+    const userId = randomUUID()
+    await databasePool.query(
+      `INSERT INTO users(id, email, name) VALUES ($1, $2, 'previous image account writer')`,
+      [userId, `previous-account-${userId}@example.test`]
+    )
+    const providerUserId = `sender-${randomUUID()}`
+    const workspace = `fixture-tenant-${randomUUID()}`
+    const channel = `19:fixture-${randomUUID()}@thread.tacv2`
+    const ref = `channels/fixture-r124-${randomUUID()}`
+    const inserted = await databasePool.query<{
+      id: string
+      provider_directory_user_id: string | null
+    }>(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at)
+       VALUES ($1, 'teams', $2, $3, $4, $5, now())
+       RETURNING id, provider_directory_user_id`,
+      [userId, providerUserId, workspace, channel, ref]
+    )
+    expect(inserted.rowCount).toBe(1)
+    expect(inserted.rows[0]?.provider_directory_user_id).toBeNull()
+
+    const selected = await databasePool.query<{ user_id: string }>(
+      `SELECT user_id
+         FROM workflow_approval_medium_accounts
+        WHERE medium = 'teams'
+          AND provider_user_id = $1
+          AND provider_workspace_id = $2
+          AND provider_channel_id = $3
+          AND disabled_at IS NULL`,
+      [providerUserId, workspace, channel]
+    )
+    expect(selected.rows).toEqual([{ user_id: userId }])
+
+    const disabled = await databasePool.query<{ disabled: boolean }>(
+      `UPDATE workflow_approval_medium_accounts
+          SET disabled_at = now(), updated_at = now()
+        WHERE id = $1
+        RETURNING disabled_at IS NOT NULL AS disabled`,
+      [inserted.rows[0]!.id]
+    )
+    expect(disabled.rows).toEqual([{ disabled: true }])
+  })
+
   describe('plugin SDK deliveries across the 0164 deploy', () => {
     // The previous image's writes to a plugin delivery, copied from the merged
     // head before the claimed medium (30c5e30d93). Its ack is the terminal
@@ -416,7 +462,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
       communicationChannelRef: string | null
     }
 
-    it('the previous image acks a delivery the new claim wrote; after its claim, an ack matches only the stale medium, and through Slack only an owned, active stale channel', async () => {
+    it('the previous image acks a delivery the new claim wrote; after its claim, an ack matches only the stale medium, with Slack needing an owned, active stale channel and Teams its owned channel ref', async () => {
       vi.resetModules()
       const actualDb = await vi.importActual<typeof import('../src/db.js')>('../src/db.js')
       vi.doMock('../src/db.js', () => ({
@@ -426,13 +472,19 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
         withTransaction: <T>(work: (client: PoolClient) => Promise<T>) =>
           withDatabaseTransaction(databasePool, work),
       }))
-      const [{ config }, { enqueuePluginWorkloadSdkNotification }, queue, terminal] =
-        await Promise.all([
-          import('../src/config.js'),
-          import('../src/services/notificationEmitter.js'),
-          import('../src/services/notificationDeliveryQueueService.js'),
-          import('../src/services/notificationDeliveryTerminalService.js'),
-        ])
+      const [
+        { config },
+        { enqueuePluginWorkloadSdkNotification },
+        queue,
+        terminal,
+        { externalChannelMediumAdapterFor },
+      ] = await Promise.all([
+        import('../src/config.js'),
+        import('../src/services/notificationEmitter.js'),
+        import('../src/services/notificationDeliveryQueueService.js'),
+        import('../src/services/notificationDeliveryTerminalService.js'),
+        import('../src/services/externalChannelMediumAdapters.js'),
+      ])
       const db = databasePool as unknown as import('../src/db.js').DbClient
       const previousDesktopFirst = config.notificationsDesktopFirstEnabled
       // With desktop-first off a plugin delivery is claimable at once.
@@ -473,7 +525,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
               providerUserId: `aad-prev-${tag}`,
               providerChannelId: `19:prev-${tag}@thread.tacv2`,
               providerWorkspaceId: 'tenant-prev',
-              communicationChannelRef: null,
+              communicationChannelRef: `channels/prev-teams-${tag}`,
             },
           }
           for (const account of Object.values(accounts)) {
@@ -513,6 +565,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           const claimed = await queue.claimNotificationDeliveries({
             medium: claimMedium,
             hostRef: HOST,
+            adapter: externalChannelMediumAdapterFor(claimMedium),
             providerChannelIds: claimMedium === 'slack' ? [] : [claimAccount.providerChannelId],
             providerWorkspaceId: claimAccount.providerWorkspaceId ?? undefined,
             communicationChannelRef: claimAccount.communicationChannelRef ?? undefined,
@@ -547,6 +600,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           providerWorkspaceId: account.providerWorkspaceId,
           hostRef: HOST,
           ownsCommunicationChannel,
+          adapter: externalChannelMediumAdapterFor(account.medium),
         })
         const newAck = (id: string, account: Account) =>
           terminal.acknowledgeNotificationDelivery(terminalValues(id, account), db)
@@ -617,8 +671,14 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           await previousClaim(stale.id)
           expect({ medium, row: await state(stale.id) }).toEqual({
             medium,
-            row: { status: 'retrying', attempts: 2, claimedMedium: medium, claimedRef: null },
+            row: {
+              status: 'retrying',
+              attempts: 2,
+              claimedMedium: medium,
+              claimedRef: medium === 'teams' ? stale.accounts.teams.communicationChannelRef : null,
+            },
           })
+          if (medium === 'teams') ownedRefs.add(stale.accounts.teams.communicationChannelRef!)
           expect({ medium, acked: await newAck(stale.id, stale.accounts[medium]) }).toEqual({
             medium,
             acked: true,
@@ -630,6 +690,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
         const staleTeams = await claimedDelivery('teams')
         await previousClaim(staleTeams.id)
         expect(await newAck(staleTeams.id, staleTeams.accounts.telegram)).toBe(false)
+        ownedRefs.add(staleTeams.accounts.teams.communicationChannelRef!)
         expect(await newAck(staleTeams.id, staleTeams.accounts.teams)).toBe(true)
       } finally {
         config.notificationsDesktopFirstEnabled = previousDesktopFirst

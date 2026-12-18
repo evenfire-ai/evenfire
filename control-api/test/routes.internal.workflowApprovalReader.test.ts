@@ -193,6 +193,21 @@ describe('GET /api/v1/internal/workflow-approval-reader/approvals/:id/can-approv
     expect(res.body.error).toBe('unsupported_medium')
   })
 
+  it('X12: rejects a non-GUID providerDirectoryUserId with 400 before reading the approval, and accepts an absent field', async () => {
+    const invalid = await authedGet(
+      app,
+      `/api/v1/internal/workflow-approval-reader/approvals/${UUID}/can-approve?medium=teams&providerUserId=U123&providerDirectoryUserId=not-a-guid&providerWorkspaceId=T123&providerChannelId=D123&channelAlias=${ALIAS_A}`
+    )
+    expect(invalid.status).toBe(400)
+    expect(invalid.body).toEqual({ error: 'invalid_provider_directory_user_id' })
+    expect(mockPoolQuery).not.toHaveBeenCalled()
+
+    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+    const absent = await authedGet(app, slackCanApproveUrl(ALIAS_A))
+    expect(absent.status).toBe(200)
+    expect(absent.body).toEqual({ canApprove: false, reason: 'approval_not_found' })
+  })
+
   it('returns 400 when Slack workspace or channel is missing', async () => {
     const missingWorkspace = await authedGet(
       app,
@@ -270,7 +285,7 @@ describe('GET /api/v1/internal/workflow-approval-reader/approvals/:id/can-approv
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ canApprove: true })
     const [, bindingParams] = mockPoolQuery.mock.calls[1]!
-    expect(bindingParams).toEqual([UUID])
+    expect(bindingParams).toEqual([UUID, 'slack'])
     const [, params] = mockPoolQuery.mock.calls[2]!
     expect(params).toEqual(['slack', 'U123', 'T123', 'D123'])
   })

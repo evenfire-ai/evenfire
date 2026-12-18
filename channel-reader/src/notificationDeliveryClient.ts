@@ -6,6 +6,8 @@ type NotificationDeliveryBase = {
   providerUserId: string
   providerWorkspaceId?: string | null
   providerChannelId: string
+  /** Teams `serviceUrl` returned with the claim (X14). */
+  serviceUrl?: string | null
   attempts: number
 }
 
@@ -44,6 +46,7 @@ export type WorkflowRunCompletedNotificationDelivery = NotificationDeliveryBase 
     providerChannelId: string
     providerWorkspaceId?: string | null
     providerConversationId?: string | null
+    serviceUrl?: string | null
     providerThreadId?: string | null
     hasDownloadableItems?: boolean
     completedAt?: string
