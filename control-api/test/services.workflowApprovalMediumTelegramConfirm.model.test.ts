@@ -58,7 +58,7 @@ import {
 //   shared and unfiltered;
 // - Liveness-2: a confirm that answered other than 200 changed no challenge it
 //   did not lock;
-// - C1: per confirm there is no `get` before the lookup, at most one `get`
+// - Cost-1: per confirm there is no `get` before the lookup, at most one `get`
 //   before the first `mutate`, a lookup whenever at least one named pair is a
 //   Kubernetes name, and no `get` when the lookup selected no row; gateway
 //   writes read the channel store without a counted `get`.
@@ -739,7 +739,7 @@ describe('Telegram code confirm model', () => {
                 })
               }
             }
-            // C1.
+            // Cost-1.
             const firstMutate = record.trace.findIndex(line => line.startsWith('mutate '))
             const getsBeforeFirstMutate = record.trace
               .slice(0, firstMutate === -1 ? undefined : firstMutate)
