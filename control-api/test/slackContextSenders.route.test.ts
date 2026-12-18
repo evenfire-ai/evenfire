@@ -330,7 +330,7 @@ describe('POST /workflow-approval-mediums/slack/context-senders', () => {
   it.each([
     ['no senderIds', undefined],
     ['zero senderIds', []],
-    ['1001 senderIds', Array.from({ length: 1001 }, (_, i) => `U0ID${i}`)],
+    ['1002 senderIds', Array.from({ length: 1002 }, (_, i) => `U0ID${i}`)],
     ['duplicate senderIds', ['U0A', 'U0A']],
     ['a non-string sender id', ['U0A', 7]],
     ['an empty sender id', ['']],
@@ -343,13 +343,13 @@ describe('POST /workflow-approval-mediums/slack/context-senders', () => {
       .send(body('receiving', senderIds))
 
     expect(res.status).toBe(400)
-    expect(res.body).toEqual({ error: 'senderIds must be 1 to 1000 distinct sender ids' })
+    expect(res.body).toEqual({ error: 'senderIds must be 1 to 1001 distinct sender ids' })
     expect(mediumResolveCalls()).toHaveLength(1)
     expect(reads.gets()).toHaveLength(0)
     expect(reads.lists()).toHaveLength(0)
   })
 
-  it('accepts 1000 distinct sender ids', async () => {
+  it('accepts 1001 distinct sender ids, the most one Slack context read can hold', async () => {
     await addSlackChannel(gateway, 'receiving', {
       hostRef: 'agent-a',
       auth: { ok: true, teamId: WORKSPACE, userId: 'U0ID999', scopes: null },
@@ -361,7 +361,7 @@ describe('POST /workflow-approval-mediums/slack/context-senders', () => {
       .send(
         body(
           'receiving',
-          Array.from({ length: 1000 }, (_, i) => `U0ID${i}`)
+          Array.from({ length: 1001 }, (_, i) => `U0ID${i}`)
         )
       )
 
