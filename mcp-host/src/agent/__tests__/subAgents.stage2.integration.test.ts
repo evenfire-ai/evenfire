@@ -5,10 +5,11 @@
  * The harness (helpers/subAgentHarness.ts) runs a real message handler, state
  * machine, executor, loop, approval gate, helper-approval broker, spawn tool,
  * helper loops and `runHelper`; only the model, the MCP manager, the
- * guardrail hook's HTTP call and GFSC's transport are doubled. Tests 34 and
- * 44 put the real approve and deny route in front of the harness agent, tests
- * 38 and 45 the real session REST handlers, and tests 36 and 42 dispatch
- * through the real SessionProcessor.
+ * guardrail hook's HTTP call and GFSC's transport are doubled, and in test 44
+ * the shell and HTTP tools' `execute`, so its siblings' junk calls start no
+ * process and send no request. Tests 34 and 44 put the real approve and deny
+ * route in front of the harness agent, tests 38 and 45 the real session REST
+ * handlers, and tests 36 and 42 dispatch through the real SessionProcessor.
  *
  * Preconditions (spec §12): approvals are on; `helperApprovalCards` is on and
  * the turn is `rpc` (test 39 also runs the other channel types), with channel
