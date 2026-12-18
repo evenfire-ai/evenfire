@@ -525,10 +525,11 @@ spawn call itself shows no card. A `spec.approval.tools` entry or a guardrail `a
 rule that names `clerum__spawn_agent` can still card it.
 
 A helper follows the chat's approval mode, with one difference. When a helper
-makes a call that would show a card, the call does not run and no card is shown
-to the person. The call is handed back to the agent in the result, as an entry
-in `needs_approval`. The agent says which helper asked for it and why, and may
-make the call itself. The person then sees the normal card. In `allow_all`, a
+makes a call that would show a card, the call does not run and, unless Desktop
+helper cards apply (below), no card is shown to the person. The call is handed
+back to the agent in the result, as an entry in `needs_approval`. The agent
+says which helper asked for it and why, and may make the call itself. The
+person then sees the normal card. In `allow_all`, a
 helper's calls run as the chat's own do. A helper cannot start helpers or
 workflows, change schedules, or use the browser or desktop. It has no
 `memory_write` tool, and its `file_write` refuses `MEMORY.md`, `daily/` and
@@ -547,9 +548,38 @@ retry succeeds once the other download ends.
 | --- | --- | --- |
 | `spec.subAgents.enabled` | `false` | Registers `clerum__spawn_agent` on interactive turns |
 | `spec.subAgents.helperTimeoutSeconds` | `300` | Running time of one helper, 30 to 900 seconds |
-| `spec.subAgents.helperApprovalCards` | `false` | Reserved. Accepted and ignored in this release: the call is always handed back |
+| `spec.subAgents.helperApprovalCards` | `false` | Shows a helper's approval card on a Desktop turn; elsewhere, and when `false`, the call is handed back |
 
 The switch is read live: turning it off stops new spawns without a restart.
+
+#### Helper cards on the Desktop
+
+With `spec.subAgents.helperApprovalCards` set to `true`, a helper call that
+needs the person's approval on a Desktop turn shows a card in the parent chat
+instead of being handed back. The setting is read once, when the spawn starts.
+
+- One card is visible at a time for each parent turn. The other calls wait in
+  order. The card's name is `Helper <label>: <tool>`, with ` (N more waiting)`
+  added while other cards wait.
+- A card expires 10 minutes after it becomes visible. This time is fixed and
+  is not the Host's approval timeout.
+- The card shows the same reason and input preview as the parent's own card. It
+  has no "always approve" choice, and a helper's decision never stores a grant.
+- If the person denies the call, or the card expires, the call does not run. The
+  helper is told so, and a later identical call in the same spawn is refused
+  without a card. The spawn result lists each such call in `denied`, with the
+  reason `denied` or `approval_timeout`.
+- On every other surface (a channel such as Telegram, Slack or Teams, or a
+  Desktop turn with the setting off), the behaviour described above applies:
+  the call is handed back to the agent in `needs_approval`.
+- When cards apply, the spawn's overall time limit is 30 minutes, card waits
+  included. Otherwise it is the helper running-time limit plus 30 seconds.
+
+Two counters record the outcome. `clerum_mcp_host_helper_cards_total` counts
+helper cards by `outcome` (`allow`, `deny` or `expired`) and the approval mode
+in force when the card was decided. `clerum_mcp_host_helper_needs_approval_total`
+counts calls handed back, by mode, surface and reason; a call that gets a card is
+not counted there.
 
 ## Option C — the Control UI
 
