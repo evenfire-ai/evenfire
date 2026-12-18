@@ -1415,7 +1415,6 @@ export function createUserApprovalRequestsRoutes(
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
           const callerKey = getMcpHostCallerKey(caller.claims)
-          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
 
           const body = requestBodyRecord(req.body)
           const code = String(body.code || '').trim()
@@ -1424,9 +1423,7 @@ export function createUserApprovalRequestsRoutes(
           const providerChannelType = String(body.providerChannelType || '').trim()
           const providerChannelTitle = nullableString(body.providerChannelTitle)
           const providerChannelHandle = nullableString(body.providerChannelHandle)
-          if (!/^\d{6}$/.test(code)) {
-            return res.status(400).json({ error: 'invalid_code' })
-          }
+          const codeValid = /^\d{6}$/.test(code)
           const identity = normalizeTelegramIdentity({
             providerUserId,
             providerChannelId,
@@ -1434,16 +1431,23 @@ export function createUserApprovalRequestsRoutes(
             providerChannelTitle,
             providerChannelHandle,
           })
-          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
-          if (
-            !(await enforceTelegramCodeConfirmAttempts(
-              req,
-              res,
-              telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
-            ))
-          ) {
-            return
+
+          // Only a well-formed body counts its sender, before the Host limit is checked.
+          if (codeValid && identity) {
+            if (
+              !(await enforceTelegramCodeConfirmAttempts(
+                req,
+                res,
+                telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
+              ))
+            ) {
+              return
+            }
           }
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
+
+          if (!codeValid) return res.status(400).json({ error: 'invalid_code' })
+          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
           const result = await confirmTelegramProviderEventChallenge({
             gateway,
             callerHostRefs: caller.claims.hostRefs,

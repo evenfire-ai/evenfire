@@ -2567,10 +2567,10 @@ describe('User Approval Request Routes', () => {
 
       expect(res.status).toBe(503)
       expect(res.body).toMatchObject({ error: 'rate_limit_unavailable' })
-      // Witness: the Host limiter and the sender limiter both ran.
+      // Witness: the sender limiter ran before the Host limiter.
       const keys = vi.mocked(rateLimiterService.checkAndIncrement).mock.calls.map(call => call[0])
-      expect(keys).toContain(`code-confirm-host:${SANDBOX_CALLER}`)
       expect(keys).toContain(`telegram-code-confirm:${SANDBOX_CALLER}:123456`)
+      expect(keys).not.toContain(`code-confirm-host:${SANDBOX_CALLER}`)
       expect(
         workflowApprovalMediumTelegramProviderEventService.confirmTelegramProviderEventChallenge
       ).not.toHaveBeenCalled()
