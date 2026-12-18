@@ -241,10 +241,10 @@ function sameProfileUiPairingRestEndpoint(left: string, right: string): boolean 
 }
 
 /**
- * Resolve the Profile origin for shareable links of the active Desktop deployment: an explicit
- * PROFILE_UI_BASE_URL paired with the active REST, then the origin the active REST published, then
- * the host heuristic. The published origin is passed in by the caller, so this module does not
- * depend on the store that keeps it.
+ * Profile UI origin for the active Desktop deployment: an explicit PROFILE_UI_BASE_URL paired with
+ * the active REST, then the origin the active REST published, then the host heuristic. Share
+ * links, Account, and social-channel links all use this. The published origin is passed in by the
+ * caller, so this module does not depend on the store that keeps it.
  */
 export function getActiveDeploymentProfileUiBaseUrl(
   discoveredProfileUiOrigin: string | null
