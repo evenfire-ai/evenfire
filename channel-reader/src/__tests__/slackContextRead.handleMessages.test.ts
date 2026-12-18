@@ -181,6 +181,7 @@ async function slackReader(
   const processed = () =>
     (reader as unknown as { processedProviderEvents: Map<string, unknown> }).processedProviderEvents
   return {
+    adapter,
     reader,
     rpc,
     classified,
@@ -237,24 +238,34 @@ afterEach(() => {
 describe('Slack context read in handleMessages (X4)', () => {
   it('thread mention reads the thread', async () => {
     const { reader, rpc, classified, readClient, shared, sent } = await slackReader()
-    readClient.conversations.replies.mockResolvedValueOnce({
-      ok: true,
-      messages: [
-        { ts: ROOT_TS, user: MEMBER_IDS[1], text: 'shall we ship B?' },
-        { ts: ts(1), user: MEMBER_IDS[2], text: 'yes, B' },
-        { ts: ts(2), user: MEMBER_IDS[0], text: '<@U_BOT> what did we decide?' },
-      ],
-    })
+    // Two pages, each headed by the root, as Slack returns them (R72).
+    const root = { ts: ROOT_TS, user: MEMBER_IDS[1], text: 'shall we ship B?' }
+    readClient.conversations.replies
+      .mockResolvedValueOnce({
+        ok: true,
+        messages: [root, { ts: ts(1), user: MEMBER_IDS[2], text: 'yes, B' }],
+        response_metadata: { next_cursor: 'page-2' },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        messages: [root, { ts: ts(2), user: MEMBER_IDS[0], text: '<@U_BOT> what did we decide?' }],
+      })
 
     await reader.handleSlackHandoff(
       slackHandoff({ providerEventId: 'thread-1', providerMessageTs: ts(2), threadTs: ROOT_TS })
     )
 
-    expect(readClient.conversations.replies).toHaveBeenCalledTimes(1)
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(2)
     expect(readClient.conversations.replies.mock.calls[0]![0]).toEqual({
       channel: 'C123',
       ts: ROOT_TS,
       limit: 200,
+    })
+    expect(readClient.conversations.replies.mock.calls[1]![0]).toEqual({
+      channel: 'C123',
+      ts: ROOT_TS,
+      limit: 200,
+      cursor: 'page-2',
     })
     expect(readClient.conversations.history).not.toHaveBeenCalled()
     expect(shared.conversations.replies).not.toHaveBeenCalled()
@@ -666,6 +677,35 @@ describe('Slack context read in handleMessages (X4)', () => {
     expect(sendReply).toHaveBeenCalledTimes(1)
     expect(sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('not_in_channel'))
     expect(rpc.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: 'the adapter is rebuilt during a history page', during: 'rebuild', thread: false },
+    { name: 'the adapter is shut down during a history page', during: 'shutdown', thread: false },
+    { name: 'the adapter is rebuilt during a thread page', during: 'rebuild', thread: true },
+  ] as const)('read on a dropped connection fails when $name (R51)', async ({ during, thread }) => {
+    const connect = vi.spyOn(SlackAdapter.prototype, 'connect')
+    const { adapter, reader, rpc, readClient, sendReply, processed } = await slackReader()
+    const credentials = connect.mock.calls[0]![0]
+    const page = thread ? readClient.conversations.replies : readClient.conversations.history
+    page.mockImplementationOnce(async () => {
+      if (during === 'rebuild') await adapter.connect(credentials)
+      else await adapter.disconnect()
+      return { ok: true, messages: [{ ts: ts(1), user: MEMBER_IDS[1], text: 'earlier' }] }
+    })
+    const eventId = `dropped-${during}-${thread ? 'thread' : 'history'}`
+
+    await reader.handleSlackHandoff(
+      slackHandoff({ providerEventId: eventId, ...(thread ? { threadTs: ROOT_TS } : {}) })
+    )
+
+    expect(page).toHaveBeenCalledTimes(1)
+    expect(slackState.instances).toHaveLength(during === 'rebuild' ? 8 : 4)
+    expect(rpc.contextSenders).not.toHaveBeenCalled()
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(sendReply).toHaveBeenCalledTimes(1)
+    expect(sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('slack_unavailable'))
+    expect(processed().has(providerEventKey(eventId))).toBe(true)
   })
 
   it('read with no candidate', async () => {
