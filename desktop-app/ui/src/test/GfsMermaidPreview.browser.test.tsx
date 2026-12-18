@@ -229,8 +229,9 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
       const retryButton = page.locator('.da-gfs-preview-permission-notices button')
       const coveredRetry = await retryButton.evaluate(button => {
         ;(button as HTMLButtonElement).focus()
+        const owner = button.closest('.da-gfs-preview-content')
         return {
-          inertOwner: button.closest('.da-gfs-preview-content')?.inert === true,
+          inertOwner: owner instanceof HTMLElement && owner.inert,
           focused: document.activeElement === button,
         }
       })
