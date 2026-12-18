@@ -199,8 +199,6 @@ function statusForProviderEventError(error: string): number {
       return 404
     case 'challenge_expired':
     case 'challenge_consumed':
-    case 'too_many_attempts':
-    case 'ambiguous_code':
     case 'telegram_target_not_ready':
     case 'telegram_identity_already_verified':
       return 409
