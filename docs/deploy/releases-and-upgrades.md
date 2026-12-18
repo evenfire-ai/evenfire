@@ -1370,11 +1370,25 @@ until you rebuild the catalog once. Do these steps in order:
    `clerum.io/session-catalog-rebuild-result` annotation and prints one row
    per Host (status, rows, error). It needs `jq` and `openssl`. Exit codes:
    `0` every Host completed, `1` a Host failed or the run was superseded, `2`
-   usage or read errors, `3` timeout (27 min by default). After a `3`, or a
-   `2` that came after the requests were written, do not start another run
-   right away: a new run supersedes the one in
-   progress. Use `--host <ref>` to rebuild one Host; `--help` lists every
-   option.
+   a usage error, a request it could not write, or Host reads that keep
+   failing, `3` timeout (27 min by default). A `1` can come with `pending`
+   rows, as a `3` always does: those Hosts are still rebuilding. A `2` can
+   come after some or all of the requests were written. In those cases do
+   not start another run right away: a new run supersedes the one in
+   progress. Keep the nonce the script logs (`nonce=…`, next to the Host
+   namespace as `namespace=…`) and read each Host's result:
+
+   ```bash
+   kubectl --context "$KCTX" -n <host-namespace> get hosts.clerum.io/<host> \
+     -o jsonpath='{.metadata.annotations.clerum\.io/session-catalog-rebuild-result}'
+   ```
+
+   The result reads `<nonce>:<status>:<rows>:<error>` and counts only when it
+   starts with this run's nonce. When every Host that got the request has
+   one, rebuild with `--host <ref>` the Hosts that ended `failed` (a
+   `superseded` Host is already in a newer run) and the Hosts whose `clerum.io/session-catalog-rebuild` annotation does
+   not carry the nonce (a `2` while writing the requests leaves the Hosts
+   after the failed one without it). `--help` lists every option.
 5. **Ship the Desktop App** that shows All sessions only after the rebuild
    completed.
 
