@@ -456,6 +456,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
+| [Session catalog rollout](#session-catalog-rollout) | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App. |
 
 #### Snippet runner Node permissions
 
@@ -1279,3 +1280,140 @@ through control-api:
   readable field gets that answer too, with one entry naming `spec`; any
   other 400 is passed through as before. A Host write that does not change
   `spec.approval` is sent as before.
+
+### Session catalog rollout
+
+The Desktop App's All sessions view reads one catalog per user that
+control-api keeps from what every Host reports. A Host reports a session only
+when it changes, so sessions that existed before the upgrade are missing
+until you rebuild the catalog once. Do these steps in order:
+
+1. **Add the title key** to Secret `control-api-secrets` (namespace
+   `control-plane`) if it is not there. On a new install `gen-jwt-keys.sh`
+   creates it, and `scripts/minikube/generate-keys.sh` also adds it to an
+   existing Secret. On an existing cluster do not run `gen-jwt-keys.sh` again
+   (it regenerates every key); add this one by hand:
+
+   ```bash
+   KCTX=<your-context>
+   unset KEY
+   if ! STATE=$(kubectl --context "$KCTX" -n control-plane get secret control-api-secrets \
+         -o jsonpath='{.metadata.resourceVersion} {.data.SESSION_CATALOG_TITLE_ENCRYPTION_KEY}') \
+       || [ -z "${STATE%% *}" ]; then
+     echo "could not read control-api-secrets: nothing written" >&2
+   elif [ -n "${STATE#* }" ]; then
+     echo "the key is already set: nothing written"
+   elif ! KEY=$(openssl rand -hex 32) || [ "${#KEY}" -ne 64 ]; then
+     echo "could not generate the key: nothing written" >&2
+   else
+     printf '{"metadata":{"resourceVersion":"%s"},"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' \
+         "${STATE%% *}" "$KEY" \
+       | kubectl --context "$KCTX" -n control-plane patch secret control-api-secrets \
+           --type merge --patch-file /dev/stdin \
+       || unset KEY
+   fi
+   ```
+
+   `printf` is a shell builtin, so the key goes to `kubectl` through stdin
+   and never appears on a command line. The patch carries the
+   `resourceVersion` it read, so the API server refuses it with a conflict
+   if the Secret changed since. The block has no comments because a zsh
+   without `interactivecomments`, the macOS default, would not read them as
+   comments. The guard leaves an existing key alone: overwriting it is an
+   unplanned rotation that makes every stored title unreadable. It writes nothing when
+   it cannot read the Secret or generate the key. If the patch fails with a
+   conflict, the Secret changed between the read and the write: run the block
+   again, and it leaves a key that is now set alone. `$KEY` is set only
+   when the patch succeeded, and the block clears it each time it runs: store
+   it where you keep your other cluster secrets before you run anything else,
+   this block included, then `unset KEY`. Do not read it back with
+   `kubectl get secret`. The key is not
+   needed for disaster recovery: if it is lost, set a new key and change
+   `SESSION_CATALOG_TITLE_KEY_VERSION`, then restart control-api and rebuild
+   as described after these steps.
+
+   Without the key control-api still starts, but it logs
+   `session_catalog_titles_unavailable` and stores every session without a
+   title. See the [control-api README](../../control-api/README.md#key-environment-variables)
+   for the key and `SESSION_CATALOG_TITLE_KEY_VERSION`.
+2. **Roll out control-api, mcp-host and host-context-controller** from the
+   same release, as in [General order](#general-order). The control-api
+   migration Job must apply `0168_session_catalog` and finish before the new
+   control-api starts. No CRD changes.
+3. **Restart `nginx-workflow-approval-gateway`** and check its routes. mcp-host
+   sends catalog events and rebuilds through this gateway, and only this
+   release's ConfigMap `nginx-workflow-approval-gateway` has the two catalog
+   routes. Applying the release restarts the gateway only if its Deployment
+   changed since the release you run, and the routes do not change it. Its pods
+   mount `nginx.conf` with `subPath` and never see a ConfigMap change: a pod
+   started before the new ConfigMap answers 403 on both routes while its health
+   checks pass, and every rebuild in step 4 fails. Apply the ConfigMap, then:
+
+   ```bash
+   kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/nginx-workflow-approval-gateway
+   kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/nginx-workflow-approval-gateway
+   for pod in $(kubectl --context "${KCTX:?}" -n control-plane get pods \
+       -l app=nginx-workflow-approval-gateway -o name); do
+     printf '%s %s\n' "$pod" "$(kubectl --context "${KCTX:?}" -n control-plane exec "$pod" -- \
+       grep -c 'location = /api/v1/mcp-host/session-catalog/' /etc/nginx/nginx.conf)"
+   done
+   ```
+
+   Set `KCTX` as in step 1: with `${KCTX:?}` each command refuses to run
+   when it is unset instead of falling back to your current context. Every
+   pod must print `2`, one per route. A pod that prints `0` still runs
+   the old configuration: wait until old pods finish terminating and run the
+   loop again. A `/health` check does not tell the two configurations apart.
+4. **Rebuild every Host's catalog** once:
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/rebuild-session-catalog.sh --all
+   ```
+
+   The script writes the `clerum.io/session-catalog-rebuild` annotation on
+   each Host. host-context-controller registers the request with control-api,
+   control-api wakes the Host (suspended ones too), and the Host sends a full
+   snapshot of its sessions. The script waits for each Host's
+   `clerum.io/session-catalog-rebuild-result` annotation and prints one row
+   per Host (status, rows, error). It needs `jq` and `openssl`. Exit codes:
+   `0` every Host completed, `1` a Host failed or the run was superseded, `2`
+   a usage error, a request it could not write, or Host reads that keep
+   failing, `3` timeout (27 min by default). A `1` can come with `pending`
+   rows, as a `3` always does: those Hosts are still rebuilding. A `2` can
+   come after some or all of the requests were written. In those cases do
+   not start another run right away: a new run supersedes the one in
+   progress. Keep the nonce the script logs (`nonce=…`, next to the Host
+   namespace as `namespace=…`) and read each Host's result:
+
+   ```bash
+   kubectl --context "$KCTX" -n <host-namespace> get hosts.clerum.io/<host> \
+     -o jsonpath='{.metadata.annotations.clerum\.io/session-catalog-rebuild-result}'
+   ```
+
+   The result reads `<nonce>:<status>:<rows>:<error>` and counts only when it
+   starts with this run's nonce. When every Host that got the request has
+   one, rebuild with `--host <ref>` the Hosts that ended `failed` (a
+   `superseded` Host is already in a newer run) and the Hosts whose `clerum.io/session-catalog-rebuild` annotation does
+   not carry the nonce (a `2` while writing the requests leaves the Hosts
+   after the failed one without it). `--help` lists every option.
+5. **Ship the Desktop App** that shows All sessions only after the rebuild
+   completed.
+
+Run the rebuild again for every Host after you rotate the title key or change
+`SESSION_CATALOG_TITLE_KEY_VERSION` (stored titles are unreadable under the
+new key until the Host writes them again), and for a Host after a Host
+restore. After a key or version change, restart control-api first and wait
+until its rollout has finished: control-api reads both values only when it
+starts, and a rebuild served by the old process completes with every title
+written under the old key.
+
+```bash
+kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/control-api
+kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/control-api
+```
+
+control-api runs one replica with the `Recreate` strategy, so once
+`rollout status` returns no old process is serving. After a rotation because
+the key leaked, the rebuild is also what replaces the titles
+encrypted under the old key in the database.
