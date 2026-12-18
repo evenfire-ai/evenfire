@@ -1296,19 +1296,30 @@ until you rebuild the catalog once. Do these steps in order:
 
    ```bash
    KCTX=<your-context>
-   if [ -z "$(kubectl --context "$KCTX" -n control-plane get secret control-api-secrets \
-         -o jsonpath='{.data.SESSION_CATALOG_TITLE_ENCRYPTION_KEY}')" ]; then
-     KEY=$(openssl rand -hex 32)
+   if ! STATE=$(kubectl --context "$KCTX" -n control-plane get secret control-api-secrets \
+         -o jsonpath='{.metadata.resourceVersion} {.data.SESSION_CATALOG_TITLE_ENCRYPTION_KEY}') \
+       || [ -z "${STATE%% *}" ]; then
+     echo "could not read control-api-secrets: nothing written" >&2
+   elif [ -n "${STATE#* }" ]; then
+     echo "the key is already set: nothing written"
+   elif ! KEY=$(openssl rand -hex 32) || [ "${#KEY}" -ne 64 ]; then
+     echo "could not generate the key: nothing written" >&2
+   else
      # printf is a shell builtin: the key goes through stdin, never through
-     # kubectl's command line.
-     printf '{"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' "$KEY" \
+     # kubectl's command line. The resourceVersion read above makes the API
+     # server refuse the patch with a conflict if the Secret changed since.
+     printf '{"metadata":{"resourceVersion":"%s"},"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' \
+         "${STATE%% *}" "$KEY" \
        | kubectl --context "$KCTX" -n control-plane patch secret control-api-secrets \
            --type merge --patch-file /dev/stdin
    fi
    ```
 
    The guard leaves an existing key alone: overwriting it is an unplanned
-   rotation that makes every stored title unreadable. Store `$KEY` where you
+   rotation that makes every stored title unreadable. It writes nothing when
+   it cannot read the Secret or generate the key. If the patch fails with a
+   conflict, the Secret changed between the read and the write: run the block
+   again, and it leaves a key that is now set alone. Store `$KEY` where you
    keep your other cluster secrets, then `unset KEY`; do not read it back with
    `kubectl get secret`. The key is not
    needed for disaster recovery: if it is lost, set a new key and change
