@@ -27,6 +27,11 @@ const NOTICE_KINDS: ReadonlySet<ChannelContextNoticeKind> = new Set<ChannelConte
 /** Characters that end a line of the rendered block (X8 renders one line per message). */
 export const CHANNEL_CONTEXT_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
 
+/** A Slack message `ts` (`1765000000.000100`): channel-reader copies it from Slack. */
+const SLACK_MESSAGE_TS = /^\d+\.\d+$/
+/** A Slack user id (`U0MEMBER001`): channel-reader copies it from the message's `user`. */
+const SLACK_USER_ID = /^[A-Z0-9]+$/
+
 export function isChannelContextNoticeKind(value: unknown): value is ChannelContextNoticeKind {
   return NOTICE_KINDS.has(value as ChannelContextNoticeKind)
 }
@@ -45,8 +50,10 @@ function isCount(value: unknown): value is number {
 
 /**
  * Checks the shape of `IncomingMessage.channelContext` (the `slack.context.v1`
- * body channel-reader builds): kind, scope, author enum, field types, at most
- * {@link CHANNEL_CONTEXT_MAX_MESSAGES} messages and
+ * body channel-reader builds): kind, scope, author enum, field types, each
+ * `ts` and `authorId` in Slack's id form (so neither can forge a line of the
+ * rendered block), at most one `root` and only on thread scope (the renderer
+ * shows one root), at most {@link CHANNEL_CONTEXT_MAX_MESSAGES} messages and
  * {@link CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes of text. Pure: it imports
  * no configuration and no logger, so it can run on any built body.
  */
@@ -74,6 +81,7 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
     }
   }
   let textBytes = 0
+  let roots = 0
   for (const entry of value.messages) {
     if (!isRecord(entry)) {
       return { ok: false, reason: 'channelContext.messages entries must be objects' }
@@ -97,6 +105,9 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
         reason: 'channelContext message ts and authorId must not contain line breaks',
       }
     }
+    if (!SLACK_MESSAGE_TS.test(entry.ts) || !SLACK_USER_ID.test(entry.authorId)) {
+      return { ok: false, reason: 'channelContext message ts and authorId must be Slack ids' }
+    }
     if (!AUTHORS.has(entry.author as ChannelContextAuthor)) {
       return { ok: false, reason: 'channelContext message author is not a known author' }
     }
@@ -105,6 +116,15 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
     }
     if (entry.root !== undefined && entry.root !== true) {
       return { ok: false, reason: 'channelContext message root must be true when present' }
+    }
+    if (entry.root === true) {
+      roots += 1
+      if (roots > 1) {
+        return { ok: false, reason: 'channelContext must hold at most one root message' }
+      }
+      if (value.scope === 'channel') {
+        return { ok: false, reason: 'channelContext root is only valid on thread scope' }
+      }
     }
     textBytes += Buffer.byteLength(entry.text, 'utf8')
     if (textBytes > CHANNEL_CONTEXT_MAX_TEXT_BYTES) {
