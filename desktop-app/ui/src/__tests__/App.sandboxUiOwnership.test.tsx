@@ -299,6 +299,7 @@ function makeController(): AppController {
     captureWorkspaceNavigation: vi.fn(() => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
+      agentWorkspaceAgent: controller.agentWorkspaceAgent,
       selectedAgentRoute: controller.selectedAgentRoute,
       appsPickerActive: controller.appsPickerActive,
       lastActiveChatTabId:
@@ -311,6 +312,7 @@ function makeController(): AppController {
       const restoredIntent = beginNavigationIntent()
       controller.workspaceTabs = snapshot.workspaceTabs
       controller.selectedAgent = snapshot.selectedAgent
+      controller.agentWorkspaceAgent = snapshot.agentWorkspaceAgent
       controller.selectedAgentRoute = snapshot.selectedAgentRoute
       controller.appsPickerActive = snapshot.appsPickerActive
       controller.lastActiveChatTabId = snapshot.lastActiveChatTabId
@@ -319,6 +321,7 @@ function makeController(): AppController {
     }),
     navItem: DESKTOP_ROUTES.chat,
     selectedAgent: null,
+    agentWorkspaceAgent: null,
     selectedAgentRoute: null,
     selectedContext: null,
     selectedTeam: null,

@@ -89,18 +89,27 @@ describe('useNavigationController — agent-centric navigation (Fase 2)', () => 
     expect(result.current.selectedAgentRoute).toBe('mcp-servers')
   })
 
-  it('handleBackToAgents resets the workspace route to Connectors', () => {
+  it('handleBackToAgents returns to the fleet without dropping the chat agent', () => {
     const { result } = renderHook(() => useNavigationController())
-    act(() => result.current.setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.activity))
+    act(() => {
+      result.current.setSelectedAgent('jose')
+      result.current.setAgentWorkspaceAgent('jose')
+      result.current.setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.activity)
+    })
     act(() => result.current.handleBackToAgents())
-    expect(result.current.selectedAgent).toBeNull()
+    expect(result.current.agentWorkspaceAgent).toBeNull()
+    expect(result.current.selectedAgent).toBe('jose')
     expect(result.current.selectedAgentRoute).toBe('mcp-servers')
   })
 
   it('opening chat/agents from the nav resets the route to Connectors', () => {
     const { result } = renderHook(() => useNavigationController())
-    act(() => result.current.setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.members))
+    act(() => {
+      result.current.setAgentWorkspaceAgent('jose')
+      result.current.setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.members)
+    })
     act(() => result.current.handleNavSelect(DESKTOP_ROUTES.agents))
+    expect(result.current.agentWorkspaceAgent).toBeNull()
     expect(result.current.selectedAgentRoute).toBe('mcp-servers')
   })
 
