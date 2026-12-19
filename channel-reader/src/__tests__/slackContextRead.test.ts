@@ -1424,10 +1424,11 @@ describe('slackContextRead users.info cap per read (C-UI1)', () => {
     for (const id of omitted) expect(JSON.stringify(body)).not.toContain(`${id} says`)
   })
 
-  it('T-UI1-3b: a thread read ranks a sender seen only in the root last, past the cap', async () => {
+  /** A thread whose root is from an unlinked full member seen only in the root, with `repliers` replies. */
+  async function rootOnlyThreadRead(repliers: number) {
     const { adapter, readClient } = await connectedAdapter()
     const rootSender = 'U0ROOTONLY1'
-    const replySenders = crowdIds(51)
+    const replySenders = crowdIds(repliers)
     serveUsers(readClient.users.info, fullMemberBodies([rootSender, ...replySenders]))
     const userAccounts = vi.spyOn(adapter, 'readUserAccounts')
     const thread = [
@@ -1440,15 +1441,65 @@ describe('slackContextRead users.info cap per read (C-UI1)', () => {
       contextSenders: classifier().contextSenders,
       userAccounts: adapter.readUserAccounts.bind(adapter),
     })
+    return { body, readClient, rootSender, replySenders, userAccounts }
+  }
 
-    const newestFirst = [...[...replySenders].reverse(), rootSender]
-    expect(userAccounts.mock.calls[0]![0]).toEqual(newestFirst)
+  it("T-UI1-3b: a thread read asks about the root's sender first, so the cap leaves out the oldest repliers", async () => {
+    const { body, readClient, rootSender, replySenders, userAccounts } =
+      await rootOnlyThreadRead(51)
+
+    const rootFirst = [rootSender, ...[...replySenders].reverse()]
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    expect(userAccounts.mock.calls[0]![0]).toEqual(rootFirst)
     expect(readClient.users.info).toHaveBeenCalledTimes(LOOKUP_CAP)
-    // Witness: the 50 newest repliers are kept; the oldest replier and the
-    // root-only sender are past the cap and counted.
-    expect(body.messages.map(message => message.authorId)).toEqual(replySenders.slice(1))
-    expect(body.messages.some(message => message.root)).toBe(false)
+    expect(readClient.users.info.mock.calls.map(([args]) => args.user)).toEqual(
+      rootFirst.slice(0, LOOKUP_CAP)
+    )
+    // Witness: the root is kept with the 49 newest repliers; the 2 oldest
+    // repliers are past the cap and counted.
+    expect(body.messages[0]).toMatchObject({ authorId: rootSender, text: 'root says', root: true })
+    expect(body.messages.slice(1).map(message => message.authorId)).toEqual(replySenders.slice(2))
     expect(body.omittedOutside).toBe(2)
+    for (const id of replySenders.slice(0, 2))
+      expect(JSON.stringify(body)).not.toContain(`${id} says`)
+  })
+
+  it("S14 R2-L4 repro: with 60 repliers the root's sender is still asked and kept", async () => {
+    const { body, readClient, rootSender, replySenders } = await rootOnlyThreadRead(60)
+
+    expect(readClient.users.info).toHaveBeenCalledTimes(LOOKUP_CAP)
+    expect(readClient.users.info.mock.calls[0]![0]).toEqual({ user: rootSender })
+    // Witness: the body rows, root first.
+    expect(body.messages[0]).toMatchObject({ authorId: rootSender, root: true })
+    expect(body.messages).toHaveLength(LOOKUP_CAP)
+    expect(body.messages.slice(1).map(message => message.authorId)).toEqual(replySenders.slice(11))
+    expect(body.omittedOutside).toBe(11)
+  })
+
+  it('S15 a root sender that also replies is listed once, first', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const rootSender = 'U0ROOTREPLY'
+    const others = crowdIds(3)
+    serveUsers(readClient.users.info, fullMemberBodies([rootSender, ...others]))
+    const userAccounts = vi.spyOn(adapter, 'readUserAccounts')
+
+    await readOk(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: rootSender, text: 'root says' },
+          msg(1, others[0]!, 'first reply'),
+          msg(2, rootSender, 'root sender replies'),
+          msg(3, others[1]!, 'third reply'),
+          msg(4, others[2]!, 'newest reply'),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    })
+
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    // Witness: the other senders follow, newest first.
+    expect(userAccounts.mock.calls[0]![0]).toEqual([rootSender, others[2], others[1], others[0]])
   })
 })
 

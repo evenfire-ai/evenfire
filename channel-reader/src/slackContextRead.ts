@@ -12,11 +12,12 @@
  * allowlisted external bot on a post that carries `bot_id`) enters the body.
  * Every other message is counted in `omittedOutside` and its text dropped
  * here, so it never reaches the Host. An unlinked full member is included only
- * when `users.info` was asked about it on this read or its answer is cached:
- * one read asks about at most the 50 newest uncached unclassified senders
- * (C-UI1), so on a cold read of a busy conversation an older full member is
- * counted in `omittedOutside` until a later read, with the newer answers
- * cached, asks about it.
+ * when `users.info` answered about it on this read or its answer is cached:
+ * one read asks about at most 50 uncached unclassified senders, the thread
+ * root's sender first and then the newest (C-UI1), and stops asking at a call
+ * Slack did not answer, so on a cold read of a busy conversation an older full
+ * member is counted in `omittedOutside` until a later read, with the earlier
+ * answers cached, asks about it.
  */
 import { slackErrorCode } from './channels/slackDelivery'
 import type { ProviderTargetIdentity } from './types'
@@ -383,11 +384,13 @@ export function isFullWorkspaceMember(
  * The distinct senders of the window and its root that the classification
  * answer left unclassified: in none of `members`, `thisBot`, `evenfireBots`,
  * `readableExternalBots`, and not Slackbot (SLACK_SLACKBOT_USER_ID). These,
- * and only these, are looked up with `users.info`. Order: newest first, by the newest message each sender has in
- * the window; a sender whose only message is the thread root comes last. The
- * lookup asks at most SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders
- * in this order (C-UI1), so the senders it leaves out are the oldest, whose
- * messages the character stop drops first.
+ * and only these, are looked up with `users.info`. Order: the thread root's
+ * sender first, then the window's senders newest first, by the newest message
+ * each has in the window; each id once. The lookup asks at most
+ * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders in this order
+ * (C-UI1) and stops at a failure, so the senders it leaves out are the oldest
+ * repliers, whose messages the character stop drops first, never the root's
+ * sender, whose message a thread read keeps outside N.
  */
 export function slackContextUnresolvedSenders(
   window: SlackContextWindow,
@@ -399,14 +402,14 @@ export function slackContextUnresolvedSenders(
     ...answer.readableExternalBots,
     ...(answer.thisBot === null ? [] : [answer.thisBot]),
   ])
-  const newestFirst = new Set<string>()
+  const ordered = new Set<string>()
+  const rootSender = window.root ? senderOf(window.root) : null
+  if (rootSender) ordered.add(rootSender)
   for (let index = window.messages.length - 1; index >= 0; index -= 1) {
     const sender = senderOf(window.messages[index]!)
-    if (sender) newestFirst.add(sender)
+    if (sender) ordered.add(sender)
   }
-  const rootSender = window.root ? senderOf(window.root) : null
-  if (rootSender) newestFirst.add(rootSender)
-  return [...newestFirst].filter(id => !classified.has(id) && id !== SLACK_SLACKBOT_USER_ID)
+  return [...ordered].filter(id => !classified.has(id) && id !== SLACK_SLACKBOT_USER_ID)
 }
 
 type IncludedAuthor = Exclude<SlackContextAuthor, 'evenfire_notice'>
