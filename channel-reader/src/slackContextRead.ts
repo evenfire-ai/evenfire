@@ -585,7 +585,8 @@ export interface SlackContextReadSources {
   contextSenders?: (request: SlackContextSendersRequest) => Promise<SlackContextSendersResult>
   /**
    * `users.info` for the senders the classification left unclassified, given
-   * newest first: a key per id answered, `null` when Slack does not show the
+   * in slackContextUnresolvedSenders order (the thread root's sender first,
+   * then newest first): a key per id answered, `null` when Slack does not show the
    * user. An id with no key (past the adapter's per-read cap, C-UI1, a call
    * Slack did not answer, or not asked after such a call) is not checked on
    * this read and is excluded. Rejects when a lookup fails in any other way.
