@@ -933,10 +933,12 @@ describe('unresolved notice link', () => {
     const { deliver, sendMessage } = buildReader({ medium: 'teams', profileUiUrl: undefined })
     await deliver()
     expect(sendMessage.mock.calls[0][1]).toBe(
-      "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+      "I can't accept messages from this Teams account. Teams can recognize an already linked " +
+        'organization account automatically; if it is not linked, open the profile UI, go to ' +
+        'Social channels > Teams and choose Connect Teams. ' +
         'If you think you should already have access, contact your admin.'
     )
+    expect(sendMessage.mock.calls[0][1]).not.toContain('Connect Microsoft Teams')
     expect(sendMessage.mock.calls[0][1]).not.toContain('undefined')
     expect(sendMessage.mock.calls[0][1]).not.toContain('/channels')
   })
@@ -957,15 +959,17 @@ describe('unresolved notice link', () => {
 })
 
 // Every refused sender of a medium gets the same notice. The Slack copy names no
-// email address; the Teams copy points to Connect Microsoft Teams.
+// email address; the Teams copy presents automatic recognition first and names
+// the Connect Teams button.
 describe('unresolved sender notice copy', () => {
   const slackCopy =
     "I can't accept messages from this Slack account. Contact your organization's admin. " +
     'If you have an Evenfire account, link this Slack account from your Evenfire ' +
     'profile: Social channels > Slack.'
   const teamsCopy =
-    "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-    'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+    "I can't accept messages from this Teams account. Teams can recognize an already linked " +
+    'organization account automatically; if it is not linked, open the profile UI, go to ' +
+    'Social channels > Teams and choose Connect Teams. ' +
     'If you think you should already have access, contact your admin.'
 
   it('sends the Slack copy once, with no email address in it', async () => {
@@ -981,7 +985,7 @@ describe('unresolved sender notice copy', () => {
     expect(text).not.toContain('@')
   })
 
-  it('sends the Teams copy once: the Connect Microsoft Teams text, no email', async () => {
+  it('sends the Teams copy once: automatic recognition first, then the Connect Teams button, no email', async () => {
     const { deliver, sendMessage, authorizeProviderMessage } = buildReader({
       medium: 'teams',
       profileUiUrl: undefined,
@@ -991,6 +995,9 @@ describe('unresolved sender notice copy', () => {
     expect(sendMessage).toHaveBeenCalledTimes(1)
     const text = String(sendMessage.mock.calls[0][1])
     expect(text).toBe(teamsCopy)
+    expect(text).not.toContain('Connect Microsoft Teams')
+    expect(text.indexOf('automatically')).toBeGreaterThan(-1)
+    expect(text.indexOf('automatically')).toBeLessThan(text.indexOf('Connect Teams'))
     expect(text).not.toMatch(/email/i)
     expect(text).not.toContain('Slack')
     expect(text).not.toContain('@')

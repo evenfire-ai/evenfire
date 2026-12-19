@@ -10,14 +10,20 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
+import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
   disableIdentityByIdForUser,
   listActiveIdentitiesWithoutAccount,
 } from '../src/services/externalChannelIdentityRevocationService.js'
 import {
   disableCommunicationChannelAccounts,
+  disableExternalChannelIdentityKey,
   resolveExternalChannelSender,
 } from '../src/services/externalChannelIdentityService.js'
+import {
+  slackChannelMediumAdapter,
+  teamsChannelMediumAdapter,
+} from '../src/services/externalChannelMediumAdapters.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   confirmMediumLinkSessionFromReader,
@@ -25,6 +31,13 @@ import {
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import {
+  TEAMS_FIXTURE,
+  slackFixtureChannel,
+  slackFixtureSecretData,
+  teamsFixtureChannel,
+  teamsFixtureSecretData,
+} from './helpers/teamsIdentityFixtures.js'
 import './realPostgres.requirement.ts'
 
 // Ending an external channel identity by its id (the person's and the
@@ -86,8 +99,17 @@ const NS = 'channels'
 const SENDER = 'U0SENDER1'
 const CONV = 'D0CONV1'
 const BOT_TOKEN = 'xoxb-fixture-token'
+const TEAMS_SENDER_B = 'teams-sender-fixture-b'
+const TEAMS_OBJECT_ID = TEAMS_FIXTURE.objectUserId
 
-type ChannelFixture = { users: string[] }
+type ChannelFixture = {
+  resource: {
+    metadata: { name: string; namespace: string }
+    spec: Record<string, unknown>
+  }
+  secretName: string
+  secretData: Record<string, string>
+}
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -107,26 +129,44 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
   let closeSlack: () => Promise<void>
   const slack = { email: null as string | null, authCalls: 0, usersInfoCalls: 0 }
   const channels = new Map<string, ChannelFixture>()
+  let beforeGetResource: ((namespace: string, name: string) => Promise<void> | void) | null = null
 
   const gateway = {
     async getResource(plural: string, name: string, namespace: string) {
+      if (beforeGetResource) await beforeGetResource(namespace, name)
       const channel = channels.get(`${namespace}/${name}`)
       if (plural !== 'communicationchannels' || !channel) throw notFound()
-      return {
-        metadata: { name, namespace },
-        spec: {
-          hostRef: HOST,
-          credentialsSecretRef: { name: `cc-${name}-credentials` },
-          slackSettings: { workspaceId: WORKSPACE },
-          access: { users: channel.users },
-        },
+      return structuredClone(channel.resource)
+    },
+    async getSecret(name: string, namespace: string) {
+      const channel = [...channels.values()].find(
+        candidate =>
+          candidate.resource.metadata.namespace === namespace && candidate.secretName === name
+      )
+      if (!channel) throw notFound()
+      return { data: structuredClone(channel.secretData) }
+    },
+    async listResource(plural: string) {
+      if (plural !== 'communicationchannels') return []
+      return [...channels.values()].map(channel => structuredClone(channel.resource))
+    },
+    async mutateResource(
+      plural: string,
+      name: string,
+      mutate: (current: unknown) => unknown,
+      namespace?: string
+    ) {
+      const key = `${namespace ?? NS}/${name}`
+      const channel = channels.get(key)
+      if (plural !== 'communicationchannels' || !channel) throw notFound()
+      const result = mutate(structuredClone(channel.resource))
+      if (result && typeof result === 'object') {
+        channel.resource = {
+          ...channel.resource,
+          ...(result as Record<string, unknown>),
+        } as ChannelFixture['resource']
       }
-    },
-    async getSecret() {
-      return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
-    },
-    async listResource() {
-      return []
+      return structuredClone(channel.resource)
     },
   } as unknown as K8sGateway
 
@@ -216,6 +256,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     slack.authCalls = 0
     slack.usersInfoCalls = 0
     channels.clear()
+    beforeGetResource = null
   })
 
   async function insertUser(email: string): Promise<string> {
@@ -229,8 +270,234 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
   }
 
   function addChannel(name: string, users: string[]): string {
-    channels.set(`${NS}/${name}`, { users })
+    const resource = slackFixtureChannel({
+      name,
+      accessUsers: users,
+      secretName: `cc-${name}-credentials`,
+    })
+    channels.set(`${NS}/${name}`, {
+      resource: {
+        metadata: { name, namespace: NS },
+        spec: resource.spec as Record<string, unknown>,
+      },
+      secretName: `cc-${name}-credentials`,
+      secretData: slackFixtureSecretData(BOT_TOKEN),
+    })
     return `${NS}/${name}`
+  }
+
+  function addTeamsChannel(
+    name: string,
+    options: {
+      users?: string[]
+      teams?: string[]
+      hostRef?: string
+      tenantId?: string
+      senderIds?: string[]
+      conversationId?: string
+    } = {}
+  ): string {
+    const resource = teamsFixtureChannel({
+      name,
+      hostRef: options.hostRef,
+      tenantId: options.tenantId,
+      secretName: `teams-${name}-credentials`,
+      accessUsers: options.users,
+      accessTeams: options.teams,
+    })
+    if (options.senderIds || options.conversationId) {
+      ;(resource.spec as Record<string, unknown>).teams = [
+        {
+          channelId: options.conversationId ?? TEAMS_FIXTURE.conversationId,
+          tenantId: options.tenantId ?? TEAMS_FIXTURE.tenantId,
+          userIds: options.senderIds ?? [],
+        },
+      ]
+    }
+    channels.set(`${NS}/${name}`, {
+      resource: {
+        metadata: { name, namespace: NS },
+        spec: resource.spec as Record<string, unknown>,
+      },
+      secretName: `teams-${name}-credentials`,
+      secretData: teamsFixtureSecretData(),
+    })
+    return `${NS}/${name}`
+  }
+
+  function addSlackChannelWithGroups(name: string, users: string[], senderIds: string[]): string {
+    const resource = slackFixtureChannel({
+      name,
+      accessUsers: users,
+      secretName: `cc-${name}-credentials`,
+    })
+    ;(resource.spec as Record<string, unknown>).slack = [
+      {
+        workspaceId: WORKSPACE,
+        channelId: CONV,
+        userIds: senderIds,
+      },
+    ]
+    channels.set(`${NS}/${name}`, {
+      resource: {
+        metadata: { name, namespace: NS },
+        spec: resource.spec as Record<string, unknown>,
+      },
+      secretName: `cc-${name}-credentials`,
+      secretData: slackFixtureSecretData(BOT_TOKEN),
+    })
+    return `${NS}/${name}`
+  }
+
+  function teamsIdentityFields(overrides: Record<string, unknown> = {}) {
+    return {
+      medium: 'teams',
+      providerUserId: TEAMS_FIXTURE.senderId,
+      providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+      providerDirectoryUserId: TEAMS_OBJECT_ID,
+      providerChannelId: TEAMS_FIXTURE.conversationId,
+      providerChannelType: 'channel',
+      ...overrides,
+    }
+  }
+
+  function resolveTeams(
+    input: {
+      senderId?: string
+      objectId?: string | null
+      tenantId?: string
+      channelName?: string
+      conversationId?: string
+    } = {}
+  ) {
+    return resolveExternalChannelSender(
+      {
+        providerUserId: input.senderId ?? TEAMS_FIXTURE.senderId,
+        providerWorkspaceId: input.tenantId ?? TEAMS_FIXTURE.tenantId,
+        providerDirectoryUserId: input.objectId === undefined ? TEAMS_OBJECT_ID : input.objectId,
+        serviceUrl: TEAMS_FIXTURE.serviceUrl,
+        providerChannelId: input.conversationId ?? TEAMS_FIXTURE.conversationId,
+        providerChannelType: 'channel',
+        providerTarget: {
+          hostRef: HOST,
+          communicationChannelNamespace: NS,
+          communicationChannelName: input.channelName ?? TEAMS_FIXTURE.teamsChannelName,
+        },
+      },
+      { gateway },
+      teamsChannelMediumAdapter
+    )
+  }
+
+  async function teamsCodeLink(
+    userId: string,
+    options: {
+      senderId?: string
+      objectId?: string
+      channelName?: string
+      conversationId?: string
+    } = {}
+  ) {
+    const session = await createMediumLinkSession({
+      userId,
+      medium: 'teams',
+      providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+      communicationChannelRef: `${NS}/${options.channelName ?? TEAMS_FIXTURE.teamsChannelName}`,
+    })
+    return confirmMediumLinkSessionFromReader({
+      nonce: session.nonce,
+      identity: {
+        medium: 'teams',
+        providerUserId: options.senderId ?? TEAMS_FIXTURE.senderId,
+        providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+        providerDirectoryUserId: options.objectId ?? TEAMS_OBJECT_ID,
+        providerChannelId: options.conversationId ?? TEAMS_FIXTURE.conversationId,
+        communicationChannelRef: `${NS}/${options.channelName ?? TEAMS_FIXTURE.teamsChannelName}`,
+      },
+      adapter: teamsChannelMediumAdapter,
+    })
+  }
+
+  async function insertTeamsIdentity(
+    userId: string,
+    options: {
+      objectId?: string
+      reason?: 'user_unlink' | 'admin_removal' | 'retire' | null
+      origin?: 'email' | 'code'
+    } = {}
+  ): Promise<string> {
+    const reason = options.reason ?? null
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO external_channel_identities
+         (user_id, medium, provider_scope_id, provider_account_id, origin,
+          disabled_at, disabled_reason)
+       VALUES ($1, 'teams', $2, $3, $4, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, $5)
+       RETURNING id`,
+      [
+        userId,
+        TEAMS_FIXTURE.tenantId,
+        (options.objectId ?? TEAMS_OBJECT_ID).toLowerCase(),
+        options.origin ?? 'code',
+        reason,
+      ]
+    )
+    return result.rows[0]!.id
+  }
+
+  async function insertTeamsAccount(params: {
+    userId: string
+    senderId?: string
+    objectId?: string | null
+    ref?: string
+    channelId?: string
+  }): Promise<string> {
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_directory_user_id, provider_workspace_id,
+          provider_channel_id, communication_channel_ref, verified_at, projected)
+       VALUES ($1, 'teams', $2, $3, $4, $5, $6, now(), true)
+       RETURNING id`,
+      [
+        params.userId,
+        params.senderId ?? TEAMS_FIXTURE.senderId,
+        params.objectId === undefined
+          ? TEAMS_OBJECT_ID.toLowerCase()
+          : params.objectId === null
+            ? null
+            : params.objectId.toLowerCase(),
+        TEAMS_FIXTURE.tenantId,
+        params.channelId ?? TEAMS_FIXTURE.conversationId,
+        params.ref ?? `${NS}/${TEAMS_FIXTURE.teamsChannelName}`,
+      ]
+    )
+    return result.rows[0]!.id
+  }
+
+  async function rememberUserPreferredAccount(userId: string, accountId: string) {
+    await pool.query(
+      `INSERT INTO user_notification_preferences(user_id, preferred_medium, preferred_account_id)
+       VALUES ($1, 'teams', $2)
+       ON CONFLICT (user_id)
+       DO UPDATE SET preferred_account_id = EXCLUDED.preferred_account_id`,
+      [userId, accountId]
+    )
+  }
+
+  async function retirePlatformUser(userId: string) {
+    const actorId = randomUUID()
+    await pool.query(
+      `INSERT INTO control_admin_users (id, username, password_hash, role, status)
+       VALUES ($1, $2, 'revocation-retire-fixture', 'admin', 'active')`,
+      [actorId, `revocation-actor-${actorId}`]
+    )
+    return retireDesktopUser(
+      { kind: 'control_admin', controlAdminId: actorId },
+      userId,
+      'teams revocation fixture',
+      `retire-${randomUUID()}`,
+      `retire-request-${randomUUID()}`,
+      { retainWithoutLinkHistory: true }
+    )
   }
 
   function resolve(channelName: string, conv = CONV) {
@@ -238,6 +505,8 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       {
         providerUserId: SENDER,
         providerWorkspaceId: WORKSPACE,
+        providerDirectoryUserId: null,
+        serviceUrl: null,
         providerChannelId: conv,
         providerChannelType: 'im',
         providerTarget: {
@@ -246,7 +515,8 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
           communicationChannelName: channelName,
         },
       },
-      { gateway }
+      { gateway },
+      slackChannelMediumAdapter
     )
   }
 
@@ -266,6 +536,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
         providerChannelId: CONV,
         communicationChannelRef: `${NS}/${channelName}`,
       },
+      adapter: slackChannelMediumAdapter,
     })
   }
 
@@ -322,6 +593,28 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     return { userId, ref, identityId: identity!.id }
   }
 
+  /** The ISO 8601 creation time of one identity row, as the lists return it. */
+  async function identityCreatedAt(identityId: string): Promise<string> {
+    const { rows } = await pool.query<{ created_at: Date }>(
+      `SELECT created_at FROM external_channel_identities WHERE id = $1`,
+      [identityId]
+    )
+    expect(rows).toHaveLength(1)
+    return rows[0]!.created_at.toISOString()
+  }
+
+  /** The service's list and the answers of the administrator's and the person's list routes. */
+  async function everyList(userId: string) {
+    const service = await listActiveIdentitiesWithoutAccount(userId)
+    const admin = await request(adminApp())
+      .get(`/admin/users/${userId}/workflow-approval-mediums`)
+      .expect(200)
+    const person = await request(personApp(userId))
+      .get('/external/workflow-approval-mediums')
+      .expect(200)
+    return { service, admin: admin.body, person: person.body }
+  }
+
   describe('lists of identities without an account row', () => {
     it('an identity with an active account row is not listed; after its channel is deleted both lists show it', async () => {
       const ana = await insertUser('ana@example.test')
@@ -371,26 +664,220 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toEqual([])
     })
 
-    it('a list holds only Slack identities; an active Teams identity of the person is not listed', async () => {
-      const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
-      await pool.query(
+    it.each([
+      ['the Teams row is disabled', 'row'],
+      ['the Teams channel is deleted', 'channel'],
+    ] as const)(
+      'a Teams identity whose key has an active Teams row is not listed; after %s both lists show it next to the Slack identity',
+      async (_label, ending) => {
+        const { userId: ana, identityId: slackIdentityId } =
+          await identityLeftByChannelDeletion('ana@example.test')
+        const teamsRef = addTeamsChannel('teams-a', { users: [ana] })
+        const teamsIdentityId = await insertTeamsIdentity(ana)
+        // The row's sender id differs from the object id: only the object-id
+        // column holds the identity's account.
+        const teamsRowId = await insertTeamsAccount({ userId: ana, ref: teamsRef })
+        const slackListed = {
+          id: slackIdentityId,
+          medium: 'slack',
+          providerWorkspaceId: WORKSPACE,
+          createdAt: await identityCreatedAt(slackIdentityId),
+        }
+
+        // The Slack identity in the same answers and the Teams row among the
+        // items are the witnesses that the lists were read.
+        const before = await everyList(ana)
+        expect(before.service).toEqual([slackListed])
+        expect(before.admin.identities).toEqual([slackListed])
+        expect(before.admin.items.map((item: { id: string }) => item.id)).toEqual([teamsRowId])
+        expect(before.person.identities).toEqual([slackListed])
+        expect(before.person.items.map((item: { id: string }) => item.id)).toEqual([teamsRowId])
+
+        if (ending === 'row') {
+          await pool.query(
+            `UPDATE workflow_approval_medium_accounts
+                SET disabled_at = now(), updated_at = now()
+              WHERE id = $1`,
+            [teamsRowId]
+          )
+        } else {
+          channels.delete(teamsRef)
+          await expect(disableCommunicationChannelAccounts(teamsRef)).resolves.toBe(1)
+        }
+
+        const teamsListed = {
+          id: teamsIdentityId,
+          medium: 'teams',
+          providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+          createdAt: await identityCreatedAt(teamsIdentityId),
+        }
+        const after = await everyList(ana)
+        expect(after.service).toEqual([slackListed, teamsListed])
+        expect(after.admin).toEqual({ items: [], identities: [slackListed, teamsListed] })
+        expect(after.person).toEqual({ items: [], identities: [slackListed, teamsListed] })
+      }
+    )
+
+    it('a row of another medium does not stand for an identity, even when its columns hold the same values', async () => {
+      const ana = await insertUser('ana@example.test')
+      const objectId = TEAMS_OBJECT_ID.toLowerCase()
+      const slackAccountId = 'U0COLLIDE1'
+      const teamsIdentityId = await insertTeamsIdentity(ana)
+      const slackIdentity = await pool.query<{ id: string }>(
         `INSERT INTO external_channel_identities
            (user_id, medium, provider_scope_id, provider_account_id, origin)
-         VALUES ($1, 'teams', 'tenant-fixture-1', 'teams-user-fixture-1', 'code')`,
-        [ana]
+         VALUES ($1, 'slack', $2, $3, 'code')
+         RETURNING id`,
+        [ana, TEAMS_FIXTURE.tenantId, slackAccountId]
       )
-      expect((await identities()).filter(row => row.active)).toHaveLength(2)
+      const slackIdentityId = slackIdentity.rows[0]!.id
 
-      // The Slack identity in the same answer is the witness that the list was read.
-      await expect(listActiveIdentitiesWithoutAccount(ana)).resolves.toMatchObject([
-        { id: identityId, medium: 'slack' },
-      ])
-      const listed = await request(adminApp())
-        .get(`/admin/users/${ana}/workflow-approval-mediums`)
-        .expect(200)
-      expect(listed.body.identities).toMatchObject([{ id: identityId, medium: 'slack' }])
-      expect(listed.body.identities).toHaveLength(1)
+      // An active Slack row in the tenant whose user id and directory id hold
+      // the Teams identity's object id.
+      const slackRef = addChannel('slack-a', [ana])
+      const slackRow = await pool.query<{ id: string }>(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, provider_directory_user_id, provider_workspace_id,
+            provider_channel_id, communication_channel_ref, verified_at, projected)
+         VALUES ($1, 'slack', $2, $2, $3, $4, $5, now(), true)
+         RETURNING id`,
+        [ana, objectId, TEAMS_FIXTURE.tenantId, CONV, slackRef]
+      )
+      // An active Teams row in the tenant whose sender id holds the Slack
+      // identity's account; its object id is another one.
+      const teamsRef = addTeamsChannel('teams-a', { users: [ana] })
+      const teamsRowId = await insertTeamsAccount({
+        userId: ana,
+        senderId: slackAccountId,
+        objectId: 'other-object-fixture',
+        ref: teamsRef,
+      })
+
+      const expected = [
+        {
+          id: teamsIdentityId,
+          medium: 'teams',
+          providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+          createdAt: await identityCreatedAt(teamsIdentityId),
+        },
+        {
+          id: slackIdentityId,
+          medium: 'slack',
+          providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+          createdAt: await identityCreatedAt(slackIdentityId),
+        },
+      ]
+      const lists = await everyList(ana)
+      expect(lists.service).toEqual(expected)
+      expect(lists.admin.identities).toEqual(expected)
+      expect(lists.person.identities).toEqual(expected)
+      // Both rows are active and listed as accounts in the same answers.
+      expect(lists.admin.items.map((item: { id: string }) => item.id).sort()).toEqual(
+        [slackRow.rows[0]!.id, teamsRowId].sort()
+      )
+      expect(lists.person.items.map((item: { id: string }) => item.id).sort()).toEqual(
+        [slackRow.rows[0]!.id, teamsRowId].sort()
+      )
     })
+  })
+
+  describe('delete of a Teams identity by its id', () => {
+    function listAs(actor: 'person' | 'administrator', userId: string) {
+      return actor === 'person'
+        ? request(personApp(userId)).get('/external/workflow-approval-mediums').expect(200)
+        : request(adminApp()).get(`/admin/users/${userId}/workflow-approval-mediums`).expect(200)
+    }
+
+    function deleteAs(actor: 'person' | 'administrator', userId: string, identityId: string) {
+      return actor === 'person'
+        ? request(personApp(userId)).delete(
+            `/external/workflow-approval-mediums/identities/${identityId}`
+          )
+        : request(adminApp()).delete(
+            `/admin/users/${userId}/workflow-approval-mediums/identities/${identityId}`
+          )
+    }
+
+    it.each([['person'], ['administrator']] as const)(
+      "an active Teams row of the key written after the list was read makes the %s's delete answer 409 and nothing changes",
+      async actor => {
+        const ana = await insertUser('ana@example.test')
+        const teamsRef = addTeamsChannel('teams-a', { users: [ana] })
+        const teamsIdentityId = await insertTeamsIdentity(ana)
+        const listed = await listAs(actor, ana)
+        expect(listed.body.identities).toMatchObject([{ id: teamsIdentityId, medium: 'teams' }])
+
+        // After the list read, an active Teams row of the key is written.
+        const rowId = await insertTeamsAccount({ userId: ana, ref: teamsRef })
+        const identitiesBefore = await identities()
+        expect(identitiesBefore).toEqual([
+          {
+            id: teamsIdentityId,
+            user_id: ana,
+            origin: 'code',
+            disabled_reason: null,
+            active: true,
+          },
+        ])
+        const rowsBefore = await accountSnapshot()
+        expect(rowsBefore).toMatchObject([{ id: rowId, disabled_at: null }])
+
+        const response = await deleteAs(actor, ana, teamsIdentityId).expect(409)
+
+        expect(response.body).toEqual({ error: 'identity_has_account' })
+        expect(await identities()).toEqual(identitiesBefore)
+        expect(await accountSnapshot()).toEqual(rowsBefore)
+      }
+    )
+
+    it.each([
+      ['user_unlink', 'person'],
+      ['admin_removal', 'administrator'],
+    ] as const)(
+      'a Teams identity with no active Teams row of its key is ended with %s by the %s; an active Slack row with the same values does not refuse it and no account row changes',
+      async (reason, actor) => {
+        const ana = await insertUser('ana@example.test')
+        const teamsRef = addTeamsChannel('teams-a', { users: [ana] })
+        const teamsIdentityId = await insertTeamsIdentity(ana)
+        const rowId = await insertTeamsAccount({ userId: ana, ref: teamsRef })
+        channels.delete(teamsRef)
+        await expect(disableCommunicationChannelAccounts(teamsRef)).resolves.toBe(1)
+        // An active Slack row in the tenant whose user id and directory id
+        // hold the Teams identity's object id.
+        const slackRef = addChannel('slack-a', [ana])
+        const objectId = TEAMS_OBJECT_ID.toLowerCase()
+        const slackRow = await pool.query<{ id: string }>(
+          `INSERT INTO workflow_approval_medium_accounts
+             (user_id, medium, provider_user_id, provider_directory_user_id, provider_workspace_id,
+              provider_channel_id, communication_channel_ref, verified_at, projected)
+           VALUES ($1, 'slack', $2, $2, $3, $4, $5, now(), true)
+           RETURNING id`,
+          [ana, objectId, TEAMS_FIXTURE.tenantId, CONV, slackRef]
+        )
+
+        const listed = await listAs(actor, ana)
+        expect(listed.body.identities).toMatchObject([{ id: teamsIdentityId, medium: 'teams' }])
+        const rowsBefore = await accountSnapshot()
+        expect(rowsBefore).toHaveLength(2)
+        expect(rowsBefore.find(row => row.id === rowId)!.disabled_at).not.toBeNull()
+        expect(rowsBefore.find(row => row.id === slackRow.rows[0]!.id)!.disabled_at).toBeNull()
+
+        await deleteAs(actor, ana, teamsIdentityId).expect(204)
+
+        expect(await identities()).toEqual([
+          {
+            id: teamsIdentityId,
+            user_id: ana,
+            origin: 'code',
+            disabled_reason: reason,
+            active: false,
+          },
+        ])
+        expect(await accountSnapshot()).toEqual(rowsBefore)
+        const after = await listAs(actor, ana)
+        expect(after.body.identities).toEqual([])
+      }
+    )
   })
 
   describe('delete by identity id', () => {
@@ -858,7 +1345,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     it.each([
       ['a Slack row without workspace', 'slack', null],
       // Same workspace and user ids as the Slack identity's key.
-      ['a Teams row', 'teams', WORKSPACE],
+      ['a Teams row without object id', 'teams', WORKSPACE],
     ] as const)(
       '%s keeps the plain delete and the identity stays',
       async (_label, medium, scope) => {
@@ -882,6 +1369,687 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
 
         expect((await accountSnapshot()).some(row => row.id === rows[0]!.id)).toBe(false)
         expect((await identities())[0]).toMatchObject({ id: identityId, active: true })
+      }
+    )
+  })
+
+  describe('delete of an already disabled Teams row (X23)', () => {
+    /** A Teams identity of the person and one row of its key, left disabled by the channel's deletion. */
+    async function teamsIdentityLeftByChannelDeletion(email: string) {
+      const userId = await insertUser(email)
+      const ref = addTeamsChannel('teams-a', { users: [userId] })
+      const identityId = await insertTeamsIdentity(userId)
+      const rowId = await insertTeamsAccount({ userId, ref })
+      channels.delete(ref)
+      await expect(disableCommunicationChannelAccounts(ref)).resolves.toBe(1)
+      expect(await accountSnapshot()).toEqual([
+        expect.objectContaining({ id: rowId, user_id: userId, disabled_at: expect.any(String) }),
+      ])
+      expect(await identities()).toEqual([
+        expect.objectContaining({ id: identityId, user_id: userId, active: true }),
+      ])
+      return { userId, ref, identityId, rowId }
+    }
+
+    it("R84: ends the person's identity with user_unlink when no other active row has the key", async () => {
+      const {
+        userId: ana,
+        identityId,
+        rowId,
+      } = await teamsIdentityLeftByChannelDeletion('ana@example.test')
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: rowId,
+        })
+      ).resolves.toBe(true)
+
+      expect(await accountSnapshot()).toEqual([])
+      expect(await identities()).toEqual([
+        {
+          id: identityId,
+          user_id: ana,
+          origin: 'code',
+          disabled_reason: 'user_unlink',
+          active: false,
+        },
+      ])
+    })
+
+    it('R85: leaves the identity of another person who now holds the key', async () => {
+      const ana = await insertUser('ana@example.test')
+      const bob = await insertUser('bob@example.test')
+      // Ana's identity of the key was removed by an administrator; Bob holds the
+      // key now, and no active row of the key is left.
+      const anaIdentity = await insertTeamsIdentity(ana, { reason: 'admin_removal' })
+      const bobIdentity = await insertTeamsIdentity(bob)
+      const anaRow = await insertTeamsAccount({ userId: ana })
+      await pool.query(
+        `UPDATE workflow_approval_medium_accounts SET disabled_at = now() WHERE id = $1`,
+        [anaRow]
+      )
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: anaRow,
+        })
+      ).resolves.toBe(true)
+
+      expect(await accountSnapshot()).toEqual([])
+      expect(
+        (await identities()).map(row => [row.id, row.user_id, row.disabled_reason, row.active])
+      ).toEqual([
+        [anaIdentity, ana, 'admin_removal', false],
+        [bobIdentity, bob, null, true],
+      ])
+    })
+
+    it('R86: leaves the identity when another active row has the key under another sender id', async () => {
+      const {
+        userId: ana,
+        identityId,
+        rowId,
+      } = await teamsIdentityLeftByChannelDeletion('ana@example.test')
+      // The same object id reached through a second bot: another sender id.
+      const otherRow = await insertTeamsAccount({
+        userId: ana,
+        senderId: TEAMS_SENDER_B,
+        ref: addTeamsChannel('teams-b', { users: [ana] }),
+        channelId: 'conv-teams-b',
+      })
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: rowId,
+        })
+      ).resolves.toBe(true)
+
+      expect((await accountSnapshot()).map(row => [row.id, row.disabled_at])).toEqual([
+        [otherRow, null],
+      ])
+      expect(await identities()).toEqual([
+        { id: identityId, user_id: ana, origin: 'code', disabled_reason: null, active: true },
+      ])
+    })
+
+    it('a Teams row with object id NULL keeps the plain delete and the identity of the object id stays', async () => {
+      const ana = await insertUser('ana@example.test')
+      const identityId = await insertTeamsIdentity(ana)
+      const nullRow = await insertTeamsAccount({ userId: ana, objectId: null })
+      await pool.query(
+        `UPDATE workflow_approval_medium_accounts SET disabled_at = now() WHERE id = $1`,
+        [nullRow]
+      )
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: nullRow,
+        })
+      ).resolves.toBe(true)
+
+      expect(await accountSnapshot()).toEqual([])
+      expect(await identities()).toEqual([
+        { id: identityId, user_id: ana, origin: 'code', disabled_reason: null, active: true },
+      ])
+    })
+  })
+
+  describe('key-wide disable and revocation through the adapter (X7, X12)', () => {
+    async function fullIdentityRows() {
+      const { rows } = await pool.query(
+        `SELECT id, user_id, medium, provider_scope_id, provider_account_id, origin,
+                disabled_reason, disabled_at IS NULL AS active
+           FROM external_channel_identities ORDER BY created_at, id`
+      )
+      return rows as Array<{
+        id: string
+        user_id: string
+        medium: string
+        provider_scope_id: string
+        provider_account_id: string
+        origin: string
+        disabled_reason: string | null
+        active: boolean
+      }>
+    }
+
+    async function preferredAccountId(userId: string): Promise<string | null> {
+      const { rows } = await pool.query<{ preferred_account_id: string | null }>(
+        `SELECT preferred_account_id FROM user_notification_preferences WHERE user_id = $1`,
+        [userId]
+      )
+      return rows[0]?.preferred_account_id ?? null
+    }
+
+    async function teamRows(userId: string) {
+      const { rows } = await pool.query(
+        `SELECT id, medium, provider_user_id, provider_directory_user_id,
+                provider_channel_id, communication_channel_ref, disabled_at IS NULL AS active
+           FROM workflow_approval_medium_accounts
+          WHERE user_id = $1
+          ORDER BY created_at, id`,
+        [userId]
+      )
+      return rows as Array<{
+        id: string
+        medium: string
+        provider_user_id: string
+        provider_directory_user_id: string | null
+        provider_channel_id: string | null
+        communication_channel_ref: string
+        active: boolean
+      }>
+    }
+
+    it('R75: Slack person unlink disables the identity and every active row of the key through the Slack adapter', async () => {
+      const ana = await insertUser('r75-slack-unlink@example.test')
+      const refA = addSlackChannelWithGroups('slack-a', [ana], [SENDER])
+      const refB = addSlackChannelWithGroups('slack-b', [ana], [SENDER])
+      await expect(codeLink(ana, 'slack-a')).resolves.toMatchObject({ ok: true })
+      await expect(codeLink(ana, 'slack-b')).resolves.toMatchObject({ ok: true })
+      const rowA = await accountIdOn(ana, refA)
+      await rememberUserPreferredAccount(ana, rowA)
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: rowA,
+        })
+      ).resolves.toBe(true)
+
+      expect(await fullIdentityRows()).toEqual([
+        expect.objectContaining({
+          user_id: ana,
+          medium: 'slack',
+          disabled_reason: 'user_unlink',
+          active: false,
+        }),
+      ])
+      expect((await accountSnapshot()).map(row => row.disabled_at === null)).toEqual([false, false])
+      expect(await preferredAccountId(ana)).toBeNull()
+      for (const name of ['slack-a', 'slack-b']) {
+        const channel = channels.get(`${NS}/${name}`)
+        const groups = ((channel?.resource.spec as { slack?: unknown[] }).slack ?? []) as Array<{
+          userIds?: string[]
+        }>
+        expect(groups.flatMap(group => group.userIds ?? [])).not.toContain(SENDER)
+      }
+      void refB
+    })
+
+    it('R75: Slack administrator removal disables the identity and rows of the key through the Slack adapter', async () => {
+      const ana = await insertUser('r75-slack-admin@example.test')
+      const ref = addChannel('slack-a', [ana])
+      await expect(codeLink(ana, 'slack-a')).resolves.toMatchObject({ ok: true })
+      const rowId = await accountIdOn(ana, ref)
+      await rememberUserPreferredAccount(ana, rowId)
+
+      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
+        true
+      )
+
+      expect(await fullIdentityRows()).toEqual([
+        expect.objectContaining({
+          user_id: ana,
+          medium: 'slack',
+          disabled_reason: 'admin_removal',
+          active: false,
+        }),
+      ])
+      expect((await accountSnapshot())[0]?.disabled_at).not.toBeNull()
+      expect(await preferredAccountId(ana)).toBeNull()
+    })
+
+    it('R75/R78: Slack retirement ends the identity with retire, disables rows and consumes a live code, leaving preferences', async () => {
+      const ana = await insertUser('r75-slack-retire@example.test')
+      const ref = addChannel('slack-a', [ana])
+      await expect(codeLink(ana, 'slack-a')).resolves.toMatchObject({ ok: true })
+      const rowId = await accountIdOn(ana, ref)
+      await rememberUserPreferredAccount(ana, rowId)
+      const live = await createMediumLinkSession({
+        userId: ana,
+        medium: 'slack',
+        providerWorkspaceId: WORKSPACE,
+        communicationChannelRef: ref,
+      })
+
+      await retirePlatformUser(ana)
+
+      expect(await fullIdentityRows()).toEqual([
+        expect.objectContaining({
+          user_id: ana,
+          medium: 'slack',
+          disabled_reason: 'retire',
+          active: false,
+        }),
+      ])
+      expect((await accountSnapshot())[0]?.disabled_at).not.toBeNull()
+      expect(await preferredAccountId(ana)).toBe(rowId)
+      const session = await pool.query<{ consumed_at: Date | null }>(
+        `SELECT consumed_at FROM workflow_approval_medium_challenges WHERE id = $1`,
+        [live.id]
+      )
+      expect(session.rows[0]?.consumed_at).not.toBeNull()
+    })
+
+    it('R76/R80: Teams person unlink disables both sender-id rows by the object-id key and removes each association with its sender id', async () => {
+      const ana = await insertUser('r76-teams-unlink@example.test')
+      const refA = addTeamsChannel('teams-a', {
+        users: [ana],
+        senderIds: [TEAMS_FIXTURE.senderId],
+        conversationId: 'conv-teams-a',
+      })
+      const refB = addTeamsChannel('teams-b', {
+        users: [ana],
+        senderIds: [TEAMS_SENDER_B],
+        conversationId: 'conv-teams-b',
+      })
+      await insertTeamsIdentity(ana)
+      const rowA = await insertTeamsAccount({
+        userId: ana,
+        senderId: TEAMS_FIXTURE.senderId,
+        ref: refA,
+        channelId: 'conv-teams-a',
+      })
+      await insertTeamsAccount({
+        userId: ana,
+        senderId: TEAMS_SENDER_B,
+        ref: refB,
+        channelId: 'conv-teams-b',
+      })
+      await rememberUserPreferredAccount(ana, rowA)
+
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: rowA,
+        })
+      ).resolves.toBe(true)
+
+      expect(await fullIdentityRows()).toEqual([
+        expect.objectContaining({
+          user_id: ana,
+          medium: 'teams',
+          provider_account_id: TEAMS_OBJECT_ID.toLowerCase(),
+          disabled_reason: 'user_unlink',
+          active: false,
+        }),
+      ])
+      const rows = await teamRows(ana)
+      expect(rows).toHaveLength(2)
+      expect(rows.every(row => !row.active)).toBe(true)
+      expect(await preferredAccountId(ana)).toBeNull()
+      const channelA = channels.get(`${NS}/teams-a`)!
+      const channelB = channels.get(`${NS}/teams-b`)!
+      const groupsOf = (name: string) =>
+        ((channels.get(`${NS}/${name}`)?.resource.spec as { teams?: unknown[] }).teams ??
+          []) as Array<{ channelId?: string; tenantId?: string; userIds?: string[] }>
+      expect(groupsOf('teams-a').flatMap(group => group.userIds ?? [])).not.toContain(
+        TEAMS_FIXTURE.senderId
+      )
+      expect(groupsOf('teams-b').flatMap(group => group.userIds ?? [])).not.toContain(
+        TEAMS_SENDER_B
+      )
+      void channelA
+      void channelB
+    })
+
+    it('R77: Teams administrator removal ends the identity admin_removal, disables rows of the key and clears preferences', async () => {
+      const ana = await insertUser('r77-teams-admin@example.test')
+      const ref = addTeamsChannel('teams-a', { users: [ana] })
+      await insertTeamsIdentity(ana)
+      const rowId = await insertTeamsAccount({ userId: ana, ref })
+      const secondRow = await insertTeamsAccount({
+        userId: ana,
+        senderId: TEAMS_SENDER_B,
+        ref: `${NS}/teams-b`,
+      })
+      await rememberUserPreferredAccount(ana, rowId)
+
+      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
+        true
+      )
+
+      expect(await fullIdentityRows()).toEqual([
+        expect.objectContaining({
+          user_id: ana,
+          medium: 'teams',
+          disabled_reason: 'admin_removal',
+          active: false,
+        }),
+      ])
+      const rows = await teamRows(ana)
+      expect(rows.map(row => [row.id, row.active]).sort()).toEqual(
+        [
+          [rowId, false],
+          [secondRow, false],
+        ].sort()
+      )
+      expect(await preferredAccountId(ana)).toBeNull()
+    })
+
+    it('R78: Teams retirement disables the identity with retire, projected rows and a live code, leaving preferences', async () => {
+      const ana = await insertUser('r78-teams-retire@example.test')
+      const ref = addTeamsChannel('teams-a', { users: [ana] })
+      await insertTeamsIdentity(ana)
+      const rowId = await insertTeamsAccount({ userId: ana, ref })
+      await insertTeamsAccount({ userId: ana, senderId: TEAMS_SENDER_B, ref })
+      await rememberUserPreferredAccount(ana, rowId)
+      const live = await createMediumLinkSession({
+        userId: ana,
+        medium: 'teams',
+        providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+        communicationChannelRef: ref,
+      })
+
+      await retirePlatformUser(ana)
+
+      expect(await fullIdentityRows()).toEqual([
+        expect.objectContaining({
+          user_id: ana,
+          medium: 'teams',
+          disabled_reason: 'retire',
+          active: false,
+        }),
+      ])
+      expect((await teamRows(ana)).every(row => !row.active)).toBe(true)
+      expect(await preferredAccountId(ana)).toBe(rowId)
+      const session = await pool.query<{ consumed_at: Date | null }>(
+        `SELECT consumed_at FROM workflow_approval_medium_challenges WHERE id = $1`,
+        [live.id]
+      )
+      expect(session.rows[0]?.consumed_at).not.toBeNull()
+    })
+
+    it.each([
+      ['Teams row with object id NULL', 'teams', null, TEAMS_FIXTURE.senderId],
+      ['Telegram row', 'telegram', null, '123456'],
+      ['Discord row', 'discord', 'guild-fixture', 'discord-user-fixture'],
+      ['Slack row without workspace', 'slack', null, SENDER],
+    ] as const)(
+      'R79: %s keeps the plain disable on a person unlink',
+      async (_label, medium, workspace, providerUserId) => {
+        const ana = await insertUser(`r79-unlink-${medium}@example.test`)
+        const identityId =
+          medium === 'teams'
+            ? await insertTeamsIdentity(ana)
+            : await pool
+                .query<{ id: string }>(
+                  `INSERT INTO external_channel_identities
+                   (user_id, medium, provider_scope_id, provider_account_id, origin)
+                 VALUES ($1, 'slack', $2, 'OTHER-KEY', 'code') RETURNING id`,
+                  [ana, WORKSPACE]
+                )
+                .then(result => result.rows[0]!.id)
+        const inserted = await pool.query<{ id: string }>(
+          `INSERT INTO workflow_approval_medium_accounts
+             (user_id, medium, provider_user_id, provider_directory_user_id,
+              provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at)
+           VALUES ($1, $2, $3, NULL, $4, 'conv-plain', 'channels/plain', now())
+           RETURNING id`,
+          [ana, medium, providerUserId, workspace]
+        )
+        const rowId = inserted.rows[0]!.id
+        await pool.query(
+          `INSERT INTO user_notification_preferences(user_id, preferred_medium, preferred_account_id)
+           VALUES ($1, 'teams', $2)`,
+          [ana, rowId]
+        )
+
+        await expect(
+          disableVerifiedMediumAccountWithTelegramAssociations({
+            gateway,
+            userId: ana,
+            accountId: rowId,
+          })
+        ).resolves.toBe(true)
+
+        const row = await pool.query<{ disabled_at: Date | null }>(
+          `SELECT disabled_at FROM workflow_approval_medium_accounts WHERE id = $1`,
+          [rowId]
+        )
+        expect(row.rows[0]?.disabled_at).not.toBeNull()
+        expect(await preferredAccountId(ana)).toBeNull()
+        const identity = (await fullIdentityRows()).find(item => item.id === identityId)
+        expect(identity).toMatchObject({ active: true, disabled_reason: null })
+      }
+    )
+
+    it.each([
+      ['Teams row with object id NULL', 'teams', null, TEAMS_FIXTURE.senderId],
+      ['Telegram row', 'telegram', null, '123456'],
+      ['Discord row', 'discord', 'guild-fixture', 'discord-user-fixture'],
+      ['Slack row without workspace', 'slack', null, SENDER],
+    ] as const)(
+      'R79: %s keeps the plain disable on an administrator removal',
+      async (_label, medium, workspace, providerUserId) => {
+        const ana = await insertUser(`r79-admin-${medium}@example.test`)
+        const identityId =
+          medium === 'teams'
+            ? await insertTeamsIdentity(ana)
+            : await pool
+                .query<{ id: string }>(
+                  `INSERT INTO external_channel_identities
+                   (user_id, medium, provider_scope_id, provider_account_id, origin)
+                 VALUES ($1, 'slack', $2, 'OTHER-KEY', 'code') RETURNING id`,
+                  [ana, WORKSPACE]
+                )
+                .then(result => result.rows[0]!.id)
+        const inserted = await pool.query<{ id: string }>(
+          `INSERT INTO workflow_approval_medium_accounts
+             (user_id, medium, provider_user_id, provider_directory_user_id,
+              provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at)
+           VALUES ($1, $2, $3, NULL, $4, 'conv-plain', 'channels/plain', now())
+           RETURNING id`,
+          [ana, medium, providerUserId, workspace]
+        )
+        const rowId = inserted.rows[0]!.id
+        await pool.query(
+          `INSERT INTO user_notification_preferences(user_id, preferred_medium, preferred_account_id)
+           VALUES ($1, 'teams', $2)`,
+          [ana, rowId]
+        )
+
+        await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
+          true
+        )
+
+        const row = await pool.query<{ disabled_at: Date | null }>(
+          `SELECT disabled_at FROM workflow_approval_medium_accounts WHERE id = $1`,
+          [rowId]
+        )
+        expect(row.rows[0]?.disabled_at).not.toBeNull()
+        expect(await preferredAccountId(ana)).toBeNull()
+        const identity = (await fullIdentityRows()).find(item => item.id === identityId)
+        expect(identity).toMatchObject({ active: true, disabled_reason: null })
+      }
+    )
+
+    it('R80: the key-wide disabler with the Teams adapter disables both sender-id rows by the object-id column', async () => {
+      const ana = await insertUser('r80-teams-key@example.test')
+      const ref = addTeamsChannel('teams-a', { users: [ana] })
+      await insertTeamsIdentity(ana)
+      const rowA = await insertTeamsAccount({
+        userId: ana,
+        senderId: TEAMS_FIXTURE.senderId,
+        ref,
+      })
+      const rowB = await insertTeamsAccount({
+        userId: ana,
+        senderId: TEAMS_SENDER_B,
+        ref,
+      })
+
+      const disabled = await disableExternalChannelIdentityKey(
+        pool as never,
+        teamsChannelMediumAdapter,
+        {
+          providerScopeId: TEAMS_FIXTURE.tenantId,
+          providerAccountId: TEAMS_OBJECT_ID.toLowerCase(),
+        },
+        'user_unlink'
+      )
+
+      expect(disabled.map(row => row.providerUserId).sort()).toEqual(
+        [TEAMS_FIXTURE.senderId, TEAMS_SENDER_B].sort()
+      )
+      const rows = await teamRows(ana)
+      expect(rows.find(row => row.id === rowA)?.active).toBe(false)
+      expect(rows.find(row => row.id === rowB)?.active).toBe(false)
+      expect((await fullIdentityRows())[0]).toMatchObject({
+        active: false,
+        disabled_reason: 'user_unlink',
+      })
+    })
+
+    it('R87: a Teams message resolve racing a person unlink of the key leaves no active identity and no active row of the key', async () => {
+      const ana = await insertUser('r87-teams@example.test')
+      const raceRef = addTeamsChannel('teams-race', { users: [ana] })
+      await insertTeamsIdentity(ana)
+      const oldRow = await insertTeamsAccount({
+        userId: ana,
+        ref: `${NS}/teams-old`,
+        channelId: 'conv-teams-old',
+      })
+      let reachedResolve!: () => void
+      const reached = new Promise<void>(resolve => {
+        reachedResolve = resolve
+      })
+      let releaseResolve!: () => void
+      const release = new Promise<void>(resolve => {
+        releaseResolve = resolve
+      })
+      beforeGetResource = async (namespace, name) => {
+        if (namespace === NS && name === 'teams-race') {
+          reachedResolve()
+          await release
+        }
+      }
+      const resolving = resolveTeams({
+        channelName: 'teams-race',
+        conversationId: 'conv-teams-race',
+      })
+      await reached
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: oldRow,
+        })
+      ).resolves.toBe(true)
+      releaseResolve()
+      await expect(resolving).resolves.toMatchObject({
+        ok: false,
+        status: 404,
+        error: 'medium_account_not_found',
+      })
+      const activeRows = await pool.query(
+        `SELECT 1 FROM workflow_approval_medium_accounts
+          WHERE medium = 'teams' AND provider_directory_user_id = $1 AND disabled_at IS NULL`,
+        [TEAMS_OBJECT_ID.toLowerCase()]
+      )
+      expect(activeRows.rowCount).toBe(0)
+      expect((await fullIdentityRows()).every(row => !row.active)).toBe(true)
+      void raceRef
+    })
+
+    it('R87: a Slack message resolve racing a person unlink of the key leaves no active identity and no active row of the key', async () => {
+      const ana = await insertUser('r87-slack@example.test')
+      const raceRef = addChannel('slack-race', [ana])
+      const oldRef = addChannel('slack-old', [ana])
+      await expect(codeLink(ana, 'slack-old')).resolves.toMatchObject({ ok: true })
+      const oldRow = await accountIdOn(ana, oldRef)
+      let reachedResolve!: () => void
+      const reached = new Promise<void>(resolve => {
+        reachedResolve = resolve
+      })
+      let releaseResolve!: () => void
+      const release = new Promise<void>(resolve => {
+        releaseResolve = resolve
+      })
+      beforeGetResource = async (namespace, name) => {
+        if (namespace === NS && name === 'slack-race') {
+          reachedResolve()
+          await release
+        }
+      }
+      const resolving = resolve('slack-race')
+      await reached
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: ana,
+          accountId: oldRow,
+        })
+      ).resolves.toBe(true)
+      releaseResolve()
+      await expect(resolving).resolves.toMatchObject({
+        ok: false,
+        status: 404,
+        error: 'medium_account_not_found',
+      })
+      const activeRows = await pool.query(
+        `SELECT 1 FROM workflow_approval_medium_accounts
+          WHERE medium = 'slack' AND provider_workspace_id = $1 AND provider_user_id = $2
+            AND disabled_at IS NULL`,
+        [WORKSPACE, SENDER]
+      )
+      expect(activeRows.rowCount).toBe(0)
+      expect((await fullIdentityRows()).every(row => !row.active)).toBe(true)
+      void raceRef
+    })
+
+    it.each(['user_unlink', 'admin_removal'] as const)(
+      'R172: Teams key ended by %s treats a mixed-case object id as the same key, refuses with 404 and no lookup, and a new code links it',
+      async reason => {
+        const ana = await insertUser(`r172-${reason}@example.test`)
+        addTeamsChannel(TEAMS_FIXTURE.teamsChannelName, { users: [ana] })
+        await insertTeamsIdentity(ana, { reason, origin: 'code' })
+        let reads = 0
+        beforeGetResource = () => {
+          reads += 1
+        }
+
+        await expect(
+          resolveTeams({
+            objectId: TEAMS_OBJECT_ID.toUpperCase(),
+            channelName: TEAMS_FIXTURE.teamsChannelName,
+          })
+        ).resolves.toEqual({ ok: false, status: 404, error: 'medium_account_not_found' })
+        expect(reads).toBe(0)
+        const beforeLink = await fullIdentityRows()
+        expect(beforeLink).toHaveLength(1)
+        expect(beforeLink[0]).toMatchObject({ active: false, disabled_reason: reason })
+
+        beforeGetResource = null
+        await expect(
+          teamsCodeLink(ana, {
+            objectId: TEAMS_OBJECT_ID.toUpperCase(),
+            channelName: TEAMS_FIXTURE.teamsChannelName,
+          })
+        ).resolves.toMatchObject({ ok: true })
+        const afterLink = await fullIdentityRows()
+        expect(afterLink.filter(row => row.active)).toEqual([
+          expect.objectContaining({
+            user_id: ana,
+            medium: 'teams',
+            provider_account_id: TEAMS_OBJECT_ID.toLowerCase(),
+            origin: 'code',
+            active: true,
+          }),
+        ])
+        if (reason === 'admin_removal') expect(afterLink).toHaveLength(2)
+        else expect(afterLink).toHaveLength(1)
       }
     )
   })

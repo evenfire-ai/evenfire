@@ -9,6 +9,13 @@
  * The personal-chat and channel bodies asserted here are copied into
  * `mcp-host/src/workflow/__tests__/fixtures/channelReaderReplyThreadPayloads.ts`,
  * which D16-T2 and S116 feed to the mcp-host consumer. Copy any change there.
+ *
+ * P-01: the two Teams channel "Download result" request bodies asserted below
+ * (`TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST`,
+ * `TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST`) are copied into the same
+ * mcp-host fixture file, where the route test of
+ * `mcp-host/src/__tests__/server.interface.contract.test.ts` sends them. Copy any
+ * change there.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TeamsAdapter } from '../channels/teams'
@@ -109,6 +116,7 @@ const TEAMS_PERSONAL_CHAT_REPLY: Record<string, unknown> = {
     providerChannelId: 'personal-conversation-1',
     providerChannelType: 'personal',
     providerEventId: 'teams:tenant-1:personal-conversation-1:activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',
@@ -135,6 +143,7 @@ const TEAMS_GROUP_CHAT_REPLY: Record<string, unknown> = {
     providerChannelId: '19:group-chat-1@thread.v2',
     providerChannelType: 'groupChat',
     providerEventId: 'teams:tenant-1:19:group-chat-1@thread.v2:activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',
@@ -161,6 +170,7 @@ const TEAMS_UNTYPED_CHAT_REPLY: Record<string, unknown> = {
     providerChannelId: 'personal-conversation-2',
     providerChannelType: null,
     providerEventId: 'teams:tenant-1:personal-conversation-2:activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',
@@ -187,6 +197,7 @@ const TEAMS_CHANNEL_THREAD: Record<string, unknown> = {
     providerChannelId: '19:channel-1@thread.tacv2',
     providerChannelType: 'channel',
     providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:activity-2',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
     providerTarget: {
       hostRef: 'test-host',
       communicationChannelNamespace: 'channels',
@@ -274,6 +285,17 @@ describe('Teams reply target on the mcp-host payloads (X707)', () => {
       const [url, body] = onlyRequest(fetchStub)
       expect(url).toBe('http://mcp-host.test/v1/runtime/workflow-results/latest')
       expect(body.workflowRunId).toBe(WORKFLOW_RUN_ID)
+      expect(body.providerIdentity).toEqual(expected.providerIdentity)
+      const source = body.source as Record<string, unknown>
+      const headers = (fetchStub.mock.calls[0] as unknown as [string, RequestInit])[1].headers
+      expect(headers).toEqual({
+        'Content-Type': 'application/json',
+        'x-clerum-edge-caller': 'channel-reader',
+        'x-clerum-edge-host-ref': 'test-host',
+        'x-clerum-edge-channel-type': source.channelType,
+        'x-clerum-edge-channel-id': source.channelId,
+        'x-clerum-edge-sender': source.sender,
+      })
       expect(body.source).toEqual({
         channelType: expected.channelType,
         channelId: expected.channelId,
@@ -353,6 +375,130 @@ const PRESS_IN_THREAD = producedHandoff({
   replyTo: CARD_ID,
   source: CARD_ID,
   press: true,
+})
+
+/**
+ * P-01: the request channel-reader sends to mcp-host for a "Download result" press
+ * on a card inside the triggering thread (`PRESS_IN_THREAD`). The identity names
+ * the channel; the source names the thread. Copied into the mcp-host fixture
+ * `TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST`.
+ */
+const TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST: Record<string, unknown> = {
+  workflowRunId: '11111111-2222-4333-8444-555555555555',
+  providerIdentity: {
+    medium: 'teams',
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:placement@thread.tacv2',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:placement@thread.tacv2:f:placement-press-thread',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-cc',
+    },
+  },
+  source: {
+    channelType: 'teams',
+    channelId: '19:placement@thread.tacv2;messageid=1764500000100',
+    sender: 'teams-user-1',
+    messageId: 'f:placement-press-thread',
+    timestamp: '2026-11-30T10:00:00.000Z',
+    threadId: '1764500000100',
+  },
+}
+
+/**
+ * P-01: the same request for a press on a card that is a root post
+ * (`PRESS_ON_ROOT_CARD`). Copied into the mcp-host fixture
+ * `TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST`.
+ */
+const TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST: Record<string, unknown> = {
+  workflowRunId: '11111111-2222-4333-8444-555555555555',
+  providerIdentity: {
+    medium: 'teams',
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:placement@thread.tacv2',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:placement@thread.tacv2:f:placement-press-root',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-cc',
+    },
+  },
+  source: {
+    channelType: 'teams',
+    channelId: '19:placement@thread.tacv2;messageid=1764500000200',
+    sender: 'teams-user-1',
+    messageId: 'f:placement-press-root',
+    timestamp: '2026-11-30T10:00:00.000Z',
+    threadId: '1764500000200',
+  },
+}
+
+/** The headers `RPCClient.runtimeHeaders` sets for a request whose source is `body.source`. */
+function expectedResultRequestHeaders(body: Record<string, unknown>): Record<string, string> {
+  const source = body.source as { channelType: string; channelId: string; sender: string }
+  return {
+    'Content-Type': 'application/json',
+    'x-clerum-edge-caller': 'channel-reader',
+    'x-clerum-edge-host-ref': 'test-host',
+    'x-clerum-edge-channel-type': source.channelType,
+    'x-clerum-edge-channel-id': source.channelId,
+    'x-clerum-edge-sender': source.sender,
+  }
+}
+
+describe('P-01: download request for a Teams channel press', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(NOW)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('sends the channel identity and the thread source for a press in the triggering thread', async () => {
+    const fetchStub = stubFetch({ success: true, status: 'completed', response: 'ready' })
+
+    const response = await new RPCClient('http://mcp-host.test').downloadWorkflowResultByRun(
+      teamsMessage(PRESS_IN_THREAD),
+      WORKFLOW_RUN_ID
+    )
+
+    expect(response.success).toBe(true)
+    const [url, body] = onlyRequest(fetchStub)
+    expect(url).toBe('http://mcp-host.test/v1/runtime/workflow-results/latest')
+    expect(body).toEqual(TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST)
+    const init = (fetchStub.mock.calls[0] as unknown as [string, RequestInit])[1]
+    expect(init.headers).toEqual(
+      expectedResultRequestHeaders(TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST)
+    )
+  })
+
+  it('sends the channel identity and the card source for a press on a root-post card', async () => {
+    const fetchStub = stubFetch({ success: true, status: 'completed', response: 'ready' })
+
+    const response = await new RPCClient('http://mcp-host.test').downloadWorkflowResultByRun(
+      teamsMessage(PRESS_ON_ROOT_CARD),
+      WORKFLOW_RUN_ID
+    )
+
+    expect(response.success).toBe(true)
+    const [url, body] = onlyRequest(fetchStub)
+    expect(url).toBe('http://mcp-host.test/v1/runtime/workflow-results/latest')
+    expect(body).toEqual(TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST)
+    const init = (fetchStub.mock.calls[0] as unknown as [string, RequestInit])[1]
+    expect(init.headers).toEqual(
+      expectedResultRequestHeaders(TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST)
+    )
+  })
 })
 
 /** Where one Teams request went: the conversation and the message it replies to or edits. */

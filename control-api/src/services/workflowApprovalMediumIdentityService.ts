@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
-import { type SlackIdentityKey, disableSlackIdentityKey } from './externalChannelIdentityService.js'
+import { disableExternalChannelIdentityKey } from './externalChannelIdentityService.js'
+import { externalChannelMediumAdapterFor } from './externalChannelMediumAdapters.js'
 import { enqueueWorkflowApprovalMediumChallengeDelivery } from './workflowApprovalMediumChallengeDeliveryService.js'
 
 export type WorkflowApprovalMedium = 'telegram' | 'slack' | 'teams' | 'discord'
@@ -10,6 +11,7 @@ export type MediumIdentityInput = {
   medium: string
   providerUserId: string
   providerWorkspaceId?: string | null
+  providerDirectoryUserId?: string | null
   providerChannelId?: string | null
   // Figure D multi-bot: "namespace/name" of the CommunicationChannel this
   // identity was verified through (reader-link / Modo A — channel-reader
@@ -59,6 +61,7 @@ export function normalizeMediumIdentity(input: MediumIdentityInput): {
   medium: WorkflowApprovalMedium
   providerUserId: string
   providerWorkspaceId: string | null
+  providerDirectoryUserId: string | null
   providerChannelId: string | null
   communicationChannelRef: string | null
 } {
@@ -76,6 +79,10 @@ export function normalizeMediumIdentity(input: MediumIdentityInput): {
     providerWorkspaceId: normalizeOptional(
       input.providerWorkspaceId,
       'invalid_provider_workspace_id'
+    ),
+    providerDirectoryUserId: normalizeOptional(
+      input.providerDirectoryUserId,
+      'invalid_provider_directory_user_id'
     ),
     providerChannelId: normalizeOptional(input.providerChannelId, 'invalid_provider_channel_id'),
     communicationChannelRef: normalizeOptional(
@@ -347,19 +354,36 @@ export async function disableVerifiedMediumAccount(params: {
   accountId: string
 }): Promise<boolean> {
   return withTransaction(async db => {
-    // An admin unlink of a Slack row removes the person's Slack key: its
-    // identity (`admin_removal`) and every active row of the key.
-    const slackKey = await db.query(
-      `SELECT provider_workspace_id AS "providerScopeId",
-              provider_user_id AS "providerAccountId"
+    // An admin unlink of an identity-medium row removes the key: its identity
+    // (`admin_removal`) and every active row of the key.
+    const selected = await db.query(
+      `SELECT medium,
+              provider_workspace_id AS "providerWorkspaceId",
+              provider_user_id AS "providerUserId",
+              provider_directory_user_id AS "providerDirectoryUserId"
          FROM workflow_approval_medium_accounts
         WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
-          AND medium = 'slack' AND provider_workspace_id IS NOT NULL`,
+        LIMIT 1`,
       [params.accountId, params.userId]
     )
-    const key = slackKey.rows[0] as SlackIdentityKey | undefined
-    if (key) {
-      await disableSlackIdentityKey(db, key, 'admin_removal')
+    const row = selected.rows[0] as
+      | {
+          medium: string
+          providerWorkspaceId: string | null
+          providerUserId: string
+          providerDirectoryUserId: string | null
+        }
+      | undefined
+    const adapter = row ? externalChannelMediumAdapterFor(row.medium) : null
+    const key = adapter
+      ? adapter.identityKey({
+          providerWorkspaceId: row!.providerWorkspaceId,
+          providerUserId: row!.providerUserId,
+          providerDirectoryUserId: row!.providerDirectoryUserId,
+        })
+      : null
+    if (adapter && key) {
+      await disableExternalChannelIdentityKey(db, adapter, key, 'admin_removal')
       return true
     }
     const result = await db.query(

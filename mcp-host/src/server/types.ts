@@ -24,10 +24,21 @@ import type { TaskError } from '../queue/types'
 export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  /** Microsoft Entra object id of the sender (`from.aadObjectId`), a GUID. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
   providerEventId?: string
+  /**
+   * Teams Bot Connector address of the delivery. The Host forwards it to
+   * control-api on resolve and code-confirm calls, copies it into a workflow
+   * trigger's `providerBinding.serviceUrl` (stored by control-api with the
+   * approval request) and into a cron job's in-memory `origin.serviceUrl`.
+   * `allowlistProviderIdentity` drops it from the identity kept on approvals,
+   * tasks and pending results.
+   */
+  serviceUrl?: string | null
   providerTarget?: {
     hostRef: string
     communicationChannelNamespace: string
@@ -438,7 +449,7 @@ export interface WorkflowApprovalNotificationClaim {
   medium: WorkflowApprovalNotificationMedium
   providerChannelIds: string[]
   providerWorkspaceId?: string | null
-  /** `<namespace>/<name>` of the polling CommunicationChannel; Slack claims only. */
+  /** `<namespace>/<name>` of the polling CommunicationChannel; Slack and Teams claims. */
   communicationChannelRef?: string | null
   hostRef: string
   limit: number
@@ -484,9 +495,13 @@ export interface WorkflowApprovalMediumEnrollment {
   nonce: string
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
+  providerChannelTitle: string | null
+  providerTeamId: string | null
+  providerTeamsChannelId: string | null
   serviceUrl?: string | null
   communicationChannelRef?: string | null
 }
