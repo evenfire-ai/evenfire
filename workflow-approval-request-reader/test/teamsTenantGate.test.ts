@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { ReaderConfig } from '../src/config.js'
+import { verifyTeamsAuthorization } from '../src/teamsAuth.js'
 import {
   type FakeChannelReader,
   type FakeControlApi,
@@ -166,5 +167,75 @@ describe('B-05: the Teams tenant gate logs its refusal without the tenant ids', 
     expect(handoffs).toHaveLength(1)
     expect(handoffs[0]!.host).toBe(TARGET.hostRef)
     expect(logEntries(consoleWarn, 'teams_tenant_mismatch')).toHaveLength(0)
+  })
+})
+
+describe('Teams webhook: the token check receives the activity service URL', () => {
+  beforeAll(async () => {
+    ;({ createServer } = await import('../src/server.js'))
+    controlApi = await startFakeControlApi({ slackTargets: [], teamsTargets: [TARGET] })
+    channelReader = await startFakeChannelReader()
+    cfg = {
+      port: 0,
+      mcpHostBaseUrl: '',
+      mcpHostRef: '',
+      mcpHostTargets: [],
+      enabledMedia: new Set(['teams']),
+      mcpHostTimeoutMs: 5000,
+      mcpHostMessageTimeoutMs: 120_000,
+      rateLimitWindowMs: 60_000,
+      rateLimitMaxRequests: 120,
+      controlApiBaseUrl: controlApi.baseUrl,
+      controlApiToken: 'control-api-test-token',
+      controlApiTimeoutMs: 4000,
+      channelReaderUrlTemplate: channelReader.urlTemplate,
+      channelReaderHandoffToken: 'handoff-test-token',
+      channelReaderHandoffTimeoutMs: 5000,
+    }
+  })
+
+  afterAll(async () => {
+    await controlApi.close()
+    await channelReader.close()
+  })
+
+  beforeEach(() => {
+    channelReader.handoffs.length = 0
+    channelReader.setResponder(null)
+    controlApi.teamsResolveCalls.length = 0
+    consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.mocked(verifyTeamsAuthorization).mockClear()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('passes the activity service URL and the target app id to the Teams token check', async () => {
+    expect(await post(personalMessage(TENANT))).toEqual({ status: 200, body: { ok: true } })
+    expect(await waitForHandoffs(channelReader, 1)).toHaveLength(1)
+    expect(vi.mocked(verifyTeamsAuthorization)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(verifyTeamsAuthorization)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        serviceUrl: TEAMS_SERVICE_URL,
+        appId: TARGET.appId,
+      })
+    )
+  })
+
+  it("answers 401 with the token check's error", async () => {
+    vi.mocked(verifyTeamsAuthorization).mockResolvedValueOnce({
+      ok: false,
+      error: 'teams_activity_service_url_missing',
+    })
+    expect(await post(personalMessage(TENANT))).toEqual({
+      status: 401,
+      body: { error: 'teams_activity_service_url_missing' },
+    })
+    // Witness: the route resolved the target before calling the token check.
+    expect(controlApi.teamsResolveCalls).toEqual([TARGET.targetId])
+    expect(channelReader.handoffs).toHaveLength(0)
   })
 })
