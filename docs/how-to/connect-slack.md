@@ -735,9 +735,8 @@ model along with the message, as context only.
   may read** on the channel's Slack settings in the Control UI, one per line. In
   Slack, open the bot's profile and choose **Copy member ID** from its menu: the
   ID starts with `U` or `W`. A bot ID that starts with `B` (the `bot_id` of its
-  messages) is refused, as are duplicates and more than 50 entries. On save,
-  control-api asks Slack (`users.info`) about every listed ID and refuses the
-  save when one is not a bot user the app can see. A post counts as the bot's
+  messages) is refused, as are duplicates and more than 50 entries. control-api
+  does not check the IDs with Slack. A post counts as the bot's
   only when Slack marks it as a bot post (`bot_id`). A post sent
   through an incoming webhook has no member ID and is always left out. Listed
   bots are context only: a post from a bot never triggers the app. The list is
