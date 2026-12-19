@@ -3,7 +3,7 @@
  * the `channelContext` body. The pure parts run on hand-built pages; the paging
  * rows run through a real SlackAdapter whose WebClient is a stub.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   SLACK_CONTEXT_USER_ACCOUNT_TTL_MS,
   SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY,
@@ -949,6 +949,74 @@ function manyIds(): string[] {
   return Array.from({ length: 20 }, (_, index) => `U0MANY${String(index).padStart(3, '0')}`)
 }
 
+/**
+ * The WebClient rejections of a `users.info` call Slack did not answer, in the
+ * shapes `@slack/web-api` 7.15 builds them (`errors.js`): HTTP 429 with a
+ * `Retry-After`, a request error (timeout or network), an HTTP status error.
+ * `slackContextRead.userLookupSdk.test.ts` takes each from the real client.
+ */
+function rateLimitedError() {
+  return Object.assign(
+    new Error('A rate-limit has been reached, you may retry this request in 30 seconds'),
+    { code: 'slack_webapi_rate_limited_error', retryAfter: 30 }
+  )
+}
+
+function requestError() {
+  return Object.assign(new Error('A request error occurred: timeout of 15000ms exceeded'), {
+    code: 'slack_webapi_request_error',
+  })
+}
+
+function httpError(statusCode: number) {
+  return Object.assign(new Error(`An HTTP protocol error occurred: statusCode = ${statusCode}`), {
+    code: 'slack_webapi_http_error',
+    statusCode,
+    statusMessage: '',
+    headers: {},
+    body: '',
+  })
+}
+
+/** Every `users.info` error D-R2-1 treats as "no answer", with its `slackErrorCode`. */
+const UNANSWERED_ERRORS = [
+  ['HTTP 429 with Retry-After', rateLimitedError, 'slack_webapi_rate_limited_error'],
+  ['ratelimited', () => platformError('ratelimited'), 'ratelimited'],
+  ['rate_limited', () => platformError('rate_limited'), 'rate_limited'],
+  ['request error', requestError, 'slack_webapi_request_error'],
+  ['HTTP 500', () => httpError(500), 'slack_webapi_http_error'],
+  ['HTTP 503', () => httpError(503), 'slack_webapi_http_error'],
+] as const
+
+/** The parsed `slack_context_user_lookup_unanswered` lines a `console.warn` spy saw. */
+function unansweredWarnLines(warn: {
+  mock: { calls: unknown[][] }
+}): Array<Record<string, unknown>> {
+  const lines: Array<Record<string, unknown>> = []
+  for (const [line] of warn.mock.calls) {
+    if (typeof line !== 'string' || !line.startsWith('{')) continue
+    const parsed = JSON.parse(line) as Record<string, unknown>
+    if (parsed.msg === 'slack_context_user_lookup_unanswered') lines.push(parsed)
+  }
+  return lines
+}
+
+/** A promise with its settle functions, for calls whose order a test sets. */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve
+    reject = onReject
+  })
+  return { promise, resolve, reject }
+}
+
+/** Lets every pending promise callback run. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 5; turn += 1) await new Promise(resolve => setTimeout(resolve, 0))
+}
+
 describe('slackContextRead unlinked workspace members (X-M12)', () => {
   it('T-M12-1: a sender in workspaceMembers is kept as workspace_member; one outside it is counted', () => {
     const window = {
@@ -1150,12 +1218,12 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
       }
     })
 
-    it('a rejected id is not kept: the next call asks Slack again', async () => {
+    it('an unanswered id is not kept: the next call asks Slack again (S9)', async () => {
       const { adapter, readClient } = await connectedAdapter()
       readClient.users.info.mockRejectedValueOnce(platformError('ratelimited'))
-      await expect(adapter.readUserAccounts(['U0FULL'])).rejects.toMatchObject({
-        data: { error: 'ratelimited' },
-      })
+      const first = await adapter.readUserAccounts(['U0FULL'])
+      expect(first.has('U0FULL')).toBe(false)
+      expect(readClient.users.info).toHaveBeenCalledWith({ user: 'U0FULL' })
       serveUsers(readClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
       const accounts = await adapter.readUserAccounts(['U0FULL'])
       expect(accounts.get('U0FULL')).toEqual(fullMember())
@@ -1180,7 +1248,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
       expect(mostInFlight).toBe(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY)
     })
 
-    it('a ratelimited first id stops new calls, waits for the ones in flight and rejects with it (M-M12-h)', async () => {
+    it('an unanswered first id stops new calls, waits for the ones in flight and the read resolves (M-M12-h, S10)', async () => {
       const { adapter, readClient } = await connectedAdapter()
       const ids = manyIds()
       let settled = 0
@@ -1190,19 +1258,27 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
         settled += 1
         return usersInfoBody(args.user)
       })
-      await expect(adapter.readUserAccounts(ids)).rejects.toMatchObject({
-        data: { error: 'ratelimited' },
-      })
+      const accounts = await adapter.readUserAccounts(ids)
       const calls = readClient.users.info.mock.calls.length
       expect(calls).toBeGreaterThan(1)
       expect(calls).toBeLessThanOrEqual(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY)
-      // The calls in flight were awaited before the rejection.
+      // The calls in flight were awaited before the read resolved.
       expect(settled).toBe(calls - 1)
-      // Only their successful answers were kept.
+      // Their answers have keys; the unanswered id and the ids never asked have none.
+      const asked = readClient.users.info.mock.calls.map(([args]) => args.user)
+      expect(asked).toEqual(ids.slice(0, calls))
+      for (const id of asked.slice(1)) expect(accounts.get(id)).toEqual(fullMember())
+      expect(accounts.has(ids[0]!)).toBe(false)
+      for (const id of ids.slice(calls)) expect(accounts.has(id)).toBe(false)
+      expect(accounts.size).toBe(calls - 1)
+      // Only the answers were kept: the next read asks exactly the other ids.
       readClient.users.info.mockClear()
       serveUsers(readClient.users.info, Object.fromEntries(ids.map(id => [id, usersInfoBody(id)])))
       await adapter.readUserAccounts(ids)
-      expect(readClient.users.info).toHaveBeenCalledTimes(20 - settled)
+      expect(readClient.users.info.mock.calls.map(([args]) => args.user)).toEqual([
+        ids[0],
+        ...ids.slice(calls),
+      ])
     })
 
     it('a user_not_found first id does not stop the lookups: every id is asked (M-M12-i)', async () => {
@@ -1476,6 +1552,264 @@ describe('slackContextRead sender kinds through the real adapter (C-UI1 battery)
     expect(result).not.toHaveProperty('channelContext')
     // Witness: the lookup reached the shapeless answer.
     expect(readClient.users.info).toHaveBeenCalledWith({ user: GUEST_ID })
+  })
+})
+
+/**
+ * D-R2-1 (R2-M1): a sender whose `users.info` call Slack did not answer is not
+ * checked on this read: excluded, counted and logged once. Every other failure
+ * still fails the read, and wins over an unanswered call in either order.
+ */
+describe('slackContextRead users.info without an answer (D-R2-1)', () => {
+  const NO_ANSWER_ID = 'U0NOANSWER1'
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it.each(UNANSWERED_ERRORS)(
+    'S4 a sender whose users.info got no answer is counted and the read goes on (%s)',
+    async (_name, error) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { adapter, readClient } = await connectedAdapter()
+      readClient.users.info.mockImplementation(async (args: { user: string }) => {
+        if (args.user === NO_ANSWER_ID) throw error()
+        return usersInfoBody(args.user)
+      })
+      const thread = [
+        { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+        msg(1, UNLINKED_FULL_ID, 'full member says'),
+        msg(2, NO_ANSWER_ID, 'unchecked says'),
+      ]
+
+      const body = await readOk(input(), {
+        readThread: threadPages([thread]),
+        contextSenders: classifier().contextSenders,
+        userAccounts: adapter.readUserAccounts.bind(adapter),
+      })
+
+      expect(body.messages.map(({ author, authorId }) => [author, authorId])).toEqual([
+        ['member', MEMBER_IDS[0]],
+        ['workspace_member', UNLINKED_FULL_ID],
+      ])
+      expect(body.omittedOutside).toBe(1)
+      expect(JSON.stringify(body)).not.toContain('unchecked says')
+      // Witness: Slack was asked about the unanswered sender.
+      expect(readClient.users.info).toHaveBeenCalledWith({ user: NO_ANSWER_ID })
+    }
+  )
+
+  it('S4 every lookup unanswered: the read goes on with every unresolved sender counted', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { adapter, readClient } = await connectedAdapter()
+    readClient.users.info.mockRejectedValue(rateLimitedError())
+    const thread = [
+      { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+      msg(1, UNLINKED_FULL_ID, 'full member says'),
+      msg(2, NO_ANSWER_ID, 'unchecked says'),
+    ]
+
+    const body = await readOk(input(), {
+      readThread: threadPages([thread]),
+      contextSenders: classifier().contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    })
+
+    expect(body.messages.map(({ author, authorId }) => [author, authorId])).toEqual([
+      ['member', MEMBER_IDS[0]],
+    ])
+    expect(body.messages[0]!.root).toBe(true)
+    expect(body.omittedOutside).toBe(2)
+    expect(readClient.users.info).toHaveBeenCalledWith({ user: NO_ANSWER_ID })
+    expect(readClient.users.info).toHaveBeenCalledWith({ user: UNLINKED_FULL_ID })
+  })
+
+  const READ_FAILING_ERRORS = [
+    [
+      'HTTP 429 without a valid Retry-After',
+      () => new Error('Retry header did not contain a valid timeout.'),
+      'slack_unavailable',
+    ],
+    ['HTTP 404', () => httpError(404), 'slack_unavailable'],
+    [
+      'an HTTP error without statusCode',
+      () =>
+        Object.assign(new Error('An HTTP protocol error occurred'), {
+          code: 'slack_webapi_http_error',
+        }),
+      'slack_unavailable',
+    ],
+    ['internal_error', () => platformError('internal_error'), 'slack_unavailable'],
+    ['fatal_error', () => platformError('fatal_error'), 'slack_unavailable'],
+    ['service_unavailable', () => platformError('service_unavailable'), 'slack_unavailable'],
+    ['request_timeout', () => platformError('request_timeout'), 'slack_unavailable'],
+    ['missing_scope', () => platformError('missing_scope'), 'missing_scope'],
+    ['invalid_auth', () => platformError('invalid_auth'), 'slack_unavailable'],
+    ['a plain Error', () => new Error('boom'), 'slack_unavailable'],
+  ] as const
+
+  it.each(READ_FAILING_ERRORS)(
+    'S6 every other users.info failure fails the read (%s)',
+    async (_name, error, reason) => {
+      const { adapter, readClient } = await connectedAdapter()
+      readClient.users.info.mockImplementation(async (args: { user: string }) => {
+        if (args.user === NO_ANSWER_ID) throw error()
+        return usersInfoBody(args.user)
+      })
+      const result = await readSlackContext(input(), {
+        readThread: threadPages([
+          [
+            { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+            msg(1, UNLINKED_FULL_ID, 'full member says'),
+            msg(2, NO_ANSWER_ID, 'failing says'),
+          ],
+        ]),
+        contextSenders: classifier().contextSenders,
+        userAccounts: adapter.readUserAccounts.bind(adapter),
+      })
+
+      expect(result).toMatchObject({ ok: false, reason })
+      expect(result).not.toHaveProperty('channelContext')
+      expect(readClient.users.info).toHaveBeenCalledWith({ user: NO_ANSWER_ID })
+    }
+  )
+
+  it.each(['unanswered first', 'read-failing first'] as const)(
+    'S7 a read-failing lookup wins over an unanswered one (%s)',
+    async order => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const { adapter, readClient } = await connectedAdapter()
+      const calls = new Map<string, ReturnType<typeof deferred<object>>>()
+      readClient.users.info.mockImplementation((args: { user: string }) => {
+        const call = deferred<object>()
+        calls.set(args.user, call)
+        return call.promise
+      })
+      const missingScope = platformError('missing_scope')
+      const lookup = adapter.readUserAccounts(['U0LIMITED01', 'U0NOSCOPE01'])
+      const outcome = lookup.then(
+        () => 'resolved',
+        error => error
+      )
+      await settle()
+      expect(readClient.users.info).toHaveBeenCalledTimes(2)
+      if (order === 'unanswered first') {
+        calls.get('U0LIMITED01')!.reject(rateLimitedError())
+        await settle()
+        calls.get('U0NOSCOPE01')!.reject(missingScope)
+      } else {
+        calls.get('U0NOSCOPE01')!.reject(missingScope)
+        await settle()
+        calls.get('U0LIMITED01')!.reject(rateLimitedError())
+      }
+      expect(await outcome).toBe(missingScope)
+      // The unanswered call was still logged, before the rejection.
+      expect(unansweredWarnLines(warn)).toHaveLength(1)
+    }
+  )
+
+  it('S8 an unanswered call on a replaced connection fails the read', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { adapter, readClient } = await connectedAdapter()
+    const call = deferred<object>()
+    readClient.users.info.mockImplementation(() => call.promise)
+    const lookup = adapter.readUserAccounts(['U0FULL'])
+    await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+    call.reject(rateLimitedError())
+    await expect(lookup).rejects.toMatchObject({
+      reason: 'slack_unavailable',
+      message: 'slack_connection_replaced',
+    })
+    expect(readClient.users.info).toHaveBeenCalledTimes(1)
+    expect(unansweredWarnLines(warn)).toEqual([])
+    // Nothing was kept: the new connection asks Slack.
+    const nextReadClient = slackState.instances[7]!
+    serveUsers(nextReadClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
+    const accounts = await adapter.readUserAccounts(['U0FULL'])
+    expect(nextReadClient.users.info).toHaveBeenCalledTimes(1)
+    expect(accounts.get('U0FULL')).toEqual(fullMember())
+  })
+
+  it('S10 the cap and an unanswered call together: no key past the cap or after the stop', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { adapter, readClient } = await connectedAdapter()
+    const ids = crowdIds(60)
+    readClient.users.info.mockImplementation(async (args: { user: string }) => {
+      if (args.user === ids[0]) throw requestError()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      return usersInfoBody(args.user)
+    })
+
+    const accounts = await adapter.readUserAccounts(ids)
+
+    const asked = readClient.users.info.mock.calls.map(([args]) => args.user)
+    expect(asked.length).toBeGreaterThan(1)
+    expect(asked).toEqual(ids.slice(0, asked.length))
+    for (const id of asked.slice(1)) expect(accounts.get(id)).toEqual(fullMember())
+    expect([...accounts.keys()].sort()).toEqual(asked.slice(1).sort())
+    expect(unansweredWarnLines(warn)).toEqual([
+      expect.objectContaining({
+        asked: asked.length,
+        unanswered: 1,
+        notAsked: 60 - asked.length,
+        errorCodes: 'slack_webapi_request_error',
+      }),
+    ])
+  })
+
+  it('S11 one warn line per read with unanswered senders, with counts and codes only', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { adapter, readClient } = await connectedAdapter()
+    const failures: Record<string, () => Error> = {
+      U0LIMITED01: rateLimitedError,
+      U0TIMEOUT01: requestError,
+      U0GATEWAY01: () => httpError(503),
+      U0LIMITED02: rateLimitedError,
+    }
+    readClient.users.info.mockImplementation(async (args: { user: string }) => {
+      const failure = failures[args.user]
+      if (failure) throw failure()
+      return usersInfoBody(args.user)
+    })
+    const ids = Object.keys(failures)
+    const texts = ids.map(id => `${id} secret words`)
+
+    const body = await readOk(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+          ...ids.map((id, index) => msg(index + 1, id, texts[index])),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    })
+
+    expect(body.omittedOutside).toBe(4)
+    const lines = unansweredWarnLines(warn)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatchObject({
+      level: 'warn',
+      msg: 'slack_context_user_lookup_unanswered',
+      asked: 4,
+      unanswered: 4,
+      notAsked: 0,
+      errorCodes:
+        'slack_webapi_http_error,slack_webapi_rate_limited_error,slack_webapi_request_error',
+    })
+    const raw = JSON.stringify(lines[0])
+    for (const id of [...ids, MEMBER_IDS[0]]) expect(raw).not.toContain(id)
+    for (const text of [...texts, 'member root']) expect(raw).not.toContain(text)
+    expect(raw).not.toContain('xoxb-fixture-token')
+
+    // A read with only answers writes no such line.
+    warn.mockClear()
+    serveUsers(readClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
+    const accounts = await adapter.readUserAccounts(['U0FULL'])
+    // Witness: the lookup ran and answered.
+    expect(accounts.get('U0FULL')).toEqual(fullMember())
+    expect(readClient.users.info).toHaveBeenCalledWith({ user: 'U0FULL' })
+    expect(unansweredWarnLines(warn)).toEqual([])
   })
 })
 

@@ -559,8 +559,9 @@ export interface SlackContextReadSources {
   /**
    * `users.info` for the senders the classification left unclassified, given
    * newest first: a key per id answered, `null` when Slack does not show the
-   * user. An id with no key (past the adapter's per-read cap, C-UI1) is
-   * excluded. Rejects when a lookup fails.
+   * user. An id with no key (past the adapter's per-read cap, C-UI1, a call
+   * Slack did not answer, or not asked after such a call) is not checked on
+   * this read and is excluded. Rejects when a lookup fails in any other way.
    */
   userAccounts?: (
     userIds: readonly string[]
@@ -601,7 +602,9 @@ async function readWindow(
  * classification call (none when the read has no candidate) and one user
  * lookup for the senders it left unclassified (none when it left none), the
  * classification, the character stop and the body. It stores nothing. A
- * failure of any step fails the whole read: no partial body.
+ * failure of any step fails the whole read: no partial body. A sender whose
+ * `users.info` call Slack did not answer is not a failure of the lookup: the
+ * adapter gives it no key, so it is excluded and counted in omittedOutside.
  */
 export async function readSlackContext(
   input: SlackContextReadInput,
@@ -643,7 +646,8 @@ export async function readSlackContext(
         // A rejection propagates to the catch below, which names its reason.
         const accounts = await sources.userAccounts(unresolved)
         // A key missing from the answer reads as null: the sender is excluded.
-        // That is also a sender past the lookup's per-read cap (C-UI1): it is
+        // That is a sender past the lookup's per-read cap (C-UI1), one whose
+        // call Slack did not answer, or one not asked after such a call: it is
         // counted in omittedOutside on this read.
         workspaceMembers = new Set(
           unresolved.filter(id =>
