@@ -14,6 +14,7 @@ import { useToast } from '@/components/Toast'
 import { IconAlertTriangle, IconCheck, IconX } from '@/components/icons'
 import { Button, CheckboxField, Field, TextInput } from '@/components/ui'
 import {
+  type TeamMember,
   apiSend,
   getAdminTeamMembers,
   getAdminTeams,
@@ -320,7 +321,8 @@ export function HostWizard({
     Array<{ id: string; email: string; name: string | null; displayName: string | null }>
   >([])
   const [teams, setTeams] = useState<Array<{ id: string; name: string; memberCount: number }>>([])
-  const [teamMembers, setTeamMembers] = useState<Record<string, string[]>>({})
+  const [teamMembers, setTeamMembers] = useState<Record<string, TeamMember[]>>({})
+  const [failedMembershipTeamIds, setFailedMembershipTeamIds] = useState<string[]>([])
   const [selectedUserIds, setSelectedUserIds] = useState<string[]>([])
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([])
   const [accessTab, setAccessTab] = useState<'members' | 'teams'>('teams')
@@ -601,8 +603,8 @@ export function HostWizard({
     const result: Record<string, string[]> = {}
     for (const team of teams) {
       if (!selectedTeamIds.includes(team.id)) continue
-      for (const userId of teamMembers[team.id] ?? []) {
-        ;(result[userId] ??= []).push(team.name)
+      for (const member of teamMembers[team.id] ?? []) {
+        ;(result[member.id] ??= []).push(team.name)
       }
     }
     return result
@@ -611,16 +613,42 @@ export function HostWizard({
     () => Array.from(new Set([...selectedUserIds, ...Object.keys(inheritedTeamsByUser)])),
     [selectedUserIds, inheritedTeamsByUser]
   )
+  const selectedMembershipIncomplete = selectedTeamIds.some(id =>
+    failedMembershipTeamIds.includes(id)
+  )
+  const visibleUsers = useMemo(() => {
+    const byId = new Map(users.map(user => [user.id, user]))
+    for (const teamId of selectedTeamIds) {
+      for (const member of teamMembers[teamId] ?? []) {
+        if (!byId.has(member.id)) {
+          byId.set(member.id, {
+            id: member.id,
+            email: member.email,
+            name: member.name ?? null,
+            displayName: member.display_name ?? null,
+          })
+        }
+      }
+    }
+    return Array.from(byId.values())
+  }, [users, selectedTeamIds, teamMembers])
   const memberAccessOptions = useMemo(
     () =>
-      users.map(user => ({
-        value: user.id,
-        label: user.displayName || user.name || user.email,
-        description: user.email || 'Member',
-        badges: inheritedTeamsByUser[user.id],
-        disabled: Boolean(inheritedTeamsByUser[user.id]?.length),
-      })),
-    [users, inheritedTeamsByUser]
+      visibleUsers.map(user => {
+        const inherited = Boolean(inheritedTeamsByUser[user.id]?.length)
+        const selectionUnknown =
+          selectedMembershipIncomplete && !inherited && !selectedUserIds.includes(user.id)
+        return {
+          value: user.id,
+          label: user.displayName || user.name || user.email,
+          description: user.email || 'Member',
+          badge: selectionUnknown ? 'Access unknown' : undefined,
+          badges: inheritedTeamsByUser[user.id],
+          disabled: inherited || selectedMembershipIncomplete,
+          selectionUnknown,
+        }
+      }),
+    [visibleUsers, inheritedTeamsByUser, selectedMembershipIncomplete, selectedUserIds]
   )
   const teamAccessOptions = useMemo(
     () =>
@@ -670,16 +698,26 @@ export function HostWizard({
     try {
       const [usersData, teamsData] = await Promise.all([getAdminUsers(''), getAdminTeams()])
       const directoryTeams = Array.isArray(teamsData.items) ? teamsData.items : []
-      const memberships = await Promise.all(
-        directoryTeams.map(async team => {
-          const members = await getAdminTeamMembers(team.id)
-          return [team.id, (members.items ?? []).map(member => member.id)] as const
-        })
-      )
       if (!mountedRef.current) return
       setUsers(Array.isArray(usersData.items) ? usersData.items : [])
       setTeams(directoryTeams)
-      setTeamMembers(Object.fromEntries(memberships))
+      const memberships = await Promise.allSettled(
+        directoryTeams.map(async team => {
+          const members = await getAdminTeamMembers(team.id)
+          if (!Array.isArray(members.items)) throw new Error('Invalid team membership response')
+          return members.items
+        })
+      )
+      if (!mountedRef.current) return
+      const loadedMembers: Record<string, TeamMember[]> = {}
+      const failedTeamIds: string[] = []
+      memberships.forEach((result, index) => {
+        const teamId = directoryTeams[index].id
+        if (result.status === 'fulfilled') loadedMembers[teamId] = result.value
+        else failedTeamIds.push(teamId)
+      })
+      setTeamMembers(loadedMembers)
+      setFailedMembershipTeamIds(failedTeamIds)
     } catch (e) {
       if (!mountedRef.current) return
       const message =
@@ -1277,6 +1315,31 @@ export function HostWizard({
                 </Button>
               </div>
             ) : null}
+            {failedMembershipTeamIds.length > 0 ? (
+              <div className="cu-workflow-access__error" role="alert">
+                <span>
+                  Some team memberships could not be loaded. Member lists and counts may be
+                  incomplete for:{' '}
+                  {teams
+                    .filter(team => failedMembershipTeamIds.includes(team.id))
+                    .map(team => team.name)
+                    .join(', ')}
+                  .
+                  {selectedMembershipIncomplete
+                    ? ' Member selection is paused until you retry or remove the affected teams.'
+                    : null}
+                </span>
+                <Button
+                  type="button"
+                  className="cu-btn--sm"
+                  variant="ghost"
+                  onClick={() => void loadDirectory()}
+                  disabled={busy || directoryLoading}
+                >
+                  {directoryLoading ? 'Retrying...' : 'Retry'}
+                </Button>
+              </div>
+            ) : null}
             <div className="cu-agent-access-section">
               <div className="cu-agent-access-tabs" role="tablist" aria-label="Access type">
                 <button
@@ -1298,19 +1361,59 @@ export function HostWizard({
                   className="cu-agent-access-tab"
                   role="tab"
                   aria-selected={accessTab === 'members'}
+                  aria-label={
+                    selectedMembershipIncomplete
+                      ? `Members, at least ${effectiveUserIds.length}, count incomplete`
+                      : undefined
+                  }
                   data-active={accessTab === 'members'}
                   onClick={() => setAccessTab('members')}
                 >
                   {effectiveUserIds.length > 0 ? <IconCheck width={14} height={14} /> : null}
                   <span>Members</span>
-                  {effectiveUserIds.length > 0 ? (
-                    <span className="cu-agent-access-tab__count">{effectiveUserIds.length}</span>
+                  {effectiveUserIds.length > 0 || selectedMembershipIncomplete ? (
+                    <span className="cu-agent-access-tab__count">
+                      {selectedMembershipIncomplete
+                        ? `${effectiveUserIds.length}+`
+                        : effectiveUserIds.length}
+                    </span>
                   ) : null}
                 </button>
               </div>
               {accessTab === 'members' ? (
                 <div className="cu-workflow-access__picker cu-workflow-access__picker--inline">
                   <div data-testid="wizard-users-list">
+                    {selectedUserIds.length > 0 ? (
+                      <div
+                        className="cu-selection-dropdown__chips cu-agent-direct-members"
+                        aria-label="Direct member access"
+                      >
+                        {selectedUserIds.map(id => {
+                          const user = users.find(member => member.id === id)
+                          const name = user?.displayName || user?.name || user?.email || id
+                          return (
+                            <span className="cu-selection-dropdown__chip" key={id}>
+                              <span className="cu-selection-dropdown__chip-label">
+                                Direct: {name}
+                              </span>
+                              <button
+                                type="button"
+                                className="cu-selection-dropdown__chip-remove"
+                                aria-label={`Remove direct access for ${name}`}
+                                disabled={busy || directoryLoading}
+                                onClick={() =>
+                                  setSelectedUserIds(current =>
+                                    current.filter(userId => userId !== id)
+                                  )
+                                }
+                              >
+                                <IconX width={12} height={12} />
+                              </button>
+                            </span>
+                          )
+                        })}
+                      </div>
+                    ) : null}
                     <SelectionDropdown
                       id="wizard-member-picker"
                       inline
@@ -1325,6 +1428,7 @@ export function HostWizard({
                       placeholder="Select members"
                       searchPlaceholder="Search members..."
                       selectionLabel="Selected members"
+                      showSelectedChips={false}
                       emptyLabel="No members available."
                       disabled={busy || directoryLoading}
                     />

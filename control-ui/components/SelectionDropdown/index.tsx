@@ -38,6 +38,7 @@ export function SelectionDropdown({
 }: SelectionDropdownProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
+  const [focusedOption, setFocusedOption] = useState<string | null>(null)
   const [portalPosition, setPortalPosition] = useState<{
     left: number
     top: number
@@ -215,17 +216,28 @@ export function SelectionDropdown({
                   className="cu-selection-dropdown__option"
                   role="option"
                   aria-label={accessibleName}
-                  aria-selected={selected}
+                  aria-selected={option.selectionUnknown ? undefined : selected}
                   disabled={disabled}
                   aria-disabled={option.disabled || undefined}
                   data-selected={selected ? 'true' : undefined}
+                  onFocus={() => setFocusedOption(option.value)}
+                  onBlur={() => setFocusedOption(null)}
                   onClick={() => {
                     if (!option.disabled) toggleOption(option.value)
                   }}
                 >
                   <span className="cu-selection-dropdown__option-leading" aria-hidden="true">
-                    <span className="cu-selection-dropdown__check">
-                      {selected ? <IconCheck width={14} height={14} /> : null}
+                    <span
+                      className={cn(
+                        'cu-selection-dropdown__check',
+                        option.selectionUnknown && 'cu-selection-dropdown__check--unknown'
+                      )}
+                    >
+                      {option.selectionUnknown ? (
+                        '?'
+                      ) : selected ? (
+                        <IconCheck width={14} height={14} />
+                      ) : null}
                     </span>
                     {option.icon}
                   </span>
@@ -256,6 +268,8 @@ export function SelectionDropdown({
                         className="cu-selection-dropdown__team-overflow"
                         label="..."
                         tooltip={`Teams: ${option.badges.join(', ')}`}
+                        focusable={false}
+                        ownerFocused={focusedOption === option.value}
                       />
                     ) : null}
                   </span>

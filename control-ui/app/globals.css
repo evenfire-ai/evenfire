@@ -6968,9 +6968,12 @@ td.cu-registry-description {
   font-size: 0.8125rem;
 }
 
+.cu-agent-direct-members {
+  margin-bottom: var(--cu-space-2);
+}
+
 .cu-agent-mcp-picker {
   display: grid;
-  gap: var(--cu-space-2);
   min-width: 0;
 }
 
@@ -7634,6 +7637,10 @@ td.cu-registry-description {
   border: 1px solid var(--cu-border-hover);
   border-radius: var(--cu-radius-sm);
   background: var(--cu-bg-elevated);
+}
+
+.cu-selection-dropdown__check--unknown {
+  color: var(--cu-text-soft);
 }
 
 .cu-selection-dropdown__option[data-selected='true'] .cu-selection-dropdown__check {

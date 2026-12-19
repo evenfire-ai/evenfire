@@ -25,10 +25,14 @@ export function HoverTooltip({
   label,
   tooltip,
   className,
+  focusable = true,
+  ownerFocused = false,
 }: {
   label: string
   tooltip: string
   className?: string
+  focusable?: boolean
+  ownerFocused?: boolean
 }) {
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
@@ -40,7 +44,11 @@ export function HoverTooltip({
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const hoverMayReopenRef = useRef(true)
   const tooltipId = useId()
-  const open = (hovered || focused) && !dismissedByEscape
+  const open = (hovered || focused || ownerFocused) && !dismissedByEscape
+
+  useEffect(() => {
+    if (ownerFocused) setDismissedByEscape(false)
+  }, [ownerFocused])
 
   // Require a new hover interaction, so removing a card that overlaps its trigger
   // cannot immediately reopen it under a stationary pointer.
@@ -111,8 +119,9 @@ export function HoverTooltip({
       <span
         ref={triggerRef}
         className={className}
-        tabIndex={0}
-        aria-describedby={open ? tooltipId : undefined}
+        tabIndex={focusable ? 0 : undefined}
+        aria-hidden={focusable ? undefined : true}
+        aria-describedby={focusable && open ? tooltipId : undefined}
         onMouseEnter={openHover}
         onMouseLeave={closeHoverSoon}
         onFocus={() => {

@@ -16,6 +16,7 @@ import {
   materializeHostResource,
 } from '../../test/fixtures/contextResource'
 import { buildSecretSummary } from '../../test/fixtures/secretSummary'
+import { wizardDirectoryFixture } from '../../test/fixtures/wizardDirectory'
 import { HostWizard } from '../HostWizard'
 import { ToastProvider } from '../Toast'
 
@@ -310,6 +311,20 @@ afterEach(() => {
   vi.clearAllMocks()
   vi.mocked(api.apiSend).mockReset()
   vi.mocked(api.apiSend).mockResolvedValue({})
+  vi.mocked(api.getAdminUsers)
+    .mockReset()
+    .mockResolvedValue({
+      items: [
+        { id: 'user-a', email: 'alice@example.com', name: 'Alice', displayName: null },
+        { id: 'user-b', email: 'bob@example.com', name: 'Bob', displayName: null },
+      ] as Awaited<ReturnType<typeof api.getAdminUsers>>['items'],
+    })
+  vi.mocked(api.getAdminTeamMembers).mockReset().mockResolvedValue({ items: [] })
+  vi.mocked(api.getAdminTeams)
+    .mockReset()
+    .mockResolvedValue({
+      items: [{ id: 'team-1', name: 'Engineering', memberCount: 3 }],
+    })
 })
 
 describe('HostWizard — credential draft is projected onto the active provider domain', () => {
@@ -689,6 +704,117 @@ describe('HostWizard — inherited team access', () => {
     fireEvent.click(screen.getByRole('option', { name: 'Product' }))
     fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
     expect(screen.getByRole('option', { name: /alice/i })).toHaveAttribute('aria-selected', 'true')
+  })
+})
+
+describe('HostWizard — overlapping direct and team grants', () => {
+  it('removes a direct grant without removing inherited access or submitting a hidden grant', async () => {
+    vi.mocked(api.getAdminUsers).mockResolvedValueOnce({ items: wizardDirectoryFixture.users })
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.engineeringMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep({ agentName: 'overlap-test' })
+    fireEvent.click(screen.getByRole('option', { name: /alice/i }))
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+
+    expect(screen.getByText('Direct: Alice')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Remove direct access for Alice' }))
+    expect(screen.getByRole('option', { name: /alice.*Access via Engineering/i })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    fireEvent.click(screen.getByRole('option', { name: /bob/i }))
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    expect(screen.getByRole('option', { name: /alice/i })).toHaveAttribute('aria-selected', 'false')
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    continueToConnectorsStep()
+    submitFromConnectorsStep()
+    await waitFor(() =>
+      expect(api.updateAgentTeams).toHaveBeenCalledWith('overlap-test', [
+        wizardDirectoryFixture.teams[0].id,
+      ])
+    )
+    expect(api.updateAgentUsers).toHaveBeenCalledWith('overlap-test', [
+      wizardDirectoryFixture.users[1].id,
+    ])
+  })
+})
+
+describe('HostWizard — members beyond the directory limit', () => {
+  it('shows and searches every selected-team member, deduplicating overlapping teams', async () => {
+    const fillerUsers = Array.from({ length: 98 }, (_, index) => ({
+      ...wizardDirectoryFixture.users[1],
+      id: `00000000-0000-4000-8000-${String(index + 3).padStart(12, '0')}`,
+      email: `user${String(index).padStart(3, '0')}@example.com`,
+      name: `User ${index}`,
+    }))
+    vi.mocked(api.getAdminUsers).mockResolvedValueOnce({
+      items: [...wizardDirectoryFixture.users.slice(0, 2), ...fillerUsers],
+    })
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.engineeringMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep()
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Product' }))
+    expect(screen.getByRole('tab', { name: /Members\s*2/i })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search members...' }), {
+      target: { value: 'zz-outside@example.com' },
+    })
+    const outsideRow = screen.getByRole('option', { name: /Outside Page.*Engineering.*Product/i })
+    expect(outsideRow).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+  })
+})
+
+describe('HostWizard — incomplete team membership', () => {
+  it('keeps directory choices available, warns when a selected team is incomplete, and recovers on retry', async () => {
+    vi.mocked(api.getAdminUsers).mockResolvedValue({ items: wizardDirectoryFixture.users })
+    vi.mocked(api.getAdminTeams).mockResolvedValue({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockReset()
+      .mockRejectedValueOnce(new Error('membership unavailable'))
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.engineeringMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep()
+    expect(screen.getByRole('option', { name: /bob/i })).toBeInTheDocument()
+    expect(screen.getByText(/some team memberships could not be loaded/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: /bob/i }))
+    openTeamsAccessTab()
+    expect(screen.getByRole('option', { name: 'Product' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    const membersTab = screen.getByRole('tab', { name: 'Members, at least 1, count incomplete' })
+    fireEvent.click(membersTab)
+    const unknownAlice = screen.getByRole('option', { name: /alice.*access unknown/i })
+    expect(unknownAlice).toHaveAttribute('aria-disabled', 'true')
+    expect(unknownAlice).not.toHaveAttribute('aria-selected')
+    fireEvent.click(unknownAlice)
+    expect(unknownAlice).not.toHaveAttribute('aria-selected')
+    expect(screen.getByText(/member selection is paused/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/some team memberships could not be loaded/i)
+      ).not.toBeInTheDocument()
+    )
+    expect(screen.getByRole('option', { name: /alice.*Engineering/i })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(screen.getByRole('option', { name: /bob/i })).toHaveAttribute('aria-selected', 'true')
   })
 })
 

@@ -8,6 +8,7 @@ export type SelectionDropdownOption = {
   badge?: string
   badges?: string[]
   disabled?: boolean
+  selectionUnknown?: boolean
 }
 
 export type SelectionDropdownProps = {
