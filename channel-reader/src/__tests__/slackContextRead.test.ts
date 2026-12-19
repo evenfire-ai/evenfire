@@ -437,7 +437,7 @@ describe('slackContextRead', () => {
     })
   })
 
-  it('a channel read at N = 1000 makes 2 history calls of 999 and keeps the newest 1000 (Z-M6)', async () => {
+  it('a channel read at N = 1000 makes 2 history calls, of 999 and 2, and keeps the newest 1000 (Z-M6, R2-L6)', async () => {
     const { adapter, readClient } = await connectedAdapter()
     const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
     const posts = Array.from({ length: 3000 }, (_, index) =>
@@ -456,10 +456,34 @@ describe('slackContextRead', () => {
     expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
     expect(readClient.conversations.history.mock.calls.map(([args]) => args)).toEqual([
       { channel: CHANNEL_ID, limit: 999 },
-      { channel: CHANNEL_ID, limit: 999, cursor: '999' },
+      { channel: CHANNEL_ID, limit: 2, cursor: '999' },
     ])
     expect(body.messages).toHaveLength(1000)
     expect(body.messages[0]!.ts).toBe(ts(3001))
+    expect(body.messages.at(-1)!.ts).toBe(ts(4000))
+  })
+
+  it('a channel read at N = 10 asks for 11 messages in one history call (R2-L6)', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
+    const posts = Array.from({ length: 3000 }, (_, index) =>
+      msg(4000 - index, MEMBER_IDS[index % 3])
+    )
+    serveHistory(readClient.conversations.history, [mention, ...posts])
+
+    const body = await readOk(
+      input({ kind: 'channel', inboundThreadTs: null, messageTs: mention.ts, maxMessages: 10 }),
+      {
+        readHistory: adapter.readHistory.bind(adapter),
+        contextSenders: classifier().contextSenders,
+      }
+    )
+
+    expect(readClient.conversations.history.mock.calls.map(([args]) => args)).toEqual([
+      { channel: CHANNEL_ID, limit: 11 },
+    ])
+    expect(body.messages).toHaveLength(10)
+    expect(body.messages[0]!.ts).toBe(ts(3991))
     expect(body.messages.at(-1)!.ts).toBe(ts(4000))
   })
 

@@ -37,7 +37,11 @@ export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
  */
 export const SLACK_CONTEXT_MAX_SENDER_IDS = MAX_SLACK_CONTEXT_MAX_MESSAGES + 1
 
-/** Page size of a channel read (`conversations.history`): N = 1000 takes two calls. */
+/**
+ * Largest page of a channel read (`conversations.history`). Each page asks for
+ * at most the messages the read still needs (N + 1 minus those held), so
+ * N = 10 asks for 11 in one call and N = 1000 takes two calls, of 999 and 2.
+ */
 export const SLACK_CONTEXT_HISTORY_PAGE_LIMIT = 999
 
 /** Page size of a thread read (`conversations.replies`). */

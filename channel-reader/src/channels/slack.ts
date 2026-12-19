@@ -536,8 +536,10 @@ export class SlackAdapter implements ChannelAdapter {
   /**
    * Read `conversations.history` of `channelId`, newest first, following
    * `response_metadata.next_cursor`, until it holds `maxMessages + 1` messages
-   * or Slack returns no cursor. Paging never stops on a short page, on text
-   * length or on who sent a message. A failed page fails the whole read.
+   * or Slack returns no cursor. Each page asks for the messages still needed,
+   * at most SLACK_CONTEXT_HISTORY_PAGE_LIMIT. Paging never stops on a short
+   * page, on text length or on who sent a message. A failed page fails the
+   * whole read.
    */
   async readHistory(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]> {
     const held: SlackContextRawMessage[] = []
@@ -546,7 +548,7 @@ export class SlackAdapter implements ChannelAdapter {
       const client = this.currentReadClient()
       const response = await client.conversations.history({
         channel: channelId,
-        limit: SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
+        limit: Math.min(SLACK_CONTEXT_HISTORY_PAGE_LIMIT, maxMessages + 1 - held.length),
         ...(cursor ? { cursor } : {}),
       })
       this.assertReadClientCurrent(client)
