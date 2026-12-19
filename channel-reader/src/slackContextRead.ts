@@ -75,6 +75,13 @@ export type SlackNoticeKind = (typeof SLACK_NOTICE_KINDS)[number]
 export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
 
 /**
+ * Slackbot's user id. Slack answers `users.info` for it with the workspace's
+ * team and `is_bot: false`, so a lookup would make it a `workspace_member`; a
+ * context read never looks it up, and its messages are excluded and counted.
+ */
+export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
+
+/**
  * `member` is a sender linked to an active Evenfire user; `workspace_member` a
  * full member of the receiving Slack workspace who is not linked;
  * `external_bot` an allowlisted bot user id on a post that carries a `bot_id`.
@@ -375,8 +382,8 @@ export function isFullWorkspaceMember(
 /**
  * The distinct senders of the window and its root that the classification
  * answer left unclassified: in none of `members`, `thisBot`, `evenfireBots`,
- * `readableExternalBots`. These, and only these, are looked up with
- * `users.info`. Order: newest first, by the newest message each sender has in
+ * `readableExternalBots`, and not Slackbot (SLACK_SLACKBOT_USER_ID). These,
+ * and only these, are looked up with `users.info`. Order: newest first, by the newest message each sender has in
  * the window; a sender whose only message is the thread root comes last. The
  * lookup asks at most SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders
  * in this order (C-UI1), so the senders it leaves out are the oldest, whose
@@ -399,7 +406,7 @@ export function slackContextUnresolvedSenders(
   }
   const rootSender = window.root ? senderOf(window.root) : null
   if (rootSender) newestFirst.add(rootSender)
-  return [...newestFirst].filter(id => !classified.has(id))
+  return [...newestFirst].filter(id => !classified.has(id) && id !== SLACK_SLACKBOT_USER_ID)
 }
 
 type IncludedAuthor = Exclude<SlackContextAuthor, 'evenfire_notice'>

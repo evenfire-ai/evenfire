@@ -1911,6 +1911,98 @@ describe('slackContextRead users.info without an answer (D-R2-1)', () => {
   })
 })
 
+/**
+ * R2-L1: Slack answers `users.info` for Slackbot with the workspace's team and
+ * `is_bot: false`, so a lookup would make it a workspace member and keep its
+ * text. A context read never looks it up.
+ */
+describe('slackContextRead Slackbot is never looked up (R2-L1)', () => {
+  const SLACKBOT = 'USLACKBOT'
+
+  it('S12 USLACKBOT is never looked up: with another unresolved sender, and alone', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    // The stub would answer Slackbot as a full member of the workspace.
+    serveUsers(readClient.users.info, {
+      [SLACKBOT]: usersInfoBody(SLACKBOT),
+      [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
+    })
+    const userAccounts = vi.fn(adapter.readUserAccounts.bind(adapter))
+
+    const withOther = await readOk(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+          msg(1, UNLINKED_FULL_ID, 'full member says'),
+          msg(2, SLACKBOT, 'slackbot says'),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts,
+    })
+
+    expect(userAccounts).toHaveBeenCalledTimes(1)
+    expect(userAccounts.mock.calls[0]![0]).toEqual([UNLINKED_FULL_ID])
+    // Witness: the other sender was looked up and kept.
+    expect(readClient.users.info).toHaveBeenCalledWith({ user: UNLINKED_FULL_ID })
+    expect(readClient.users.info).not.toHaveBeenCalledWith({ user: SLACKBOT })
+    expect(withOther.messages.map(({ authorId }) => authorId)).toEqual([
+      MEMBER_IDS[0],
+      UNLINKED_FULL_ID,
+    ])
+    expect(JSON.stringify(withOther)).not.toContain('slackbot says')
+    expect(withOther.omittedOutside).toBe(1)
+
+    const alone = vi.fn(notShown())
+    const { contextSenders } = classifier()
+    const onlySlackbot = await readSlackContext(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+          msg(1, SLACKBOT, 'slackbot says'),
+        ],
+      ]),
+      contextSenders,
+      userAccounts: alone,
+    })
+
+    expect(onlySlackbot.ok).toBe(true)
+    if (!onlySlackbot.ok) throw new Error('unreachable')
+    expect(alone).not.toHaveBeenCalled()
+    // Witness: the read classified its senders and kept the linked root.
+    expect(contextSenders).toHaveBeenCalledTimes(1)
+    expect(
+      onlySlackbot.channelContext.messages.map(({ authorId, text }) => [authorId, text])
+    ).toEqual([[MEMBER_IDS[0], 'member root']])
+    expect(onlySlackbot.channelContext.omittedOutside).toBe(1)
+    expect(JSON.stringify(onlySlackbot)).not.toContain('slackbot says')
+  })
+
+  it('S13 a thread whose root is from USLACKBOT keeps no root and counts it', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveUsers(readClient.users.info, { [SLACKBOT]: usersInfoBody(SLACKBOT) })
+
+    const body = await readOk(input(), {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: SLACKBOT, text: 'slackbot root' },
+          msg(1, MEMBER_IDS[0], 'member reply'),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    })
+
+    // Witness: the linked member's reply is kept.
+    expect(body.messages.map(({ authorId, text }) => [authorId, text])).toEqual([
+      [MEMBER_IDS[0], 'member reply'],
+    ])
+    expect(body.messages.some(message => message.root === true)).toBe(false)
+    expect(body.omittedOutside).toBe(1)
+    expect(JSON.stringify(body)).not.toContain('slackbot root')
+    expect(readClient.users.info).not.toHaveBeenCalled()
+  })
+})
+
 describe('slackContextRead allowlisted bots need a bot post (X-L1 a)', () => {
   it('T-L1a-1: an allowlisted id is external_bot on a post with bot_id and counted on one without', () => {
     const window = {
