@@ -402,9 +402,11 @@ export function isFullWorkspaceMember(
  * sender first, then the window's senders newest first, by the newest message
  * each has in the window; each id once. The lookup asks at most
  * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders in this order
- * (C-UI1) and stops at a failure, so the senders it leaves out are the oldest
- * repliers, whose messages the character stop drops first, never the root's
- * sender, whose message a thread read keeps outside N.
+ * (C-UI1) and stops at a failure, so the senders the cap leaves out are the
+ * oldest repliers, whose messages the character stop drops first, never the
+ * root's sender, whose message a thread read keeps outside N. A call Slack does
+ * not answer (D-R2-1) leaves out the sender it asked and every sender not yet
+ * asked, so an unanswered first call leaves out the root's sender too.
  */
 export function slackContextUnresolvedSenders(
   window: SlackContextWindow,
