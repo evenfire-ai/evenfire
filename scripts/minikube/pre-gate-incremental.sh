@@ -202,12 +202,18 @@ incremental_classify_path() {
       incremental_add_target rpc-proxy rpc-proxy rpc-proxy
       ;;
     packages/desktop-app-links/*)
-      # The external-rest-api and profile-ui Dockerfiles COPY this package
-      # (desktop discovery and the desktop hand-off links), so a package-only
-      # change rebuilds exactly those two images. desktop-app also depends on
-      # it but ships no cluster image.
+      # The control-api, external-rest-api, mcp-host, profile-ui and
+      # workflow-recipes Dockerfiles COPY this package (share links, desktop
+      # discovery, EvenDrive web links in agent results, the desktop hand-off
+      # links, and EvenDrive links on recipe outputs), so a package-only change
+      # rebuilds exactly those images. The `workflow` selector also rebuilds
+      # workflow-coordinator, whose Dockerfile COPYs the package too.
+      # desktop-app also depends on it but ships no cluster image.
+      incremental_add_target control-api control-plane control-api
       incremental_add_target external-rest-api profiles external-rest-api
+      incremental_add_target mcp-host mcp-host chatllm
       incremental_add_target profile-ui profiles profile-ui
+      incremental_add_target workflow control-plane workflow-recipes
       ;;
     packages/gfs-interaction-policy/*)
       # Control UI imports the GFS naming policy and mcp-host imports the
@@ -226,6 +232,15 @@ incremental_classify_path() {
       # partial, drift-prone target list — see work-tracker/issues.)
       incremental_add_target control-api control-plane control-api
       incremental_add_target control-ui control-plane control-ui
+      ;;
+    packages/session-catalog-contract/*)
+      # The control-api (catalog ingest and wire validation), mcp-host (catalog
+      # outbox and rebuild wire) and host-context-controller (rebuild
+      # registration) Dockerfiles COPY this package, so a package-only change
+      # rebuilds exactly those three images.
+      incremental_add_target control-api control-plane control-api
+      incremental_add_target mcp-host mcp-host chatllm
+      incremental_add_target host-context-controller control-plane host-context-controller
       ;;
     profile-ui/*) incremental_add_target profile-ui profiles profile-ui ;;
     webhook-proxy/*) incremental_add_target webhook-proxy webhook-ingress webhook-proxy ;;

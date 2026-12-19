@@ -3,7 +3,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import Image from 'next/image'
 import { SelectionDropdown } from '@components/SelectionDropdown'
-import { SlackReplyToAllWarning } from '@components/SlackReplyToAllWarning'
 import { TeamsSetupPrerequisites } from '@components/TeamsSetupPrerequisites'
 import { useToast } from '@components/Toast'
 import { IconCopy } from '@components/icons'
@@ -52,7 +51,6 @@ export function CommunicationChannelProviderSetup({
   slackRequestUrlOverride,
   teamsRequestUrlOverride,
   showRequestUrls = false,
-  slackReplyWarning,
 }: ChannelProviderSetupProps) {
   const { showToast } = useToast()
   const [canUseBrowserWebhookOrigin, setCanUseBrowserWebhookOrigin] = useState(false)
@@ -221,18 +219,29 @@ export function CommunicationChannelProviderSetup({
       </Field>
 
       {activeProvider === 'telegram' ? (
-        <ProviderPanel
-          provider="telegram"
-          checked={draft.telegramReplyOnlyWhenMentioned}
-          disabled={saving}
-          slackReplyWarning={false}
-          onCheckedChange={checked =>
-            setDraft(current => ({
-              ...current,
-              telegramReplyOnlyWhenMentioned: checked,
-            }))
-          }
-        >
+        <ProviderPanel provider="telegram" disabled={saving}>
+          <Field htmlFor="telegram-reply-behavior" label="Reply behavior">
+            <SelectionDropdown
+              id="telegram-reply-behavior"
+              ariaLabel="Telegram reply behavior"
+              multiple={false}
+              searchable={false}
+              disabled={saving}
+              placeholder="Select reply behavior"
+              value={[draft.telegramReplyOnlyWhenMentioned ? 'mentions' : 'all']}
+              options={[
+                { value: 'mentions', label: 'Only when mentioned' },
+                { value: 'all', label: 'All messages' },
+              ]}
+              onChange={next => {
+                if (!next[0]) return
+                setDraft(current => ({
+                  ...current,
+                  telegramReplyOnlyWhenMentioned: next[0] === 'mentions',
+                }))
+              }}
+            />
+          </Field>
           <Field
             description="Public bot username, with or without the leading @."
             htmlFor="telegram-bot-handle"
@@ -271,15 +280,7 @@ export function CommunicationChannelProviderSetup({
         <ProviderPanel
           provider="slack"
           description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. The workspace is detected when a user verifies a Slack conversation."
-          checked={draft.slackReplyOnlyWhenMentioned}
           disabled={saving}
-          slackReplyWarning={slackReplyWarning}
-          onCheckedChange={checked =>
-            setDraft(current => ({
-              ...current,
-              slackReplyOnlyWhenMentioned: checked,
-            }))
-          }
           replyInThreads={draft.slackReplyInThreads}
           onReplyInThreadsChange={checked =>
             setDraft(current => ({
@@ -406,28 +407,6 @@ export function CommunicationChannelProviderSetup({
                 disabled={saving}
                 autoComplete="off"
                 invalid={Boolean(draft.teamsAppName) && Boolean(teamsBotNameError)}
-              />
-            </Field>
-            <Field htmlFor="teams-reply-behavior" label="Reply behavior">
-              <SelectionDropdown
-                id="teams-reply-behavior"
-                ariaLabel="Reply behavior"
-                multiple={false}
-                searchable={false}
-                disabled={saving}
-                placeholder="Select reply behavior"
-                value={[draft.teamsReplyOnlyWhenMentioned ? 'mentions' : 'all']}
-                options={[
-                  { value: 'mentions', label: 'Only when mentioned' },
-                  { value: 'all', label: 'All messages' },
-                ]}
-                onChange={next => {
-                  if (!next[0]) return
-                  setDraft(current => ({
-                    ...current,
-                    teamsReplyOnlyWhenMentioned: next[0] === 'mentions',
-                  }))
-                }}
               />
             </Field>
             {/*
@@ -605,15 +584,12 @@ function CommandBlock({ command, copyDisabled, copyLabel, onCopy }: CommandBlock
 }
 
 function ProviderPanel({
-  checked,
   children,
   disabled,
-  onCheckedChange,
   onReplyInThreadsChange,
   provider,
   replyInThreads,
   description,
-  slackReplyWarning,
 }: ProviderPanelProps) {
   return (
     <section className="cu-channel-provider-panel">
@@ -625,33 +601,15 @@ function ProviderPanel({
           </p>
         </div>
       </div>
-      <Field htmlFor={`${provider}-reply-behavior`} label="Reply behavior">
-        <SelectionDropdown
-          id={`${provider}-reply-behavior`}
-          ariaLabel={`${provider === 'slack' ? 'Slack' : 'Telegram'} reply behavior`}
-          multiple={false}
-          searchable={false}
-          disabled={disabled}
-          placeholder="Select reply behavior"
-          value={[checked ? 'mentions' : 'all']}
-          options={[
-            { value: 'mentions', label: 'Only when mentioned' },
-            { value: 'all', label: 'All messages' },
-          ]}
-          onChange={next => {
-            if (next[0]) onCheckedChange(next[0] === 'mentions')
-          }}
-        />
-      </Field>
       {provider === 'slack' ? (
         <>
-          {checked ? (
-            <p className="cu-field__hint">
-              Replies inside a thread still require a mention: even in a thread the app started, a
-              follow-up that does not mention the app is ignored.
-            </p>
-          ) : null}
-          {slackReplyWarning ? <SlackReplyToAllWarning /> : null}
+          <p className="cu-field__hint" data-testid="slack-mention-rule">
+            In a thread this app follows alone, a follow-up that names no other bot is answered
+            without a mention. A follow-up there that names another bot is not answered, and the
+            thread becomes shared. In a thread the app does not follow, or shares with another bot,
+            mention the app. Approval commands need a mention of the app in every thread. A
+            one-to-one direct message needs no mention.
+          </p>
           <Field
             htmlFor="slack-reply-location"
             label={

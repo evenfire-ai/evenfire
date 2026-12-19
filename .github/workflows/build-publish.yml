@@ -299,6 +299,7 @@ jobs:
             control-api:
               - 'control-api/**'
               - 'packages/action-context-contracts/**'
+              - 'packages/desktop-app-links/**'
               - 'packages/workflow-runtime-core/**'
               - 'packages/workflow-recipe-capability-policy/**'
               - 'packages/image-policy/**'
@@ -307,6 +308,7 @@ jobs:
               - 'packages/llm-provider-attempt-contract/**'
               - 'packages/llm-providers/**'
               - 'packages/grok-provider-attempt-contract/**'
+              - 'packages/session-catalog-contract/**'
             control-ui:
               - 'control-ui/**'
               - 'packages/workflow-recipe-capability-policy/**'
@@ -321,6 +323,7 @@ jobs:
               - 'packages/desktop-app-links/**'
             host-context-controller:
               - 'host-context-controller/**'
+              - 'packages/session-catalog-contract/**'
               - 'packages/workflow-recipe-capability-policy/**'
               - 'packages/image-policy/**'
               - 'packages/network-policy-core/**'
@@ -328,12 +331,14 @@ jobs:
               - 'packages/llm-providers/**'
             mcp-host:
               - 'mcp-host/**'
+              - 'packages/session-catalog-contract/**'
               - 'packages/action-context-contracts/**'
               - 'packages/llm-provider-attempt-contract/**'
               - 'packages/codex-catalog-projection/**'
               - 'packages/llm-providers/**'
               - 'packages/grok-provider-attempt-contract/**'
               - 'packages/gfs-interaction-policy/**'
+              - 'packages/desktop-app-links/**'
             mcp-proxy:
               - 'mcp-proxy/**'
             gfs-controller:

@@ -968,8 +968,10 @@ pdf, docx, xlsx, pptx, chart and dashboard generators. A removed native stays
 reachable: `clerum__tool_search` lists natives under the `native` server,
 `clerum__tool_describe` returns their schema, and `clerum__tool_call` runs them
 by their real name, so the admission checks of a direct call (safety parameter
-checks, guardrails, approval) apply to that name. Neither path validates native
-arguments against the native's own schema (#1017). The bridge never targets
+checks, guardrails, approval) apply to that name. That includes a native's own
+`validateParams` where it has one: `file_write`, `file_read`, `memory_write` and
+`memory_search` reject a missing or mistyped required argument on both paths
+(optional fields are not checked against the schema). The bridge never targets
 itself. When an MCP tool and a native share a name, the native wins.
 
 The native decision runs after the MCP decision and only removes natives, so MCP

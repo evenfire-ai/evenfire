@@ -19,9 +19,9 @@ import {
   type ApprovalConfigSnapshot,
   approvalModeConfigWarnings,
   effectiveApprovalMode,
-  normalizeApprovalMode,
   readChannelCap,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../core/approval/approvalMode'
 import { approverPolicyIsInvalid } from '../core/approval/approverPolicy'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
@@ -70,11 +70,15 @@ import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
 import type { IncomingMessage } from '../server/types'
 import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
+import { HelperCapacity } from '../subAgents/capacity'
+import { SUB_AGENTS_DISABLED, type SubAgentsConfig } from '../subAgents/config'
+import { HelperModelGate } from '../subAgents/modelGate'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import {
   type ChannelReconcileFilter,
   allowlistProviderIdentity,
+  communicationChannelRefForIdentity,
   matchesChannelReconcileTarget,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
@@ -274,9 +278,15 @@ export class AgentStateMachine extends EventEmitter {
   // Phase 6: Approval. `approvalConfig` is the effective policy (tools,
   // live-set, and the approver policy the channel cap reads).
   // `approvalHostSpec` is the Host spec alone, or the dev env config, and is
-  // what the ceiling and the channel switch read.
+  // what the ceiling and the channel switch read. `approvalHostLoaded` is true
+  // once the Host CR was read, or in dev mode; until then the ceiling is manual.
   private approvalConfig: ApprovalConfig | undefined
+  private subAgentsConfig: SubAgentsConfig = SUB_AGENTS_DISABLED
+  // One per Host process: every executor's helpers share the same running cap and model gate.
+  private readonly helperCapacity = new HelperCapacity()
+  private readonly helperModelGate = new HelperModelGate()
   private approvalHostSpec: ApprovalConfig | undefined
+  private approvalHostLoaded = false
   private guardrailsConfig: GuardrailsConfig | undefined
 
   // Phase 7–8: Workspace memory & personalization
@@ -714,9 +724,14 @@ export class AgentStateMachine extends EventEmitter {
     logger.info({ rules: config?.rules?.length ?? 0 }, 'Guardrails configured')
   }
 
-  setApprovalConfig(config: ApprovalConfig | undefined, hostSpec?: ApprovalConfig): void {
+  setApprovalConfig(
+    config: ApprovalConfig | undefined,
+    hostSpec: ApprovalConfig | undefined,
+    hostLoaded: boolean
+  ): void {
     this.approvalConfig = config
     this.approvalHostSpec = hostSpec
+    this.approvalHostLoaded = hostLoaded
     logger.info({ defaultPolicy: config?.defaultPolicy || 'none' }, 'Approval policy configured')
     for (const warning of approvalModeConfigWarnings(hostSpec)) {
       logger.warn({ event: 'approval_config_invalid', field: warning.field }, warning.message)
@@ -730,8 +745,21 @@ export class AgentStateMachine extends EventEmitter {
     this.sweepEffectiveApprovalModes()
   }
 
+  /** Helper sub-agents switch from the Host CRD. Dev mode (no Host) keeps it off. */
+  setSubAgentsConfig(config: SubAgentsConfig): void {
+    this.subAgentsConfig = config
+  }
+
+  subAgentsSnapshot(): SubAgentsConfig {
+    return this.subAgentsConfig
+  }
+
   approvalSnapshot(): ApprovalConfigSnapshot {
-    return { effective: this.approvalConfig, hostSpec: this.approvalHostSpec }
+    return {
+      effective: this.approvalConfig,
+      hostSpec: this.approvalHostSpec,
+      hostLoaded: this.approvalHostLoaded,
+    }
   }
 
   /**
@@ -743,11 +771,14 @@ export class AgentStateMachine extends EventEmitter {
    */
   private sweepEffectiveApprovalModes(): void {
     const snapshot = this.approvalSnapshot()
-    const ceiling = readModeCeiling(snapshot)
     for (const { conversation } of this.conversationManager.getStore().listByPrefix('')) {
-      const stored = normalizeApprovalMode(conversation.approval_mode)
+      const ceiling = readModeCeiling(snapshot, conversation.channel_type ?? undefined)
+      const requested = requestedApprovalMode(
+        conversation.channel_type ?? undefined,
+        conversation.approval_mode
+      )
       const effective = effectiveApprovalMode(
-        stored,
+        requested,
         ceiling,
         readChannelCap(snapshot, conversation.channel_type ?? undefined, conversation.user_id)
       )
@@ -757,7 +788,7 @@ export class AgentStateMachine extends EventEmitter {
         {
           event: 'L2',
           session: approvalLogId(conversation.id),
-          storedMode: stored,
+          requestedMode: requested,
           previousEffectiveMode: synced.previous,
           effectiveApprovalMode: effective,
         },
@@ -1273,6 +1304,7 @@ export class AgentStateMachine extends EventEmitter {
             linkedUserId: task.admittedLinkedUserId ?? msg.admittedLinkedUserId,
             workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
             providerChannelId: identity?.providerChannelId ?? msg.channelId,
+            communicationChannelRef: communicationChannelRefForIdentity(identity),
           },
           filter
         )
@@ -1298,6 +1330,7 @@ export class AgentStateMachine extends EventEmitter {
             linkedUserId: record.linkedUserId,
             workspaceOrTargetKey: record.workspaceOrTargetKey,
             providerChannelId: record.providerChannelId ?? record.submittedChannelId,
+            communicationChannelRef: communicationChannelRefForIdentity(record.providerIdentity),
           },
           filter
         ),
@@ -1319,6 +1352,7 @@ export class AgentStateMachine extends EventEmitter {
               linkedUserId: entry.linkedUserId,
               workspaceOrTargetKey: entry.workspaceOrTargetKey,
               providerChannelId: entry.providerChannelId ?? entry.source.channelId,
+              communicationChannelRef: communicationChannelRefForIdentity(entry.providerIdentity),
             },
             filter
           )
@@ -1410,7 +1444,8 @@ export class AgentStateMachine extends EventEmitter {
         })
       } else if (filter.liveLinkedUserId === null) {
         // Revocation only: an `identity_changed` reconcile with no session id
-        // ends nothing, because the session is keyed by sender (owner decision D1).
+        // ends nothing, because the session is keyed by sender and
+        // CommunicationChannel, not by linked user (an owner decision).
         await store.endObsoleteApprovalSession({
           sessionKey,
           endReason,
@@ -1514,8 +1549,8 @@ export class AgentStateMachine extends EventEmitter {
       : undefined
     const live = this.approvalSnapshot()
     const effectiveMode = effectiveApprovalMode(
-      normalizeApprovalMode(conversation?.approval_mode),
-      readModeCeiling(live),
+      requestedApprovalMode(conversation?.channel_type, conversation?.approval_mode),
+      readModeCeiling(live, conversation?.channel_type),
       readChannelCap(live, conversation?.channel_type, conversation?.user_id)
     )
     executor
@@ -1931,6 +1966,9 @@ export class AgentStateMachine extends EventEmitter {
       contextWindowTokens: effective?.contextWindowTokens,
       approvalConfig: this.approvalConfig,
       approvalConfigProvider: () => this.approvalSnapshot(),
+      subAgentsProvider: () => this.subAgentsSnapshot(),
+      helperCapacity: this.helperCapacity,
+      helperModelGate: this.helperModelGate,
       guardrailsConfig: this.guardrailsConfig,
       coreEvents: this.coreEvents,
       cronScheduler: this.cronScheduler,

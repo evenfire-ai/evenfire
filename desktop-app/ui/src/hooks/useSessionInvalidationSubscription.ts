@@ -28,6 +28,7 @@ export function useSessionInvalidationSubscription({
       }
       const current = refs.sessionInvalidationRef.current
       if (current && event.sessionGeneration < current.sessionGeneration) return
+      vm.invalidateEditorWorkspace?.(event.sessionGeneration)
       refs.sessionInvalidationRef.current = event
       setSessionInvalidation(event)
       setSessionInvalidationReadFailed(false)
@@ -48,7 +49,12 @@ export function useSessionInvalidationSubscription({
       setActiveGfsDeepLink(null)
       setPendingGfsDeepLinkState([])
     },
-    [resetSandboxUiDeepLinkSession, setPendingGfsDeepLinkState, vm.sessionGeneration]
+    [
+      resetSandboxUiDeepLinkSession,
+      setPendingGfsDeepLinkState,
+      vm.invalidateEditorWorkspace,
+      vm.sessionGeneration,
+    ]
   )
 
   useEffect(

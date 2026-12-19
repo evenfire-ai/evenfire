@@ -73,7 +73,7 @@ beforeEach(() => {
     getProviderType: () => 'openai' as const,
   } as never)
   agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
-  agent.setApprovalConfig({ defaultPolicy: 'channel_users', channels: {} })
+  agent.setApprovalConfig({ defaultPolicy: 'channel_users', channels: {} }, undefined, false)
   agent.start()
 })
 

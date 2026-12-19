@@ -73,6 +73,14 @@ if [ "$PRE_GATE_SYNC_CONFIG_ONLY" != true ]; then
   t2_context_check
   t2_profile_status
   t2_profile_context_identity_check
+  # Every render below (image-mode.sh's tag-override copy, the control-api
+  # migration, deploy-all) must carry THIS profile's Profile UI origin, and the
+  # copy is taken from the working tree, so the generated patch is written here,
+  # after the identity checks refused any profile this checkout does not own.
+  # Skipped with PRE_GATE_SYNC_CONFIG_ONLY: tests source this script over the
+  # real checkout and must not rewrite the developer's patch.
+  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context "${PROFILE}" --overlay-dir "${PROJECT_DIR}/deploy/overlays/minikube"
 fi
 
 log() {
@@ -364,10 +372,21 @@ persist_cluster_marker() {
 run_if_changed() {
   local dir="$1"
   local cmd="$2"
-  local fingerprint
+  local fingerprint t0_inputs_changed=false
 
   fingerprint="$(fingerprint_dir "${dir}")"
-  if has_changed "pkg:${dir}" "${fingerprint}"; then
+  if [[ "$dir" == mcp-host && "$GATE_NAME" == minikube-t2 && "$T2_SKIP_LOCK" == true &&
+        -n "${T2_MCP_UNIT_INPUTS:-}" ]]; then
+    if node "$SCRIPT_DIR/mcp-unit-inputs.mjs" match "$PROJECT_DIR" "$T2_MCP_UNIT_INPUTS"; then
+      log "Reusing T0 unit tests for ${dir}"
+      persist_state "pkg:${dir}" "${fingerprint}"
+      return 0
+    fi
+    log "T0 unit test receipt did not match for ${dir}"
+    # A previously cached source fingerprint does not cover changed test inputs.
+    t0_inputs_changed=true
+  fi
+  if [[ "$t0_inputs_changed" == true ]] || has_changed "pkg:${dir}" "${fingerprint}"; then
     log "Running targeted unit tests for ${dir}"
     (
       cd "${PROJECT_DIR}/${dir}"

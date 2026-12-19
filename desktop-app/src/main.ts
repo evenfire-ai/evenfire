@@ -1,4 +1,12 @@
-import { BrowserWindow, IpcMainEvent, app, ipcMain, nativeTheme, powerMonitor } from 'electron'
+import {
+  BrowserWindow,
+  IpcMainEvent,
+  app,
+  ipcMain,
+  nativeTheme,
+  powerMonitor,
+  session,
+} from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { GFS_RESOURCE_DEEP_LINK_HOST, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
@@ -21,6 +29,7 @@ import {
   verifyDevIsolationRuntime,
 } from './devIsolation.js'
 import { createEvenfireDeepLinkRouter } from './evenfireDeepLinkRouter.js'
+import { installFileHostRequestGuard } from './fileHostRequestGuard.js'
 import {
   GfsResourceDeepLinkQueue,
   GfsUserNavigationGeneration,
@@ -29,6 +38,7 @@ import {
 import {
   assertTrustedSender,
   registerDeepLinkAcknowledgmentHandlers,
+  registerEditorIpcHandlers,
   registerGfsDeepLinkListHandler,
   registerIpcHandlers,
 } from './ipc.js'
@@ -643,6 +653,12 @@ async function createWindow(): Promise<void> {
     },
   })
   mainWindow = window
+  window.webContents.on('will-prevent-unload', () => {
+    // Electron has accepted the renderer's synchronous close veto. Keep its
+    // native prompt behavior intact, but restore the current main window so a
+    // resolution left behind the native prompt remains reachable.
+    if (mainWindow === window) focusMainWindow()
+  })
   if (devIsolationPolicy.pinWindowTitle) {
     // Keep the isolated identity in the window title after the renderer updates
     // document.title: window/app automation resolves this instance by it.
@@ -705,6 +721,14 @@ if (gotSingleInstanceLock) {
   app
     .whenReady()
     .then(async () => {
+      // Before anything loads into the default session (every app window's
+      // renderer): a `file:` request that names a host is UNC/SMB on Windows,
+      // and CSP 'self' under file:// does not stop it (spec 140 R15). The app
+      // root keeps the app's own bundle loadable when Windows runs it from a
+      // network share (`file://server/share/…`, spec 140 r4 D6).
+      installFileHostRequestGuard(session.defaultSession, app.getAppPath(), () => {
+        console.warn('[Desktop] Blocked a renderer request to a file: URL with a host')
+      })
       // Before any service initializes: an isolated run that cannot prove its
       // own userData, app path, endpoints and config storage is the declared
       // isolated ones aborts instead of reading a shared profile.
@@ -715,7 +739,8 @@ if (gotSingleInstanceLock) {
       // runtime eagerly on first call, and a plugin can be mounted the moment
       // the window paints.
       initPluginSdkRuntime({ service: appService, getMainWindow: () => mainWindow })
-      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks)
+      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks, () => mainWindow)
+      registerEditorIpcHandlers(appService, () => mainWindow)
       mainWindowLifecycleReady = true
       wirePowerMonitor()
       app.on('activate', () => {

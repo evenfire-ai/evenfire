@@ -125,6 +125,40 @@ describe.each<StoreKind>(['memory', 'sqlite', 'dual'])(
       }
     })
 
+    it('a desktop (rpc) session is refused by id and by key, and every side keeps it', async () => {
+      const h = harness(kind)
+      try {
+        const rpcKey = 'u-rpc:rpc:agent-1:chat-1'
+        const conv = await h.manager.getOrCreate(rpcKey, {
+          userId: 'u-rpc',
+          channelType: 'rpc',
+          channelId: 'agent-1',
+          threadId: 'chat-1',
+          source: 'rpc',
+        })
+        for (const target of [{ sessionId: conv.id }, { sessionKey: rpcKey }]) {
+          const result = await h.store.endObsoleteApprovalSession!({
+            ...target,
+            endReason: 'identity_revoked',
+          })
+          expect(result).toEqual({ ended: false, sessionId: null, refused: 'rpc_session' })
+        }
+        expect(await idsUnder(h, rpcKey)).toEqual(h.sides.map(() => conv.id))
+        // The cache still serves the live object, not a reload.
+        expect(await h.store.getOrLoad(rpcKey)).toBe(conv)
+        // Witness: a non-rpc session on the same store still ends.
+        const other = await h.manager.getOrCreate(OTHER_KEY)
+        await expect(
+          h.store.endObsoleteApprovalSession!({
+            sessionId: other.id,
+            endReason: 'identity_revoked',
+          })
+        ).resolves.toEqual({ ended: true, sessionId: other.id })
+      } finally {
+        await h.shutdown()
+      }
+    })
+
     it('an id that exists under neither the key nor the store ends nothing', async () => {
       const h = harness(kind)
       try {

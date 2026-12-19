@@ -9,6 +9,11 @@ FAIL=0
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="$REPO_ROOT/scripts/minikube/pull-images.sh"
+FIXTURE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-pull.XXXXXX")" || exit 1
+trap 'rm -rf "$FIXTURE_ROOT"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR="$FIXTURE_ROOT"
 
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; FAIL=1; }
@@ -196,7 +201,7 @@ run_puller_without_lease() {
 
 assert_puller_requires_the_inherited_profile_lease() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller_without_lease "$d" --only=control-api)"; rc=$?
   if [ "$rc" -ne 0 ] && grep -Fq 'PROFILE_LOCK_REQUIRED' <<< "$out" \
      && [ ! -s "$d/ops.log" ]; then
@@ -209,7 +214,7 @@ assert_puller_requires_the_inherited_profile_lease() {
 
 assert_hung_pull_hits_the_finite_deadline() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   export TEST_HANG_PULL=true
   export MINIKUBE_IMAGE_TAG=deadline-test
   export MINIKUBE_IMAGE_PULL_RETRIES=1
@@ -228,7 +233,7 @@ assert_hung_pull_hits_the_finite_deadline() {
 
 assert_empty_docker_env_fails_closed() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   export TEST_EMPTY_DOCKER_ENV=true
   out="$(run_puller "$d" --only=control-api)"; rc=$?
   unset TEST_EMPTY_DOCKER_ENV
@@ -244,7 +249,7 @@ assert_empty_docker_env_fails_closed() {
 
 assert_multinode_alias_load_failure_fails_closed() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   export MINIKUBE_MULTI_NODE=true TEST_IMAGE_LOAD_ALIAS_FAIL=true
   out="$(run_puller "$d" --only=control-api)"; rc=$?
   unset MINIKUBE_MULTI_NODE TEST_IMAGE_LOAD_ALIAS_FAIL
@@ -260,7 +265,7 @@ assert_multinode_alias_load_failure_fails_closed() {
 
 assert_invalid_pull_knobs_fail_closed() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
 
   export MINIKUBE_PULL_PARALLELISM=0
   out="$(run_puller "$d" --only=control-api)"; rc=$?
@@ -284,7 +289,7 @@ assert_invalid_pull_knobs_fail_closed() {
 
 assert_it_pulls_every_pull_in_ghcr_mode_image() {
   local d out rc want got
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d")"; rc=$?
   want="$(node -e '
     import("'"$REPO_ROOT"'/scripts/release/images-manifest.mjs")
@@ -303,7 +308,7 @@ assert_it_pulls_every_pull_in_ghcr_mode_image() {
 # takes the whole default setup down with it.
 assert_it_never_pulls_an_unpublished_image() {
   local d out bad
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d")"
   bad="$(grep -E '^pull ghcr\.io/evenfire-ai/(workflow-custom-sdk-e2e|workflow-plugin-sdk-e2e):' "$d/ops.log" || true)"
   if [ -z "$bad" ]; then
@@ -319,7 +324,7 @@ assert_it_never_pulls_an_unpublished_image() {
 # across setups and make gates test undeployed code.
 assert_it_repulls_a_tag_already_present_in_the_daemon() {
   local d out pulls
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   # The docker stub answers `images -q` with a digest for every ref, i.e. every
   # tag reports as already present.
   out="$(run_puller "$d" --only=control-api)"
@@ -339,7 +344,7 @@ assert_it_repulls_a_tag_already_present_in_the_daemon() {
 # install specs resolve to that alias.
 assert_it_aliases_each_image_to_its_local_ref() {
   local d out missing
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d")"
   missing=""
   for ref in clerum/mock-mcp-server:test clerum/mock-stdio-mcp-server:test \
@@ -369,7 +374,7 @@ assert_it_aliases_each_image_to_its_local_ref() {
 # web-search-mcp version never checked.
 assert_the_alias_honours_local_tag_and_local_name() {
   local d out
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d"
 
@@ -412,7 +417,7 @@ assert_the_alias_honours_local_tag_and_local_name() {
 # recomputes the production rule passes no matter what the rule says.
 assert_it_never_pulls_a_registry_distributed_mcp_server() {
   local d out bad aliased
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d")"
   bad="$(grep -E '^pull ghcr\.io/evenfire-ai/(airtable-mcp-server|web-search-mcp):' "$d/ops.log" || true)"
   # The alias is the other half: a `docker tag` onto clerum/airtable-mcp-server
@@ -431,32 +436,33 @@ assert_it_never_pulls_a_registry_distributed_mcp_server() {
 # of main can pin a tag that is not promoted yet). A raw MANIFEST_UNKNOWN gives
 # a new contributor nothing to act on.
 assert_a_missing_tag_names_the_tag_and_the_override() {
-  local d out rc pin
-  d="$(mktemp -d)"
+  local d out rc pin ref pulls
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   # The tag has to be the one the puller will actually ask for, which is the
   # committed pin. Hardcoding the release of the day made this assertion pass
   # vacuously the moment the next release was cut: the simulated 404 was for a
   # tag nobody requested, the pull succeeded, and rc=0 failed the assert.
   pin="$(committed_pin)"
-  # `A=1 out="$(cmd)"` does NOT put A in cmd's environment: every assignment's
-  # value is expanded BEFORE any of them takes effect. Export it instead.
-  export TEST_MISSING_TAGS="ghcr.io/evenfire-ai/control-api:${pin}"
-  out="$(run_puller "$d" --only=control-api)"; rc=$?
-  unset TEST_MISSING_TAGS
-  if [ "$rc" -ne 0 ] \
-     && grep -q "$pin" <<< "$out" \
+  ref="ghcr.io/evenfire-ai/control-api:${pin}"
+  # Exhaust the retry budget without waiting between stubbed failures.
+  out="$(TEST_MISSING_TAGS="$ref" MINIKUBE_IMAGE_PULL_RETRIES=3 \
+    MINIKUBE_IMAGE_PULL_DELAY_SECS=0 run_puller "$d" --only=control-api)"
+  rc=$?
+  pulls="$(grep -Fxc -- "pull $ref" "$d/ops.log" || true)"
+  if [ "$rc" -ne 0 ] && [ "$pulls" = 3 ] \
+     && grep -Fq -- "$pin" <<< "$out" \
      && grep -q "MINIKUBE_IMAGE_TAG" <<< "$out" \
      && grep -q "control-api" <<< "$out"; then
     pass "a missing tag fails naming the image, the tag, and MINIKUBE_IMAGE_TAG"
   else
-    fail "expected a named failure mentioning control-api, ${pin} and MINIKUBE_IMAGE_TAG; got rc=$rc out='$out'"
+    fail "expected three pulls and a named failure mentioning control-api, ${pin} and MINIKUBE_IMAGE_TAG; got rc=$rc pulls=$pulls out='$out'"
   fi
   rm -rf "$d"
 }
 
 assert_minikube_image_tag_overrides_the_pin() {
   local d out
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(MINIKUBE_IMAGE_TAG=latest run_puller "$d" --only=control-api)"
   if grep -q '^pull ghcr\.io/evenfire-ai/control-api:latest$' "$d/ops.log"; then
     pass "MINIKUBE_IMAGE_TAG overrides the committed pin"
@@ -471,7 +477,7 @@ assert_minikube_image_tag_overrides_the_pin() {
 # this case either return success or destroy the known-good manifest.
 assert_manifest_inspect_failure_preserves_previous_manifest() {
   local d out rc before after
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d" "$(recorded_manifest ghcr previous-good-tag)"
   before="$(cat "$d/repo/deploy/minikube/.image-manifest.json")"
@@ -496,7 +502,7 @@ assert_manifest_inspect_failure_preserves_previous_manifest() {
 # without the required HARNESS_DEADLINE evidence and manifest preservation.
 assert_manifest_inspect_deadline_preserves_previous_manifest() {
   local d out rc before after
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d" "$(recorded_manifest ghcr previous-good-tag)"
   before="$(cat "$d/repo/deploy/minikube/.image-manifest.json")"
@@ -520,7 +526,7 @@ assert_manifest_inspect_deadline_preserves_previous_manifest() {
 
 assert_empty_manifest_inspect_output_fails_closed() {
   local d out rc before after
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d" "$(recorded_manifest ghcr previous-good-tag)"
   before="$(cat "$d/repo/deploy/minikube/.image-manifest.json")"
@@ -541,7 +547,7 @@ assert_empty_manifest_inspect_output_fails_closed() {
 
 assert_successful_manifest_contains_valid_digests_and_aliases() {
   local d out rc manifest problems
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d" --only=control-api)"; rc=$?
   manifest="$d/repo/deploy/minikube/.image-manifest.json"
   problems="$(node -e '
@@ -569,7 +575,7 @@ assert_successful_manifest_contains_valid_digests_and_aliases() {
 # "images were never built".
 assert_it_writes_the_image_manifest_consumers_read() {
   local d out
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d")"
   local f="$d/repo/deploy/minikube/.image-manifest.json"
   if [ ! -f "$f" ]; then
@@ -618,7 +624,7 @@ assert_it_writes_the_image_manifest_consumers_read() {
 # -- rc becomes nonzero (the flaky ref needed 3 attempts) and pulls drops to 1.
 assert_a_transient_pull_failure_is_retried_until_it_succeeds() {
   local d out rc pulls
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   mkdir -p "$d/flaky-counters"
   export TEST_FLAKY_TAGS="ghcr.io/evenfire-ai/control-api:flaky-test-tag"
   export TEST_FLAKY_FAIL_COUNT=2
@@ -647,7 +653,7 @@ assert_a_transient_pull_failure_is_retried_until_it_succeeds() {
 # logs 1 attempt instead of 3. Both are caught by the exact-count assertion.
 assert_a_permanently_failing_pull_stops_after_the_retry_bound() {
   local d out rc pulls
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   export TEST_MISSING_TAGS="ghcr.io/evenfire-ai/control-api:permafail-test-tag"
   export MINIKUBE_IMAGE_TAG=permafail-test-tag
   export MINIKUBE_IMAGE_PULL_RETRIES=3
@@ -668,7 +674,7 @@ assert_a_permanently_failing_pull_stops_after_the_retry_bound() {
 # (filler_hits jumps from a handful to 20) -- either mutation is caught.
 assert_a_pull_failure_surfaces_the_captured_diagnostic_trimmed() {
   local d out marker_hits filler_hits
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   export TEST_MISSING_TAGS="ghcr.io/evenfire-ai/control-api:diag-test-tag"
   export MINIKUBE_IMAGE_TAG=diag-test-tag
   export MINIKUBE_IMAGE_PULL_RETRIES=1
@@ -691,7 +697,7 @@ assert_a_pull_failure_surfaces_the_captured_diagnostic_trimmed() {
 # it to `==`) and the forbidden string reappears in the output.
 assert_a_failure_at_the_latest_override_never_suggests_the_tag_that_just_failed() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   export TEST_MISSING_TAGS="ghcr.io/evenfire-ai/control-api:latest"
   export MINIKUBE_IMAGE_TAG=latest
   export MINIKUBE_IMAGE_PULL_RETRIES=1
@@ -715,7 +721,7 @@ assert_a_failure_at_the_latest_override_never_suggests_the_tag_that_just_failed(
 # other images plainly succeeded at this exact tag.
 assert_a_partial_failure_says_the_tag_exists_and_advises_a_retry() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   export TEST_MISSING_TAGS="ghcr.io/evenfire-ai/nginx-egress-proxy:partial-fail-tag"
   export MINIKUBE_IMAGE_TAG=partial-fail-tag
   export MINIKUBE_IMAGE_PULL_RETRIES=1
@@ -757,7 +763,7 @@ committed_pin() {
 # here, in both directions.
 assert_the_recorded_tag_beats_the_committed_pin() {
   local d out pin
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d" "$(recorded_manifest ghcr recorded-test-tag)"
   out="$(run_puller_prepared "$d" --only=control-api)"
@@ -777,7 +783,7 @@ assert_the_recorded_tag_beats_the_committed_pin() {
 # recorded-test-tag instead.
 assert_minikube_image_tag_beats_the_recorded_tag() {
   local d out
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d" "$(recorded_manifest ghcr recorded-test-tag)"
   export MINIKUBE_IMAGE_TAG=override-test-tag
@@ -797,7 +803,7 @@ assert_minikube_image_tag_beats_the_recorded_tag() {
 # return the empty recorded value) and the pull ref loses its tag entirely.
 assert_the_committed_pin_is_used_when_nothing_is_recorded() {
   local d out pin
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   pin="$(committed_pin)"
   if [ -z "$pin" ]; then
     fail "could not read the committed pin from the real component"
@@ -824,7 +830,7 @@ assert_the_committed_pin_is_used_when_nothing_is_recorded() {
 # pulled nothing.
 assert_a_locally_built_cluster_still_resolves_a_tag_to_pull() {
   local d out rc pin
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   # What a full local build writes: mode local, and the ghcr coordinate cleared.
   copy_repo "$d" "$(recorded_manifest local "")"
@@ -844,7 +850,7 @@ assert_a_locally_built_cluster_still_resolves_a_tag_to_pull() {
 # filename disappears from the failure text.
 assert_a_failure_names_the_manifest_when_the_tag_came_from_the_record() {
   local d out rc
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d" "$(recorded_manifest ghcr recorded-test-tag)"
   export TEST_MISSING_TAGS="ghcr.io/evenfire-ai/control-api:recorded-test-tag"
@@ -874,7 +880,7 @@ assert_a_failure_names_the_manifest_when_the_tag_came_from_the_record() {
 # filter that drops everything from passing.
 assert_skip_uis_drops_the_ui_images_from_the_pull() {
   local d out uis backend
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d" --skip-uis)"
   uis="$(grep -cE '^pull ghcr\.io/evenfire-ai/(control-ui|profile-ui):' "$d/ops.log" || true)"
   backend="$(grep -cE '^pull ghcr\.io/evenfire-ai/control-api:' "$d/ops.log" || true)"
@@ -889,7 +895,7 @@ assert_skip_uis_drops_the_ui_images_from_the_pull() {
 # The complement, so the filter cannot be "never pull the UIs".
 assert_the_uis_are_pulled_when_skip_uis_is_not_set() {
   local d out uis
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   out="$(run_puller "$d")"
   uis="$(grep -cE '^pull ghcr\.io/evenfire-ai/(control-ui|profile-ui):' "$d/ops.log" || true)"
   if [ "$uis" -eq 2 ]; then
@@ -904,7 +910,7 @@ assert_the_uis_are_pulled_when_skip_uis_is_not_set() {
 # drop MINIKUBE_SKIP_UIS from the SKIP_UIS default and this pulls the UIs.
 assert_minikube_skip_uis_env_is_honoured() {
   local d out uis
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   make_stubs "$d"
   copy_repo "$d"
   export MINIKUBE_SKIP_UIS=true

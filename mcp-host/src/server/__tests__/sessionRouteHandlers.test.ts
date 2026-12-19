@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { ApprovalConfigSnapshot } from '../../core/approval/approvalMode'
 import { ConversationManager } from '../../core/conversation/conversation'
 import {
   type StoreHandle,
@@ -15,8 +16,8 @@ import type { ToolRegistry } from '../../core/interfaces'
 import { BasicSafety } from '../../core/safety/safety'
 import { createSessionRouteHandlers } from '../sessionRouteHandlers'
 
-/** No Host approval config: every session reads manual. */
-const noApprovalConfig = () => ({ effective: undefined, hostSpec: undefined })
+/** No Host read yet: every session reads manual. */
+const noApprovalConfig = () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false })
 /** No Host model, as main.ts reports it: no classifier. */
 const noHostModel = () => ({ providerType: 'unknown', modelName: 'unknown' })
 
@@ -431,5 +432,88 @@ describe('createSessionRouteHandlers — classifier pair while failover serves (
     })
     const list = await handleSessionsList('user-1', {})
     expect(list.items[0]!.shellClassifierAvailable).toBe(false)
+  })
+})
+
+describe('createSessionRouteHandlers — approval mode view', () => {
+  it('an rpc session view reports the manual ceiling of a loaded Host that sets none', async () => {
+    const convManager = new ConversationManager()
+    let hostLoaded = true
+    let hostSpec: ApprovalConfigSnapshot['hostSpec'] = undefined
+    const { handleSessionsList } = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: rawTitle => rawTitle,
+      approvalSnapshot: () => ({ effective: undefined, hostSpec, hostLoaded }),
+      sessionModel: noHostModel,
+    })
+    const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-1', {
+      channelType: 'rpc',
+      approvalMode: 'auto',
+    })
+    await convManager.startTurn(conv, 'q', 'task')
+    await convManager.completeTurn(conv, 'a')
+    // A row whose channel type is null reads the same manual ceiling.
+    const untyped = await convManager.getOrCreate('user-A:rpc:agent-x:chat-2', {
+      approvalMode: 'auto',
+    })
+    expect(untyped.channel_type).toBeUndefined()
+    await convManager.startTurn(untyped, 'q', 'task')
+    await convManager.completeTurn(untyped, 'a')
+
+    const loaded = await handleSessionsList('user-A', {})
+    expect(loaded.items).toHaveLength(2)
+    for (const item of loaded.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // Witness: the view reads the live snapshot. A present allow_all ceiling
+    // lets the rpc session's stored auto run; the untyped row stays at its
+    // manual cap.
+    hostSpec = { defaultPolicy: 'channel_users', channels: {}, modeCeiling: 'allow_all' }
+    const present = await handleSessionsList('user-A', {})
+    expect(present.items.find(item => item.chatId === 'chat-1')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      effectiveApprovalMode: 'auto',
+    })
+    expect(present.items.find(item => item.chatId === 'chat-2')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      channelCap: 'manual',
+      effectiveApprovalMode: 'manual',
+    })
+
+    // Hand-built snapshot: an allow_all spec with hostLoaded=false. No
+    // production path produces this pair. It is the one step of this test in
+    // which only the hostLoaded rule gives the manual ceiling, so it pins that
+    // the route passes the live snapshot to readModeCeiling unchanged.
+    hostLoaded = false
+    const unread = await handleSessionsList('user-A', {})
+    expect(unread.items).toHaveLength(2)
+    for (const chatId of ['chat-1', 'chat-2']) {
+      expect(unread.items.find(item => item.chatId === chatId)).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // The agent's state before its first Host read: no spec, not loaded. The
+    // route is served only after that read, so this pins the defensive default.
+    hostSpec = undefined
+    const unreadNoSpec = await handleSessionsList('user-A', {})
+    expect(unreadNoSpec.items).toHaveLength(2)
+    for (const item of unreadNoSpec.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
   })
 })

@@ -248,14 +248,15 @@ local key data.
 - `CONTROL_API_ADMIN_JWT_PRIVATE_KEY`: RSA private key used to sign `control-ui` admin JWTs (RS256).
 - `CONTROL_API_ADMIN_JWT_ISSUER`: expected `iss` for admin JWT signing and verification.
 - `CONTROL_API_ADMIN_JWT_AUDIENCE`: expected `aud` for admin JWTs (`control-ui`).
-- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds.
+- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds (default 604800, seven days).
 - `CONTROL_API_ADMIN_AUTH_MAX_FAILURES`: failed login attempts before temporary account lock.
 - `CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`: account lock duration after too many failed attempts.
 - `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME`: bootstrap admin username inserted/updated at startup.
 - `CONTROL_API_ADMIN_BOOTSTRAP_PASSWORD_HASH`: bcrypt password hash for bootstrap admin user.
 - `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`: desktop runtime external-rest-api URL registered with invitation flows.
 - `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL`: desktop runtime rpc-proxy URL registered with invitation flows.
-- `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`: profile-ui URL used for invitation links and desktop setup.
+- `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`: profile-ui URL used for invitation links, desktop setup and EvenDrive share links (`GET /api/v1/gfs/links`).
+- `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI`: local dev clusters only. When `true` (surrounding whitespace ignored; any other value, including `TRUE` or `1`, leaves it off), share links may use a Profile UI base that only the opening machine reaches (loopback, `localhost`); otherwise such a base makes `GET /api/v1/gfs/links` answer 503.
 - `CONTROL_API_DESKTOP_APP_NAME`: desktop app name associated with invitation flow configs.
 
 Issuance and image controls:
@@ -267,6 +268,14 @@ OAuth secrets — **both are required in production**; control-api refuses to st
 
 - `CONTROL_API_OAUTH_STATE_HMAC_SECRET`: HMAC secret for OAuth state parameters.
 - `CONTROL_API_OAUTH_ENCRYPTION_KEY`: encryption key for stored OAuth tokens.
+
+Session catalog (the cross-agent session list the Desktop App reads; see
+[Session catalog rollout](../docs/deploy/releases-and-upgrades.md#session-catalog-rollout)):
+
+- `SESSION_CATALOG_TITLE_ENCRYPTION_KEY` (Secret `control-api-secrets`): AES-256-GCM key, exactly 64 hex characters (`openssl rand -hex 32`), that encrypts session titles at rest. control-api starts without it, but logs `session_catalog_titles_unavailable` (`reason: key_absent`, `key_malformed` or `key_version_malformed`) at startup and stores every session **without a title** until a valid key is set, control-api restarts (it reads the key only at startup), and the Host writes the session again or a rebuild runs.
+- `SESSION_CATALOG_TITLE_KEY_VERSION` (default `v1`, set in `control-api-config`): label stored with each encrypted title, 1–32 characters of `A-Z a-z 0-9 . _ -`. An invalid value disables titles the same way a missing key does (`reason: key_version_malformed`). A title stored under another version, or one that fails to decrypt under the current key, is served as "no title"; control-api logs `session_catalog_title_unreadable` and counts `session_catalog_title_unreadable_total{reason}`. After you change the key, change the version too, restart control-api (it reads both values only at startup) and, once the rollout has finished, run a rebuild so every title is written again.
+- `SESSION_CATALOG_REBUILD_TIMEOUT_MS` (default `1200000`, 20 min): how long a catalog rebuild may stay pending or running, counted from its registration, before control-api marks it `failed` with error `timeout`.
+- `CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN` / `CONTROL_API_SESSION_CATALOG_REBUILD_RL_PER_MIN`: per-Host rate limits of the ingest and rebuild endpoints; see [Administrative rate limits](../docs/architecture/administrative-rate-limits.md).
 
 Route-policy controls:
 
@@ -497,6 +506,14 @@ Secret built by hand without these will crash-loop:
 openssl rand -hex 32
 
 # CONTROL_API_OAUTH_ENCRYPTION_KEY
+openssl rand -hex 32
+```
+
+Generate the session catalog title key the same way. It is optional for
+startup, but without it the catalog stores sessions without titles:
+
+```bash
+# SESSION_CATALOG_TITLE_ENCRYPTION_KEY
 openssl rand -hex 32
 ```
 

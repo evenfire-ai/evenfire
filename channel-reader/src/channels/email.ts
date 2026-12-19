@@ -8,6 +8,36 @@ import { logCaughtError } from '../safeLog'
 import { Attachment, ChannelAdapter, FetchMessagesOptions, Message } from '../types'
 import { isAllowedSender } from './base'
 
+type SmtpSendError = Error & { code?: string; responseCode?: number; command?: string }
+
+const SMTP_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,39}$/
+const SMTP_COMMAND = /^[A-Z][A-Z0-9 -]{0,23}$/
+
+/**
+ * A new error for a failed SMTP send that keeps only the SMTP code, the reply
+ * code and the command. Nodemailer appends the server's response to the
+ * message, and that response can hold the recipient address; a refused
+ * `RCPT TO` also attaches `recipient`, `rejected` and `rejectedErrors`. None of
+ * them is copied, and there is no `cause`.
+ */
+function smtpSendError(err: unknown): SmtpSendError {
+  const record = err && typeof err === 'object' ? (err as Record<string, unknown>) : {}
+  const safe: SmtpSendError = new Error('SMTP send failed')
+  safe.name = 'EmailSendError'
+  const { code, responseCode, command } = record
+  if (typeof code === 'string' && SMTP_ERROR_CODE.test(code)) safe.code = code
+  if (
+    typeof responseCode === 'number' &&
+    Number.isInteger(responseCode) &&
+    responseCode >= 100 &&
+    responseCode <= 599
+  ) {
+    safe.responseCode = responseCode
+  }
+  if (typeof command === 'string' && SMTP_COMMAND.test(command)) safe.command = command
+  return safe
+}
+
 export class EmailAdapter implements ChannelAdapter {
   readonly channelType = 'email' as const
 
@@ -77,6 +107,14 @@ export class EmailAdapter implements ChannelAdapter {
     this.password = null
   }
 
+  /**
+   * True while the IMAP connection is usable. False when `connect` failed, after
+   * `disconnect`, and when the server closed the connection.
+   */
+  canDeliver(): boolean {
+    return this.client?.usable === true
+  }
+
   async fetchMessages(
     channelId: string,
     allowedSenders: Set<string>,
@@ -122,7 +160,10 @@ export class EmailAdapter implements ChannelAdapter {
 
           // Check if sender is allowed
           if (!isAllowedSender(fromAddress, allowedSenders)) {
-            console.log(`[Email] Ignoring message from unauthorized sender ${fromAddress}`)
+            // The IMAP uid only: an address or a Message-ID names the sender.
+            console.log(
+              JSON.stringify({ level: 'info', msg: 'email_sender_refused', uid: msg.uid })
+            )
             continue
           }
 
@@ -136,7 +177,9 @@ export class EmailAdapter implements ChannelAdapter {
 
           this.seenMessageIds.add(messageId)
           this.lastSenderEmail.set(messageId, fromAddress)
-          console.log(`[Email] Received message from ${fromAddress}`)
+          console.log(
+            JSON.stringify({ level: 'info', msg: 'email_message_received', uid: msg.uid })
+          )
 
           const inReplyTo = msg.envelope?.inReplyTo
           messages.push({
@@ -219,11 +262,15 @@ export class EmailAdapter implements ChannelAdapter {
         inReplyTo: replyToMessageId,
         references: replyToMessageId,
       })
-      console.log(`[Email] Sent reply to ${recipientEmail}`)
+      console.log(JSON.stringify({ level: 'info', msg: 'email_reply_sent' }))
       return undefined // Email cannot provide a message ID for editing
     } catch (err) {
-      logCaughtError('error', 'email_send_failed', err)
-      throw err
+      const safe = smtpSendError(err)
+      const fields: Record<string, string | number> = {}
+      if (safe.responseCode !== undefined) fields.responseCode = safe.responseCode
+      if (safe.command !== undefined) fields.command = safe.command
+      logCaughtError('error', 'email_send_failed', safe, fields)
+      throw safe
     }
   }
 

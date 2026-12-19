@@ -193,8 +193,53 @@ async function withClosedSlackPort(run: (root: string) => Promise<void>): Promis
   }
 }
 
-describe('startup report of the shared-workspace mention rule', () => {
-  it('no flag-false channel: no auth.test and one info line', async () => {
+describe('startup report of the one-Slack-app-per-channel rule', () => {
+  it('every channel with the option on: one auth.test per channel, and the pair that shares an app is named', async () => {
+    // S14 (R68, R69): the stored replyOnlyWhenMentioned decides nothing; a1 and
+    // a2 use two tokens of one Slack app (same bot user), b and c are apps of
+    // their own, d is in another workspace.
+    const c = fakeSlackChannelCluster()
+    const tokens: string[] = []
+    for (const [name, workspace, bot] of [
+      ['a1', T1, 'U0BOTA00001'],
+      ['a2', T1, 'U0BOTA00001'],
+      ['b', T1, 'U0BOTB00002'],
+      ['c', T1, 'U0BOTC00003'],
+      ['d', T2, 'U0BOTD00004'],
+    ] as const) {
+      const token = fixtureBotToken(name)
+      tokens.push(token)
+      c.addSlackSecret(`${name}-credentials`, token)
+      c.addChannel(name, slackSpec({ flag: true, secret: `${name}-credentials` }))
+      fake.identity(token, workspace, bot)
+    }
+
+    await runSlackSharedWorkspaceStartupCheck(c.gateway as unknown as K8sGateway)
+
+    // Liveness witness and K-4: exactly one auth.test per channel token.
+    expect(fake.requests.map(entry => entry.token).sort()).toEqual([...tokens].sort())
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_app',
+        channels: ['channels/a1', 'channels/a2'],
+        workspaces: [T1],
+      },
+    ])
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 5,
+        unreadableChannels: 0,
+        sharedAppPairs: 1,
+        workspaceMismatches: 0,
+      },
+    ])
+    expectNoToken(tokens)
+    // No bot user id is logged.
+    expect(JSON.stringify([...info.mock.calls, ...error.mock.calls])).not.toContain('U0BOT')
+  })
+
+  it('every channel with the option on and distinct apps: one auth.test per channel and no error', async () => {
     const { gateway, tokens } = cluster([
       { name: 'a', flag: true, workspace: T1 },
       { name: 'b', flag: true, workspace: T1 },
@@ -202,13 +247,14 @@ describe('startup report of the shared-workspace mention rule', () => {
 
     await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
 
-    expect(fake.requests).toHaveLength(0)
+    // Liveness witness: both tokens reached Slack.
+    expect(fake.requests.map(entry => entry.token).sort()).toEqual([...tokens].sort())
     expect(infoEvents()).toEqual([
       {
         event: 'slack_shared_workspace_startup_check',
         slackChannels: 2,
         unreadableChannels: 0,
-        violatingChannels: 0,
+        sharedAppPairs: 0,
         workspaceMismatches: 0,
       },
     ])
@@ -216,91 +262,26 @@ describe('startup report of the shared-workspace mention rule', () => {
     expectNoToken(tokens)
   })
 
-  it('a violation: one error per violating channel with the conflicting names', async () => {
+  it('one token stored by three channels: every pair is named', async () => {
     const { gateway, tokens } = cluster([
-      { name: 'a', flag: false, workspace: T1 },
-      { name: 'b', flag: true, workspace: T1 },
-      { name: 'c', flag: false, workspace: T1 },
-      { name: 'd', flag: false, workspace: T2 },
-    ])
-
-    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
-
-    expect(fake.requests).toHaveLength(4)
-    expect(errorEvents()).toEqual([
-      {
-        event: 'slack_shared_workspace_violation',
-        name: 'a',
-        namespace: 'channels',
-        workspace: T1,
-        conflictingChannels: ['channels/b', 'channels/c'],
-      },
-      {
-        event: 'slack_shared_workspace_violation',
-        name: 'c',
-        namespace: 'channels',
-        workspace: T1,
-        conflictingChannels: ['channels/a', 'channels/b'],
-      },
-    ])
-    expect(infoEvents()).toEqual([
-      expect.objectContaining({ slackChannels: 4, violatingChannels: 2 }),
-    ])
-    expectNoToken(tokens)
-  })
-
-  it('one bot through two channels: the channels of one app are no violation of each other', async () => {
-    const { gateway, tokens } = cluster([
-      { name: 'a1', flag: false, workspace: T1, bot: 'a' },
+      { name: 'a1', flag: true, workspace: T1, bot: 'a' },
       { name: 'a2', flag: false, workspace: T1, bot: 'a' },
-    ])
-    expect(tokens).toHaveLength(1)
-
-    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
-
-    // Witness: both channels' workspaces were read with the one token.
-    expect(fake.requests.map(entry => entry.token)).toEqual([tokens[0], tokens[0]])
-    expect(error).not.toHaveBeenCalled()
-    expect(infoEvents()).toEqual([
-      {
-        event: 'slack_shared_workspace_startup_check',
-        slackChannels: 2,
-        unreadableChannels: 0,
-        violatingChannels: 0,
-        workspaceMismatches: 0,
-      },
-    ])
-    expectNoToken(tokens)
-  })
-
-  it('one bot through two channels and another bot: each names only the other app', async () => {
-    const { gateway, tokens } = cluster([
-      { name: 'a1', flag: false, workspace: T1, bot: 'a' },
-      { name: 'a2', flag: true, workspace: T1, bot: 'a' },
+      { name: 'a3', flag: true, workspace: T1, bot: 'a' },
       { name: 'b', flag: false, workspace: T1 },
     ])
+    expect(tokens).toHaveLength(2)
 
     await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
 
-    expect(fake.requests).toHaveLength(3)
+    // Witness: one auth.test per channel, three of them with the shared token.
+    expect(fake.requests).toHaveLength(4)
     expect(errorEvents()).toEqual([
-      {
-        event: 'slack_shared_workspace_violation',
-        name: 'a1',
-        namespace: 'channels',
-        workspace: T1,
-        conflictingChannels: ['channels/b'],
-      },
-      {
-        event: 'slack_shared_workspace_violation',
-        name: 'b',
-        namespace: 'channels',
-        workspace: T1,
-        conflictingChannels: ['channels/a1', 'channels/a2'],
-      },
+      { event: 'slack_shared_app', channels: ['channels/a1', 'channels/a2'], workspaces: [T1] },
+      { event: 'slack_shared_app', channels: ['channels/a1', 'channels/a3'], workspaces: [T1] },
+      { event: 'slack_shared_app', channels: ['channels/a2', 'channels/a3'], workspaces: [T1] },
     ])
     expect(infoEvents()).toEqual([
-      expect.objectContaining({ slackChannels: 3, unreadableChannels: 0, violatingChannels: 2 }),
+      expect.objectContaining({ slackChannels: 4, unreadableChannels: 0, sharedAppPairs: 3 }),
     ])
     expectNoToken(tokens)
   })
@@ -328,7 +309,7 @@ describe('startup report of the shared-workspace mention rule', () => {
         event: 'slack_shared_workspace_startup_check',
         slackChannels: 1,
         unreadableChannels: 1,
-        violatingChannels: 0,
+        sharedAppPairs: 0,
         workspaceMismatches: 0,
       },
     ])
@@ -356,7 +337,7 @@ describe('startup report of the shared-workspace mention rule', () => {
         event: 'slack_shared_workspace_startup_check',
         slackChannels: 2,
         unreadableChannels: 1,
-        violatingChannels: 0,
+        sharedAppPairs: 0,
         workspaceMismatches: 0,
       },
     ])
@@ -393,7 +374,7 @@ describe('startup report of the shared-workspace mention rule', () => {
           event: 'slack_shared_workspace_startup_check',
           slackChannels: 1,
           unreadableChannels: 1,
-          violatingChannels: 0,
+          sharedAppPairs: 0,
           workspaceMismatches: 0,
         },
       ])
@@ -428,7 +409,7 @@ describe('startup report of the shared-workspace mention rule', () => {
         event: 'slack_shared_workspace_startup_check',
         slackChannels: 1,
         unreadableChannels: 1,
-        violatingChannels: 0,
+        sharedAppPairs: 0,
         workspaceMismatches: 0,
       },
     ])
@@ -476,7 +457,7 @@ describe('startup report of the shared-workspace mention rule', () => {
         event: 'slack_shared_workspace_startup_check',
         slackChannels: 1,
         unreadableChannels: 1,
-        violatingChannels: 0,
+        sharedAppPairs: 0,
         workspaceMismatches: 0,
       },
     ])
@@ -510,31 +491,31 @@ describe('startup report of the shared-workspace mention rule', () => {
         event: 'slack_shared_workspace_startup_check',
         slackChannels: 1,
         unreadableChannels: 1,
-        violatingChannels: 0,
+        sharedAppPairs: 0,
         workspaceMismatches: 0,
       },
     ])
     expect(fake.requests).toHaveLength(0)
   })
 
-  it('a channel with only the reply flags is reported when it breaks the rule', async () => {
+  it('a channel with only the reply flags is a Slack channel of the check', async () => {
     const { gateway, tokens } = cluster([
-      { name: 'flags-only', flag: false, workspace: T1, onlyReplyFlags: true },
-      { name: 'b', flag: true, workspace: T1 },
+      { name: 'flags-only', flag: true, workspace: T1, onlyReplyFlags: true, bot: 'a' },
+      { name: 'b', flag: true, workspace: T1, bot: 'a' },
     ])
 
     await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
 
+    // Witness: both channels' tokens were read (one token, two calls).
+    expect(fake.requests.map(entry => entry.token)).toEqual([tokens[0], tokens[0]])
     expect(errorEvents()).toEqual([
-      expect.objectContaining({
-        event: 'slack_shared_workspace_violation',
-        name: 'flags-only',
-        conflictingChannels: ['channels/b'],
-      }),
+      {
+        event: 'slack_shared_app',
+        channels: ['channels/flags-only', 'channels/b'],
+        workspaces: [T1],
+      },
     ])
-    expect(infoEvents()).toEqual([
-      expect.objectContaining({ slackChannels: 2, violatingChannels: 1 }),
-    ])
+    expect(infoEvents()).toEqual([expect.objectContaining({ slackChannels: 2, sharedAppPairs: 1 })])
     expectNoToken(tokens)
   })
 

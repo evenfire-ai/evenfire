@@ -3,6 +3,8 @@
 # and by the lane tests (the verdict each signal case expects).
 #
 # kubectl: v1.36.2 (Homebrew kubernetes-cli 1.36.2), measured 2026-11-30.
+# The `patch` rows were measured 2026-12-12 with the same kubectl, method and
+# shells, after the `delete` rows had been reproduced as a control.
 # Shells: /bin/bash 3.2.57 and bash 5.3.15 gave identical rows.
 # Method: no cluster and no network. The kubeconfig's server was a local listener
 # that accepts connections and never answers, so every row was taken while
@@ -50,3 +52,11 @@ set-env QUIT A status=2
 set-env QUIT B status=2
 set-env TERM A status=143
 set-env TERM B status=143
+patch HUP A status=129
+patch HUP B status=129
+patch INT A status=130
+patch INT B running
+patch QUIT A status=2
+patch QUIT B status=2
+patch TERM A status=143
+patch TERM B status=143

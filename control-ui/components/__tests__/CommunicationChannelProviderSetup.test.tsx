@@ -10,28 +10,33 @@ afterEach(() => {
   cleanup()
 })
 
-/** The warning, the runbook URL and the panel copy are written out, not
- *  imported: the copy is the change, so a reworded component has to fail here. */
-const REPLY_TO_ALL_WARNING =
-  'This app replies to every message in its conversations. Slack apps that share a workspace must all reply only when mentioned; otherwise one message is answered by several apps.'
-const RUNBOOK_URL =
-  'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#several-slack-apps-in-one-workspace'
+/** The panel copy is written out, not imported: the copy is the change, so a
+ *  reworded component has to fail here. */
 const SLACK_PANEL_DESCRIPTION =
   'Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. ' +
   'The workspace is detected when a user verifies a Slack conversation.'
 /** The panel description says when the workspace is learned: at verification. */
 const WORKSPACE_SENTENCE = 'The workspace is detected when a user verifies a Slack conversation.'
-const THREAD_MENTION_HINT =
-  'Replies inside a thread still require a mention: even in a thread the app started, a follow-up that does not mention the app is ignored.'
+/**
+ * The Slack mention rule, one sentence per clause of the rule: a thread the app
+ * follows alone (answered without a mention), another bot named there (not
+ * answered, thread shared), any other thread (mention needed), approval
+ * commands (mention in every thread), and a one-to-one DM (no mention).
+ */
+const SLACK_MENTION_RULE_CLAUSES = [
+  'In a thread this app follows alone, a follow-up that names no other bot is answered without a mention.',
+  'A follow-up there that names another bot is not answered, and the thread becomes shared.',
+  'In a thread the app does not follow, or shares with another bot, mention the app.',
+  'Approval commands need a mention of the app in every thread.',
+  'A one-to-one direct message needs no mention.',
+]
 
 const BASE_DRAFT: ProviderDraft = {
   slackBotHandle: 'Support Bot',
-  slackReplyOnlyWhenMentioned: true,
   slackReplyInThreads: false,
   teamsAppName: '',
   teamsAppId: '',
   teamsTenantId: '',
-  teamsReplyOnlyWhenMentioned: true,
   telegramBotHandle: '@support_bot',
   telegramReplyOnlyWhenMentioned: true,
 }
@@ -39,11 +44,9 @@ const BASE_DRAFT: ProviderDraft = {
 function Harness({
   provider,
   initialDraft,
-  slackReplyWarning,
 }: {
   provider: CommunicationChannelProvider
   initialDraft: ProviderDraft
-  slackReplyWarning: boolean
 }) {
   const [draft, setDraft] = useState(initialDraft)
   return (
@@ -55,89 +58,74 @@ function Harness({
       onProviderChange={() => undefined}
       saving={false}
       credentials={null}
-      slackReplyWarning={slackReplyWarning}
     />
   )
 }
 
-function renderSetup(
-  provider: CommunicationChannelProvider,
-  initialDraft: ProviderDraft,
-  slackReplyWarning: boolean
-) {
+function renderSetup(provider: CommunicationChannelProvider, initialDraft: ProviderDraft) {
   render(
     <ToastProvider>
-      <Harness
-        provider={provider}
-        initialDraft={initialDraft}
-        slackReplyWarning={slackReplyWarning}
-      />
+      <Harness provider={provider} initialDraft={initialDraft} />
     </ToastProvider>
   )
 }
 
-function chooseReplyBehavior(dropdownName: string, option: 'Only when mentioned' | 'All messages') {
+function chooseOption(dropdownName: string, option: string) {
   fireEvent.click(screen.getByRole('button', { name: dropdownName }))
   fireEvent.click(screen.getByRole('option', { name: option }))
 }
 
-describe('CommunicationChannelProviderSetup Slack reply rule', () => {
-  it('Slack reply warning follows its prop', () => {
-    renderSetup('slack', { ...BASE_DRAFT, slackReplyOnlyWhenMentioned: false }, true)
+describe('CommunicationChannelProviderSetup Slack mention rule', () => {
+  it('shows the mention rule for every Slack channel and offers no reply behavior', () => {
+    renderSetup('slack', BASE_DRAFT)
 
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
+    const rule = screen.getByTestId('slack-mention-rule')
+    expect(rule).toHaveTextContent(SLACK_MENTION_RULE_CLAUSES.join(' '))
+    for (const clause of SLACK_MENTION_RULE_CLAUSES) {
+      expect(rule).toHaveTextContent(clause)
+    }
+    // Witness: the Slack panel rendered its other reply control.
+    expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
+      'In the conversation'
     )
-    expect(screen.getByText(REPLY_TO_ALL_WARNING)).toBeVisible()
-    const link = screen.getByRole('link', { name: 'Several Slack apps in one workspace' })
-    expect(link).toBeVisible()
-    expect(link).toHaveAttribute('href', RUNBOOK_URL)
-    expect(link).toHaveAttribute('target', '_blank')
-    cleanup()
+    expect(screen.queryByRole('button', { name: 'Slack reply behavior' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Only when mentioned')).not.toBeInTheDocument()
 
-    // The prop decides, not the selected option: the page owns the condition.
-    renderSetup('slack', BASE_DRAFT, false)
-    chooseReplyBehavior('Slack reply behavior', 'All messages')
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
+    // The rule does not depend on the reply location.
+    chooseOption('Slack reply location', 'In threads')
+    expect(screen.getByRole('button', { name: 'Slack reply location' })).toHaveTextContent(
+      'In threads'
     )
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
-    expect(
-      screen.queryByRole('link', { name: 'Several Slack apps in one workspace' })
-    ).not.toBeInTheDocument()
-    cleanup()
+    expect(screen.getByTestId('slack-mention-rule')).toHaveTextContent(
+      SLACK_MENTION_RULE_CLAUSES.join(' ')
+    )
+  })
 
-    // A Telegram panel never shows the Slack warning.
-    renderSetup('telegram', { ...BASE_DRAFT, telegramReplyOnlyWhenMentioned: false }, true)
+  it('keeps the Telegram reply behavior and shows no Slack rule there', () => {
+    renderSetup('telegram', { ...BASE_DRAFT, telegramReplyOnlyWhenMentioned: false })
+
     expect(screen.getByRole('button', { name: 'Telegram reply behavior' })).toHaveTextContent(
       'All messages'
     )
-    expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+    chooseOption('Telegram reply behavior', 'Only when mentioned')
+    expect(screen.getByRole('button', { name: 'Telegram reply behavior' })).toHaveTextContent(
+      'Only when mentioned'
+    )
+    expect(screen.queryByTestId('slack-mention-rule')).not.toBeInTheDocument()
   })
 
-  it('shows the thread mention hint only while Slack replies only when mentioned', () => {
-    renderSetup('slack', BASE_DRAFT, false)
+  it('offers no reply behavior for Teams', () => {
+    renderSetup('teams', BASE_DRAFT)
 
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
-    )
-    expect(screen.getByText(THREAD_MENTION_HINT)).toBeInTheDocument()
-
-    chooseReplyBehavior('Slack reply behavior', 'All messages')
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'All messages'
-    )
-    expect(screen.queryByText(THREAD_MENTION_HINT)).not.toBeInTheDocument()
-
-    chooseReplyBehavior('Slack reply behavior', 'Only when mentioned')
-    expect(screen.getByRole('button', { name: 'Slack reply behavior' })).toHaveTextContent(
-      'Only when mentioned'
-    )
-    expect(screen.getByText(THREAD_MENTION_HINT)).toBeInTheDocument()
+    // Witness: the Teams panel rendered.
+    expect(document.getElementById('teams-app-name')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Reply behavior' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Only when mentioned')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('slack-mention-rule')).not.toBeInTheDocument()
   })
 
   it('says the workspace is detected at verification', () => {
-    renderSetup('slack', BASE_DRAFT, false)
+    renderSetup('slack', BASE_DRAFT)
 
     expect(screen.getByText(SLACK_PANEL_DESCRIPTION)).toBeInTheDocument()
     expect(screen.getByText(WORKSPACE_SENTENCE, { exact: false })).toBeInTheDocument()

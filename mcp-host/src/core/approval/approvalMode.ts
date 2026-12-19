@@ -15,10 +15,15 @@ export type ApprovalMode = 'manual' | 'auto' | 'allow_all'
  * `config.approvalConfig` as `hostSpec`. The ceiling and the channel switch
  * read `hostSpec` only. The approver policy reads `effective`, as approval
  * notifications do.
+ *
+ * `hostLoaded` is true once the Host CR was read, and in dev mode, where the
+ * env config is the source. Until then the ceiling reads manual. Once it is
+ * true, an absent ceiling reads per channel (`readModeCeiling`).
  */
 export interface ApprovalConfigSnapshot {
   effective: ApprovalConfig | undefined
   hostSpec: ApprovalConfig | undefined
+  hostLoaded: boolean
 }
 
 const APPROVAL_MODE_RANK: Record<ApprovalMode, number> = {
@@ -45,9 +50,51 @@ export function normalizeApprovalMode(value: unknown): ApprovalMode {
   return 'manual'
 }
 
-/** Ceiling from `hostSpec` only. An env-only policy is manual. */
-export function readModeCeiling(snapshot: ApprovalConfigSnapshot): ApprovalMode {
-  return normalizeApprovalMode(snapshot.hostSpec?.modeCeiling)
+/**
+ * Ceiling from `hostSpec` only; an env-only policy does not set it. On a
+ * loaded Host an absent `modeCeiling` (or an absent `spec.approval`) reads
+ * per channel: allow_all for a Telegram, Slack or Teams session, manual for
+ * every other channel and for a session with no channel type. A Host not
+ * read yet, a `hostSpec` that is not an object, and a present value that is
+ * not a mode read manual for every channel.
+ */
+export function readModeCeiling(
+  snapshot: ApprovalConfigSnapshot,
+  channelType: string | undefined
+): ApprovalMode {
+  if (!snapshot.hostLoaded) return 'manual'
+  // A dev-mode env config can carry anything. Read as unknown.
+  const hostSpec: unknown = snapshot.hostSpec
+  if (hostSpec === undefined) return absentCeiling(channelType)
+  if (!isPlainObject(hostSpec)) return 'manual'
+  if (hostSpec.modeCeiling === undefined) return absentCeiling(channelType)
+  return normalizeApprovalMode(hostSpec.modeCeiling)
+}
+
+/** The ceiling a loaded Host with no `modeCeiling` gives a session. */
+function absentCeiling(channelType: string | undefined): ApprovalMode {
+  return channelType !== undefined && FIXED_MODE_CHANNEL_TYPES.has(channelType)
+    ? 'allow_all'
+    : 'manual'
+}
+
+/**
+ * Channels whose sessions run at a fixed requested mode of allow_all. They
+ * have no approval step: the ceiling and the channel cap still lower them.
+ */
+export const FIXED_MODE_CHANNEL_TYPES: ReadonlySet<string> = new Set(['telegram', 'slack', 'teams'])
+
+/**
+ * The mode a session asks for, before the ceiling and the channel cap.
+ * Telegram, Slack and Teams ask for allow_all whatever is stored; every other
+ * channel asks for its stored mode.
+ */
+export function requestedApprovalMode(
+  channelType: string | undefined,
+  stored: unknown
+): ApprovalMode {
+  if (channelType !== undefined && FIXED_MODE_CHANNEL_TYPES.has(channelType)) return 'allow_all'
+  return normalizeApprovalMode(stored)
 }
 
 const MESSAGING_CHANNEL_TYPES = ['telegram', 'email', 'slack', 'teams'] as const
@@ -80,8 +127,9 @@ function isMessagingChannelType(value: string | undefined): value is MessagingCh
  * type is manual.
  *
  * Not an effective-mode input: use `readChannelCap`, which adds the approver
- * policy. Only the messaging command reads the switch alone, to decide what
- * it stores and whether its reply names the channel.
+ * policy. Only the approval-mode command, which only email sessions can send,
+ * uses the switch alone (`setApprovalMode` with writer `command`), to decide
+ * what it stores and whether its reply names the channel.
  */
 export function readChannelSwitch(
   snapshot: ApprovalConfigSnapshot,
@@ -113,8 +161,8 @@ export function readChannelSwitch(
  * Under an explicit `cli_only` or `designated_approvers` (read from
  * `effective`), a messaging-channel session whose owner the policy does not
  * allow is capped at manual, whatever it stored and whenever it stored it.
- * The rule is `approverPolicyRefusal`, the same one the messaging command
- * applies to a raise. An unset policy and `channel_users` add nothing. `rpc`
+ * The rule is `approverPolicyRefusal`, the same one the email approval-mode
+ * command applies to a raise. An unset policy and `channel_users` add nothing. `rpc`
  * is never limited by the policy. An unknown or empty owner is no approver.
  */
 export function readChannelCap(
@@ -193,7 +241,9 @@ export function raisesApprovalMode(stored: ApprovalMode, requested: ApprovalMode
 }
 
 /**
- * Effective mode is min(stored, ceiling, channel cap). The cap is
+ * Effective mode is min(requested, ceiling, channel cap). The first argument
+ * is the requested mode (`requestedApprovalMode`): allow_all for Telegram,
+ * Slack and Teams, the stored mode for every other channel. The cap is
  * `readChannelCap`, which carries the approver policy.
  */
 export function effectiveApprovalMode(
