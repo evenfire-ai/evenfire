@@ -34,23 +34,24 @@ const slack = vi.hoisted(() => ({
   usersInfo: null as null | ((instanceId: number, args: unknown) => Promise<unknown>),
 }))
 
+// Plain functions, not vi.fn: a mock function keeps every call and result, and
+// the property builds thousands of clients, so recording them grows the heap
+// with the run count (a 20,000-run soak ran out of memory).
 vi.mock('@slack/web-api', () => ({
-  WebClient: vi.fn().mockImplementation(function () {
+  WebClient: function WebClient(this: Record<string, unknown>) {
     slack.nextInstanceId += 1
     const instanceId = slack.nextInstanceId
-    return {
-      instanceId,
-      auth: {
-        test: vi.fn().mockResolvedValue({ ok: true, user: 'bot', user_id: 'U_BOT', team_id: 'T1' }),
-      },
-      users: {
-        info: vi.fn((args: unknown) => {
-          if (!slack.usersInfo) throw new Error('S18: users.info outside a run')
-          return slack.usersInfo(instanceId, args)
-        }),
+    this.instanceId = instanceId
+    this.auth = {
+      test: async () => ({ ok: true, user: 'bot', user_id: 'U_BOT', team_id: 'T1' }),
+    }
+    this.users = {
+      info: (args: unknown) => {
+        if (!slack.usersInfo) throw new Error('S18: users.info outside a run')
+        return slack.usersInfo(instanceId, args)
       },
     }
-  }),
+  },
 }))
 
 vi.hoisted(() => {
@@ -709,6 +710,8 @@ describe('S18 the users.info lookups of a context read, model-based (D-R2-1)', (
         async (s, commands) => {
           const real = new Real(s)
           current = real
+          // The lines are attributed by Real.warn; the spy's own record is not needed.
+          warn.mockClear()
           await prelude(real)
           await fc.asyncModelRun(() => ({ model: { connected: true }, real }), commands)
           await rest(real)
