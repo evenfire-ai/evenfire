@@ -304,11 +304,9 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
  * https://docs.slack.dev/reference/methods/auth.test). Any other error
  * (`internal_error`, `fatal_error`, `service_unavailable`, `ratelimited`, a
  * workspace migration, and errors the table does not list) says nothing about
- * which app the token belongs to. The `readableExternalBots` save check
- * (`slackReadableExternalBotsCheck.ts`) reads the same set as Slack's verdict
- * on the token of its `users.info` calls.
+ * which app the token belongs to.
  */
-export const TOKEN_VERDICT_ERRORS: ReadonlySet<string> = new Set([
+const TOKEN_VERDICT_ERRORS: ReadonlySet<string> = new Set([
   'invalid_auth',
   'not_authed',
   'account_inactive',
@@ -367,23 +365,6 @@ export type SavedSlackBotToken =
   | { source: 'storedSecret' }
 
 /**
- * The bot token of the channel being saved: the request's value, or the
- * `slack-bot-token` of the Secret `slackChannelSecretName` names for the
- * resulting spec. Null when there is none. A Kubernetes read failure other
- * than a 404 is thrown. Callers: `checkSlackAppPerChannel` and
- * `checkSlackReadableExternalBots`, each after deciding the channel is one it
- * checks.
- */
-export async function readSavedSlackBotToken(
-  gateway: K8sGateway,
-  saved: { namespace: string; name: string; spec: Record<string, unknown> },
-  savedToken: SavedSlackBotToken
-): Promise<string | null> {
-  if (savedToken.source === 'request') return savedToken.value
-  return readSlackBotToken(gateway, slackChannelSecretName(saved.spec, saved.name), saved.namespace)
-}
-
-/**
  * One Slack app per External channel, checked before a create or a spec PUT
  * writes anything. `saved` is the channel as the save would leave it (the
  * resulting spec) and `botToken` its resulting bot token: the request's on a
@@ -402,7 +383,14 @@ export async function checkSlackAppPerChannel(
   savedToken: SavedSlackBotToken
 ): Promise<SlackAppPerChannelVerdict> {
   if (!isSlackChannel(saved.spec)) return { kind: 'notChecked' }
-  const botToken = await readSavedSlackBotToken(gateway, saved, savedToken)
+  const botToken =
+    savedToken.source === 'request'
+      ? savedToken.value
+      : await readSlackBotToken(
+          gateway,
+          slackChannelSecretName(saved.spec, saved.name),
+          saved.namespace
+        )
   if (!botToken) return { kind: 'notChecked' }
   const savedRef = `${saved.namespace}/${saved.name}`
 
