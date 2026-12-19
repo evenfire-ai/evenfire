@@ -244,6 +244,9 @@ function markDecisionSuperseded(
  * A catalog page lags behind what this device saw while the outbox catches up.
  * It replaces the phase (also downwards, unlike `SERVER_SNAPSHOT`) only when it
  * is newer than the last page applied and no local event falls within that lag.
+ * One exception: a page that shows the task of the card this device holds as
+ * live without an approval does not drop the card; it asks for a read of the
+ * live session, whose `SERVER_SNAPSHOT` decides.
  */
 function reduceCatalogSnapshot(
   state: SessionFsmState,
@@ -283,6 +286,26 @@ function reduceCatalogSnapshot(
       state: sameVisibleState(state, next) ? state : next,
       effects: [],
       catalogApplied: true,
+    }
+  }
+  // The catalog lists a session's stored state, and a helper's card is never
+  // stored: its task stays `processing` there while the Host still holds the
+  // card. So a page that shows the card's task live without an approval cannot
+  // tell an open card from a decided or expired one. The card stays until the
+  // live session answers: its snapshot keeps it, replaces it or drops it. The
+  // page is not applied, so a later page asks again if no read ran; the read
+  // itself is local activity, which holds the next pages for the grace.
+  if (
+    !event.pendingApproval &&
+    state.phase === 'awaiting_approval' &&
+    state.pendingApproval !== undefined &&
+    event.activeTaskId !== undefined &&
+    event.activeTaskId === state.activeTaskId &&
+    mapServerStateToPhase(event.state as SessionLifecycleState) !== 'idle'
+  ) {
+    return {
+      state,
+      effects: [{ type: 'schedule_reconcile', reason: 'catalog_card_unlisted' }],
     }
   }
   // A badge-armed dedupe belongs to one task: another task's page drops it.
@@ -777,14 +800,20 @@ export function settleIdleSnapshot(
  * Pass only rows a feed published, after its tombstone mask: deleting a chat
  * drops its bookkeeping, so a lagging page that still lists it would otherwise
  * recreate its entry.
+ *
+ * A row can ask for a read of the live session (`schedule_reconcile`, see
+ * `reduceCatalogSnapshot`); `runEffects` carries such effects to the effects
+ * runner. Without it they are dropped, and the row stays unapplied.
  */
 export function seedCatalogSnapshots(
   fsm: SessionFsmStore,
   items: readonly CatalogSessionItem[],
-  page: { issueSeq: number; issuedAt: number }
+  page: { issueSeq: number; issuedAt: number },
+  runEffects?: (chatKey: string, effects: SessionFsmEffect[]) => void
 ): void {
   for (const item of items) {
-    fsm.dispatch(makeTaskKey(item.agent, item.chatId), {
+    const chatKey = makeTaskKey(item.agent, item.chatId)
+    const effects = fsm.dispatch(chatKey, {
       type: 'CATALOG_SNAPSHOT',
       state: item.state,
       activeTaskId: item.activeTaskId,
@@ -793,6 +822,7 @@ export function seedCatalogSnapshots(
       issueSeq: page.issueSeq,
       issuedAt: page.issuedAt,
     })
+    if (effects.length > 0) runEffects?.(chatKey, effects)
   }
 }
 
