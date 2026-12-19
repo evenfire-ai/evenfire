@@ -97,7 +97,10 @@ export class CronScheduler extends EventEmitter {
 
     this.jobs.set(job.id, job)
     logger.info({ component: 'Cron', jobId: job.id, schedule }, 'Created job')
-    logger.info({ component: 'Cron', jobId: job.id }, 'Next run scheduled')
+    logger.info(
+      { component: 'Cron', jobId: job.id, nextRun: nextRun.toISOString() },
+      'Next run scheduled'
+    )
 
     if (this.isRunning) {
       if (job.enabled) {
