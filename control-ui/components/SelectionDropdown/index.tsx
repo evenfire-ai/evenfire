@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { HoverTooltip } from '@components/HoverTooltip'
 import { IconCheck, IconX } from '@components/icons'
 import { cn } from '@lib/cn'
 import type { SelectionDropdownOption, SelectionDropdownProps } from './types'
@@ -9,7 +10,7 @@ import type { SelectionDropdownOption, SelectionDropdownProps } from './types'
 function optionMatches(option: SelectionDropdownOption, query: string): boolean {
   const normalized = query.trim().toLowerCase()
   if (!normalized) return true
-  return [option.label, option.description, option.badge]
+  return [option.label, option.description, option.badge, ...(option.badges ?? [])]
     .filter(Boolean)
     .some(value => String(value).toLowerCase().includes(normalized))
 }
@@ -195,39 +196,71 @@ export function SelectionDropdown({
             const selected = selectedSet.has(option.value)
             const normalizedLabel = option.label.trim().replace(/\s+/g, ' ').toLowerCase()
             const normalizedBadge = option.badge?.trim().replace(/\s+/g, ' ').toLowerCase()
-            const accessibleName =
-              option.badge && normalizedBadge !== normalizedLabel
-                ? `${option.label}, ${option.badge}`
-                : option.label
+            const accessibleName = [
+              option.label,
+              ...(option.badge && normalizedBadge !== normalizedLabel ? [option.badge] : []),
+              ...(option.badges ?? []).map(badge => `Access via ${badge}`),
+            ].join(', ')
             return (
-              <button
+              <div
                 key={option.value}
-                type="button"
-                className="cu-selection-dropdown__option"
-                role="option"
-                aria-label={accessibleName}
-                aria-selected={selected}
+                className={cn(
+                  'cu-selection-dropdown__option-row',
+                  option.badges?.length && 'cu-selection-dropdown__option-row--badges'
+                )}
                 data-selected={selected ? 'true' : undefined}
-                onClick={() => toggleOption(option.value)}
               >
-                <span className="cu-selection-dropdown__option-leading" aria-hidden="true">
-                  <span className="cu-selection-dropdown__check">
-                    {selected ? <IconCheck width={14} height={14} /> : null}
-                  </span>
-                  {option.icon}
-                </span>
-                <span className="cu-selection-dropdown__option-copy">
-                  <span className="cu-selection-dropdown__option-label">{option.label}</span>
-                  {option.description ? (
-                    <span className="cu-selection-dropdown__option-description">
-                      {option.description}
+                <button
+                  type="button"
+                  className="cu-selection-dropdown__option"
+                  role="option"
+                  aria-label={accessibleName}
+                  aria-selected={selected}
+                  disabled={disabled}
+                  aria-disabled={option.disabled || undefined}
+                  data-selected={selected ? 'true' : undefined}
+                  onClick={() => {
+                    if (!option.disabled) toggleOption(option.value)
+                  }}
+                >
+                  <span className="cu-selection-dropdown__option-leading" aria-hidden="true">
+                    <span className="cu-selection-dropdown__check">
+                      {selected ? <IconCheck width={14} height={14} /> : null}
                     </span>
+                    {option.icon}
+                  </span>
+                  <span className="cu-selection-dropdown__option-copy">
+                    <span className="cu-selection-dropdown__option-label">{option.label}</span>
+                    {option.description ? (
+                      <span className="cu-selection-dropdown__option-description">
+                        {option.description}
+                      </span>
+                    ) : null}
+                  </span>
+                  {option.badge ? (
+                    <span className="cu-selection-dropdown__badge">{option.badge}</span>
                   ) : null}
-                </span>
-                {option.badge ? (
-                  <span className="cu-selection-dropdown__badge">{option.badge}</span>
+                </button>
+                {option.badges?.length ? (
+                  <span
+                    className="cu-selection-dropdown__team-badges"
+                    aria-label={`Access via ${option.badges.join(', ')}`}
+                  >
+                    {option.badges.slice(0, 3).map(badge => (
+                      <span className="cu-selection-dropdown__team-badge" key={badge} title={badge}>
+                        {badge}
+                      </span>
+                    ))}
+                    {option.badges.length > 3 ? (
+                      <HoverTooltip
+                        className="cu-selection-dropdown__team-overflow"
+                        label="..."
+                        tooltip={`Teams: ${option.badges.join(', ')}`}
+                      />
+                    ) : null}
+                  </span>
                 ) : null}
-              </button>
+              </div>
             )
           })
         )}
@@ -266,21 +299,23 @@ export function SelectionDropdown({
 
       {showSelectedChips && multiple && selectedOptions.length > 0 ? (
         <div className="cu-selection-dropdown__chips" aria-label={selectionLabel}>
-          {selectedOptions.map(option => (
-            <span className="cu-selection-dropdown__chip" key={option.value}>
-              {option.icon}
-              <span className="cu-selection-dropdown__chip-label">{option.label}</span>
-              <button
-                type="button"
-                className="cu-selection-dropdown__chip-remove"
-                onClick={() => clearOption(option.value)}
-                disabled={disabled}
-                aria-label={`Remove ${option.label}`}
-              >
-                <IconX width={12} height={12} />
-              </button>
-            </span>
-          ))}
+          {selectedOptions
+            .filter(option => !option.disabled)
+            .map(option => (
+              <span className="cu-selection-dropdown__chip" key={option.value}>
+                {option.icon}
+                <span className="cu-selection-dropdown__chip-label">{option.label}</span>
+                <button
+                  type="button"
+                  className="cu-selection-dropdown__chip-remove"
+                  onClick={() => clearOption(option.value)}
+                  disabled={disabled}
+                  aria-label={`Remove ${option.label}`}
+                >
+                  <IconX width={12} height={12} />
+                </button>
+              </span>
+            ))}
         </div>
       ) : null}
 

@@ -6,6 +6,8 @@ export type SelectionDropdownOption = {
   icon?: ReactNode
   description?: string
   badge?: string
+  badges?: string[]
+  disabled?: boolean
 }
 
 export type SelectionDropdownProps = {
