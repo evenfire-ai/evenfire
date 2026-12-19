@@ -1,24 +1,67 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { renderChannelContextBlock } from '../../agent/channelContext'
 import { isChannelContextNoticeKind, validateChannelContext } from '../channelContextValidation'
 import { slackChannelContext } from './fixtures/channelContextBody'
 
-// Written out on purpose: a list derived from NOTICE_KINDS would shrink with it. Copy of
-// channel-reader SLACK_NOTICE_KINDS (channel-reader/src/slackContextRead.ts:60-66), which
-// labels these kinds from the markers their producers post:
-//   approval_requested      channel-reader workflowApprovalNotificationFormatter.ts:172 and
-//                           control-api workflowApprovalNotificationDeliveryWorker.ts:283
-//   workflow_event          control-api workflowApprovalNotificationDeliveryWorker.ts:282
-//   approval_decision       control-api routes/internal/workflowApprovalReader.ts:347
-//   workflow_run_completed  channel-reader workflowApprovalNotificationFormatter.ts:289
-//   plugin_notification     channel-reader workflowApprovalNotificationFormatter.ts:417
-const NOTICE_KINDS = [
-  'approval_requested',
-  'workflow_event',
-  'approval_decision',
-  'workflow_run_completed',
-  'plugin_notification',
-] as const
+// The producer's lists come from channel-reader's source, and mcp-host's closed sets from
+// channelContextValidation.ts, so a kind added to one side only fails here. Neither list is
+// derived from the set under test, which would shrink with it. Paths are values, not
+// imports, so this package's type check does not pull in another package's sources.
+const CHANNEL_READER_CONTEXT_READ = resolve(
+  __dirname,
+  '../../../../channel-reader/src/slackContextRead.ts'
+)
+const MCP_HOST_VALIDATION = resolve(__dirname, '../channelContextValidation.ts')
+
+/** The text between `start` and the first `end` after it; throws when either is missing. */
+function sourceSection(path: string, start: string, end: string): string {
+  const source = readFileSync(path, 'utf8')
+  const from = source.indexOf(start)
+  if (from < 0) throw new Error(`${start} not found in ${path}`)
+  const to = source.indexOf(end, from + start.length)
+  if (to < 0) throw new Error(`end of ${start} not found in ${path}`)
+  return source.slice(from + start.length, to)
+}
+
+/** The single-quoted string literals of a section, in order; throws when there are none. */
+function quotedLiterals(section: string, label: string): string[] {
+  const values = [...section.matchAll(/'([^'\n]+)'/g)].map(match => match[1])
+  if (values.length === 0) throw new Error(`no literals found for ${label}`)
+  return values
+}
+
+// channel-reader SLACK_NOTICE_KINDS labels these kinds from the markers their producers post:
+//   approval_requested      channel-reader slackNoticeSections('approval_requested', …) in
+//                           workflowApprovalNotificationFormatter.ts, and control-api
+//                           SLACK_NOTICE_MARKER_APPROVAL_REQUESTED
+//                           (services/workflowApprovalNotificationDeliveryWorker.ts)
+//   workflow_event          control-api SLACK_NOTICE_MARKER_WORKFLOW_EVENT
+//                           (services/workflowApprovalNotificationDeliveryWorker.ts)
+//   approval_decision       control-api SLACK_NOTICE_MARKER_APPROVAL_DECISION
+//                           (routes/internal/workflowApprovalReader.ts)
+//   workflow_run_completed  channel-reader slackNoticeSections('workflow_run_completed', …)
+//                           in workflowApprovalNotificationFormatter.ts
+//   plugin_notification     channel-reader slackNoticeSections('plugin_notification', …)
+//                           in workflowApprovalNotificationFormatter.ts
+const READER_NOTICE_KINDS = quotedLiterals(
+  sourceSection(CHANNEL_READER_CONTEXT_READ, 'export const SLACK_NOTICE_KINDS = [', ']'),
+  'channel-reader SLACK_NOTICE_KINDS'
+)
+const READER_AUTHORS = quotedLiterals(
+  sourceSection(CHANNEL_READER_CONTEXT_READ, 'export type SlackContextAuthor =', '\n\n'),
+  'channel-reader SlackContextAuthor'
+)
+const HOST_NOTICE_KINDS = quotedLiterals(
+  sourceSection(MCP_HOST_VALIDATION, 'const NOTICE_KINDS: ReadonlySet', '])'),
+  'mcp-host NOTICE_KINDS'
+)
+const HOST_AUTHORS = quotedLiterals(
+  sourceSection(MCP_HOST_VALIDATION, 'const AUTHORS: ReadonlySet', '])'),
+  'mcp-host AUTHORS'
+)
 
 // Every character of CHANNEL_CONTEXT_LINE_BREAK that JSON does not escape.
 const UNESCAPED_LINE_BREAKS = [
@@ -36,8 +79,30 @@ function withNoticeFields(fields: Record<string, unknown>): Record<string, unkno
   return { ...context, messages }
 }
 
+describe("mcp-host's closed sets match channel-reader's kinds", () => {
+  it('reads the same notice kinds as channel-reader exports at runtime', async () => {
+    const module = pathToFileURL(CHANNEL_READER_CONTEXT_READ).href
+    const { SLACK_NOTICE_KINDS } = await import(/* @vite-ignore */ module)
+    expect(READER_NOTICE_KINDS).toEqual([...SLACK_NOTICE_KINDS])
+  })
+
+  it('NOTICE_KINDS holds exactly the notice kinds channel-reader emits', () => {
+    expect([...HOST_NOTICE_KINDS].sort()).toEqual([...READER_NOTICE_KINDS].sort())
+  })
+
+  it('AUTHORS holds exactly the author kinds channel-reader emits', () => {
+    expect([...HOST_AUTHORS].sort()).toEqual([...READER_AUTHORS].sort())
+  })
+
+  it.each(READER_AUTHORS)('accepts the author kind %s', author => {
+    const fields: Record<string, unknown> = { author }
+    if (author !== 'evenfire_notice') fields.noticeKind = undefined
+    expect(validateChannelContext(withNoticeFields(fields))).toMatchObject({ ok: true })
+  })
+})
+
 describe('validateChannelContext: notice kinds', () => {
-  it.each(NOTICE_KINDS)('accepts and renders the notice kind %s', kind => {
+  it.each(READER_NOTICE_KINDS)('accepts and renders the notice kind %s', kind => {
     expect(isChannelContextNoticeKind(kind)).toBe(true)
 
     const validation = validateChannelContext(

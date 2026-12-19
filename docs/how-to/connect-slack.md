@@ -735,9 +735,8 @@ model along with the message, as context only.
   may read** on the channel's Slack settings in the Control UI, one per line. In
   Slack, open the bot's profile and choose **Copy member ID** from its menu: the
   ID starts with `U` or `W`. A bot ID that starts with `B` (the `bot_id` of its
-  messages) is refused, as are duplicates and more than 50 entries. On save,
-  control-api asks Slack (`users.info`) about every listed ID and refuses the
-  save when one is not a bot user the app can see. A post counts as the bot's
+  messages) is refused, as are duplicates and more than 50 entries. control-api
+  does not check the IDs with Slack. A post counts as the bot's
   only when Slack marks it as a bot post (`bot_id`). A post sent
   through an incoming webhook has no member ID and is always left out. Listed
   bots are context only: a post from a bot never triggers the app. The list is
@@ -962,13 +961,19 @@ applies the CommunicationChannel CRD first, then deploys control-api and
 `nginx-workflow-approval-gateway` ConfigMap, which adds the route of the sender
 check, and restarts that Deployment: the gateway mounts its `nginx.conf` with
 `subPath`, so a running pod keeps the old file. Until the gateway is restarted,
-a new `channel-reader` answers mentions in channels with the
-`sender_check_unavailable` reply. A control-api newer than the CRD refuses a
-save of **Other bots the app may read** instead of dropping it. Until `mcp-host`
-is updated, a new `channel-reader` answers mentions in channels with the
-`host_upgrading` reply. An older `channel-reader` with a newer `mcp-host` runs
+a new `channel-reader` answers a mention with the `sender_check_unavailable`
+reply whenever the read finds an earlier message to classify. A control-api
+newer than the CRD refuses a save of **Other bots the app may read** instead of
+dropping it. Until `mcp-host` is updated, a new `channel-reader` answers a
+mention with the `host_upgrading` reply whenever the read finds an earlier
+message to classify. An older `channel-reader` with a newer `mcp-host` runs
 turns as before, without the read. The release needs no reinstall of the Slack
 app.
+
+Any later release that adds an author kind or a notice kind to
+`slack.context.v1` deploys `mcp-host` before `channel-reader`: an `mcp-host`
+that does not know the kind refuses the whole message with 400, and the turn
+does not run.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third

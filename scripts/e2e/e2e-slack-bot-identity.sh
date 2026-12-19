@@ -28,7 +28,7 @@
 # forward with mcp-host's HTTP status and the context's shape. Scenarios M1-M4
 # run in their own channels: M1 a channel of mixed senders (members, guests,
 # Slack Connect, deleted, unknown, bots), M2 a thread, M3 55 unknown senders
-# (at most 50 users.info lookups, newest first; red until that cap lands), M4 a
+# (at most 50 users.info lookups, newest first), M4 a
 # history read refused with missing_scope (named failure reply, no forward).
 # After the Provider Event wait, the lane waits up to $CONTEXT_WAIT_SECONDS for
 # each context scenario's terminal line (its forwards, or its failure reply)
