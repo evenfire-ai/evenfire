@@ -33,11 +33,13 @@ import { config as appConfig } from '../../config'
 import type { ApprovalMode } from '../../core/approval/approvalMode'
 import { AttachmentReadLedger } from '../../core/attachments/attachmentReadBudget'
 import { ConversationManager } from '../../core/conversation/conversation'
+import { pendingApprovalWireFields } from '../../core/conversation/pendingApprovalView'
 import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import type { GuardrailRule } from '../../core/guardrails'
 import type { Tool } from '../../core/interfaces'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
 import type { LoopConfig } from '../../core/orchestration/loopConfig'
+import { admitToolCall, recheckQueuedApproval } from '../../core/orchestration/toolCallPolicy'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { SpilloverStorage } from '../../core/spillover'
 import type { TokenCounter } from '../../core/tokenizer/tokenCounter'
@@ -60,6 +62,8 @@ import { PromptCache } from '../../llm/promptCache'
 import type { SingleTurnProvider } from '../../llm/types'
 import { logger } from '../../logger'
 import type { McpManager } from '../../mcp'
+import { progressReporterRegistry } from '../../progress/sseProgressReporter'
+import type { ProgressEvent } from '../../progress/types'
 import type { Task } from '../../queue/types'
 import {
   RuntimeActionAuthorityError,
@@ -68,9 +72,10 @@ import {
 import { HelperCapacity } from '../../subAgents/capacity'
 import { createHelperConversation } from '../../subAgents/helperConversation'
 import { HELPER_PROMPT_STATEMENTS } from '../../subAgents/helperPrompt'
-import { HELPER_MAX_ITERATIONS } from '../../subAgents/limits'
+import { HELPER_MAX_ITERATIONS, HELPER_SPAWN_DENIED_TEXT } from '../../subAgents/limits'
 import { HelperModelGate } from '../../subAgents/modelGate'
 import { runHelper } from '../../subAgents/runHelper'
+import { SpawnDenials } from '../../subAgents/spawnDenials'
 import {
   HelperFileWriteGuard,
   HelperGeneratorNaming,
@@ -1151,6 +1156,41 @@ describe('buildHelperLoop over the parent executor', () => {
     })
   })
 
+  it('the governed event the real helperLoopContext().governed.record enqueues carries the id', async () => {
+    const enqueue = vi.fn()
+    const { ctx, executor } = await setup({
+      respond: oneToolThenAnswer('system_info', {}),
+      prepareTask: t => {
+        t.traceContext = {
+          version: 1,
+          runId: '00000000-0000-4000-8000-0000000000ab',
+          origin: 'channel_event',
+          correlationRefs: [],
+        }
+      },
+      deps: {
+        governedRunReporter: { enqueue } as unknown as GovernedRunReporter,
+        usageStaticContext: { host_ref: 'helper-host', context_ref: null, llm_secret_name: null },
+      },
+    })
+    const parentCorrelation = { toolCallId: 'parent-call', approvalRequestId: 'parent-request' }
+    const internals = executor as unknown as {
+      approvedToolCorrelation: typeof parentCorrelation | undefined
+    }
+    internals.approvedToolCorrelation = parentCorrelation
+    const loop = await buildHelperLoop(ctx, spec())
+    loop.correlateApproval('call-1', 'request-1')
+    await runToolUseLoop(loop.config, loop.initialMessages)
+
+    const tool = enqueue.mock.calls
+      .map(call => call[0] as Record<string, any>)
+      .filter(event => event.eventType === 'tool_call')
+    expect(tool).toHaveLength(1)
+    expect(tool[0]!.approvalRequestId).toBe('request-1')
+    // The parent's own correlation is neither read nor consumed.
+    expect(internals.approvedToolCorrelation).toBe(parentCorrelation)
+  })
+
   it('parent createToolRegistry() without options is unchanged', async () => {
     const mcp = fakeMcp(vi.fn() as unknown as McpManager['callTool'])
     const { executor, conversation, ctx } = await setup({ deps: { mcpManager: mcp } })
@@ -1178,6 +1218,117 @@ describe('buildHelperLoop over the parent executor', () => {
     expect(mcp.bootstrapUserCatalog).toHaveBeenCalledTimes(1)
     expect(parentTools.registry.get('jira__search')).not.toBeNull()
     expect(helperTools.registry.get('jira__search')).not.toBeNull()
+  })
+})
+
+describe('stage 2 gate pieces on a helper loop', () => {
+  const askShell: GuardrailRule = {
+    id: 'ask-shell',
+    action: 'ask',
+    match: { tool: { provenance: 'native', name: 'shell_exec' } },
+  }
+  const DEPLOY = { command: 'make deploy' }
+
+  it('spawnDenials wraps the helper loop controller: a denied call is refused, any other is delegated', async () => {
+    appConfig.enableApproval = true
+    const { ctx } = await setup({ approvalMode: 'manual' })
+    const denials = new SpawnDenials()
+    denials.add('shell_exec', DEPLOY, 'denied')
+    const onSpawnDenied = vi.fn()
+    const loop = await buildHelperLoop(ctx, spec({ spawnDenials: denials, onSpawnDenied }))
+    const plain = await buildHelperLoop(ctx, spec({ helperKey: 'k2', index: 1 }))
+
+    const refused = await admitToolCall(
+      { id: 'call-denied', name: 'shell_exec', arguments: DEPLOY },
+      loop.config,
+      0
+    )
+    expect(refused).toEqual({
+      kind: 'result',
+      toolResult: {
+        tool_call_id: 'call-denied',
+        name: 'shell_exec',
+        content: HELPER_SPAWN_DENIED_TEXT,
+        is_error: true,
+      },
+    })
+    expect(onSpawnDenied).toHaveBeenCalledTimes(1)
+    expect(onSpawnDenied).toHaveBeenCalledWith('shell_exec', DEPLOY, 'denied')
+
+    // The same call on a helper without the set, and another command on the
+    // wrapped helper, both reach the approval chain and show a card.
+    const unwrapped = await admitToolCall(
+      { id: 'call-plain', name: 'shell_exec', arguments: DEPLOY },
+      plain.config,
+      0
+    )
+    expect(unwrapped).toMatchObject({ kind: 'suspend', cause: 'ordinary' })
+    const delegated = await admitToolCall(
+      { id: 'call-other', name: 'shell_exec', arguments: { command: 'make test' } },
+      loop.config,
+      0
+    )
+    expect(delegated).toMatchObject({ kind: 'suspend', cause: 'ordinary' })
+    expect(onSpawnDenied).toHaveBeenCalledTimes(1)
+  })
+
+  it('a guardrail-ask card from a real helper loop keeps gate_cause through need_approval and re-checks to card', async () => {
+    appConfig.enableApproval = true
+    const { ctx } = await setup({
+      approvalMode: 'allow_all',
+      deps: { guardrailsConfig: { rules: [askShell] } },
+      respond: oneToolThenAnswer('shell_exec', DEPLOY),
+    })
+    const loop = await buildHelperLoop(ctx, spec())
+
+    const result = await runToolUseLoop(loop.config, loop.initialMessages)
+
+    expect(result.type).toBe('need_approval')
+    const approval = (result as Extract<typeof result, { type: 'need_approval' }>).approval
+    expect(approval).toMatchObject({ tool_name: 'shell_exec', gate_cause: 'guardrail_ask' })
+    // Under allow_all on rpc any other cause would run (X1).
+    expect(recheckQueuedApproval(loop.config, approval)).toBe('card')
+  })
+
+  it('an ordinary card from a real helper loop re-checks to run once the parent switches to allow_all', async () => {
+    appConfig.enableApproval = true
+    const { ctx, conversation } = await setup({
+      approvalMode: 'manual',
+      respond: oneToolThenAnswer('shell_exec', DEPLOY),
+    })
+    const loop = await buildHelperLoop(ctx, spec())
+
+    const result = await runToolUseLoop(loop.config, loop.initialMessages)
+
+    expect(result.type).toBe('need_approval')
+    const approval = (result as Extract<typeof result, { type: 'need_approval' }>).approval
+    expect(approval.gate_cause).toBe('ordinary')
+    expect(recheckQueuedApproval(loop.config, approval)).toBe('card')
+    conversation.approval_mode = 'allow_all'
+    expect(recheckQueuedApproval(loop.config, approval)).toBe('run')
+  })
+
+  it('guard: the SSE suspended event and the wire fields of a real suspension carry no gate_cause', async () => {
+    appConfig.enableApproval = true
+    const { executor, task } = await setup({
+      approvalMode: 'manual',
+      respond: oneToolThenAnswer('shell_exec', DEPLOY),
+    })
+    try {
+      await executor.run()
+      const approval = executor.pendingApproval
+      // Positive control: the suspension itself carries the internal field.
+      expect(approval).toMatchObject({ tool_name: 'shell_exec', gate_cause: 'ordinary' })
+
+      const events: ProgressEvent[] = []
+      progressReporterRegistry.get(task.id)!.subscribe(event => events.push(event))()
+      const suspended = events.find(event => event.type === 'suspended')
+      expect(suspended).toMatchObject({ data: { requestId: approval!.request_id } })
+      expect(JSON.stringify(suspended)).not.toContain('gate_cause')
+      expect(JSON.stringify(pendingApprovalWireFields(approval!))).not.toContain('gate_cause')
+    } finally {
+      progressReporterRegistry.delete(task.id)
+    }
   })
 })
 

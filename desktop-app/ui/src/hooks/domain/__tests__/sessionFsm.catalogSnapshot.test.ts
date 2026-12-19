@@ -4,6 +4,7 @@ import { buildSessionCatalogPage } from '@clerum/session-catalog-contract'
 import { CATALOG_LAG_GRACE_MS } from '@constants/sessionCatalog'
 import { CATALOG_USER_ID, dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import {
+  type SessionFsmEffect,
   type SessionFsmStore,
   createSessionFsmStore,
   projectSessionState,
@@ -175,12 +176,24 @@ describe('CATALOG_SNAPSHOT seeding', () => {
     ])
   })
 
-  it('drops the card of an approval resolved on another device', () => {
+  // The catalog never lists a helper's card, so a page alone cannot tell an
+  // approval resolved on another device from a card still open on the Host.
+  it('drops the card of an approval resolved on another device once the live session confirms it', () => {
     const h = harness()
     h.fsm.dispatch(KEY, suspended('req-1'))
 
     h.at(T0 + 6 * MIN)
-    seed(h.fsm, h.page({ state: 'processing', activeTaskId: 't1', pendingApproval: false }))
+    const page = h.page({ state: 'processing', activeTaskId: 't1', pendingApproval: false })
+    const effects: SessionFsmEffect[] = []
+    seedCatalogSnapshots(h.fsm, page.items, page, (_chatKey, emitted) => effects.push(...emitted))
+
+    expect(badge(h.fsm)).toMatchObject({
+      state: 'awaiting_approval',
+      pendingApproval: { requestId: 'req-1' },
+    })
+    expect(effects).toEqual([expect.objectContaining({ type: 'schedule_reconcile' })])
+
+    h.fsm.dispatch(KEY, { type: 'SERVER_SNAPSHOT', state: 'processing', activeTaskId: 't1' })
 
     expect(badge(h.fsm)).toMatchObject({ state: 'processing', pendingApproval: undefined })
   })
