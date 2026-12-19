@@ -579,6 +579,14 @@ helper does not have gets an error result and is not listed, as without cards.
   the rest of the task (for `shell_exec`, also the auto shell grants), and the
   chat's later calls to that tool ask again, except at `allow_all`. An expiry
   is not recorded on the chat.
+- Cards apply to every `rpc` turn, which includes an API client sending
+  through rpc-proxy. A client that only polls
+  `GET /api/v1/rpc/hosts/<host>/tasks/<taskId>/result` sees the open card as
+  `status: "waiting_approval"` with its `approval.requestId`, and decides it
+  with that id as it would the agent's own card. The poll's `approval` also
+  carries the card's `displayName` and, for a shell call, its `inputPreview`,
+  never the call's raw arguments. Nothing is stored for the card; once it is
+  decided or expires, the poll no longer shows it.
 - On every other surface (a channel such as Telegram, Slack or Teams, or a
   Desktop turn with the setting off), the behaviour described above applies:
   the call is handed back to the agent in `needs_approval`.

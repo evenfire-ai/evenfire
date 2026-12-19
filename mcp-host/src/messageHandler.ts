@@ -1,4 +1,5 @@
 import { AgentStateMachine } from './agent'
+import { type SuspendedCardPayload, redactHelperCardPayload } from './agent/helperApprovalBroker'
 import type { ShellCardDescriptor } from './core/approval/shellCard'
 import { LlmErrorCode } from './core/errors'
 import type { Attachment } from './core/types'
@@ -85,6 +86,41 @@ export function projectTaskResultApproval(
       : {}),
     ...(approval.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
     ...(approval.shellCard ? { shellCard: approval.shellCard } : {}),
+  }
+}
+
+/**
+ * A helper sub-agent's open card as a task-result poll shows it: the same
+ * `waiting_approval` approval as the parent's own card, built at read time
+ * from the card the parent's progress stream carried, so a client that reads
+ * no stream finds the request id to decide. Nothing is stored for it.
+ *
+ * - `displayName` and `inputPreview` are redacted again, as the session views
+ *   do; the input preview exists only for a shell call.
+ * - `notification` names the card only. The parent's notification lists the
+ *   call's parameters; a helper card never carries its raw arguments.
+ * - `alwaysApproveAllowed` is always false: a helper's decision stores no grant.
+ * - No `shellCard` and no `mcpServerName`: a helper card has no shell grant
+ *   buttons, and a connector sign-in is handed back to the parent instead of
+ *   carded, so `reason` is always `approval_required`.
+ */
+export function projectHelperCardTaskResultApproval(
+  taskId: string,
+  card: SuspendedCardPayload,
+  userId: string,
+  redact: (text: string) => string
+): NonNullable<MessageResponse['approval']> {
+  const shown = redactHelperCardPayload(card, redact)
+  return {
+    ...projectTaskResultApproval(taskId, {
+      requestId: shown.requestId,
+      userId,
+      notification: `Approval needed: ${shown.displayName}.`,
+      reason: shown.reason,
+      alwaysApproveAllowed: false,
+    }),
+    displayName: shown.displayName,
+    ...(shown.inputPreview ? { inputPreview: shown.inputPreview } : {}),
   }
 }
 

@@ -1,4 +1,4 @@
-import type { SuspendedCardPayload } from '../agent/helperApprovalBroker'
+import { type SuspendedCardPayload, redactHelperCardPayload } from '../agent/helperApprovalBroker'
 import {
   type ApprovalConfigSnapshot,
   effectiveApprovalMode,
@@ -132,22 +132,11 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
     }
   }
 
-  // The helper card as the broker stored it (never a `shellCard`), with its
-  // display name and input preview redacted again, so a secret rotated in
-  // after the card was published still does not reach the wire. The display
-  // name carries the helper's label, which the model chose.
+  // The helper card as the broker stored it (never a `shellCard`), redacted
+  // again on read.
   const projectHelperCard = (
     card: SuspendedCardPayload
-  ): SuspendedCardPayload & { shellCard?: undefined } => {
-    const { inputPreview, displayName, ...rest } = card
-    const named = { ...rest, displayName: redactTitle(displayName) }
-    if (!inputPreview) return named
-    const text = redactTitle(inputPreview.text)
-    return {
-      ...named,
-      inputPreview: { text, truncated: inputPreview.truncated || text !== inputPreview.text },
-    }
-  }
+  ): SuspendedCardPayload & { shellCard?: undefined } => redactHelperCardPayload(card, redactTitle)
 
   // Common projection: state + active task + pending approval + lifetime token
   // totals, shared by the list and messages handlers (RPC token exposure

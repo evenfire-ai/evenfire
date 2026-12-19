@@ -141,6 +141,7 @@ import { startMcpInitializationInBackground } from './mcpBackgroundInit'
 import {
   IncomingMessageHandler,
   PendingTaskEntry,
+  projectHelperCardTaskResultApproval,
   projectTaskResultApproval,
 } from './messageHandler'
 import {
@@ -2673,11 +2674,21 @@ function runtimeCallerCanReadTask(
 }
 
 /**
- * Handle task result polling from channel-reader (after approval flow).
+ * Handle task result polling: channel-reader after an approval flow, and an
+ * rpc-proxy client (the Desktop or an API client) for its own `rpc` task.
+ *
+ * The stored entry answers first: the parent's own card (`waiting_approval`)
+ * or the final result. While the parent runs, a helper sub-agent's open card
+ * has no stored entry; the poll then shows that card as `waiting_approval`,
+ * built at read time from the broker, so a client that reads no progress
+ * stream still gets the request id to decide. The read check runs first, so
+ * only a caller that may read the task sees its card. `redact` is the
+ * session views' title redactor, which also redacts a helper card there.
  */
 async function handleTaskResult(
   taskId: string,
-  caller?: RuntimeCallerContext
+  caller: RuntimeCallerContext | undefined,
+  redact: (text: string) => string
 ): Promise<MessageResponse | null> {
   if (!runtimeCallerCanReadTask(taskId, caller, 'task_result')) return null
 
@@ -2843,6 +2854,23 @@ async function handleTaskResult(
     return {
       success: false,
       status: 'cancelled',
+    }
+  }
+
+  // A helper's open card: projected on each read, never stored. Once the card
+  // is decided, expires or is withdrawn, the broker no longer returns it.
+  const helperCard = agent?.openHelperCardForTask(taskId)
+  if (helperCard) {
+    return {
+      success: true,
+      status: 'waiting_approval',
+      approval: projectHelperCardTaskResultApproval(
+        taskId,
+        helperCard.card,
+        helperCard.userId,
+        redact
+      ),
+      model: currentHost?.spec.model?.name || 'unknown',
     }
   }
 
@@ -3521,7 +3549,7 @@ async function startRPCServer(): Promise<void> {
     telegramWorkflowApprovalVerification: handleTelegramWorkflowApprovalVerification,
   })
   rpcServer.onProviderWorkflowResultRequest(handleProviderWorkflowResultRequest)
-  rpcServer.onTaskResult(handleTaskResult)
+  rpcServer.onTaskResult((taskId, caller) => handleTaskResult(taskId, caller, redactTitle))
   rpcServer.onCronResults(getCronResults)
   rpcServer.onCronResultAck(acknowledgeCronResult)
   rpcServer.onSessionsList(handleSessionsList)

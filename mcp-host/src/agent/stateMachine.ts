@@ -1238,6 +1238,22 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
+   * The open helper card of this running task, as its progress stream last
+   * carried it, with the user the parent's own card would name (the turn's
+   * sender), or undefined when none is open. Nothing is stored for it: a
+   * task-result poll reads it here.
+   */
+  openHelperCardForTask(
+    taskId: string
+  ): { card: SuspendedCardPayload; userId: string } | undefined {
+    const executor = this.activeExecutors.get(taskId)
+    if (!executor) return undefined
+    const card = this.helperApprovalBroker.openCard(taskId)
+    if (!card) return undefined
+    return { card, userId: executor.sourceTask.sourceMessage?.sender || 'anonymous' }
+  }
+
+  /**
    * Phase 6: Get pending approvals for the /status endpoint.
    * Collects from all active executors in waiting_approval state, and every
    * visible helper card, whose parent keeps processing while the card is open.

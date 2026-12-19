@@ -22,7 +22,8 @@
  * the parent's session leaves the running set. The `suspended` payload differs
  * from the parent's card only in its display name, `alwaysApproveAllowed:
  * false` and the absence of `shellCard`; the broker keeps the payload it last
- * emitted so the session views can show the card on reload. When the number of
+ * emitted so the session views can show the card on reload, and a task-result
+ * poll can show it to a client that reads no stream. When the number of
  * cards waiting behind it changes, the card is emitted again with the new
  * count, until its settle starts.
  *
@@ -90,12 +91,34 @@ export interface HelperCardBinding {
 
 /**
  * The card as the parent's progress stream last carried it: what the session
- * views show on reload. It never carries `shellCard`.
+ * views show on reload and a task-result poll shows while the card is open.
+ * It never carries `shellCard`.
  */
 export type SuspendedCardPayload = Pick<
   SuspendedEvent,
   'requestId' | 'displayName' | 'reason' | 'alwaysApproveAllowed' | 'inputPreview'
 >
+
+/**
+ * The card with its display name and input preview redacted again, so a
+ * secret rotated in after the card was published still does not reach the
+ * wire. The display name carries the helper's label, which the model chose.
+ * Every read that returns a stored card (the session views and the task-result
+ * poll) passes it through here.
+ */
+export function redactHelperCardPayload(
+  card: SuspendedCardPayload,
+  redact: (text: string) => string
+): SuspendedCardPayload & { shellCard?: undefined } {
+  const { inputPreview, displayName, ...rest } = card
+  const named = { ...rest, displayName: redact(displayName) }
+  if (!inputPreview) return named
+  const text = redact(inputPreview.text)
+  return {
+    ...named,
+    inputPreview: { text, truncated: inputPreview.truncated || text !== inputPreview.text },
+  }
+}
 
 /** The part of the parent's progress reporter the broker uses. */
 export type HelperCardReporter = Pick<SseProgressReporter, 'emitSuspended' | 'reportLlmInProgress'>
