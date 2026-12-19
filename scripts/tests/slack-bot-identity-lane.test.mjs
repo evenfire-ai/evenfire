@@ -1319,6 +1319,70 @@ test('a missing, an extra or a refused forward to mcp-host is red', async () => 
   ])
 })
 
+test('a forward mcp-host answered without success: true is red (CDX-08)', async () => {
+  const m1Context = JSON.stringify(fixtureScenario(M1).expectContext)
+  for (const success of [false, null]) {
+    const { verdict } = await evaluateEdited(lines => ({
+      ...lines,
+      witness: lines.witness.map(line => {
+        if (!(line.includes('lane_runtime_message') && line.includes(m1Context))) return line
+        return witnessLine({ ...witnessRecord(line), status: 200, success })
+      }),
+    }))
+    assert.equal(verdict.exitCode, 1)
+    assert.deepEqual(redLines(verdict), [
+      `SCENARIO FAIL: ${M1}: mcp-host answered 200 with success ${JSON.stringify(success)} to the forward of lane-slack-a`,
+    ])
+  }
+})
+
+test('a forward that reaches mcp-host for the wrong CommunicationChannel is red (CDX-09)', async () => {
+  const DUAL = 'a message that mentions both bots'
+  const apps = fakeAppsConfig()
+  const { results } = await headRun()
+  const dualIds = new Set(results.deliveries.filter(d => d.scenario === DUAL).map(d => d.providerEventId))
+  const expected = [
+    ...new Set(
+      results.deliveries
+        .filter(d => d.scenario === DUAL && d.expect === 'handoff')
+        .map(d => `${apps.apps[d.app].name}:${d.providerEventId}`)
+    ),
+  ].sort()
+  assert.equal(expected.length, 2)
+  const bothToA = await evaluateEdited(lines => ({
+    ...lines,
+    witness: lines.witness.map(line => {
+      const record = witnessRecord(line)
+      if (record.event !== 'lane_runtime_message' || !dualIds.has(record.providerEventId)) return line
+      return witnessLine({ ...record, target: 'lane-slack-a' })
+    }),
+  }))
+  const saw = expected.map(key => `lane-slack-a:${key.slice(key.indexOf(':') + 1)}`).sort()
+  assert.deepEqual(redLines(bothToA.verdict), [
+    `SCENARIO FAIL: ${DUAL}: forward targets: expected ${JSON.stringify(expected)}, saw ${JSON.stringify(saw)}`,
+  ])
+  const m1Id = scenarioId(results, M1)
+  const m1ToB = await evaluateEdited(lines => ({
+    ...lines,
+    witness: lines.witness.map(line => {
+      const record = witnessRecord(line)
+      if (record.event !== 'lane_runtime_message' || record.providerEventId !== m1Id) return line
+      return witnessLine({ ...record, target: 'lane-slack-b' })
+    }),
+  }))
+  assert.deepEqual(redLines(m1ToB.verdict), [
+    `SCENARIO FAIL: ${M1}: forward targets: expected ["lane-slack-a:${m1Id}"], saw ["lane-slack-b:${m1Id}"]`,
+  ])
+})
+
+test('M4 is red with any other post in its channel (CDX-12)', async () => {
+  const other = JSON.stringify({ event: 'chat.postMessage', app: 'A', ok: true, channel: 'C0CTX0004', replyClass: 'other' })
+  const { verdict } = await evaluateEdited(lines => ({ ...lines, fake: [...lines.fake, other] }))
+  assert.deepEqual(redLines(verdict), [
+    `SCENARIO FAIL: ${M4}: expected one context_read_failed:missing_scope reply in C0CTX0004, saw ["context_read_failed:missing_scope","other"]`,
+  ])
+})
+
 test('a forwarded context that differs from the expected one is red: a guest as a member, a dropped bot', async () => {
   const m1Context = fixtureScenario(M1).expectContext
   const cases = [

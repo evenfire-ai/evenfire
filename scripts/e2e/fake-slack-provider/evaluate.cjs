@@ -16,17 +16,22 @@
 //     `Duplicate provider message ignored: accepted:` lines
 //     (expectAcceptDuplicates) and that no other duplicate line (provider:)
 //     names a run id. For a scenario with context-read expectations it also
-//     checks the forwards channel-reader sent mcp-host (expectForwards,
-//     expectContext, from the `[lane-witness]` lines of slack-api-redirect.mjs),
-//     the Slack reads and users.info lookups the fake served (expectSlackCalls),
-//     the failure reply (expectReadFailure), and that no context_read_failed
-//     reply was sent in the channel of a scenario that must forward. Every
+//     checks the forwards channel-reader sent mcp-host (expectForwards: one per
+//     hand-off delivery, each to the CommunicationChannel of the app that
+//     received it, each answered 2xx with `success: true`; expectContext, from
+//     the `[lane-witness]` lines of slack-api-redirect.mjs), the Slack reads
+//     and users.info lookups the fake served (expectSlackCalls), the failure
+//     reply as the only post in the scenario's channel (expectReadFailure), and
+//     that no context_read_failed reply was sent in the channel of a scenario
+//     that must forward. Every
 //     channel-reader users.info lookup (POST) must belong to one scenario's
 //     expected set. Prints one line per check and exits 0 (every scenario
 //     green), 1 (a scenario or a run-wide check is red) or 2 (the harness
 //     itself failed).
 
 const fs = require('node:fs')
+const { APPS } = require('./lane-objects.cjs')
+const APP_CHANNEL = new Map(APPS.map(({ key, channel }) => [key, channel]))
 
 const PROVIDER_EVENT_RE = /Provider Event: (\S+)\s*$/
 const DUPLICATE_RE = /Duplicate provider message ignored: (\S+)\s*$/
@@ -127,6 +132,19 @@ function failureReplies(fakeRecords, channel) {
   )
 }
 
+// The `<CommunicationChannel name>:<provider event id>` of each forward a
+// scenario expects: one per hand-off delivery, deduplicated.
+function expectedForwardKeys(results, scenario) {
+  const keys = new Set()
+  for (const delivery of results.deliveries) {
+    if (delivery.scenario !== scenario.name || delivery.expect !== 'handoff') continue
+    const channel = APP_CHANNEL.get(delivery.app)
+    if (!channel) throw new Error(`delivery for unknown app ${delivery.app}`)
+    keys.add(`${channel}:${delivery.providerEventId}`)
+  }
+  return [...keys].sort()
+}
+
 // The context-read scenarios whose terminal signal is not in the logs yet.
 function pendingScenarios(results, logText, fakeLogText) {
   const { forwards } = parseWitness(logText, runEventIds(results))
@@ -151,6 +169,10 @@ function contextFailures(results, scenario, witness, fakeRecords) {
   for (const forward of forwards) {
     if (!(forward.status >= 200 && forward.status < 300)) {
       failures.push(`mcp-host answered ${forward.status} to the forward of ${forward.target}`)
+    } else if (forward.success !== true) {
+      failures.push(
+        `mcp-host answered ${forward.status} with success ${JSON.stringify(forward.success)} to the forward of ${forward.target}`
+      )
     }
     if (scenario.expectContext && !sameJson(forward.context, scenario.expectContext)) {
       failures.push(
@@ -158,19 +180,31 @@ function contextFailures(results, scenario, witness, fakeRecords) {
       )
     }
   }
-  const failed = failureReplies(fakeRecords, scenario.channel)
+  if (!scenario.expectReadFailure && forwards.length === scenario.expectForwards) {
+    const expected = expectedForwardKeys(results, scenario)
+    const saw = forwards.map(forward => `${forward.target}:${forward.providerEventId}`).sort()
+    if (!sameJson(saw, expected)) {
+      failures.push(`forward targets: expected ${JSON.stringify(expected)}, saw ${JSON.stringify(saw)}`)
+    }
+  }
   if (scenario.expectReadFailure) {
     const named = `${READ_FAILED_PREFIX}${scenario.expectReadFailure}`
-    if (failed.length !== 1 || failed[0].replyClass !== named) {
+    const posts = fakeRecords.filter(
+      record => record.event === 'chat.postMessage' && record.channel === scenario.channel
+    )
+    if (posts.length !== 1 || posts[0].replyClass !== named) {
       failures.push(
-        `expected one ${named} reply in ${scenario.channel}, saw ${JSON.stringify(failed.map(record => record.replyClass))}`
+        `expected one ${named} reply in ${scenario.channel}, saw ${JSON.stringify(posts.map(record => record.replyClass ?? null))}`
       )
     }
-  } else if (failed.length) {
-    // Paired with the forward count above: the read ran and the message went on.
-    failures.push(
-      `expected no context read failure reply in ${scenario.channel}, saw ${JSON.stringify(failed.map(record => record.replyClass))}`
-    )
+  } else {
+    const failed = failureReplies(fakeRecords, scenario.channel)
+    if (failed.length) {
+      // Paired with the forward count above: the read ran and the message went on.
+      failures.push(
+        `expected no context read failure reply in ${scenario.channel}, saw ${JSON.stringify(failed.map(record => record.replyClass))}`
+      )
+    }
   }
   const calls = scenario.expectSlackCalls
   if (calls) {
