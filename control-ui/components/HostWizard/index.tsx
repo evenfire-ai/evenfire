@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { validateDisplayField } from '@clerum/display-field'
 import { SubscriptionCapabilityNotice } from '@components/SubscriptionCapabilityNotice'
 import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilities'
+import { ConnectorIdentity } from '@/components/ConnectorIdentity'
 import { CreateFlowPanel } from '@/components/CreateFlowPanel'
 import { CreateStepFlow } from '@/components/CreateStepFlow'
 import { LlmProviderConfig } from '@/components/LlmProviderConfig'
@@ -14,6 +15,7 @@ import { IconAlertTriangle, IconCheck, IconX } from '@/components/icons'
 import { Button, CheckboxField, Field, TextInput } from '@/components/ui'
 import {
   apiSend,
+  getAdminTeamMembers,
   getAdminTeams,
   getAdminUsers,
   updateAgentTeams,
@@ -28,6 +30,7 @@ import {
   listCodexSubscriptionConnections,
 } from '@/lib/codexSubscription'
 import { isDisabledCapabilityError } from '@/lib/codexSubscriptionFeature'
+import { getInstalledConnectorCatalogId } from '@/lib/connectorPresentation'
 import {
   type GrokSubscriptionConnectionView,
   isAssignableGrokGrant,
@@ -278,6 +281,7 @@ export function HostWizard({
   const slugNoteId = useId()
 
   const [selectedMcp, setSelectedMcp] = useState<string[]>([])
+  const [connectorSearch, setConnectorSearch] = useState('')
 
   // Reuse an existing shared Secret by default. Creating an agent-specific Secret
   // remains available when the operator explicitly chooses New credential.
@@ -311,14 +315,15 @@ export function HostWizard({
   const [grantCatalogError, setGrantCatalogError] = useState('')
   const [grantInventoryLoading, setGrantInventoryLoading] = useState(false)
   const [inventoryRetryNonce, setInventoryRetryNonce] = useState(0)
-  const [stateless, setStateless] = useState(false)
+  const [stateless, setStateless] = useState(true)
   const [users, setUsers] = useState<
     Array<{ id: string; email: string; name: string | null; displayName: string | null }>
   >([])
   const [teams, setTeams] = useState<Array<{ id: string; name: string; memberCount: number }>>([])
+  const [teamMembers, setTeamMembers] = useState<Record<string, string[]>>({})
   const [selectedUserIds, setSelectedUserIds] = useState<string[]>([])
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([])
-  const [accessTab, setAccessTab] = useState<'members' | 'teams'>('members')
+  const [accessTab, setAccessTab] = useState<'members' | 'teams'>('teams')
 
   const availableMcp = useMemo(
     () =>
@@ -326,12 +331,21 @@ export function HostWizard({
         .map(m => {
           const name = m.metadata?.name
           if (!name) return null
-          return { name, meta: mcpConnectorMeta(m.spec) }
+          return {
+            name,
+            meta: mcpConnectorMeta(m.spec),
+            catalogId: getInstalledConnectorCatalogId(m.metadata),
+          }
         })
-        .filter((v): v is { name: string; meta: string } => Boolean(v))
+        .filter(v => v !== null)
         .sort((left, right) => left.name.localeCompare(right.name)),
     [mcpServers]
   )
+
+  const filteredMcp = useMemo(() => {
+    const query = connectorSearch.trim().toLowerCase()
+    return availableMcp.filter(connector => connector.name.toLowerCase().includes(query))
+  }, [availableMcp, connectorSearch])
 
   const secretOptions = useMemo(
     () => [
@@ -583,14 +597,30 @@ export function HostWizard({
     }
     return Array.from(keys)
   }, [llmKeyDraft, llmPolicy])
+  const inheritedTeamsByUser = useMemo(() => {
+    const result: Record<string, string[]> = {}
+    for (const team of teams) {
+      if (!selectedTeamIds.includes(team.id)) continue
+      for (const userId of teamMembers[team.id] ?? []) {
+        ;(result[userId] ??= []).push(team.name)
+      }
+    }
+    return result
+  }, [teams, teamMembers, selectedTeamIds])
+  const effectiveUserIds = useMemo(
+    () => Array.from(new Set([...selectedUserIds, ...Object.keys(inheritedTeamsByUser)])),
+    [selectedUserIds, inheritedTeamsByUser]
+  )
   const memberAccessOptions = useMemo(
     () =>
       users.map(user => ({
         value: user.id,
         label: user.displayName || user.name || user.email,
         description: user.email || 'Member',
+        badges: inheritedTeamsByUser[user.id],
+        disabled: Boolean(inheritedTeamsByUser[user.id]?.length),
       })),
-    [users]
+    [users, inheritedTeamsByUser]
   )
   const teamAccessOptions = useMemo(
     () =>
@@ -639,9 +669,17 @@ export function HostWizard({
     setError('')
     try {
       const [usersData, teamsData] = await Promise.all([getAdminUsers(''), getAdminTeams()])
+      const directoryTeams = Array.isArray(teamsData.items) ? teamsData.items : []
+      const memberships = await Promise.all(
+        directoryTeams.map(async team => {
+          const members = await getAdminTeamMembers(team.id)
+          return [team.id, (members.items ?? []).map(member => member.id)] as const
+        })
+      )
       if (!mountedRef.current) return
       setUsers(Array.isArray(usersData.items) ? usersData.items : [])
-      setTeams(Array.isArray(teamsData.items) ? teamsData.items : [])
+      setTeams(directoryTeams)
+      setTeamMembers(Object.fromEntries(memberships))
     } catch (e) {
       if (!mountedRef.current) return
       const message =
@@ -724,6 +762,7 @@ export function HostWizard({
 
     setHostName('')
     setSelectedMcp([])
+    setConnectorSearch('')
     setSecretMode('existing')
     setExistingSecret('')
     setExistingLlmSecret('')
@@ -736,10 +775,10 @@ export function HostWizard({
     setModelName(resolveDefaultModel('openai', getModelOptions(allowedCatalog, 'openai')))
     setConnectionRef(CODEX_UNASSIGNED_CONNECTION_KEY)
     setCodexModels([])
-    setStateless(false)
+    setStateless(true)
     setSelectedUserIds([])
     setSelectedTeamIds([])
-    setAccessTab('members')
+    setAccessTab('teams')
   }
 
   useEffect(() => {
@@ -1012,20 +1051,6 @@ export function HostWizard({
                   <input
                     type="radio"
                     name="agent-type"
-                    checked={!stateless}
-                    onChange={() => setStateless(false)}
-                  />
-                  <span className="cu-agent-radio__copy">
-                    <span className="cu-agent-radio__title">Stateful (always on)</span>
-                    <span className="cu-agent-radio__description">
-                      The agent keeps running continuously and responds immediately.
-                    </span>
-                  </span>
-                </label>
-                <label className="cu-agent-radio cu-agent-radio--card">
-                  <input
-                    type="radio"
-                    name="agent-type"
                     checked={stateless}
                     onChange={() => setStateless(true)}
                   />
@@ -1033,6 +1058,20 @@ export function HostWizard({
                     <span className="cu-agent-radio__title">Stateless (suspends when idle)</span>
                     <span className="cu-agent-radio__description">
                       The platform suspends the agent when idle and wakes it on demand.
+                    </span>
+                  </span>
+                </label>
+                <label className="cu-agent-radio cu-agent-radio--card">
+                  <input
+                    type="radio"
+                    name="agent-type"
+                    checked={!stateless}
+                    onChange={() => setStateless(false)}
+                  />
+                  <span className="cu-agent-radio__copy">
+                    <span className="cu-agent-radio__title">Stateful (always on)</span>
+                    <span className="cu-agent-radio__description">
+                      The agent keeps running continuously and responds immediately.
                     </span>
                   </span>
                 </label>
@@ -1125,7 +1164,9 @@ export function HostWizard({
               </div>
               {secretMode === 'existing' ? (
                 <div className="cu-agent-access-section">
-                  <strong>LLM Secret</strong>
+                  <strong>
+                    LLM Secret<span className="cu-field__required"> *</span>
+                  </strong>
                   <LlmSecretSelect
                     value={existingSecret}
                     placeholder="Select LLM Secret..."
@@ -1242,20 +1283,6 @@ export function HostWizard({
                   type="button"
                   className="cu-agent-access-tab"
                   role="tab"
-                  aria-selected={accessTab === 'members'}
-                  data-active={accessTab === 'members'}
-                  onClick={() => setAccessTab('members')}
-                >
-                  {selectedUserIds.length > 0 ? <IconCheck width={14} height={14} /> : null}
-                  <span>Members</span>
-                  {selectedUserIds.length > 0 ? (
-                    <span className="cu-agent-access-tab__count">{selectedUserIds.length}</span>
-                  ) : null}
-                </button>
-                <button
-                  type="button"
-                  className="cu-agent-access-tab"
-                  role="tab"
                   aria-selected={accessTab === 'teams'}
                   data-active={accessTab === 'teams'}
                   onClick={() => setAccessTab('teams')}
@@ -1266,6 +1293,20 @@ export function HostWizard({
                     <span className="cu-agent-access-tab__count">{selectedTeamIds.length}</span>
                   ) : null}
                 </button>
+                <button
+                  type="button"
+                  className="cu-agent-access-tab"
+                  role="tab"
+                  aria-selected={accessTab === 'members'}
+                  data-active={accessTab === 'members'}
+                  onClick={() => setAccessTab('members')}
+                >
+                  {effectiveUserIds.length > 0 ? <IconCheck width={14} height={14} /> : null}
+                  <span>Members</span>
+                  {effectiveUserIds.length > 0 ? (
+                    <span className="cu-agent-access-tab__count">{effectiveUserIds.length}</span>
+                  ) : null}
+                </button>
               </div>
               {accessTab === 'members' ? (
                 <div className="cu-workflow-access__picker cu-workflow-access__picker--inline">
@@ -1273,8 +1314,13 @@ export function HostWizard({
                     <SelectionDropdown
                       id="wizard-member-picker"
                       inline
-                      value={selectedUserIds}
-                      onChange={setSelectedUserIds}
+                      value={effectiveUserIds}
+                      onChange={next =>
+                        setSelectedUserIds([
+                          ...selectedUserIds.filter(id => inheritedTeamsByUser[id]),
+                          ...next.filter(id => !inheritedTeamsByUser[id]),
+                        ])
+                      }
                       options={memberAccessOptions}
                       placeholder="Select members"
                       searchPlaceholder="Search members..."
@@ -1327,25 +1373,43 @@ export function HostWizard({
                 connectors later.
               </span>
             </div>
-            <div className="cu-agent-mcp-grid" role="group" aria-label="Available connectors">
-              {availableMcp.map(({ name, meta }) => (
-                <CheckboxField
-                  key={name}
-                  checked={selectedMcp.includes(name)}
-                  className="cu-agent-mcp-option"
-                  label={
-                    <span className="cu-agent-mcp-option__label">
-                      <span className="cu-agent-mcp-option__name">{name}</span>
-                      <span className="cu-agent-mcp-option__meta">{meta}</span>
-                    </span>
-                  }
-                  disabled={busy}
-                  onChange={() => toggleMcp(name)}
-                />
-              ))}
-              {availableMcp.length === 0 ? (
-                <span className="cu-agent-empty-note">No connectors available.</span>
-              ) : null}
+            <div className="cu-agent-mcp-picker">
+              <input
+                type="search"
+                className="cu-selection-dropdown__search"
+                value={connectorSearch}
+                onChange={event => setConnectorSearch(event.target.value)}
+                placeholder="Search connectors..."
+                aria-label="Search connectors"
+                disabled={busy}
+              />
+              <div className="cu-agent-mcp-grid" role="group" aria-label="Available connectors">
+                {filteredMcp.map(({ name, meta, catalogId }) => (
+                  <CheckboxField
+                    key={name}
+                    checked={selectedMcp.includes(name)}
+                    className="cu-agent-mcp-option"
+                    label={
+                      <span className="cu-agent-mcp-option__identity">
+                        <ConnectorIdentity name={catalogId ?? name} iconOnly />
+                        <span className="cu-agent-mcp-option__label">
+                          <span className="cu-agent-mcp-option__name">{name}</span>
+                          <span className="cu-agent-mcp-option__meta">{meta}</span>
+                        </span>
+                      </span>
+                    }
+                    disabled={busy}
+                    onChange={() => toggleMcp(name)}
+                  />
+                ))}
+                {filteredMcp.length === 0 ? (
+                  <span className="cu-agent-empty-note">
+                    {availableMcp.length === 0
+                      ? 'No connectors available.'
+                      : 'No connectors match this search.'}
+                  </span>
+                ) : null}
+              </div>
             </div>
             <div className="cu-agent-connectors-summary" aria-live="polite">
               <div className="cu-agent-connectors-summary__head">

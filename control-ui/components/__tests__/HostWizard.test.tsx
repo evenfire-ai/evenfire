@@ -109,6 +109,7 @@ vi.mock('../../lib/api', () => ({
       { id: 'user-b', email: 'bob@example.com', name: 'Bob', displayName: null },
     ],
   }),
+  getAdminTeamMembers: vi.fn().mockResolvedValue({ items: [] }),
   getAdminTeams: vi.fn().mockResolvedValue({
     items: [{ id: 'team-1', name: 'Engineering', memberCount: 3 }],
   }),
@@ -191,7 +192,9 @@ beforeEach(() => {
 })
 
 async function renderWizard(props?: {
-  mcpServers?: Array<{ metadata?: { name?: string; namespace?: string } }>
+  mcpServers?: Array<{
+    metadata?: { name?: string; namespace?: string; annotations?: Record<string, string> }
+  }>
   existingSecrets?: Array<{ name?: string; keys?: string[] }>
 }) {
   const onCreated = vi.fn().mockResolvedValue(undefined)
@@ -240,7 +243,9 @@ async function walkToAccessStep(opts?: { agentName?: string }) {
   fireEvent.click(screen.getByRole('option', { name: /secret-a/i }))
   fireEvent.click(screen.getByRole('button', { name: 'Next' }))
 
-  // Now at the "Access" step.
+  // Teams is the initial access tab. Most existing tests select members first.
+  expect(screen.getByRole('tab', { name: /Teams/i })).toHaveAttribute('aria-selected', 'true')
+  fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
 }
 
 function openTeamsAccessTab() {
@@ -462,6 +467,42 @@ describe('HostWizard — connector selection and automatic context creation', ()
     expect(screen.getByRole('checkbox', { name: /mcp-a/i })).toBeChecked()
   })
 
+  it('shows installed connector icons and filters without losing selections', async () => {
+    await renderWizard({
+      mcpServers: [
+        {
+          metadata: {
+            name: 'arxiv',
+            annotations: { 'clerum.io/catalog-id': '@evenfire/mcp-arxiv' },
+          },
+        },
+        { metadata: { name: 'other' } },
+      ],
+    })
+    await walkToAccessStep()
+    continueToConnectorsStep()
+    const group = screen.getByRole('group', { name: 'Available connectors' })
+    const arxiv = screen.getByRole('checkbox', { name: /arxiv/i })
+    expect(arxiv.closest('label')?.querySelector('img')).toHaveAttribute(
+      'src',
+      '/connector-icons/arxiv.svg'
+    )
+    fireEvent.click(arxiv)
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search connectors' }), {
+      target: { value: 'other' },
+    })
+    expect(within(group).queryByRole('checkbox', { name: /arxiv/i })).not.toBeInTheDocument()
+    expect(within(group).getByRole('checkbox', { name: /other/i })).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search connectors' }), {
+      target: { value: 'missing' },
+    })
+    expect(screen.getByText('No connectors match this search.')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search connectors' }), {
+      target: { value: '' },
+    })
+    expect(screen.getByRole('checkbox', { name: /arxiv/i })).toBeChecked()
+  })
+
   it('writes selected connectors to the generated context before attaching it to the agent', async () => {
     await renderWizard()
     await walkToAccessStep({ agentName: 'connector-agent' })
@@ -613,6 +654,41 @@ describe("HostWizard — 'Access' empty state", () => {
     fireEvent.click(screen.getByLabelText(/engineering/i))
 
     expect(screen.queryByTestId('wizard-empty-access-warning')).not.toBeInTheDocument()
+  })
+})
+
+describe('HostWizard — inherited team access', () => {
+  it('counts each member once, shows all selected teams, and preserves direct grants', async () => {
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({
+      items: [
+        { id: 'team-1', name: 'Engineering', memberCount: 1 },
+        { id: 'team-2', name: 'Product', memberCount: 1 },
+      ],
+    })
+    vi.mocked(api.getAdminTeamMembers).mockResolvedValue({
+      items: [{ id: 'user-a', email: 'alice@example.com', role: 'member' }],
+    })
+    await renderWizard()
+    await walkToAccessStep()
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs[0]).toHaveTextContent('Teams')
+    expect(tabs[1]).toHaveTextContent('Members')
+    fireEvent.click(screen.getByRole('option', { name: /alice/i }))
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Product' }))
+    expect(screen.getByRole('tab', { name: /Members\s*1/i })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    const alice = screen.getByRole('option', {
+      name: /alice.*Access via Engineering.*Access via Product/i,
+    })
+    expect(alice).toHaveAttribute('aria-selected', 'true')
+    expect(alice).toHaveAttribute('aria-disabled', 'true')
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Product' }))
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    expect(screen.getByRole('option', { name: /alice/i })).toHaveAttribute('aria-selected', 'true')
   })
 })
 
@@ -885,14 +961,19 @@ describe('HostWizard — Agent type (stateless lifecycle)', () => {
     await renderWizard()
 
     expect(screen.getByText('Agent type')).toBeInTheDocument()
+    const agentTypes = screen.getAllByRole('radio')
+    expect(agentTypes[0]).toHaveAccessibleName(/Stateless/i)
+    expect(agentTypes[0]).toBeChecked()
+    expect(agentTypes[1]).toHaveAccessibleName(/Stateful/i)
     expect(screen.getByRole('radio', { name: /Stateful \(always on\)/i })).toBeInTheDocument()
     expect(
       screen.getByRole('radio', { name: /Stateless \(suspends when idle\)/i })
     ).toBeInTheDocument()
   })
 
-  it('omits spec.lifecycle from the created Host when Stateful is kept (absent = disabled)', async () => {
+  it('omits spec.lifecycle from the created Host when Stateful is selected (absent = disabled)', async () => {
     await renderWizard()
+    fireEvent.click(screen.getByRole('radio', { name: /Stateful \(always on\)/i }))
     await walkToAccessStep({ agentName: 'stateful-agent' })
     continueToConnectorsStep()
     submitFromConnectorsStep()
@@ -910,9 +991,8 @@ describe('HostWizard — Agent type (stateless lifecycle)', () => {
     expect('workflowControl' in payload.spec).toBe(false)
   })
 
-  it('sends spec.lifecycle.stateless when Stateless is selected', async () => {
+  it('sends spec.lifecycle.stateless by default', async () => {
     await renderWizard()
-    fireEvent.click(screen.getByRole('radio', { name: /Stateless \(suspends when idle\)/i }))
     await walkToAccessStep({ agentName: 'stateless-agent' })
     continueToConnectorsStep()
     submitFromConnectorsStep()
@@ -1044,6 +1124,7 @@ describe('HostWizard — create-only seam + compensation (R5-C1/R5-B1, V-1, V-7)
     await renderWizard()
     await walkToAccessStepNewSecret({ agentName: 'grantfail' })
     // Select a user so updateAgentUsers is invoked.
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
     fireEvent.click(screen.getByLabelText(/alice/i))
     continueToConnectorsStep()
     submitFromConnectorsStep()

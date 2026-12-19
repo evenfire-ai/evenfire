@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { SelectionDropdown } from '../SelectionDropdown'
 
 describe('SelectionDropdown accessible option names', () => {
@@ -78,4 +78,24 @@ describe('SelectionDropdown accessible option names', () => {
       screen.getByRole('option', { name: 'user-from-shared-url', exact: true })
     ).toBeInTheDocument()
   })
+})
+
+it('shows up to three inherited teams and exposes the full list on overflow focus', () => {
+  render(
+    <SelectionDropdown
+      inline
+      value={['alice']}
+      onChange={() => {}}
+      placeholder="Select members"
+      options={[
+        { value: 'alice', label: 'Alice', badges: ['Product', 'Design', 'Growth', 'Support'] },
+      ]}
+    />
+  )
+  expect(screen.getByText('Product')).toBeInTheDocument()
+  expect(screen.getByText('Design')).toBeInTheDocument()
+  expect(screen.getByText('Growth')).toBeInTheDocument()
+  expect(screen.queryByText('Support')).not.toBeInTheDocument()
+  fireEvent.focus(screen.getByText('...'))
+  expect(screen.getByRole('tooltip')).toHaveTextContent('Product, Design, Growth, Support')
 })
