@@ -1070,12 +1070,8 @@ test('replyClass names the context-read failure replies channel-reader sends', (
   const source = fs.readFileSync(path.resolve(here, '../../channel-reader/src/slackContextRead.ts'), 'utf8')
   const template = 'return `I could not read this conversation (${reason}). Mention me again.`'
   assert.ok(source.includes(template), 'slackContextFailureReplyText keeps its text')
-  assert.ok(
-    source.includes('return `This thread has more than ${replies} replies, more than I can read.'),
-    'the thread_too_long reply keeps its text'
-  )
-  assert.ok(source.includes('export const SLACK_CONTEXT_REPLIES_PAGE_LIMIT = 1000\n'))
-  assert.ok(source.includes('export const SLACK_CONTEXT_THREAD_MAX_PAGES = 10\n'))
+  const tooLong = 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
+  assert.ok(source.includes(`return '${tooLong}'`), 'the thread_too_long reply keeps its text')
   const list = /export const SLACK_CONTEXT_READ_FAILURE_REASONS = \[([^\]]*)\] as const/.exec(source)
   assert.ok(list, 'the failure reasons list is in the source')
   const reasons = [...list[1].matchAll(/'([a-z_]+)'/g)].map(match => match[1])
@@ -1085,8 +1081,8 @@ test('replyClass names the context-read failure replies channel-reader sends', (
     const text = `I could not read this conversation (${reason}). Mention me again.`
     assert.equal(server.replyClass(text), `context_read_failed:${reason}`)
   }
-  const tooLong = `This thread has more than ${(1000 * 10).toLocaleString('en-US')} replies, more than I can read. Mention me in a new thread or in the channel.`
   assert.equal(server.replyClass(tooLong), 'context_read_failed:thread_too_long')
+  assert.equal(server.replyClass(tooLong + ' More'), 'other')
   assert.equal(server.replyClass('Working on it...'), 'other')
   assert.equal(server.replyClass('I could not read this conversation (missing_scope). Mention me again. More'), 'other')
   assert.equal(server.replyClass(undefined), 'none')

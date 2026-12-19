@@ -200,10 +200,7 @@ export function slackContextReadFailureReason(err: unknown): SlackContextReadFai
  */
 export function slackContextFailureReplyText(reason: SlackContextReadFailureReason): string {
   if (reason === 'thread_too_long') {
-    const replies = (
-      SLACK_CONTEXT_REPLIES_PAGE_LIMIT * SLACK_CONTEXT_THREAD_MAX_PAGES
-    ).toLocaleString('en-US')
-    return `This thread has more than ${replies} replies, more than I can read. Mention me in a new thread or in the channel.`
+    return 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
   }
   return `I could not read this conversation (${reason}). Mention me again.`
 }

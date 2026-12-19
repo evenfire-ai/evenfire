@@ -663,9 +663,9 @@ model along with the message, as context only.
   1:1 DM is never read: only the message itself reaches the agent. A read covers
   at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
   `channel-reader` (default and maximum 1000; a value that is not a whole
-  number from 1 to 1000 stops the service at startup). The mention itself is not counted. A thread read covers
-  at most 10,000 replies (10 pages of 1000); a longer thread is not read (see
-  `thread_too_long` below). Of the messages kept,
+  number from 1 to 1000 stops the service at startup). The mention itself is not counted. A thread read stops
+  after 10 pages of replies (up to 1000 each; Slack can return fewer); a thread
+  that has more is not read (see `thread_too_long` below). Of the messages kept,
   the newest are passed up to 256,000 characters in all; the older ones are
   replaced by a line that counts them. The read uses the `*:history` scopes the
   manifest already requests. To tell full members of the workspace from guests,
@@ -768,7 +768,7 @@ model along with the message, as context only.
   | `slack_unavailable` | Slack returned another error, timed out or returned a page that cannot be read, or `channel-reader` lost its Slack connection during the read. |
   | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, the workflow approval gateway not yet restarted with the sender check route, or the channel's bot token belongs to another workspace). |
   | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
-  | `thread_too_long` | The thread has more than 10,000 replies. The app replies "This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel." instead of the line above. |
+  | `thread_too_long` | The thread is longer than the read covers. The app replies "This thread is too long for me to read. Mention me in a new thread or in the channel." instead of the line above. |
 
   Files attached to the message that were already uploaded before the read
   failed are not used; they expire on their own.

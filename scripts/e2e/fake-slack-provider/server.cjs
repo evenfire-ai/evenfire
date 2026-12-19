@@ -325,13 +325,13 @@ const CONTEXT_READ_METHODS = new Set(['conversations.history', 'conversations.re
 // (`slackContextFailureReplyText`, channel-reader/src/slackContextRead.ts).
 // The chat log names the class only, never the text.
 const READ_FAILURE_REPLY_RE = /^I could not read this conversation \(([a-z_]+)\)\. Mention me again\.$/
-const THREAD_TOO_LONG_REPLY_PREFIX = 'This thread has more than 10,000 replies'
+const THREAD_TOO_LONG_REPLY = 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
 
 function replyClass(text) {
   if (typeof text !== 'string') return 'none'
   const failure = READ_FAILURE_REPLY_RE.exec(text)
   if (failure) return `context_read_failed:${failure[1]}`
-  if (text.startsWith(THREAD_TOO_LONG_REPLY_PREFIX)) return 'context_read_failed:thread_too_long'
+  if (text === THREAD_TOO_LONG_REPLY) return 'context_read_failed:thread_too_long'
   return 'other'
 }
 

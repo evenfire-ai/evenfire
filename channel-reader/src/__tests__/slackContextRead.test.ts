@@ -857,8 +857,11 @@ describe('slackContextRead', () => {
 
   it('thread_too_long has its own reply text; the other reasons keep theirs (Z-M5)', () => {
     expect(slackContextFailureReplyText('thread_too_long')).toBe(
-      'This thread has more than 10,000 replies, more than I can read. Mention me in a new thread or in the channel.'
+      'This thread is too long for me to read. Mention me in a new thread or in the channel.'
     )
+    // The page cap is not a reply count (pages can hold fewer than the limit),
+    // so the reply names no number (R2-L5).
+    expect(slackContextFailureReplyText('thread_too_long')).not.toMatch(/[0-9]/)
     expect(slackContextFailureReplyText('rate_limited')).toBe(
       'I could not read this conversation (rate_limited). Mention me again.'
     )
