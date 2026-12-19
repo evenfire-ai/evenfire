@@ -2,8 +2,8 @@ import { IconHardDrive } from '@components/icons'
 import { CONTROL_ROUTES } from '@constants/routes'
 import {
   IconAdministrativeTrace,
-  IconBroadcast,
   IconCable,
+  IconChat,
   IconFolder,
   IconInfrastructureTrace,
   IconKey,
@@ -79,7 +79,7 @@ export const SIDEBAR_TABS: Record<SidebarTab, SidebarItem> = {
   'communication-channels': {
     label: 'External Channels',
     href: CONTROL_ROUTES.externalChannels.root,
-    icon: <IconBroadcast />,
+    icon: <IconChat />,
   },
   'llm-models': {
     label: 'LLM Models',
@@ -136,12 +136,12 @@ export const SIDEBAR_TABS: Record<SidebarTab, SidebarItem> = {
 export const SIDEBAR_TAB_ORDER: SidebarTab[] = [
   'profile-admin',
   'hosts',
+  'communication-channels',
+  'directories',
   'registry-catalog',
   'mcp-servers',
   'workflow-recipes',
   'guardrails',
-  'directories',
-  'communication-channels',
   'llm-models',
   'llm-secrets',
   'cost',
