@@ -836,14 +836,14 @@ function reference(
   // X-M12: one lookup for the senders control-api left unclassified, none
   // when there is none; each id is asked unless an earlier answer on the
   // same read client was kept (the adapter's cache). C-UI1: the ids are given
-  // newest first (by each sender's newest message, a root-only sender last),
-  // and at most LOOKUP_CAP uncached ones are asked, in that order.
-  const newestFirst = new Set<string>()
+  // with the root's sender first, then newest first (by each sender's newest
+  // message), and at most LOOKUP_CAP uncached ones are asked, in that order.
+  const rootFirst = new Set<string>()
+  if (root) rootFirst.add(root.user as string)
   for (let index = others.length - 1; index >= 0; index -= 1) {
-    newestFirst.add(others[index]!.user as string)
+    rootFirst.add(others[index]!.user as string)
   }
-  if (root) newestFirst.add(root.user as string)
-  const unresolved = [...newestFirst].filter(id => !members.has(id) && !allowlisted.has(id))
+  const unresolved = [...rootFirst].filter(id => !members.has(id) && !allowlisted.has(id))
   const workspaceMembers = new Set<string>()
   if (unresolved.length === 0) {
     if (read.lookupStart || read.lookups.length > 0) {

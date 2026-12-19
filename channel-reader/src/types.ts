@@ -553,7 +553,10 @@ export interface ChannelAdapter {
    * unclassified. Cached answers are given for every id; at most
    * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ other ids, the first in the order
    * given, are asked, and an id past that cap has no key (C-UI1). An answer is
-   * `null` when Slack does not show the user. Rejects when a lookup fails.
+   * `null` when Slack does not show the user. An id whose call Slack did not
+   * answer (a rate limit, a timeout or network error, an HTTP 5xx), or that was
+   * not asked after a failed call, has no key either. Rejects when a lookup
+   * fails in any other way.
    */
   readUserAccounts?(
     userIds: readonly string[]

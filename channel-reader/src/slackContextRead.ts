@@ -12,11 +12,12 @@
  * allowlisted external bot on a post that carries `bot_id`) enters the body.
  * Every other message is counted in `omittedOutside` and its text dropped
  * here, so it never reaches the Host. An unlinked full member is included only
- * when `users.info` was asked about it on this read or its answer is cached:
- * one read asks about at most the 50 newest uncached unclassified senders
- * (C-UI1), so on a cold read of a busy conversation an older full member is
- * counted in `omittedOutside` until a later read, with the newer answers
- * cached, asks about it.
+ * when `users.info` answered about it on this read or its answer is cached:
+ * one read asks about at most 50 uncached unclassified senders, the thread
+ * root's sender first and then the newest (C-UI1), and stops asking at a call
+ * Slack did not answer, so on a cold read of a busy conversation an older full
+ * member is counted in `omittedOutside` until a later read, with the earlier
+ * answers cached, asks about it.
  */
 import { slackErrorCode } from './channels/slackDelivery'
 import type { ProviderTargetIdentity } from './types'
@@ -36,7 +37,11 @@ export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
  */
 export const SLACK_CONTEXT_MAX_SENDER_IDS = MAX_SLACK_CONTEXT_MAX_MESSAGES + 1
 
-/** Page size of a channel read (`conversations.history`): N = 1000 takes two calls. */
+/**
+ * Largest page of a channel read (`conversations.history`). Each page asks for
+ * at most the messages the read still needs (N + 1 minus those held), so
+ * N = 10 asks for 11 in one call and N = 1000 takes two calls, of 999 and 2.
+ */
 export const SLACK_CONTEXT_HISTORY_PAGE_LIMIT = 999
 
 /** Page size of a thread read (`conversations.replies`). */
@@ -62,6 +67,13 @@ export const SLACK_CONTEXT_READ_FAILURE_REASONS = [
 ] as const
 export type SlackContextReadFailureReason = (typeof SLACK_CONTEXT_READ_FAILURE_REASONS)[number]
 
+/**
+ * The notice kinds a context message may carry. mcp-host keeps closed copies
+ * of this list and of SlackContextAuthor (`NOTICE_KINDS` and `AUTHORS` in
+ * mcp-host/src/server/channelContextValidation.ts) and refuses the whole
+ * message when a context entry names a value it does not know. A release that
+ * adds a notice kind or an author deploys mcp-host first.
+ */
 export const SLACK_NOTICE_KINDS = [
   'approval_requested',
   'workflow_event',
@@ -75,9 +87,18 @@ export type SlackNoticeKind = (typeof SLACK_NOTICE_KINDS)[number]
 export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
 
 /**
+ * Slackbot's user id. Slack answers `users.info` for it with the workspace's
+ * team and `is_bot: false`, so a lookup would make it a `workspace_member`; a
+ * context read never looks it up, and its messages are excluded and counted.
+ */
+export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
+
+/**
  * `member` is a sender linked to an active Evenfire user; `workspace_member` a
  * full member of the receiving Slack workspace who is not linked;
  * `external_bot` an allowlisted bot user id on a post that carries a `bot_id`.
+ * mcp-host refuses an author it does not know (`AUTHORS`); see
+ * SLACK_NOTICE_KINDS for the deploy order a new author needs.
  */
 export type SlackContextAuthor =
   | 'member'
@@ -356,8 +377,12 @@ export interface SlackContextUserAccount {
 
 /**
  * A full member of `workspaceId`: that team, not a guest, not a bot, not
- * deleted. `null` (Slack does not show the user) is not one. The same rule
- * control-api applies when it links a Slack account by email.
+ * deleted. `null` (Slack does not show the user) is not one. control-api
+ * decides who it may link by email with its own reading of `users.info`
+ * (`lookupSlackSenderEmail`); on every row of
+ * tests/contracts/slack-user-account-kinds.json both give the same verdict,
+ * which slackUserAccountKinds.contract.test.ts and control-api's
+ * slackUserAccountKinds.contract.realPostgres.integration.test.ts check.
  */
 export function isFullWorkspaceMember(
   account: SlackContextUserAccount | null,
@@ -375,12 +400,14 @@ export function isFullWorkspaceMember(
 /**
  * The distinct senders of the window and its root that the classification
  * answer left unclassified: in none of `members`, `thisBot`, `evenfireBots`,
- * `readableExternalBots`. These, and only these, are looked up with
- * `users.info`. Order: newest first, by the newest message each sender has in
- * the window; a sender whose only message is the thread root comes last. The
- * lookup asks at most SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders
- * in this order (C-UI1), so the senders it leaves out are the oldest, whose
- * messages the character stop drops first.
+ * `readableExternalBots`, and not Slackbot (SLACK_SLACKBOT_USER_ID). These,
+ * and only these, are looked up with `users.info`. Order: the thread root's
+ * sender first, then the window's senders newest first, by the newest message
+ * each has in the window; each id once. The lookup asks at most
+ * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders in this order
+ * (C-UI1) and stops at a failure, so the senders it leaves out are the oldest
+ * repliers, whose messages the character stop drops first, never the root's
+ * sender, whose message a thread read keeps outside N.
  */
 export function slackContextUnresolvedSenders(
   window: SlackContextWindow,
@@ -392,14 +419,14 @@ export function slackContextUnresolvedSenders(
     ...answer.readableExternalBots,
     ...(answer.thisBot === null ? [] : [answer.thisBot]),
   ])
-  const newestFirst = new Set<string>()
+  const ordered = new Set<string>()
+  const rootSender = window.root ? senderOf(window.root) : null
+  if (rootSender) ordered.add(rootSender)
   for (let index = window.messages.length - 1; index >= 0; index -= 1) {
     const sender = senderOf(window.messages[index]!)
-    if (sender) newestFirst.add(sender)
+    if (sender) ordered.add(sender)
   }
-  const rootSender = window.root ? senderOf(window.root) : null
-  if (rootSender) newestFirst.add(rootSender)
-  return [...newestFirst].filter(id => !classified.has(id))
+  return [...ordered].filter(id => !classified.has(id) && id !== SLACK_SLACKBOT_USER_ID)
 }
 
 type IncludedAuthor = Exclude<SlackContextAuthor, 'evenfire_notice'>
@@ -558,9 +585,11 @@ export interface SlackContextReadSources {
   contextSenders?: (request: SlackContextSendersRequest) => Promise<SlackContextSendersResult>
   /**
    * `users.info` for the senders the classification left unclassified, given
-   * newest first: a key per id answered, `null` when Slack does not show the
-   * user. An id with no key (past the adapter's per-read cap, C-UI1) is
-   * excluded. Rejects when a lookup fails.
+   * in slackContextUnresolvedSenders order (the thread root's sender first,
+   * then newest first): a key per id answered, `null` when Slack does not show the
+   * user. An id with no key (past the adapter's per-read cap, C-UI1, a call
+   * Slack did not answer, or not asked after such a call) is not checked on
+   * this read and is excluded. Rejects when a lookup fails in any other way.
    */
   userAccounts?: (
     userIds: readonly string[]
@@ -601,7 +630,9 @@ async function readWindow(
  * classification call (none when the read has no candidate) and one user
  * lookup for the senders it left unclassified (none when it left none), the
  * classification, the character stop and the body. It stores nothing. A
- * failure of any step fails the whole read: no partial body.
+ * failure of any step fails the whole read: no partial body. A sender whose
+ * `users.info` call Slack did not answer is not a failure of the lookup: the
+ * adapter gives it no key, so it is excluded and counted in omittedOutside.
  */
 export async function readSlackContext(
   input: SlackContextReadInput,
@@ -643,7 +674,8 @@ export async function readSlackContext(
         // A rejection propagates to the catch below, which names its reason.
         const accounts = await sources.userAccounts(unresolved)
         // A key missing from the answer reads as null: the sender is excluded.
-        // That is also a sender past the lookup's per-read cap (C-UI1): it is
+        // That is a sender past the lookup's per-read cap (C-UI1), one whose
+        // call Slack did not answer, or one not asked after such a call: it is
         // counted in omittedOutside on this read.
         workspaceMembers = new Set(
           unresolved.filter(id =>

@@ -11,6 +11,7 @@ import {
   type SlackContextRawMessage,
   SlackContextReadError,
   type SlackContextUserAccount,
+  slackContextReadFailureReason,
 } from '../slackContextRead'
 import {
   AdapterCredentials,
@@ -60,8 +61,9 @@ export const SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY = 8
  * `users.info` (Tier 4, "100+ per minute") per method, workspace and app, so
  * the budget is shared with control-api's own `users.info` callers; at 50 one
  * read, or two at once, stays inside it. Cached answers do not count. A sender
- * past the cap gets no answer on this read and is excluded; a later read,
- * once earlier answers are cached, can include it.
+ * past the cap is not checked on this read and is excluded, as is a sender
+ * whose call got no answer or that was not asked after a call ended without
+ * an answer; a later read, once earlier answers are cached, can include it.
  */
 export const SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ = 50
 /**
@@ -72,6 +74,37 @@ export const SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ = 50
 export const SLACK_CONTEXT_USER_ACCOUNT_TTL_MS = 10 * 60_000
 /** `users.info` errors that are Slack's answer about the user, not a failed call. */
 const SLACK_USER_NOT_SHOWN_ERRORS = new Set(['user_not_found', 'user_not_visible'])
+
+/**
+ * Whether a failed `users.info` call of a context read got no answer from
+ * Slack (owner decision D-R2-1): a rate limit (`slack_webapi_rate_limited_error`,
+ * `ratelimited`, `rate_limited`, the codes a page read also reports as
+ * `rate_limited`), a request timeout or network error
+ * (`slack_webapi_request_error`), or an HTTP 5xx (`slack_webapi_http_error`
+ * with a `statusCode` from 500 to 599). Such a sender is not checked on this
+ * read. Every other failure (a missing scope, an auth error, a 429 without a
+ * valid `Retry-After`, any other status or Slack error code, a
+ * SlackContextReadError) fails the read.
+ */
+function isUsersInfoUnanswered(error: unknown): boolean {
+  if (error instanceof SlackContextReadError) return false
+  if (slackContextReadFailureReason(error) === 'rate_limited') return true
+  const code = slackErrorCode(error)
+  if (code === 'slack_webapi_request_error') return true
+  if (code !== 'slack_webapi_http_error') return false
+  const statusCode = (error as { statusCode?: unknown }).statusCode
+  return (
+    typeof statusCode === 'number' &&
+    Number.isInteger(statusCode) &&
+    statusCode >= 500 &&
+    statusCode <= 599
+  )
+}
+
+/** One `users.info` call of a context read: Slack's answer, or the error of a call it did not answer. */
+type ContextUserLookup =
+  | { answered: true; account: SlackContextUserAccount | null }
+  | { answered: false; error: unknown }
 
 const SLACK_STATUS_TIMEOUT_MS = 5_000
 /**
@@ -299,11 +332,29 @@ function slackContextPageMessages(response: { messages?: unknown }): SlackContex
 }
 
 /**
- * The account flags of a `users.info` `user` object. An answer without a user
- * object refuses the read, as a page without `messages` does.
+ * One account flag of a `users.info` `user` object: `false` when Slack left
+ * it out, its value when it is a boolean. Any other value (`null`, a string, a
+ * number, an object) refuses the read, so a malformed answer never reads as
+ * "not a guest" or "not a bot".
+ */
+function slackContextUserFlag(record: Record<string, unknown>, key: string): boolean {
+  const value = record[key]
+  if (value === undefined) return false
+  if (typeof value === 'boolean') return value
+  throw new SlackContextReadError(
+    'slack_unavailable',
+    `users.info answer has a non-boolean ${key}`,
+    'users_info_shape_invalid'
+  )
+}
+
+/**
+ * The account flags of a `users.info` `user` object. An answer whose `user` is
+ * not a non-array object, or that has a present flag that is not a boolean,
+ * refuses the read, as a page without `messages` does; nothing of it is kept.
  */
 function slackContextUserAccount(user: unknown): SlackContextUserAccount {
-  if (!user || typeof user !== 'object') {
+  if (!user || typeof user !== 'object' || Array.isArray(user)) {
     throw new SlackContextReadError(
       'slack_unavailable',
       'users.info answer has no user object',
@@ -311,11 +362,15 @@ function slackContextUserAccount(user: unknown): SlackContextUserAccount {
     )
   }
   const record = user as Record<string, unknown>
+  const isBot = slackContextUserFlag(record, 'is_bot')
+  const isRestricted = slackContextUserFlag(record, 'is_restricted')
+  const isUltraRestricted = slackContextUserFlag(record, 'is_ultra_restricted')
+  const isDeleted = slackContextUserFlag(record, 'deleted')
   return {
     teamId: typeof record.team_id === 'string' && record.team_id ? record.team_id : null,
-    isBot: record.is_bot === true,
-    isGuest: record.is_restricted === true || record.is_ultra_restricted === true,
-    isDeleted: record.deleted === true,
+    isBot,
+    isGuest: isRestricted || isUltraRestricted,
+    isDeleted,
   }
 }
 
@@ -481,8 +536,10 @@ export class SlackAdapter implements ChannelAdapter {
   /**
    * Read `conversations.history` of `channelId`, newest first, following
    * `response_metadata.next_cursor`, until it holds `maxMessages + 1` messages
-   * or Slack returns no cursor. Paging never stops on a short page, on text
-   * length or on who sent a message. A failed page fails the whole read.
+   * or Slack returns no cursor. Each page asks for the messages still needed,
+   * at most SLACK_CONTEXT_HISTORY_PAGE_LIMIT. Paging never stops on a short
+   * page, on text length or on who sent a message. A failed page fails the
+   * whole read.
    */
   async readHistory(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]> {
     const held: SlackContextRawMessage[] = []
@@ -491,7 +548,7 @@ export class SlackAdapter implements ChannelAdapter {
       const client = this.currentReadClient()
       const response = await client.conversations.history({
         channel: channelId,
-        limit: SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
+        limit: Math.min(SLACK_CONTEXT_HISTORY_PAGE_LIMIT, maxMessages + 1 - held.length),
         ...(cursor ? { cursor } : {}),
       })
       this.assertReadClientCurrent(client)
@@ -541,10 +598,16 @@ export class SlackAdapter implements ChannelAdapter {
    * first SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ, in the order given, are
    * asked (C-UI1), and an id past the cap gets no key in the answer. An asked
    * id gets the account flags, or `null` when Slack answers `user_not_found` /
-   * `user_not_visible`. Any other failure stops new calls, waits for the calls
-   * in flight and rejects with the first failure. Answers (`null` included)
-   * are kept for this connection for SLACK_CONTEXT_USER_ACCOUNT_TTL_MS; a
-   * failed call is never kept.
+   * `user_not_visible`. A call Slack did not answer (isUsersInfoUnanswered,
+   * D-R2-1) gives its id no key, as the cap does. Any failure, answered or not,
+   * stops new calls (the ids not asked get no key) and waits for the calls in
+   * flight. After all of them end: when a call failed in any other way, the
+   * read rejects with the first such failure to settle, whatever unanswered
+   * calls settled before it; otherwise it resolves. A read with at least one
+   * unanswered call logs one warn line, `slack_context_user_lookup_unanswered`,
+   * with counts and error codes only. Answers (`null` included) are kept for
+   * this connection for SLACK_CONTEXT_USER_ACCOUNT_TTL_MS; a failed or
+   * unanswered call is never kept.
    */
   async readUserAccounts(
     userIds: readonly string[]
@@ -558,50 +621,74 @@ export class SlackAdapter implements ChannelAdapter {
       else uncached.push(userId)
     }
     const misses = uncached.slice(0, SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ)
-    const state: { next: number; failed: boolean; failure: unknown } = {
-      next: 0,
-      failed: false,
-      failure: null,
-    }
+    // Failures in the order they settle: the read rejects with the first
+    // read-failing one, also when an unanswered one settled before it.
+    const state: {
+      next: number
+      stopped: boolean
+      unanswered: unknown[]
+      readFailing: unknown[]
+    } = { next: 0, stopped: false, unanswered: [], readFailing: [] }
     const worker = async (): Promise<void> => {
-      while (!state.failed && state.next < misses.length) {
+      while (!state.stopped && state.next < misses.length) {
         const userId = misses[state.next]!
         state.next += 1
         try {
-          accounts.set(userId, await this.lookUpContextUser(userId))
-        } catch (error) {
-          // The read reports the first failure; a later failure of a call
-          // that was already in flight is dropped, the read fails either way.
-          if (!state.failed) {
-            state.failed = true
-            state.failure = error
+          const lookup = await this.lookUpContextUser(userId)
+          if (lookup.answered) {
+            accounts.set(userId, lookup.account)
+          } else {
+            state.stopped = true
+            state.unanswered.push(lookup.error)
           }
+        } catch (error) {
+          state.stopped = true
+          state.readFailing.push(error)
         }
       }
     }
     const workers = Math.min(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY, misses.length)
     await Promise.all(Array.from({ length: workers }, () => worker()))
-    if (state.failed) throw state.failure
+    if (state.unanswered.length > 0) {
+      logCaughtError('warn', 'slack_context_user_lookup_unanswered', state.unanswered[0], {
+        asked: state.next,
+        unanswered: state.unanswered.length,
+        notAsked: uncached.length - state.next,
+        errorCodes: [...new Set(state.unanswered.map(slackErrorCode))].sort().join(','),
+      })
+    }
+    if (state.readFailing.length > 0) throw state.readFailing[0]
     return accounts
   }
 
-  /** One `users.info` call of a context read; the answer is kept only if the connection is unchanged. */
-  private async lookUpContextUser(userId: string): Promise<SlackContextUserAccount | null> {
+  /**
+   * One `users.info` call of a context read. An answer (`null` when Slack does
+   * not show the user) is kept only if the connection is unchanged; a call
+   * Slack did not answer is returned as unanswered, also only if the
+   * connection is unchanged. A replaced connection throws
+   * `slack_connection_replaced`; every other failure is thrown as it came.
+   */
+  private async lookUpContextUser(userId: string): Promise<ContextUserLookup> {
     const client = this.currentReadClient()
     let user: unknown
     try {
       user = (await client.users.info({ user: userId })).user
     } catch (error) {
-      if (!SLACK_USER_NOT_SHOWN_ERRORS.has(slackErrorCode(error))) throw error
-      // Slack's verdict on the user, not a failed call: the sender is excluded.
+      if (SLACK_USER_NOT_SHOWN_ERRORS.has(slackErrorCode(error))) {
+        // Slack's verdict on the user, not a failed call: the sender is excluded.
+        this.assertReadClientCurrent(client)
+        this.cacheContextUserAccount(userId, null)
+        return { answered: true, account: null }
+      }
+      if (!isUsersInfoUnanswered(error)) throw error
+      // No answer on this read: not kept, and never reported for a dropped connection.
       this.assertReadClientCurrent(client)
-      this.cacheContextUserAccount(userId, null)
-      return null
+      return { answered: false, error }
     }
     this.assertReadClientCurrent(client)
     const account = slackContextUserAccount(user)
     this.cacheContextUserAccount(userId, account)
-    return account
+    return { answered: true, account }
   }
 
   private async resolveChannelId(channelId: string): Promise<string | null> {

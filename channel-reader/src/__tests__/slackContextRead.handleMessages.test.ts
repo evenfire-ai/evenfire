@@ -631,28 +631,20 @@ describe('Slack context read in handleMessages (X4)', () => {
     expect(over.sendReply).not.toHaveBeenCalled()
   })
 
-  it('user lookup (X-M12): a failed users.info is replied to and not forwarded; a full member is forwarded', async () => {
+  it('user lookup: a users.info without an answer is forwarded with the sender counted; missing_scope is replied to', async () => {
     const UNLINKED_FULL_ID = 'U0FULLMEM01'
     const thread = [
       { ts: ts(5000), user: MEMBER_IDS[0] },
       { ts: ts(1), user: UNLINKED_FULL_ID, text: 'the deploy finished' },
     ]
-    // T-M12-3: one case per reason.
-    const failures = [
+    // S5 (D-R2-1): a call Slack did not answer leaves the sender unchecked on
+    // this read; it is counted and the message is forwarded.
+    const unanswered = [
       {
         name: 'rate limited',
         error: Object.assign(new Error('rate limited'), {
           code: 'slack_webapi_rate_limited_error',
         }),
-        reason: 'rate_limited',
-      },
-      {
-        name: 'missing scope',
-        error: Object.assign(new Error('An API error occurred: missing_scope'), {
-          code: 'slack_webapi_platform_error',
-          data: { ok: false, error: 'missing_scope' },
-        }),
-        reason: 'missing_scope',
       },
       {
         name: 'timeout',
@@ -660,25 +652,41 @@ describe('Slack context read in handleMessages (X4)', () => {
           code: 'slack_webapi_request_error',
           original: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }),
         }),
-        reason: 'slack_unavailable',
       },
     ] as const
-    for (const [index, { name, error, reason }] of failures.entries()) {
+    for (const [index, { name, error }] of unanswered.entries()) {
       slackState.instances.length = 0
-      const { reader, rpc, readClient, sendReply, processed } = await slackReader()
+      const { reader, rpc, readClient, sendReply, sent } = await slackReader()
       readClient.conversations.history.mockResolvedValueOnce({ ok: true, messages: thread })
       readClient.users.info.mockRejectedValue(error)
-      const eventId = `lookup-${index}`
 
-      await reader.handleSlackHandoff(slackHandoff({ providerEventId: eventId }))
+      await reader.handleSlackHandoff(slackHandoff({ providerEventId: `lookup-${index}` }))
 
-      expect(rpc.sendMessage, name).not.toHaveBeenCalled()
-      // Witnesses: the lookup ran and the failure was replied to.
+      // Witness: the lookup ran.
       expect(readClient.users.info, name).toHaveBeenCalledWith({ user: UNLINKED_FULL_ID })
-      expect(sendReply, name).toHaveBeenCalledTimes(1)
-      expect(sendReply.mock.calls[0]![1], name).toBe(slackContextFailureReplyText(reason))
-      expect(processed().has(providerEventKey(eventId)), name).toBe(true)
+      expect(rpc.sendMessage, name).toHaveBeenCalledTimes(1)
+      expect(sent()[0]!.channelContext, name).toMatchObject({ messages: [], omittedOutside: 1 })
+      expect(JSON.stringify(sent()[0]!.channelContext), name).not.toContain('the deploy finished')
+      expect(sendReply, name).not.toHaveBeenCalled()
     }
+
+    // T-M12-3: a failure with an answer (missing_scope) is replied to and not forwarded.
+    slackState.instances.length = 0
+    const scope = await slackReader()
+    scope.readClient.conversations.history.mockResolvedValueOnce({ ok: true, messages: thread })
+    scope.readClient.users.info.mockRejectedValue(
+      Object.assign(new Error('An API error occurred: missing_scope'), {
+        code: 'slack_webapi_platform_error',
+        data: { ok: false, error: 'missing_scope' },
+      })
+    )
+    await scope.reader.handleSlackHandoff(slackHandoff({ providerEventId: 'lookup-scope' }))
+    expect(scope.rpc.sendMessage).not.toHaveBeenCalled()
+    // Witnesses: the lookup ran and the failure was replied to.
+    expect(scope.readClient.users.info).toHaveBeenCalledWith({ user: UNLINKED_FULL_ID })
+    expect(scope.sendReply).toHaveBeenCalledTimes(1)
+    expect(scope.sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('missing_scope'))
+    expect(scope.processed().has(providerEventKey('lookup-scope'))).toBe(true)
 
     slackState.instances.length = 0
     const good = await slackReader()
