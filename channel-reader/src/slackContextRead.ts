@@ -364,8 +364,12 @@ export interface SlackContextUserAccount {
 
 /**
  * A full member of `workspaceId`: that team, not a guest, not a bot, not
- * deleted. `null` (Slack does not show the user) is not one. The same rule
- * control-api applies when it links a Slack account by email.
+ * deleted. `null` (Slack does not show the user) is not one. control-api
+ * decides who it may link by email with its own reading of `users.info`
+ * (`lookupSlackSenderEmail`); on every row of
+ * tests/contracts/slack-user-account-kinds.json both give the same verdict,
+ * which slackUserAccountKinds.contract.test.ts and control-api's
+ * slackUserAccountKinds.contract.realPostgres.integration.test.ts check.
  */
 export function isFullWorkspaceMember(
   account: SlackContextUserAccount | null,

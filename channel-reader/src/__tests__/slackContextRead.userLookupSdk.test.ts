@@ -6,13 +6,18 @@
  * shortened here, no retries, rate-limited calls rejected), runs
  * `readUserAccounts`. Each row checks the verdict of the closed "no answer"
  * list: unanswered rows resolve without a key and log the warn line with
- * their code; every other failure rejects with its `slackErrorCode`.
+ * their code; every other failure rejects with its `slackErrorCode`. The rows
+ * of tests/contracts/slack-user-account-kinds.json are served the same way, so
+ * the S16 verdicts hold on what the real client hands the parser (R2-L8).
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import path from 'node:path'
 import { SlackAdapter } from '../channels/slack'
 import { slackErrorCode } from '../channels/slackDelivery'
+import { isFullWorkspaceMember } from '../slackContextRead'
 
 /** The server's Web API root, set once it listens; every WebClient is rooted there. */
 const fakeSlack = vi.hoisted(() => ({ apiUrl: null as string | null }))
@@ -72,6 +77,23 @@ const ANSWERS: Record<string, Answer> = {
     // Never answered: the client's timeout ends the call.
   },
 }
+
+type AccountKindRow = {
+  name: string
+  botWorkspaceId: string
+  user: Record<string, unknown> & { id: string }
+  fullMember: boolean
+}
+
+const ACCOUNT_KIND_ROWS = (
+  JSON.parse(
+    readFileSync(
+      path.join(__dirname, '../../../tests/contracts/slack-user-account-kinds.json'),
+      'utf8'
+    )
+  ) as { rows: AccountKindRow[] }
+).rows
+for (const row of ACCOUNT_KIND_ROWS) ANSWERS[row.user.id] = json(200, { ok: true, user: row.user })
 
 /** Unanswered rows: the call ends with no answer; the id has no key. */
 const UNANSWERED_ROWS = [
@@ -207,4 +229,28 @@ describe("S19 the real WebClient's users.info errors are classified as the list 
     expect(accounts.get('U0NOTFOUND')).toBeNull()
     expect((requests.get('U0NOTFOUND') ?? 0) - before).toBe(1)
   })
+})
+
+describe('the account kinds contract through the real WebClient (R2-L8)', () => {
+  it('the table has rows of both verdicts', () => {
+    expect(ACCOUNT_KIND_ROWS.length).toBeGreaterThanOrEqual(10)
+    expect(ACCOUNT_KIND_ROWS.some(row => row.fullMember)).toBe(true)
+    expect(ACCOUNT_KIND_ROWS.some(row => !row.fullMember)).toBe(true)
+  })
+
+  it.each(ACCOUNT_KIND_ROWS.map(row => [row.name, row] as const))(
+    '%s gets the same verdict as S16',
+    async (_name, row) => {
+      const adapter = await connectedAdapter()
+      const before = requests.get(row.user.id) ?? 0
+
+      const accounts = await adapter.readUserAccounts([row.user.id])
+
+      // Witness: the server answered one users.info call and an account was parsed.
+      expect((requests.get(row.user.id) ?? 0) - before).toBe(1)
+      const account = accounts.get(row.user.id)
+      expect(account).toBeTruthy()
+      expect(isFullWorkspaceMember(account!, row.botWorkspaceId)).toBe(row.fullMember)
+    }
+  )
 })
