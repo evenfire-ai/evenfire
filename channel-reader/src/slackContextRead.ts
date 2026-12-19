@@ -67,6 +67,13 @@ export const SLACK_CONTEXT_READ_FAILURE_REASONS = [
 ] as const
 export type SlackContextReadFailureReason = (typeof SLACK_CONTEXT_READ_FAILURE_REASONS)[number]
 
+/**
+ * The notice kinds a context message may carry. mcp-host keeps closed copies
+ * of this list and of SlackContextAuthor (`NOTICE_KINDS` and `AUTHORS` in
+ * mcp-host/src/server/channelContextValidation.ts) and refuses the whole
+ * message when a context entry names a value it does not know. A release that
+ * adds a notice kind or an author deploys mcp-host first.
+ */
 export const SLACK_NOTICE_KINDS = [
   'approval_requested',
   'workflow_event',
@@ -90,6 +97,8 @@ export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
  * `member` is a sender linked to an active Evenfire user; `workspace_member` a
  * full member of the receiving Slack workspace who is not linked;
  * `external_bot` an allowlisted bot user id on a post that carries a `bot_id`.
+ * mcp-host refuses an author it does not know (`AUTHORS`); see
+ * SLACK_NOTICE_KINDS for the deploy order a new author needs.
  */
 export type SlackContextAuthor =
   | 'member'
