@@ -727,3 +727,28 @@ describe('CronScheduler — X27 job id log lines', () => {
     expect(scheduler.getJob(job!.id)?.id).toBe(job!.id)
   })
 })
+
+describe('CronScheduler — next run time on the create log line', () => {
+  let scheduler: CronScheduler
+  let captured: ReturnType<typeof captureCronLogs>
+
+  beforeEach(() => {
+    scheduler = new CronScheduler(createMockQueue())
+    captured = captureCronLogs()
+  })
+
+  afterEach(() => {
+    scheduler.stop()
+    captured.restore()
+    vi.useRealTimers()
+  })
+
+  it('logs the next run time when a job is created', () => {
+    const job = scheduler.createJob('fixture-job', '0 * * * *', 'task')!
+    const lines = captured.lines.filter(line => line.msg === 'Next run scheduled')
+
+    expect(lines).toHaveLength(1)
+    expect(lines[0]!.fields.nextRun).toBe(job.nextRun!.toISOString())
+    expect(lines[0]!.fields.jobId).toBe(job.id)
+  })
+})
