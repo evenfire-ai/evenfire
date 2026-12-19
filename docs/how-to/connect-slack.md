@@ -678,7 +678,8 @@ model along with the message, as context only.
   one of these calls (a rate limit, a timeout or network error, or an HTTP 5xx),
   the read starts no further calls: that sender and the senders not asked are
   left out of that read and counted, and `channel-reader` logs one warning
-  (`slack_context_user_lookup_unanswered`) with counts and error codes only. Any
+  (`slack_context_user_lookup_unanswered`) with the counts, the error codes and the
+  first unanswered error's name, code, redacted message and cause code. Any
   other failed call fails the read (see below). The senders past the 50 are also
   left out and counted, and a later read includes them once their answer is kept.
   The read writes nothing. The account flags `users.info` returns are reused for

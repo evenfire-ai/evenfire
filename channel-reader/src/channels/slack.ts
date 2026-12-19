@@ -605,7 +605,9 @@ export class SlackAdapter implements ChannelAdapter {
    * read rejects with the first such failure to settle, whatever unanswered
    * calls settled before it; otherwise it resolves. A read with at least one
    * unanswered call logs one warn line, `slack_context_user_lookup_unanswered`,
-   * with counts and error codes only. Answers (`null` included) are kept for
+   * with the counts, the error codes, and the first unanswered error's name,
+   * code, message (secrets redacted, cut to 300 characters) and cause code
+   * (logCaughtError). Answers (`null` included) are kept for
    * this connection for SLACK_CONTEXT_USER_ACCOUNT_TTL_MS; a failed or
    * unanswered call is never kept.
    */
