@@ -4,14 +4,20 @@ import { isChannelContextNoticeKind, validateChannelContext } from '../channelCo
 import { slackChannelContext } from './fixtures/channelContextBody'
 
 // Written out on purpose: a list derived from NOTICE_KINDS would shrink with it. Copy of
-// channel-reader SLACK_NOTICE_KINDS (channel-reader/src/slackContextRead.ts:60-66), which
+// channel-reader SLACK_NOTICE_KINDS (channel-reader/src/slackContextRead.ts), which
 // labels these kinds from the markers their producers post:
-//   approval_requested      channel-reader workflowApprovalNotificationFormatter.ts:172 and
-//                           control-api workflowApprovalNotificationDeliveryWorker.ts:283
-//   workflow_event          control-api workflowApprovalNotificationDeliveryWorker.ts:282
-//   approval_decision       control-api routes/internal/workflowApprovalReader.ts:347
-//   workflow_run_completed  channel-reader workflowApprovalNotificationFormatter.ts:289
-//   plugin_notification     channel-reader workflowApprovalNotificationFormatter.ts:417
+//   approval_requested      channel-reader slackNoticeSections('approval_requested', …) in
+//                           workflowApprovalNotificationFormatter.ts, and control-api
+//                           SLACK_NOTICE_MARKER_APPROVAL_REQUESTED
+//                           (services/workflowApprovalNotificationDeliveryWorker.ts)
+//   workflow_event          control-api SLACK_NOTICE_MARKER_WORKFLOW_EVENT
+//                           (services/workflowApprovalNotificationDeliveryWorker.ts)
+//   approval_decision       control-api SLACK_NOTICE_MARKER_APPROVAL_DECISION
+//                           (routes/internal/workflowApprovalReader.ts)
+//   workflow_run_completed  channel-reader slackNoticeSections('workflow_run_completed', …)
+//                           in workflowApprovalNotificationFormatter.ts
+//   plugin_notification     channel-reader slackNoticeSections('plugin_notification', …)
+//                           in workflowApprovalNotificationFormatter.ts
 const NOTICE_KINDS = [
   'approval_requested',
   'workflow_event',
