@@ -24,8 +24,10 @@ import { appendToolResults, requestImageUsage, unansweredBatchResults } from './
  * yield different output (web page changed, file modified).
  *
  * `completed` is `approval.completed_results` with each ref's blob body
- * swapped in for its content; the refs stay on the results. `batch` is the
- * part of it the frozen messages do not answer yet.
+ * swapped in for its content; the refs stay on the results. A result that
+ * went through a post_tool_use hook has no ref (`executeSingleTool`), so it
+ * keeps the content the hook returned. `batch` is the part of it the frozen
+ * messages do not answer yet.
  */
 export async function resolveApprovedBatch(
   approval: PendingApproval,

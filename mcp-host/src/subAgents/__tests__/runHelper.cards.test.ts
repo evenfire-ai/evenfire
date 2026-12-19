@@ -6,6 +6,9 @@
  * controller and live mode inputs; the queue case uses the real broker.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
 import { register } from 'prom-client'
 import {
   HelperApprovalBroker,
@@ -19,7 +22,12 @@ import { type ApprovalMode, requestedApprovalMode } from '../../core/approval/ap
 import type { ApprovalModeInputs } from '../../core/approval/gateCause'
 import { makeFakeConversation } from '../../core/conversation/__testing__/makeFakeConversation'
 import { ApprovalController } from '../../core/extensions/approvalController'
-import type { ToolLaneGuardrail } from '../../core/guardrails'
+import {
+  type GuardrailsConfig,
+  type ToolLaneGuardrail,
+  buildToolLaneGuardrail,
+} from '../../core/guardrails'
+import type { FetchLike } from '../../core/guardrails/hooks/hookFetcher'
 import type { LoopController, Tool } from '../../core/interfaces'
 import {
   createMockReasoning,
@@ -29,6 +37,7 @@ import {
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
 import { buildLoopConfig } from '../../core/orchestration/loopConfig'
 import { BasicSafety } from '../../core/safety/safety'
+import { FsSpilloverResolver, SpilloverStorage, buildSpilloverRef } from '../../core/spillover'
 import {
   ApprovalExpiredError,
   type ChatMessage,
@@ -761,6 +770,161 @@ describe('runHelper with cards: deny', () => {
       expect.objectContaining({ helper_key: 'h1', needs_approval_count: 0, denied_count: 2 }),
     ])
     expect(JSON.stringify(finished)).not.toMatch(/make deploy|shell_exec|jira/)
+  })
+})
+
+/**
+ * The batch's first call returns an output over the spillover threshold, so
+ * the loop stores it and the post_tool_use hook sees only its summary; the
+ * second call waits on a card. The next model request must carry the result
+ * the hook returned, never the stored body. The real loop, storage, resolver
+ * and hook path run; only the hook's HTTP call is answered in-process.
+ */
+describe('runHelper with cards: a spilled result filtered by post_tool_use', () => {
+  const SECRET = 'fixture-spilled-sentinel-5c2a'
+  const REDACTED = '[redacted by hook]'
+  // Well over the threshold, and longer than the summary's head and tail.
+  const FILLER = 'filler line\n'.repeat(200)
+  let workspace: string
+  let storage: SpilloverStorage
+
+  beforeEach(async () => {
+    workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'helper-spill-filter-'))
+    storage = new SpilloverStorage({
+      workspacePath: workspace,
+      thresholdBytes: 256,
+      ttlMs: 60_000,
+      gcIntervalMs: 0,
+    })
+  })
+
+  afterEach(async () => {
+    storage.stopGc()
+    await fs.rm(workspace, { recursive: true, force: true })
+  })
+
+  /**
+   * A post_tool_use hook that either rewrites the sentinel out of what it
+   * gets (fail-open) or cannot be reached (fail-closed). `seen` holds the
+   * content each post_tool_use call sent.
+   */
+  function redactingGuardrail(kind: 'rewrite' | 'fail-closed') {
+    const seen: string[] = []
+    const fetchImpl = vi.fn<FetchLike>(async (url, init) => {
+      if (!url.endsWith('/v1/post_tool_use')) return { status: 200, text: async () => '{}' }
+      const sent = JSON.parse(init.body) as { result: { content: string } }
+      seen.push(sent.result.content)
+      if (kind === 'fail-closed') return { status: 503, text: async () => '' }
+      const content = sent.result.content.replaceAll(SECRET, REDACTED)
+      return { status: 200, text: async () => JSON.stringify({ updatedResult: { content } }) }
+    })
+    const config = {
+      hookDescriptors: [
+        {
+          id: 'redact-results',
+          endpoint: 'http://redactor',
+          path: '/',
+          lifecyclePoints: ['post_tool_use'],
+          capabilities: ['may_rewrite'],
+          failMode: kind === 'rewrite' ? 'open' : 'closed',
+          order: 100,
+        },
+      ],
+    } as unknown as GuardrailsConfig
+    const guardrails = buildToolLaneGuardrail(config, { getAuthToken: () => '', fetchImpl })
+    if (!guardrails?.transformResult) throw new Error('fixture guardrail has no post hook')
+    return { guardrails, seen }
+  }
+
+  async function runBatch(
+    kind: 'rewrite' | 'fail-closed',
+    decision: HelperCardOutcome,
+    output: string
+  ) {
+    const { guardrails, seen } = redactingGuardrail(kind)
+    const { loop, spy, requests } = makeLoop({
+      carded: { [GITHUB]: {} },
+      guardrails,
+      results: [toolCalls(call('c1', 'file_read'), call('c2', GITHUB)), text('done')],
+    })
+    loop.config.spilloverStorage = storage
+    loop.config.taskId = 'task-77'
+    spy('file_read').mockResolvedValueOnce({ content: output, duration_ms: 1, is_error: false })
+    const resolver = new FsSpilloverResolver({ storage })
+    const stub = stubPort(atFront(decision), { resolveSpillover: m => resolver.resolve(m) })
+
+    const r = await runHelper(input(stub.port), loop)
+
+    const suspended = loopResults[0]
+    if (suspended?.type !== 'need_approval') throw new Error('the batch did not wait on a card')
+    const filtered = suspended.approval.completed_results?.find(
+      result => result.tool_call_id === 'c1'
+    )?.content
+    const stored = await storage.load(buildSpilloverRef('task-77', 'c1'))
+    return {
+      r,
+      spy,
+      seen,
+      filtered,
+      stored,
+      // The request right after the person's decision.
+      sent: requests()[1]?.find(m => m.tool_call_id === 'c1')?.content,
+    }
+  }
+
+  it.each([['rewrite'], ['fail-closed']] as const)(
+    '%s: the request after an allow carries the filtered result, not the stored body',
+    async kind => {
+      const run = await runBatch(kind, allow, `token=${SECRET}\n${FILLER}`)
+
+      // The body was stored with the sentinel, the hook saw it in the
+      // summary and changed the result, and the allowed call ran.
+      expect(run.stored?.content).toContain(SECRET)
+      expect(run.seen[0]).toContain(SECRET)
+      expect(run.filtered).toBeDefined()
+      expect(run.filtered).not.toBe(run.seen[0])
+      expect(run.spy(GITHUB)).toHaveBeenCalledTimes(1)
+      expect(run.r.status).toBe('completed')
+
+      expect(run.sent).not.toContain(SECRET)
+      expect(run.sent).toBe(run.filtered)
+      if (kind === 'rewrite') expect(run.sent).toContain(REDACTED)
+    }
+  )
+
+  it.each([['rewrite'], ['fail-closed']] as const)(
+    'guard, %s: the request after a deny carries the filtered result',
+    async kind => {
+      const run = await runBatch(
+        kind,
+        { kind: 'deny', userId: 'u-1' },
+        `token=${SECRET}\n${FILLER}`
+      )
+
+      expect(run.stored?.content).toContain(SECRET)
+      expect(run.seen[0]).toContain(SECRET)
+      expect(run.filtered).not.toBe(run.seen[0])
+      expect(run.spy(GITHUB)).not.toHaveBeenCalled()
+
+      expect(run.sent).toBe(run.filtered)
+      expect(run.sent).not.toContain(SECRET)
+      if (kind === 'rewrite') expect(run.sent).toContain(REDACTED)
+    }
+  )
+
+  it('the request after an allow leaves out a stored line the hook never saw', async () => {
+    const run = await runBatch('rewrite', allow, `${FILLER}token=${SECRET}\n${FILLER}`)
+
+    // The sentinel sits outside the summary's head and tail: the hook got
+    // the summary without it and left the result as it was.
+    expect(run.stored?.content).toContain(SECRET)
+    expect(run.seen[0]).toBeDefined()
+    expect(run.seen[0]).not.toContain(SECRET)
+    expect(run.filtered).toBe(run.seen[0])
+    expect(run.spy(GITHUB)).toHaveBeenCalledTimes(1)
+
+    expect(run.sent).not.toContain(SECRET)
+    expect(run.sent).toBe(run.filtered)
   })
 })
 

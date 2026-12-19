@@ -396,7 +396,8 @@ export interface ToolResult {
   /**
    * IronClaw invariant #2 (P.3, Opción D): when T1.5 lands, this carries a
    * `spillover://<task_id>/<tool_call_id>` URI that the resolver swaps in at
-   * resume time. Undefined for inline results.
+   * resume time. Undefined for inline results, and for a result that went
+   * through a post_tool_use hook, which saw only the summary.
    */
   spillover_ref?: string
   /**
