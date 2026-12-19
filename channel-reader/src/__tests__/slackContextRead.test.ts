@@ -1553,6 +1553,104 @@ describe('slackContextRead sender kinds through the real adapter (C-UI1 battery)
     // Witness: the lookup reached the shapeless answer.
     expect(readClient.users.info).toHaveBeenCalledWith({ user: GUEST_ID })
   })
+
+  /** A thread with a linked root, a well-formed unlinked member and the sender `GUEST_ID`. */
+  function shapeSources(adapter: SlackAdapter) {
+    return {
+      readThread: threadPages([
+        [
+          { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
+          msg(1, UNLINKED_FULL_ID, 'full member says'),
+          msg(2, GUEST_ID, 'malformed says'),
+        ],
+      ]),
+      contextSenders: classifier().contextSenders,
+      userAccounts: adapter.readUserAccounts.bind(adapter),
+    }
+  }
+
+  function callsFor(info: ReturnType<typeof vi.fn>, id: string): number {
+    return info.mock.calls.filter(([args]) => (args as { user: string }).user === id).length
+  }
+
+  it.each([
+    ['an empty array', []],
+    ['an array holding a user', [usersInfoBody(GUEST_ID).user]],
+    ['null', null],
+    ['a string', GUEST_ID],
+    ['a number', 1],
+    ['a boolean', true],
+  ])(
+    'S1 a users.info user that is %s fails the read as users_info_shape_invalid and is not kept',
+    async (_name, user) => {
+      const { adapter, readClient } = await connectedAdapter()
+      serveUsers(readClient.users.info, {
+        [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
+        [GUEST_ID]: { ok: true, user },
+      })
+
+      for (const read of [1, 2]) {
+        const result = await readSlackContext(input(), shapeSources(adapter))
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'slack_unavailable',
+          detail: 'users_info_shape_invalid',
+        })
+        expect(JSON.stringify(result)).not.toContain('malformed says')
+        // Not kept: every read asks Slack about the id again.
+        expect(callsFor(readClient.users.info, GUEST_ID)).toBe(read)
+      }
+      // Witness: the well-formed sibling of the same read was answered.
+      expect(readClient.users.info).toHaveBeenCalledWith({ user: UNLINKED_FULL_ID })
+    }
+  )
+
+  it.each(
+    ['is_bot', 'is_restricted', 'is_ultra_restricted', 'deleted'].flatMap(flag =>
+      [
+        ['"true"', 'true'] as const,
+        ['1', 1] as const,
+        ['null', null] as const,
+        ['{}', {}] as const,
+      ].map(([label, value]) => [flag, label, value] as const)
+    )
+  )('S2 a present %s that is %s fails the read', async (flag, _label, value) => {
+    const { adapter, readClient } = await connectedAdapter()
+    const body = usersInfoBody(GUEST_ID)
+    serveUsers(readClient.users.info, {
+      [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
+      [GUEST_ID]: { ...body, user: { ...body.user, [flag]: value } },
+    })
+
+    for (const read of [1, 2]) {
+      const result = await readSlackContext(input(), shapeSources(adapter))
+      expect(result).toMatchObject({
+        ok: false,
+        reason: 'slack_unavailable',
+        detail: 'users_info_shape_invalid',
+      })
+      expect(JSON.stringify(result)).not.toContain('malformed says')
+      // Witness and "not kept": each read asked Slack about the id.
+      expect(callsFor(readClient.users.info, GUEST_ID)).toBe(read)
+    }
+  })
+
+  it('S3 a user with only id and team_id reads every flag as not set: a workspace member', async () => {
+    const { adapter, readClient } = await connectedAdapter()
+    serveUsers(readClient.users.info, {
+      [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
+      [GUEST_ID]: { ok: true, user: { id: GUEST_ID, team_id: WORKSPACE_ID } },
+    })
+
+    const body = await readOk(input(), shapeSources(adapter))
+
+    expect(body.messages.map(({ author, authorId, text }) => [author, authorId, text])).toEqual([
+      ['member', MEMBER_IDS[0], 'member root'],
+      ['workspace_member', UNLINKED_FULL_ID, 'full member says'],
+      ['workspace_member', GUEST_ID, 'malformed says'],
+    ])
+    expect(readClient.users.info).toHaveBeenCalledWith({ user: GUEST_ID })
+  })
 })
 
 /**

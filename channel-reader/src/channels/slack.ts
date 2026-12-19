@@ -332,11 +332,29 @@ function slackContextPageMessages(response: { messages?: unknown }): SlackContex
 }
 
 /**
- * The account flags of a `users.info` `user` object. An answer without a user
- * object refuses the read, as a page without `messages` does.
+ * One account flag of a `users.info` `user` object: `false` when Slack left
+ * it out, its value when it is a boolean. Any other value (`null`, a string, a
+ * number, an object) refuses the read, so a malformed answer never reads as
+ * "not a guest" or "not a bot".
+ */
+function slackContextUserFlag(record: Record<string, unknown>, key: string): boolean {
+  const value = record[key]
+  if (value === undefined) return false
+  if (typeof value === 'boolean') return value
+  throw new SlackContextReadError(
+    'slack_unavailable',
+    `users.info answer has a non-boolean ${key}`,
+    'users_info_shape_invalid'
+  )
+}
+
+/**
+ * The account flags of a `users.info` `user` object. An answer whose `user` is
+ * not a non-array object, or that has a present flag that is not a boolean,
+ * refuses the read, as a page without `messages` does; nothing of it is kept.
  */
 function slackContextUserAccount(user: unknown): SlackContextUserAccount {
-  if (!user || typeof user !== 'object') {
+  if (!user || typeof user !== 'object' || Array.isArray(user)) {
     throw new SlackContextReadError(
       'slack_unavailable',
       'users.info answer has no user object',
@@ -344,11 +362,15 @@ function slackContextUserAccount(user: unknown): SlackContextUserAccount {
     )
   }
   const record = user as Record<string, unknown>
+  const isBot = slackContextUserFlag(record, 'is_bot')
+  const isRestricted = slackContextUserFlag(record, 'is_restricted')
+  const isUltraRestricted = slackContextUserFlag(record, 'is_ultra_restricted')
+  const isDeleted = slackContextUserFlag(record, 'deleted')
   return {
     teamId: typeof record.team_id === 'string' && record.team_id ? record.team_id : null,
-    isBot: record.is_bot === true,
-    isGuest: record.is_restricted === true || record.is_ultra_restricted === true,
-    isDeleted: record.deleted === true,
+    isBot,
+    isGuest: isRestricted || isUltraRestricted,
+    isDeleted,
   }
 }
 
