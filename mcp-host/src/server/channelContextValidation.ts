@@ -8,6 +8,11 @@ export const CHANNEL_CONTEXT_MAX_MESSAGES = 1_001
 /** Upper bound on the UTF-8 bytes of all message texts of one context. */
 export const CHANNEL_CONTEXT_MAX_TEXT_BYTES = 1_100_000
 
+// AUTHORS and NOTICE_KINDS are closed sets that mirror channel-reader's
+// `SlackContextAuthor` and `SLACK_NOTICE_KINDS` (channel-reader/src/slackContextRead.ts).
+// A value outside them fails validateChannelContext, and handleMessageRoute (routes.ts)
+// answers 400 for the whole message, so the turn does not run. A release that adds an
+// author or notice kind deploys mcp-host first, then channel-reader.
 const AUTHORS: ReadonlySet<ChannelContextAuthor> = new Set<ChannelContextAuthor>([
   'member',
   'workspace_member',

@@ -961,13 +961,19 @@ applies the CommunicationChannel CRD first, then deploys control-api and
 `nginx-workflow-approval-gateway` ConfigMap, which adds the route of the sender
 check, and restarts that Deployment: the gateway mounts its `nginx.conf` with
 `subPath`, so a running pod keeps the old file. Until the gateway is restarted,
-a new `channel-reader` answers mentions in channels with the
-`sender_check_unavailable` reply. A control-api newer than the CRD refuses a
-save of **Other bots the app may read** instead of dropping it. Until `mcp-host`
-is updated, a new `channel-reader` answers mentions in channels with the
-`host_upgrading` reply. An older `channel-reader` with a newer `mcp-host` runs
+a new `channel-reader` answers a mention with the `sender_check_unavailable`
+reply whenever the read finds an earlier message to classify. A control-api
+newer than the CRD refuses a save of **Other bots the app may read** instead of
+dropping it. Until `mcp-host` is updated, a new `channel-reader` answers a
+mention with the `host_upgrading` reply whenever the read finds an earlier
+message to classify. An older `channel-reader` with a newer `mcp-host` runs
 turns as before, without the read. The release needs no reinstall of the Slack
 app.
+
+Any later release that adds an author kind or a notice kind to
+`slack.context.v1` deploys `mcp-host` before `channel-reader`: an `mcp-host`
+that does not know the kind refuses the whole message with 400, and the turn
+does not run.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third
