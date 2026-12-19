@@ -671,19 +671,29 @@ model along with the message, as context only.
   manifest already requests. To tell full members of the workspace from guests,
   it also calls `users.info` (the `users:read` scope the manifest already
   requests) once for each sender it does not know otherwise: a sender that is
-  not linked, not this app, not another Evenfire app and not a listed bot, and
-  whose answer it does not already keep. One read asks about at most 50 such
-  senders, newest first; the others are left out of that read and counted, and a
-  later read includes them once their answer is kept. The read writes nothing; the account
-  flags `users.info` returns are kept in memory for up to 10 minutes and are
-  lost on restart.
+  not linked, not this app, not another Evenfire app, not a listed bot and not
+  Slackbot (`USLACKBOT`, whose posts are always left out), and whose answer it
+  does not already keep. One read asks about at most 50 such senders: the thread
+  root's sender first, then the others newest first. When Slack does not answer
+  one of these calls (a rate limit, a timeout or network error, or an HTTP 5xx),
+  the read starts no further calls: that sender and the senders not asked are
+  left out of that read and counted, and `channel-reader` logs one warning
+  (`slack_context_user_lookup_unanswered`) with counts and error codes only. Any
+  other failed call fails the read (see below). The senders past the 50 are also
+  left out and counted, and a later read includes them once their answer is kept.
+  The read writes nothing. The account flags `users.info` returns are reused for
+  up to 10 minutes; an expired entry stays in `channel-reader`'s memory until the
+  sender is looked up again, the 5,000-entry bound pushes out the oldest entry,
+  or the Slack adapter connects or disconnects; all entries are lost on restart.
 - **Who is included.** A message is passed to the model only when its sender is
   one of:
   - a member: a Slack user of this workspace linked to an active Evenfire user
     (see [Confirm your Slack identity](#confirm-your-slack-identity));
   - a full member of this Slack workspace who is not linked to an Evenfire
-    user. Guests (single- and multi-channel), people from another workspace or
-    organization (Slack Connect) and deactivated accounts are not included;
+    user, when this read has Slack's `users.info` answer for that sender (asked
+    on this read or kept from an earlier one). Guests (single- and
+    multi-channel), people from another workspace or organization (Slack
+    Connect) and deactivated accounts are not included;
   - this app;
   - another Evenfire Slack app connected to the same workspace, through any
     CommunicationChannel in the cluster;
@@ -701,9 +711,11 @@ model along with the message, as context only.
   Every other message is left out, and its text is never passed: a post from a
   sender who is not linked and is a guest, a user of another workspace or
   organization, a deactivated account or a user Slack does not show to the
-  app, a post from a bot that is not listed, a post with no user ID (an incoming webhook), and a post from a
-  listed ID that Slack does not mark as a bot post, and a post from a sender the
-  read did not ask about because it had already asked about 50. The model sees
+  app, a post from Slackbot, a post from a bot that is not listed, a post with
+  no user ID (an incoming webhook), a post from a listed ID that Slack does not
+  mark as a bot post, and a post from a sender the read did not check: past the
+  50 lookups, after a lookup Slack did not answer, or the one Slack did not
+  answer. The model sees
   one line that counts them:
   `(<n> messages from senders who are not full workspace members or listed bots, or were not checked, omitted)`.
   Posts of Evenfire apps that carry
@@ -730,13 +742,28 @@ model along with the message, as context only.
   `spec.approval.modeCeiling` lowers every session of the Host, on every channel
   (see [Ceiling](configure-approvals.md#ceiling)). Neither setting applies only
   to turns that carry a read.
+
+  Keeping `allow_all` while the read includes unlinked full members is a
+  deliberate choice of this release, not an oversight. What it admits is
+  bounded: the text of the senders listed under **Who is included**, marked as
+  untrusted data, in the turn of a mention that only a linked Evenfire user who
+  may use the channel can start. Guests, Slack Connect users, deactivated
+  accounts, Slackbot, unlisted bots, webhooks and senders the read did not check
+  are left out and only counted. At `allow_all` a tool call a guardrail would
+  ask about is refused, as is a schedule a stateless Host would keep alive. An
+  approver policy (`defaultPolicy: cli_only` or `designated_approvers`) caps at
+  `manual` every Slack session whose sender it does not allow to approve (see
+  [Configure approvals](configure-approvals.md)).
 - **The allowlist of other bots.** To let the app read another bot's posts (a
   CI bot, an alerting bot), add that bot's **member ID** to **Other bots the app
   may read** on the channel's Slack settings in the Control UI, one per line. In
   Slack, open the bot's profile and choose **Copy member ID** from its menu: the
   ID starts with `U` or `W`. A bot ID that starts with `B` (the `bot_id` of its
   messages) is refused, as are duplicates and more than 50 entries. control-api
-  does not check the IDs with Slack. A post counts as the bot's
+  does not check the IDs with Slack. An ID on the list is read only on posts
+  that Slack marks as bot posts (`bot_id`), so a person's ID listed by mistake
+  removes that person's messages from the read unless the person is linked to
+  an Evenfire user. A post counts as the bot's
   only when Slack marks it as a bot post (`bot_id`). A post sent
   through an incoming webhook has no member ID and is always left out. Listed
   bots are context only: a post from a bot never triggers the app. The list is
@@ -761,11 +788,11 @@ model along with the message, as context only.
 
   | Reason | Cause |
   |---|---|
-  | `rate_limited` | Slack rate-limited the read. Mention the app again later. A first mention in a conversation with many people the app has not seen can hit this; mention the app again after a minute. |
+  | `rate_limited` | Slack rate-limited a page of the read. Mention the app again later. A rate-limited `users.info` call does not fail the read: its sender is left out and counted (see **What is read**). |
   | `missing_scope` | The bot token lacks a `*:history` scope or `users:read`. Reinstall the app with the manifest scopes. |
   | `not_in_channel` | The app is not a member of the channel. Invite it. |
   | `channel_not_found` | Slack does not find the channel for this token. |
-  | `slack_unavailable` | Slack returned another error, timed out or returned a page that cannot be read, or `channel-reader` lost its Slack connection during the read. |
+  | `slack_unavailable` | Slack returned another error, a page read timed out, Slack returned a page or a `users.info` answer that cannot be read, or `channel-reader` lost its Slack connection during the read. |
   | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, the workflow approval gateway not yet restarted with the sender check route, or the channel's bot token belongs to another workspace). |
   | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
   | `thread_too_long` | The thread is longer than the read covers. The app replies "This thread is too long for me to read. Mention me in a new thread or in the channel." instead of the line above. |

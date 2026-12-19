@@ -23,8 +23,9 @@ import {
  * workspace, and the external bots the receiving channel allows to be read.
  * Every list answered is a subset of the sent ids, in the order they were sent.
  * Nothing is written and no `users.info` call is made. channel-reader looks
- * up the senders this answer leaves unclassified, at most the 50 newest
- * uncached ones per read; the others are counted as omitted on that read.
+ * up the senders this answer leaves unclassified, at most 50 uncached ones per
+ * read, the thread root's sender first and then the newest; the senders it
+ * does not check on that read are counted as omitted.
  */
 
 export const slackContextSendersLogger = rootLogger.child({ module: 'slack-context-senders' })
