@@ -132,6 +132,7 @@ export default function CreateCommunicationChannelPage() {
   const { showToast } = useToast()
   const copyFrom = searchParams.get('copyFrom')?.trim() || ''
   const copyProvider = providerFromParam(searchParams.get('provider'))
+  const initialHost = searchParams.get('host')?.trim() || ''
 
   const [loadingHosts, setLoadingHosts] = useState(true)
   const [hosts, setHosts] = useState<HostItem[]>([])
@@ -146,7 +147,7 @@ export default function CreateCommunicationChannelPage() {
   const [draft, setDraft] = useState<DraftState>({
     accessTeamIds: [],
     accessUserIds: [],
-    hostRef: '',
+    hostRef: initialHost,
     slackBotHandle: '',
     slackReplyInThreads: true,
     teamsAppName: '',
