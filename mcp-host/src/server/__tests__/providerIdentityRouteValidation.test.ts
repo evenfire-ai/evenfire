@@ -43,7 +43,7 @@ function teamsIdentity(fields: Record<string, unknown> = {}) {
   }
 }
 
-describe('Host provider-identity routes carry and validate providerDirectoryUserId (X12, R120)', () => {
+describe('Host provider-identity routes carry and validate providerDirectoryUserId', () => {
   it('authorization route refuses a non-GUID object id and passes a GUID and the address through', async () => {
     const handler = vi.fn(async () => ({ authorized: true }))
     const refused = makeRes()
@@ -222,7 +222,7 @@ describe('Host provider-identity routes carry and validate providerDirectoryUser
     )
   })
 
-  it('enrollment confirm route forwards a body without an object id without the field (R174)', async () => {
+  it('enrollment confirm route forwards a body without an object id without the field', async () => {
     const handler = vi.fn(async () => ({ ok: true }))
     const absent = makeRes()
     await handleWorkflowApprovalMediumEnrollmentRoute(

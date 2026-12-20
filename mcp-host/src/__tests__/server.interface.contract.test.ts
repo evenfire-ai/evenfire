@@ -683,7 +683,7 @@ describe('RPCServer v1 runtime interface contract', () => {
         sender: string
       }
     } & Record<string, unknown>
-    // The channel-reader request bodies, copied from teamsReplyThread.test.ts (P-01).
+    // The channel-reader request bodies, copied from teamsReplyThread.test.ts.
     const pressInThread = structuredClone(
       TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST
     ) as unknown as ResultRequestBody

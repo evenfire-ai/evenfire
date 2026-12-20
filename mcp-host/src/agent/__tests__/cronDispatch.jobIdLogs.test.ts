@@ -1,5 +1,5 @@
 /**
- * X27 (S24) — every log line of the cron dispatch path that used to carry the
+ * Every log line of the cron dispatch path that used to carry the
  * free-text job name names the job id instead, through the service logger.
  * The stored result still carries `cronJobName` for the result readers.
  */
@@ -25,7 +25,7 @@ const ORIGIN = {
   serviceUrl: 'https://smba.trafficmanager.net/amer/',
 }
 
-describe('cron dispatch logs name the job id (X27)', () => {
+describe('cron dispatch logs name the job id', () => {
   let scheduler: CronScheduler
   let stored: Map<string, PendingCronResult>
   let lines: CapturedLog[]
