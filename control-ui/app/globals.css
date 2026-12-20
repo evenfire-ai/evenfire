@@ -110,6 +110,7 @@
   --cu-space-05: 0.25rem; /*  4px */
   --cu-space-6: 1.5rem; /* 24px */
   --cu-space-7: 2rem; /* 32px */
+  /* Sidebar dimensions match the compact onboarding mockup. */
   --cu-sidebar-width: 15.5rem;
   --cu-sidebar-row-padding: 0.40625rem;
   --cu-sidebar-nav-gap: 0.0625rem;
@@ -11168,7 +11169,9 @@ td.cu-registry-description {
   content: '';
   position: absolute;
   inset-inline: 0;
-  top: calc(-1 * var(--cu-space-05));
+  top: calc(-1 * var(--cu-space-0));
+  grid-column: 1 / -1;
+  grid-row: 1 / -1;
   border-top: 1px solid var(--cu-border-subtle);
   pointer-events: none;
 }
@@ -11290,8 +11293,8 @@ td.cu-registry-description {
 }
 
 .cu-sidebar__subitem-icon svg {
-  width: var(--cu-font-size-xs);
-  height: var(--cu-font-size-xs);
+  width: var(--cu-space-3);
+  height: var(--cu-space-3);
   flex-shrink: 0;
   stroke-width: 1.5;
 }

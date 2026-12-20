@@ -63,6 +63,10 @@ describe('Sidebar publisher gating', () => {
     const labels = Array.from(nav.children).map(item =>
       item.querySelector('.cu-sidebar__label')?.textContent?.trim()
     )
+    const boundaries = Array.from(nav.querySelectorAll('[data-section-start="true"]')).map(
+      item => item.querySelector('.cu-sidebar__label')?.textContent?.trim()
+    )
+    expect(boundaries).toEqual(['Marketplace', 'LLM Models'])
     expect(labels).toEqual([
       'Users & Teams',
       'Agents',

@@ -8,7 +8,7 @@ import { SettingsMenu } from '@components/SettingsMenu'
 import packageJson from '../../package.json'
 import { IconChevronRight } from '../icons'
 import { activeSidebarChildHref } from './activeChild'
-import { SIDEBAR_TABS, SIDEBAR_TAB_ORDER } from './constants'
+import { SIDEBAR_SECTION_STARTS, SIDEBAR_TABS, SIDEBAR_TAB_ORDER } from './constants'
 import type { SidebarItem, SidebarProps, SidebarTab } from './types'
 
 export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: SidebarProps) {
@@ -58,7 +58,11 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
           if (item.children?.length) {
             const activeChildHref = activeSidebarChildHref(pathname, item.children)
             return (
-              <div key={tabKey} className="cu-sidebar__group">
+              <div
+                key={tabKey}
+                className="cu-sidebar__group"
+                data-section-start={SIDEBAR_SECTION_STARTS.has(tabKey) ? 'true' : undefined}
+              >
                 <button
                   type="button"
                   className="cu-sidebar__item cu-sidebar__item--expandable"
@@ -104,9 +108,7 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
               key={tabKey}
               href={item.href}
               className="cu-sidebar__item"
-              data-section-start={
-                tabKey === 'registry-catalog' || tabKey === 'llm-models' ? 'true' : undefined
-              }
+              data-section-start={SIDEBAR_SECTION_STARTS.has(tabKey) ? 'true' : undefined}
               data-active={active ? 'true' : 'false'}
               aria-current={active ? 'page' : undefined}
               onClick={onNavigate}
