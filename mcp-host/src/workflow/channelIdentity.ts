@@ -15,7 +15,7 @@ export function isExternalChannelType(
 
 /**
  * Minimal allowlisted `ProviderIdentity` persisted on approvals, tasks, and
- * pending results (`X11`). Keeps the Teams object id when it is a GUID, strips
+ * pending results. Keeps the Teams object id when it is a GUID, strips
  * volatile per-delivery fields (`providerEventId`, `serviceUrl`) and any
  * unexpected caller-supplied keys.
  */

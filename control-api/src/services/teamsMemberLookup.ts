@@ -51,7 +51,7 @@ function finish(
 }
 
 /**
- * X4 Teams member lookup. With the channel's app credentials, asks Bot
+ * Teams member lookup. With the channel's app credentials, asks Bot
  * Connector for the conversation member named by the sender's Entra object id
  * and returns one neutral lookup outcome. No retry, no second provider call and
  * no sign-in name used as email.
@@ -131,7 +131,7 @@ export async function lookupTeamsMemberEmail(
       appPassword,
     })
   } catch {
-    // X4 classifies a network error of the token exchange as `failed`; the
+    // The lookup classifies a network error of the token exchange as `failed`; the
     // outcome line carries the provider error code.
     return finish(ref, { kind: 'failed' }, 'network_error')
   }
@@ -176,7 +176,7 @@ export async function lookupTeamsMemberEmail(
   }
   if (!record) return finish(ref, { kind: 'failed' }, 'invalid_response_body')
 
-  // The five conditions of X4. Every answer that fails one is remembered as
+  // The five acceptance conditions. Every answer that fails one is remembered as
   // provider_only: the sign-in name is never used as the email.
   const memberObjectId = nonEmptyString(record.aadObjectId)
   if (!memberObjectId || memberObjectId.toLowerCase() !== askedKey) {

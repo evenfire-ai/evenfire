@@ -179,7 +179,7 @@ export class CronManageTool implements Tool {
     // for a job created during a cron turn, the cron message's own `providerTarget`.
     // The job's turns then derive the session channel id of the CommunicationChannel
     // the job was first created through. When the turn has the Teams address, the
-    // origin carries it for result delivery; the tool outputs strip it (X29).
+    // origin carries it for result delivery; the tool outputs strip it.
     const providerTarget =
       this.sourceMessage?.providerIdentity?.providerTarget ?? this.sourceMessage?.providerTarget
     const serviceUrl = this.sourceMessage?.providerIdentity?.serviceUrl
@@ -199,7 +199,7 @@ export class CronManageTool implements Tool {
     return this.success(this.jobOutput(job), startTime)
   }
 
-  /** X29: tool output shows the origin without the Teams address; the stored job keeps it. */
+  /** The tool output shows the origin without the Teams address; the stored job keeps it. */
   private jobOutput(job: CronJob): CronJob {
     if (!job.origin) return job
     const origin = { ...job.origin }

@@ -1,5 +1,5 @@
 // Synthetic Teams activities and the reader's own builder outputs for the Team
-// provider directory object id (X12). Every value is synthetic.
+// provider directory object id. Every value is synthetic.
 import {
   type ReaderDecisionCommand,
   type ReaderEnrollmentCommand,

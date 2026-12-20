@@ -66,7 +66,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('X15 Teams poll groups by channel ref and tenant', () => {
+describe('Teams poll groups by channel ref and tenant', () => {
   it('builds one group per Teams channel from spec.teamsSettings.tenantId, with no conversation ids, and ignores the per-conversation tenant', () => {
     const teamsA = teamsChannel('teams-a', 'tenant-a')
     const teamsB = teamsChannel('teams-b', 'tenant-b', [

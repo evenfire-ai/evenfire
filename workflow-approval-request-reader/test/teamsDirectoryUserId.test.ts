@@ -85,7 +85,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('Teams providerDirectoryUserId (X12)', () => {
+describe('Teams providerDirectoryUserId', () => {
   const directoryUserId = TEAMS_FIXTURE.directoryUserId
 
   it('every Teams builder copies from.aadObjectId as received and ignores the card value', () => {

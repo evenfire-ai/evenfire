@@ -443,8 +443,8 @@ async function upsertVerifiedMediumAccount(
   }
 }
 
-// Slack rows are unique per External channel; every other medium per
-// conversation.
+// Slack and Teams rows are unique per External channel; every other medium
+// per conversation.
 function isActiveProviderIdentityConflict(err: unknown): boolean {
   const pgErr = err as { code?: string; constraint?: string }
   return (

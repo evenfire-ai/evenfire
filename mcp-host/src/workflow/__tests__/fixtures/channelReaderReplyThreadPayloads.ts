@@ -7,10 +7,10 @@
  * the same bodies with `toEqual`. Not hand-written: copy any change from those
  * tests.
  *
- * P-01: the two Teams channel "Download result" request bodies at the end are
+ * The two Teams channel "Download result" request bodies at the end are
  * copied the same way from the output of `teamsMessageFromHandoff` +
  * `RPCClient.downloadWorkflowResultByRun` in `teamsReplyThread.test.ts`
- * ("P-01: download request for a Teams channel press"). channel-reader sends
+ * ("download request for a Teams channel press"). channel-reader sends
  * them with the edge headers `x-clerum-edge-channel-type`, `-channel-id` and
  * `-sender` equal to the body's `source.channelType`, `source.channelId` and
  * `source.sender`.
@@ -144,7 +144,7 @@ export const TEAMS_CHANNEL_THREAD: Record<string, unknown> = {
   },
 }
 
-/** P-01: Teams channel, "Download result" press on a card inside the triggering thread. */
+/** Teams channel, "Download result" press on a card inside the triggering thread. */
 export const TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST = {
   workflowRunId: '11111111-2222-4333-8444-555555555555',
   providerIdentity: {
@@ -171,7 +171,7 @@ export const TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST = {
   },
 } as const
 
-/** P-01: Teams channel, "Download result" press on a card that is a root post. */
+/** Teams channel, "Download result" press on a card that is a root post. */
 export const TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST = {
   workflowRunId: '11111111-2222-4333-8444-555555555555',
   providerIdentity: {

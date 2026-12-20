@@ -1,5 +1,5 @@
 /**
- * P-02: the link-confirm route forwards the channel metadata its producers send.
+ * The link-confirm route forwards the channel metadata its producers send.
  *
  * The bodies below have the key sets of the bodies channel-reader builds in
  * `channel-reader/src/rpcClient.ts` (`confirmTeamsLinkSession`,
@@ -89,7 +89,7 @@ async function confirm(body: Record<string, unknown>) {
   return { captured, handler }
 }
 
-describe('link-confirm route channel metadata (P-02)', () => {
+describe('link-confirm route channel metadata', () => {
   it('forwards the Teams team, channel and title metadata the channel-reader confirm body carries', async () => {
     const { captured, handler } = await confirm(teamsProducerBody)
 

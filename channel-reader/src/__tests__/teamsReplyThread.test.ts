@@ -10,7 +10,7 @@
  * `mcp-host/src/workflow/__tests__/fixtures/channelReaderReplyThreadPayloads.ts`,
  * which D16-T2 and S116 feed to the mcp-host consumer. Copy any change there.
  *
- * P-01: the two Teams channel "Download result" request bodies asserted below
+ * The two Teams channel "Download result" request bodies asserted below
  * (`TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST`,
  * `TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST`) are copied into the same
  * mcp-host fixture file, where the route test of
@@ -378,7 +378,7 @@ const PRESS_IN_THREAD = producedHandoff({
 })
 
 /**
- * P-01: the request channel-reader sends to mcp-host for a "Download result" press
+ * The request channel-reader sends to mcp-host for a "Download result" press
  * on a card inside the triggering thread (`PRESS_IN_THREAD`). The identity names
  * the channel; the source names the thread. Copied into the mcp-host fixture
  * `TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST`.
@@ -410,7 +410,7 @@ const TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST: Record<string, unknown> = {
 }
 
 /**
- * P-01: the same request for a press on a card that is a root post
+ * The same request for a press on a card that is a root post
  * (`PRESS_ON_ROOT_CARD`). Copied into the mcp-host fixture
  * `TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST`.
  */
@@ -453,7 +453,7 @@ function expectedResultRequestHeaders(body: Record<string, unknown>): Record<str
   }
 }
 
-describe('P-01: download request for a Teams channel press', () => {
+describe('download request for a Teams channel press', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(NOW)

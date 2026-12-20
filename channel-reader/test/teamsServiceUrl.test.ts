@@ -110,7 +110,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('X26 isAllowedTeamsServiceUrl accepts only the exact Teams service host', () => {
+describe('isAllowedTeamsServiceUrl accepts only the exact Teams service host', () => {
   it('accepts https on smba.trafficmanager.net with any path', () => {
     expect(isAllowedTeamsServiceUrl(ACCEPTED_SERVICE_URL)).toBe(true)
     expect(isAllowedTeamsServiceUrl('https://smba.trafficmanager.net/')).toBe(true)
@@ -131,7 +131,7 @@ describe('X26 isAllowedTeamsServiceUrl accepts only the exact Teams service host
   })
 })
 
-describe('X26 Teams service URL callers', () => {
+describe('Teams service URL callers', () => {
   it('remembers and posts to the exact host with any path, carrying the bot token', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const { fetchMock, calls } = stubTeamsFetch()

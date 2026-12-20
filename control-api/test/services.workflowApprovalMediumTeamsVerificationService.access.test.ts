@@ -214,13 +214,13 @@ function accessInput(
   }
 }
 
-describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
+describe('userCanAccessTeamsCommunicationChannel', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     configureDirectory()
   })
 
-  it('R14: allows a direct user entry on F-T and reads the channel once and the grants once', async () => {
+  it('allows a direct user entry on F-T and reads the channel once and the grants once', async () => {
     const fixture = createGateway([fTeamsChannel()])
 
     await expect(userCanAccessTeamsCommunicationChannel(accessInput(fixture))).resolves.toBe(true)
@@ -232,7 +232,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getTeamAgents)).not.toHaveBeenCalled()
   })
 
-  it('R14: allows a team entry on the annotation variant without appName', async () => {
+  it('allows a team entry on the annotation variant without appName', async () => {
     configureDirectory({
       directAgents: { [USER]: [] },
       teamMemberships: { [USER]: [{ id: TEAM, agentNames: [HOST] }] },
@@ -252,7 +252,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getTeamAgents)).toHaveBeenCalledTimes(1)
   })
 
-  it('R9: returns false for a missing channel without reading the grants', async () => {
+  it('returns false for a missing channel without reading the grants', async () => {
     const fixture = createGateway([])
 
     await expect(
@@ -325,7 +325,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
         return channel
       },
     },
-  ])('R10: returns false without a grants read when $label', async ({ channel }) => {
+  ])('returns false without a grants read when $label', async ({ channel }) => {
     const fixtureChannel = channel()
     const fixture = createGateway([fixtureChannel])
 
@@ -341,7 +341,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getTeamAgents)).not.toHaveBeenCalled()
   })
 
-  it('R11: refuses another Host before reading the grants, while the named Host is allowed', async () => {
+  it('refuses another Host before reading the grants, while the named Host is allowed', async () => {
     const fixture = createGateway([fTeamsChannel()])
 
     // Liveness: the same user and channel accept when the caller names the
@@ -364,7 +364,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getTeamAgents)).not.toHaveBeenCalled()
   })
 
-  it('R12: returns false after reading the grants when the person holds no grant of the channel Host', async () => {
+  it('returns false after reading the grants when the person holds no grant of the channel Host', async () => {
     configureDirectory({ directAgents: { [USER]: [] } })
     const fixture = createGateway([fTeamsChannel()])
 
@@ -375,7 +375,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(listTeams)).toHaveBeenCalledTimes(1)
   })
 
-  it('R13: returns false after reading the grants when the person has no access entry', async () => {
+  it('returns false after reading the grants when the person has no access entry', async () => {
     const channel = fTeamsChannel()
     channel.spec.access = { users: ['someone-else-fixture'], teams: [] }
     const fixture = createGateway([channel])
@@ -387,7 +387,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(listTeams)).toHaveBeenCalledTimes(1)
   })
 
-  it('R15: propagates a 503 channel read and never reads the grants', async () => {
+  it('propagates a 503 channel read and never reads the grants', async () => {
     const serverError = Object.assign(new Error('HTTP-Code: 503 Message: service unavailable'), {
       code: 503,
     })
@@ -404,7 +404,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getTeamAgents)).not.toHaveBeenCalled()
   })
 
-  it('R15: propagates a timeout channel read and never reads the grants', async () => {
+  it('propagates a timeout channel read and never reads the grants', async () => {
     const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
     const fixture = createGateway([fTeamsChannel()])
     fixture.setChannelReadError(timeout)
@@ -415,7 +415,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
   })
 
-  it('R15: rejects a namespace outside the configured set before the cluster call', async () => {
+  it('rejects a namespace outside the configured set before the cluster call', async () => {
     const fixture = createGateway([fTeamsChannel()])
 
     await expect(
@@ -427,7 +427,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
   })
 
-  it('R16: propagates a getUserAgents failure and never returns false', async () => {
+  it('propagates a getUserAgents failure and never returns false', async () => {
     const grantsError = new Error('directory unavailable (fixture)')
     vi.mocked(getUserAgents).mockRejectedValue(grantsError)
     const fixture = createGateway([fTeamsChannel()])
@@ -440,7 +440,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(getUserAgents)).toHaveBeenCalledTimes(1)
   })
 
-  it('R16: propagates a listTeams failure and never returns false', async () => {
+  it('propagates a listTeams failure and never returns false', async () => {
     const grantsError = new Error('directory unavailable (fixture)')
     vi.mocked(listTeams).mockRejectedValue(grantsError)
     const fixture = createGateway([fTeamsChannel()])
@@ -453,7 +453,7 @@ describe('userCanAccessTeamsCommunicationChannel (S2)', () => {
     expect(vi.mocked(listTeams)).toHaveBeenCalledTimes(1)
   })
 
-  it('R16: propagates a getTeamAgents failure and never returns false', async () => {
+  it('propagates a getTeamAgents failure and never returns false', async () => {
     const grantsError = new Error('directory unavailable (fixture)')
     configureDirectory({
       directAgents: { [USER]: [] },
@@ -487,7 +487,7 @@ function teamsAccount(overrides: Partial<VerifiedMediumAccount> = {}): VerifiedM
   }
 }
 
-describe('Profile Teams targets (R126)', () => {
+describe('Profile Teams targets', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     configureDirectory()

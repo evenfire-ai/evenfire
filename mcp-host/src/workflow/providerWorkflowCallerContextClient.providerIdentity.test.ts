@@ -35,7 +35,7 @@ function teamsMessage(
   }
 }
 
-describe('resolveProviderWorkflowCallerContext provider identity forwarding (X12/X13/X14)', () => {
+describe('resolveProviderWorkflowCallerContext provider identity forwarding', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     fetchMock.mockReset()

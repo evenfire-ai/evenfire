@@ -21,7 +21,7 @@ const teamsIdentity: ProviderIdentity = {
   },
 }
 
-describe('allowlistProviderIdentity (X12/X13)', () => {
+describe('allowlistProviderIdentity', () => {
   it('keeps providerDirectoryUserId and drops the per-delivery serviceUrl', () => {
     const result = allowlistProviderIdentity(teamsIdentity)
 

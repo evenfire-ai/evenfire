@@ -1,5 +1,5 @@
 /**
- * X14 (S18 Host part) and X29 (S25) — a Teams turn's address is stored on a
+ * A Teams turn's address is stored on a
  * scheduled job's origin, and the cron_manage create/list/get outputs return
  * the origin without it. A later tool of the same turn that needs approval
  * stores the completed cron_manage result in the approval snapshot, where the
@@ -60,7 +60,7 @@ const OWNED_ORIGIN = {
   sender: TEAMS_SENDER,
 }
 
-describe('cron_manage origin address (X14/X29, S25)', () => {
+describe('cron_manage origin address', () => {
   const schedulers: CronScheduler[] = []
 
   function trackedScheduler(): CronScheduler {

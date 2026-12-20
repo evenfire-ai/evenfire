@@ -44,7 +44,7 @@ function context(serviceUrl?: string): WorkflowCallerContext {
   }
 }
 
-describe('workflow_trigger providerBinding address (X14)', () => {
+describe('workflow_trigger providerBinding address', () => {
   const fetchMock = vi.fn<typeof fetch>()
 
   beforeEach(() => {

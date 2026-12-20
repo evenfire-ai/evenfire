@@ -1,5 +1,5 @@
 /**
- * X12/X13 Host hop (R119-R121, S21): the attachment upload metadata header
+ * Host hop: the attachment upload metadata header
  * carries the object id and the Teams address. The Host parser copies both
  * into the identity the upload's resolve call forwards, accepts an absent
  * object id, and refuses a present value that is not a GUID.
@@ -48,7 +48,7 @@ function parse(meta: unknown) {
   return parseChannelAttachmentMetaHeader(encodeMeta(meta as ChannelAttachmentIngestMetadataV1))
 }
 
-describe('Host attachment metadata parser provider identity (X12/X13, S21)', () => {
+describe('Host attachment metadata parser provider identity', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     fetchMock.mockReset()

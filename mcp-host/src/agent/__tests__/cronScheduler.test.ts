@@ -591,7 +591,7 @@ describe('CronScheduler — hasEnabledJobs (cron×stateless D8 probe)', () => {
   })
 })
 // ---------------------------------------------------------------------------
-// X27 — log lines name the job id, never the free-text job name
+// Log lines name the job id, never the free-text job name
 // ---------------------------------------------------------------------------
 
 type CapturedLog = {
@@ -623,7 +623,7 @@ function captureCronLogs(): { lines: CapturedLog[]; clear(): void; restore(): vo
 
 const EMAIL_JOB_NAME = 'ops.fixture@example.test'
 
-describe('CronScheduler — X27 job id log lines', () => {
+describe('CronScheduler — job id log lines', () => {
   let scheduler: CronScheduler
   let captured: ReturnType<typeof captureCronLogs>
 

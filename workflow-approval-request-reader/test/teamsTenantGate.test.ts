@@ -1,4 +1,4 @@
-// B-05 (round 2): the Teams tenant gate compares the activity tenant with the channel's
+// The Teams tenant gate compares the activity tenant with the channel's
 // spec tenant byte for byte and answers 403 `teams_tenant_mismatch` otherwise. Every
 // tenant stored downstream is therefore byte-equal to the spec tenant. The refusal is
 // logged without either tenant id; `letterCaseOnly` tells a spec tenant typed in another
@@ -92,7 +92,7 @@ function allLogLines(): string[] {
   return [consoleWarn, consoleLog, consoleError].flatMap(spy => spy.mock.calls.map(call => String(call[0])))
 }
 
-describe('B-05: the Teams tenant gate logs its refusal without the tenant ids', () => {
+describe('the Teams tenant gate logs its refusal without the tenant ids', () => {
   beforeAll(async () => {
     ;({ createServer } = await import('../src/server.js'))
     controlApi = await startFakeControlApi({ slackTargets: [], teamsTargets: [TARGET] })

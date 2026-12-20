@@ -193,7 +193,7 @@ describe('GET /api/v1/internal/workflow-approval-reader/approvals/:id/can-approv
     expect(res.body.error).toBe('unsupported_medium')
   })
 
-  it('X12: rejects a non-GUID providerDirectoryUserId with 400 before reading the approval, and accepts an absent field', async () => {
+  it('rejects a non-GUID providerDirectoryUserId with 400 before reading the approval, and accepts an absent field', async () => {
     const invalid = await authedGet(
       app,
       `/api/v1/internal/workflow-approval-reader/approvals/${UUID}/can-approve?medium=teams&providerUserId=U123&providerDirectoryUserId=not-a-guid&providerWorkspaceId=T123&providerChannelId=D123&channelAlias=${ALIAS_A}`

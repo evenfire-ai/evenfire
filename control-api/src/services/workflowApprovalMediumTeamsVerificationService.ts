@@ -286,7 +286,7 @@ export async function resolveTeamsCommunicationChannelTarget(params: {
 }
 
 /**
- * X2 Teams access check for the shared external-channel functions, with the
+ * Teams access check for the shared external-channel functions, with the
  * contract of `userCanAccessSlackCommunicationChannel`: a missing channel
  * (Kubernetes 404) is false, every other read error propagates, a channel
  * without a Teams projection is false, and the person must hold the channel's
