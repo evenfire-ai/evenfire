@@ -411,7 +411,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(rows.rowCount).toBe(0)
   })
 
-  it('R107: decided without a row in the origin', async () => {
+  it('decided without a row in the origin', async () => {
     const setup = await prepare({ identity: true })
     const identity = producerDecisionIdentity(setup.approvalRequestId, {
       channelAlias: aliasFor(REF),
@@ -425,7 +425,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.status).toBe('approved')
   })
 
-  it('R108: a button of another bot card answers 403 and leaves the request pending', async () => {
+  it('a button of another bot card answers 403 and leaves the request pending', async () => {
     const setup = await prepare({ identity: true })
     const identity = producerDecisionIdentity(setup.approvalRequestId, {
       channelAlias: aliasFor(TEAMS_FIXTURE.otherTeamsRef),
@@ -448,7 +448,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.eventResult).toBe('unverified_medium')
   })
 
-  it('R109: removing the direct Host grant or the channel access entry after the card answers 403', async () => {
+  it('removing the direct Host grant or the channel access entry after the card answers 403', async () => {
     const direct = await prepare({ identity: true })
     await pool.query('DELETE FROM user_agents WHERE user_id = $1', [direct.userId])
     const directDecision = await decide({
@@ -477,7 +477,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(accessDecision.status).toBe('pending')
   })
 
-  it('R110: a decision through a Host that does not own the channel answers 403', async () => {
+  it('a decision through a Host that does not own the channel answers 403', async () => {
     const setup = await prepare({ identity: true })
     const claims = { ...setup.claims, hostRefs: [OTHER_HOST] }
 
@@ -495,7 +495,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.status).toBe('pending')
   })
 
-  it('R111: a deleted channel or a Slack-only channel answers 403', async () => {
+  it('a deleted channel or a Slack-only channel answers 403', async () => {
     const deleted = await prepare({ identity: true })
     gatewayFake.removeChannel(TEAMS_FIXTURE.namespace, F_T)
     const deletedDecision = await decide({
@@ -523,7 +523,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(slackOnlyDecision.status).toBe('pending')
   })
 
-  it('R112: a channel read failure inside the match throws, records no decision and leaves the request pending', async () => {
+  it('a channel read failure inside the match throws, records no decision and leaves the request pending', async () => {
     const setup = await prepare({ identity: true })
     gatewayFake.failGetResource(TEAMS_FIXTURE.namespace, F_T, new Error('apiserver unavailable'))
 
@@ -551,7 +551,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(canApprove.status).toBe(500)
   })
 
-  it('R113: a typed reply with the direct ref decides an approver linked by email and never by code in that conversation', async () => {
+  it('a typed reply with the direct ref decides an approver linked by email and never by code in that conversation', async () => {
     const setup = await prepare({ identity: true, emailIdentity: true })
     await projectConversationRow(setup.userId)
 
@@ -569,7 +569,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.eventResult).toBe('decided')
   })
 
-  it('R113: the typed reply with the direct ref is decided by the identity match, so a person whose channel access ends after the row was projected answers 403', async () => {
+  it('the typed reply with the direct ref is decided by the identity match, so a person whose channel access ends after the row was projected answers 403', async () => {
     const setup = await prepare({ identity: true, emailIdentity: true })
     await projectConversationRow(setup.userId)
     // The projected row stays active: the account-row match would accept this
@@ -598,7 +598,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(gatewayFake.resourceReads(F_T)).toBeGreaterThan(0)
   })
 
-  it('R114: a decision on a request whose binding has no channel ref answers 403', async () => {
+  it('a decision on a request whose binding has no channel ref answers 403', async () => {
     const setup = await prepare({ identity: true, ref: null })
     const identity = producerDecisionIdentity(setup.approvalRequestId, {
       channelAlias: aliasFor(REF),
@@ -618,7 +618,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.status).toBe('pending')
   })
 
-  it('R114: a decision on a request whose binding has no channel ref answers 403 even when the sender has an active account row in that conversation', async () => {
+  it('a decision on a request whose binding has no channel ref answers 403 even when the sender has an active account row in that conversation', async () => {
     const setup = await prepare({ identity: true, ref: null })
     // The active projected row matches the decision's alias, conversation and
     // sender: the account-row match would accept it. The Teams adapter does not
@@ -644,7 +644,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.eventResult).toBe('unverified_medium')
   })
 
-  it('R115: a Teams decision without an object id answers 403 medium_identity_not_verified', async () => {
+  it('a Teams decision without an object id answers 403 medium_identity_not_verified', async () => {
     const setup = await prepare({ identity: true })
     const identity = producerDecisionIdentity(setup.approvalRequestId, {
       channelAlias: aliasFor(REF),
@@ -665,7 +665,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.status).toBe('pending')
   })
 
-  it('R116: can-approve answers yes and the decision still refuses after the identity ends', async () => {
+  it('can-approve answers yes and the decision still refuses after the identity ends', async () => {
     const setup = await prepare({ identity: true })
     const query = `medium=teams&providerUserId=${SENDER_ID}&providerDirectoryUserId=${OBJECT_ID}&providerWorkspaceId=${TENANT}&providerChannelId=${encodeURIComponent(CONV)}&channelAlias=${aliasFor(REF)}`
 
@@ -696,7 +696,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
     expect(decision.status).toBe('pending')
   })
 
-  it('R127: a Teams decision with neither alias nor direct ref answers 403 and calls no identity match', async () => {
+  it('a Teams decision with neither alias nor direct ref answers 403 and calls no identity match', async () => {
     const setup = await prepare({ identity: true })
 
     const decision = await decide({

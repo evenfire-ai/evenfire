@@ -1373,7 +1373,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     )
   })
 
-  describe('delete of an already disabled Teams row (X23)', () => {
+  describe('delete of an already disabled Teams row', () => {
     /** A Teams identity of the person and one row of its key, left disabled by the channel's deletion. */
     async function teamsIdentityLeftByChannelDeletion(email: string) {
       const userId = await insertUser(email)
@@ -1391,7 +1391,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       return { userId, ref, identityId, rowId }
     }
 
-    it("R84: ends the person's identity with user_unlink when no other active row has the key", async () => {
+    it("ends the person's identity with user_unlink when no other active row has the key", async () => {
       const {
         userId: ana,
         identityId,
@@ -1418,7 +1418,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ])
     })
 
-    it('R85: leaves the identity of another person who now holds the key', async () => {
+    it('leaves the identity of another person who now holds the key', async () => {
       const ana = await insertUser('ana@example.test')
       const bob = await insertUser('bob@example.test')
       // Ana's identity of the key was removed by an administrator; Bob holds the
@@ -1448,7 +1448,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ])
     })
 
-    it('R86: leaves the identity when another active row has the key under another sender id', async () => {
+    it('leaves the identity when another active row has the key under another sender id', async () => {
       const {
         userId: ana,
         identityId,
@@ -1502,7 +1502,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     })
   })
 
-  describe('key-wide disable and revocation through the adapter (X7, X12)', () => {
+  describe('key-wide disable and revocation through the adapter', () => {
     async function fullIdentityRows() {
       const { rows } = await pool.query(
         `SELECT id, user_id, medium, provider_scope_id, provider_account_id, origin,
@@ -1549,7 +1549,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       }>
     }
 
-    it('R75: Slack person unlink disables the identity and every active row of the key through the Slack adapter', async () => {
+    it('Slack person unlink disables the identity and every active row of the key through the Slack adapter', async () => {
       const ana = await insertUser('r75-slack-unlink@example.test')
       const refA = addSlackChannelWithGroups('slack-a', [ana], [SENDER])
       const refB = addSlackChannelWithGroups('slack-b', [ana], [SENDER])
@@ -1586,7 +1586,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       void refB
     })
 
-    it('R75: Slack administrator removal disables the identity and rows of the key through the Slack adapter', async () => {
+    it('Slack administrator removal disables the identity and rows of the key through the Slack adapter', async () => {
       const ana = await insertUser('r75-slack-admin@example.test')
       const ref = addChannel('slack-a', [ana])
       await expect(codeLink(ana, 'slack-a')).resolves.toMatchObject({ ok: true })
@@ -1609,7 +1609,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       expect(await preferredAccountId(ana)).toBeNull()
     })
 
-    it('R75/R78: Slack retirement ends the identity with retire, disables rows and consumes a live code, leaving preferences', async () => {
+    it('Slack retirement ends the identity with retire, disables rows and consumes a live code, leaving preferences', async () => {
       const ana = await insertUser('r75-slack-retire@example.test')
       const ref = addChannel('slack-a', [ana])
       await expect(codeLink(ana, 'slack-a')).resolves.toMatchObject({ ok: true })
@@ -1641,7 +1641,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       expect(session.rows[0]?.consumed_at).not.toBeNull()
     })
 
-    it('R76/R80: Teams person unlink disables both sender-id rows by the object-id key and removes each association with its sender id', async () => {
+    it('Teams person unlink disables both sender-id rows by the object-id key and removes each association with its sender id', async () => {
       const ana = await insertUser('r76-teams-unlink@example.test')
       const refA = addTeamsChannel('teams-a', {
         users: [ana],
@@ -1704,7 +1704,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       void channelB
     })
 
-    it('R77: Teams administrator removal ends the identity admin_removal, disables rows of the key and clears preferences', async () => {
+    it('Teams administrator removal ends the identity admin_removal, disables rows of the key and clears preferences', async () => {
       const ana = await insertUser('r77-teams-admin@example.test')
       const ref = addTeamsChannel('teams-a', { users: [ana] })
       await insertTeamsIdentity(ana)
@@ -1738,7 +1738,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       expect(await preferredAccountId(ana)).toBeNull()
     })
 
-    it('R78: Teams retirement disables the identity with retire, projected rows and a live code, leaving preferences', async () => {
+    it('Teams retirement disables the identity with retire, projected rows and a live code, leaving preferences', async () => {
       const ana = await insertUser('r78-teams-retire@example.test')
       const ref = addTeamsChannel('teams-a', { users: [ana] })
       await insertTeamsIdentity(ana)
@@ -1777,7 +1777,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ['Discord row', 'discord', 'guild-fixture', 'discord-user-fixture'],
       ['Slack row without workspace', 'slack', null, SENDER],
     ] as const)(
-      'R79: %s keeps the plain disable on a person unlink',
+      '%s keeps the plain disable on a person unlink',
       async (_label, medium, workspace, providerUserId) => {
         const ana = await insertUser(`r79-unlink-${medium}@example.test`)
         const identityId =
@@ -1831,7 +1831,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ['Discord row', 'discord', 'guild-fixture', 'discord-user-fixture'],
       ['Slack row without workspace', 'slack', null, SENDER],
     ] as const)(
-      'R79: %s keeps the plain disable on an administrator removal',
+      '%s keeps the plain disable on an administrator removal',
       async (_label, medium, workspace, providerUserId) => {
         const ana = await insertUser(`r79-admin-${medium}@example.test`)
         const identityId =
@@ -1875,7 +1875,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       }
     )
 
-    it('R80: the key-wide disabler with the Teams adapter disables both sender-id rows by the object-id column', async () => {
+    it('the key-wide disabler with the Teams adapter disables both sender-id rows by the object-id column', async () => {
       const ana = await insertUser('r80-teams-key@example.test')
       const ref = addTeamsChannel('teams-a', { users: [ana] })
       await insertTeamsIdentity(ana)
@@ -1912,7 +1912,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       })
     })
 
-    it('R87: a Teams message resolve racing a person unlink of the key leaves no active identity and no active row of the key', async () => {
+    it('a Teams message resolve racing a person unlink of the key leaves no active identity and no active row of the key', async () => {
       const ana = await insertUser('r87-teams@example.test')
       const raceRef = addTeamsChannel('teams-race', { users: [ana] })
       await insertTeamsIdentity(ana)
@@ -1963,7 +1963,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       void raceRef
     })
 
-    it('R87: a Slack message resolve racing a person unlink of the key leaves no active identity and no active row of the key', async () => {
+    it('a Slack message resolve racing a person unlink of the key leaves no active identity and no active row of the key', async () => {
       const ana = await insertUser('r87-slack@example.test')
       const raceRef = addChannel('slack-race', [ana])
       const oldRef = addChannel('slack-old', [ana])
@@ -2010,7 +2010,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     })
 
     it.each(['user_unlink', 'admin_removal'] as const)(
-      'R172: Teams key ended by %s treats a mixed-case object id as the same key, refuses with 404 and no lookup, and a new code links it',
+      'Teams key ended by %s treats a mixed-case object id as the same key, refuses with 404 and no lookup, and a new code links it',
       async reason => {
         const ana = await insertUser(`r172-${reason}@example.test`)
         addTeamsChannel(TEAMS_FIXTURE.teamsChannelName, { users: [ana] })

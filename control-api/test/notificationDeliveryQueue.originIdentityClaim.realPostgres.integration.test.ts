@@ -862,8 +862,8 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
   })
 
   // Teams claims by channel ref need the ref and an active Teams identity;
-  // ack matches the identity's recipient id. The decision cases follow X8
-  // (R114 and R107).
+  // ack matches the identity's recipient id. The decision cases cover a binding
+  // without a channel ref and an active identity with a matching binding ref.
   describe('Teams base comparison', () => {
     async function teamsSetup() {
       const s = scenario()
@@ -997,7 +997,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
       expect(await state()).toMatchObject({ status: 'sent', attempts: 1 })
     })
 
-    it('R114 refuses a Teams decision whose binding has no channel ref with or without a row in the origin, and R107 decides an active Teams identity with a matching binding ref without a row in the origin', async () => {
+    it('refuses a Teams decision whose binding has no channel ref with or without a row in the origin, and decides an active Teams identity with a matching binding ref without a row in the origin', async () => {
       const alias = (ref: string) => createHash('sha256').update(ref).digest('hex').slice(0, 16)
       const tenant = TEAMS_FIXTURE.tenantId
       const conversation = TEAMS_FIXTURE.conversationId
@@ -1049,7 +1049,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
         return userId
       }
 
-      // R114: no binding ref, with and without an account row in the origin.
+      // No binding ref, with and without an account row in the origin.
       const noRefBinding = {
         medium: 'teams',
         providerChannelId: conversation,
@@ -1109,7 +1109,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
         status: 'pending',
       })
 
-      // R107: an active Teams identity with the object id and a binding whose
+      // An active Teams identity with the object id and a binding whose
       // ref matches the click's alias is decided with no row in the origin.
       const linkedUser = await addUserWithTrigger()
       await pool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1, $2)`, [

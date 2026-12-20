@@ -485,7 +485,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('accepted paths', () => {
-    it('R27: an account row of the conversation for the object id and ref resolves the row user after one access check', async () => {
+    it('an account row of the conversation for the object id and ref resolves the row user after one access check', async () => {
       const user = await insertUser('r27@example.test')
       await grantAccess(user, F_T)
       await insertTeamsAccount({ userId: user })
@@ -512,7 +512,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       })
     })
 
-    it('R28: an account row of the conversation for another ref projects a row for the receiving channel with sender id and object id', async () => {
+    it('an account row of the conversation for another ref projects a row for the receiving channel with sender id and object id', async () => {
       const user = await insertUser('r28@example.test')
       await grantAccess(user, F_T)
       const otherRef = TEAMS_FIXTURE.otherTeamsRef
@@ -538,7 +538,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       })
     })
 
-    it("R29: an active row with no object id is not matched at step 1; the sender continues to the active identity and that user gets the conversation's keyed row", async () => {
+    it("an active row with no object id is not matched at step 1; the sender continues to the active identity and that user gets the conversation's keyed row", async () => {
       const legacy = await insertUser('r29-legacy@example.test')
       const linked = await insertUser('r29-linked@example.test')
       await grantAccess(linked, F_T)
@@ -571,7 +571,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       ])
     })
 
-    it('R30: an active identity without a row projects the row with sender id and object id', async () => {
+    it('an active identity without a row projects the row with sender id and object id', async () => {
       const user = await insertUser('r30@example.test')
       await grantAccess(user, F_T)
       await insertTeamsIdentity({ userId: user })
@@ -598,7 +598,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       ])
     })
 
-    it('R43: a linked person resolves by identity without a lookup even when the address is absent or unsupported', async () => {
+    it('a linked person resolves by identity without a lookup even when the address is absent or unsupported', async () => {
       const user = await insertUser('r43@example.test')
       await grantAccess(user, F_T)
       await insertTeamsIdentity({ userId: user })
@@ -614,7 +614,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(gatewayFake.secretReads(TEAMS_FIXTURE.teamsSecretName)).toBe(0)
     })
 
-    it('R50: an email lookup with one accessible user writes an email identity and one projected row with both ids and logs the link', async () => {
+    it('an email lookup with one accessible user writes an email identity and one projected row with both ids and logs the link', async () => {
       const user = await insertUser('r50@example.test')
       await grantAccess(user, F_T)
       botFake.setMemberAnswer(memberAnswer({ email: 'r50@example.test' }))
@@ -666,7 +666,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     })
 
-    it('canonical X12: mixed-case object ids share one lower-case identity key and one projected row', async () => {
+    it('mixed-case object ids share one lower-case identity key and one projected row', async () => {
       const user = await insertUser('canonical@example.test')
       await grantAccess(user, F_T)
       const mixedCase = 'A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D'
@@ -703,7 +703,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(await accounts()).toHaveLength(1)
     })
 
-    it('R56: two bots of one person in one conversation keep one identity by object id and one row per sender id and ref', async () => {
+    it('two bots of one person in one conversation keep one identity by object id and one row per sender id and ref', async () => {
       const user = await insertUser('r56@example.test')
       await grantAccess(user, F_T)
       botFake.setMemberAnswer(memberAnswer({ email: 'r56@example.test' }))
@@ -730,7 +730,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       )
     })
 
-    it('R128: two attachment uploads then the message make three resolves, one member lookup, one identity and one projected row', async () => {
+    it('two attachment uploads then the message make three resolves, one member lookup, one identity and one projected row', async () => {
       const user = await insertUser('r128@example.test')
       await grantAccess(user, F_T)
       botFake.setMemberAnswer(memberAnswer({ email: 'r128@example.test' }))
@@ -796,7 +796,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     })
   })
 
-  describe('rows the previous image wrote without a directory id (B-02)', () => {
+  describe('rows the previous image wrote without a directory id', () => {
     // A legacy row is what the previous image's Teams code confirm writes after
     // migration 0170 (during the rollout or after a rollback):
     // `INSERT INTO workflow_approval_medium_accounts (user_id, medium,
@@ -824,7 +824,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       return rows[0]!.preferred_account_id
     }
 
-    it('R55: an active Teams row the previous image wrote without a directory id is disabled, and the sender is linked by email on the first message', async () => {
+    it('an active Teams row the previous image wrote without a directory id is disabled, and the sender is linked by email on the first message', async () => {
       const user = await insertUser('r55-same@example.test')
       await grantAccess(user, F_T)
       const legacyRow = await insertTeamsAccount({ userId: user, objectId: null })
@@ -870,7 +870,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(botFake.calls.token).toHaveLength(1)
     })
 
-    it('R55: a previous-image row of another user is disabled, and the email-matched user is linked', async () => {
+    it('a previous-image row of another user is disabled, and the email-matched user is linked', async () => {
       const previousUser = await insertUser('r55-previous@example.test')
       const matchedUser = await insertUser('r55-matched@example.test')
       // Only the email-matched user is granted access to the channel.
@@ -910,7 +910,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(await preferredAccountOf(previousUser)).toBeNull()
     })
 
-    it("R55: a sender whose key already has an identity gets the conversation's row with the directory id over a previous-image row", async () => {
+    it("a sender whose key already has an identity gets the conversation's row with the directory id over a previous-image row", async () => {
       // The identity mirrors the email identity that linkIdentityAndAccountByEmail
       // writes (insertIdentity(..., 'email'), externalChannelIdentityService.ts:692,
       // :789-795). Sequence that produces this state: the person is email-linked
@@ -945,7 +945,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       ])
     })
 
-    it("R55: a resolve that step 1 answered from another channel's row never disables the receiving channel's keyed row", async () => {
+    it("a resolve that step 1 answered from another channel's row never disables the receiving channel's keyed row", async () => {
       const user = await insertUser('r55-two-refs@example.test')
       await grantAccess(user, F_T)
       setTeamsChannel({ name: TEAMS_FIXTURE.otherTeamsChannelName, accessUsers: [user] })
@@ -990,7 +990,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         other: { ref: TEAMS_FIXTURE.otherTeamsRef },
       },
     ])(
-      'R55-D03: a previous-image row of the same sender in $title is left active with its preference',
+      'a previous-image row of the same sender in $title is left active with its preference',
       async ({ other }) => {
         const user = await insertUser('r55-d03@example.test')
         await grantAccess(user, F_T)
@@ -1032,7 +1032,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('refusals', () => {
-    it('R26: a Teams message without tenant is refused by the route; without object id it answers 404, logs the channel ref and reads no channel, Secret or member', async () => {
+    it('a Teams message without tenant is refused by the route; without object id it answers 404, logs the channel ref and reads no channel, Secret or member', async () => {
       const routeUser = await insertUser('r26-route@example.test')
       void routeUser
       const missingTenant = await resolveThroughRoute({
@@ -1078,7 +1078,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     })
 
-    it('R41: a message tenant that differs from the channel tenant answers 404 without a Secret read, token or member call', async () => {
+    it('a message tenant that differs from the channel tenant answers 404 without a Secret read, token or member call', async () => {
       const capture = captureLogs()
       try {
         const answer = await resolveThroughRoute(resolveBodyFor({ tenantId: OTHER_TENANT }))
@@ -1108,7 +1108,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       ['other host', 'https://example.test/teams/'],
       ['http scheme', 'https://smba.trafficmanager.net.evil.test/'],
     ])(
-      'R42: a message with %s address answers 404 without a token request, member call or stored row',
+      'a message with %s address answers 404 without a token request, member call or stored row',
       async (_label, serviceUrl) => {
         const capture = captureLogs()
         try {
@@ -1134,7 +1134,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     )
 
-    it('R44: a channel without a Teams projection, a missing Secret and a Secret holding only the Slack token fail the lookup with 502 and store nothing', async () => {
+    it('a channel without a Teams projection, a missing Secret and a Secret holding only the Slack token fail the lookup with 502 and store nothing', async () => {
       const trap = await insertUser('r44@example.test')
       await grantAccess(trap, F_T)
       const capture = captureLogs()
@@ -1208,7 +1208,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         },
       ],
     ] as const)(
-      'R45: %s answers 502 email_lookup_failed and stores nothing',
+      '%s answers 502 email_lookup_failed and stores nothing',
       async (_label, scripted) => {
         if ('token' in scripted) botFake.setTokenAnswer(scripted.token as never)
         if ('member' in scripted) botFake.setMemberAnswer(scripted.member as never)
@@ -1234,7 +1234,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     )
 
-    it('R46: 404 MemberNotFoundInConversation answers 404 medium_account_not_found and stores nothing', async () => {
+    it('404 MemberNotFoundInConversation answers 404 medium_account_not_found and stores nothing', async () => {
       botFake.setMemberAnswer({
         kind: 'json',
         status: 404,
@@ -1273,7 +1273,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       ['answer object id absent', { aadObjectId: undefined }],
       ['email empty', { email: '' }],
     ])(
-      'R47: %s answers 404 and remembers provider_only with no email stored',
+      '%s answers 404 and remembers provider_only with no email stored',
       async (_label, override) => {
         botFake.setMemberAnswer(memberAnswer(override))
         const capture = captureLogs()
@@ -1311,7 +1311,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     )
 
-    it('R48: an email that matches no active user or two active users answers 404 and remembers no_user_match', async () => {
+    it('an email that matches no active user or two active users answers 404 and remembers no_user_match', async () => {
       const first = await insertUser('two@example.test')
       const second = await insertUser('TWO@example.test')
       void first
@@ -1357,7 +1357,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     })
 
-    it('R49: one user without access answers 403 and remembers match_denied with the user and no email', async () => {
+    it('one user without access answers 403 and remembers match_denied with the user and no email', async () => {
       const user = await insertUser('r49@example.test')
       botFake.setMemberAnswer(memberAnswer({ email: 'r49@example.test' }))
       const capture = captureLogs()
@@ -1415,7 +1415,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
 
   describe('blocked, Host and access', () => {
     it.each(['user_unlink', 'admin_removal'] as const)(
-      'R31: a key ended with %s answers 404 without a channel or member read and writes nothing',
+      'a key ended with %s answers 404 without a channel or member read and writes nothing',
       async reason => {
         const user = await insertUser(`r31-${reason}@example.test`)
         await grantAccess(user, F_T)
@@ -1435,7 +1435,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     )
 
-    it('R32: an unlinked sender on a channel of another Host answers 403 at step 3 before the remembered sender and credentials are read', async () => {
+    it('an unlinked sender on a channel of another Host answers 403 at step 3 before the remembered sender and credentials are read', async () => {
       setTeamsChannel({ hostRef: OTHER_HOST })
       await insertRemembered({ outcome: 'provider_only', attemptCount: 1 })
 
@@ -1453,7 +1453,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(await accounts()).toEqual([])
     })
 
-    it('R33: the named Host owns the caller but the channel belongs to another Host; a row hit answers 403 and writes nothing', async () => {
+    it('the named Host owns the caller but the channel belongs to another Host; a row hit answers 403 and writes nothing', async () => {
       const user = await insertUser('r33@example.test')
       await grantHost(user, HOST)
       setTeamsChannel({ hostRef: OTHER_HOST, accessUsers: [user] })
@@ -1475,7 +1475,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(gatewayFake.secretReads(TEAMS_FIXTURE.teamsSecretName)).toBe(0)
     })
 
-    it('R34: after a link, removing the direct Host grant answers 403 and writes nothing', async () => {
+    it('after a link, removing the direct Host grant answers 403 and writes nothing', async () => {
       const user = await insertUser('r34-direct@example.test')
       await grantAccess(user, F_T)
       await insertTeamsIdentity({ userId: user })
@@ -1498,7 +1498,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(botFake.calls.member).toHaveLength(0)
     })
 
-    it('R34: after a link through a team, removing the team membership removes the Host grant and answers 403', async () => {
+    it('after a link through a team, removing the team membership removes the Host grant and answers 403', async () => {
       const user = await insertUser('r34-team@example.test')
       const teamId = await grantAccess(user, F_T, 'team')
       await insertTeamsAccount({ userId: user })
@@ -1519,7 +1519,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     })
 
     it.each(['row', 'identity'] as const)(
-      'R35: the Slack-only F-S channel refuses a Teams sender found at step 1 or 2 (%s)',
+      'the Slack-only F-S channel refuses a Teams sender found at step 1 or 2 (%s)',
       async source => {
         const user = await insertUser(`r35-${source}@example.test`)
         await grantAccess(user, F_S)
@@ -1539,7 +1539,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     )
 
-    it('R156: an identity hit on a channel of another Host answers 403 and projects no row', async () => {
+    it('an identity hit on a channel of another Host answers 403 and projects no row', async () => {
       const user = await insertUser('r156@example.test')
       await grantHost(user, HOST)
       setTeamsChannel({ hostRef: OTHER_HOST })
@@ -1557,7 +1557,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(botFake.calls.member).toHaveLength(0)
     })
 
-    it('R157: with the Host grant intact but no access entry the row is refused; adding the entry resolves it', async () => {
+    it('with the Host grant intact but no access entry the row is refused; adding the entry resolves it', async () => {
       const user = await insertUser('r157@example.test')
       await grantHost(user, HOST)
       await insertTeamsAccount({ userId: user })
@@ -1574,7 +1574,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(accepted).toEqual({ status: 200, body: { userId: user } })
     })
 
-    it('R36: a channel read that fails inside the access check is thrown to the route and writes nothing', async () => {
+    it('a channel read that fails inside the access check is thrown to the route and writes nothing', async () => {
       const user = await insertUser('r36@example.test')
       await grantAccess(user, F_T)
       await insertTeamsAccount({ userId: user })
@@ -1591,7 +1591,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('remembered senders', () => {
-    it('R37: a valid remembered sender answers 404 without a member call and counts the attempt', async () => {
+    it('a valid remembered sender answers 404 without a member call and counts the attempt', async () => {
       await insertRemembered({ outcome: 'provider_only', attemptCount: 1 })
 
       const answer = await resolveThroughRoute(resolveBodyFor())
@@ -1606,7 +1606,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     })
 
     it.each(['no_user_match', 'match_denied'] as const)(
-      'R38: a remembered %s sender gets a new member call after a user email changes',
+      'a remembered %s sender gets a new member call after a user email changes',
       async outcome => {
         const user = await insertUser('r38@example.test')
         await grantAccess(user, F_T)
@@ -1625,7 +1625,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       }
     )
 
-    it('R39: a remembered provider_only sender gets no member call for a day whatever changes in Evenfire', async () => {
+    it('a remembered provider_only sender gets no member call for a day whatever changes in Evenfire', async () => {
       const user = await insertUser('r39@example.test')
       await grantAccess(user, F_T)
       await insertRemembered({
@@ -1644,7 +1644,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect((await remembered())[0]).toMatchObject({ attempt_count: 2, outcome: 'provider_only' })
     })
 
-    it('R40: a remembered match_denied sender whose user now has access passes the access check and makes a new member call', async () => {
+    it('a remembered match_denied sender whose user now has access passes the access check and makes a new member call', async () => {
       const user = await insertUser('r40@example.test')
       await grantAccess(user, F_T)
       await insertRemembered({
@@ -1663,7 +1663,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       ])
     })
 
-    it('R40 witness: a remembered match_denied sender whose user still has no access answers 403 without a member call', async () => {
+    it('a remembered match_denied sender whose user still has no access answers 403 without a member call', async () => {
       const user = await insertUser('r40-denied@example.test')
       await insertRemembered({
         outcome: 'match_denied',

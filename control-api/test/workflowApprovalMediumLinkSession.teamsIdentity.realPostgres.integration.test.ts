@@ -201,7 +201,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     app = instance
   })
 
-  it('R59: a Teams confirm with object id writes a code identity and a confirmed row with both ids', async () => {
+  it('a Teams confirm with object id writes a code identity and a confirmed row with both ids', async () => {
     const user = await insertUser('r59@example.test')
     const session = await createSession(user)
 
@@ -236,7 +236,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     expect(state.sessions).toEqual([{ id: session.id, consumed: true }])
   })
 
-  it('canonical X12: a Teams confirm with a mixed-case object id stores the lower-case identity key and directory id', async () => {
+  it('a Teams confirm with a mixed-case object id stores the lower-case identity key and directory id', async () => {
     const user = await insertUser('canonical-confirm@example.test')
     const mixed = 'A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D'
     const session = await createSession(user)
@@ -253,7 +253,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     ])
   })
 
-  it('R60: a person with an email identity keeps it and an existing projected row becomes confirmed', async () => {
+  it('a person with an email identity keeps it and an existing projected row becomes confirmed', async () => {
     const user = await insertUser('r60@example.test')
     const identity = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
@@ -295,7 +295,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     ])
   })
 
-  it('R61: a code confirm whose key is active for another person answers medium_identity_already_bound and leaves the session unconsumed', async () => {
+  it('a code confirm whose key is active for another person answers medium_identity_already_bound and leaves the session unconsumed', async () => {
     const ana = await insertUser('r61-ana@example.test')
     const bob = await insertUser('r61-bob@example.test')
     await pool.query(
@@ -315,7 +315,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     expect(state.sessions).toEqual([{ id: session.id, consumed: false }])
   })
 
-  it('R62: a key ended by user_unlink of the same person is re-activated with origin code', async () => {
+  it('a key ended by user_unlink of the same person is re-activated with origin code', async () => {
     const user = await insertUser('r62-unlink@example.test')
     const prior = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
@@ -343,7 +343,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     expect(state.accounts).toHaveLength(1)
   })
 
-  it('R62: a key ended by admin_removal inserts a new active code identity and keeps the old one disabled', async () => {
+  it('a key ended by admin_removal inserts a new active code identity and keeps the old one disabled', async () => {
     const user = await insertUser('r62-admin@example.test')
     const prior = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
@@ -371,7 +371,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     expect(state.accounts).toHaveLength(1)
   })
 
-  it('R63: the confirm route answers 409 teams_directory_id_missing without consuming the session, and the same code still confirms later', async () => {
+  it('the confirm route answers 409 teams_directory_id_missing without consuming the session, and the same code still confirms later', async () => {
     const user = await insertUser('r63@example.test')
     await pool.query(`INSERT INTO user_agents(user_id, agent_name) VALUES ($1, $2)`, [user, HOST])
     gatewayFake.setChannel(teamsFixtureChannel({ accessUsers: [user] }))
@@ -413,7 +413,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     )
   })
 
-  it('R65: when the channel spec write fails after the confirm commits, the response is 5xx while the person stays linked and resolvable', async () => {
+  it('when the channel spec write fails after the confirm commits, the response is 5xx while the person stays linked and resolvable', async () => {
     const user = await insertUser('r65@example.test')
     await pool.query(`INSERT INTO user_agents(user_id, agent_name) VALUES ($1, $2)`, [user, HOST])
     gatewayFake.setChannel(teamsFixtureChannel({ accessUsers: [user] }))

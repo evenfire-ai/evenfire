@@ -1528,7 +1528,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     }
 
     // A solo delete of a disabled row by the person who holds its key, with no
-    // active row of the key before the round, ends that identity (X23), on
+    // active row of the key before the round, ends that identity, on
     // both media.
     if (soloDeleteAcct !== null && activeRowBeforeDelete === false) {
       const result = opResults[0]!
@@ -1985,13 +1985,13 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     return rows.map(row => row.query)
   }
 
-  // R53: the key is ended (`admin_removal`) between the email link's
+  // The key is ended (`admin_removal`) between the email link's
   // blocked-key read and its insert. The link's in-transaction read of the key
   // waits on the lock of the removed identity, held by a code confirm of the
   // same person that inserts a new identity, and then sees only the removed
   // identity: the link writes nothing and answers without a person.
   it.each(MEDIA)(
-    'R53: a %s email link that waits on a removed identity locked by a code re-link of the same person answers without a person and writes no row',
+    'a %s email link that waits on a removed identity locked by a code re-link of the same person answers without a person and writes no row',
     async medium => {
       await setupRun({
         access: { TA: [0, 1, 2], TB: [0, 1, 2], SA: [0, 1, 2], SB: [0, 1, 2] },
