@@ -71,7 +71,7 @@ export type ExternalChannelRemoveChannelAssociationsParams = {
 }
 
 /**
- * The medium adapter of X1: the eight provider-specific members the shared
+ * The medium adapter: the eight provider-specific members the shared
  * external-channel functions take instead of hard-coding Slack.
  */
 export type ExternalChannelMediumAdapter = {

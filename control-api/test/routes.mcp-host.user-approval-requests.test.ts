@@ -1444,7 +1444,7 @@ describe('User Approval Request Routes', () => {
       })
     })
 
-    it('X12: accepts an optional providerDirectoryUserId, rejects a non-GUID and passes mixed case unchanged to the service', async () => {
+    it('accepts an optional providerDirectoryUserId, rejects a non-GUID and passes mixed case unchanged to the service', async () => {
       const token = issueProviderDecisionControlToken()
       const mixed = 'A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C6D'
       const providerIdentity = {
@@ -1938,7 +1938,7 @@ describe('User Approval Request Routes', () => {
       ).not.toHaveBeenCalled()
     })
 
-    it('X12: accepts an absent providerDirectoryUserId and rejects a non-GUID before resolving', async () => {
+    it('accepts an absent providerDirectoryUserId and rejects a non-GUID before resolving', async () => {
       const token = issueResolveControlToken()
       const mixed = 'A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C6D'
 
@@ -2291,7 +2291,7 @@ describe('User Approval Request Routes', () => {
       })
     })
 
-    it('X12: accepts an absent providerDirectoryUserId on pending search and rejects a non-GUID with 400', async () => {
+    it('accepts an absent providerDirectoryUserId on pending search and rejects a non-GUID with 400', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       const invalid = await request(app)
         .post('/api/v1/workflow-approvals/pending/resolve')
@@ -3092,7 +3092,7 @@ describe('User Approval Request Routes', () => {
       expect(await stored()).toBe(afterFirst)
     })
 
-    it('X12: rejects a non-GUID providerDirectoryUserId with 400, requires the Teams object id with 409, and passes mixed case unchanged', async () => {
+    it('rejects a non-GUID providerDirectoryUserId with 400, requires the Teams object id with 409, and passes mixed case unchanged', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       const mixed = 'A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C6D'
       const teamsBody = {

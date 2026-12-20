@@ -42,23 +42,23 @@ import {
 // several confirms and the channel and row writes interleave.
 //
 // Checked at rest, with every promise settled:
-// - Safety-1: every channel write and every account write was made by a
+// - Read host: every channel write and every account write was made by a
 //   confirm whose token hostRefs contain the hostRef of the last read of that
 //   channel inside the same confirm;
 // - each written channel's last read hostRef is one of the body hostRefs named
 //   for that channel;
-// - S2: every channel write and every account write was made by a confirm
+// - Row owner: every channel write and every account write was made by a confirm
 //   whose token hostRefs contain the stored owner (issuingHostRef) of the row
 //   the confirm locked;
-// - S1: each confirm gives the same answer and the same whole trace, `get`
+// - Owner isolation: each confirm gives the same answer and the same whole trace, `get`
 //   lines included, when the same commands run in the same scheduler order
 //   against a store where, from the lookup of that one confirm only, the rows
 //   whose issuingHostRef is not in its token hostRefs are hidden; every other
 //   statement, every other confirm, issuance, accounts and channel state stay
 //   shared and unfiltered;
-// - Liveness-2: a confirm that answered other than 200 changed no challenge it
+// - Locked rows only: a confirm that answered other than 200 changed no challenge it
 //   did not lock;
-// - Cost-1: per confirm there is no `get` before the lookup, at most one `get`
+// - Read budget: per confirm there is no `get` before the lookup, at most one `get`
 //   before the first `mutate`, a lookup whenever at least one named pair is a
 //   Kubernetes name, and no `get` when the lookup selected no row; gateway
 //   writes read the channel store without a counted `get`.
@@ -690,7 +690,7 @@ describe('Telegram code confirm model', () => {
           for (const record of world.confirms.values()) {
             expect(record.response).toBeDefined()
             expect(`${record.id} ${record.response}`).not.toMatch(/ threw /)
-            // Safety-1.
+            // Read host.
             for (const write of [...record.writes, ...record.accountWrites]) {
               expect({
                 confirm: record.id,
@@ -714,7 +714,7 @@ describe('Telegram code confirm model', () => {
                 channel: write.name,
                 bodyHostsIncludeLastRead: true,
               })
-              // S2.
+              // Row owner.
               expect({
                 confirm: record.id,
                 channel: write.name,
@@ -729,7 +729,7 @@ describe('Telegram code confirm model', () => {
                 lockedOwnerInTokenHostRefs: true,
               })
             }
-            // Liveness-2.
+            // Locked rows only.
             if (record.response !== '200') {
               for (const id of record.written) {
                 expect({ confirm: record.id, written: id, locked: record.locked.has(id) }).toEqual({
@@ -739,7 +739,7 @@ describe('Telegram code confirm model', () => {
                 })
               }
             }
-            // Cost-1.
+            // Read budget.
             const firstMutate = record.trace.findIndex(line => line.startsWith('mutate '))
             const getsBeforeFirstMutate = record.trace
               .slice(0, firstMutate === -1 ? undefined : firstMutate)
@@ -758,7 +758,7 @@ describe('Telegram code confirm model', () => {
             }
           }
 
-          // S1.
+          // Owner isolation.
           const order = scheduler.report().map(task => String(task.label))
           for (const record of world.confirms.values()) {
             const replayed = await replayFor(world.executed, order, record)

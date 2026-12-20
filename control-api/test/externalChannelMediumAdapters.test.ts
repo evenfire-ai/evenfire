@@ -71,7 +71,7 @@ describe('externalChannelMediumAdapterFor', () => {
 })
 
 describe('ExternalChannelMediumAdapter members', () => {
-  it('each adapter has the eight members of X1', () => {
+  it('each adapter has the eight members', () => {
     const members = [
       'accountRowKey',
       'canAccessChannel',

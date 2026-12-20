@@ -297,7 +297,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('Teams member lookup: address check (X4)', () => {
+describe('Teams member lookup: address check', () => {
   it.each([
     { label: 'absent serviceUrl', serviceUrl: null },
     { label: 'empty serviceUrl', serviceUrl: '' },
@@ -353,7 +353,7 @@ describe('Teams member lookup: address check (X4)', () => {
   })
 })
 
-describe('Teams member lookup: tenant check (X4)', () => {
+describe('Teams member lookup: tenant check', () => {
   it.each([
     { label: 'another tenant', providerWorkspaceId: OTHER_TENANT },
     { label: 'an absent tenant', providerWorkspaceId: null },
@@ -378,7 +378,7 @@ describe('Teams member lookup: tenant check (X4)', () => {
   )
 })
 
-describe('Teams member lookup: missing channel, projection or credentials (X4)', () => {
+describe('Teams member lookup: missing channel, projection or credentials', () => {
   it('fails when the channel is missing (404)', async () => {
     const gateway = createLookupGateway({ channel: null })
     const connector = installBotConnectorFake()
@@ -541,7 +541,7 @@ describe('Teams member lookup: missing channel, projection or credentials (X4)',
   })
 })
 
-describe('Teams member lookup: token exchange failures (X4)', () => {
+describe('Teams member lookup: token exchange failures', () => {
   it.each<{ label: string; answer: FakeAnswer; providerError: string }>([
     {
       label: 'a refused token exchange (400)',
@@ -625,7 +625,7 @@ function botConnectorError(code: string): { error: { code: string; message: stri
   return { error: { code, message: 'fixture message' } }
 }
 
-describe('Teams member lookup: member request outcomes (X4)', () => {
+describe('Teams member lookup: member request outcomes', () => {
   it.each<{ label: string; answer: FakeAnswer; outcome: string; providerError: string }>([
     {
       label: '403 BotNotInConversationRoster',
@@ -765,7 +765,7 @@ describe('Teams member lookup: member request outcomes (X4)', () => {
   })
 })
 
-describe('Teams member lookup: acceptance conditions (X4)', () => {
+describe('Teams member lookup: acceptance conditions', () => {
   it('returns email for a 200 that passes all five conditions and sends the provider requests as specified', async () => {
     const gateway = createLookupGateway()
     const connector = installBotConnectorFake()
