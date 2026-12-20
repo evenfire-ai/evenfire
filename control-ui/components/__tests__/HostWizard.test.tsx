@@ -801,15 +801,22 @@ describe('HostWizard — incomplete team membership', () => {
     const unknownAlice = screen.getByRole('option', { name: /alice.*access unknown/i })
     expect(unknownAlice).toHaveAttribute('aria-disabled', 'true')
     expect(unknownAlice).not.toHaveAttribute('aria-selected')
+    const unknownBob = screen.getByRole('option', { name: /bob.*access unknown/i })
+    expect(unknownBob).toHaveAttribute('aria-disabled', 'true')
+    expect(unknownBob).not.toHaveAttribute('aria-selected')
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
     fireEvent.click(unknownAlice)
     expect(unknownAlice).not.toHaveAttribute('aria-selected')
     expect(screen.getByText(/member selection is paused/i)).toBeInTheDocument()
+    expect(api.updateAgentUsers).not.toHaveBeenCalled()
+    expect(api.updateAgentTeams).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() =>
       expect(
         screen.queryByText(/some team memberships could not be loaded/i)
       ).not.toBeInTheDocument()
     )
+    expect(screen.getByRole('button', { name: 'Next' })).not.toBeDisabled()
     expect(screen.getByRole('option', { name: /alice.*Engineering/i })).toHaveAttribute(
       'aria-selected',
       'true'

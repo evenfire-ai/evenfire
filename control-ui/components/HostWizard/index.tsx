@@ -625,7 +625,7 @@ export function HostWizard({
             id: member.id,
             email: member.email,
             name: member.name ?? null,
-            displayName: member.display_name ?? null,
+            displayName: null,
           })
         }
       }
@@ -636,8 +636,7 @@ export function HostWizard({
     () =>
       visibleUsers.map(user => {
         const inherited = Boolean(inheritedTeamsByUser[user.id]?.length)
-        const selectionUnknown =
-          selectedMembershipIncomplete && !inherited && !selectedUserIds.includes(user.id)
+        const selectionUnknown = selectedMembershipIncomplete
         return {
           value: user.id,
           label: user.displayName || user.name || user.email,
@@ -648,7 +647,7 @@ export function HostWizard({
           selectionUnknown,
         }
       }),
-    [visibleUsers, inheritedTeamsByUser, selectedMembershipIncomplete, selectedUserIds]
+    [visibleUsers, inheritedTeamsByUser, selectedMembershipIncomplete]
   )
   const teamAccessOptions = useMemo(
     () =>
@@ -689,7 +688,10 @@ export function HostWizard({
     ]
   )
 
-  const canNext = useMemo(() => isStepValid(step, validationState), [step, validationState])
+  const canNext = useMemo(
+    () => isStepValid(step, validationState) && !(step >= 2 && selectedMembershipIncomplete),
+    [step, validationState, selectedMembershipIncomplete]
+  )
 
   const loadDirectory = useCallback(async () => {
     setDirectoryLoading(true)
@@ -738,6 +740,7 @@ export function HostWizard({
   const canJumpToStep = useMemo(
     () => (targetStep: number) => {
       if (targetStep <= step) return true
+      if (targetStep > 2 && selectedMembershipIncomplete) return false
       for (let i = 0; i < targetStep; i += 1) {
         if (!isStepValid(i, validationState)) {
           return false
@@ -745,7 +748,7 @@ export function HostWizard({
       }
       return true
     },
-    [step, validationState]
+    [step, validationState, selectedMembershipIncomplete]
   )
 
   const validationMessage = useMemo(() => {
@@ -779,6 +782,9 @@ export function HostWizard({
       const slotErrors = validateLlmSecretData(projected)
       if (slotErrors.length > 0) return slotErrors[0]
     }
+    if (step >= 2 && selectedMembershipIncomplete) {
+      return 'Retry loading team memberships or remove the affected teams before continuing.'
+    }
     return ''
   }, [
     step,
@@ -792,6 +798,7 @@ export function HostWizard({
     provider,
     modelName,
     chainRequiresSecret,
+    selectedMembershipIncomplete,
   ])
 
   function resetForm() {
@@ -833,6 +840,7 @@ export function HostWizard({
   }
 
   async function submitAll() {
+    if (selectedMembershipIncomplete) return
     setBusy(true)
     setError('')
     // Rollback ledger for the create-only seam: every sibling THIS run POSTs
@@ -1389,7 +1397,7 @@ export function HostWizard({
                         aria-label="Direct member access"
                       >
                         {selectedUserIds.map(id => {
-                          const user = users.find(member => member.id === id)
+                          const user = visibleUsers.find(member => member.id === id)
                           const name = user?.displayName || user?.name || user?.email || id
                           return (
                             <span className="cu-selection-dropdown__chip" key={id}>
