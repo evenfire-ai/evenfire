@@ -441,6 +441,28 @@ describe('WorkflowApprovalCoordinator typed workflow approval commands', () => {
 })
 
 describe('WorkflowApprovalPendingApprovals Teams sender keys', () => {
+  it('lists no approval for a Teams sender without a directory id', () => {
+    const pending = new WorkflowApprovalPendingApprovals()
+    pending.track(teamsApprovalDelivery({}))
+    pending.track({
+      ...teamsApprovalDelivery({
+        id: 'delivery-fixture-2',
+        approvalRequestId: 'approval-fixture-2',
+      }),
+      providerUserId: TEAMS_BOT_USER_ID,
+    })
+    const inbound = teamsInboundIdentityWithoutDirectoryId(
+      `teams:${TENANT_ID}:${CHANNEL_ID}:activity-no-directory`
+    )
+
+    expect(
+      pending
+        .list(INBOUND_TEAMS_IDENTITY, 'due-diligence')
+        .map(approval => approval.approvalRequestId)
+    ).toEqual([TEAMS_APPROVAL_REQUEST_ID])
+    expect(pending.list(inbound, 'due-diligence')).toEqual([])
+  })
+
   it('refuses to replace or clear for a Teams sender without a directory id', () => {
     const pending = new WorkflowApprovalPendingApprovals()
     const inbound = teamsInboundIdentityWithoutDirectoryId(

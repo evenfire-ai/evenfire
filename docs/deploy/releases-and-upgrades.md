@@ -1232,15 +1232,18 @@ After the deploy:
 This section covers the upgrade from v0.14.0 to the release that links Teams
 senders by their Microsoft Entra object id. Against v0.14.0 it adds two
 migrations, `0169_workflow_approval_link_code_limits` and
-`0170_workflow_approval_medium_directory_user_id`; migrations `0163` to `0168`
-shipped in v0.14.0. After this upgrade every Teams user links again.
+`0170_workflow_approval_medium_directory_user_id`; the migrations from
+`0163_external_channel_identities` to `0168_session_catalog` shipped in
+v0.14.0. After this upgrade every Teams user links again.
 
 Roll the images in this order:
 
 1. workflow-approval-request-reader. It reads the object id from each Teams
    activity and passes it on. The v0.14.0 control-api, mcp-host and
    channel-reader do not check for it, so Teams works as before until step 2,
-   except that an activity whose object id is not a GUID is dropped.
+   with two exceptions: the reader drops an activity whose object id is not a
+   GUID, and it refuses with HTTP 401 a request whose service URL it does not
+   accept, as described below.
 2. control-api. A migration Job applies
    `0169_workflow_approval_link_code_limits` and
    `0170_workflow_approval_medium_directory_user_id` before the new image rolls
