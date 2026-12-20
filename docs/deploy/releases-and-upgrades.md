@@ -1264,9 +1264,12 @@ Roll the images in this order:
    migration commits. The same transaction reinstalls the
    `workflow_runs_notify` trigger, so queries on `workflow_runs` can wait too.
    Each lock wait is limited to 10 seconds and each statement to 15 seconds.
-   When a lock wait runs out, the Job runs the migration again, at most twice
-   more, and then fails. A rollback does not reverse the migration: there is
-   no down migration, and the rows it disabled stay disabled.
+   When a lock wait runs out, the Job pod runs the migration again, at most
+   twice more. If those runs fail too, the Job starts a new pod, at most twice,
+   so the migration runs at most nine times within the Job deadline of 300
+   seconds, and then the deploy fails. A rollback does not reverse the
+   migration: there is no down migration, and the rows it disabled stay
+   disabled.
 
    Migration `0169_workflow_approval_link_code_limits` records the Host that
    issued each Telegram verification and lets one unfinished Telegram
@@ -1302,7 +1305,8 @@ window below. For Teams, channel-reader and mcp-host stop the same flows in
 either order; channel-reader first matches the Slack email linking order.
 
 Each Teams flow needs a different set of images of this release. Until step 2,
-Teams works as in v0.14.0. From the control-api rollout:
+Teams works as in v0.14.0, except for the two step 1 refusals above. From the
+control-api rollout:
 
 - **Typed messages.** control-api answers every Teams sender, linked before or
   not, with 404 `medium_account_not_found`, and channel-reader replies that the
