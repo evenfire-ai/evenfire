@@ -265,7 +265,7 @@ export class WorkflowApprovalCoordinator {
 
   /**
    * Remember the Teams address a claim or a run-completed payload carries
-   * before its post (X14). A delivery without one keeps the address map as it
+   * before its post. A delivery without one keeps the address map as it
    * was; the post then fails `teams_service_url_missing` as before.
    */
   private rememberTeamsServiceUrl(

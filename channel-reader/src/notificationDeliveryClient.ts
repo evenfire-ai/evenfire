@@ -7,7 +7,7 @@ type NotificationDeliveryBase = {
   providerUserId: string
   providerWorkspaceId?: string | null
   providerChannelId: string
-  /** Teams `serviceUrl` returned with the claim (X14). */
+  /** Teams `serviceUrl` returned with the claim. */
   serviceUrl?: string | null
   attempts: number
 }

@@ -276,7 +276,7 @@ afterEach(() => {
   progressRuns.length = 0
 })
 
-describe('X12 and X13 channel-reader provider identity hop', () => {
+describe('channel-reader provider identity hop', () => {
   it('builds the Teams identity with the object id and serviceUrl, and carries both to authorization, send, and the attachment upload metadata header', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)

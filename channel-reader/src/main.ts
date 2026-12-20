@@ -296,7 +296,7 @@ const MISSING_CHANNEL_GRANT_NOTICE_COPY =
 // Slack: one notice for every sender without a linked account here (no matching
 // email, not linked, or removed); it names no email address. Teams recognizes a
 // linked organization account automatically first, and then names the profile
-// button that links one (X24).
+// button that links one.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
   'If you have an Evenfire account, link this Slack account from your Evenfire ' +
@@ -470,7 +470,7 @@ const PROVIDER_DIRECTORY_USER_ID_RE =
 
 /**
  * Whether an optional provider directory object id from a hand-off is absent
- * or a GUID (X12). Absent stays absent; any other value is refused at the hop.
+ * or a GUID. Absent stays absent; any other value is refused at the hop.
  */
 function isValidOptionalProviderDirectoryUserId(value: unknown): boolean {
   return (

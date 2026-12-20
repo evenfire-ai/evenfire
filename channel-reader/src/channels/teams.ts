@@ -114,7 +114,7 @@ export function rootTeamsConversationId(value: string): string {
 }
 
 /**
- * Exact Teams service host rule (X26): https, hostname exactly
+ * Exact Teams service host rule: https, hostname exactly
  * `smba.trafficmanager.net`, no credentials and no port; any path.
  */
 export function isAllowedTeamsServiceUrl(value: string): boolean {

@@ -91,7 +91,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('X14 Teams address on claims and scheduled results after a restart', () => {
+describe('Teams address on claims and scheduled results after a restart', () => {
   it('a claimed approval delivery carrying serviceUrl posts to that address after rememberConversation, even with an empty address map', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)

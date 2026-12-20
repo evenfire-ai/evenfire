@@ -1663,7 +1663,7 @@ describe('Slack tool-approval clicks', () => {
   })
 })
 
-describe('Teams enrollment refusal texts (X24)', () => {
+describe('Teams enrollment refusal texts', () => {
   const enrollmentHandoff = {
     kind: 'teams.enrollment' as const,
     nonce: '123456',

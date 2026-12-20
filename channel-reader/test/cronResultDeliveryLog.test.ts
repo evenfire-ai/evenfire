@@ -21,7 +21,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('X27 channel-reader cron result delivery log names the job id, never the job name', () => {
+describe('channel-reader cron result delivery log names the job id, never the job name', () => {
   it('logs the job id once for a delivered result whose job name holds a synthetic email address', async () => {
     const captured: string[] = []
     for (const level of ['log', 'warn', 'error'] as const) {
