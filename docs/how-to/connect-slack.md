@@ -663,7 +663,8 @@ model along with the message, as context only.
   1:1 DM is never read: only the message itself reaches the agent. A read covers
   at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
   `channel-reader` (default and maximum 1000; a value that is not a whole
-  number from 1 to 1000 stops the service at startup). The mention itself is not counted. A thread read stops
+  number from 1 to 1000 stops the service at startup). The mention itself and the root message of a
+  thread are not counted. A thread read stops
   after 10 pages of replies (up to 1000 each; Slack can return fewer); a thread
   that has more is not read (see `thread_too_long` below). A channel read stops
   after 20 pages; one that still needs messages then fails as
