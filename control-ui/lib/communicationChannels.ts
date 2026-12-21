@@ -32,11 +32,19 @@ export type CommunicationChannelStatus = {
   conditions?: CommunicationChannelCondition[]
 }
 
+/**
+ * Who can talk to the channel's agent. `workspace`: every active member who has
+ * the agent. `members`: only the listed users and teams who have it. A channel
+ * without a mode reads as `members`.
+ */
+export type CommunicationChannelAccessMode = 'workspace' | 'members'
+
 export type CommunicationChannelItem = {
   metadata?: { annotations?: Record<string, string>; name?: string; namespace?: string }
   status?: CommunicationChannelStatus
   spec?: {
     access?: {
+      mode?: CommunicationChannelAccessMode
       users?: string[]
       teams?: string[]
     }
