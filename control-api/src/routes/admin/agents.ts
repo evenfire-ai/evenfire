@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { countActiveUsersWithoutAgent } from '../../services/directory/agentAccess.js'
 import {
   listTeamsByAgent,
   listUsersByAgent,
@@ -12,7 +13,11 @@ export function createAdminAgentsRouter(): Router {
 
   router.get('/admin/agents/:agentName/users', async (req, res, next) => {
     try {
-      res.status(200).json({ items: await listUsersByAgent(req.params.agentName) })
+      const [items, activeMembersWithoutAgent] = await Promise.all([
+        listUsersByAgent(req.params.agentName),
+        countActiveUsersWithoutAgent(req.params.agentName),
+      ])
+      res.status(200).json({ items, activeMembersWithoutAgent })
     } catch (error) {
       next(error)
     }

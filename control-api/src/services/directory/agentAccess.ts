@@ -119,6 +119,20 @@ export async function listUsersByAgent(agentName: string) {
   }))
 }
 
+/** Active users without a `user_agents` row for the agent; holding it through a team does not count. */
+export async function countActiveUsersWithoutAgent(agentName: string): Promise<number> {
+  const result = await pool.query(
+    `SELECT count(*)::int AS count
+       FROM users u
+      WHERE u.lifecycle_state = 'active'
+        AND NOT EXISTS (
+          SELECT 1 FROM user_agents ua WHERE ua.user_id = u.id AND ua.agent_name = $1
+        )`,
+    [agentName.trim()]
+  )
+  return (result.rows[0] as { count: number }).count
+}
+
 export async function setTeamAgents(
   teamId: string,
   agentNames: string[],
