@@ -568,6 +568,18 @@ data:
           proxy_set_header Authorization $http_authorization;
         }
 
+        location = /api/v1/workflow-approval-mediums/slack/context-senders {
+          limit_except POST {
+            deny all;
+          }
+          proxy_pass http://control_api_upstream;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header Authorization $http_authorization;
+        }
+
         location = /api/v1/workflow-approval-notifications/deliveries {
           limit_except GET {
             deny all;

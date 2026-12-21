@@ -1,17 +1,33 @@
 'use strict'
 // Verdict of one Slack bot identity lane run, from the replay results printed
-// by `server.cjs replay` and channel-reader's pod log, counting only the lines
-// whose provider event id belongs to this run.
+// by `server.cjs replay`, channel-reader's pod log and the fake provider's pod
+// log, counting only the lines whose provider event id belongs to this run.
 //
 //   node evaluate.cjs count <results.json> <channel-reader.log>
 //     prints the number of `Provider Event:` lines for this run's ids.
-//   node evaluate.cjs verdict <results.json> <channel-reader.log>
+//   node evaluate.cjs pending <results.json> <channel-reader.log> <fake.log>
+//     prints the number of context-read scenarios whose terminal signal has
+//     not reached the logs yet (a `lane_runtime_message` witness line per
+//     expected forward, or the failure reply in the scenario's channel), and
+//     names them on stderr.
+//   node evaluate.cjs verdict <results.json> <channel-reader.log> <fake.log>
 //     checks, per scenario, the reader's answer to each delivery, the
 //     `Provider Event:` count (expectProviderEvents), the count of
 //     `Duplicate provider message ignored: accepted:` lines
 //     (expectAcceptDuplicates) and that no other duplicate line (provider:)
-//     names a run id; prints one line per check and exits 0 (every scenario
-//     green), 1 (a scenario is red) or 2 (the harness itself failed).
+//     names a run id. For a scenario with context-read expectations it also
+//     checks the forwards channel-reader sent mcp-host (expectForwards: one per
+//     hand-off delivery, each to the CommunicationChannel of the app that
+//     received it, each answered 2xx with `success: true`; expectContext, from
+//     the `[lane-witness]` lines of slack-api-redirect.mjs), the Slack reads
+//     and users.info lookups the fake served (expectSlackCalls), the failure
+//     reply as the only post in the scenario's channel (expectReadFailure), and
+//     that no context_read_failed reply was sent in the channel of a scenario
+//     that must forward. Every
+//     channel-reader users.info lookup (POST) must belong to one scenario's
+//     expected set. Prints one line per check and exits 0 (every scenario
+//     green), 1 (a scenario or a run-wide check is red) or 2 (the harness
+//     itself failed).
 //   node evaluate.cjs admission <message.json> <channel-reader.log>
 //     prints what channel-reader did with one message of `server.cjs admission`:
 //     admitted, refused or none (no line yet). The line that says so carries no
@@ -21,9 +37,13 @@
 //     prints the number of notices the fake provider accepted for that user.
 
 const fs = require('node:fs')
+const { APPS } = require('./lane-objects.cjs')
+const APP_CHANNEL = new Map(APPS.map(({ key, channel }) => [key, channel]))
 
 const PROVIDER_EVENT_RE = /Provider Event: (\S+)\s*$/
 const DUPLICATE_RE = /Duplicate provider message ignored: (\S+)\s*$/
+const WITNESS_RE = /\[lane-witness\] (\{.*\})\s*$/
+const READ_FAILED_PREFIX = 'context_read_failed:'
 
 function runEventIds(results) {
   return new Set(results.deliveries.map(delivery => delivery.providerEventId))
@@ -64,7 +84,180 @@ function countProviderEvents(results, logText) {
   return total
 }
 
-function evaluate(results, logText) {
+// The `[lane-witness]` lines of channel-reader's log: lane_context_senders
+// (every one; they carry no event id) and lane_runtime_message for this run's
+// ids. A witness line that does not parse throws: a harness failure.
+function parseWitness(logText, ids) {
+  const contextSenders = []
+  const forwards = new Map()
+  for (const line of logText.split('\n')) {
+    const match = WITNESS_RE.exec(line)
+    if (!match) continue
+    const record = JSON.parse(match[1])
+    if (record.event === 'lane_context_senders') contextSenders.push(record)
+    if (record.event === 'lane_runtime_message' && ids.has(record.providerEventId)) {
+      if (!forwards.has(record.providerEventId)) forwards.set(record.providerEventId, [])
+      forwards.get(record.providerEventId).push(record)
+    }
+  }
+  return { contextSenders, forwards }
+}
+
+// The fake provider's JSON log lines (server.cjs serve). The pod serves one
+// run only: the lane creates and deletes it.
+function parseFakeLog(fakeLogText) {
+  return fakeLogText
+    .split('\n')
+    .filter(line => line.startsWith('{'))
+    .map(line => JSON.parse(line))
+}
+
+function hasContextExpectations(scenario) {
+  return scenario.expectForwards !== undefined
+}
+
+function sameJson(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function scenarioForwards(results, scenario, forwards) {
+  const ids = new Set(
+    results.deliveries
+      .filter(delivery => delivery.scenario === scenario.name)
+      .map(delivery => delivery.providerEventId)
+  )
+  return [...ids].flatMap(id => forwards.get(id) || [])
+}
+
+function failureReplies(fakeRecords, channel) {
+  return fakeRecords.filter(
+    record =>
+      record.event === 'chat.postMessage' &&
+      record.channel === channel &&
+      typeof record.replyClass === 'string' &&
+      record.replyClass.startsWith(READ_FAILED_PREFIX)
+  )
+}
+
+// The `<CommunicationChannel name>:<provider event id>` of each forward a
+// scenario expects: one per hand-off delivery, deduplicated.
+function expectedForwardKeys(results, scenario) {
+  const keys = new Set()
+  for (const delivery of results.deliveries) {
+    if (delivery.scenario !== scenario.name || delivery.expect !== 'handoff') continue
+    const channel = APP_CHANNEL.get(delivery.app)
+    if (!channel) throw new Error(`delivery for unknown app ${delivery.app}`)
+    keys.add(`${channel}:${delivery.providerEventId}`)
+  }
+  return [...keys].sort()
+}
+
+// The context-read scenarios whose terminal signal is not in the logs yet.
+function pendingScenarios(results, logText, fakeLogText) {
+  const { forwards } = parseWitness(logText, runEventIds(results))
+  const fakeRecords = parseFakeLog(fakeLogText)
+  return results.scenarios
+    .filter(hasContextExpectations)
+    .filter(scenario =>
+      scenario.expectReadFailure
+        ? failureReplies(fakeRecords, scenario.channel).length === 0
+        : scenarioForwards(results, scenario, forwards).length < scenario.expectForwards
+    )
+    .map(scenario => scenario.name)
+}
+
+// The context-read checks of one scenario.
+function contextFailures(results, scenario, witness, fakeRecords) {
+  const failures = []
+  const forwards = scenarioForwards(results, scenario, witness.forwards)
+  if (forwards.length !== scenario.expectForwards) {
+    failures.push(`expected ${scenario.expectForwards} forward(s) to mcp-host, saw ${forwards.length}`)
+  }
+  for (const forward of forwards) {
+    if (!(forward.status >= 200 && forward.status < 300)) {
+      failures.push(`mcp-host answered ${forward.status} to the forward of ${forward.target}`)
+    } else if (forward.success !== true) {
+      failures.push(
+        `mcp-host answered ${forward.status} with success ${JSON.stringify(forward.success)} to the forward of ${forward.target}`
+      )
+    }
+    if (scenario.expectContext && !sameJson(forward.context, scenario.expectContext)) {
+      failures.push(
+        `forward of ${forward.target}: expected context ${JSON.stringify(scenario.expectContext)}, saw ${JSON.stringify(forward.context)}`
+      )
+    }
+  }
+  if (!scenario.expectReadFailure && forwards.length === scenario.expectForwards) {
+    const expected = expectedForwardKeys(results, scenario)
+    const saw = forwards.map(forward => `${forward.target}:${forward.providerEventId}`).sort()
+    if (!sameJson(saw, expected)) {
+      failures.push(`forward targets: expected ${JSON.stringify(expected)}, saw ${JSON.stringify(saw)}`)
+    }
+  }
+  if (scenario.expectReadFailure) {
+    const named = `${READ_FAILED_PREFIX}${scenario.expectReadFailure}`
+    const posts = fakeRecords.filter(
+      record => record.event === 'chat.postMessage' && record.channel === scenario.channel
+    )
+    if (posts.length !== 1 || posts[0].replyClass !== named) {
+      failures.push(
+        `expected one ${named} reply in ${scenario.channel}, saw ${JSON.stringify(posts.map(record => record.replyClass ?? null))}`
+      )
+    }
+  } else {
+    const failed = failureReplies(fakeRecords, scenario.channel)
+    if (failed.length) {
+      // Paired with the forward count above: the read ran and the message went on.
+      failures.push(
+        `expected no context read failure reply in ${scenario.channel}, saw ${JSON.stringify(failed.map(record => record.replyClass))}`
+      )
+    }
+  }
+  const calls = scenario.expectSlackCalls
+  if (calls) {
+    const reads = method =>
+      fakeRecords.filter(record => record.event === method && record.channel === scenario.channel)
+    const history = reads('conversations.history')
+    const replies = reads('conversations.replies')
+    if (history.length !== calls.history) {
+      failures.push(
+        `expected ${calls.history} conversations.history read(s) of ${scenario.channel}, saw ${history.length}`
+      )
+    }
+    if (replies.length !== calls.replies) {
+      failures.push(
+        `expected ${calls.replies} conversations.replies read(s) of ${scenario.channel}, saw ${replies.length}`
+      )
+    }
+    const answer = scenario.expectReadFailure
+      ? { ok: false, error: scenario.expectReadFailure }
+      : { ok: true }
+    for (const read of [...history, ...replies]) {
+      if (read.ok !== answer.ok || (answer.error && read.error !== answer.error)) {
+        failures.push(
+          `${read.event} of ${scenario.channel}: expected ${JSON.stringify(answer)}, saw ${JSON.stringify({ ok: read.ok, error: read.error })}`
+        )
+      }
+    }
+    const expectedUsers = [...new Set(calls.usersInfo)].sort()
+    const looked = fakeRecords
+      .filter(
+        record =>
+          record.event === 'users.info' && record.method === 'POST' && expectedUsers.includes(record.user)
+      )
+      .map(record => record.user)
+      .sort()
+    if (!sameJson(looked, expectedUsers)) {
+      failures.push(
+        `expected users.info (POST) once each for ${JSON.stringify(expectedUsers)}, saw ${JSON.stringify(looked)}`
+      )
+    }
+  }
+  return { failures, forwards: forwards.length }
+}
+
+function evaluate(results, logText, fakeLogText) {
+  if (typeof fakeLogText !== 'string') throw new Error('the fake provider log is required')
   const lines = []
   if (!results.deliveries.length || !results.scenarios.length) {
     return { exitCode: 2, lines: ['HARNESS FAIL: the replay produced no deliveries'] }
@@ -80,7 +273,34 @@ function evaluate(results, logText) {
   if (totalProviderEvents === 0) {
     lines.push('HARNESS FAIL: no Provider Event line for this run reached channel-reader')
   }
-  if (harness.length || totalProviderEvents === 0) return { exitCode: 2, lines }
+  // Liveness of the context-read evidence: the fake served a read of each
+  // context scenario's channel, and a scenario whose context names a sender
+  // has the classification call (lane_context_senders) that had to precede it.
+  const witness = parseWitness(logText, runEventIds(results))
+  const fakeRecords = parseFakeLog(fakeLogText)
+  let contextHarness = 0
+  for (const scenario of results.scenarios.filter(hasContextExpectations)) {
+    const read = fakeRecords.some(
+      record =>
+        (record.event === 'conversations.history' || record.event === 'conversations.replies') &&
+        record.channel === scenario.channel
+    )
+    if (!read) {
+      contextHarness += 1
+      lines.push(`HARNESS FAIL: ${scenario.name}: the fake provider served no context read of ${scenario.channel}`)
+    }
+    // channel-reader asks about every sender of the read window in one call,
+    // so one line names all of the scenario's authors.
+    const senders = ((scenario.expectContext || {}).authors || []).map(author => author[1])
+    if (
+      senders.length &&
+      !witness.contextSenders.some(record => senders.every(id => (record.senderIds || []).includes(id)))
+    ) {
+      contextHarness += 1
+      lines.push(`HARNESS FAIL: ${scenario.name}: no lane_context_senders witness line names its senders`)
+    }
+  }
+  if (harness.length || totalProviderEvents === 0 || contextHarness) return { exitCode: 2, lines }
 
   const { providerEvents, duplicates } = parseLog(logText, runEventIds(results))
   let red = 0
@@ -122,17 +342,38 @@ function evaluate(results, logText) {
         failures.push(`expected no ${prefix}: Duplicate provider message line, saw ${count}`)
       }
     }
+    let forwarded = ''
+    if (hasContextExpectations(scenario)) {
+      const context = contextFailures(results, scenario, witness, fakeRecords)
+      failures.push(...context.failures)
+      forwarded = `, ${context.forwards} forward(s)`
+    }
     if (failures.length) {
       red += 1
       lines.push(`SCENARIO FAIL: ${scenario.name}: ${failures.join('; ')}`)
     } else {
       lines.push(
-        `SCENARIO PASS: ${scenario.name} (${seen} Provider Event line(s), ${accepted} accepted: Duplicate line(s))`
+        `SCENARIO PASS: ${scenario.name} (${seen} Provider Event line(s), ${accepted} accepted: Duplicate line(s)${forwarded})`
       )
     }
   }
   lines.push(`scenarios: ${results.scenarios.length - red} passed, ${red} failed`)
-  return { exitCode: red ? 1 : 0, lines }
+  // Every users.info lookup channel-reader made (POST; control-api's are GET)
+  // belongs to one scenario's expected set: no linked member, app bot or
+  // allowlisted bot is looked up, and no sender past the lookup cap. Paired
+  // with the per-scenario sets above, which require their lookups to exist.
+  const expectedLookups = new Set(
+    results.scenarios.flatMap(scenario => (scenario.expectSlackCalls ? scenario.expectSlackCalls.usersInfo : []))
+  )
+  const stray = fakeRecords
+    .filter(record => record.event === 'users.info' && record.method === 'POST' && !expectedLookups.has(record.user))
+    .map(record => record.user)
+  if (stray.length) {
+    lines.push(`CHECK FAIL: users.info (POST) for ids no scenario expects: ${JSON.stringify(stray)}`)
+  } else {
+    lines.push(`CHECK PASS: every users.info (POST) lookup is expected (${expectedLookups.size} ids)`)
+  }
+  return { exitCode: red || stray.length ? 1 : 0, lines }
 }
 
 const ADMITTED_LINE = '[Main] Forwarding message to mcp-host...'
@@ -166,10 +407,16 @@ function countNotices(userId, logText) {
 }
 
 function main(argv) {
-  const [command, resultsPath, logPath] = argv
-  if (!['count', 'verdict', 'admission', 'notices'].includes(command) || !resultsPath || !logPath) {
+  const [command, resultsPath, logPath, fakeLogPath] = argv
+  const needsFakeLog = command === 'pending' || command === 'verdict'
+  if (
+    !['count', 'pending', 'verdict', 'admission', 'notices'].includes(command) ||
+    !resultsPath ||
+    !logPath ||
+    (needsFakeLog && !fakeLogPath)
+  ) {
     throw new Error(
-      'usage: evaluate.cjs count|verdict <results.json> <channel-reader.log> | admission <message.json> <channel-reader.log> | notices <Slack user id> <fake-slack-provider.log>'
+      'usage: evaluate.cjs count <results.json> <channel-reader.log> | pending|verdict <results.json> <channel-reader.log> <fake-slack-provider.log> | admission <message.json> <channel-reader.log> | notices <Slack user id> <fake-slack-provider.log>'
     )
   }
   if (command === 'notices') {
@@ -186,7 +433,14 @@ function main(argv) {
     process.stdout.write(`${admissionOutcome(results, logText)}\n`)
     return 0
   }
-  const verdict = evaluate(results, logText)
+  const fakeLogText = fs.readFileSync(fakeLogPath, 'utf8')
+  if (command === 'pending') {
+    const pending = pendingScenarios(results, logText, fakeLogText)
+    for (const name of pending) process.stderr.write(`pending: ${name}\n`)
+    process.stdout.write(`${pending.length}\n`)
+    return 0
+  }
+  const verdict = evaluate(results, logText, fakeLogText)
   process.stdout.write(`${verdict.lines.join('\n')}\n`)
   return verdict.exitCode
 }
@@ -200,4 +454,13 @@ if (require.main === module) {
   }
 }
 
-module.exports = { admissionOutcome, countNotices, countProviderEvents, evaluate, parseLog }
+module.exports = {
+  admissionOutcome,
+  countNotices,
+  countProviderEvents,
+  evaluate,
+  parseFakeLog,
+  parseLog,
+  parseWitness,
+  pendingScenarios,
+}

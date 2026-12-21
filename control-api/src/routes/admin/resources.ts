@@ -93,7 +93,13 @@ const log = adminResourcesLogger
 const CHANNEL_FIELDS_A_CRD_MAY_DROP: Readonly<Record<string, readonly string[]>> = {
   access: ['mode'],
   telegramSettings: ['botHandle', 'replyOnlyWhenMentioned'],
-  slackSettings: ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'],
+  slackSettings: [
+    'workspaceId',
+    'botHandle',
+    'replyOnlyWhenMentioned',
+    'replyInThreads',
+    'readableExternalBots',
+  ],
   teamsSettings: ['appName', 'appId', 'tenantId', 'replyOnlyWhenMentioned'],
 }
 
