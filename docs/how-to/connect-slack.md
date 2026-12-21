@@ -674,7 +674,7 @@ model along with the message, as context only.
   it also calls `users.info` (the `users:read` scope the manifest already
   requests) once for each sender it does not know otherwise: a sender that is
   not linked, not this app, not another Evenfire app, not a listed bot and not
-  Slackbot (`USLACKBOT`, whose posts are always left out), and whose answer it
+  Slackbot (`USLACKBOT`, whose posts are left out unless it is a listed bot), and whose answer it
   does not already keep. One read asks about at most 50 such senders: the thread
   root's sender first, then the others newest first. When Slack does not answer
   one of these calls (a rate limit, a timeout or network error, or an HTTP 5xx),
@@ -766,8 +766,9 @@ model along with the message, as context only.
   does not check the IDs with Slack. An ID on the list is read only on posts
   that Slack marks as bot posts (`bot_id`), so a person's ID listed by mistake
   removes that person's messages from the read unless the person is linked to
-  an Evenfire user. A post counts as the bot's
-  only when Slack marks it as a bot post (`bot_id`). A post sent
+  an Evenfire user. A post by a listed ID that does carry `bot_id` is read as
+  another bot's post, also when the ID is a person who posts through an app or
+  is Slackbot (`USLACKBOT`). A post sent
   through an incoming webhook has no member ID and is always left out. Listed
   bots are context only: a post from a bot never triggers the app. The list is
   read on every mention, so removing a bot takes effect on the next read. On the
