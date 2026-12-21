@@ -42,7 +42,7 @@ describe('applySubAgentsFromHost', () => {
       applySubAgentsFromHost({ setSubAgentsConfig: set }, { subAgents: { enabled: true } })
       expect(set).toHaveBeenLastCalledWith({
         enabled: true,
-        helperTimeoutMs: 300_000,
+        helperTimeoutMs: 900_000,
         helperApprovalCards: false,
       })
       expect(err).not.toHaveBeenCalled()
@@ -78,7 +78,7 @@ describe('publishHostPolicies', () => {
     expect(setApprovalConfig).toHaveBeenCalledWith(approval, approval, true)
     expect(setSubAgentsConfig).toHaveBeenCalledWith({
       enabled: true,
-      helperTimeoutMs: 300_000,
+      helperTimeoutMs: 900_000,
       helperApprovalCards: false,
     })
   })

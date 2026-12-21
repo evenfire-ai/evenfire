@@ -521,7 +521,7 @@ spec:
                       type: integer
                       minimum: 30
                       maximum: 900
-                      default: 300
+                      default: 900
                       description: Maximum running time of one helper, in seconds.
                     helperApprovalCards:
                       type: boolean

@@ -6,7 +6,7 @@ export interface SubAgentsConfig {
 
 export const SUB_AGENTS_DISABLED: SubAgentsConfig = {
   enabled: false,
-  helperTimeoutMs: 300_000,
+  helperTimeoutMs: 900_000,
   helperApprovalCards: false,
 }
 

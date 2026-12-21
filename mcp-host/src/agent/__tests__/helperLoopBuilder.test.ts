@@ -1207,12 +1207,13 @@ describe('per-task budget at the helper model gate', () => {
   }
 
   /**
-   * Three helpers of one task on an oauth-broker chain (two Host model slots).
-   * h1 and h2 hold both slots until released; h1's response records
-   * `h1Tokens` on the parent. The provider records every request it receives.
+   * Three helpers of one task on an oauth-broker chain, behind a gate with two
+   * model slots so the third one queues. h1 and h2 hold both slots until
+   * released; h1's response records `h1Tokens` on the parent. The provider
+   * records every request it receives.
    */
   async function queuedHelpers(verdict: BudgetVerdict, h1Tokens: number) {
-    const gate = new HelperModelGate()
+    const gate = new HelperModelGate({ oauthBroker: 2, other: 4 })
     const run = vi.spyOn(gate, 'run')
     const buildProvider = vi.fn(() => null)
     const brokerPolicy: LlmPolicy = {
