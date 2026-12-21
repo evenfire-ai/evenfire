@@ -193,8 +193,14 @@ Channels**, has the setting "Who can talk to this agent":
   list: whoever has the agent can talk to it there.
 - "Only selected members and teams" gives the channel a list. A person can talk
   to the agent there when they have the agent and the list names them or one of
-  their teams. Adding a person or team on the channel's page also gives them
-  the agent.
+  their teams. A new list starts with everyone who has the agent: remove the
+  people and teams that should not use the channel. Adding a person or team on
+  the channel's page also gives them the agent. A person who was removed from
+  Evenfire can stay in a list, marked "No longer active", but cannot talk to the
+  agent.
+
+A channel that also has email does not show this setting and always uses a list,
+because email admits senders by its own list.
 
 The access is the same as the one you give on the agent's page: the agent in
 the Desktop App, its MCP tools and its files. People who have it can also
@@ -241,9 +247,10 @@ open, without changing its agent, gives the agent to nobody.
   again when the cluster answers.
 
 **Members without the agent of an open channel.** The channel's page shows how
-many there are. To give the agent to all of them, restrict the channel and save,
-then change it back to "Everyone in Evenfire" and save. This also gives it back
-to people you removed. Two cases need it:
+many there are. When a team has the agent, the number includes people who have it
+only through the team. To give the agent to all of them, restrict the channel and
+save, then change it back to "Everyone in Evenfire" and save. This also gives it
+back to people you removed. Two cases need it:
 
 - You deleted the agent, left its channel open, and created the agent again.
   Members who joined in between do not have it, and creating the agent in the

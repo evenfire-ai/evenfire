@@ -166,7 +166,9 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    **Slack Bot User OAuth token** as write-only credentials. This writes a Secret
    in the `channels` namespace and points `spec.credentialsSecretRef` at it.
 7. Under "Who can talk to this agent", keep "Everyone in Evenfire", or choose
-   "Only selected members and teams" and pick them. Then create the channel.
+   "Only selected members and teams" and review the list. It starts with
+   everyone who has the agent: remove those who should not use the channel, and
+   add others. Then create the channel.
    Both options give the agent to people: the first to every active Evenfire
    member and to members who join later, the second to the people and teams you
    add. To undo it, see
