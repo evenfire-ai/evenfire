@@ -195,6 +195,7 @@ export function SelectionDropdown({
         ) : (
           filteredOptions.map(option => {
             const selected = selectedSet.has(option.value)
+            const showSelected = selected && !option.selectionUnknown
             const normalizedLabel = option.label.trim().replace(/\s+/g, ' ').toLowerCase()
             const normalizedBadge = option.badge?.trim().replace(/\s+/g, ' ').toLowerCase()
             const accessibleName = [
@@ -209,7 +210,7 @@ export function SelectionDropdown({
                   'cu-selection-dropdown__option-row',
                   option.badges?.length && 'cu-selection-dropdown__option-row--badges'
                 )}
-                data-selected={selected ? 'true' : undefined}
+                data-selected={showSelected ? 'true' : undefined}
               >
                 <button
                   type="button"
@@ -219,7 +220,7 @@ export function SelectionDropdown({
                   aria-selected={option.selectionUnknown ? undefined : selected}
                   disabled={disabled}
                   aria-disabled={option.disabled || undefined}
-                  data-selected={selected && !option.selectionUnknown ? 'true' : undefined}
+                  data-selected={showSelected ? 'true' : undefined}
                   onFocus={() => setFocusedOption(option.value)}
                   onBlur={() => setFocusedOption(null)}
                   onClick={() => {
