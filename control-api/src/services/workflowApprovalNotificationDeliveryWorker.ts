@@ -275,6 +275,14 @@ async function openSlackDm(
   return data.channel?.id || delivery.providerChannelId
 }
 
+/**
+ * Block Kit `block_id`s that mark a Slack post as an Evenfire notice. When the
+ * app later reads the thread or channel as context, a post of an Evenfire bot
+ * carrying one is labelled a notice of that kind instead of a message.
+ */
+const SLACK_NOTICE_MARKER_WORKFLOW_EVENT = 'evenfire_notice:workflow_event'
+const SLACK_NOTICE_MARKER_APPROVAL_REQUESTED = 'evenfire_notice:approval_requested'
+
 async function sendSlackDelivery(
   delivery: WorkflowApprovalUserBoundNotificationDelivery,
   cfg: DeliveryWorkerConfig,
@@ -307,6 +315,13 @@ async function sendSlackDelivery(
         channel,
         text: deliveryText(delivery),
         ...(threadTs ? { thread_ts: threadTs } : {}),
+        blocks: [
+          {
+            type: 'section',
+            block_id: SLACK_NOTICE_MARKER_WORKFLOW_EVENT,
+            text: { type: 'mrkdwn', text: deliveryText(delivery) },
+          },
+        ],
       },
       headers
     )
@@ -320,7 +335,11 @@ async function sendSlackDelivery(
       text: deliveryText(delivery),
       ...(threadTs ? { thread_ts: threadTs } : {}),
       blocks: [
-        { type: 'section', text: { type: 'mrkdwn', text: deliveryText(delivery) } },
+        {
+          type: 'section',
+          block_id: SLACK_NOTICE_MARKER_APPROVAL_REQUESTED,
+          text: { type: 'mrkdwn', text: deliveryText(delivery) },
+        },
         {
           type: 'actions',
           elements: actions.map(action => {

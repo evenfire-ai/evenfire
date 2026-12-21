@@ -482,7 +482,8 @@ describe('workflowApprovalNotificationDeliveryWorker', () => {
     const postBody = JSON.parse(String((calls[0]![1] as RequestInit).body))
     expect(postBody.text).toContain('Workflow Succeeded for sandbox-recipes/runtime-recipe')
     expect(postBody.thread_ts).toBe('1710000000.000001')
-    expect(postBody.blocks).toBeUndefined()
+    // X15: the post carries one marked section block, and still no actions.
+    expect(postBody.blocks.map((block: { type: string }) => block.type)).toEqual(['section'])
     expect(sentMock).toHaveBeenCalledWith('delivery-1')
   })
 

@@ -6,6 +6,7 @@ export type ProviderDraft = Pick<
   CommunicationChannelDraftState,
   | 'slackBotHandle'
   | 'slackReplyInThreads'
+  | 'slackReadableExternalBots'
   | 'teamsAppName'
   | 'teamsAppId'
   | 'teamsTenantId'

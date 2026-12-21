@@ -342,6 +342,24 @@ function providerJsonHeaders(value: string): Headers {
   return headers
 }
 
+/**
+ * The Block Kit `block_id` that marks a Slack post as an Evenfire notice. Every
+ * post and update of the Slack target routes is a notice of the approval
+ * reader (a decision notice, or the attachments-upgrading notice), so all of
+ * them carry this kind. When the app later reads the thread or channel as
+ * context, a post of an Evenfire bot carrying it is labelled a notice.
+ */
+const SLACK_NOTICE_MARKER_APPROVAL_DECISION = 'evenfire_notice:approval_decision'
+
+/** The marked section block that carries a notice's text. */
+function slackApprovalDecisionNoticeBlock(text: string) {
+  return {
+    type: 'section',
+    block_id: SLACK_NOTICE_MARKER_APPROVAL_DECISION,
+    text: { type: 'mrkdwn', text },
+  }
+}
+
 type ResolvedTeamsTarget = Extract<Awaited<ReturnType<typeof resolveTeamsTarget>>, { ok: true }>
 
 /** The message a Teams channel thread hangs from: the `;messageid=` of its conversation id. */
@@ -943,6 +961,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
               channel: channelId,
               text,
               ...(threadTs ? { thread_ts: threadTs } : {}),
+              blocks: [slackApprovalDecisionNoticeBlock(text)],
             }),
           }
         )
@@ -1012,7 +1031,9 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
               channel: channelId,
               ts: messageTs,
               text,
-              ...(blocks ? { blocks } : {}),
+              // The replaced message stays a marked notice: the marker block
+              // first, then any blocks the caller sent.
+              blocks: [slackApprovalDecisionNoticeBlock(text), ...(blocks ?? [])],
             }),
           }
         )

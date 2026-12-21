@@ -79,7 +79,13 @@ const log = adminResourcesLogger
 
 const PROVIDER_SETTINGS_FIELDS: Readonly<Record<string, readonly string[]>> = {
   telegramSettings: ['botHandle', 'replyOnlyWhenMentioned'],
-  slackSettings: ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'],
+  slackSettings: [
+    'workspaceId',
+    'botHandle',
+    'replyOnlyWhenMentioned',
+    'replyInThreads',
+    'readableExternalBots',
+  ],
   teamsSettings: ['appName', 'appId', 'tenantId', 'replyOnlyWhenMentioned'],
 }
 

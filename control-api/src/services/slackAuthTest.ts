@@ -6,10 +6,12 @@ import { config } from '../config.js'
  * granted scopes) of a Slack bot token, the `users.info` email lookup, and the
  * `users.info` bot read of the verify route's thread participation
  * (`slackUserIsBot`, through `createSlackUserIsBotCache`).
- * `slackAuthTest` has six callers: the startup shared-workspace check, the
- * one-app-per-channel check of a create or a credentials PUT that carries a
- * bot token (`checkSlackAppPerChannel`), the
+ * `slackAuthTest` has seven callers: the startup shared-workspace check, the
+ * one-app-per-channel check of a save that sends a bot token or attaches a
+ * credentials Secret (`checkSlackAppPerChannel`), the
  * reader's verify-signature route (through `createSlackBotUserIdCache`), the
+ * sender classification of a Slack context read (`slackContextSenders.ts`,
+ * through its own `{teamId, userId}` cache), the
  * email lookup of the External channel sender resolve, the admin
  * `slack-email-permission` route, and the Slack link-session issuance, which
  * reads the workspace of a channel that has none configured. The email lookup
@@ -156,7 +158,8 @@ function grantedScopes(headers: Headers): string[] | null {
 /**
  * One `auth.test` call for a bot token. No retry and no cache here: the
  * startup check calls it once per channel, the verify-signature route calls it
- * through `createSlackBotUserIdCache`, and the sender resolve, the
+ * through `createSlackBotUserIdCache`, the Slack context sender classification
+ * through the cache of `slackContextSenders.ts`, and the sender resolve, the
  * permission route and the link-session issuance for a channel without a
  * configured workspace call it once per request. Answers
  * `invalid_token_format` without a request for a token the header layer

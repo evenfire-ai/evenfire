@@ -1,5 +1,6 @@
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
+import { ccCredentialsSecretName } from '../routes/admin/communicationChannelSpecHelpers.js'
 import { extractK8sStatus } from './resourceServiceHelpers.js'
 import { slackAuthTest } from './slackAuthTest.js'
 import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificationService.js'
@@ -24,7 +25,8 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  * the stored or the new spec says. The token is compared with every other
  * channel of the same namespace that holds a bot token, whatever its spec; a
  * channel holds the bot token of the Secret that its stored
- * `spec.credentialsSecretRef` names. A create or a spec PUT that attaches a
+ * `spec.credentialsSecretRef` names, and a Slack channel without that reference
+ * the one of `cc-<name>-credentials` (`heldSecretName`). A create or a spec PUT that attaches a
  * credentials Secret the stored channel did not reference is checked too, with
  * the bot token that Secret holds (`checkAttachedSlackApp`). Any other spec PUT
  * makes no Slack call. A create or a PUT of a channel must carry a `spec` object (422
@@ -81,13 +83,11 @@ function isNotFound(err: unknown): boolean {
 }
 
 /**
- * The `slack-bot-token` of a stored channel's credentials Secret, for the
- * startup report and for the other channels of the save check. Null when there
- * is no Secret name, the Secret does not exist, or it holds no token; the
- * report then counts the channel as unreadable, and the save check skips a
- * Slack channel, with `slack_bot_token_missing`, and drops any other channel
- * without a log line. Any other read failure is thrown: the report counts the
- * channel as unreadable, and the save check records it as no verdict.
+ * The `slack-bot-token` of a credentials Secret. Null when there is no Secret
+ * name, the Secret does not exist, or it holds no token. Any other read failure
+ * is thrown. The Secret of a Slack channel is named through
+ * `slackChannelSecretName`: the name the spec stores, else
+ * `cc-<name>-credentials`.
  */
 async function readSlackBotToken(
   gateway: K8sGateway,
@@ -111,11 +111,44 @@ function credentialsSecretRefName(spec: Record<string, unknown> | undefined): st
   return nonEmptyString(recordValue(spec?.credentialsSecretRef)?.name)
 }
 
+/**
+ * The credentials Secret of the Slack CommunicationChannel named `name`:
+ * `spec.credentialsSecretRef.name`, else `cc-<name>-credentials`, the Secret
+ * the External channel sender resolve reads (`externalChannelIdentityService`)
+ * and the one a channel without a ref (applied through GitOps) uses. Every
+ * Slack bot token read of this module names its Secret through this helper,
+ * and so must any other save-time Slack check, so that a channel without a
+ * ref is read and not skipped as tokenless.
+ */
+export function slackChannelSecretName(
+  spec: Record<string, unknown> | undefined,
+  name: string
+): string {
+  return credentialsSecretRefName(spec) ?? ccCredentialsSecretName(name)
+}
+
 function isSlackChannel(spec: Record<string, unknown> | undefined): boolean {
   return hasSlackProviderEnabled({ spec } as Parameters<typeof hasSlackProviderEnabled>[0])
 }
 
-type SlackChannel = { ref: string; name: string; namespace: string; spec: Record<string, unknown> }
+export type SlackChannel = {
+  ref: string
+  name: string
+  namespace: string
+  spec: Record<string, unknown>
+}
+
+/**
+ * The Secret whose bot token the save check compares for another channel. Only
+ * a Slack channel falls back to `cc-<name>-credentials`: on any other channel
+ * without a reference that Secret is a leftover, which is checked when a save
+ * attaches it (`checkAttachedSlackApp`).
+ */
+function heldSecretName(channel: SlackChannel): string | null {
+  return isSlackChannel(channel.spec)
+    ? slackChannelSecretName(channel.spec, channel.name)
+    : credentialsSecretRefName(channel.spec)
+}
 
 /**
  * Every channel of a CommunicationChannel list that has a name and a
@@ -137,7 +170,7 @@ function namedChannelsOf(channels: unknown[]): SlackChannel[] {
  * The Slack channels of a CommunicationChannel list, in every namespace the
  * list holds: the channels of the startup report.
  */
-function slackChannelsOf(channels: unknown[]): SlackChannel[] {
+export function slackChannelsOf(channels: unknown[]): SlackChannel[] {
   const slack: SlackChannel[] = []
   for (const raw of channels) {
     const channel = raw as CommunicationChannel
@@ -151,32 +184,62 @@ function slackChannelsOf(channels: unknown[]): SlackChannel[] {
 
 /**
  * The workspace of a channel's bot token and the bot user it authenticates
- * as. The user id identifies the Slack app: channels that share one bot token
- * are one app.
+ * as, or why it is not known. The user id identifies the Slack app: channels
+ * that share one bot token are one app.
+ * - `noToken`: the Secret is absent or holds no bot token
+ *   (`slack_bot_token_missing`);
+ * - `rejected`: Slack's own verdict on the token, an `ok: false` answer whose
+ *   error is in `TOKEN_VERDICT_ERRORS`;
+ * - `noAnswer`: every other `ok: false` answer (`timeout`, `http_<status>`,
+ *   any other Slack error) and a success without a team id
+ *   (`missing_team_id`) or a bot user id (`missing_user_id`).
  */
-type ChannelWorkspace =
-  | { ok: true; teamId: string; userId: string }
-  | { ok: false; providerError: string }
+export type SlackChannelBotIdentity =
+  | { channelRef: string; teamId: string; userId: string }
+  | {
+      channelRef: string
+      verdict: 'noToken' | 'rejected' | 'noAnswer'
+      providerError: string
+    }
 
-async function workspaceOfToken(botToken: string | null): Promise<ChannelWorkspace> {
-  if (!botToken) return { ok: false, providerError: 'slack_bot_token_missing' }
-  const result = await slackAuthTest(botToken)
-  if (!result.ok) return result
-  if (!result.teamId) return { ok: false, providerError: 'missing_team_id' }
-  if (!result.userId) return { ok: false, providerError: 'missing_user_id' }
-  return { ok: true, teamId: result.teamId, userId: result.userId }
-}
+/** The `auth.test` read the helper uses: `slackAuthTest`, or a cache in front of it. */
+export type SlackBotAuthTest = (
+  botToken: string
+) => Promise<
+  { ok: true; teamId: string | null; userId: string | null } | { ok: false; providerError: string }
+>
 
-async function workspaceOfStoredChannel(
+/**
+ * The bot identity of one Slack CommunicationChannel: one Secret read and one
+ * call of `authTest` with its bot token. The Secret is the one
+ * `spec.credentialsSecretRef.name` names, else `cc-<name>-credentials`, as the
+ * External channel sender resolve reads it. A Secret read that fails other
+ * than with a 404, and an error `authTest` throws (a network failure before
+ * Slack answered), propagate to the caller for this channel.
+ */
+export async function readSlackChannelBotIdentity(
   gateway: K8sGateway,
-  channel: { namespace: string; spec: Record<string, unknown> }
-): Promise<ChannelWorkspace> {
-  const token = await readSlackBotToken(
-    gateway,
-    credentialsSecretRefName(channel.spec),
-    channel.namespace
-  )
-  return workspaceOfToken(token)
+  channel: SlackChannel,
+  authTest: SlackBotAuthTest
+): Promise<SlackChannelBotIdentity> {
+  const channelRef = channel.ref
+  const secretName = slackChannelSecretName(channel.spec, channel.name)
+  const token = await readSlackBotToken(gateway, secretName, channel.namespace)
+  if (!token) {
+    return { channelRef, verdict: 'noToken', providerError: 'slack_bot_token_missing' }
+  }
+  const result = await authTest(token)
+  if (!result.ok) {
+    const verdict = TOKEN_VERDICT_ERRORS.has(result.providerError) ? 'rejected' : 'noAnswer'
+    return { channelRef, verdict, providerError: result.providerError }
+  }
+  if (!result.teamId) {
+    return { channelRef, verdict: 'noAnswer', providerError: 'missing_team_id' }
+  }
+  if (!result.userId) {
+    return { channelRef, verdict: 'noAnswer', providerError: 'missing_user_id' }
+  }
+  return { channelRef, teamId: result.teamId, userId: result.userId }
 }
 
 function storedWorkspaceId(spec: Record<string, unknown>): string | null {
@@ -220,9 +283,9 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
   const byApp = new Map<string, Array<{ channel: SlackChannel; teamId: string }>>()
 
   for (const channel of slackChannels) {
-    let workspace: ChannelWorkspace
+    let workspace: SlackChannelBotIdentity
     try {
-      workspace = await workspaceOfStoredChannel(gateway, channel)
+      workspace = await readSlackChannelBotIdentity(gateway, channel, slackAuthTest)
     } catch (err) {
       unreadableChannels += 1
       log.error(
@@ -235,7 +298,7 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
       )
       continue
     }
-    if (!workspace.ok) {
+    if ('verdict' in workspace) {
       unreadableChannels += 1
       log.error(
         {
@@ -458,11 +521,7 @@ export async function checkSlackAppPerChannel(
     others.map(async channel => {
       let token: string | null
       try {
-        token = await readSlackBotToken(
-          gateway,
-          credentialsSecretRefName(channel.spec),
-          channel.namespace
-        )
+        token = await readSlackBotToken(gateway, heldSecretName(channel), channel.namespace)
       } catch (err) {
         // The Secret could not be read for another reason than a missing
         // Secret: no verdict for this channel. Only the error's class and its

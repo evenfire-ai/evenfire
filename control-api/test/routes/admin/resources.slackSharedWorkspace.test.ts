@@ -91,8 +91,7 @@ type Cluster = ReturnType<typeof fakeSlackChannelCluster>
 const OWN_REF = { credentialsSecretRef: { name: 'cc-own-credentials' } }
 
 /**
- * Spec PUTs of every kind the base used to check, or not: none is checked
- * after the change. `stored` is the spec the PUT must leave in the cluster,
+ * Spec PUTs of a channel that keeps its credentials ref: none is checked. `stored` is the spec the PUT must leave in the cluster,
  * with the credentials ref the route preserves.
  */
 const SPEC_PUT_ROWS: Array<{
@@ -227,6 +226,64 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.createResource).not.toHaveBeenCalled()
     expect(cluster.channel('saved')).toBeUndefined()
     expect(JSON.stringify(res.body)).not.toContain(savedToken)
+  })
+
+  it('create with the same bot as another channel that has no credentialsSecretRef: 409 naming it, read from its cc-<name>-credentials Secret (R1-L13)', async () => {
+    const cluster = fakeSlackChannelCluster()
+    // A channel applied through GitOps without a ref: its token lives in the
+    // default Secret, the one the sender resolve and the startup check read.
+    const gitopsToken = fixtureBotToken('gitops')
+    cluster.addSlackSecret('cc-gitops-credentials', gitopsToken)
+    cluster.addChannel('gitops', slackSpec({ flag: true }))
+    expect(cluster.channel('gitops')!.spec.credentialsSecretRef).toBeUndefined()
+    fake.identity(gitopsToken, T1, BOT_A)
+    const savedToken = fixtureBotToken('saved')
+    fake.identity(savedToken, T1, BOT_A)
+
+    const res = await request(cluster.app())
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'saved' },
+        spec: slackSpec({ flag: true }),
+        credentials: { 'slack-bot-token': savedToken, 'slack-signing-secret': signingSecret() },
+      })
+
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({
+      code: 'slack_app_shared',
+      conflictingChannels: ['channels/gitops'],
+    })
+    // Witness: the ref-less channel's default Secret was read and its token asked.
+    expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-gitops-credentials', 'channels')
+    expect(fake.requests.map(entry => entry.token).sort()).toEqual([gitopsToken, savedToken].sort())
+    expect(warnEvents()).toEqual([])
+    expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
+    expect(cluster.gateway.createResource).not.toHaveBeenCalled()
+    expectNoTokenLogged([gitopsToken, savedToken])
+  })
+
+  it('create with the same bot as the leftover Secret of a channel that is not Slack and has no ref: 201, the Secret is not read', async () => {
+    const cluster = fakeSlackChannelCluster()
+    const leftover = fixtureBotToken('leftover')
+    cluster.addSlackSecret('cc-other-credentials', leftover)
+    cluster.addChannel('other', TELEGRAM_ONLY_SPEC)
+    fake.identity(leftover, T1, BOT_A)
+    const savedToken = fixtureBotToken('saved')
+    fake.identity(savedToken, T1, BOT_A)
+
+    const res = await request(cluster.app())
+      .post('/admin/communicationchannels')
+      .send({
+        metadata: { name: 'saved' },
+        spec: slackSpec({ flag: true }),
+        credentials: { 'slack-bot-token': savedToken, 'slack-signing-secret': signingSecret() },
+      })
+
+    expect(res.status).toBe(201)
+    // Witness: the check ran on the saved token and listed the channels.
+    expect(fake.requests.map(entry => entry.token)).toEqual([savedToken])
+    expect(cluster.gateway.listResource).toHaveBeenCalledWith('communicationchannels', 'channels')
+    expect(cluster.gateway.getSecret).not.toHaveBeenCalledWith('cc-other-credentials', 'channels')
   })
 
   it('create with a bot of its own: 201, the Secret and the channel are written', async () => {
@@ -691,12 +748,31 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
 
   /** Saves that send no token and attach the Secret `cc-own-credentials`, which no channel references. */
   const ATTACH_ROWS = [
+    {
+      save: 'spec PUT of a Slack channel stored without a ref',
+      stored: slackSpec({ flag: true }),
+      method: 'put',
+      sendsRef: false,
+      slack: true,
+    },
     { save: 'create that names it', stored: null, method: 'post', sendsRef: true, slack: true },
-    { save: 'spec PUT that names it', stored: {}, method: 'put', sendsRef: true, slack: true },
-    { save: 'spec PUT without a ref', stored: {}, method: 'put', sendsRef: false, slack: true },
+    {
+      save: 'spec PUT that names it',
+      stored: TELEGRAM_ONLY_SPEC,
+      method: 'put',
+      sendsRef: true,
+      slack: true,
+    },
+    {
+      save: 'spec PUT without a ref',
+      stored: TELEGRAM_ONLY_SPEC,
+      method: 'put',
+      sendsRef: false,
+      slack: true,
+    },
     {
       save: 'spec PUT of a channel that is not Slack',
-      stored: {},
+      stored: TELEGRAM_ONLY_SPEC,
       method: 'put',
       sendsRef: false,
       slack: false,
@@ -707,7 +783,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     cluster: Cluster,
     row: (typeof ATTACH_ROWS)[number]
   ): Promise<request.Response> {
-    if (row.stored) cluster.addChannel('own', TELEGRAM_ONLY_SPEC)
+    if (row.stored) cluster.addChannel('own', row.stored)
     const spec = {
       ...(row.slack
         ? slackSpec({ flag: true })
