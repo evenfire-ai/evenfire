@@ -28,6 +28,11 @@ export type ChannelAccessState = StoredChannelAccess & {
   grantUsers: string[]
   grantTeams: string[]
   listStart: ChannelAccessListStart
+  /**
+   * True for a channel with email, which admits senders by its own list: the
+   * server refuses to open it to everyone, so the page offers no mode.
+   */
+  listOnly: boolean
   loaded: StoredChannelAccess | null
 }
 
@@ -58,6 +63,7 @@ export const NEW_CHANNEL_ACCESS: ChannelAccessState = {
   grantUsers: [],
   grantTeams: [],
   listStart: 'notStarted',
+  listOnly: false,
   loaded: null,
 }
 
@@ -74,10 +80,19 @@ export function storedChannelAccess(item: CommunicationChannelItem): StoredChann
 /**
  * The one reset of the access fields: a page load, an accepted save and a read
  * of the stored channel made by a save all go through it.
+ *
+ * A channel with email that is stored open (only a direct write to the cluster
+ * can leave one) is shown as a list that has not started. That is an access
+ * edit, so a save cannot keep the combination that the server refuses.
  */
-export function resetChannelAccess(stored: StoredChannelAccess): ChannelAccessState {
+export function resetChannelAccess(
+  stored: StoredChannelAccess,
+  listOnly: boolean
+): ChannelAccessState {
   return {
     ...stored,
+    mode: listOnly ? 'members' : stored.mode,
+    listOnly,
     grantUsers: [],
     grantTeams: [],
     listStart: stored.mode === 'members' ? 'stored' : 'notStarted',

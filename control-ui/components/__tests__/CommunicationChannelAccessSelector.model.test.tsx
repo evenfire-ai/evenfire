@@ -324,10 +324,12 @@ async function check(model: Reference, real: Real) {
       }
     } else {
       // A count on screen is the one of this visit, never an earlier one.
-      const notice = screen.queryByText(/active members do not have this agent/)
+      const notice = screen.queryByText(/active members? do(es)? not have this agent/)
       if (notice) {
         const without = PEOPLE.length - holders!.users.length
-        expect(notice.textContent).toMatch(new RegExp(`^${without} active members`))
+        expect(notice.textContent).toMatch(
+          new RegExp(`^${without} active member${without === 1 ? ' does' : 's do'} not`)
+        )
         count('count on the page')
       }
     }
@@ -714,7 +716,9 @@ async function learnCount(model: Reference, real: Real) {
     expect(dialog).toHaveAccessibleName(`Give ${model.hostRef} to everyone?`)
     const without = PEOPLE.length - real.server.holders[model.hostRef as Agent].users.length
     expect(dialog).toHaveAccessibleDescription(
-      without === 0 ? /^Every active member already has/ : new RegExp(`^${without} members who`)
+      without === 0
+        ? /^Every active member already has/
+        : new RegExp(`^${without} member${without === 1 ? ' who does' : 's who do'} not`)
     )
     model.counting = false
     model.dialog = true

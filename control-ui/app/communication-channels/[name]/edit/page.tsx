@@ -23,6 +23,7 @@ import { DashboardLayout } from '@components/DashboardLayout'
 import { IconBroadcast } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import {
+  EMAIL_CHANNEL_NEEDS_LIST,
   MEMBER_COUNT_UNAVAILABLE,
   SAVE_AND_GIVE_ACCESS,
   grantedEveryoneText,
@@ -318,7 +319,7 @@ export default function EditCommunicationChannelPage() {
         const nextDraft = createCommunicationChannelDraft(nextItem)
         setDraft(nextDraft)
         setSavedDraft(nextDraft)
-        setAccess(resetChannelAccess(storedChannelAccess(nextItem)))
+        setAccess(resetChannelAccess(storedChannelAccess(nextItem), nextDraft.email.length > 0))
         setCredentialEditStates({})
         setSaveRefreshPending(false)
         setActiveTab(communicationChannelInitialTab(nextItem))
@@ -822,13 +823,19 @@ export default function EditCommunicationChannelPage() {
         setSaveError(saveErrorText(error))
       }
     } finally {
-      if (knownAccess) setAccess(resetChannelAccess(knownAccess))
+      if (knownAccess) setAccess(resetChannelAccess(knownAccess, draft.email.length > 0))
       setSaving(false)
     }
   }
 
   async function deleteConversation(conversation: CommunicationChannelConversation) {
     if (!draft || saving) return
+    if (access.listOnly && access.loaded?.mode === 'workspace') {
+      // The deletion keeps the stored access, which the server refuses here.
+      setSaveError(EMAIL_CHANNEL_NEEDS_LIST)
+      setStep(2)
+      return
+    }
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
       message:

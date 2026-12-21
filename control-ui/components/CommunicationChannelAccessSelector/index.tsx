@@ -255,42 +255,46 @@ export function CommunicationChannelAccessSelector({
   const creating = access.loaded === null
   return (
     <section className="cu-channel-access">
-      <p className="cu-section-title" id={`${id}-mode`}>
-        {ACCESS_MODE_LABEL}
-      </p>
-      <div className="cu-agent-radio-group" role="radiogroup" aria-labelledby={`${id}-mode`}>
-        <label className="cu-agent-radio cu-agent-radio--card">
-          <input
-            type="radio"
-            name={`${id}-mode`}
-            checked={access.mode === 'workspace'}
-            disabled={disabled}
-            aria-label={ACCESS_MODE_EVERYONE}
-            aria-describedby={creating ? `${id}-everyone` : undefined}
-            onChange={() => setAccess(current => ({ ...current, mode: 'workspace' }))}
-          />
-          <span className="cu-agent-radio__copy">
-            <span className="cu-agent-radio__title">{ACCESS_MODE_EVERYONE}</span>
-            {creating ? (
-              <span className="cu-agent-radio__description" id={`${id}-everyone`}>
-                {NEW_CHANNEL_EVERYONE_HINT[provider]}
+      {access.listOnly ? null : (
+        <>
+          <p className="cu-section-title" id={`${id}-mode`}>
+            {ACCESS_MODE_LABEL}
+          </p>
+          <div className="cu-agent-radio-group" role="radiogroup" aria-labelledby={`${id}-mode`}>
+            <label className="cu-agent-radio cu-agent-radio--card">
+              <input
+                type="radio"
+                name={`${id}-mode`}
+                checked={access.mode === 'workspace'}
+                disabled={disabled}
+                aria-label={ACCESS_MODE_EVERYONE}
+                aria-describedby={creating ? `${id}-everyone` : undefined}
+                onChange={() => setAccess(current => ({ ...current, mode: 'workspace' }))}
+              />
+              <span className="cu-agent-radio__copy">
+                <span className="cu-agent-radio__title">{ACCESS_MODE_EVERYONE}</span>
+                {creating ? (
+                  <span className="cu-agent-radio__description" id={`${id}-everyone`}>
+                    {NEW_CHANNEL_EVERYONE_HINT[provider]}
+                  </span>
+                ) : null}
               </span>
-            ) : null}
-          </span>
-        </label>
-        <label className="cu-agent-radio cu-agent-radio--card">
-          <input
-            type="radio"
-            name={`${id}-mode`}
-            checked={access.mode === 'members'}
-            disabled={disabled}
-            onChange={() => setAccess(current => ({ ...current, mode: 'members' }))}
-          />
-          <span className="cu-agent-radio__copy">
-            <span className="cu-agent-radio__title">{ACCESS_MODE_MEMBERS}</span>
-          </span>
-        </label>
-      </div>
+            </label>
+            <label className="cu-agent-radio cu-agent-radio--card">
+              <input
+                type="radio"
+                name={`${id}-mode`}
+                checked={access.mode === 'members'}
+                disabled={disabled}
+                onChange={() => setAccess(current => ({ ...current, mode: 'members' }))}
+              />
+              <span className="cu-agent-radio__copy">
+                <span className="cu-agent-radio__title">{ACCESS_MODE_MEMBERS}</span>
+              </span>
+            </label>
+          </div>
+        </>
+      )}
       {holders.status === 'failed' ? (
         <div className="cu-banner cu-banner--error" role="alert">
           {holders.error}

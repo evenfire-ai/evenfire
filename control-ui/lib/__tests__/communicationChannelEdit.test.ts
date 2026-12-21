@@ -483,7 +483,7 @@ describe('the access of a save', () => {
       event: true,
     },
   ])('edit: $edit', ({ from, change, access, grants, stored, event }) => {
-    const state = change(resetChannelAccess(from))
+    const state = change(resetChannelAccess(from, false))
     expect(hasAccessEdits(state)).toBe(access !== undefined)
     expect(buildAccessChange(state)).toEqual(
       access === undefined

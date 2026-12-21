@@ -69,7 +69,7 @@ function Harness({
   const { setAccess } = editor
   React.useEffect(() => {
     setAccess(current =>
-      stored ? resetChannelAccess(stored) : changeAccessAgent(current, 'agent-a')
+      stored ? resetChannelAccess(stored, false) : changeAccessAgent(current, 'agent-a')
     )
   }, [setAccess, stored])
   access = editor.access
@@ -88,7 +88,7 @@ function Harness({
       <button type="button" onClick={() => setShown(current => !current)}>
         Toggle step
       </button>
-      <button type="button" onClick={() => stored && setAccess(resetChannelAccess(stored))}>
+      <button type="button" onClick={() => stored && setAccess(resetChannelAccess(stored, false))}>
         Reset
       </button>
       {shown ? (
@@ -150,7 +150,7 @@ describe('stored entries without direct access', () => {
     await settled()
 
     const section = await screen.findByRole('region', { name: WITHOUT_ACCESS })
-    expect(getAgentUsers).toHaveBeenCalledWith('agent-a')
+    expect(getAgentUsers).toHaveBeenCalledWith('agent-a', expect.anything())
     expect(within(section).getByText('gone')).toBeVisible()
     expect(await within(section).findByText('Team sales (team)')).toBeVisible()
     expect(within(section).queryByText('Person a1')).not.toBeInTheDocument()
@@ -323,7 +323,7 @@ describe('start of the list', () => {
     )
     render(<Harness stored={null} />)
     chooseMode(SELECTED)
-    await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-a'))
+    await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-a', expect.anything()))
     press('Choose agent-b')
     await settled()
     await act(async () => answerA({ items: [person('a1')] }))
@@ -343,7 +343,7 @@ describe('start of the list', () => {
     expect(screen.getByLabelText('Selected members')).toHaveTextContent('gone')
 
     press('Choose agent-b')
-    await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-b'))
+    await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-b', expect.anything()))
     expect(await screen.findByRole('alert')).toHaveTextContent('holders failed')
     expect(ready).toBe(false)
     expect(access.listStart).toBe('notStarted')
@@ -361,8 +361,14 @@ describe('start of the list', () => {
       activeMembersWithoutAgent: 1,
     })
     press('Reset')
-    expect(screen.queryByText(/active members do not have this agent/)).not.toBeInTheDocument()
-    expect(await screen.findByText(/^1 active members do not have this agent/)).toBeVisible()
+    expect(
+      screen.queryByText(/active members? do(es)? not have this agent/)
+    ).not.toBeInTheDocument()
+    expect(
+      await screen.findByText(
+        '1 active member does not have this agent personally. Without it through a team, they cannot talk here.'
+      )
+    ).toBeVisible()
     expect(getAgentUsers).toHaveBeenCalledTimes(1)
 
     press('Toggle step')

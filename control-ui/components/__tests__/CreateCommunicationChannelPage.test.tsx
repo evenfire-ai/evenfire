@@ -1241,6 +1241,18 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       '2 members who do not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
     ],
     [
+      'one member',
+      1,
+      [],
+      '1 member who does not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+    ],
+    [
+      'one member, an agent with teams',
+      1,
+      [{ id: 'team-a', name: 'Team A' }],
+      '1 member who does not have the agent personally will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+    ],
+    [
       'an agent with teams',
       2,
       [{ id: 'team-a', name: 'Team A' }],
@@ -1422,6 +1434,19 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       },
       accessChange: {},
     })
+  })
+
+  it('never creates an email channel, also when a copy link names one', async () => {
+    mockSearchParams.set('copyFrom', 'inbox')
+    mockSearchParams.set('provider', 'email')
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    fireEvent.click(createButton())
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(posts()[0].spec).toHaveProperty('telegramSettings')
+    expect(posts()[0].spec).not.toHaveProperty('email')
   })
 
   it('warns when the server created the channel without processing the access', async () => {

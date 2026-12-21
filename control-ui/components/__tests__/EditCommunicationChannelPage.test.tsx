@@ -1401,7 +1401,7 @@ describe('prevent removing the last supported channel provider', () => {
     fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     // Another agent needs another list: this press opens it, the next sends it.
-    await screen.findByRole('radiogroup', { name: 'Who can talk to this agent' })
+    await screen.findByRole('tab', { name: /^Members/ })
     expect(api.apiSend).not.toHaveBeenCalled()
     await waitFor(() => expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled())
     vi.mocked(api.apiSend).mockResolvedValueOnce({ accessChangeApplied: true })
@@ -3406,5 +3406,124 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     expect((await screen.findByRole('alert')).textContent).toBe(text)
     expect(puts()).toHaveLength(1)
     expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  describe('a channel with email', () => {
+    const EMAIL = [{ channelId: 'INBOX', emails: ['someone@example.com'] }]
+    /** The rule of the server: an email channel cannot be open to everyone. */
+    function refuseOpenEmail(server: ReturnType<typeof serveChannel>) {
+      const accept = vi.mocked(api.apiSend).getMockImplementation()!
+      vi.mocked(api.apiSend).mockImplementation(async (method, path, body, ...rest) => {
+        const { spec, accessChange } = body as PutBody
+        const mode = accessChange.access?.mode ?? server.access.mode
+        if (spec.email && mode === 'workspace') throw failure(422, { error: 'open email channel' })
+        return accept(method, path, body, ...rest)
+      })
+    }
+
+    it('works as a list, with no mode to choose', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      server.settings.email = EMAIL
+      refuseOpenEmail(server)
+      await renderLoadedPage()
+      openStep(ACCESS_STEP)
+      fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+      expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+      await pressSave()
+      await left()
+      expect(puts()[0].accessChange.access).toEqual({
+        mode: 'members',
+        users: ['a1', 'a2'],
+        teams: [],
+      })
+      expect(puts()[0].spec.email).toEqual(EMAIL)
+    })
+
+    it('is saved as a list when it was stored open, and keeps the other edits', async () => {
+      const server = serveChannel('agent-a', { mode: 'workspace', users: ['old'], teams: [] })
+      server.settings.email = EMAIL
+      refuseOpenEmail(server)
+      await renderLoadedPage()
+      changeSetting()
+
+      // Neither action may send the open access the server refuses.
+      await pressSave()
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+      openStep(PROVIDER_STEP)
+      fireEvent.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'A channel with email cannot be open to everyone. Review the members and teams, save, and then delete the conversation.'
+      )
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      expect(puts()).toHaveLength(0)
+
+      await pressSave()
+      await left()
+      expect(puts()).toHaveLength(1)
+      expect(puts()[0]).toMatchObject({
+        spec: { email: EMAIL, telegramSettings: { botHandle: '@other_bot' } },
+        accessChange: {
+          base: { mode: 'workspace', users: ['old'] },
+          access: { mode: 'members', users: ['a1', 'a2'], teams: [] },
+        },
+      })
+
+      // The channel is a list now, so the deletion goes through.
+      await deleteFixtureConversation()
+      await waitFor(() => expect(puts()).toHaveLength(2))
+      expect(puts()[1].accessChange).toEqual({})
+      expect(server.settings.telegram).toEqual([])
+    })
+  })
+
+  it('shows the holders of after a save when an earlier read is still pending', async () => {
+    const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    const server = serveChannel('agent-a', { mode: 'workspace', users: [], teams: [] })
+    // The real reads, with only the network replaced: the reuse of a pending
+    // read happens inside them.
+    const requests: Array<{ users: string[]; signal?: AbortSignal | null; answer: () => void }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!String(input).includes('/users')) return Response.json({ items: [] })
+        const users = [...server.holders['agent-a']]
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('cancelled', 'AbortError'))
+          )
+          requests.push({
+            users,
+            signal: init?.signal,
+            answer: () =>
+              resolve(Response.json({ items: users.map(person), activeMembersWithoutAgent: 3 })),
+          })
+        })
+      })
+    )
+    vi.mocked(api.getAgentUsers).mockImplementation(actual.getAgentUsers)
+    vi.mocked(api.getAgentTeams).mockImplementation(actual.getAgentTeams)
+    try {
+      await renderLoadedPage()
+      openStep(ACCESS_STEP)
+      await waitFor(() => expect(requests).toHaveLength(1))
+      changeSetting()
+      server.holders['agent-a'] = ['a1', 'a2', 'x1']
+      await pressSave()
+      await left()
+
+      openStep(ACCESS_STEP)
+      await waitFor(() => expect(requests).toHaveLength(2))
+      expect(requests[0].signal?.aborted).toBe(true)
+      await act(async () => {
+        requests[0].answer()
+        requests[1].answer()
+      })
+      fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+      expect(await screen.findByRole('button', { name: 'Remove Person x1' })).toBeVisible()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
