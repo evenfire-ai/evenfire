@@ -10,52 +10,12 @@ import { RowActionsMenu } from '@components/RowActionsMenu'
 import { useToast } from '@components/Toast'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { apiGet, apiSend, isSilentApiError } from '@lib/api'
+import { communicationChannelProviderLabel } from '@lib/communicationChannelProviders'
 import {
-  type CommunicationChannelProvider,
-  communicationChannelProviderLabel,
-} from '@lib/communicationChannelProviders'
-import type { CommunicationChannelItem } from '@lib/communicationChannels'
+  type CommunicationChannelItem,
+  configuredCommunicationChannelProviders,
+} from '@lib/communicationChannels'
 import type { HostChannelsTabProps } from './types'
-
-function hasNonEmptyString(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().length > 0
-}
-
-function hasConversationEntries(
-  conversations: NonNullable<CommunicationChannelItem['spec']>['telegram']
-): boolean {
-  return Array.isArray(conversations) && conversations.length > 0
-}
-
-function configuredProviders(item: CommunicationChannelItem): CommunicationChannelProvider[] {
-  const spec = item.spec || {}
-  const providers: CommunicationChannelProvider[] = []
-  if (
-    Array.isArray(spec.telegram) ||
-    hasConversationEntries(spec.telegram) ||
-    hasNonEmptyString(spec.telegramSettings?.botHandle)
-  ) {
-    providers.push('telegram')
-  }
-  if (
-    Array.isArray(spec.slack) ||
-    hasConversationEntries(spec.slack) ||
-    hasNonEmptyString(spec.slackSettings?.botHandle) ||
-    hasNonEmptyString(spec.slackSettings?.workspaceId)
-  ) {
-    providers.push('slack')
-  }
-  if (
-    Array.isArray(spec.teams) ||
-    hasConversationEntries(spec.teams) ||
-    hasNonEmptyString(spec.teamsSettings?.appName) ||
-    hasNonEmptyString(spec.teamsSettings?.appId) ||
-    hasNonEmptyString(spec.teamsSettings?.tenantId)
-  ) {
-    providers.push('teams')
-  }
-  return providers
-}
 
 export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabProps) {
   const router = useRouter()
@@ -231,7 +191,7 @@ export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabPr
               linkedChannels.map(item => {
                 const name = item.metadata?.name || ''
                 const key = `${item.metadata?.namespace || 'default'}/${name || 'unknown'}`
-                const providers = configuredProviders(item)
+                const providers = configuredCommunicationChannelProviders(item)
                 const isDeleting = deletingName === name
                 return (
                   <TableRow

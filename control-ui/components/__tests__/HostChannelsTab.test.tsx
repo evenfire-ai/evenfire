@@ -110,4 +110,45 @@ describe('HostChannelsTab', () => {
       ).toBeInTheDocument()
     })
   })
+
+  it('deletes a linked channel after confirmation', async () => {
+    apiGet
+      .mockResolvedValueOnce({
+        items: [
+          {
+            metadata: { name: 'support-telegram', namespace: 'default' },
+            spec: {
+              hostRef: 'agent-alpha',
+              telegram: [],
+              telegramSettings: { botHandle: '@support_bot' },
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ items: [] })
+    confirm.mockResolvedValue(true)
+    apiSend.mockResolvedValue({})
+
+    render(<HostChannelsHarness hostName="agent-alpha" />)
+
+    await waitFor(() => {
+      expect(screen.getByText('support-telegram')).toBeInTheDocument()
+    })
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for external channel support-telegram' })
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete channel' }))
+
+    await waitFor(() => {
+      expect(apiSend).toHaveBeenCalledWith(
+        'DELETE',
+        '/api/v1/admin/communication-channels/support-telegram'
+      )
+    })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(showToast).toHaveBeenCalledWith('Deleted external channel "support-telegram".', {
+      tone: 'success',
+    })
+  })
 })
