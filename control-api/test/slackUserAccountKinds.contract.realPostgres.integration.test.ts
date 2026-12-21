@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { resolveExternalChannelSender } from '../src/services/externalChannelIdentityService.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -242,6 +243,8 @@ describeRealPostgres(
           {
             providerUserId: row.user.id,
             providerWorkspaceId: row.botWorkspaceId,
+            providerDirectoryUserId: null,
+            serviceUrl: null,
             providerChannelId: CONV,
             providerChannelType: 'im',
             providerTarget: {
@@ -250,7 +253,8 @@ describeRealPostgres(
               communicationChannelName: CHANNEL,
             },
           },
-          { gateway }
+          { gateway },
+          slackChannelMediumAdapter
         )
 
         // Witness: the email link reached Slack once for the row.
