@@ -1,19 +1,46 @@
-import type { AgentTeam, AgentUser } from '@lib/api'
+import type { Dispatch, SetStateAction } from 'react'
+import type { HostResource } from '@lib/api'
+import type { ChannelAccessState, ChannelAccessSubject } from '@lib/communicationChannelAccess'
+import type { CommunicationChannelProvider } from '@lib/communicationChannelProviders'
+
+export type AccessDirectoryEntry = { label: string; description?: string }
+
+/** The people and teams that hold the selected agent directly. */
+export type AgentHolders =
+  | { status: 'loading' }
+  | { status: 'failed'; error: string }
+  | {
+      status: 'ready'
+      users: string[]
+      teams: string[]
+      /** Absent when control-api is older than the count. */
+      membersWithoutAgent?: number
+    }
+
+export type ChannelAccessEditor = {
+  access: ChannelAccessState
+  setAccess: Dispatch<SetStateAction<ChannelAccessState>>
+  holders: AgentHolders
+  /** False while the access step waits for the holders or for a list to start. */
+  ready: boolean
+  directory: Record<ChannelAccessSubject, Record<string, AccessDirectoryEntry>>
+  /** Everyone the picker offers besides the holders and the entries of the list. */
+  candidates: Record<ChannelAccessSubject, string[]>
+  directoryError: string
+  searchMembers: (query: string) => void
+  nameOf: (subject: ChannelAccessSubject, id: string) => string
+}
 
 export type CommunicationChannelAccessSelectorProps = {
-  agentName: string
-  disabled?: boolean
-  inlineDropdowns?: boolean
-  showHeader?: boolean
-  selectedTeamIds: string[]
-  selectedUserIds: string[]
-  onSelectedTeamIdsChange: (next: string[]) => void
-  onSelectedUserIdsChange: (next: string[]) => void
+  editor: ChannelAccessEditor
+  /** The agent's Host, when the page has it: its approval settings are shown. */
+  agentHost?: HostResource
+  disabled: boolean
+  provider: CommunicationChannelProvider
 }
+
+export type OpenChannelNoticesProps = { editor: ChannelAccessEditor }
+
+export type AccessListProps = { editor: ChannelAccessEditor; disabled: boolean }
 
 export type CommunicationChannelAccessTab = 'members' | 'teams'
-
-export type CommunicationChannelAccessDirectory = {
-  teams: AgentTeam[]
-  users: AgentUser[]
-}

@@ -45,7 +45,9 @@ vi.mock('../../lib/api', async () => {
     apiGet: vi.fn().mockResolvedValue({ items: [{ metadata: { name: 'agent-a' } }] }),
     apiSend: vi.fn().mockResolvedValue({}),
     getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
-    getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+    getAgentUsers: vi.fn(),
+    getAdminTeams: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminUsers: vi.fn().mockResolvedValue({ items: [] }),
   }
 })
 
@@ -57,9 +59,9 @@ afterEach(() => {
 beforeEach(() => {
   Array.from(mockSearchParams.keys()).forEach(key => mockSearchParams.delete(key))
   vi.mocked(api.apiGet).mockResolvedValue({ items: [{ metadata: { name: 'agent-a' } }] })
-  vi.mocked(api.apiSend).mockResolvedValue({})
+  vi.mocked(api.apiSend).mockResolvedValue({ accessChangeApplied: true })
   vi.mocked(api.getAgentTeams).mockResolvedValue({ items: [] })
-  vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [] })
+  vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: 2 })
 })
 
 /** Shared helper: fill step 1 and advance to step 2. */
@@ -76,10 +78,16 @@ async function fillStep1AndContinue() {
   await screen.findByRole('button', { name: 'Communication channel provider' })
 }
 
-function submitFromProviderStep() {
+/** Leaves the provider step and creates the channel when the step is valid. */
+async function submitFromProviderStep({ everyone = true } = {}) {
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
   const create = screen.queryByRole('button', { name: 'Create channel' })
-  if (create) fireEvent.click(create)
+  if (!create) return
+  await waitFor(() => expect(create).toBeEnabled())
+  fireEvent.click(create)
+  if (everyone) {
+    fireEvent.click(await screen.findByRole('button', { name: 'Create and give access' }))
+  }
 }
 
 function selectProvider(name: string) {
@@ -129,7 +137,7 @@ describe('CreateCommunicationChannelPage — B5 namespace honesty', () => {
     await fillStep1AndContinue()
     selectTelegramAndToken()
 
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
@@ -150,7 +158,7 @@ describe('CreateCommunicationChannelPage — B5 namespace honesty', () => {
 describe('CreateCommunicationChannelPage — B6 credential save confirmation / error surface', () => {
   beforeEach(() => {
     mockPush.mockClear()
-    vi.mocked(api.apiSend).mockResolvedValue({})
+    vi.mocked(api.apiSend).mockResolvedValue({ accessChangeApplied: true })
   })
 
   it('shows a success toast after the channel is created', async () => {
@@ -162,7 +170,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
     await fillStep1AndContinue()
     selectTelegramAndToken()
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => {
       expect(screen.getByRole('status')).toHaveTextContent('Communication channel created.')
@@ -171,8 +179,12 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
   it('surfaces the specific API error message when the POST fails (e.g. credentials required)', async () => {
     vi.mocked(api.apiSend).mockRejectedValue(
-      new Error(
-        '400 Bad Request - A CommunicationChannel with a provider (telegram, slack, or email) requires credentials.'
+      api.formatApiError(
+        new Response(null, { status: 400, statusText: 'Bad Request' }),
+        JSON.stringify({
+          error:
+            'A CommunicationChannel with a provider (telegram, slack, or email) requires credentials.',
+        })
       )
     )
 
@@ -184,7 +196,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
     await fillStep1AndContinue()
     selectTelegramAndToken()
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => {
       // The cu-banner--error should contain the specific API message, not a generic one
@@ -198,7 +210,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 describe('CreateCommunicationChannelPage — provider setup', () => {
   beforeEach(() => {
     mockPush.mockClear()
-    vi.mocked(api.apiSend).mockResolvedValue({})
+    vi.mocked(api.apiSend).mockResolvedValue({ accessChangeApplied: true })
   })
 
   afterEach(() => {
@@ -435,7 +447,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     expect(await screen.findByText('CLIENT_ID must be a valid UUID.')).toBeInTheDocument()
     expect(api.apiSend).not.toHaveBeenCalled()
@@ -457,7 +469,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     // The name is free-form, but it is not optional: control-api rejects an
     // appName that is present and empty, and the whole setup command is built
@@ -483,7 +495,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     expect(
       await screen.findByText('Teams bot name must be 80 characters or fewer.')
@@ -512,7 +524,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), {
       target: { value: 'secret' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
     expect(api.apiSend).toHaveBeenCalledWith(
@@ -552,7 +564,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
     fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), { target: { value: 'secret' } })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
     const body = vi.mocked(api.apiSend).mock.calls[0][2] as { spec: Record<string, unknown> }
@@ -641,7 +653,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep({ everyone: false })
 
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
@@ -659,7 +671,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
       },
     ]
     expect(body.spec.hostRef).toBe('agent-a')
-    expect(body.spec.access).toEqual({ teams: ['team-a'], users: ['user-a'] })
+    expect(body.spec.access).toEqual({ mode: 'members', teams: ['team-a'], users: ['user-a'] })
     expect(body.spec.slackSettings?.botHandle).toBe('Evenfire Test App')
   })
 })
@@ -751,7 +763,7 @@ describe('CreateCommunicationChannelPage — Slack app manifest', () => {
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
     })
@@ -1037,8 +1049,7 @@ it('keeps access in step three and preserves provider credentials when going bac
   expect(api.apiSend).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   expect(screen.getByLabelText('Telegram bot token')).toHaveValue('123456789:ABCDEF')
-  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+  await submitFromProviderStep()
   await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
 })
 
@@ -1069,7 +1080,7 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-fake-test-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
     const body = vi.mocked(api.apiSend).mock.calls[0][2] as {
@@ -1114,7 +1125,7 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-fake-test-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
     expect(api.apiSend).toHaveBeenCalledTimes(1)

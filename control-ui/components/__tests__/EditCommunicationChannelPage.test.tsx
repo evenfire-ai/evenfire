@@ -35,6 +35,8 @@ vi.mock('../../lib/api', async () => {
     apiSend: vi.fn().mockResolvedValue({}),
     getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
     getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminTeams: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminUsers: vi.fn().mockResolvedValue({ items: [] }),
   }
 })
 
@@ -1291,8 +1293,13 @@ describe('prevent removing the last supported channel provider', () => {
     fireEvent.submit(screen.getByRole('button', { name: 'Saving...' }).closest('form')!)
     expect(api.apiSend).toHaveBeenCalledTimes(1)
 
-    failWrite(new Error('fixture write failed'))
-    expect(await screen.findByText('fixture write failed')).toBeVisible()
+    failWrite(
+      api.formatApiError(
+        new Response(null, { status: 400, statusText: 'Bad Request' }),
+        JSON.stringify({ error: 'fixture write failed' })
+      )
+    )
+    expect(await screen.findByText(/fixture write failed/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Actions for Fixture chat' })).toBeEnabled()
     fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value: '' } })
     await user.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
@@ -1392,6 +1399,12 @@ describe('prevent removing the last supported channel provider', () => {
     fireEvent.click(screen.getByRole('button', { name: /Channel.*Name and assign/ }))
     fireEvent.click(screen.getByRole('button', { name: /^Agent\b/i }))
     fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    // Another agent needs another list: this press opens it, the next sends it.
+    await screen.findByRole('radiogroup', { name: 'Who can talk to this agent' })
+    expect(api.apiSend).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled())
+    vi.mocked(api.apiSend).mockResolvedValueOnce({ accessChangeApplied: true })
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
@@ -2657,7 +2670,18 @@ describe('EditCommunicationChannelPage combined save order', () => {
     return { server, firstBody: lastSpecPutBody() }
   }
 
+  const INCOMPLETE_SAVE =
+    "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+
   function expectedUnknownMessage(variant: UnknownVariant, errorSentence: string): string {
+    if (errorSentence === INCOMPLETE_SAVE) {
+      // Its own next step is to reload, so no "Retry Save" follows it.
+      return variant === 'failed replacement'
+        ? `Some credential changes failed: Telegram bot token, and channel settings may not have been saved: ${INCOMPLETE_SAVE}`
+        : variant === 'stored replacement'
+          ? `Credential changes were saved, but channel settings may not have been saved: ${INCOMPLETE_SAVE}`
+          : INCOMPLETE_SAVE
+    }
     if (variant === 'failed replacement') {
       return `Some credential changes failed: Telegram bot token, and channel settings may not have been saved: ${errorSentence} Retry Save to apply the remaining changes.`
     }
@@ -2699,13 +2723,12 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
   it.each(VARIANTS)('case 15: no answer to the spec PUT, %s', async variant => {
     const { server, firstBody } = await unknownSpecOutcome(variant, noAnswer)
-    await expectUnknownOutcome(server, variant, firstBody, api.REQUEST_TIMED_OUT_MESSAGE)
+    await expectUnknownOutcome(server, variant, firstBody, INCOMPLETE_SAVE)
   })
 
   /** The two 500 bodies of control-api's error handler (`control-api/src/http/errorHandler.ts`,
    *  unhandled error): production sends no `message`, other environments send the
-   *  error's message. The second body's `message` is synthetic: the status text
-   *  with a final period, to pin the single period before "Retry Save". */
+   *  error's message. The page shows the same text for both. */
   const SERVER_ERROR_BODIES: [string, Record<string, unknown>][] = [
     ['production body', { error: 'Internal Server Error', correlationId: 'fixture-correlation' }],
     [
@@ -2724,12 +2747,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     const { server, firstBody } = await unknownSpecOutcome(variant as UnknownVariant, () =>
       answer(500, 'Internal Server Error', body as Record<string, unknown>)
     )
-    await expectUnknownOutcome(
-      server,
-      variant as UnknownVariant,
-      firstBody,
-      '500 Internal Server Error - Internal Server Error.'
-    )
+    await expectUnknownOutcome(server, variant as UnknownVariant, firstBody, INCOMPLETE_SAVE)
   })
 
   it.each(VARIANTS)('case 17: the crd_outdated 409 after the write, %s', async variant => {
