@@ -453,12 +453,15 @@ describe('buildHelperLoop over the parent executor', () => {
         ;(executor as unknown as { captureTaskTokenBaseline(): void }).captureTaskTokenBaseline()
       },
     })
+    // runAgentLoop assigns the channel context block after buildLoopConfig (X9).
+    parent.modelOnlyContext = 'channel context block'
     const loop = await buildHelperLoop(ctx, spec())
     const helper = loop.config as unknown as Record<string, unknown>
     const parentFields = parent as unknown as Record<string, unknown>
 
     // The fixture sets every conditional field, so the census is not vacuous.
     for (const key of [
+      'modelOnlyContext',
       'servedProviderName',
       'guardrails',
       'approvalMode',
@@ -479,6 +482,8 @@ describe('buildHelperLoop over the parent executor', () => {
         !HELPER_LOOP_CONFIG_DIFFERS.has(key as keyof LoopConfig)
     )
     expect(unset).toEqual([])
+    // The parent's Slack channel context never reaches a helper (S22).
+    expect(helper.modelOnlyContext).toBeUndefined()
 
     // Settings that are the parent's own values, not rebuilt for the helper.
     for (const key of [
