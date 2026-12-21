@@ -1,0 +1,69 @@
+import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
+
+export type CommunicationChannelAccessMode = 'workspace' | 'members'
+
+/** Why a person may not talk to the agent of a channel. */
+export type CommunicationChannelAccessRefusal = 'agent_missing' | 'channel_missing'
+
+/** The agents a user holds, directly or through a team, and the user's teams. */
+export type CommunicationChannelAccessSubject = {
+  userId: string
+  agentNames: ReadonlySet<string>
+  teamIds: ReadonlySet<string>
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+}
+
+function idList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value.map(raw => String(raw ?? '').trim()).filter(Boolean)
+}
+
+/** The mode of a stored channel. A missing or unknown value is `members`, the narrower one. */
+export function readCommunicationChannelAccessMode(spec: unknown): CommunicationChannelAccessMode {
+  return record(record(spec).access).mode === 'workspace' ? 'workspace' : 'members'
+}
+
+/**
+ * What the check needs to know about a user. `getUserAgents` and `listTeams`
+ * return rows of active users only, so a retired user holds no agent.
+ */
+export async function loadCommunicationChannelAccessSubject(
+  userId: string
+): Promise<CommunicationChannelAccessSubject> {
+  const [directAgents, teams] = await Promise.all([getUserAgents(userId), listTeams(userId, '')])
+  const teamItems = Array.isArray(teams.items) ? teams.items : []
+  const teamIds = new Set(teamItems.map(team => String(team.id)).filter(Boolean))
+  const agentNames = new Set(directAgents.agentNames)
+  await Promise.all(
+    [...teamIds].map(async teamId => {
+      const teamAgents = await getTeamAgents(teamId)
+      for (const agentName of teamAgents.agentNames) {
+        agentNames.add(agentName)
+      }
+    })
+  )
+  return { userId, agentNames, teamIds }
+}
+
+/**
+ * Whether the user may talk to the agent of a Slack, Teams or Telegram channel;
+ * `null` is yes. The agent comes first: without it the answer is
+ * `agent_missing`, whatever the mode and the list say. A `workspace` channel
+ * asks for nothing else, and its stored list is not read. A `members` channel
+ * also needs the user, or one of the user's teams, in its list.
+ */
+export function checkCommunicationChannelAccess(
+  spec: unknown,
+  subject: CommunicationChannelAccessSubject
+): CommunicationChannelAccessRefusal | null {
+  const hostRef = String(record(spec).hostRef ?? '').trim()
+  if (!hostRef || !subject.agentNames.has(hostRef)) return 'agent_missing'
+  if (readCommunicationChannelAccessMode(spec) === 'workspace') return null
+  const access = record(record(spec).access)
+  if (idList(access.users).includes(subject.userId)) return null
+  if (idList(access.teams).some(teamId => subject.teamIds.has(teamId))) return null
+  return 'channel_missing'
+}
