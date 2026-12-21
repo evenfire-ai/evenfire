@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import type { StoredChannelAccess } from '../communicationChannelAccess'
+import {
+  type ChannelAccessState,
+  type StoredChannelAccess,
+  accessAfterAcceptedSave,
+  buildAccessChange,
+  changeAccessAgent,
+  giveAccessToSubject,
+  hasAccessEdits,
+  opensAgentToEveryone,
+  resetChannelAccess,
+  startAccessList,
+  storedChannelAccess,
+} from '../communicationChannelAccess'
 import {
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
@@ -376,5 +388,109 @@ describe('spec fields the edit page does not model', () => {
 
     expect(spec.telegramSettings?.botHandle).toBe('@new')
     expect(spec.email).toEqual(emailGroups)
+  })
+})
+
+describe('the access of a save', () => {
+  const HOLDERS = { users: ['u1', 'u2'], teams: ['t1'] }
+  const list = (users: string[]): StoredChannelAccess => ({ ...ACCESS, users, teams: ['t1'] })
+  const open = (users: string[]): StoredChannelAccess => ({ ...list(users), mode: 'workspace' })
+  const startIn = (state: ChannelAccessState) =>
+    startAccessList({ ...state, mode: 'members' }, HOLDERS)
+
+  it('reads a missing or unknown mode as a list', () => {
+    const access = { users: ['u1'], teams: [] }
+    const read = (mode?: string) =>
+      storedChannelAccess({ spec: { access: { ...access, mode } } } as CommunicationChannelItem)
+    expect(read().mode).toBe('members')
+    expect(read('other').mode).toBe('members')
+    expect(read('workspace').mode).toBe('workspace')
+  })
+
+  it.each<{
+    edit: string
+    from: StoredChannelAccess
+    change: (state: ChannelAccessState) => ChannelAccessState
+    access: object | undefined
+    grants?: string[]
+    stored: Partial<StoredChannelAccess>
+    event: boolean
+  }>([
+    {
+      edit: 'nothing',
+      from: list(['u1']),
+      change: state => state,
+      access: undefined,
+      stored: list(['u1']),
+      event: false,
+    },
+    {
+      edit: 'the same list in another order',
+      from: list(['u1', 'u2']),
+      change: state => ({ ...state, users: ['u2', 'u1'] }),
+      access: undefined,
+      stored: list(['u1', 'u2']),
+      event: false,
+    },
+    {
+      edit: 'the list',
+      from: list(['u1']),
+      change: state => ({ ...state, users: [] }),
+      access: { mode: 'members', users: [], teams: ['t1'] },
+      stored: list([]),
+      event: false,
+    },
+    {
+      edit: 'a mark only',
+      from: list(['u9']),
+      change: state => giveAccessToSubject(state, 'user', 'u9'),
+      access: { mode: 'members', users: ['u9'], teams: ['t1'] },
+      grants: ['u9'],
+      stored: list(['u9']),
+      event: false,
+    },
+    {
+      edit: 'opening a list channel, with a mark left from the list',
+      from: list(['u9']),
+      change: state => ({ ...giveAccessToSubject(state, 'user', 'u9'), mode: 'workspace' }),
+      access: { mode: 'workspace' },
+      stored: open(['u9']),
+      event: true,
+    },
+    {
+      edit: 'moving an open channel to another agent',
+      from: open(['u1']),
+      change: state => changeAccessAgent(state, 'other'),
+      access: { mode: 'workspace' },
+      stored: { hostRef: 'other', mode: 'workspace', users: [], teams: [] },
+      event: true,
+    },
+    {
+      edit: 'restricting an open channel that still stores a list',
+      from: open(['u9']),
+      change: startIn,
+      access: { mode: 'members', ...HOLDERS },
+      stored: { ...ACCESS, ...HOLDERS },
+      event: false,
+    },
+    {
+      edit: 'opening, another agent and back',
+      from: list(['u1']),
+      change: state =>
+        changeAccessAgent(changeAccessAgent({ ...state, mode: 'workspace' }, 'other'), 'chatllm'),
+      access: { mode: 'workspace' },
+      stored: open(['u1']),
+      event: true,
+    },
+  ])('edit: $edit', ({ from, change, access, grants, stored, event }) => {
+    const state = change(resetChannelAccess(from))
+    expect(hasAccessEdits(state)).toBe(access !== undefined)
+    expect(buildAccessChange(state)).toEqual(
+      access === undefined
+        ? {}
+        : { base: from, access, ...(grants ? { grantUsers: grants, grantTeams: [] } : {}) }
+    )
+    expect(accessAfterAcceptedSave(state)).toEqual(stored)
+    expect(opensAgentToEveryone(state)).toBe(event)
   })
 })
