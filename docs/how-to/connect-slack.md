@@ -275,6 +275,8 @@ The check does not see every sharing:
   of a channel DELETE), or one whose reference was dropped by a PUT without
   `spec` before control-api refused such a PUT;
 - a Slack channel stored in another namespace;
+- a channel whose stored bot token Slack rejects, for example a revoked one: it
+  is skipped, and logged as `slack_app_check_channel_skipped`;
 - two saves at the same moment.
 
 Such a sharing, or one older than the check, is reported in the control-api
