@@ -45,8 +45,9 @@
 #                          never open them.
 #   SLACK_LANE_STUB_IMAGE  the image `get pods -A` reports as running
 #
-# control-postgres: the stub answers the lane's five psql command lines, with the
-# fixture's team, human and email written out, and no other. `state.json` may
+# control-postgres: the stub answers five psql command lines of the scenarios, with
+# the fixture's team, human and email written out, the three of the access checks
+# (below), and no other. `state.json` may
 # set `db`; each key it omits has its default, the T2 seed's value except for the
 # id: `fixtureUsers` 1 (active users with the fixture email), `fixtureUserId`
 # 00000000-0000-4000-8000-000000000001 (that user's id),
