@@ -5,7 +5,11 @@ export const HELPER_MAX_ITERATIONS = 25
 export const HELPER_TEXT_MAX_CHARS = 8000
 export const HELPER_LABEL_MAX_CHARS = 40
 export const SPAWN_DEADLINE_GRACE_MS = 30_000
-export const HELPER_MODEL_CONCURRENCY = { oauthBroker: 2, other: 4 } as const
+// Helper model calls in flight per Host, shared by every chat on it. Four on an
+// oauth-broker chain lets one spawn's four helpers run together; it is half of
+// one subscription proxy replica's stream gate (STREAM_LIMITS.maxConcurrentStreams,
+// 8), which queues the overflow for up to 60 s before refusing it.
+export const HELPER_MODEL_CONCURRENCY = { oauthBroker: 4, other: 4 } as const
 export const HELPER_IMAGE_CONCURRENCY_OAUTH_BROKER = 1
 export const HANDBACK_MAX_ENTRIES = 8
 export const HANDBACK_ARGUMENTS_MAX_CHARS = 2000

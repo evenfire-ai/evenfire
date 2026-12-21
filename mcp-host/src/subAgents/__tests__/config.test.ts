@@ -5,7 +5,12 @@ import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import { logger } from '../../logger'
 import { MessageQueue } from '../../queue/messageQueue'
 import type { Task } from '../../queue/types'
-import { SUB_AGENTS_DISABLED, type SubAgentsConfig, readSubAgentsConfig } from '../config'
+import {
+  SUB_AGENTS_DEFAULT,
+  SUB_AGENTS_DISABLED,
+  type SubAgentsConfig,
+  readSubAgentsConfig,
+} from '../config'
 import { applySubAgentsFromHost, publishHostPolicies } from '../hostConfig'
 
 describe('readSubAgentsConfig', () => {
@@ -16,13 +21,29 @@ describe('readSubAgentsConfig', () => {
       helperApprovalCards: false,
     }))
 
-  it('absent block is disabled with no error', () =>
-    expect(readSubAgentsConfig(undefined)).toEqual({ config: SUB_AGENTS_DISABLED }))
+  it.each([undefined, null])('absent block (%p) is on with the defaults and no error', raw =>
+    expect(readSubAgentsConfig(raw)).toEqual({
+      config: { enabled: true, helperTimeoutMs: 900_000, helperApprovalCards: false },
+    })
+  )
+
+  it('a block without enabled is on and keeps its other fields', () => {
+    expect(readSubAgentsConfig({})).toEqual({ config: SUB_AGENTS_DEFAULT })
+    expect(readSubAgentsConfig({ helperTimeoutSeconds: 120 })).toEqual({
+      config: { enabled: true, helperTimeoutMs: 120_000, helperApprovalCards: false },
+    })
+  })
+
+  it('only enabled: false turns helpers off', () =>
+    expect(readSubAgentsConfig({ enabled: false })).toEqual({ config: SUB_AGENTS_DISABLED }))
 
   it.each([
     { enabled: 'yes' },
     { enabled: true, helperTimeoutSeconds: 10 },
     { enabled: true, helperTimeoutSeconds: 1000 },
+    // Without enabled the block is on, so its other fields are checked too.
+    { helperTimeoutSeconds: 10 },
+    { helperApprovalCards: 'yes' },
     'on',
   ])('bad %p -> off with field', raw => {
     const r = readSubAgentsConfig(raw)
@@ -42,7 +63,7 @@ describe('applySubAgentsFromHost', () => {
       applySubAgentsFromHost({ setSubAgentsConfig: set }, { subAgents: { enabled: true } })
       expect(set).toHaveBeenLastCalledWith({
         enabled: true,
-        helperTimeoutMs: 300_000,
+        helperTimeoutMs: 900_000,
         helperApprovalCards: false,
       })
       expect(err).not.toHaveBeenCalled()
@@ -57,7 +78,13 @@ describe('applySubAgentsFromHost', () => {
         expect.any(String)
       )
 
+      // A Host with no spec.subAgents block gets helpers on.
       applySubAgentsFromHost({ setSubAgentsConfig: set }, undefined)
+      expect(set).toHaveBeenLastCalledWith(SUB_AGENTS_DEFAULT)
+      applySubAgentsFromHost({ setSubAgentsConfig: set }, {})
+      expect(set).toHaveBeenLastCalledWith(SUB_AGENTS_DEFAULT)
+
+      applySubAgentsFromHost({ setSubAgentsConfig: set }, { subAgents: { enabled: false } })
       expect(set).toHaveBeenLastCalledWith(SUB_AGENTS_DISABLED)
     } finally {
       err.mockRestore()
@@ -78,7 +105,7 @@ describe('publishHostPolicies', () => {
     expect(setApprovalConfig).toHaveBeenCalledWith(approval, approval, true)
     expect(setSubAgentsConfig).toHaveBeenCalledWith({
       enabled: true,
-      helperTimeoutMs: 300_000,
+      helperTimeoutMs: 900_000,
       helperApprovalCards: false,
     })
   })

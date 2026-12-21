@@ -132,6 +132,27 @@ describe.each([
     ).toBe(offText)
   })
 
+  it('a Host with no spec.subAgents block offers helpers: on by default', async () => {
+    harness = createSubAgentHarness({
+      channelType: 'rpc',
+      mode: 'allow_all',
+      subAgents: SUB_AGENTS_DISABLED,
+      script: { parent: ['turn one', 'turn two'], helpers: {} },
+    })
+
+    await harness.runTurn()
+    // The Host as read from the API: a spec that does not mention subAgents.
+    harness.hostChange({})
+    await harness.runTurn()
+    expect(harness.replies).toEqual(['turn one', 'turn two'])
+
+    const [before, defaulted] = [0, 1].map(index => parentCall(harness!, index))
+    // Positive control: the first turn ran with helpers off.
+    expect(before.tools.some(t => t.name === SPAWN)).toBe(false)
+    expect(defaulted.tools.some(t => t.name === SPAWN)).toBe(true)
+    expect(systemText(defaulted).split(HELPERS_TEXT)).toHaveLength(2)
+  })
+
   it('a Host switch change in one session: on, then off; the next turn loses it', async () => {
     harness = createSubAgentHarness({
       channelType: 'rpc',

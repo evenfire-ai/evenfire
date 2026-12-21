@@ -49,7 +49,7 @@ const live = new AbortController().signal
 
 describe('HelperModelGate', () => {
   it.each([
-    { oauthBroker: true, expected: 2 },
+    { oauthBroker: true, expected: 4 },
     { oauthBroker: false, expected: 4 },
   ])(
     'peaks at exactly $expected when oauthBroker=$oauthBroker',
@@ -71,42 +71,37 @@ describe('HelperModelGate', () => {
     }
   )
 
-  it('one image call at a time on an oauth-broker chain while non-image calls reach 2', async () => {
+  it('one image call at a time on an oauth-broker chain while non-image calls reach 4', async () => {
     const gate = new HelperModelGate()
     const image = probe()
     const imageRuns = [0, 1].map(i =>
       gate.run(image.task(i), { signal: live, carriesImage: true, oauthBroker: true })
     )
     await tick()
-    // The second image call waits for the image slot although a model slot is free.
+    // The second image call waits for the image slot although model slots are free.
     expect(image.started).toEqual([0])
 
     const plain = probe()
-    const plainRuns = [0, 1, 2].map(i =>
+    const plainRuns = [0, 1, 2, 3].map(i =>
       gate.run(plain.task(i), { signal: live, carriesImage: false, oauthBroker: true })
     )
     await tick()
-    // One model slot is held by the image call, so one non-image call runs.
-    expect(plain.started).toEqual([0])
+    // One of the four model slots is held by the image call, so three non-image calls run.
+    expect(plain.started).toEqual([0, 1, 2])
 
     image.gates[0]?.resolve()
     await tick()
     // The freed model slot goes to the longer-waiting plain call; image 1 holds the image slot and queues.
-    expect(plain.started).toEqual([0, 1])
+    expect(plain.started).toEqual([0, 1, 2, 3])
     expect(image.started).toEqual([0])
     plain.gates[0]?.resolve()
     await tick()
-    // Plain 2 queued before image 1 asked for a model slot, so it goes first.
-    expect(plain.started).toEqual([0, 1, 2])
-    expect(image.started).toEqual([0])
-    plain.gates[1]?.resolve()
-    await tick()
     expect(image.started).toEqual([0, 1])
     image.gates[1]?.resolve()
-    plain.gates[2]?.resolve()
+    for (const i of [1, 2, 3]) plain.gates[i]?.resolve()
     await Promise.all([...imageRuns, ...plainRuns])
     expect(image.peak).toBe(1)
-    expect(plain.peak).toBe(2)
+    expect(plain.peak).toBe(4)
   })
 
   it('releases slots when the call throws', async () => {
