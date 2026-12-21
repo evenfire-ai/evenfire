@@ -76,7 +76,10 @@ function AccessList({ editor, disabled }: AccessListProps) {
   const { access, setAccess, holders, directory, candidates, searchMembers, nameOf } = editor
   const [activeTab, setActiveTab] = useState<CommunicationChannelAccessTab>('members')
   const { subject, label, noun, fieldId } = TABS[activeTab]
-  const listed = { user: access.users, team: access.teams }
+  // The list an open channel still stores is not the one a restriction starts
+  // with, so nothing is listed before the start.
+  const started = access.listStart !== 'notStarted'
+  const listed = started ? { user: access.users, team: access.teams } : { user: [], team: [] }
   const marked = { user: access.grantUsers, team: access.grantTeams }
   const holderIds: Record<ChannelAccessSubject, string[]> =
     holders.status === 'ready'
@@ -107,13 +110,13 @@ function AccessList({ editor, disabled }: AccessListProps) {
           listed[kind].filter(id => !holderIds[kind].includes(id)).map(id => ({ kind, id }))
         )
       : []
-  const empty = access.users.length + access.teams.length === 0
+  const empty = listed.user.length + listed.team.length === 0
   const allHoldersSelected =
     access.listStart === 'holders' &&
     holders.status === 'ready' &&
     !empty &&
-    holderIds.user.every(id => access.users.includes(id)) &&
-    holderIds.team.every(id => access.teams.includes(id))
+    holderIds.user.every(id => listed.user.includes(id)) &&
+    holderIds.team.every(id => listed.team.includes(id))
 
   return (
     <>
@@ -123,7 +126,7 @@ function AccessList({ editor, disabled }: AccessListProps) {
         </p>
       ) : null}
       <p className="cu-muted">{ACCESS_LIST_NOTICE}</p>
-      {access.listStart !== 'notStarted' && empty ? (
+      {started && empty ? (
         <p className="cu-banner cu-banner--warning" role="status">
           {EMPTY_ACCESS_LIST_NOTICE}
         </p>
@@ -138,8 +141,8 @@ function AccessList({ editor, disabled }: AccessListProps) {
             setActiveTab(next)
           }}
           options={[
-            { value: 'members', label: `Members (${access.users.length})` },
-            { value: 'teams', label: `Teams (${access.teams.length})` },
+            { value: 'members', label: `Members (${listed.user.length})` },
+            { value: 'teams', label: `Teams (${listed.team.length})` },
           ]}
         />
         <div className="cu-field cu-field--compact">

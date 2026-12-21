@@ -258,8 +258,10 @@ describe('the picker', () => {
 describe('start of the list', () => {
   it('starts with every holder when an open channel is restricted, once', async () => {
     render(<Harness stored={openChannel(['old-entry'])} />)
-    await settled()
     chooseMode(SELECTED)
+    // Before the holders arrive, the entry left from an earlier list is not shown.
+    expect(screen.getByRole('tab', { name: 'Members (0)' })).toBeVisible()
+    expect(screen.queryByText('old-entry')).not.toBeInTheDocument()
     expect(await screen.findByText(ALL_SELECTED)).toBeVisible()
     expect(access).toMatchObject({ users: ['a1', 'a2'], teams: ['ops'], grantUsers: [] })
 

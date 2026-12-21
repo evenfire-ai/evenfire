@@ -191,7 +191,7 @@ export function useChannelAccess(shown: boolean): ChannelAccessEditor {
       lookedUp.current.clear()
       return
     }
-    if (!settled || !memberPageSettled) return
+    if (listMissing || !settled || !memberPageSettled) return
     for (const id of access.users) {
       if (directory.user[id] || lookedUp.current.has(id)) continue
       lookedUp.current.add(id)
@@ -205,7 +205,7 @@ export function useChannelAccess(shown: boolean): ChannelAccessEditor {
         }
       )
     }
-  }, [listShown, settled, memberPageSettled, access.users, directory.user, learn])
+  }, [listShown, listMissing, settled, memberPageSettled, access.users, directory.user, learn])
 
   const nameOf = useCallback(
     (subject: ChannelAccessSubject, id: string) => directory[subject][id]?.label ?? id,
