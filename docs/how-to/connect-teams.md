@@ -198,8 +198,9 @@ named `cc-<channel-name>-credentials` in the `channels` namespace, and is
 write-only: it renders masked and is never returned.
 
 Before you create the channel, set "Who can talk to this agent". Keep "Everyone
-in Evenfire", or choose "Only selected members and teams" and pick them. Both
-options give the agent to people: the first to every active Evenfire member and
+in Evenfire", or choose "Only selected members and teams" and review the list. It
+starts with everyone who has the agent: remove those who should not use the
+channel, and add others. Both options give the agent to people: the first to every active Evenfire member and
 to members who join later, the second to the people and teams you add. To undo
 it, see
 [Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels).
