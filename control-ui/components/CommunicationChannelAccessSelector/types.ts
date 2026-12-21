@@ -3,7 +3,12 @@ import type { HostResource } from '@lib/api'
 import type { ChannelAccessState, ChannelAccessSubject } from '@lib/communicationChannelAccess'
 import type { CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 
-export type AccessDirectoryEntry = { label: string; description?: string }
+export type AccessDirectoryEntry = {
+  label: string
+  description?: string
+  /** The person was removed from Evenfire. Only a stored entry can name one. */
+  retired?: boolean
+}
 
 /** The people and teams that hold the selected agent directly. */
 export type AgentHolders =

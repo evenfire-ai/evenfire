@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  type AdminUser,
   getAdminTeams,
   getAdminUsers,
   getAgentTeams,
@@ -20,7 +21,7 @@ import type { AccessDirectoryEntry, AgentHolders, ChannelAccessEditor } from './
 const SEARCH_DELAY_MS = 250
 const HOLDERS_LOADING: AgentHolders = { status: 'loading' }
 
-type Person = { id: string; email: string; name: string | null; displayName: string | null }
+type Person = Pick<AdminUser, 'id' | 'email' | 'name' | 'displayName' | 'lifecycleState'>
 
 function personEntry(person: Person): AccessDirectoryEntry {
   const label = person.displayName || person.name || person.email
@@ -28,7 +29,7 @@ function personEntry(person: Person): AccessDirectoryEntry {
   // own filter would hide a match it cannot see.
   const description =
     person.name && person.name !== label ? `${person.name} · ${person.email}` : person.email
-  return { label, description }
+  return { label, description, retired: person.lifecycleState === 'retired' }
 }
 
 function withNew(current: string[], ids: string[]): string[] {

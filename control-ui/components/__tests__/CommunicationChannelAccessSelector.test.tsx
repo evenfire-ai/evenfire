@@ -140,7 +140,7 @@ beforeEach(() => {
   vi.mocked(getAdminUsers).mockImplementation(async (q = '') => ({
     items: (q ? [...FIRST_PAGE, BEYOND_FIRST_PAGE, 'retired'] : FIRST_PAGE)
       .filter(id => !q || id.includes(q))
-      .map(admin),
+      .map(id => ({ ...admin(id), lifecycleState: id === 'retired' ? 'retired' : 'active' })),
   }))
 })
 
@@ -177,6 +177,25 @@ describe('stored entries without direct access', () => {
     expect(await within(section).findByText('Person retired')).toBeVisible()
     // Looked up without the active filter, which leaves retired people out.
     expect(getAdminUsers).toHaveBeenCalledWith('retired')
+  })
+
+  it('offers only Remove for a person who is no longer active', async () => {
+    render(<Harness stored={listChannel(['retired', 'x1'])} />)
+    const section = await screen.findByRole('region', { name: WITHOUT_ACCESS })
+    expect(await within(section).findByText('Person retired')).toBeVisible()
+    expect(within(section).getAllByText('No longer active')).toHaveLength(1)
+    expect(
+      within(section)
+        .getAllByRole('button')
+        .map(button => button.getAttribute('aria-label'))
+    ).toEqual([
+      'Remove Person retired from this channel',
+      'Give access to Person x1',
+      'Remove Person x1 from this channel',
+    ])
+
+    press('Remove Person retired from this channel')
+    expect(access.users).toEqual(['x1'])
   })
 
   it('keeps an entry on screen under its id when its name cannot be loaded', async () => {

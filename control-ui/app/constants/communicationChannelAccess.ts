@@ -55,6 +55,9 @@ export function holdersUnavailableText(agent: string): string {
 
 export const NO_DIRECT_ACCESS_TITLE = 'In this channel without direct access to the agent'
 
+/** In place of "Give access": the server gives no agent to a retired person. */
+export const RETIRED_ENTRY_NOTE = 'No longer active'
+
 /** A conversation cannot be deleted while a channel with email is stored open. */
 export const EMAIL_CHANNEL_NEEDS_LIST =
   'A channel with email cannot be open to everyone. Review the members and teams, save, and then delete the conversation.'

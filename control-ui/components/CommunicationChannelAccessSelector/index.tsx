@@ -17,6 +17,7 @@ import {
   NEW_CHANNEL_EVERYONE_HINT,
   NO_DIRECT_ACCESS_TITLE,
   OPEN_CHANNEL_CONNECTORS_NOTICE,
+  RETIRED_ENTRY_NOTE,
   holdersUnavailableText,
   membersWithoutAgentNotice,
   newChannelEveryoneNotice,
@@ -196,7 +197,9 @@ function AccessList({ editor, disabled }: AccessListProps) {
                     <span className="cu-channel-access__entry-name">
                       {kind === 'team' ? `${name} (team)` : name}
                     </span>
-                    {marked[kind].includes(id) ? (
+                    {directory[kind][id]?.retired ? (
+                      <span className="cu-muted">{RETIRED_ENTRY_NOTE}</span>
+                    ) : marked[kind].includes(id) ? (
                       <span className="cu-muted">Gets the agent with this save</span>
                     ) : (
                       <Button
