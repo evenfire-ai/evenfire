@@ -1906,7 +1906,8 @@ describe('turn counter after a cold load', () => {
     }
   })
 
-  // Guard: passes before and after the fix (the failed-turn write adds no row).
+  // Guards that a failed open turn writes no row of its own and still frees its
+  // number for the next turn.
   it('a cold-loaded open turn that then fails leaves the next turn at the following number', async () => {
     const handle = await freshStore()
     try {
@@ -1927,7 +1928,8 @@ describe('turn counter after a cold load', () => {
     }
   })
 
-  // Guard for the idle branch: passes before and after the fix.
+  // Guards the idle branch of the resumed counter: with no open turn, the next
+  // turn takes the number after the highest stored one.
   it('a cold-loaded idle session resumes after its highest turn', async () => {
     const handle = await freshStore()
     try {
@@ -2085,8 +2087,8 @@ describe('turn counter after a cold load', () => {
     }
   })
 
-  // Passes on origin/dev (the cold load's +1 hid the deny bug); fails with only the
-  // cold-load fix, because that sets the counter to the open turn's own number.
+  // Guards that a deny of a cold-loaded open turn advances past that turn: the cold
+  // load leaves the counter on the open turn's own number.
   it('the turn after a denied turn gets the next number after a cold load', async () => {
     const handle = await freshStore()
     try {
