@@ -2,6 +2,8 @@ import React, { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   type AdminUser,
   type AgentUser,
@@ -199,6 +201,23 @@ describe('stored entries without direct access', () => {
 })
 
 describe('the picker', () => {
+  it('scrolls the selected people in their own area, each one within reach', async () => {
+    const user = userEvent.setup()
+    render(<Harness stored={listChannel(['a1', 'a2'])} />)
+    await settled()
+    const selected = await screen.findByLabelText('Selected members')
+    expect(selected).toHaveClass('cu-selection-dropdown__chips--scroll')
+    const rule = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8').match(
+      /\.cu-selection-dropdown__chips--scroll \{([^}]*)\}/
+    )?.[1]
+    expect(rule).toMatch(/max-height:/)
+    expect(rule).toMatch(/overflow-y: auto/)
+
+    within(selected).getByRole('button', { name: 'Remove Person a1' }).focus()
+    await user.tab()
+    expect(within(selected).getByRole('button', { name: 'Remove Person a2' })).toHaveFocus()
+  })
+
   it('leaves the focus on the mode and on the tab that show it', async () => {
     const user = userEvent.setup()
     // A focus that is taken with a timer arrives before this one ends.

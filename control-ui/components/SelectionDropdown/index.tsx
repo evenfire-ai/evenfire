@@ -271,7 +271,13 @@ export function SelectionDropdown({
       )}
 
       {showSelectedChips && multiple && selectedOptions.length > 0 ? (
-        <div className="cu-selection-dropdown__chips" aria-label={selectionLabel}>
+        <div
+          className={cn(
+            'cu-selection-dropdown__chips',
+            inline && 'cu-selection-dropdown__chips--scroll'
+          )}
+          aria-label={selectionLabel}
+        >
           {selectedOptions.map(option => (
             <span className="cu-selection-dropdown__chip" key={option.value}>
               {option.icon}
