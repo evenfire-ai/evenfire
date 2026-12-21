@@ -22,8 +22,9 @@ vi.mock('../../../src/db.js', async importOriginal => ({
 /**
  * One Slack app per External channel on an admin create: a create whose
  * credentials carry `slack-bot-token` is checked before anything is written,
- * and so is a create or a spec PUT that attaches a stored Secret. Slack is a local auth.test stub; the cluster is
- * the in-memory gateway, whose `vi.fn` methods are the call log of every write.
+ * and so is a create or a spec PUT that attaches a stored Secret. Slack is a
+ * local auth.test stub; the cluster is the in-memory gateway, whose `vi.fn`
+ * methods are the call log of every write.
  */
 
 const T1 = 'T0FIXTURE1'
@@ -341,7 +342,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.channel('own')!.spec.slackSettings).toMatchObject({ botHandle: 'Renamed Bot' })
   })
 
-  it('a spec PUT that enables Slack does not check the stored token', async () => {
+  it('a spec PUT that enables Slack and keeps its ref does not check the stored token', async () => {
     const cluster = fakeSlackChannelCluster()
     const storedToken = fixtureBotToken('stored')
     addStoredSlackChannel(cluster, 'peer', BOT_A)
@@ -993,7 +994,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.createResource).not.toHaveBeenCalled()
   })
 
-  it('a create without slack-bot-token makes no Slack call', async () => {
+  it('a create without slack-bot-token that attaches no Secret makes no Slack call', async () => {
     const cluster = fakeSlackChannelCluster()
     addStoredSlackChannel(cluster, 'peer', BOT_A)
 
@@ -1200,7 +1201,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-x-credentials', 'channels')
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([xToken, yToken].sort())
 
-    // x's enabling spec PUT is not checked, because it carries no token: 200, no Slack call.
+    // x's enabling spec PUT is not checked, because it keeps its ref: 200, no Slack call.
     fake.requests.length = 0
     const enableX = await request(app)
       .put('/admin/communicationchannels/x')

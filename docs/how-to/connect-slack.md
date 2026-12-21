@@ -261,7 +261,8 @@ answers `422` with `spec is required` and writes nothing.
   credentials.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
   `providerError` is Slack's error, or `invalid_token_format` when the token
-  holds a character an HTTP header cannot carry.
+  holds a character an HTTP header cannot carry. When the refused save sent no
+  token, delete the leftover Secret as described for the 409.
 - `503 slack_app_check_unavailable`: control-api could not make the check.
   Slack gave no usable answer for this channel's token or for another
   channel's (for example a timeout, a network or HTTP failure, or a Slack error
@@ -292,8 +293,8 @@ refuses nothing, and the save check goes on as before: while two channels of
 one namespace hold tokens of the same Slack app, a later create or credentials
 PUT in that namespace that sends a token of that app is compared like any
 other and answers `409 slack_app_shared`, for either of the two channels, once
-Slack has identified both tokens. A save that sends no bot token, which
-includes every spec PUT, is not refused because of the sharing. Each time
+Slack has identified both tokens. A save that sends no bot token and attaches no
+credentials Secret is not refused because of the sharing. Each time
 control-api starts, it runs `auth.test` once per Slack channel and logs:
 
 - one error per pair of channels that use the same Slack app, with
