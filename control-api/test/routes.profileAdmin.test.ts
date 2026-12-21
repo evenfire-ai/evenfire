@@ -57,6 +57,11 @@ vi.mock('../src/services/directory/index.js', () => ({
   DesktopUserRetirementError: serviceErrors.DesktopUserRetirementError,
 }))
 
+vi.mock('../src/services/directory/agentAccess.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/directory/agentAccess.js')>()),
+  countActiveUsersWithoutAgent: async () => 0,
+}))
+
 const TEST_ADMIN_SUB = '11111111-1111-4111-8111-111111111111'
 // User ids in the path are UUIDs: the admin users router refuses any other value.
 const USER_1 = '66666666-6666-4666-8666-666666666601'
