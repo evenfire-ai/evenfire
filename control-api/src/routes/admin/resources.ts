@@ -1467,8 +1467,11 @@ export function createAdminResourcesRouter(
       // so reconcileChannelReaderRevision short-circuits cleanly with zero
       // CCs — no transient "patch with sha256 of empty data" annotation
       // roll. Tradeoff: if Secret delete fails after CC delete, an orphan
-      // Secret survives. That's harmless (Secrets without referencing CCs
-      // do nothing) and easier to clean up than an orphan CC.
+      // Secret survives. It does nothing while no CC references it, but once
+      // a channel of the same name exists again, a spec PUT, or the create
+      // when it names the Secret in `spec.credentialsSecretRef`, attaches it
+      // without the one-Slack-app check (`slackSharedWorkspaceCheck.ts`).
+      // It is still easier to clean up than an orphan CC.
       // A ref that names another Secret is not cleaned up: that Secret is not
       // this channel's, so it is neither read nor deleted.
       let ccSecretRefName: string | undefined

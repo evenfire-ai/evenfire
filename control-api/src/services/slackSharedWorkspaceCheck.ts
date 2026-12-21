@@ -22,15 +22,32 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  * Checked before anything is written (`checkSlackAppPerChannel`): every create
  * and every credentials PUT whose request carries `slack-bot-token`, whatever
  * the stored or the new spec says. The token is compared with every other
- * channel of the same namespace that holds a bot token, whatever its spec. A
- * spec PUT is never checked: it sends no token. A sharing these checks do not
- * see (a token stored before this check or outside the API on a channel that a
- * spec PUT later turns into a Slack channel, a Slack channel stored outside the
- * namespace of the channel being saved, kubectl, GitOps, two saves at the same
- * moment, a create without credentials over an existing Secret), or one older
- * than the check, is reported once per start, in the log
- * (`runSlackSharedWorkspaceStartupCheck`), once both channels are Slack
- * channels, and does not block later saves.
+ * channel of the same namespace that holds a bot token, whatever its spec; a
+ * channel holds the bot token of the Secret that its stored
+ * `spec.credentialsSecretRef` names. A spec PUT is never checked: it sends no
+ * token. A create or a PUT of a channel must carry a `spec` object (422
+ * otherwise): a PUT with no `spec` would replace the stored spec, and with it
+ * that reference, by nothing.
+ *
+ * Sharings these checks do not see:
+ * - a token stored before this check existed, or by anything other than a
+ *   channel create or a credentials PUT (for example kubectl or GitOps);
+ * - a credentials Secret that no channel references, which a later spec PUT,
+ *   or a create that names it in `spec.credentialsSecretRef`, attaches to a
+ *   channel: a Secret left behind when a Kubernetes call failed (the write of
+ *   the reference after the Secret was created, the rollback of a create, the
+ *   cleanup of a channel DELETE), or one whose reference a PUT without `spec`
+ *   dropped before such a PUT was refused;
+ * - a Slack channel stored outside the namespace of the channel being saved;
+ * - two saves at the same moment.
+ * Such a sharing, or one older than the check, is reported once per start, in
+ * the log (`runSlackSharedWorkspaceStartupCheck`), once both channels are Slack
+ * channels. The report refuses nothing, and the save check goes on as before:
+ * while two channels of one namespace hold tokens of one app, a later create
+ * or credentials PUT in that namespace that sends a token of that app is
+ * compared like any other and gets `shared` (409), for either of the two
+ * channels, once Slack has identified both tokens. A save that sends no bot
+ * token, which includes every spec PUT, is not refused because of the sharing.
  */
 
 export const slackSharedWorkspaceLogger = rootLogger.child({ module: 'slack-shared-workspace' })
@@ -178,13 +195,14 @@ function storedWorkspaceId(spec: Record<string, unknown>): string | null {
 
 /**
  * Startup report of the one-app-per-channel rule on the stored state, over
- * every namespace, over Slack channels only. It covers what the save check does
- * not see: a spec PUT that enables Slack over a token stored before the check
- * or outside the API, and a Slack channel stored outside the namespace of the
- * channel being saved. It only writes log lines and never
- * rejects: start it without awaiting it. `auth.test` runs once per Slack channel. Each pair of
- * channels whose tokens authenticate as the same bot user is one error line
- * that names both channels. No line carries a token or a bot user id.
+ * every namespace the wildcard list reads, over Slack channels only. It
+ * reports the sharings the save check does not see (the list is in the header
+ * of this file), once both channels are Slack channels. A namespace whose list
+ * request fails is left out without a log line. It only writes log lines and
+ * never rejects: start it without awaiting it. `auth.test` runs once per Slack
+ * channel. Each pair of channels whose tokens authenticate as the same bot
+ * user is one error line that names both channels. No line carries a token or
+ * a bot user id.
  */
 export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): Promise<void> {
   let channels: unknown[]

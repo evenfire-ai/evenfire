@@ -230,11 +230,16 @@ control-api checks this before anything is written (`checkSlackAppPerChannel`)
 whenever a create or a credentials PUT carries `slack-bot-token`, whether or
 not the channel is, or becomes, a Slack channel. It compares that token with
 every other channel stored in the same namespace as the channel being saved
-that holds a bot token, whatever providers that channel has. A spec PUT is
-never checked: it sends no token, including a spec PUT that turns a channel
-into a Slack channel on a token stored earlier. A token stored by a create or a
-credentials PUT was checked then, and every later token save of another
-channel in that namespace is compared with it.
+that holds a bot token, whatever providers that channel has. A channel holds
+the bot token of the Secret that its stored `spec.credentialsSecretRef` names.
+A spec PUT is never checked: it sends no token, including a spec PUT that turns
+a channel into a Slack channel on a token stored earlier. A token stored by a
+create or a credentials PUT was checked then. A later create or credentials PUT
+of another channel in that namespace that carries a bot token is compared with
+it for as long as the channel's stored `spec.credentialsSecretRef` names the
+Secret that holds it. A spec PUT that sends no `credentialsSecretRef` keeps the
+stored one, and a create or a PUT of a channel whose body has no `spec` object
+answers `422` with `spec is required` and writes nothing.
 
 - `409 slack_app_shared`: another External channel uses the same Slack app.
   `conflictingChannels` names it, as `namespace/name`. Enter the bot token of
@@ -259,14 +264,28 @@ channel in that namespace is compared with it.
   `status`; never the error message). A conflict found on another channel
   still answers 409. This request saved nothing; try again.
 
-A sharing these checks do not see (a token stored before this check, or
-outside the API, on a channel that a spec PUT later turns into a Slack channel;
-a Slack channel stored in another namespace; kubectl; GitOps; two saves at the
-same moment; a create without credentials over an existing Secret), or one older
-than the check, is reported in the control-api log at each start instead, once
-both channels are Slack channels. Such
-a sharing does not block later saves of those channels. Each time control-api
-starts, it runs `auth.test` once per Slack channel and logs:
+The check does not see every sharing:
+
+- a token stored before this check existed, or by anything other than a
+  channel create or a credentials PUT (for example kubectl or GitOps);
+- a credentials Secret that no channel references, which a later spec PUT, or
+  a create that names it in `spec.credentialsSecretRef`, attaches to a channel:
+  a Secret left behind when a Kubernetes call failed (the write of the
+  reference after the Secret was created, the rollback of a create, the cleanup
+  of a channel DELETE), or one whose reference was dropped by a PUT without
+  `spec` before control-api refused such a PUT;
+- a Slack channel stored in another namespace;
+- two saves at the same moment.
+
+Such a sharing, or one older than the check, is reported in the control-api
+log at each start instead, once both channels are Slack channels. The report
+refuses nothing, and the save check goes on as before: while two channels of
+one namespace hold tokens of the same Slack app, a later create or credentials
+PUT in that namespace that sends a token of that app is compared like any
+other and answers `409 slack_app_shared`, for either of the two channels, once
+Slack has identified both tokens. A save that sends no bot token, which
+includes every spec PUT, is not refused because of the sharing. Each time
+control-api starts, it runs `auth.test` once per Slack channel and logs:
 
 - one error per pair of channels that use the same Slack app, with
   `event: slack_shared_app`, `channels` (both, as `namespace/name`) and
@@ -287,9 +306,12 @@ starts, it runs `auth.test` once per Slack channel and logs:
   `slackChannels`, `unreadableChannels`, `sharedAppPairs` and
   `workspaceMismatches`.
 
-When listing the channels fails, control-api logs
-`slack_shared_workspace_startup_list_failed` and no
-`slack_shared_workspace_startup_check` line: nothing was checked.
+A Kubernetes failure to list the channels of a namespace is not logged: the
+report leaves that namespace out, and its
+`slack_shared_workspace_startup_check` line counts only the channels it could
+list, so a `slackChannels` count lower than expected can mean a failed list.
+No Kubernetes failure produces `slack_shared_workspace_startup_list_failed` at
+this version.
 
 ```bash
 kubectl -n control-plane logs deploy/control-api | grep -E 'slack_shared_app|slack_shared_workspace'
