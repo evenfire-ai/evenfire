@@ -270,15 +270,16 @@ export interface MessageResponse {
     /** Shell card buttons. Omitted when this suspension is not a shell card. */
     shellCard?: ShellCardDescriptor
     /**
-     * Set only when a task-result poll shows a helper sub-agent's open card
+     * Set only when a task-result poll, or a synchronous message's response,
+     * shows a helper sub-agent's open card
      * (`projectHelperCardTaskResultApproval`): the card's name, as its
      * `suspended` event carries it. The parent's own card names its tool in
      * `notification`.
      */
     displayName?: string
     /**
-     * Set only on a helper card's poll, and only when the card has one (a
-     * shell call): the redacted, bounded input from its `suspended` event.
+     * Set only on a helper card, and only when the card has one (a shell
+     * call): the redacted, bounded input from its `suspended` event.
      */
     inputPreview?: ApprovalInputPreview
   }

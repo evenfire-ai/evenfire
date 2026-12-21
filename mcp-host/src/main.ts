@@ -2372,11 +2372,38 @@ function applySessionTitle(
 }
 
 /**
+ * The session views' title redactor. It also redacts a helper card's display
+ * name and input preview wherever a client reads the card: the session views,
+ * a task-result poll and a synchronous message's response.
+ */
+const redactTitle = createSessionTitleRedactor(operatorSecretEntries)
+
+/**
+ * A helper sub-agent's open card of this task as a client reads it, or
+ * undefined when none is open. Built on each read from the broker and never
+ * stored; once the card is decided, expires or is withdrawn, the broker no
+ * longer returns it.
+ */
+function helperCardApproval(
+  taskId: string,
+  redact: (text: string) => string
+): MessageResponse['approval'] {
+  const helperCard = agent?.openHelperCardForTask(taskId)
+  if (!helperCard) return undefined
+  return projectHelperCardTaskResultApproval(taskId, helperCard.card, helperCard.userId, redact)
+}
+
+/** Test seam: the synchronous message timeout. Undefined keeps the handler's default. */
+let syncMessageTimeoutMs: number | undefined
+
+/**
  * Handle incoming message from channel-reader.
  *
  * Two-phase response for approval flow:
  * - Phase 1: If a tool needs approval, resolve immediately with status "waiting_approval"
  *   and the notification text. Channel-reader sends the notification to the user.
+ *   A helper sub-agent's card that is the turn's first card resolves it the same
+ *   way, as a task-result poll shows that card.
  * - Phase 2: After approval/denial, the final response is stored in pendingTaskResults
  *   for channel-reader to poll via GET /task/:id/result.
  */
@@ -2394,6 +2421,15 @@ function dispatchIncomingMessage(
     sanitizeAttachments,
     sessionProcessor: sessionProcessor ?? undefined,
     taskLifecycle: taskLifecycle!,
+    ...(syncMessageTimeoutMs !== undefined ? { timeoutMs: syncMessageTimeoutMs } : {}),
+    ...(agent
+      ? {
+          helperCards: {
+            events: agent.getCoreEvents(),
+            approval: taskId => helperCardApproval(taskId, redactTitle),
+          },
+        }
+      : {}),
   })
 
   if (options?.async) {
@@ -2857,19 +2893,13 @@ async function handleTaskResult(
     }
   }
 
-  // A helper's open card: projected on each read, never stored. Once the card
-  // is decided, expires or is withdrawn, the broker no longer returns it.
-  const helperCard = agent?.openHelperCardForTask(taskId)
+  // A helper's open card: projected on each read, never stored.
+  const helperCard = helperCardApproval(taskId, redact)
   if (helperCard) {
     return {
       success: true,
       status: 'waiting_approval',
-      approval: projectHelperCardTaskResultApproval(
-        taskId,
-        helperCard.card,
-        helperCard.userId,
-        redact
-      ),
+      approval: helperCard,
       model: currentHost?.spec.model?.name || 'unknown',
     }
   }
@@ -3354,7 +3384,6 @@ async function startRPCServer(): Promise<void> {
   const toolErrorSafety = new BasicSafety(() => configStore?.listSecretEntries() ?? [])
   const redactToolError = (toolName: string, rawError: string): string =>
     sanitizeError(toolErrorSafety.sanitizeOutput(toolName, rawError).content)
-  const redactTitle = createSessionTitleRedactor(operatorSecretEntries)
 
   const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
     getConversationManager: () => agent!.getConversationManager(),
@@ -4534,6 +4563,10 @@ export const mainRpcTestSeams = {
   },
   failoverEngine(): FailoverEngine | null {
     return failoverEngine
+  },
+  /** Undefined restores the handler's default timeout. */
+  setSyncMessageTimeoutMs(ms: number | undefined): void {
+    syncMessageTimeoutMs = ms
   },
   async startRPCServer(): Promise<RPCServer> {
     await startRPCServer()

@@ -586,7 +586,11 @@ helper does not have gets an error result and is not listed, as without cards.
   with that id as it would the agent's own card. The poll's `approval` also
   carries the card's `displayName` and, for a shell call, its `inputPreview`,
   never the call's raw arguments. Nothing is stored for the card; once it is
-  decided or expires, the poll no longer shows it.
+  decided or expires, the poll no longer shows it. A client that sends its
+  message without `async=true` and waits for the reply gets the turn's first
+  card in that reply, as the poll shows it, with the parent task id in
+  `approval.taskId`. It decides the card by its request id and polls that
+  task for the rest of the turn, which also shows any later card.
 - On every other surface (a channel such as Telegram, Slack or Teams, or a
   Desktop turn with the setting off), the behaviour described above applies:
   the call is handed back to the agent in `needs_approval`.

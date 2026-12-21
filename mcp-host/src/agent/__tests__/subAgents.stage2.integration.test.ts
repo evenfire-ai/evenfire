@@ -579,8 +579,9 @@ describe('helper sub-agents stage 2', () => {
       expect(controlApiDirectApprovalStatus(requested[0]!)).toBe('requested')
       expectBindsToRun(h, requested[0]!)
       // The agent emitter never announced it, so no task-result entry is
-      // stored. A task-result poll builds the card from the broker on each
-      // read instead (main.helperCardTaskResult.test.ts).
+      // stored. A task-result poll, and a synchronous message whose first
+      // card it is, build the card from the broker on each read instead
+      // (main.helperCardTaskResult.test.ts).
       expect(needed).toEqual([])
       expect(JSON.stringify(h.taskResultWrites)).not.toContain(card.requestId)
 

@@ -23,9 +23,10 @@
  * from the parent's card only in its display name, `alwaysApproveAllowed:
  * false` and the absence of `shellCard`; the broker keeps the payload it last
  * emitted so the session views can show the card on reload, and a task-result
- * poll can show it to a client that reads no stream. When the number of
- * cards waiting behind it changes, the card is emitted again with the new
- * count, until its settle starts.
+ * poll (or a synchronous message, for the turn's first card) can show it to a
+ * client that reads no stream. When the number of cards waiting behind it
+ * changes, the card is emitted again with the new count, until its settle
+ * starts.
  *
  * Every outcome settles through one function, in this order: the entry is
  * removed and the timer cleared, `onSettled` runs (its synchronous part applies
@@ -91,7 +92,8 @@ export interface HelperCardBinding {
 
 /**
  * The card as the parent's progress stream last carried it: what the session
- * views show on reload and a task-result poll shows while the card is open.
+ * views show on reload, and a task-result poll or a synchronous message's
+ * response shows while the card is open.
  * It never carries `shellCard`.
  */
 export type SuspendedCardPayload = Pick<

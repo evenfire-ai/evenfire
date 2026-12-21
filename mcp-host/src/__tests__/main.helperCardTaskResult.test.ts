@@ -2,7 +2,9 @@
  * A client that only polls the task result of an `rpc` turn (an API client
  * through rpc-proxy, with no progress stream open) finds a helper sub-agent's
  * open card there: `waiting_approval` with the card's request id, built at
- * read time and never stored.
+ * read time and never stored. A client that sends its message synchronously
+ * (without `async=true`) gets the turn's first card, a helper's or the
+ * agent's own, in the message's reply.
  *
  * The turn runs through main's own routes: the message route, the task-result
  * route and the approve and deny routes, over the stage 2 harness agent (real
@@ -20,7 +22,8 @@ import {
 } from '../agent/__tests__/helpers/subAgentHarness'
 import type { SuspendedCardPayload } from '../agent/helperApprovalBroker'
 import { config } from '../config'
-import type { ToolCall } from '../core/types'
+import { LlmErrorCode } from '../core/errors'
+import type { AgentEvent, ToolCall } from '../core/types'
 import { logger } from '../logger'
 import { mainRpcTestSeams } from '../main'
 import { projectHelperCardTaskResultApproval } from '../messageHandler'
@@ -33,6 +36,8 @@ import { withRpcProxyEdgeTestAuthentication } from './rpcProxyEdgeTestHeaders'
 const OWNER = 'helper-card-poll-owner'
 const OTHER_USER = 'helper-card-poll-other'
 const HELPER_NAME = `Helper jira: ${getDisplayName('jira__create')}`
+/** The synchronous message timeout these tests set, well above a card's arrival. */
+const SYNC_TIMEOUT_MS = 2_000
 
 interface Pod {
   baseUrl: string
@@ -60,6 +65,7 @@ afterEach(async () => {
   mainRpcTestSeams.setAgent(null)
   mainRpcTestSeams.setMessageQueue(null)
   mainRpcTestSeams.setTaskLifecycle(null)
+  mainRpcTestSeams.setSyncMessageTimeoutMs(undefined)
   config.serverPort = saved.serverPort
   config.enableApproval = saved.enableApproval
   vi.restoreAllMocks()
@@ -88,21 +94,35 @@ function readerNamingRpc(hostRef: string): Record<string, string> {
 }
 
 /**
- * A Desktop-style turn in auto with helper cards on: the parent spawns one
- * helper whose connector call needs a card. The call's argument is `argument`.
+ * A Desktop-style turn with helper cards on. By default the chat runs in auto
+ * and the parent spawns one helper whose connector call needs a card. With
+ * `firstCard: 'parent'` the chat runs in manual and the parent makes the call
+ * itself, so the turn's first card is the agent's own. The call's argument is
+ * `argument`.
  */
-async function startPod(argument: string): Promise<{ h: SubAgentHarness; p: Pod }> {
+async function startPod(
+  argument: string,
+  firstCard: 'helper' | 'parent' = 'helper'
+): Promise<{ h: SubAgentHarness; p: Pod }> {
   const call: ToolCall = { id: 'card-jira', name: 'jira__create', arguments: { query: argument } }
+  const mode = firstCard === 'helper' ? 'auto' : 'manual'
   harness = createSubAgentHarness({
     channelType: 'rpc',
-    mode: 'auto',
+    mode,
+    ...(firstCard === 'parent' ? { ceiling: 'manual' as const } : {}),
     store: 'sqlite',
     subAgents: { enabled: true, helperTimeoutMs: 300_000, helperApprovalCards: true },
     mcpTools: [{ name: 'jira__create', server: 'jira' }],
-    script: {
-      parent: [spawnCall([{ task: 'HK-card file the issue', label: 'jira' }]), 'parent after'],
-      helpers: { 'HK-card': [[call], 'card answer'] },
-    },
+    script:
+      firstCard === 'helper'
+        ? {
+            parent: [
+              spawnCall([{ task: 'HK-card file the issue', label: 'jira' }]),
+              'parent after',
+            ],
+            helpers: { 'HK-card': [[call], 'card answer'] },
+          }
+        : { parent: [[call], 'parent after'], helpers: {} },
   })
   const h = harness
   mainRpcTestSeams.setAgent(h.agent)
@@ -112,7 +132,7 @@ async function startPod(argument: string): Promise<{ h: SubAgentHarness; p: Pod 
   const address = (rpcServer as unknown as { server: http.Server }).server.address()
   if (!address || typeof address === 'string') throw new Error('Expected a TCP port')
   pod = { baseUrl: `http://127.0.0.1:${address.port}`, hostRef: config.hostName, rpcServer }
-  // The owner's chat runs in auto, as the harness's own chats do.
+  // The owner's chat runs in the harness's mode, as the harness's own chats do.
   const sessionKey = resolveCanonicalSessionKey({
     sender: OWNER,
     channelType: 'rpc',
@@ -121,10 +141,22 @@ async function startPod(argument: string): Promise<{ h: SubAgentHarness; p: Pod 
   const conversation = await h.agent.getConversationManager().getOrCreate(sessionKey, {
     userId: OWNER,
     channelType: 'rpc',
-    approvalMode: 'auto',
+    approvalMode: mode,
   })
-  conversation.last_effective_approval_mode = 'auto'
+  conversation.last_effective_approval_mode = mode
   return { h, p: pod }
+}
+
+function messageBody(p: Pod): string {
+  return JSON.stringify({
+    content: 'please look into it',
+    channelType: 'rpc',
+    channelId: p.hostRef,
+    sender: OWNER,
+    hostRef: p.hostRef,
+    timestamp: new Date().toISOString(),
+    messageId: `helper-card-poll-${randomUUID()}`,
+  })
 }
 
 /**
@@ -139,15 +171,7 @@ async function sendTurn(
   const res = await fetch(`${p.baseUrl}/v1/runtime/messages?async=true`, {
     method: 'POST',
     headers: rpcProxyHeaders(p.hostRef),
-    body: JSON.stringify({
-      content: 'please look into it',
-      channelType: 'rpc',
-      channelId: p.hostRef,
-      sender: OWNER,
-      hostRef: p.hostRef,
-      timestamp: new Date().toISOString(),
-      messageId: `helper-card-poll-${randomUUID()}`,
-    }),
+    body: messageBody(p),
   })
   expect(res.status).toBe(200)
   const body = (await res.json()) as { success: boolean; taskId?: string }
@@ -160,6 +184,45 @@ async function sendTurn(
   // silences the unhandled report while the turn waits on its card.
   settled.catch(() => undefined)
   return { taskId, settled }
+}
+
+/**
+ * Sends the turn through main's message route synchronously (no `async=true`),
+ * as a client that waits for the reply does. The route answers only when the
+ * message handler resolves, so the turn is run, as the session processor would
+ * run it, while the request waits. With `run: false` the turn is taken off the
+ * queue and never run.
+ */
+async function sendSyncTurn(
+  h: SubAgentHarness,
+  p: Pod,
+  opts: { run?: boolean } = {}
+): Promise<{
+  taskId: string
+  reply: Promise<{ status: number; body: Record<string, unknown> }>
+  settled: Promise<unknown>
+}> {
+  const reply = fetch(`${p.baseUrl}/v1/runtime/messages`, {
+    method: 'POST',
+    headers: rpcProxyHeaders(p.hostRef),
+    body: messageBody(p),
+  }).then(async res => ({
+    status: res.status,
+    body: (await res.json()) as Record<string, unknown>,
+  }))
+  const task = await vi.waitFor(
+    () => {
+      const queued = h.queue.dequeue()
+      expect(queued).toBeTruthy()
+      return queued!
+    },
+    { timeout: 3_000, interval: 5 }
+  )
+  if (opts.run === false) return { taskId: task.id, reply, settled: Promise.resolve() }
+  const settled = h.agent.executeTask(task)
+  // Every caller awaits `settled`, which still rejects on a failure.
+  settled.catch(() => undefined)
+  return { taskId: task.id, reply, settled }
 }
 
 async function readResult(
@@ -213,6 +276,39 @@ async function decide(
 
 function pendingApprovalRows(h: SubAgentHarness): unknown[] {
   return h.storeHandle!.worker.db.prepare('SELECT request_id FROM pending_approvals').all()
+}
+
+const AGENT_EVENTS = ['tool:approval_needed', 'tool:approval_granted', 'tool:approval_denied']
+const QUEUE_EVENTS = ['task:completed', 'task:failed', 'task:cancelled']
+
+/**
+ * The listeners a synchronous message adds and must remove: on the agent
+ * emitter and the queue, counted against the counts at this call, and on the
+ * core event bus, which has no listener count, so the card handlers it was
+ * given and the ones taken back are recorded from this call on.
+ */
+function trackListeners(h: SubAgentHarness) {
+  const counts = () => ({
+    agent: AGENT_EVENTS.map(type => h.agent.listenerCount(type)),
+    queue: QUEUE_EVENTS.map(type => h.queue.listenerCount(type)),
+  })
+  const baseline = counts()
+  const bus = h.agent.getCoreEvents()
+  const on = vi.spyOn(bus, 'on')
+  const off = vi.spyOn(bus, 'off')
+  const cardHandlers = (spy: typeof on) =>
+    spy.mock.calls.filter(([type]) => type === 'tool:approval_needed').map(([, handler]) => handler)
+  return {
+    baseline,
+    counts,
+    /** Core-bus card handlers added since this call. */
+    busAdded: () => cardHandlers(on),
+    /** Core-bus card handlers added since this call and still attached. */
+    busLeft: () => {
+      const removed = cardHandlers(off)
+      return cardHandlers(on).filter(handler => !removed.includes(handler))
+    },
+  }
 }
 
 describe('task-result poll: a helper card for a client with no stream', () => {
@@ -348,6 +444,164 @@ describe('task-result poll: a helper card for a client with no stream', () => {
       expect(pendingApprovalRows(h)).toEqual([])
     }
   )
+})
+
+describe("synchronous message: the turn's first card is in the reply", () => {
+  it('a helper card that is the first card returns at once, as the poll shows it; the client approves it by its request id and polls to completed; nothing is stored for the card', async () => {
+    const argument = `raw-helper-argument-${randomUUID()}`
+    const { h, p } = await startPod(argument)
+    mainRpcTestSeams.setSyncMessageTimeoutMs(SYNC_TIMEOUT_MS)
+    const listeners = trackListeners(h)
+    const resultWrites = vi.spyOn(ResultStore.prototype, 'set')
+    const sent = Date.now()
+    const { taskId, reply, settled } = await sendSyncTurn(h, p)
+
+    const answer = await reply
+    const open = h.agent.getHelperApprovalBroker().openCard(taskId)
+    expect(open).toBeDefined()
+    expect(answer).toEqual({
+      status: 200,
+      body: {
+        success: true,
+        status: 'waiting_approval',
+        approval: {
+          taskId,
+          requestId: open!.requestId,
+          userId: OWNER,
+          notification: `Approval needed: ${HELPER_NAME}.`,
+          reason: 'approval_required',
+          alwaysApproveAllowed: false,
+          displayName: HELPER_NAME,
+        },
+        model: 'unknown',
+      },
+    })
+    expect(Date.now() - sent).toBeLessThan(SYNC_TIMEOUT_MS)
+    // The helper's raw arguments never reach the reply.
+    expect(JSON.stringify(answer.body)).not.toContain(argument)
+    // The reply is the poll's projection of the same card.
+    expect((await readResult(p, taskId, rpcProxyHeaders(p.hostRef))).body).toEqual(answer.body)
+
+    // Nothing was stored for the card: no task-result entry, no
+    // pending_approvals row, no pending approval on the parent's chat.
+    expect(resultWrites.mock.calls.filter(([id]) => id === taskId)).toEqual([])
+    expect(pendingApprovalRows(h)).toEqual([])
+    const sessionKey = resolveCanonicalSessionKey({
+      sender: OWNER,
+      channelType: 'rpc',
+      channelId: p.hostRef,
+    })
+    expect(h.agent.getConversationManager().getSessionByKey(sessionKey)?.pending_approval).toBe(
+      undefined
+    )
+    expect(h.toolSpy('jira__create').count).toBe(0)
+
+    const requestId = (answer.body.approval as { requestId: string }).requestId
+    expect(await decide(p, 'approve', requestId)).toEqual({
+      status: 200,
+      body: { success: true },
+    })
+    const done = await pollUntil(p, taskId, body => expect(body.status).toBe('completed'))
+    expect(done.body).toMatchObject({
+      success: true,
+      status: 'completed',
+      response: 'parent after',
+    })
+    await settled
+    // The call ran once, in the helper, after the allow.
+    expect(h.toolSpy('jira__create').count).toBe(1)
+    expect(h.toolSpy('jira__create').calls[0]!.args).toEqual({ query: argument })
+    expect(h.spawnResult().results[0]).toMatchObject({
+      label: 'jira',
+      status: 'completed',
+      answer: 'card answer',
+    })
+    // The only result entry stored for the task is the final one.
+    const stored = resultWrites.mock.calls.filter(([id]) => id === taskId)
+    expect(stored.map(([, entry]) => (entry as { status: string }).status)).toEqual(['completed'])
+
+    // The message listened for a helper card, and every listener it added is
+    // gone once the turn completed.
+    expect(listeners.busAdded()).toHaveLength(1)
+    await vi.waitFor(() => {
+      expect(listeners.busLeft()).toEqual([])
+      expect(listeners.counts()).toEqual(listeners.baseline)
+    })
+  })
+
+  it("the agent's own card that is the first card returns as before, and every listener the message added is gone once the turn completes", async () => {
+    const argument = `raw-parent-argument-${randomUUID()}`
+    const { h, p } = await startPod(argument, 'parent')
+    mainRpcTestSeams.setSyncMessageTimeoutMs(SYNC_TIMEOUT_MS)
+    // What the agent announced for its own card, as the sync reply copies it.
+    const announced: Array<Record<string, unknown>> = []
+    h.agent.on('tool:approval_needed', (event: AgentEvent) => announced.push(event.data))
+    const listeners = trackListeners(h)
+    const { taskId, reply, settled } = await sendSyncTurn(h, p)
+
+    const answer = await reply
+    await settled
+    expect(announced).toHaveLength(1)
+    expect(h.agent.getPendingApprovals().map(pending => pending.requestId)).toEqual([
+      announced[0]!.requestId,
+    ])
+    expect(answer).toEqual({
+      status: 200,
+      body: {
+        success: true,
+        status: 'waiting_approval',
+        approval: {
+          taskId,
+          requestId: announced[0]!.requestId,
+          userId: OWNER,
+          notification: announced[0]!.notification,
+        },
+        model: 'unknown',
+      },
+    })
+    // No helper card is open, and the card fields a helper card adds are absent.
+    expect(h.agent.getHelperApprovalBroker().openCard(taskId)).toBeUndefined()
+    expect(answer.body.approval).not.toHaveProperty('displayName')
+
+    const requestId = announced[0]!.requestId as string
+    expect(await decide(p, 'approve', requestId)).toEqual({
+      status: 200,
+      body: { success: true },
+    })
+    const done = await pollUntil(p, taskId, body => expect(body.status).toBe('completed'))
+    expect(done.body).toMatchObject({ success: true, response: 'parent after' })
+    expect(h.toolSpy('jira__create').count).toBe(1)
+
+    expect(listeners.busAdded()).toHaveLength(1)
+    await vi.waitFor(() => {
+      expect(listeners.busLeft()).toEqual([])
+      expect(listeners.counts()).toEqual(listeners.baseline)
+    })
+  })
+
+  it('a message that times out answers as before and removes every listener it added', async () => {
+    const { h, p } = await startPod('file it')
+    mainRpcTestSeams.setSyncMessageTimeoutMs(200)
+    const listeners = trackListeners(h)
+    // The turn is taken off the queue and never run, so no card ever comes.
+    const { reply } = await sendSyncTurn(h, p, { run: false })
+
+    expect(await reply).toEqual({
+      status: 200,
+      body: {
+        success: false,
+        error: {
+          code: LlmErrorCode.ApiCallFailed,
+          message: 'Task processing timeout',
+          retryable: true,
+          provider: 'unknown',
+        },
+      },
+    })
+    expect(listeners.busAdded()).toHaveLength(1)
+    expect(listeners.busLeft()).toEqual([])
+    expect(listeners.counts()).toEqual(listeners.baseline)
+  })
 })
 
 describe('projectHelperCardTaskResultApproval', () => {

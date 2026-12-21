@@ -1241,7 +1241,8 @@ export class AgentStateMachine extends EventEmitter {
    * The open helper card of this running task, as its progress stream last
    * carried it, with the user the parent's own card would name (the turn's
    * sender), or undefined when none is open. Nothing is stored for it: a
-   * task-result poll reads it here.
+   * task-result poll, and a synchronous message whose first card it is, read
+   * it here.
    */
   openHelperCardForTask(
     taskId: string
