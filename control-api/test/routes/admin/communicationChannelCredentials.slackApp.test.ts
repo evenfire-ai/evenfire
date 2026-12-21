@@ -387,13 +387,16 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     }
   })
 
-  it('a candidate Secret that cannot be read gives no verdict and stores nothing', async () => {
+  it('a candidate Secret that cannot be read is named, gives no verdict and stores nothing', async () => {
     const unavailable = {
+      unansweredChannels: ['channels/a'],
       code: 'slack_app_check_unavailable',
       error:
         'control-api could not check that no other External channel uses the same Slack app: Slack ' +
         'gave no usable answer, or control-api could not list the other External channels or read ' +
-        'the credentials Secret of one of them. This request saved nothing. Try again.',
+        'the credentials Secret of one of them. This request saved nothing. Try again. ' +
+        'External channels without an answer: "a". If this error continues, replace or ' +
+        'clear the Slack bot token of those channels.',
     }
     /**
      * The real client's read failure: an ApiException with numeric `code` 403,
@@ -683,13 +686,16 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     }
   })
 
-  it('a holder that is not Slack: no verdict is 503, a rejected token is skipped', async () => {
+  it('a holder that is not Slack: no verdict is 503 naming it, a rejected token is skipped', async () => {
     const unavailable = {
+      unansweredChannels: ['channels/x'],
       code: 'slack_app_check_unavailable',
       error:
         'control-api could not check that no other External channel uses the same Slack app: Slack ' +
         'gave no usable answer, or control-api could not list the other External channels or read ' +
-        'the credentials Secret of one of them. This request saved nothing. Try again.',
+        'the credentials Secret of one of them. This request saved nothing. Try again. ' +
+        'External channels without an answer: "x". If this error continues, replace or ' +
+        'clear the Slack bot token of those channels.',
     }
     function holderCluster(holderAnswer: 'internal_error' | 'token_revoked') {
       const cluster = fakeSlackChannelCluster()

@@ -263,7 +263,10 @@ answers `422` with `spec is required` and writes nothing.
   `slack_app_check_secret_unreadable`, with `channel`, `savedChannel`,
   `errorName` and, when the Kubernetes error carries a numeric status code,
   `status`; never the error message). A conflict found on another channel
-  still answers 409. This request saved nothing; try again.
+  still answers 409. This request saved nothing; try again. When another channel
+  is the cause, `unansweredChannels` and the error text name it, whether or not
+  that channel uses Slack. If the error continues, replace or clear the Slack
+  bot token of that channel.
 
 The check does not see every sharing:
 

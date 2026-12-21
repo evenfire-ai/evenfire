@@ -384,9 +384,11 @@ export type SlackAppPerChannelVerdict =
   /**
    * Slack gave no verdict on the saved channel's token or another channel's,
    * the other channels could not be listed, or another channel's credentials
-   * Secret could not be read.
+   * Secret could not be read. `unansweredChannels` names those other channels
+   * (`<namespace>/<name>`); it is empty when the saved token itself got no
+   * verdict or the list failed.
    */
-  | { kind: 'slackUnavailable' }
+  | { kind: 'slackUnavailable'; unansweredChannels: string[] }
 
 /**
  * One Slack app per External channel, checked before a create or a credentials
@@ -405,7 +407,7 @@ export type SlackAppPerChannelVerdict =
  * Kubernetes error carries one, its numeric status code; never its message),
  * or when Slack gives no verdict on the saved token or on another channel's
  * token, and no other channel was found with the same app, the save is not
- * decided (`slackUnavailable`).
+ * decided (`slackUnavailable`, which names the other channels without an answer).
  */
 export async function checkSlackAppPerChannel(
   gateway: K8sGateway,
@@ -437,7 +439,7 @@ export async function checkSlackAppPerChannel(
       },
       'Slack gave no answer for a bot token while a channel save was checked'
     )
-    return { kind: 'slackUnavailable' }
+    return { kind: 'slackUnavailable', unansweredChannels: [] }
   }
 
   let channels: unknown[]
@@ -453,7 +455,7 @@ export async function checkSlackAppPerChannel(
       },
       'Channel save check could not list the other channels'
     )
-    return { kind: 'slackUnavailable' }
+    return { kind: 'slackUnavailable', unansweredChannels: [] }
   }
   const others = namedChannelsOf(channels).filter(channel => channel.ref !== savedRef)
   const answers = await Promise.all(
@@ -492,12 +494,12 @@ export async function checkSlackAppPerChannel(
   )
 
   const conflictingChannels: string[] = []
-  let unavailable = false
+  const unansweredChannels: string[] = []
   for (const answer of answers) {
     if (!answer) continue
     const { channel, app } = answer
     if (app.kind === 'unreadable') {
-      unavailable = true
+      unansweredChannels.push(channel.ref)
       log.warn(
         {
           event: 'slack_app_check_secret_unreadable',
@@ -526,7 +528,7 @@ export async function checkSlackAppPerChannel(
       )
       continue
     }
-    unavailable = true
+    unansweredChannels.push(channel.ref)
     log.warn(
       {
         event: 'slack_app_check_slack_unavailable',
@@ -539,6 +541,6 @@ export async function checkSlackAppPerChannel(
     )
   }
   if (conflictingChannels.length > 0) return { kind: 'shared', conflictingChannels }
-  if (unavailable) return { kind: 'slackUnavailable' }
+  if (unansweredChannels.length > 0) return { kind: 'slackUnavailable', unansweredChannels }
   return { kind: 'unique' }
 }

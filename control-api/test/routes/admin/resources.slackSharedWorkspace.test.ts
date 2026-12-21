@@ -737,6 +737,42 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     ])
   })
 
+  it.each(['team_access_not_granted', 'unreadable Secret'])(
+    'a channel that is not Slack and gives no answer is named in the 503: %s',
+    async cause => {
+      const cluster = fakeSlackChannelCluster()
+      const oldToken = fixtureBotToken('old')
+      cluster.addSlackSecret('cc-old-credentials', oldToken)
+      cluster.addChannel('old', {
+        ...TELEGRAM_ONLY_SPEC,
+        credentialsSecretRef: { name: 'cc-old-credentials' },
+      })
+      if (cause === 'unreadable Secret') {
+        cluster.gateway.getSecret.mockRejectedValue(
+          Object.assign(new Error('fixture apiserver failure'), { code: 500 })
+        )
+      } else {
+        fake.answer(oldToken, { kind: 'json', status: 200, body: { ok: false, error: cause } })
+      }
+      const newToken = fixtureBotToken('new')
+      fake.identity(newToken, T1, BOT_B)
+
+      const res = await request(cluster.app())
+        .post('/admin/communicationchannels')
+        .send({
+          metadata: { name: 'new' },
+          spec: slackSpec({ flag: true }),
+          credentials: { 'slack-bot-token': newToken, 'slack-signing-secret': signingSecret() },
+        })
+
+      expect(res.status).toBe(503)
+      expect(res.body.unansweredChannels).toEqual(['channels/old'])
+      expect(res.body.error).toContain('External channels without an answer: "old".')
+      expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
+      expect(cluster.gateway.createResource).not.toHaveBeenCalled()
+    }
+  )
+
   it('a spec PUT that carries replyOnlyWhenMentioned stores it as sent (R97)', async () => {
     const cluster = fakeSlackChannelCluster()
     addStoredSlackChannel(cluster, 'own', BOT_A, { flag: false })

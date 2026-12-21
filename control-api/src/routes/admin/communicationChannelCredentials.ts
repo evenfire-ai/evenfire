@@ -62,6 +62,14 @@ function sendForeignSecretRefError(res: Response, error: string): void {
   res.status(409).json({ code: 'communication_channel_credentials_secret_ref_foreign', error })
 }
 
+/** `"a", "b"`: channel refs for an error text, without the request's own namespace. */
+function quotedChannelNames(namespace: string, refs: string[]): string {
+  return refs
+    .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
+    .map(name => `"${name}"`)
+    .join(', ')
+}
+
 /**
  * Answers a save that the one-Slack-app-per-channel check refuses, before
  * anything is written. Returns false when the check lets the save go on.
@@ -75,10 +83,7 @@ export function sendSlackAppCheckRefusal(
 ): boolean {
   if (verdict.kind === 'unique') return false
   if (verdict.kind === 'shared') {
-    const names = verdict.conflictingChannels
-      .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
-      .map(name => `"${name}"`)
-      .join(', ')
+    const names = quotedChannelNames(namespace, verdict.conflictingChannels)
     res.status(409).json({
       code: 'slack_app_shared',
       error:
@@ -99,12 +104,18 @@ export function sendSlackAppCheckRefusal(
     })
     return true
   }
+  const { unansweredChannels } = verdict
   res.status(503).json({
     code: 'slack_app_check_unavailable',
     error:
       'control-api could not check that no other External channel uses the same Slack app: Slack ' +
       'gave no usable answer, or control-api could not list the other External channels or read ' +
-      'the credentials Secret of one of them. This request saved nothing. Try again.',
+      'the credentials Secret of one of them. This request saved nothing. Try again.' +
+      (unansweredChannels.length > 0
+        ? ` External channels without an answer: ${quotedChannelNames(namespace, unansweredChannels)}. ` +
+          'If this error continues, replace or clear the Slack bot token of those channels.'
+        : ''),
+    ...(unansweredChannels.length > 0 ? { unansweredChannels } : {}),
   })
   return true
 }
