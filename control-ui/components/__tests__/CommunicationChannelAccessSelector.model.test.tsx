@@ -144,19 +144,27 @@ const isEvent = (model: Reference) =>
   model.mode === 'workspace' &&
   (model.loaded.mode !== 'workspace' || model.loaded.hostRef !== model.hostRef)
 
-/** The load the page has to be using: the last one, if it is of this visit. */
+/**
+ * The load the page has to be using: the last one, if it is of this visit. While
+ * a retry of a failed load runs, the page keeps the failure.
+ */
 function currentLoad(model: Reference, real: Real): Load | undefined {
-  const load = real.loads[real.loads.length - 1]
-  return load?.visit === model.visit ? load : undefined
+  const [previous, load] = [undefined, undefined, ...real.loads].slice(-2)
+  if (load?.visit !== model.visit) return undefined
+  const retried = previous?.visit === model.visit && failedLoad(previous)
+  if (!retried || settledLoad(load)) return load
+  count('failure kept during a retry')
+  return previous
 }
 function holdersOf(load: Load | undefined): { users: string[]; teams: string[] } | null {
   return load && Array.isArray(load.users) && Array.isArray(load.teams)
     ? { users: load.users, teams: load.teams }
     : null
 }
+const failedLoad = (load: Load) => load.users === 'failed' || load.teams === 'failed'
 function settledLoad(load: Load | undefined): boolean {
   if (!load) return false
-  return load.users === 'failed' || load.teams === 'failed' || holdersOf(load) !== null
+  return failedLoad(load) || holdersOf(load) !== null
 }
 
 function installApi(model: Reference, real: Real) {
