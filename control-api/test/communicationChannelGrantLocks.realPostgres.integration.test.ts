@@ -1,10 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express, { type ErrorRequestHandler } from 'express'
 import bcrypt from 'bcryptjs'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Pool } from 'pg'
 import request from 'supertest'
+import { initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import { createAdminRouter } from '../src/routes/admin/index.js'
@@ -23,6 +24,7 @@ import { channelGrantDatabase as database } from './helpers/channelGrantDatabase
 import { createInMemoryResources, kubernetesError } from './helpers/inMemoryResources.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
+import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
 vi.mock('../src/db.js', async importOriginal =>
   (await import('./helpers/channelGrantDatabase.js')).onTestDatabase(await importOriginal())
@@ -70,6 +72,9 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
   const gateway = Object.assign(cluster.gateway, {
     getSecret: () => Promise.reject(kubernetesError(404)),
   })
+  const databaseName = `channel_grant_locks_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool
+  let testPool: Pool
   let observer: Pool
   let operatorSub: string
   let errorCodes: unknown[]
@@ -92,17 +97,25 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
   app.use(clerumErrorHandler)
 
   beforeAll(async () => {
-    await database.open(adminUrl!)
     const url = new URL(adminUrl!)
-    url.pathname = `/${database.name}`
+    url.pathname = `/${databaseName}`
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`)
+    testPool = new Pool({ connectionString: url.toString() })
+    database.use(testPool)
+    await initDb({ connect: () => testPool.connect() })
     observer = new Pool({ connectionString: url.toString() })
   }, 60_000)
 
   afterAll(async () => {
     try {
       if (observer) await endPoolAndWaitForClients(observer)
+      if (testPool) await endPoolAndWaitForClients(testPool)
+      if (!adminPool) return
+      await waitForDatabaseConnectionsToClose(adminPool, databaseName)
+      await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}"`)
     } finally {
-      await database.close()
+      await adminPool?.end()
     }
   })
 
