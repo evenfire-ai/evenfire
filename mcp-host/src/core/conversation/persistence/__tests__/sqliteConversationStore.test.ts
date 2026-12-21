@@ -1840,6 +1840,29 @@ describe('turn counter after a cold load', () => {
     }
   })
 
+  it('a prefetch cold load of a session awaiting approval stores the reply in the open turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      await handle.store.prefetchUserSessions('u-1:rpc:')
+      // Read from the cache only: getOrLoad would cold-load through its own path.
+      const conv = handle.store.get(SESSION_KEY)
+      expect(conv?.state).toBe(ConversationState.AwaitingApproval)
+      await manager.approve(conv!, false)
+      await manager.completeTurn(conv!, 'resumed reply')
+
+      expect((await readRows(handle)).slice(-2)).toEqual([
+        ['user', 'second', 2],
+        ['assistant', 'resumed reply', 2],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
   it('a cold-loaded processing session completes its open turn at its own number', async () => {
     const handle = await freshStore()
     try {
