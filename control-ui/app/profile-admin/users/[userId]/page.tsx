@@ -24,6 +24,7 @@ import {
   describeAgentSaveError,
   effectiveAgentNamesForAccess,
   teamAccessNote,
+  teamsKeepingAgent,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
 import type { DeleteCandidateTeam } from '@lib/profileAdminDelete'
@@ -545,12 +546,12 @@ export default function UserDetailsPage() {
   }
 
   async function revokeAgentAccess(agentName: string) {
-    let note = ''
+    let keepingTeams = ''
     setBusy(true)
     setError('')
     try {
       const agentTeams = await getAgentTeams(agentName)
-      note = teamAccessNote(userName || emailDraft || userId, userTeams, agentTeams.items || [])
+      keepingTeams = teamsKeepingAgent(userTeams, agentTeams.items || [])
     } catch (e) {
       // Without the agent's teams the dialog could not say what revoking leaves.
       setError(e instanceof Error ? e.message : 'Failed to load the teams with this agent')
@@ -561,7 +562,7 @@ export default function UserDetailsPage() {
     const shouldRevoke = await confirm({
       title: 'Revoke Agent Access',
       message: `Revoke ${userName || emailDraft || 'this member'}'s access to ${agentName}?`,
-      details: note || undefined,
+      details: teamAccessNote(userName || emailDraft || userId, keepingTeams),
       confirmLabel: 'Revoke',
       tone: 'danger',
     })

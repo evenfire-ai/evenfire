@@ -233,7 +233,13 @@ describe('HostAccessTab — extracted access behavior', () => {
     [
       'the people who are gone',
       () => apiError(422, { error: 'access_subject_not_found', userIds: ['u3'], teamIds: [] }),
-      'Nobody was given access: Carol are no longer active or were deleted. Remove them from the selection and try again.',
+      'Nobody was given access: Carol is no longer active or was deleted. Remove them from the selection and try again.',
+    ],
+    [
+      'every person who is gone',
+      () =>
+        apiError(422, { error: 'access_subject_not_found', userIds: ['u2', 'u3'], teamIds: [] }),
+      'Nobody was given access: Bob, Carol are no longer active or were deleted. Remove them from the selection and try again.',
     ],
     ['that it may have completed after another 5xx', () => apiError(502, {}), COMPLETION_UNKNOWN],
     [
@@ -327,6 +333,7 @@ describe('HostAccessTab — extracted access behavior', () => {
     [
       [{ id: 't1', name: 'Platform' }],
       'Alice also has this agent through the team Platform. Revoking here does not remove that access.',
+      'Alice no longer has this agent personally, but still has it through the team Platform.',
     ],
     [
       [
@@ -334,8 +341,13 @@ describe('HostAccessTab — extracted access behavior', () => {
         { id: 't2', name: 'Support' },
       ],
       'Alice also has this agent through the teams Platform, Support. Revoking here does not remove that access.',
+      'Alice no longer has this agent personally, but still has it through the teams Platform, Support.',
     ],
-  ])('names the teams that keep the agent for a revoked member', async (agentTeams, expected) => {
+  ])('names the teams that keep the agent for a revoked member', async (agentTeams, note, done) => {
+    vi.mocked(api.getAdminUserAgents).mockResolvedValue({
+      agentNames: ['foo'],
+      deletedAgentNames: [],
+    } as never)
     vi.mocked(api.getAgentTeams).mockResolvedValue({ items: agentTeams as never })
     vi.mocked(api.getAdminUserTeams).mockResolvedValue({
       items: [
@@ -349,8 +361,12 @@ describe('HostAccessTab — extracted access behavior', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Actions for member Alice' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Revoke access' }))
 
-    expect(within(await screen.findByRole('alertdialog')).getByText(expected)).toBeInTheDocument()
+    const dialog = await screen.findByRole('alertdialog')
+    expect(within(dialog).getByText(note)).toBeInTheDocument()
     expect(api.getAdminUserTeams).toHaveBeenCalledWith('u1')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke' }))
+    expect(await screen.findByText(done)).toBeInTheDocument()
+    expect(screen.queryByText(/can no longer use this agent/)).toBeNull()
   })
 
   it('does not ask to revoke when the teams of the member cannot be read', async () => {
@@ -393,6 +409,7 @@ describe('HostAccessTab — extracted access behavior', () => {
       'bar-context',
       'unowned-context',
     ])
+    expect(await screen.findByText('Alice can no longer use this agent.')).toBeInTheDocument()
   })
 
   it('gives every selected team access with one request and no Context write', async () => {
@@ -440,7 +457,7 @@ describe('HostAccessTab — extracted access behavior', () => {
 
     expect(
       await within(dialog).findByText(
-        'Nobody was given access: Support are no longer active or were deleted. Remove them from the selection and try again.'
+        'Nobody was given access: Support is no longer active or was deleted. Remove them from the selection and try again.'
       )
     ).toBeInTheDocument()
     expect(api.getAgentTeams).toHaveBeenCalledTimes(2)

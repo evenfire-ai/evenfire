@@ -14,6 +14,7 @@ import {
   applyAgentAccessCompatibilityUpdate,
   channelFailureOfAgentGrant,
   teamAccessNote,
+  teamsKeepingAgent,
 } from '@lib/agentAccessCompatibility'
 import {
   apiGet,
@@ -56,8 +57,12 @@ function describeGrantError(error: unknown, subjectName: (id: string) => string)
   }
   if (code === 'access_subject_not_found') {
     const { userIds, teamIds } = body as { userIds: string[]; teamIds: string[] }
-    const names = [...userIds, ...teamIds].map(subjectName).join(', ')
-    return `Nobody was given access: ${names} are no longer active or were deleted. Remove them from the selection and try again.`
+    const names = [...userIds, ...teamIds].map(subjectName)
+    const gone =
+      names.length === 1
+        ? 'is no longer active or was deleted'
+        : 'are no longer active or were deleted'
+    return `Nobody was given access: ${names.join(', ')} ${gone}. Remove them from the selection and try again.`
   }
   // An error without a status is a request that got no answer.
   if (status === undefined || status >= 500) {
@@ -242,12 +247,12 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
   async function revokeUserAccess(userId: string) {
     const user = usersWithAccess.find(item => item.id === userId)
     const userLabel = user?.displayName || user?.name || user?.email
-    let note = ''
+    let keepingTeams = ''
     setBusy(true)
     setError('')
     try {
       const userTeams = await getAdminUserTeams(userId)
-      note = teamAccessNote(userLabel || userId, userTeams.items || [], teamsWithAccess)
+      keepingTeams = teamsKeepingAgent(userTeams.items || [], teamsWithAccess)
     } catch (e) {
       // Without the person's teams the dialog could not say what revoking leaves.
       setError(e instanceof Error ? e.message : 'Failed to load the teams of this member')
@@ -259,7 +264,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     const shouldRevoke = await confirm({
       title: 'Revoke Member Access',
       message: `Revoke ${userLabel || 'this member'}'s access to ${hostName}?`,
-      details: note || undefined,
+      details: teamAccessNote(userLabel || userId, keepingTeams),
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -290,7 +295,9 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       const removedUser = usersWithAccess.find(u => u.id === userId)
       setUsersWithAccess(prev => prev.filter(u => u.id !== userId))
       showToast(
-        `${removedUser?.displayName || removedUser?.name || userId} can no longer use this agent.`,
+        keepingTeams
+          ? `${userLabel || userId} no longer has this agent personally, but still has it through the ${keepingTeams}.`
+          : `${removedUser?.displayName || removedUser?.name || userId} can no longer use this agent.`,
         { tone: 'success' }
       )
     } catch (e) {

@@ -63,18 +63,24 @@ export function describeAgentSaveError(error: unknown, fallback: string): string
 }
 
 /**
- * What revoking a person's own grant leaves in place: the teams of the person
- * that hold the agent too. Empty when there is none.
+ * The teams of a person that hold the agent too, as "team A" or "teams A, B".
+ * They keep the agent for the person whose own grant is revoked. Empty when
+ * there is none.
  */
-export function teamAccessNote(
-  personName: string,
+export function teamsKeepingAgent(
   personTeams: readonly { id: string; name: string }[],
   agentTeams: readonly { id: string }[]
 ): string {
   const agentTeamIds = new Set(agentTeams.map(team => team.id))
   const names = personTeams.filter(team => agentTeamIds.has(team.id)).map(team => team.name)
   if (names.length === 0) return ''
-  return `${personName} also has this agent through the ${names.length === 1 ? 'team' : 'teams'} ${names.join(', ')}. Revoking here does not remove that access.`
+  return `${names.length === 1 ? 'team' : 'teams'} ${names.join(', ')}`
+}
+
+/** What the revoke dialog adds when `teamsKeepingAgent` found a team. */
+export function teamAccessNote(personName: string, keepingTeams: string): string | undefined {
+  if (!keepingTeams) return undefined
+  return `${personName} also has this agent through the ${keepingTeams}. Revoking here does not remove that access.`
 }
 
 function hostName(host: HostResource): string {
