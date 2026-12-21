@@ -58,7 +58,7 @@ async function acceptedWrite(
   const [response] = await Promise.all([
     page.waitForResponse(
       candidate =>
-        candidate.request().method() === method && new URL(candidate.url()).pathname === path,
+        candidate.request().method() === method && new URL(candidate.url()).pathname.endsWith(path),
       { timeout: WAIT_MS * 2 }
     ),
     action(),

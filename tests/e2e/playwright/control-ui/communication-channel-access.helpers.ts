@@ -5,7 +5,6 @@
  */
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { controlApi } from '../helpers/api-client'
 import { adminSessionCookieHeader } from '../helpers/session-cookie'
 
 const CONTROL_API_PORT = 8090
@@ -181,16 +180,21 @@ export async function removeJourneyResources(resources: JourneyResources): Promi
   }
 
   // The channel goes first: while it is open, a new user still gets the agent.
-  await step('delete channel', () => controlApi.deleteCommunicationChannel(channelName))
+  await step('delete channel', () =>
+    adminRequest(
+      'DELETE',
+      `/api/v1/admin/communication-channels/${encodeURIComponent(channelName)}`
+    )
+  )
   await step('remove Context grants', async () => {
     // Before the Context is deleted: afterwards the route keeps the rows as history.
     for (const userId of await readContextUserIds(contextName)) {
       await step(`remove Context grant of user ${userId}`, async () => {
-        const { contextIds } = await controlApi.getUserContexts(userId)
-        await controlApi.updateUserContexts(
-          userId,
-          contextIds.filter(id => id !== contextName)
-        )
+        const path = `/api/v1/admin/users/${encodeURIComponent(userId)}/contexts`
+        const { contextIds } = await adminRequest<{ contextIds: string[] }>('GET', path)
+        await adminRequest('PUT', path, {
+          body: { contextIds: contextIds.filter(id => id !== contextName) },
+        })
       })
     }
   })
@@ -218,8 +222,12 @@ export async function removeJourneyResources(resources: JourneyResources): Promi
       adminRequest('DELETE', `/api/v1/admin/teams/${encodeURIComponent(teamId)}`)
     )
   }
-  await step('delete agent', () => controlApi.deleteHost(hostName))
-  await step('delete Context', () => controlApi.deleteContext(contextName))
+  await step('delete agent', () =>
+    adminRequest('DELETE', `/api/v1/admin/hosts/${encodeURIComponent(hostName)}`)
+  )
+  await step('delete Context', () =>
+    adminRequest('DELETE', `/api/v1/admin/contexts/${encodeURIComponent(contextName)}`)
+  )
 
   if (failures.length > 0) {
     throw new Error(`Channel access journey left data behind:\n${failures.join('\n')}`)
