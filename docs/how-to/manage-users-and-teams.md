@@ -69,7 +69,8 @@ The only code that reads it is a database migration that gives users with
 **Create a member** (Members tab → **Create member**) creates a pending
 invitation and sends the invitation email. You can add the person to teams
 with a role per team. The member's Desktop App access starts when they accept
-the invitation and set a password.
+the invitation and set a password. Until then they have no account, so they
+cannot talk to an agent in Slack, Teams or Telegram either.
 
 **Create a team** (Teams tab → **Create team**), then add people on the team's
 **Members** tab:
@@ -156,16 +157,105 @@ given access. Grant it from either side:
 - **Member or team detail → Agents tab.** This is the same grant, seen from
   the person or the team.
 
+People also get agents through Slack, Teams and Telegram channels, and giving
+an agent on these pages also adds the person or team to the agent's channels
+that use a member list. See
+[Agent access through external channels](#agent-access-through-external-channels).
+
 A member can use an agent if it is granted to them directly, or to the team
 they are currently working in. control-api checks the grant when it resolves
 the agent for that member. For a team grant it also checks that the member is
 still in that team.
 
-The grant APIs are `PUT /api/v1/admin/users/<id>/agents` and
-`PUT /api/v1/admin/teams/<id>/agents`. They replace the full list and need
+Two grant APIs, `PUT /api/v1/admin/users/<id>/agents` and
+`PUT /api/v1/admin/teams/<id>/agents`, replace the full list and need
 `expectedCurrentAgentNames` (the list you read). Without it the call fails with
 `428`. If the list changed since you read it, the call is rejected instead of
 overwriting another admin's change.
+
+`POST /api/v1/admin/agents/<name>/grants` gives one agent to several people and
+teams in one request, with the body `{ "userIds": [], "teamIds": [] }`. It only
+adds, and it gives the agent to all of them or to none.
+
+These APIs add the people and teams to the agent's channels that use a member
+list before they give the agent. If one of those channels cannot be updated,
+the call fails with `503 channel_access_propagation_failed`, names the channel,
+and gives the agent to nobody. Send the request again.
+
+### Agent access through external channels
+
+The page of every Slack, Teams and Telegram channel, under **External
+Channels**, has the setting "Who can talk to this agent":
+
+- "Everyone in Evenfire" is the default for a new channel. When you create the
+  channel, or change an existing one to this option and save, every active
+  member gets the agent. Members who join later get it too. The channel uses no
+  list: whoever has the agent can talk to it there.
+- "Only selected members and teams" gives the channel a list. A person can talk
+  to the agent there when they have the agent and the list names them or one of
+  their teams. Adding a person or team on the channel's page also gives them
+  the agent.
+
+The access is the same as the one you give on the agent's page: the agent in
+the Desktop App, its MCP tools and its files. People who have it can also
+disconnect a shared connector of the agent for everyone.
+
+Having the agent is not enough to talk to it in a channel. The person's account
+there must also be linked to their Evenfire account. See how that works in
+[Slack](connect-slack.md#confirm-your-slack-identity),
+[Teams](connect-teams.md#confirm-your-teams-identity) and
+[Telegram](connect-telegram.md#confirm-your-telegram-identity).
+
+**Keep one person out of an open channel.** Revoke the agent on the agent's
+**Access** tab. If the person also has the agent through a team, they keep it
+until they leave that team or you revoke the team's access.
+
+**Give the agent to few people again.** Restricting or deleting a channel takes
+the agent from nobody, and neither does removing a person from a channel's
+list. It takes two separate steps:
+
+1. On the channel's page, choose "Only selected members and teams". Everyone who
+   has the agent is selected: remove the people and teams that should not use
+   the channel, then save. Do this for every open channel of the agent. While
+   one stays open, new members keep getting the agent.
+2. On the agent's **Access** tab, revoke the agent from the people and teams
+   that should not have it.
+
+**Open a channel again.** Changing a restricted channel back to "Everyone in
+Evenfire" gives the agent to every active member again, including people you
+removed earlier. Creating another open channel for the agent does the same, and
+so does moving an open channel to that agent. Saving a channel that is already
+open, without changing its agent, gives the agent to nobody.
+
+**People who join later:**
+
+- A person who has not accepted their invitation has no account and cannot talk
+  to the agent. When they accept, they get the agents of the channels that are
+  open at that moment.
+- A person who joins after a channel was restricted gets neither the agent nor a
+  place in the list from that channel. Add them on the channel's page, or give
+  them the agent on the agent's **Access** tab.
+- No member account can be created while Kubernetes does not answer, because
+  control-api reads the open channels to know which agents to give. Accepting an
+  invitation or a first sign-in then fails, and no member account is created. Try
+  again when the cluster answers.
+
+**Members without the agent of an open channel.** The channel's page shows how
+many there are. To give the agent to all of them, restrict the channel and save,
+then change it back to "Everyone in Evenfire" and save. This also gives it back
+to people you removed. Two cases need it:
+
+- You deleted the agent, left its channel open, and created the agent again.
+  Members who joined in between do not have it, and creating the agent in the
+  Control UI gives it only to the people you select there.
+- You opened the channel with `kubectl`, by setting `spec.access.mode` to
+  `workspace`. That gives the agent to nobody. People who already have the agent
+  can talk to it in the channel, and members who join later get it.
+
+Keep channels in the `channels` namespace, where the Control UI creates them. An
+open channel that you create with `kubectl` in another namespace admits the
+people who have the agent, but members who join later do not get the agent from
+it.
 
 ## Removing people and teams
 

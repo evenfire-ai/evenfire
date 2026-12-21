@@ -51,7 +51,7 @@ export function createAdminRouter(gateway: K8sGateway): Router {
   router.use(createAdminUsersRouter(gateway))
   router.use(createAdminTeamsRouter(gateway))
   router.use(createAdminContextRouter())
-  router.use(createAdminAgentsRouter())
+  router.use(createAdminAgentsRouter(gateway))
   router.use(createAdminPersonalizationRouter(gateway))
   router.use(createAdminPluginWorkloadSdkRouter({ gateway }))
   router.use(createAdminUsageRouter())

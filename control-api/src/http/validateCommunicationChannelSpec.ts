@@ -8,6 +8,20 @@ export function validateCommunicationChannelSpec(spec: Record<string, unknown>):
   const errors: ValidationIssue[] = []
   const access = isRecord(spec.access) ? spec.access : null
   if (access) {
+    if (access.mode !== undefined && access.mode !== 'workspace' && access.mode !== 'members') {
+      errors.push({
+        field: 'spec.access.mode',
+        message: 'mode must be workspace or members',
+      })
+    }
+    // Email admits senders by its own list and never reads spec.access, so the
+    // email side of a workspace channel would stay closed.
+    if (access.mode === 'workspace' && Array.isArray(spec.email) && spec.email.length > 0) {
+      errors.push({
+        field: 'spec.access.mode',
+        message: 'mode workspace cannot be used on a channel with email',
+      })
+    }
     for (const key of ['users', 'teams'] as const) {
       const values = Array.isArray(access[key]) ? access[key] : []
       values.forEach((value, index) => {
