@@ -5,6 +5,7 @@ import { ConversationState, type PendingApproval, type TraceContextV1 } from '..
 import { ConversationManager } from '../../conversation'
 import { CacheOverflowError } from '../pinnedLruMap'
 import { reconstructPendingApproval } from '../reconstruct'
+import { SqliteColdStartLoader } from '../sqliteColdStartLoader'
 import { type StoreHandle, makeSqliteStore } from './testHelpers'
 
 const SESSION_KEY = 'u-1:rpc:agent-x:chat-1'
@@ -1916,6 +1917,59 @@ describe('turn counter after a cold load', () => {
       const rows = await readRows(handle)
       expect(rows).toContainEqual(['assistant', 'second reply', 2])
       expect(rows.at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a pending approval the boot loader drops leaves the next turn at the following number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      // The approval's TTL has passed by the time the pod boots.
+      handle.worker.db.prepare('UPDATE pending_approvals SET expires_at = 1').run()
+      dropFromRam(handle)
+
+      const expired: string[] = []
+      const loader = new SqliteColdStartLoader(handle.store, {
+        onExpired: entry => {
+          expired.push(entry.request_id)
+        },
+      })
+      const kept = await loader.loadPendingApprovals(Date.now())
+      // Positive: the loader reached the drop path rather than keeping the approval.
+      expect(expired).toEqual(['req-open'])
+      expect(kept).toEqual([])
+
+      const conv = handle.store.get(SESSION_KEY)!
+      expect(conv.state).toBe(ConversationState.Idle)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // Guard: passes before and after the fix (fails if the cancel branch advances twice).
+  it('a cancel during an approval does not skip a turn number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      manager.cancelTurnBySessionKey(SESSION_KEY)
+      await manager.clearPendingApproval(SESSION_KEY)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.slice(-2)).toEqual([
+        ['assistant', '[Task cancelled by user before completion]', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
     } finally {
       await handle.shutdown()
     }
