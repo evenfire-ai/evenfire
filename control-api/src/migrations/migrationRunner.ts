@@ -12,7 +12,9 @@ import { migrationSessionBoundsSql } from './migrationExecutionPolicy.js'
 import { NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION } from './notificationChannelFallbackDefaultOff.js'
 import { NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION } from './notificationPreferredMediumAllowsTeams.js'
 import { hasPostSchemaWork, preparePr1Migration } from './pr1OnlineIndexPlan.js'
+import { WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION } from './workflowApprovalLinkCodeLimits.js'
 import { WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION } from './workflowApprovalLinkCodeUnique.js'
+import { WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION } from './workflowApprovalMediumDirectoryUserId.js'
 
 export const PR1_MIGRATION_VERSIONS = Object.freeze([
   '0137_user_access_foundation',
@@ -98,6 +100,8 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
   COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION,
   SESSION_CATALOG_MIGRATION,
+  WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
+  WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {

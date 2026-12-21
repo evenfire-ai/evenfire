@@ -107,7 +107,6 @@ export function wireCronDispatch(cronScheduler: CronScheduler, deps: CronDispatc
             component: 'CronDispatch',
             taskId: cronTask.id,
             jobId: job.id,
-            jobName: job.name,
             channelType: origin.channelType,
             channelId: origin.channelId,
           },
@@ -132,7 +131,7 @@ export function wireCronDispatch(cronScheduler: CronScheduler, deps: CronDispatc
       // the cron task — the exact regression this module fixes. The optional
       // chain used to swallow this with no trace. Surface it loudly instead.
       logger.error(
-        { component: 'CronDispatch', taskId: cronTask.id, jobId: job.id, jobName: job.name },
+        { component: 'CronDispatch', taskId: cronTask.id, jobId: job.id },
         'sessionProcessor unavailable — cron task was NOT dispatched'
       )
     }

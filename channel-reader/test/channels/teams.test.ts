@@ -96,9 +96,11 @@ describe('TeamsAdapter approval card text', () => {
 })
 
 describe('TeamsAdapter serviceUrl validation', () => {
-  it('allows Microsoft Bot Framework service hosts', () => {
+  it('allows only the exact Teams service host over https', () => {
     expect(isAllowedTeamsServiceUrl('https://smba.trafficmanager.net/amer/')).toBe(true)
-    expect(isAllowedTeamsServiceUrl('https://api.botframework.com')).toBe(true)
+    expect(isAllowedTeamsServiceUrl('https://smba.trafficmanager.net/fixture/path')).toBe(true)
+    expect(isAllowedTeamsServiceUrl('https://api.botframework.com')).toBe(false)
+    expect(isAllowedTeamsServiceUrl('https://files.trafficmanager.net/amer/')).toBe(false)
   })
 
   it('rejects non-Microsoft or non-HTTPS service URLs', () => {

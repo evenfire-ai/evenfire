@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import {
   claimNotificationDeliveries,
   claimUserBoundNotificationDeliveries,
@@ -43,6 +44,7 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'telegram',
+        adapter: null,
         providerChannelIds: ['telegram-chat-1', 'telegram-chat-1', ' '],
         hostRef: 'chatllm',
         limit: '5',
@@ -87,6 +89,8 @@ describe('notificationDeliveryQueueService', () => {
       5,
       null,
       null,
+      null,
+      false,
     ])
   })
 
@@ -111,6 +115,7 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'slack',
+        adapter: slackChannelMediumAdapter,
         providerChannelIds: ['C123'],
         providerWorkspaceId: 'T123',
         communicationChannelRef: 'channels/slack-a',
@@ -152,6 +157,8 @@ describe('notificationDeliveryQueueService', () => {
       10,
       'T123',
       'channels/slack-a',
+      'slack',
+      true,
     ])
   })
 
@@ -241,6 +248,7 @@ describe('notificationDeliveryQueueService', () => {
 
     const deliveries = await claimNotificationDeliveries({
       medium: 'telegram',
+      adapter: null,
       providerChannelIds: ['telegram-chat-1'],
       hostRef: 'chatllm',
     })
@@ -288,6 +296,7 @@ describe('notificationDeliveryQueueService', () => {
 
     const deliveries = await claimNotificationDeliveries({
       medium: 'telegram',
+      adapter: null,
       providerChannelIds: ['telegram-chat-1'],
       hostRef: 'chatllm',
     })
@@ -313,6 +322,7 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'slack',
+        adapter: slackChannelMediumAdapter,
         communicationChannelRef: 'channels/slack-a',
         hostRef: 'chatllm',
       })
@@ -324,6 +334,7 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'slack',
+        adapter: slackChannelMediumAdapter,
         providerChannelIds: ['C123'],
         providerWorkspaceId: 'T123',
         hostRef: 'chatllm',
@@ -333,9 +344,39 @@ describe('notificationDeliveryQueueService', () => {
   })
 
   it('rejects unsupported notification media before opening a transaction', async () => {
-    await expect(claimNotificationDeliveries({ medium: 'discord' })).rejects.toThrow(
+    await expect(claimNotificationDeliveries({ medium: 'discord', adapter: null })).rejects.toThrow(
       'unsupported_notification_medium'
     )
+    expect(mockedWithTransaction).not.toHaveBeenCalled()
+  })
+
+  it('refuses a medium adapter that does not match the polled medium before opening a transaction', async () => {
+    await expect(
+      claimNotificationDeliveries({
+        medium: 'teams',
+        adapter: null,
+        providerWorkspaceId: '00000000-0000-4000-8000-0000000000a1',
+        communicationChannelRef: 'channels/teams-a',
+        hostRef: 'chatllm',
+      })
+    ).rejects.toThrow('external_channel_medium_adapter_mismatch')
+    await expect(
+      claimNotificationDeliveries({
+        medium: 'teams',
+        adapter: slackChannelMediumAdapter,
+        providerWorkspaceId: '00000000-0000-4000-8000-0000000000a1',
+        communicationChannelRef: 'channels/teams-a',
+        hostRef: 'chatllm',
+      })
+    ).rejects.toThrow('external_channel_medium_adapter_mismatch')
+    await expect(
+      claimNotificationDeliveries({
+        medium: 'telegram',
+        adapter: slackChannelMediumAdapter,
+        providerChannelIds: ['telegram-chat-1'],
+        hostRef: 'chatllm',
+      })
+    ).rejects.toThrow('external_channel_medium_adapter_mismatch')
     expect(mockedWithTransaction).not.toHaveBeenCalled()
   })
 
@@ -343,6 +384,7 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'telegram',
+        adapter: null,
         providerChannelIds: [' ', ''],
         hostRef: 'chatllm',
       })
@@ -354,6 +396,7 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'telegram',
+        adapter: null,
         providerChannelIds: Array.from({ length: 101 }, (_, index) => `telegram-chat-${index}`),
         hostRef: 'chatllm',
       })
@@ -365,6 +408,7 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'telegram',
+        adapter: null,
         providerChannelIds: ['telegram-chat-1'],
         hostRef: ' ',
       })

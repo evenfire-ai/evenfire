@@ -41,9 +41,17 @@ import {
   applyNotificationPreferredMediumAllowsTeams,
 } from './migrations/notificationPreferredMediumAllowsTeams.js'
 import {
+  WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
+  applyWorkflowApprovalLinkCodeLimits,
+} from './migrations/workflowApprovalLinkCodeLimits.js'
+import {
   WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
   applyWorkflowApprovalLinkCodeUnique,
 } from './migrations/workflowApprovalLinkCodeUnique.js'
+import {
+  WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
+  applyWorkflowApprovalMediumDirectoryUserId,
+} from './migrations/workflowApprovalMediumDirectoryUserId.js'
 import { rootLogger } from './observability/logger.js'
 import {
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
@@ -1151,7 +1159,14 @@ export async function applyWorkflowRunCompletedNotificationTrigger(db: DbClient)
                 THEN 'Workflow ' || NEW.recipe_name || ' completed.'
               ELSE 'Workflow ' || NEW.recipe_name || ' finished with status ' || NEW.phase || '.'
             END
-          ),
+          ) || CASE
+            WHEN NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,serviceUrl}', '') IS NOT NULL
+              THEN jsonb_build_object(
+                'serviceUrl',
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,serviceUrl}'
+              )
+            ELSE '{}'::jsonb
+          END,
           'normal',
           'queued',
           NOW() + INTERVAL '7 days'
@@ -7083,6 +7098,22 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // Its foreign keys to users need a lock on users, as 0159's does.
     version: SESSION_CATALOG_MIGRATION,
     apply: applySessionCatalogSchema,
+    lockRetries: 2,
+  },
+  {
+    version: WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
+    apply: applyWorkflowApprovalLinkCodeLimits,
+  },
+  {
+    // Its ALTER TABLE and preference clear need exclusive locks on
+    // workflow_approval_medium_accounts and user_notification_preferences,
+    // which the channel claim poll reads; the registry entry also installs the
+    // trigger that copies the Teams address into the run-completed payload.
+    version: WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
+    apply: async db => {
+      await applyWorkflowApprovalMediumDirectoryUserId(db)
+      await applyWorkflowRunCompletedNotificationTrigger(db)
+    },
     lockRetries: 2,
   },
 ]

@@ -10,6 +10,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import { createInternalWorkflowApprovalReaderRouter } from '../src/routes/internal/workflowApprovalReader.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
+import { externalChannelMediumAdapterFor } from '../src/services/externalChannelMediumAdapters.js'
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
 import { acknowledgeNotificationDelivery } from '../src/services/notificationDeliveryTerminalService.js'
 import { enqueueApprovalRequestedNotification } from '../src/services/notificationEmitter.js'
@@ -264,6 +265,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     const claimed = await claimNotificationDeliveries({
       medium: binding.medium,
       hostRef,
+      adapter: externalChannelMediumAdapterFor(binding.medium),
       db: pool,
       ...(binding.medium === 'slack'
         ? {
@@ -282,6 +284,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
         providerChannelId: binding.providerChannelId,
         providerWorkspaceId: binding.providerWorkspaceId || null,
         hostRef,
+        adapter: externalChannelMediumAdapterFor(binding.medium),
         ownsCommunicationChannel: async () => {
           throw new Error('an approval delivery never asks for the channel owner')
         },
