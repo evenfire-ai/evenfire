@@ -37,6 +37,11 @@ import type {
   OpenChannelNoticesProps,
 } from './types'
 
+/**
+ * What to expect of approvals in the channel, from the Host's own settings. A
+ * Host without them takes its approver policy from the cluster default, which
+ * this page cannot read; it counts as open here.
+ */
 function approvalNotice(host: HostResource, provider: CommunicationChannelProvider): string {
   const approval = effectiveApproval(approvalBlockOf(host))
   return approval.ceilings[provider] === 'allow_all' &&
