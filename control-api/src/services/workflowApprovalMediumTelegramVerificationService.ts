@@ -83,19 +83,6 @@ function normalizeTelegramGroups(value: unknown): TelegramGroup[] {
     .filter((group): group is TelegramGroup => !!group)
 }
 
-function normalizeStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  const seen = new Set<string>()
-  const items: string[] = []
-  for (const raw of value) {
-    const normalized = String(raw ?? '').trim()
-    if (!normalized || seen.has(normalized)) continue
-    seen.add(normalized)
-    items.push(normalized)
-  }
-  return items
-}
-
 function hasTelegramProviderEnabled(channel: CommunicationChannelResource): boolean {
   const telegram = normalizeTelegramGroups(channel.spec?.telegram)
   if (telegram.length > 0) return true
