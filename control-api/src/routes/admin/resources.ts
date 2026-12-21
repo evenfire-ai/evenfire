@@ -92,15 +92,22 @@ function recordValue(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-const HOST_SPEC_REQUIRED_ISSUES = [{ field: 'spec', message: 'spec is required' }]
+const SPEC_REQUIRED_ISSUES = [{ field: 'spec', message: 'spec is required' }]
 
 /**
- * A Host write must carry a `spec` object. Every Host guard below is gated on
- * `body.spec`, so a spec-less body would otherwise skip all of them (field
- * validation, model allowlist, secretRef, approval rules).
+ * A Host or CommunicationChannel write must carry a `spec` object (`spec: {}`
+ * is one). Every Host guard below is gated on `body.spec`, so a body without a
+ * spec object would otherwise skip all of them (field validation, model
+ * allowlist, secretRef, approval rules). The CommunicationChannel spec guards
+ * are gated on it too, and a channel PUT with no `spec` would replace the
+ * stored spec, `credentialsSecretRef` included, by nothing: the channel's
+ * credentials Secret would stay behind with no channel that references it,
+ * outside the one-Slack-app check. Contexts and McpServers are not covered.
  */
-function hostBodyLacksSpec(plural: string, body: { spec?: unknown } | undefined): boolean {
-  return plural === 'hosts' && recordValue(body?.spec) === null
+function bodyLacksRequiredSpec(plural: string, body: { spec?: unknown } | undefined): boolean {
+  return (
+    (plural === 'hosts' || plural === 'communicationchannels') && recordValue(body?.spec) === null
+  )
 }
 
 function resourcePreconditionsFromResource(resource: unknown): ResourcePreconditions | undefined {
@@ -749,8 +756,8 @@ export function createAdminResourcesRouter(
         return
       }
 
-      if (hostBodyLacksSpec(plural, body)) {
-        res.status(422).json({ errors: HOST_SPEC_REQUIRED_ISSUES })
+      if (bodyLacksRequiredSpec(plural, body)) {
+        res.status(422).json({ errors: SPEC_REQUIRED_ISSUES })
         return
       }
 
@@ -1071,8 +1078,8 @@ export function createAdminResourcesRouter(
         }
         spec: Record<string, unknown>
       }
-      if (hostBodyLacksSpec(plural, body)) {
-        res.status(422).json({ errors: HOST_SPEC_REQUIRED_ISSUES })
+      if (bodyLacksRequiredSpec(plural, body)) {
+        res.status(422).json({ errors: SPEC_REQUIRED_ISSUES })
         return
       }
 
