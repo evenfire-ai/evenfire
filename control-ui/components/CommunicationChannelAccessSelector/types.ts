@@ -8,7 +8,7 @@ export type AccessDirectoryEntry = { label: string; description?: string }
 /** The people and teams that hold the selected agent directly. */
 export type AgentHolders =
   | { status: 'loading' }
-  | { status: 'failed'; error: string }
+  | { status: 'failed' }
   | {
       status: 'ready'
       users: string[]
@@ -21,6 +21,11 @@ export type ChannelAccessEditor = {
   access: ChannelAccessState
   setAccess: Dispatch<SetStateAction<ChannelAccessState>>
   holders: AgentHolders
+  /**
+   * Loads the holders again if their load failed. The page calls it when another
+   * read of them succeeded. The failure stays on screen until this load succeeds.
+   */
+  retryFailedHolders: () => void
   /** False while the access step waits for the holders or for a list to start. */
   ready: boolean
   directory: Record<ChannelAccessSubject, Record<string, AccessDirectoryEntry>>

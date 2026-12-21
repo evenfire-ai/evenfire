@@ -49,6 +49,10 @@ export const ALL_HOLDERS_SELECTED_NOTICE =
 export const ACCESS_LIST_NOTICE =
   "Adding a person or team here also gives them the agent: Desktop, MCP tools and files. It does not add them to the agent's other channels; if they are still listed in another channel of this agent, or the agent has a channel open to everyone, they can use that one too. Removing them here removes them from this channel only; they keep the agent."
 
+export function holdersUnavailableText(agent: string): string {
+  return `Could not load who has the agent ${agent}. Reload the page.`
+}
+
 export const NO_DIRECT_ACCESS_TITLE = 'In this channel without direct access to the agent'
 
 /** A conversation cannot be deleted while a channel with email is stored open. */

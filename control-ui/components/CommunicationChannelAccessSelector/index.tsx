@@ -17,6 +17,7 @@ import {
   NEW_CHANNEL_EVERYONE_HINT,
   NO_DIRECT_ACCESS_TITLE,
   OPEN_CHANNEL_CONNECTORS_NOTICE,
+  holdersUnavailableText,
   membersWithoutAgentNotice,
   newChannelEveryoneNotice,
   openChannelNotice,
@@ -298,7 +299,7 @@ export function CommunicationChannelAccessSelector({
       )}
       {holders.status === 'failed' ? (
         <div className="cu-banner cu-banner--error" role="alert">
-          {holders.error}
+          {holdersUnavailableText(access.hostRef)}
         </div>
       ) : null}
       {access.mode === 'workspace' ? (

@@ -1320,6 +1320,29 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     })
   })
 
+  it('says that the holders could not be loaded until a load succeeds', async () => {
+    const failed = 'Could not load who has the agent agent-a. Reload the page.'
+    vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('500 Internal Server Error'))
+    renderPage()
+    await openAccessStep()
+    expect(screen.getByRole('alert')).toHaveTextContent(failed)
+
+    // The question before creating reads the holders too, and fails as well.
+    fireEvent.click(createButton())
+    expect(await screen.findByText(/^Could not load how many members/)).toBeVisible()
+    expect(screen.getByText(failed)).toBeVisible()
+    expect(screen.queryByText(/500 Internal Server Error/)).not.toBeInTheDocument()
+
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: 2 })
+    fireEvent.click(createButton())
+    fireEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+    )
+    await waitFor(() => expect(screen.queryByText(failed)).not.toBeInTheDocument())
+    expect(createButton()).toHaveFocus()
+    expect(posts()).toHaveLength(0)
+  })
+
   it('does not create the channel with Enter in the search of members', async () => {
     const user = userEvent.setup()
     vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })

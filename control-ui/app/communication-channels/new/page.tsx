@@ -325,6 +325,8 @@ export default function CreateCommunicationChannelPage() {
     // until the channel is created or the operator cancels.
     if (opensAgentToEveryone(access)) {
       const decision = await confirmGrantEveryone({ agent: access.hostRef, previousAgent: null })
+      // The dialog has just read who has the agent, so that works again.
+      if (decision !== 'countUnavailable') channelAccess.retryFailedHolders()
       if (decision !== 'confirmed') {
         // The button is disabled until now, so the dialog could not return the
         // focus to it.

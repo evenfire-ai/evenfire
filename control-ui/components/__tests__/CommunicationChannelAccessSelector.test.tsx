@@ -36,6 +36,8 @@ vi.mock('../../lib/api', async () => {
 const ALL_SELECTED = /^Everyone who has the agent is selected\. Remove the people and teams/
 const NOBODY = 'Nobody can talk to the agent in this channel until you add a person or a team.'
 const WITHOUT_ACCESS = 'In this channel without direct access to the agent'
+const holdersFailed = (agent: string) =>
+  `Could not load who has the agent ${agent}. Reload the page.`
 
 function person(id: string): AgentUser {
   return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
@@ -372,7 +374,7 @@ describe('start of the list', () => {
   it('shows a failed load, drops nothing and does not start a list', async () => {
     vi.mocked(getAgentUsers).mockRejectedValue(new Error('holders failed'))
     render(<Harness stored={listChannel(['a1', 'gone'])} />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('holders failed')
+    expect(await screen.findByRole('alert')).toHaveTextContent(holdersFailed('agent-a'))
     // A stored list was seen, so it can still be saved as it is.
     expect(ready).toBe(true)
     expect(access.users).toEqual(['a1', 'gone'])
@@ -383,7 +385,7 @@ describe('start of the list', () => {
 
     press('Choose agent-b')
     await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-b', expect.anything()))
-    expect(await screen.findByRole('alert')).toHaveTextContent('holders failed')
+    expect(await screen.findByRole('alert')).toHaveTextContent(holdersFailed('agent-b'))
     expect(ready).toBe(false)
     expect(access.listStart).toBe('notStarted')
     expect(screen.queryByText(NOBODY)).not.toBeInTheDocument()
