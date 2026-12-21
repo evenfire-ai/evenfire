@@ -1,112 +1,392 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { getAgentTeams, getAgentUsers } from '../../lib/api'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  type AdminUser,
+  type AgentUser,
+  type HostResource,
+  getAdminTeams,
+  getAdminUsers,
+  getAgentTeams,
+  getAgentUsers,
+} from '../../lib/api'
+import {
+  type ChannelAccessState,
+  type StoredChannelAccess,
+  changeAccessAgent,
+  resetChannelAccess,
+} from '../../lib/communicationChannelAccess'
 import { CommunicationChannelAccessSelector } from '../CommunicationChannelAccessSelector'
+import { useChannelAccess } from '../CommunicationChannelAccessSelector/hooks'
 
 vi.mock('../../lib/api', async () => {
   const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
   return {
     ...actual,
+    getAdminTeams: vi.fn(),
+    getAdminUsers: vi.fn(),
     getAgentTeams: vi.fn(),
     getAgentUsers: vi.fn(),
   }
 })
 
-describe('CommunicationChannelAccessSelector', () => {
-  beforeEach(() => {
+const ALL_SELECTED = /^Everyone who has the agent is selected\. Remove the people and teams/
+const NOBODY = 'Nobody can talk to the agent in this channel until you add a person or a team.'
+const WITHOUT_ACCESS = 'In this channel without direct access to the agent'
+
+function person(id: string): AgentUser {
+  return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
+}
+function admin(id: string): AdminUser {
+  return { ...person(id), picture: null, activeTeamCount: 0 }
+}
+
+/** Direct holders of each agent. */
+const HOLDERS: Record<string, { users: string[]; teams: string[] }> = {
+  'agent-a': { users: ['a1', 'a2'], teams: ['ops'] },
+  'agent-b': { users: ['b1'], teams: [] },
+}
+const TEAMS = ['ops', 'sales']
+/** The first page of active members, and a person only a search reaches. */
+const FIRST_PAGE = ['a1', 'a2', 'b1', 'x1']
+const BEYOND_FIRST_PAGE = 'zed'
+
+let access: ChannelAccessState
+let ready: boolean
+
+/** The wiring of a channel page, without the page. */
+function Harness({
+  stored,
+  disabled = false,
+  host,
+}: {
+  stored: StoredChannelAccess | null
+  disabled?: boolean
+  host?: HostResource
+}) {
+  const [shown, setShown] = useState(true)
+  const editor = useChannelAccess(shown)
+  const { setAccess } = editor
+  React.useEffect(() => {
+    setAccess(current =>
+      stored ? resetChannelAccess(stored) : changeAccessAgent(current, 'agent-a')
+    )
+  }, [setAccess, stored])
+  access = editor.access
+  ready = editor.ready
+  return (
+    <>
+      {['agent-a', 'agent-b'].map(agent => (
+        <button
+          key={agent}
+          type="button"
+          onClick={() => setAccess(current => changeAccessAgent(current, agent))}
+        >
+          Choose {agent}
+        </button>
+      ))}
+      <button type="button" onClick={() => setShown(current => !current)}>
+        Toggle step
+      </button>
+      <button type="button" onClick={() => stored && setAccess(resetChannelAccess(stored))}>
+        Reset
+      </button>
+      {shown ? (
+        <CommunicationChannelAccessSelector
+          editor={editor}
+          agentHost={host}
+          disabled={disabled}
+          provider="slack"
+        />
+      ) : null}
+    </>
+  )
+}
+
+function listChannel(users: string[], teams: string[] = []): StoredChannelAccess {
+  return { hostRef: 'agent-a', mode: 'members', users, teams }
+}
+function openChannel(users: string[] = []): StoredChannelAccess {
+  return { hostRef: 'agent-a', mode: 'workspace', users, teams: [] }
+}
+
+const press = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
+const chooseMode = (name: string) => fireEvent.click(screen.getByRole('radio', { name }))
+const EVERYONE = 'Everyone in Evenfire'
+const SELECTED = 'Only selected members and teams'
+/** The access is loaded, its holders arrived, and a missing list started. */
+const settled = () =>
+  waitFor(() => {
+    expect(access.hostRef).not.toBe('')
+    expect(ready).toBe(true)
+  })
+
+beforeEach(() => {
+  vi.mocked(getAgentUsers).mockImplementation(async agent => ({
+    items: HOLDERS[agent].users.map(person),
+    activeMembersWithoutAgent: 3,
+  }))
+  vi.mocked(getAgentTeams).mockImplementation(async agent => ({
+    items: HOLDERS[agent].teams.map(id => ({ id, name: `Team ${id}` })),
+  }))
+  vi.mocked(getAdminTeams).mockResolvedValue({
+    items: TEAMS.map(id => ({ id, name: `Team ${id}`, memberCount: 1 })),
+  })
+  vi.mocked(getAdminUsers).mockImplementation(async (q = '') => ({
+    items: (q ? [...FIRST_PAGE, BEYOND_FIRST_PAGE, 'retired'] : FIRST_PAGE)
+      .filter(id => !q || id.includes(q))
+      .map(admin),
+  }))
+})
+
+afterEach(() => {
+  cleanup()
+  vi.resetAllMocks()
+})
+
+describe('stored entries without direct access', () => {
+  it('shows them with Give access and Remove, and drops none on load', async () => {
+    render(<Harness stored={listChannel(['a1', 'gone'], ['sales'])} />)
+    await settled()
+
+    const section = await screen.findByRole('region', { name: WITHOUT_ACCESS })
+    expect(getAgentUsers).toHaveBeenCalledWith('agent-a')
+    expect(within(section).getByText('gone')).toBeVisible()
+    expect(await within(section).findByText('Team sales (team)')).toBeVisible()
+    expect(within(section).queryByText('Person a1')).not.toBeInTheDocument()
+    expect(access).toMatchObject({ users: ['a1', 'gone'], teams: ['sales'], grantUsers: [] })
+
+    press('Give access to gone')
+    press('Give access to Team sales')
+    expect(access).toMatchObject({ grantUsers: ['gone'], grantTeams: ['sales'] })
+    expect(within(section).getAllByText('Gets the agent with this save')).toHaveLength(2)
+
+    // Removing an entry removes its mark.
+    press('Remove gone from this channel')
+    expect(access).toMatchObject({ users: ['a1'], grantUsers: [], grantTeams: ['sales'] })
+  })
+
+  it('names an entry by its id, a retired person included', async () => {
+    render(<Harness stored={listChannel(['retired'])} />)
+    const section = await screen.findByRole('region', { name: WITHOUT_ACCESS })
+    expect(await within(section).findByText('Person retired')).toBeVisible()
+    // Looked up without the active filter, which leaves retired people out.
+    expect(getAdminUsers).toHaveBeenCalledWith('retired')
+  })
+
+  it('keeps an entry on screen under its id when its name cannot be loaded', async () => {
+    vi.mocked(getAdminUsers).mockImplementation(async (q = '') => {
+      if (q === 'gone') throw new Error('lookup failed')
+      return { items: [] }
+    })
+    render(<Harness stored={listChannel(['gone'])} />)
+    const section = await screen.findByRole('region', { name: WITHOUT_ACCESS })
+    await waitFor(() => expect(getAdminUsers).toHaveBeenCalledWith('gone'))
+    expect(within(section).getByText('gone')).toBeVisible()
+    expect(access.users).toEqual(['gone'])
+  })
+
+  it('says what adding and removing does, other channels of the agent included', async () => {
+    render(<Harness stored={listChannel(['a1'])} />)
+    await settled()
+    expect(
+      screen.getByText(
+        /if they are still listed in another channel of this agent, or the agent has a channel open to everyone, they can use that one too/
+      )
+    ).toBeVisible()
+  })
+})
+
+describe('the picker', () => {
+  it('marks a person or team without direct access, and not a holder', async () => {
+    render(<Harness stored={listChannel(['a1'])} />)
+    await settled()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person x1' }))
+    expect(access).toMatchObject({ users: ['a1', 'x1'], grantUsers: ['x1'] })
+    fireEvent.click(screen.getByRole('option', { name: 'Person a2' }))
+    expect(access).toMatchObject({ users: ['a1', 'x1', 'a2'], grantUsers: ['x1'] })
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Teams (0)' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Team sales' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Team ops' }))
+    expect(access).toMatchObject({ teams: ['sales', 'ops'], grantTeams: ['sales'] })
+
+    // Clearing an option drops its mark too.
+    fireEvent.click(screen.getByRole('option', { name: 'Team sales' }))
+    expect(access).toMatchObject({ teams: ['ops'], grantTeams: [] })
+  })
+
+  it('searches active members on the server beyond the first page', async () => {
+    render(<Harness stored={listChannel(['a1'])} />)
+    await settled()
+    await screen.findByRole('option', { name: 'Person x1' })
+    expect(screen.queryByRole('option', { name: 'Person zed' })).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Members'), { target: { value: 'zed' } })
+    fireEvent.click(await screen.findByRole('option', { name: 'Person zed' }))
+    expect(getAdminUsers).toHaveBeenCalledWith('zed', { active: true })
+    expect(access).toMatchObject({ users: ['a1', 'zed'], grantUsers: ['zed'] })
+  })
+
+  it('removes all the entries of one tab only', async () => {
+    render(<Harness stored={listChannel(['a1', 'a2'], ['ops'])} />)
+    await settled()
+    press('Remove all')
+    expect(access).toMatchObject({ users: [], teams: ['ops'] })
+    expect(screen.queryByText(NOBODY)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Teams (1)' }))
+    press('Remove all')
+    expect(access.teams).toEqual([])
+    expect(screen.getByText(NOBODY)).toBeVisible()
+  })
+
+  it('changes nothing while the page is saving', async () => {
+    const stored = listChannel(['a1'])
+    const { rerender } = render(<Harness stored={stored} />)
+    await settled()
+    const option = await screen.findByRole('option', { name: 'Person x1' })
+    rerender(<Harness stored={stored} disabled />)
+    fireEvent.click(option)
+    expect(access.users).toEqual(['a1'])
+    rerender(<Harness stored={stored} />)
+    fireEvent.click(option)
+    expect(access.users).toEqual(['a1', 'x1'])
+  })
+})
+
+describe('start of the list', () => {
+  it('starts with every holder when an open channel is restricted, once', async () => {
+    render(<Harness stored={openChannel(['old-entry'])} />)
+    await settled()
+    chooseMode(SELECTED)
+    expect(await screen.findByText(ALL_SELECTED)).toBeVisible()
+    expect(access).toMatchObject({ users: ['a1', 'a2'], teams: ['ops'], grantUsers: [] })
+
+    // Later edits stay, also when the mode is switched away and back.
+    press('Remove Person a2')
+    chooseMode(EVERYONE)
+    chooseMode(SELECTED)
+    await settled()
+    expect(access).toMatchObject({ users: ['a1'], teams: ['ops'] })
+    expect(screen.queryByText(ALL_SELECTED)).not.toBeInTheDocument()
+  })
+
+  it('keeps the stored list when the mode is switched away and back', async () => {
+    render(<Harness stored={listChannel(['a1'])} />)
+    await settled()
+    chooseMode(EVERYONE)
+    expect(screen.getByText(/Shared connectors of this agent can be used/)).toBeVisible()
+    chooseMode(SELECTED)
+    expect(access.users).toEqual(['a1'])
+    expect(screen.queryByText(ALL_SELECTED)).not.toBeInTheDocument()
+  })
+
+  it('starts again on every agent change: agent A, B and A again', async () => {
+    render(<Harness stored={listChannel(['a1'])} />)
+    await settled()
+    press('Choose agent-b')
+    expect(access).toMatchObject({ users: [], listStart: 'notStarted' })
+    expect(ready).toBe(false)
+    await settled()
+    expect(access).toMatchObject({ users: ['b1'], teams: [], listStart: 'holders' })
+    expect(screen.getByText(ALL_SELECTED)).toBeVisible()
+
+    press('Choose agent-a')
+    await settled()
+    expect(access).toMatchObject({ users: ['a1'], teams: [], listStart: 'stored' })
+  })
+
+  it('starts with the holders again on A, B, A of an open channel', async () => {
+    render(<Harness stored={openChannel()} />)
+    await settled()
+    chooseMode(SELECTED)
+    await settled()
+    press('Remove all')
+    press('Choose agent-b')
+    await settled()
+    press('Choose agent-a')
+    await settled()
+    expect(access).toMatchObject({ users: ['a1', 'a2'], teams: ['ops'] })
+  })
+
+  it('ignores the holders of the previous agent when they arrive late', async () => {
+    let answerA!: (value: { items: AgentUser[] }) => void
+    vi.mocked(getAgentUsers).mockImplementation(agent =>
+      agent === 'agent-a'
+        ? new Promise(resolve => {
+            answerA = resolve
+          })
+        : Promise.resolve({ items: [person('b1')] })
+    )
+    render(<Harness stored={null} />)
+    chooseMode(SELECTED)
+    await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-a'))
+    press('Choose agent-b')
+    await settled()
+    await act(async () => answerA({ items: [person('a1')] }))
+    expect(access).toMatchObject({ hostRef: 'agent-b', users: ['b1'] })
+  })
+
+  it('shows a failed load, drops nothing and does not start a list', async () => {
+    vi.mocked(getAgentUsers).mockRejectedValue(new Error('holders failed'))
+    render(<Harness stored={listChannel(['a1', 'gone'])} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('holders failed')
+    // A stored list was seen, so it can still be saved as it is.
+    expect(ready).toBe(true)
+    expect(access.users).toEqual(['a1', 'gone'])
+    await waitFor(() =>
+      expect(screen.getByLabelText('Selected members')).toHaveTextContent('Person a1')
+    )
+    expect(screen.getByLabelText('Selected members')).toHaveTextContent('gone')
+
+    press('Choose agent-b')
+    await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-b'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('holders failed')
+    expect(ready).toBe(false)
+    expect(access.listStart).toBe('notStarted')
+    expect(screen.queryByText(NOBODY)).not.toBeInTheDocument()
+  })
+
+  it('loads the holders again after a reset with the same values and after reopening', async () => {
+    render(<Harness stored={openChannel()} />)
+    expect(
+      await screen.findByText(/^3 active members do not have this agent personally/)
+    ).toBeVisible()
+    vi.mocked(getAgentUsers).mockClear()
     vi.mocked(getAgentUsers).mockResolvedValue({
-      items: [
-        {
-          id: 'user-1',
-          email: 'admin@example.com',
-          name: 'Admin User',
-          displayName: 'Admin',
-        },
-      ],
+      items: ['a1', 'a2', 'x1'].map(person),
+      activeMembersWithoutAgent: 1,
     })
-    vi.mocked(getAgentTeams).mockResolvedValue({
-      items: [{ id: 'team-1', name: 'Operations' }],
-    })
+    press('Reset')
+    expect(screen.queryByText(/active members do not have this agent/)).not.toBeInTheDocument()
+    expect(await screen.findByText(/^1 active members do not have this agent/)).toBeVisible()
+    expect(getAgentUsers).toHaveBeenCalledTimes(1)
+
+    press('Toggle step')
+    press('Toggle step')
+    expect(ready).toBe(false)
+    await settled()
+    expect(getAgentUsers).toHaveBeenCalledTimes(2)
   })
+})
 
-  afterEach(() => {
-    cleanup()
-    vi.clearAllMocks()
-  })
-
-  it('keeps member and team options closed until their tab dropdown opens', async () => {
-    const onUsersChange = vi.fn()
-    const onTeamsChange = vi.fn()
-
-    render(
-      <CommunicationChannelAccessSelector
-        agentName="chatllm"
-        selectedUserIds={['user-1']}
-        selectedTeamIds={[]}
-        onSelectedUserIdsChange={onUsersChange}
-        onSelectedTeamIdsChange={onTeamsChange}
-      />
-    )
-
-    await waitFor(() => expect(screen.getByLabelText('Members')).toBeEnabled())
-    expect(screen.queryByRole('option', { name: 'Admin' })).not.toBeInTheDocument()
-    expect(screen.getByLabelText('Selected members')).toHaveTextContent('Admin')
-
-    fireEvent.click(screen.getByLabelText('Members'))
-    expect(screen.getByRole('option', { name: 'Admin' })).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('tab', { name: 'Teams (0)' }))
-    expect(screen.queryByRole('option', { name: 'Operations' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByLabelText('Teams'))
-    fireEvent.click(screen.getByRole('option', { name: 'Operations' }))
-
-    expect(onTeamsChange).toHaveBeenCalledWith(['team-1'])
-    expect(onUsersChange).not.toHaveBeenCalled()
-  })
-
-  it('can render access options inline for constrained create/edit flows', async () => {
-    render(
-      <CommunicationChannelAccessSelector
-        agentName="chatllm"
-        inlineDropdowns
-        selectedUserIds={[]}
-        selectedTeamIds={[]}
-        onSelectedUserIdsChange={vi.fn()}
-        onSelectedTeamIdsChange={vi.fn()}
-      />
-    )
-
-    expect(await screen.findByRole('option', { name: 'Admin' })).toBeInTheDocument()
-  })
-  it('keeps every eligible team available beyond the first five', async () => {
-    vi.mocked(getAgentTeams).mockResolvedValue({
-      items: Array.from({ length: 12 }, (_, index) => ({
-        id: `team-${index + 1}`,
-        name: `Eligible team ${index + 1}`,
-      })),
-    })
-    const onTeamsChange = vi.fn()
-    render(
-      <CommunicationChannelAccessSelector
-        agentName="chatllm"
-        inlineDropdowns
-        selectedUserIds={[]}
-        selectedTeamIds={[]}
-        onSelectedUserIdsChange={vi.fn()}
-        onSelectedTeamIdsChange={onTeamsChange}
-      />
-    )
-    await screen.findByRole('option', { name: 'Admin' })
-    fireEvent.click(screen.getByRole('tab', { name: 'Teams (0)' }))
-    expect(screen.getByRole('status')).toHaveTextContent('12 teams have access to this agent.')
-    expect(screen.getAllByRole('option')).toHaveLength(12)
-    fireEvent.click(screen.getByRole('option', { name: 'Eligible team 12' }))
-    expect(onTeamsChange).toHaveBeenCalledWith(['team-12'])
-    fireEvent.change(screen.getByPlaceholderText('Search teams...'), {
-      target: { value: 'Eligible team 12' },
-    })
-    expect(screen.getAllByRole('option')).toHaveLength(1)
-    expect(screen.getByRole('option', { name: 'Eligible team 12' })).toBeInTheDocument()
+describe('approval line', () => {
+  const AGGRESSIVE = /^This channel runs in aggressive mode/
+  const SETTINGS = /^In this channel the agent follows its approval settings/
+  it.each([
+    ['no approval block', {}, AGGRESSIVE],
+    ['a ceiling of allow_all', { approval: { modeCeiling: 'allow_all' } }, AGGRESSIVE],
+    ['a lower ceiling', { approval: { modeCeiling: 'auto' } }, SETTINGS],
+    [
+      'mode changes off',
+      { approval: { channels: { slack: { allowModeChange: false } } } },
+      SETTINGS,
+    ],
+    ['designated approvers', { approval: { defaultPolicy: 'designated_approvers' } }, SETTINGS],
+  ])('follows the Host with %s', async (_label, spec, text) => {
+    render(<Harness stored={openChannel()} host={{ metadata: { name: 'agent-a' }, spec }} />)
+    await settled()
+    expect(screen.getByText(text)).toBeVisible()
   })
 })

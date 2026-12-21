@@ -88,7 +88,11 @@ export const ACCESS_BASE_CHANGED =
   "This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved."
 
 export function accessSubjectsNotFoundText(names: string[]): string {
-  return `The channel was not saved: ${names.join(', ')} are no longer active or were deleted. Remove them from the list and save again.`
+  const gone =
+    names.length === 1
+      ? `${names[0]} is no longer active or was deleted.`
+      : `${names.join(', ')} are no longer active or were deleted.`
+  return `The channel was not saved: ${gone} Remove them from the list and save again.`
 }
 
 export const CHANNEL_CHANGED_WHILE_SAVING =
