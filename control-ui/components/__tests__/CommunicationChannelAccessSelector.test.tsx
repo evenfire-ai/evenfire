@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import {
   type AdminUser,
   type AgentUser,
@@ -198,6 +199,25 @@ describe('stored entries without direct access', () => {
 })
 
 describe('the picker', () => {
+  it('leaves the focus on the mode and on the tab that show it', async () => {
+    const user = userEvent.setup()
+    // A focus that is taken with a timer arrives before this one ends.
+    const timersRun = () => act(() => new Promise<void>(done => setTimeout(done, 20)))
+    render(<Harness stored={openChannel()} />)
+    await settled()
+
+    await user.click(screen.getByRole('radio', { name: SELECTED }))
+    expect(await screen.findByRole('textbox', { name: 'Search members...' })).toBeVisible()
+    await timersRun()
+    expect(screen.getByRole('radio', { name: SELECTED })).toHaveFocus()
+
+    const teams = screen.getByRole('tab', { name: /^Teams/ })
+    await user.click(teams)
+    expect(screen.getByRole('textbox', { name: 'Search teams...' })).toBeVisible()
+    await timersRun()
+    expect(teams).toHaveFocus()
+  })
+
   it('marks a person or team without direct access, and not a holder', async () => {
     render(<Harness stored={listChannel(['a1'])} />)
     await settled()

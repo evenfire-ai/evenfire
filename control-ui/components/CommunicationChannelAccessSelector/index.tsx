@@ -175,6 +175,7 @@ function AccessList({ editor, disabled }: AccessListProps) {
             selectionLabel={`Selected ${noun}`}
             emptyLabel={holders.status === 'loading' ? `Loading ${noun}...` : `No ${noun} found.`}
             disabled={!editable}
+            focusSearch={false}
             inline
           />
         </div>

@@ -19,6 +19,7 @@ export function SelectionDropdown({
   className,
   disabled = false,
   emptyLabel = 'No options available.',
+  focusSearch = true,
   id,
   inline = false,
   invalid = false,
@@ -120,12 +121,12 @@ export function SelectionDropdown({
 
   useEffect(() => {
     if (menuVisible && searchable) {
-      window.setTimeout(() => searchRef.current?.focus(), 0)
+      if (focusSearch) window.setTimeout(() => searchRef.current?.focus(), 0)
     } else {
       setQuery('')
       onSearchQueryChange?.('')
     }
-  }, [menuVisible, onSearchQueryChange, searchable])
+  }, [focusSearch, menuVisible, onSearchQueryChange, searchable])
 
   function toggleOption(optionValue: string) {
     if (multiple) {
