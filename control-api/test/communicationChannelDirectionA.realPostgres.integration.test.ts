@@ -1,9 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { Pool } from 'pg'
 import request from 'supertest'
+import { initDb } from '../src/db.js'
 import { channelGrantDatabase as database } from './helpers/channelGrantDatabase.js'
 import { channelSaveCluster } from './helpers/channelSaveCluster.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
+import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
 vi.mock('../src/db.js', async importOriginal =>
   (await import('./helpers/channelGrantDatabase.js')).onTestDatabase(await importOriginal())
@@ -18,14 +22,35 @@ const CONTEXT = 'context-a'
 type List = { users: string[]; teams: string[] }
 
 describeRealPostgres('giving the agent from the list of a channel, on real PostgreSQL', () => {
+  const databaseName = `channel_grant_listed_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool
+  let testPool: Pool
   let cluster: ReturnType<typeof channelSaveCluster>
   let holder: string
   let person: string
   let team: string
   let stored: { hostRef: string; access: { mode: string } & List }
 
-  beforeAll(() => database.open(adminUrl!), 60_000)
-  afterAll(() => database.close())
+  beforeAll(async () => {
+    const url = new URL(adminUrl!)
+    url.pathname = `/${databaseName}`
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`)
+    testPool = new Pool({ connectionString: url.toString() })
+    database.use(testPool)
+    await initDb({ connect: () => testPool.connect() })
+  }, 60_000)
+
+  afterAll(async () => {
+    try {
+      if (testPool) await endPoolAndWaitForClients(testPool)
+      if (!adminPool) return
+      await waitForDatabaseConnectionsToClose(adminPool, databaseName)
+      await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}"`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
 
   beforeEach(async () => {
     await database.reset()
