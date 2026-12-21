@@ -234,11 +234,11 @@ open, without changing its agent, gives the agent to nobody.
   open at that moment.
 - A person who joins after a channel was restricted gets neither the agent nor a
   place in the list from that channel. Add them on the channel's page, or give
-  them the agent on its **Access** tab.
+  them the agent on the agent's **Access** tab.
 - No member account can be created while Kubernetes does not answer, because
   control-api reads the open channels to know which agents to give. Accepting an
-  invitation, a first sign-in or creating the member then fails, and no member
-  account is created. Try again when the cluster answers.
+  invitation or a first sign-in then fails, and no member account is created. Try
+  again when the cluster answers.
 
 **Members without the agent of an open channel.** The channel's page shows how
 many there are. To give the agent to all of them, restrict the channel and save,

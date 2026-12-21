@@ -1657,8 +1657,8 @@ and Telegram channels changes who gets an agent:
 - **People who join after a channel was restricted** get neither the agent nor a
   place in the list from that channel. An operator adds them.
 - **No user can be created while Kubernetes does not answer.** Accepting an
-  invitation, a first sign-in or creating a member then fails. Try again when
-  the cluster answers.
+  invitation, a first sign-in or an API call that creates a user then fails. Try
+  again when the cluster answers.
 
 [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)
 describes the setting. People link their Slack, Teams or Telegram account as
@@ -1685,8 +1685,9 @@ channel that is already open does not repair it.
 
 Rolling back only one of the two has more effects:
 
-- **Only control-api.** The new Control UI cannot open a channel to everyone,
-  because it cannot load how many members would get the agent. It saves a
+- **Only control-api.** The new Control UI cannot create a channel for everyone
+  or open one to everyone, because it cannot load how many members would get the
+  agent. It saves a
   channel's list but reports that the server did not process the access change,
   and people added there may not have the agent. Giving access on the agent's
   **Access** tab fails.
