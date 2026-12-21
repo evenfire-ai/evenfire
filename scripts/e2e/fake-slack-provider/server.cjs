@@ -9,13 +9,18 @@
 // calls here). `users.info` lets control-api link a sender by email
 // (`user.profile.email` from `workspace.users`, and `user.team_id`).
 // `chat.postMessage` and `chat.update` accept channel-reader's status messages
-// and replies. Any other method is an unknown_method answer.
+// and replies, and `chat.postEphemeral` its notices to a sender it refuses. Any
+// other method is an unknown_method answer.
 //
 // `node server.cjs replay <runEpochSeconds>` is run inside the pod with
 // `kubectl exec`. It POSTs every envelope of envelopes.json, in order, to the
 // approval reader's Slack target route of the app that received it, signed
 // with that app's signing secret, and prints one JSON document with the
 // reader's answer to each delivery.
+//
+// `node server.cjs admission <runEpochSeconds> <number>` is run the same way. It
+// sends one message of the fixture's second person (`admission`) and prints the
+// reader's answer; it exits 1 when the reader did not hand the message off.
 //
 // Inputs:
 //   FIXTURE_PATH  envelopes.json (ConfigMap)
@@ -325,18 +330,56 @@ async function replay(fixture, appsConfig, runEpoch, post = postSigned) {
   }
 }
 
-// The `channel` and `ts` arguments of a Web API call, from a form or a JSON body.
+// The payload of the second person's message <number> (1 to 9): the fixture's
+// payload with a time and ids of its own, so no message repeats another.
+function admissionPayload(fixture, number) {
+  if (!Number.isInteger(number) || number < 1 || number > 9) {
+    throw new Error(`message number must be 1 to 9, got ${number}`)
+  }
+  const payload = structuredClone(fixture.admission.payload)
+  const next = value => value.replace(/\d$/, String(number))
+  payload.event_id = next(payload.event_id)
+  payload.event_time += number
+  for (const key of ['ts', 'event_ts']) {
+    const [seconds, fraction] = payload.event[key].split('.')
+    payload.event[key] = `${Number(seconds) + number}.${fraction}`
+  }
+  payload.event.client_msg_id = next(payload.event.client_msg_id)
+  return payload
+}
+
+async function sendAdmissionMessage(fixture, appsConfig, runEpoch, number, post = postSigned) {
+  const { app } = fixture.admission
+  const payload = shiftEnvelope(admissionPayload(fixture, number), fixture.fixtureEpochSeconds, runEpoch)
+  const answer = await post(
+    webhookUrl(appsConfig, app),
+    appsConfig.apps[app].signingSecret,
+    Buffer.from(JSON.stringify(payload))
+  )
+  return {
+    number,
+    app,
+    providerEventId: slackProviderEventId(payload),
+    status: answer.status,
+    body: answer.body,
+    verdict: readerVerdict(answer.status, answer.body),
+  }
+}
+
+// The `channel`, `ts` and `user` arguments of a Web API call, from a form or a
+// JSON body.
 function messageTarget(headers, rawBody) {
   const type = String(headers['content-type'] || '').toLowerCase()
   const text = rawBody.toString('utf8')
   const fields = type.startsWith('application/json')
     ? JSON.parse(text)
     : Object.fromEntries(new URLSearchParams(text))
-  return { channel: fields.channel, ts: fields.ts }
+  return { channel: fields.channel, ts: fields.ts, user: fields.user }
 }
 
-// chat.postMessage and chat.update, as Slack answers an app it knows; any other
-// caller gets invalid_auth. channel-reader needs both to work: when its status
+// chat.postMessage, chat.update and chat.postEphemeral, as Slack answers an app it
+// knows; any other caller gets invalid_auth. Slack answers chat.postEphemeral
+// with `message_ts` and no channel; its log line also names the user who sees it. channel-reader needs both to work: when its status
 // message fails, it sends the message to the Host a second time and waits for
 // the model's answer (channel-reader/src/main.ts, the progress_flow_failed
 // branch). The messages of one channel and user are handled in order, so that
@@ -344,11 +387,12 @@ function messageTarget(headers, rawBody) {
 function chatAnswer(fixture, appsConfig, method, headers, rawBody, nextTs) {
   const { app, body } = authTestAnswer(fixture, appsConfig, tokenFromRequest(headers, rawBody))
   if (!app) return { app, body }
-  const { channel = fixture.workspace.channelId, ts } = messageTarget(headers, rawBody)
+  const { channel = fixture.workspace.channelId, ts, user } = messageTarget(headers, rawBody)
+  if (method === 'chat.postEphemeral') return { app, user, body: { ok: true, message_ts: nextTs() } }
   return { app, body: { ok: true, channel, ts: method === 'chat.update' ? ts : nextTs() } }
 }
 
-const CHAT_METHODS = new Set(['chat.postMessage', 'chat.update'])
+const CHAT_METHODS = new Set(['chat.postMessage', 'chat.update', 'chat.postEphemeral'])
 
 function serve(fixture, appsConfig, port) {
   let messages = 0
@@ -393,7 +437,7 @@ function serve(fixture, appsConfig, port) {
         } catch (err) {
           console.log(JSON.stringify({ event, error: err.name }))
         }
-        console.log(JSON.stringify({ event, app: answer.app, ok: answer.body.ok }))
+        console.log(JSON.stringify({ event, app: answer.app, ok: answer.body.ok, user: answer.user }))
         body = answer.body
       } else {
         // Slack answers an unknown method with HTTP 200 and ok:false. The SDK in
@@ -414,7 +458,7 @@ function serve(fixture, appsConfig, port) {
 }
 
 async function main(argv) {
-  const [command = 'serve', runEpochArg] = argv
+  const [command = 'serve', runEpochArg, numberArg] = argv
   const fixture = readJson(requireEnv('FIXTURE_PATH'))
   const appsConfig = validateAppsConfig(readJson(requireEnv('APPS_PATH')))
   if (command === 'serve') {
@@ -431,7 +475,16 @@ async function main(argv) {
     process.stdout.write(`${JSON.stringify(result)}\n`)
     return
   }
-  throw new Error(`unknown command ${command}; expected serve or replay`)
+  if (command === 'admission') {
+    if (!/^\d+$/.test(String(runEpochArg || '')) || !/^\d+$/.test(String(numberArg || ''))) {
+      throw new Error('usage: server.cjs admission <runEpochSeconds> <number>')
+    }
+    const record = await sendAdmissionMessage(fixture, appsConfig, Number(runEpochArg), Number(numberArg))
+    process.stdout.write(`${JSON.stringify(record)}\n`)
+    if (record.verdict !== 'handoff') process.exitCode = 1
+    return
+  }
+  throw new Error(`unknown command ${command}; expected serve, replay or admission`)
 }
 
 if (require.main === module) {
@@ -445,6 +498,7 @@ module.exports = {
   authTestAnswer,
   readerVerdict,
   replay,
+  sendAdmissionMessage,
   serve,
   shiftEnvelope,
   signSlackRequest,
