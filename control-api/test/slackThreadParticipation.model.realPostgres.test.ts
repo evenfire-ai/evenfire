@@ -1108,7 +1108,7 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
     await copies(null, 'top')
     await fc.assert(
       fc.asyncProperty(fc.scheduler(), fc.constantFrom<'top' | 'reply'>('top', 'reply'), copies),
-      { numRuns: 20 }
+      fcParameters(20)
     )
     expect(runs).toBe(22)
   }, 120_000)
@@ -1449,7 +1449,7 @@ describeRealPostgres('Slack thread participation under concurrency (S9, S10)', (
           fc.array(commandArb, { minLength: 1, maxLength: 5 }),
           (s, commands) => run(s, commands)
         ),
-        { numRuns: 15 }
+        fcParameters(15)
       )
     } finally {
       fetchSpy.mockRestore()
