@@ -858,7 +858,7 @@ describe('profile-admin agent compatibility access', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Grant agent' }))
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      'The agents were not changed: the channel support-chat could not be updated. Save again.'
+      'The agents were not changed: the channel support-chat could not be updated. Try again.'
     )
     expect(api.updateAdminUserAgents).toHaveBeenCalledTimes(1)
     expect(api.updateAdminUserContexts).not.toHaveBeenCalled()
@@ -925,7 +925,7 @@ describe('profile-admin agent compatibility access', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add agent' }))
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      'The agents were not changed: the channel support-chat could not be updated. Save again.'
+      'The agents were not changed: the channel support-chat could not be updated. Try again.'
     )
     expect(api.updateAdminTeamAgents).toHaveBeenCalledTimes(1)
     expect(api.updateAdminTeamContexts).not.toHaveBeenCalled()
@@ -949,7 +949,7 @@ describe('profile-admin agent compatibility access', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Grant agent' }))
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      "The agents were not changed: the agent's channels could not be read. Save again."
+      "The agents were not changed: the agent's channels could not be read. Try again."
     )
   })
 
