@@ -1743,6 +1743,185 @@ describe('SqliteConversationStore — reapAwaitingApprovalSessions (S1, reap-all
   })
 })
 
+describe('turn counter after a cold load', () => {
+  type Handle = Awaited<ReturnType<typeof freshStore>>
+  const suspend = (
+    manager: ConversationManager,
+    conv: Awaited<ReturnType<ConversationManager['getOrCreate']>>
+  ) =>
+    manager.suspendForApproval(conv, {
+      request_id: 'req-open',
+      task_budget: { elapsedActiveMs: 10, iterationsUsed: 1, durationMs: 1000, maxIterations: 10 },
+      tool_name: 'shell_exec',
+      tool_call_id: 'tc-open',
+      parameters: {},
+      description: 'open turn',
+      context_snapshot: [],
+    })
+  const dropFromRam = (handle: Handle) => {
+    handle.store['cache'].delete(SESSION_KEY)
+    handle.store['ordinals'].clear()
+    handle.store['sessionKeyById'].clear()
+  }
+  const readRows = async (handle: Handle) => {
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    const rows = handle.worker.db
+      .prepare('SELECT role, content, turn_number FROM messages ORDER BY ordinal')
+      .all() as Array<{ role: string; content: string; turn_number: number }>
+    return rows.map(row => [row.role, row.content, row.turn_number])
+  }
+  const awaitingSecondTurn = async (handle: Handle, opts?: { channelType: 'rpc' }) => {
+    const manager = new ConversationManager(handle.store)
+    const conv = await manager.getOrCreate(SESSION_KEY, opts)
+    await manager.startTurn(conv, 'first', 'task-1')
+    await manager.completeTurn(conv, 'first reply')
+    await manager.startTurn(conv, 'second', 'task-2')
+    await suspend(manager, conv)
+    return manager
+  }
+
+  it('a cold-loaded session awaiting approval keeps the open turn number for its reply and the next turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.approve(conv, false)
+      await manager.completeTurn(conv, 'resumed reply')
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(await readRows(handle)).toEqual([
+        ['user', 'first', 1],
+        ['assistant', 'first reply', 1],
+        ['user', 'second', 2],
+        ['assistant', 'resumed reply', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('the boot load of a pending approval resumes at the open turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const listings = await handle.store.loadAllPendingApprovals()
+      expect(listings).toHaveLength(1)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.approve(conv, false)
+      await manager.completeTurn(conv, 'resumed reply')
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(await readRows(handle)).toEqual([
+        ['user', 'first', 1],
+        ['assistant', 'first reply', 1],
+        ['user', 'second', 2],
+        ['assistant', 'resumed reply', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cold-loaded processing session completes its open turn at its own number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(first, 'only', 'task-1')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.Processing)
+      await manager.completeTurn(conv, 'reply')
+
+      expect(await readRows(handle)).toEqual([
+        ['user', 'only', 1],
+        ['assistant', 'reply', 1],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cold-loaded open turn that is cancelled keeps the next turn at the following number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      manager.cancelTurn(conv)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.slice(-2)).toEqual([
+        ['assistant', '[Task cancelled by user before completion]', 2],
+        ['user', 'third', 3],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // Guard: passes before and after the fix (the failed-turn write adds no row).
+  it('a cold-loaded open turn that then fails leaves the next turn at the following number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.approve(conv, false)
+      await manager.failTurn(conv)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+      expect(rows).toContainEqual(['user', 'second', 2])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // Guard for the idle branch: passes before and after the fix.
+  it('a cold-loaded idle session resumes after its highest turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(first, 'first', 'task-1')
+      await manager.completeTurn(first, 'first reply')
+      await manager.startTurn(first, 'second', 'task-2')
+      await manager.completeTurn(first, 'second reply')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.Idle)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['assistant', 'second reply', 2])
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+})
+
 async function freshStore(opts?: { cacheSize?: number }): Promise<StoreHandle> {
   return makeSqliteStore({ cacheSize: opts?.cacheSize ?? 8 })
 }
