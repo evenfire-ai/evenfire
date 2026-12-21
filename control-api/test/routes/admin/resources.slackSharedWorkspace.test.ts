@@ -225,7 +225,8 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(res.body.error).toBe(
       `This channel's bot token belongs to the same Slack app as the External channel "peer". ` +
         'Each External channel needs its own Slack app. Enter the bot token of another Slack app ' +
-        "in this channel's credentials and save again."
+        "in this channel's credentials and save again. If a channel named here does not use Slack, " +
+        'clear its Slack bot token first.'
     )
     // Liveness witness: both tokens were asked, and the peer list was read
     // from the namespace of the channel being saved.

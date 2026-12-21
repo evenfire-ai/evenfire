@@ -139,7 +139,8 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(res.body.error).toBe(
       `This channel's bot token belongs to the same Slack app as the External channel "a". ` +
         'Each External channel needs its own Slack app. Enter the bot token of another Slack app ' +
-        "in this channel's credentials and save again."
+        "in this channel's credentials and save again. If a channel named here does not use Slack, " +
+        'clear its Slack bot token first.'
     )
     // Witness: the request token and the peer's token were asked.
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([aToken, newToken].sort())
@@ -259,7 +260,8 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
       error:
         `This channel's bot token belongs to the same Slack app as the External channel "a". ` +
         'Each External channel needs its own Slack app. Enter the bot token of another Slack app ' +
-        "in this channel's credentials and save again.",
+        "in this channel's credentials and save again. If a channel named here does not use Slack, " +
+        'clear its Slack bot token first.',
       conflictingChannels: ['channels/a'],
     })
     // Liveness witness: the saved token and the peer's token were asked.
@@ -465,7 +467,8 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
       error:
         `This channel's bot token belongs to the same Slack app as the External channel "x". ` +
         'Each External channel needs its own Slack app. Enter the bot token of another Slack app ' +
-        "in this channel's credentials and save again.",
+        "in this channel's credentials and save again. If a channel named here does not use Slack, " +
+        'clear its Slack bot token first.',
       conflictingChannels: ['channels/x'],
     }
     const cases = [

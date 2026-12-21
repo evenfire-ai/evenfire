@@ -60,7 +60,8 @@ function answer(status: number, statusText: string, body: Record<string, unknown
 const SLACK_APP_SHARED_TEXT =
   'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
   'Each External channel needs its own Slack app. Enter the bot token of another Slack app in this ' +
-  "channel's credentials and save again."
+  "channel's credentials and save again. If a channel named here does not use Slack, clear its " +
+  'Slack bot token first.'
 const slackAppShared = () =>
   answer(409, 'Conflict', {
     code: 'slack_app_shared',
