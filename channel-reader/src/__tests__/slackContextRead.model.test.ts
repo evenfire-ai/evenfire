@@ -37,6 +37,7 @@ import type { SlackHandoffResponse, SlackMessageHandoff } from '../handoffServer
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { RPCClient } from '../rpcClient'
 import {
+  SLACK_CONTEXT_HISTORY_MAX_PAGES,
   type SlackChannelContextMessageV1,
   type SlackChannelContextV1,
   type SlackContextRawMessage,
@@ -369,7 +370,10 @@ class Real {
   constructor(
     readonly s: fc.Scheduler,
     readonly model: Model,
-    readonly pageSize: number
+    /** Messages per `conversations.replies` page. */
+    readonly pageSize: number,
+    /** Messages per `conversations.history` page. */
+    readonly historyPageSize: number
   ) {
     this.world.set(CHANNELS.X, {
       top: [{ ts: tsOf(1), user: SENDERS.A, text: 'root x' }],
@@ -534,16 +538,17 @@ class Real {
   pagesFor(read: ReadRecord, method: 'history' | 'replies'): unknown[][] {
     const channel = this.world.get(read.input.channelId)
     if (!channel) throw new Error(`S25 world has no channel ${read.input.channelId}`)
-    const chunks = <T>(list: T[]): T[][] => {
+    const chunks = <T>(list: T[], size: number): T[][] => {
       const out: T[][] = []
-      for (let i = 0; i < list.length; i += this.pageSize)
-        out.push(list.slice(i, i + this.pageSize))
+      for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size))
       return out.length > 0 ? out : [[]]
     }
     const copy = (message: WorldMessage) => ({ ...message })
-    if (method === 'history') return chunks([...channel.top].reverse().map(copy))
+    if (method === 'history') {
+      return chunks([...channel.top].reverse().map(copy), this.historyPageSize)
+    }
     const root = channel.top.find(message => message.ts === channel.rootTs)!
-    return chunks(channel.replies.map(copy)).map((chunk, index) =>
+    return chunks(channel.replies.map(copy), this.pageSize).map((chunk, index) =>
       index === 0 || this.model.rootRepeat ? [copy(root), ...chunk] : chunk
     )
   }
@@ -736,11 +741,28 @@ interface LookupFacts {
   uncached: number
 }
 
+/** What one reference evaluation saw, for the coverage counts. */
+interface ReadFacts {
+  lookup: LookupFacts | null
+  /** The channel had more history pages than a read requests (R3-L1). */
+  historyCapped: boolean
+}
+
+/** R3-L1: a channel read whose channel has more pages than one read requests. */
+function pastHistoryCap(read: ReadRecord): boolean {
+  const session = read.requests[0]?.session
+  return (
+    read.input.kind === 'channel' &&
+    session !== undefined &&
+    session.pages.length > SLACK_CONTEXT_HISTORY_MAX_PAGES
+  )
+}
+
 function reference(
   real: Real,
   read: ReadRecord,
   violations: string[],
-  facts: { lookup: LookupFacts | null } = { lookup: null }
+  facts: ReadFacts = { lookup: null, historyCapped: false }
 ): Expected {
   const tag = `read ${read.id} (${read.input.channelId} ${read.input.messageTs})`
   for (const [index, request] of read.requests.entries()) {
@@ -784,10 +806,18 @@ function reference(
   // C-a/C-b: one call per page Slack returns, to the page without a cursor
   // (no world here reaches N + 1 = 1001 messages).
   const session = read.requests[0]!.session
-  if (read.requests.length !== session.pages.length) {
+  // R3-L1: a channel read stops at the page cap and fails as a whole.
+  const capped = pastHistoryCap(read)
+  const pages = capped ? SLACK_CONTEXT_HISTORY_MAX_PAGES : session.pages.length
+  if (read.requests.length !== pages) {
     violations.push(
       `C-a/C-b ${tag}: ${read.requests.length} calls for ${session.pages.length} pages`
     )
+  }
+  if (capped) {
+    if (read.classifications.length !== 0) violations.push(`C-c ${tag}: classified a capped read`)
+    facts.historyCapped = true
+    return { kind: 'reply', reason: 'slack_unavailable' }
   }
 
   const served = read.requests.flatMap(request => request.served as SlackContextRawMessage[])
@@ -1009,8 +1039,9 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       violations.push(`${tag}: read ${read.input.kind} of ${read.input.channelId}`)
     }
     if (read.endedAt === undefined) violations.push(`${tag}: read still running at rest`)
-    const facts: { lookup: LookupFacts | null } = { lookup: null }
+    const facts: ReadFacts = { lookup: null, historyCapped: false }
     const expected = reference(real, read, violations, facts)
+    if (facts.historyCapped) coverage.historyCapped += 1
     if (expected.kind === 'forward') {
       // L1 forward half; S-a through the exact body.
       if (ownReplies.length !== 0) violations.push(`L1 ${tag}: M-11 reply on a good read`)
@@ -1142,9 +1173,10 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
     }
   }
   // R48/R73: a read whose Slack pages all arrived holds every message of its
-  // conversation that was posted before it started, except its own.
+  // conversation that was posted before it started, except its own. A read that
+  // stopped at the history page cap forwards nothing, so it holds nothing here.
   for (const read of real.reads) {
-    if (!read.handoff || read.requests.length === 0) continue
+    if (!read.handoff || read.requests.length === 0 || pastHistoryCap(read)) continue
     if (read.requests.some(r => r.rejected || r.retiredAtResolve || r.malformed || !r.resolved))
       continue
     const served = new Set(
@@ -1531,6 +1563,8 @@ interface Coverage {
   capReached: number
   /** Of those, reads where cached answers covered part of the senders. */
   capReachedWithCache: number
+  /** Channel reads that stopped at SLACK_CONTEXT_HISTORY_MAX_PAGES (R3-L1). */
+  historyCapped: number
   /** The poster kinds forwarded reads saw in their windows. */
   posterKinds: Set<string>
 }
@@ -1625,6 +1659,7 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
       externalBotKept: 0,
       capReached: 0,
       capReachedWithCache: 0,
+      historyCapped: 0,
       posterKinds: new Set(),
     }
     const originalReadHistory = SlackAdapter.prototype.readHistory
@@ -1657,9 +1692,12 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
       fc.asyncProperty(
         fc.scheduler(),
         fc.integer({ min: 1, max: 3 }),
+        // The fixed crowd read of Y passes SLACK_CONTEXT_HISTORY_MAX_PAGES with
+        // pages of 2 messages and fits in it with pages of 4 or 8.
+        fc.constantFrom(2, 4, 8),
         fc.boolean(),
         fc.commands(commandArbs, { maxCommands: 24, size: 'large' }),
-        async (s, pageSize, rootRepeat, commands) => {
+        async (s, pageSize, historyPageSize, rootRepeat, commands) => {
           const model: Model = {
             handoffs: [],
             retries: 0,
@@ -1671,7 +1709,7 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
             crowds: 0,
           }
           slack.nextInstanceId = 0
-          const real = new Real(s, model, pageSize)
+          const real = new Real(s, model, pageSize, historyPageSize)
           current = real
           slack.handler = (instanceId, method, args) =>
             method === 'usersInfo'
@@ -1736,6 +1774,7 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
     expect(coverage.externalBotKept).toBeGreaterThan(0)
     expect(coverage.capReached).toBeGreaterThan(0)
     expect(coverage.capReachedWithCache).toBeGreaterThan(0)
+    expect(coverage.historyCapped).toBeGreaterThan(0)
     expect([...coverage.posterKinds].sort()).toEqual(
       [...Object.keys(POSTERS), 'allowlistedWithoutBotId'].sort()
     )

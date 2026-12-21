@@ -38,11 +38,20 @@ export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
 export const SLACK_CONTEXT_MAX_SENDER_IDS = MAX_SLACK_CONTEXT_MAX_MESSAGES + 1
 
 /**
- * Largest page of a channel read (`conversations.history`). Each page asks for
- * at most the messages the read still needs (N + 1 minus those held), so
- * N = 10 asks for 11 in one call and N = 1000 takes two calls, of 999 and 2.
+ * Largest page of a channel read (`conversations.history`). A read asks for the
+ * N + 1 messages it needs, and lowers that to the ones still missing only after
+ * a full page: N = 10 asks for 11 in one call and N = 1000 takes two calls, of
+ * 999 and 2, when Slack fills the pages.
  */
 export const SLACK_CONTEXT_HISTORY_PAGE_LIMIT = 999
+
+/**
+ * Most `conversations.history` pages one channel read requests. Slack may
+ * return fewer messages than asked, or none, with a cursor. A read that still
+ * needs messages and has a cursor after the last of them fails as
+ * `slack_unavailable`.
+ */
+export const SLACK_CONTEXT_HISTORY_MAX_PAGES = 20
 
 /** Page size of a thread read (`conversations.replies`). */
 export const SLACK_CONTEXT_REPLIES_PAGE_LIMIT = 1000
@@ -578,7 +587,11 @@ export interface SlackContextReadSources {
     threadTs: string,
     onPage: (messages: readonly SlackContextRawMessage[]) => void
   ) => Promise<void>
-  /** Pages `conversations.history` until it holds `maxMessages + 1` messages or no cursor is left. */
+  /**
+   * Pages `conversations.history` until it holds at least `maxMessages + 1`
+   * messages or no cursor is left, at most `SLACK_CONTEXT_HISTORY_MAX_PAGES`
+   * pages.
+   */
   readHistory?: (channelId: string, maxMessages: number) => Promise<SlackContextRawMessage[]>
   /** The sender classification call through mcp-host. */
   contextSenders?: (request: SlackContextSendersRequest) => Promise<SlackContextSendersResult>

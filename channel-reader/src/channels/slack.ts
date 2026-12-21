@@ -5,6 +5,7 @@ import { WebClient } from '@slack/web-api'
 import { config } from '../config'
 import { logCaughtError } from '../safeLog'
 import {
+  SLACK_CONTEXT_HISTORY_MAX_PAGES,
   SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
   SLACK_CONTEXT_REPLIES_PAGE_LIMIT,
   SLACK_CONTEXT_THREAD_MAX_PAGES,
@@ -535,24 +536,39 @@ export class SlackAdapter implements ChannelAdapter {
 
   /**
    * Read `conversations.history` of `channelId`, newest first, following
-   * `response_metadata.next_cursor`, until it holds `maxMessages + 1` messages
-   * or Slack returns no cursor. Each page asks for the messages still needed,
-   * at most SLACK_CONTEXT_HISTORY_PAGE_LIMIT. Paging never stops on a short
-   * page, on text length or on who sent a message. A failed page fails the
-   * whole read.
+   * `response_metadata.next_cursor`, until it holds at least `maxMessages + 1`
+   * messages or Slack returns no cursor. A page asks for at most
+   * SLACK_CONTEXT_HISTORY_PAGE_LIMIT messages, and the size drops to the
+   * messages still needed only after a full page: Slack may return fewer than
+   * asked, and a smaller request after a short page would bring even fewer and
+   * multiply the calls. So the result can hold more than `maxMessages + 1`; the
+   * caller keeps the newest. Paging never stops on a short page, on text length
+   * or on who sent a message. A read that still needs messages after
+   * SLACK_CONTEXT_HISTORY_MAX_PAGES pages fails as `slack_unavailable` before
+   * the next page is requested. A failed page fails the whole read.
    */
   async readHistory(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]> {
     const held: SlackContextRawMessage[] = []
+    let limit = Math.min(SLACK_CONTEXT_HISTORY_PAGE_LIMIT, maxMessages + 1)
     let cursor: string | undefined
+    let pages = 0
     do {
+      if (pages === SLACK_CONTEXT_HISTORY_MAX_PAGES) {
+        throw new SlackContextReadError('slack_unavailable', 'history_page_cap')
+      }
       const client = this.currentReadClient()
       const response = await client.conversations.history({
         channel: channelId,
-        limit: Math.min(SLACK_CONTEXT_HISTORY_PAGE_LIMIT, maxMessages + 1 - held.length),
+        limit,
         ...(cursor ? { cursor } : {}),
       })
       this.assertReadClientCurrent(client)
-      held.push(...slackContextPageMessages(response))
+      pages += 1
+      const page = slackContextPageMessages(response)
+      held.push(...page)
+      if (page.length === limit) {
+        limit = Math.min(SLACK_CONTEXT_HISTORY_PAGE_LIMIT, maxMessages + 1 - held.length)
+      }
       cursor = response.response_metadata?.next_cursor || undefined
     } while (cursor && held.length < maxMessages + 1)
     return held

@@ -665,7 +665,9 @@ model along with the message, as context only.
   `channel-reader` (default and maximum 1000; a value that is not a whole
   number from 1 to 1000 stops the service at startup). The mention itself is not counted. A thread read stops
   after 10 pages of replies (up to 1000 each; Slack can return fewer); a thread
-  that has more is not read (see `thread_too_long` below). Of the messages kept,
+  that has more is not read (see `thread_too_long` below). A channel read stops
+  after 20 pages; one that still needs messages then fails as
+  `slack_unavailable`. Of the messages kept,
   the newest are passed up to 256,000 characters in all; the older ones are
   replaced by a line that counts them. The read uses the `*:history` scopes the
   manifest already requests. To tell full members of the workspace from guests,
@@ -793,7 +795,7 @@ model along with the message, as context only.
   | `missing_scope` | The bot token lacks a `*:history` scope or `users:read`. Reinstall the app with the manifest scopes. |
   | `not_in_channel` | The app is not a member of the channel. Invite it. |
   | `channel_not_found` | Slack does not find the channel for this token. |
-  | `slack_unavailable` | Slack returned another error, a page read timed out, Slack returned a page or a `users.info` answer that cannot be read, or `channel-reader` lost its Slack connection during the read. |
+  | `slack_unavailable` | Slack returned another error, a page read timed out, Slack returned a page or a `users.info` answer that cannot be read, Slack still had messages to return after the 20 pages a channel read requests, or `channel-reader` lost its Slack connection during the read. |
   | `sender_check_unavailable` | Evenfire could not tell who the senders are (control-api unavailable, the workflow approval gateway not yet restarted with the sender check route, or the channel's bot token belongs to another workspace). |
   | `host_upgrading` | `mcp-host` does not have the sender check yet. Finish the upgrade (see [Upgrade order](#upgrade-order)). |
   | `thread_too_long` | The thread is longer than the read covers. The app replies "This thread is too long for me to read. Mention me in a new thread or in the channel." instead of the line above. |

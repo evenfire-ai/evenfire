@@ -558,8 +558,10 @@ export interface ChannelAdapter {
   ): Promise<void>
 
   /**
-   * Slack only: page `conversations.history` until `maxMessages + 1` messages
-   * are held or no cursor is left, for a context read. Rejects when a page fails.
+   * Slack only: page `conversations.history` until at least `maxMessages + 1`
+   * messages are held or no cursor is left, at most
+   * `SLACK_CONTEXT_HISTORY_MAX_PAGES` pages, for a context read. Rejects when a
+   * page fails or the read still needs messages after the last page.
    */
   readHistory?(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]>
 
