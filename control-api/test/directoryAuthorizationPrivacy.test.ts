@@ -19,6 +19,7 @@ import {
   updateManagedMemberRoleForUser,
   updateUserPassword,
 } from '../src/services/directory/membership.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
@@ -626,7 +627,11 @@ describe('directory privacy and atomic authorization', () => {
       throw new Error(`unexpected query: ${sql.slice(0, 40)}`)
     })
 
-    const result = await acceptInvitationForEmail(invitation.email, invitation.token)
+    const result = await acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
+      invitation.email,
+      invitation.token
+    )
 
     expect(result).toMatchObject({ data: { accepted: true, userId: TARGET } })
     // Lock order: the user row before the invitation row and the membership
@@ -730,10 +735,18 @@ describe('directory privacy and atomic authorization', () => {
       throw new Error(`unexpected query: ${sql.slice(0, 40)}`)
     })
 
-    const first = await acceptInvitationForEmail(invitation.email, invitation.token)
+    const first = await acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
+      invitation.email,
+      invitation.token
+    )
     expect(first).toMatchObject({ data: { accepted: true, userId: TARGET } })
     mocks.query.mockClear()
-    const replay = await acceptInvitationForEmail(invitation.email, invitation.token)
+    const replay = await acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
+      invitation.email,
+      invitation.token
+    )
     expect(replay).toMatchObject({
       data: { accepted: true, userId: TARGET, replay: true },
     })
@@ -750,7 +763,13 @@ describe('directory privacy and atomic authorization', () => {
     status = 'pending'
     const passwordReset = { ...invitation, purpose: 'password_reset' }
     mocks.query.mockImplementationOnce(async () => ({ rows: [passwordReset], rowCount: 1 }))
-    await expect(acceptInvitationForEmail(invitation.email, invitation.token)).resolves.toEqual({
+    await expect(
+      acceptInvitationForEmail(
+        fakeChannelGateway({ channels: [] }),
+        invitation.email,
+        invitation.token
+      )
+    ).resolves.toEqual({
       error: 'not_pending',
     })
   })
@@ -777,7 +796,9 @@ describe('directory privacy and atomic authorization', () => {
     })
     mocks.query.mockImplementation(dispatcher.query)
 
-    await expect(acceptInvitationById(invitation.email, invitation.id)).resolves.toMatchObject({
+    await expect(
+      acceptInvitationById(fakeChannelGateway({ channels: [] }), invitation.email, invitation.id)
+    ).resolves.toMatchObject({
       data: { accepted: true, userId: TARGET, status: 'accepted' },
     })
     expectUsersBeforeInvitations(mocks.query.mock.calls, { membershipWrite: true })
@@ -788,10 +809,23 @@ describe('directory privacy and atomic authorization', () => {
   })
 
   it.each([
-    ['token', () => acceptInvitationForEmail('target@example.com', 'synthetic-retired-token')],
+    [
+      'token',
+      () =>
+        acceptInvitationForEmail(
+          fakeChannelGateway({ channels: [] }),
+          'target@example.com',
+          'synthetic-retired-token'
+        ),
+    ],
     [
       'id',
-      () => acceptInvitationById('target@example.com', '00000000-0000-4000-8000-000000000202'),
+      () =>
+        acceptInvitationById(
+          fakeChannelGateway({ channels: [] }),
+          'target@example.com',
+          '00000000-0000-4000-8000-000000000202'
+        ),
     ],
   ] as const)(
     'refuses acceptance by %s when the locked user row is retired',
@@ -862,7 +896,11 @@ describe('directory privacy and atomic authorization', () => {
     })
     mocks.query.mockImplementation(dispatcher.query)
 
-    const result = await acceptInvitationForEmail(invitation.email, invitation.token)
+    const result = await acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
+      invitation.email,
+      invitation.token
+    )
 
     expect(result).toMatchObject({
       data: { accepted: true, authGeneration: 2, lifecycleState: 'active', passwordPending: false },
@@ -983,7 +1021,11 @@ describe('directory privacy and atomic authorization', () => {
 
     const revoke = revokeManagedInvitationForUser(MANAGER, invitation.id)
     await managerCheckIsRunning
-    const accept = acceptInvitationForEmail(invitation.email, invitation.token)
+    const accept = acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
+      invitation.email,
+      invitation.token
+    )
     await Promise.resolve()
     releaseManagerCheck()
 
@@ -1018,6 +1060,7 @@ describe('directory privacy and atomic authorization', () => {
     for (const operation of [
       () =>
         setInvitationPasswordForUser(
+          fakeChannelGateway({ channels: [] }),
           TARGET,
           invitation.email,
           invitation.id,
@@ -1168,11 +1211,17 @@ describe('directory privacy and atomic authorization', () => {
     })
 
     await expect(
-      acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+      acceptInvitationForEmail(
+        fakeChannelGateway({ channels: [] }),
+        invitation.email,
+        invitation.token,
+        invitation.id
+      )
     ).resolves.toMatchObject({ data: { accepted: true, userId: TARGET, status: 'accepted' } })
     expectUsersBeforeInvitations(mocks.query.mock.calls, { membershipWrite: true })
     await expect(
       setInvitationPasswordForUser(
+        fakeChannelGateway({ channels: [] }),
         TARGET,
         invitation.email,
         invitation.id,

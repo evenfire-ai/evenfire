@@ -1212,7 +1212,9 @@ function channelUncheckedWarning(channel: FixedModeChannel): ApprovalChannelsUnc
 /**
  * How long the CommunicationChannel list may run before a capping write
  * continues with `approval_channels_unchecked`. The list runs before the model
- * lock, so this bound does not hold that lock or a carrier connection.
+ * lock, so this bound does not hold that lock or a carrier connection. The
+ * creation of a user reads the open channels under the same bound, there with
+ * its transaction open.
  */
 export const HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS = 10_000
 

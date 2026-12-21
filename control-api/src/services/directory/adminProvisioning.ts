@@ -7,6 +7,10 @@ import {
   appendControlApiPermissionEventsInTransaction,
 } from '../tracing/controlApiPermissionEvents.js'
 import type { InvitationTeamAssignment } from './membership.js'
+import {
+  type NewUserChannelGrantsGateway,
+  grantWorkspaceChannelAgentsToNewUser,
+} from './newUserChannelGrants.js'
 import { type TeamRole, normalizeTeamRoleInput } from './types.js'
 
 const logger = rootLogger.child({ module: 'admin-provisioning' })
@@ -204,6 +208,7 @@ export async function findMemberByEmail(
 }
 
 export async function provisionMemberFromAdmin(input: {
+  gateway: NewUserChannelGrantsGateway
   adminId: string
   operatorSub: string
   teamAssignments: readonly InvitationTeamAssignment[]
@@ -278,6 +283,14 @@ export async function provisionMemberFromAdmin(input: {
               updated_at = NOW()`,
       [user.id, user.name || admin.username]
     )
+    if (created) {
+      await grantWorkspaceChannelAgentsToNewUser({
+        db,
+        gateway: input.gateway,
+        userId: user.id,
+        operatorSub: input.operatorSub,
+      })
+    }
 
     if (input.seedPassword) {
       const lifecycleVersion = await setProvisionedUserPassword(

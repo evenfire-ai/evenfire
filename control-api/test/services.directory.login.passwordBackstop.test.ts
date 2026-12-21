@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { googleLoginData } from '../src/services/directory/login.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const bcryptMock = vi.hoisted(() => ({ compare: vi.fn(), hash: vi.fn(async () => 'h') }))
 vi.mock('bcryptjs', () => ({ default: bcryptMock }))
@@ -49,7 +50,11 @@ describe('directory Google login without team memberships', () => {
       .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // findFirstActiveMembership → none
       .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // findPendingInvitationMembership → none
 
-    const result = await googleLoginData({ email: 'a@b.com', name: 'Ada' })
+    const result = await googleLoginData({
+      gateway: fakeChannelGateway({ channels: [] }),
+      email: 'a@b.com',
+      name: 'Ada',
+    })
 
     expect(result).toMatchObject({
       membership: { team_id: null, role: 'member', team_name: null },
@@ -83,7 +88,13 @@ describe('directory Google login without team memberships', () => {
       rowCount: 1,
     })
 
-    await expect(googleLoginData({ email: 'retired@b.com', name: 'New name' })).resolves.toEqual({
+    await expect(
+      googleLoginData({
+        gateway: fakeChannelGateway({ channels: [] }),
+        email: 'retired@b.com',
+        name: 'New name',
+      })
+    ).resolves.toEqual({
       error: 'user_retired',
     })
     expect(dbMocks.txQuery).toHaveBeenCalledTimes(1)

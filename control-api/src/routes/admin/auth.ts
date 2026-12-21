@@ -4,6 +4,7 @@ import { ipKeyGenerator } from 'express-rate-limit'
 import { createHash } from 'node:crypto'
 import { config } from '../../config.js'
 import { pool } from '../../db.js'
+import type { K8sGateway } from '../../k8s.js'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import { sendPasswordAdmissionError } from '../../middleware/passwordLoginAdmission.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
@@ -107,7 +108,7 @@ function publicAdminTokenRateLimits(routeName: string): [RequestHandler, Request
   return [perValue, perIp]
 }
 
-export function createAdminAuthRouter(): Router {
+export function createAdminAuthRouter(gateway: K8sGateway): Router {
   const router = Router()
 
   router.post('/admin/auth/login', async (req, res, next) => {
@@ -507,7 +508,7 @@ export function createAdminAuthRouter(): Router {
           }
 
           const acceptedDesktopAccess = desktopAccess
-            ? await acceptInvitationById(validation.email, desktopAccess.id)
+            ? await acceptInvitationById(gateway, validation.email, desktopAccess.id)
             : null
           if (acceptedDesktopAccess && 'error' in acceptedDesktopAccess) {
             // The control-admin invitation is already committed. A failed desktop
@@ -530,6 +531,7 @@ export function createAdminAuthRouter(): Router {
           const desktopAccessReplayed = acceptedDesktopAccess?.data?.replay === true
           if (acceptedDesktopAccess?.data?.userId && desktopAccess && !desktopAccessReplayed) {
             const passwordResult = await setInvitationPasswordForUser(
+              gateway,
               acceptedDesktopAccess.data.userId,
               validation.email,
               desktopAccess.id,

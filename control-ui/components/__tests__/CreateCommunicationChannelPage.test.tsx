@@ -45,7 +45,9 @@ vi.mock('../../lib/api', async () => {
     apiGet: vi.fn().mockResolvedValue({ items: [{ metadata: { name: 'agent-a' } }] }),
     apiSend: vi.fn().mockResolvedValue({}),
     getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
-    getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+    getAgentUsers: vi.fn(),
+    getAdminTeams: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminUsers: vi.fn().mockResolvedValue({ items: [] }),
   }
 })
 
@@ -57,9 +59,9 @@ afterEach(() => {
 beforeEach(() => {
   Array.from(mockSearchParams.keys()).forEach(key => mockSearchParams.delete(key))
   vi.mocked(api.apiGet).mockResolvedValue({ items: [{ metadata: { name: 'agent-a' } }] })
-  vi.mocked(api.apiSend).mockResolvedValue({})
+  vi.mocked(api.apiSend).mockResolvedValue({ accessChangeApplied: true })
   vi.mocked(api.getAgentTeams).mockResolvedValue({ items: [] })
-  vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [] })
+  vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: 2 })
 })
 
 /** Shared helper: fill step 1 and advance to step 2. */
@@ -76,10 +78,16 @@ async function fillStep1AndContinue() {
   await screen.findByRole('button', { name: 'Communication channel provider' })
 }
 
-function submitFromProviderStep() {
+/** Leaves the provider step and creates the channel when the step is valid. */
+async function submitFromProviderStep({ everyone = true } = {}) {
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
   const create = screen.queryByRole('button', { name: 'Create channel' })
-  if (create) fireEvent.click(create)
+  if (!create) return
+  await waitFor(() => expect(create).toBeEnabled())
+  fireEvent.click(create)
+  if (everyone) {
+    fireEvent.click(await screen.findByRole('button', { name: 'Create and give access' }))
+  }
 }
 
 function selectProvider(name: string) {
@@ -129,7 +137,7 @@ describe('CreateCommunicationChannelPage — B5 namespace honesty', () => {
     await fillStep1AndContinue()
     selectTelegramAndToken()
 
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
@@ -150,7 +158,7 @@ describe('CreateCommunicationChannelPage — B5 namespace honesty', () => {
 describe('CreateCommunicationChannelPage — B6 credential save confirmation / error surface', () => {
   beforeEach(() => {
     mockPush.mockClear()
-    vi.mocked(api.apiSend).mockResolvedValue({})
+    vi.mocked(api.apiSend).mockResolvedValue({ accessChangeApplied: true })
   })
 
   it('shows a success toast after the channel is created', async () => {
@@ -162,7 +170,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
     await fillStep1AndContinue()
     selectTelegramAndToken()
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => {
       expect(screen.getByRole('status')).toHaveTextContent('Communication channel created.')
@@ -171,8 +179,12 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
   it('surfaces the specific API error message when the POST fails (e.g. credentials required)', async () => {
     vi.mocked(api.apiSend).mockRejectedValue(
-      new Error(
-        '400 Bad Request - A CommunicationChannel with a provider (telegram, slack, or email) requires credentials.'
+      api.formatApiError(
+        new Response(null, { status: 400, statusText: 'Bad Request' }),
+        JSON.stringify({
+          error:
+            'A CommunicationChannel with a provider (telegram, slack, or email) requires credentials.',
+        })
       )
     )
 
@@ -184,7 +196,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 
     await fillStep1AndContinue()
     selectTelegramAndToken()
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => {
       // The cu-banner--error should contain the specific API message, not a generic one
@@ -198,7 +210,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
 describe('CreateCommunicationChannelPage — provider setup', () => {
   beforeEach(() => {
     mockPush.mockClear()
-    vi.mocked(api.apiSend).mockResolvedValue({})
+    vi.mocked(api.apiSend).mockResolvedValue({ accessChangeApplied: true })
   })
 
   afterEach(() => {
@@ -435,7 +447,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     expect(await screen.findByText('CLIENT_ID must be a valid UUID.')).toBeInTheDocument()
     expect(api.apiSend).not.toHaveBeenCalled()
@@ -457,7 +469,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     // The name is free-form, but it is not optional: control-api rejects an
     // appName that is present and empty, and the whole setup command is built
@@ -483,7 +495,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     expect(
       await screen.findByText('Teams bot name must be 80 characters or fewer.')
@@ -512,7 +524,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), {
       target: { value: 'secret' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
     expect(api.apiSend).toHaveBeenCalledWith(
@@ -552,7 +564,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
       target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
     })
     fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), { target: { value: 'secret' } })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
     const body = vi.mocked(api.apiSend).mock.calls[0][2] as { spec: Record<string, unknown> }
@@ -641,7 +653,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep({ everyone: false })
 
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
@@ -659,7 +671,7 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
       },
     ]
     expect(body.spec.hostRef).toBe('agent-a')
-    expect(body.spec.access).toEqual({ teams: ['team-a'], users: ['user-a'] })
+    expect(body.spec.access).toEqual({ mode: 'members', teams: ['team-a'], users: ['user-a'] })
     expect(body.spec.slackSettings?.botHandle).toBe('Evenfire Test App')
   })
 })
@@ -751,7 +763,7 @@ describe('CreateCommunicationChannelPage — Slack app manifest', () => {
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
     await waitFor(() => {
       expect(api.apiSend).toHaveBeenCalled()
     })
@@ -1037,8 +1049,7 @@ it('keeps access in step three and preserves provider credentials when going bac
   expect(api.apiSend).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Back' }))
   expect(screen.getByLabelText('Telegram bot token')).toHaveValue('123456789:ABCDEF')
-  fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Create channel' }))
+  await submitFromProviderStep()
   await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
 })
 
@@ -1069,7 +1080,7 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-fake-test-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
     const body = vi.mocked(api.apiSend).mock.calls[0][2] as {
@@ -1114,7 +1125,7 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
       target: { value: 'xoxb-fake-test-token' },
     })
-    submitFromProviderStep()
+    await submitFromProviderStep()
 
     await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
     expect(api.apiSend).toHaveBeenCalledTimes(1)
@@ -1129,5 +1140,363 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     // threads on, and no reply option key at all.
     expect(body.spec.slackSettings).toEqual({ botHandle: 'Support Bot', replyInThreads: true })
     expect(Object.keys(body.spec.slackSettings ?? {})).not.toContain('replyOnlyWhenMentioned')
+  })
+})
+
+describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
+  const EVERYONE = 'Everyone in Evenfire'
+  const SELECTED = 'Only selected members and teams'
+  const CONFIRM = 'Create and give access'
+
+  type CreateBody = {
+    spec: { hostRef: string; access: { mode: string; users: string[]; teams: string[] } }
+    accessChange: Record<string, unknown>
+  }
+
+  function person(id: string) {
+    return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
+  }
+  function posts(): CreateBody[] {
+    return vi.mocked(api.apiSend).mock.calls.map(call => call[2] as CreateBody)
+  }
+  function renderPage() {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+  }
+  function chooseAgent(name: string) {
+    fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
+    fireEvent.click(screen.getByRole('option', { name }))
+  }
+  const createButton = () => screen.getByRole('button', { name: 'Create channel' })
+  async function openAccessStep(fill: () => void = selectTelegramAndToken) {
+    await fillStep1AndContinue()
+    fill()
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+  }
+  function fillSlack() {
+    selectProvider('Slack')
+    fireEvent.change(screen.getByPlaceholderText('Your Slack App'), { target: { value: 'Bot' } })
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fake-signing-secret' },
+    })
+    fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
+      target: { value: 'xoxb-fake-test-token' },
+    })
+  }
+  function fillTeams() {
+    selectProvider('Microsoft Teams')
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Bot' } })
+    fireEvent.change(screen.getByLabelText(/^CLIENT_ID/), {
+      target: { value: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82' },
+    })
+    fireEvent.change(screen.getByLabelText(/^TENANT_ID/), {
+      target: { value: '21e08d37-8d53-4144-87cb-557b8298aed3' },
+    })
+    fireEvent.change(screen.getByLabelText('CLIENT_SECRET'), { target: { value: 'fake-secret' } })
+  }
+
+  it.each([
+    ['Slack', fillSlack, 'once their Slack account is linked.'],
+    ['Teams', fillTeams, 'once their Teams account is linked.'],
+    ['Telegram', selectTelegramAndToken, 'after linking their Telegram account with a code.'],
+  ])(
+    'opens a new %s channel to everyone by default, after a confirmation',
+    async (_name, fill, linked) => {
+      renderPage()
+      await openAccessStep(fill)
+      expect(screen.getByRole('radio', { name: EVERYONE })).toBeChecked()
+      expect(screen.getByRole('radio', { name: EVERYONE })).toHaveAccessibleDescription(
+        `Every active Evenfire member gets access to this agent when you create the channel, and can talk to it here ${linked}`
+      )
+      expect(
+        screen.getByText(/^Creating this channel gives the agent agent-a to every active/)
+      ).toBeVisible()
+
+      vi.mocked(api.getAgentUsers).mockClear()
+      fireEvent.click(createButton())
+      const dialog = await screen.findByRole('alertdialog', { name: 'Give agent-a to everyone?' })
+      // The count was asked for at the press, and nothing was sent before the answer.
+      expect(api.getAgentUsers).toHaveBeenCalledWith('agent-a')
+      expect(api.apiSend).not.toHaveBeenCalled()
+
+      fireEvent.click(within(dialog).getByRole('button', { name: CONFIRM }))
+      await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
+      expect(posts()).toHaveLength(1)
+      expect(posts()[0]).toMatchObject({
+        spec: { hostRef: 'agent-a', access: { mode: 'workspace', users: [], teams: [] } },
+        accessChange: {},
+      })
+    }
+  )
+
+  it.each([
+    [
+      'some members',
+      2,
+      [],
+      '2 members who do not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+    ],
+    [
+      'one member',
+      1,
+      [],
+      '1 member who does not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+    ],
+    [
+      'one member, an agent with teams',
+      1,
+      [{ id: 'team-a', name: 'Team A' }],
+      '1 member who does not have the agent personally will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+    ],
+    [
+      'an agent with teams',
+      2,
+      [{ id: 'team-a', name: 'Team A' }],
+      '2 members who do not have the agent personally will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+    ],
+    [
+      'nobody left',
+      0,
+      [],
+      'Every active member already has the agent agent-a. Members who join later will get it too.',
+    ],
+  ])('says who will get the agent: %s', async (_label, count, teams, text) => {
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: count })
+    vi.mocked(api.getAgentTeams).mockResolvedValue({ items: teams })
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(createButton())
+    expect(await screen.findByRole('alertdialog')).toHaveAccessibleDescription(text)
+  })
+
+  it('sends nothing when the confirmation is cancelled, and keeps the form', async () => {
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(createButton())
+    const dialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    expect(createButton()).toHaveFocus()
+    expect(api.apiSend).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(screen.getByLabelText('Telegram bot token')).toHaveValue('123456789:ABCDEF')
+
+    await submitFromProviderStep()
+    await waitFor(() => expect(posts()).toHaveLength(1))
+  })
+
+  it.each([
+    ['fails', () => vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('no count'))],
+    [
+      'is missing from an older server',
+      () => vi.mocked(api.getAgentUsers).mockResolvedValueOnce({ items: [person('u1')] }),
+    ],
+  ])('does not open the channel when the count %s; list mode works', async (_label, breakCount) => {
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })
+    renderPage()
+    await openAccessStep()
+    breakCount()
+    fireEvent.click(createButton())
+    expect(
+      await screen.findByText(
+        'Could not load how many members would get this agent. Reload the page.'
+      )
+    ).toBeVisible()
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(api.apiSend).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    fireEvent.click(createButton())
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(posts()[0]).toMatchObject({
+      spec: { access: { mode: 'members', users: ['u1'], teams: [] } },
+      accessChange: {},
+    })
+  })
+
+  it('disables the form from the press and sends what it held then, once', async () => {
+    renderPage()
+    await openAccessStep()
+    let answerCount!: (value: { items: []; activeMembersWithoutAgent: number }) => void
+    vi.mocked(api.getAgentUsers).mockClear()
+    vi.mocked(api.getAgentUsers).mockImplementationOnce(
+      () => new Promise(resolve => (answerCount = resolve))
+    )
+    fireEvent.click(createButton())
+    const pending = await screen.findByRole('button', { name: 'Creating...' })
+    expect(pending).toBeDisabled()
+    expect(screen.getByRole('radio', { name: SELECTED })).toBeDisabled()
+    fireEvent.submit(pending.closest('form')!)
+    expect(api.getAgentUsers).toHaveBeenCalledTimes(1)
+
+    answerCount({ items: [], activeMembersWithoutAgent: 4 })
+    fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
+    await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
+    expect(posts()).toHaveLength(1)
+    expect(posts()[0].spec.access.mode).toBe('workspace')
+  })
+
+  it('reports the number of members the server granted, not the counted one', async () => {
+    vi.mocked(api.apiSend).mockResolvedValue({
+      accessChangeApplied: true,
+      grantedEveryone: { agent: 'agent-a', users: 7 },
+    })
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(createButton())
+    expect(await screen.findByRole('alertdialog')).toHaveAccessibleDescription(/^2 members/)
+    fireEvent.click(screen.getByRole('button', { name: CONFIRM }))
+    await waitFor(() =>
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Communication channel created. 7 members got the agent agent-a.'
+      )
+    )
+  })
+
+  it('sends the list with the people it gives the agent to', async () => {
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })
+    vi.mocked(api.getAdminUsers).mockResolvedValue({
+      items: [{ ...person('u2'), picture: null, activeTeamCount: 0 }],
+    })
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Person u2' }))
+    fireEvent.click(createButton())
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(posts()[0]).toMatchObject({
+      spec: { access: { mode: 'members', users: ['u1', 'u2'], teams: [] } },
+      accessChange: { grantUsers: ['u2'], grantTeams: [] },
+    })
+  })
+
+  it('starts the list again for another agent', async () => {
+    vi.mocked(api.apiGet).mockResolvedValue({
+      items: [{ metadata: { name: 'agent-a' } }, { metadata: { name: 'agent-b' } }],
+    })
+    vi.mocked(api.getAgentUsers).mockImplementation(async agent => ({
+      items: [person(agent === 'agent-a' ? 'a1' : 'b1')],
+    }))
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+    expect(await screen.findByRole('button', { name: 'Remove Person a1' })).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: /Name and assign/ }))
+    chooseAgent('agent-b')
+    fireEvent.click(screen.getByRole('button', { name: /Members and teams/ }))
+    expect(createButton()).toBeDisabled()
+    expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+    fireEvent.click(createButton())
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(posts()[0].spec).toMatchObject({ hostRef: 'agent-b', access: { users: ['b1'] } })
+  })
+
+  it.each([
+    ['open', { mode: 'workspace', users: ['old'], teams: [] }],
+    ['list', { users: ['u1', 'gone'], teams: ['team-a'] }],
+  ])('copies the mode of an %s channel', async (kind, sourceAccess) => {
+    mockSearchParams.set('copyFrom', 'source-channel')
+    mockSearchParams.set('provider', 'telegram')
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === '/api/v1/admin/communication-channels/source-channel'
+        ? {
+            metadata: { name: 'source-channel' },
+            spec: { hostRef: 'agent-a', access: sourceAccess },
+          }
+        : { items: [{ metadata: { name: 'agent-a' } }] }
+    )
+    vi.mocked(api.getAgentUsers).mockResolvedValue({
+      items: [person('u1')],
+      activeMembersWithoutAgent: 1,
+    })
+    renderPage()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /^agent\b/i })).toHaveTextContent('agent-a')
+    )
+    fireEvent.change(screen.getByPlaceholderText(/channel-name/i), { target: { value: 'copy' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    selectTelegramAndToken()
+    await submitFromProviderStep({ everyone: kind === 'open' })
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(posts()[0]).toMatchObject({
+      spec: {
+        access:
+          kind === 'open'
+            ? { mode: 'workspace', users: [], teams: [] }
+            : { mode: 'members', users: ['u1', 'gone'], teams: ['team-a'] },
+      },
+      accessChange: {},
+    })
+  })
+
+  it('never creates an email channel, also when a copy link names one', async () => {
+    mockSearchParams.set('copyFrom', 'inbox')
+    mockSearchParams.set('provider', 'email')
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    fireEvent.click(createButton())
+    await waitFor(() => expect(posts()).toHaveLength(1))
+    expect(posts()[0].spec).toHaveProperty('telegramSettings')
+    expect(posts()[0].spec).not.toHaveProperty('email')
+  })
+
+  it('warns when the server created the channel without processing the access', async () => {
+    vi.mocked(api.apiSend).mockResolvedValue({})
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    fireEvent.click(createButton())
+    await waitFor(() => expect(mockPush).toHaveBeenCalledTimes(1))
+    expect(
+      screen.getByText(
+        'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText('Communication channel created.')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    [
+      'names the people and teams the server refused',
+      422,
+      { error: 'access_subject_not_found', userIds: ['u1'], teamIds: ['team-x'] },
+      'The channel was not saved: Person u1, team-x are no longer active or were deleted. Remove them from the list and save again.',
+    ],
+    [
+      'names the only person the server refused',
+      422,
+      { error: 'access_subject_not_found', userIds: ['u1'], teamIds: [] },
+      'The channel was not saved: Person u1 is no longer active or was deleted. Remove them from the list and save again.',
+    ],
+    [
+      'does not claim a result after a server error',
+      500,
+      { error: 'Internal Server Error' },
+      "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again.",
+    ],
+  ])('%s', async (_label, status, body, text) => {
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })
+    vi.mocked(api.apiSend).mockRejectedValue(
+      api.formatApiError(new Response(null, { status }), JSON.stringify(body))
+    )
+    renderPage()
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    fireEvent.click(createButton())
+    expect(await screen.findByText(text)).toBeVisible()
+    expect(posts()).toHaveLength(1)
+    expect(mockPush).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Remove Person u1' })).toBeVisible()
   })
 })

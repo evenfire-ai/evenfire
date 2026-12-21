@@ -8,6 +8,7 @@ import { initDb } from '../src/db.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { setInvitationPasswordForUser } from '../src/services/directory/membership.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
@@ -69,7 +70,7 @@ type InvitationStateRow = {
 function app(): express.Express {
   const a = express()
   a.use(express.json())
-  a.use(createExternalInvitationsRouter())
+  a.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const message = err instanceof Error ? err.message : 'unknown route failure'
@@ -217,7 +218,13 @@ describeRealPostgres('external invitation acceptance session issuance on real Po
     expect(await activeSessionCount(userId)).toBe(1)
 
     await expect(
-      setInvitationPasswordForUser(userId, invitation.email, invitation.id, password)
+      setInvitationPasswordForUser(
+        fakeChannelGateway({ channels: [] }),
+        userId,
+        invitation.email,
+        invitation.id,
+        password
+      )
     ).resolves.toMatchObject({ data: { passwordUpdated: true } })
     const stored = await holder.pool.query<{ password_hash: string | null }>(
       `SELECT password_hash FROM users WHERE id = $1`,

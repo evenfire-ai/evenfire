@@ -7,6 +7,7 @@ import { createExternalRouter } from '../src/routes/external/index.js'
 import { createRpcAccessRouter } from '../src/routes/rpc-access/index.js'
 import { signExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
 import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const svc = vi.hoisted(() => ({
   acceptInvitation: vi.fn(),
@@ -1301,7 +1302,8 @@ describe('routes/profile', () => {
 
     const app = express()
     app.use(express.json())
-    mountInternalRoutes(app, { listResource: vi.fn() })
+    const gateway = fakeChannelGateway({ channels: [] })
+    mountInternalRoutes(app, gateway)
 
     await withInternalServiceAuth(request(app).post('/external/auth/google-login'))
       .send({})
@@ -1313,6 +1315,7 @@ describe('routes/profile', () => {
 
     expect(googleAuthMock.verifyGoogleIdToken).toHaveBeenCalledWith('google-id-token')
     expect(svc.googleLoginData).toHaveBeenCalledWith({
+      gateway,
       email: 'user@example.com',
       name: 'User',
       picture: 'https://example.com/avatar.png',
@@ -1332,7 +1335,8 @@ describe('routes/profile', () => {
 
     const app = express()
     app.use(express.json())
-    mountInternalRoutes(app, { listResource: vi.fn() })
+    const gateway = fakeChannelGateway({ channels: [] })
+    mountInternalRoutes(app, gateway)
 
     await withInternalServiceAuth(request(app).post('/external/auth/google-login'))
       .send({ idToken: 'retired-google-token' })
@@ -1343,6 +1347,7 @@ describe('routes/profile', () => {
       .expect(403, { error: 'membership_not_found' })
 
     expect(svc.googleLoginData).toHaveBeenCalledWith({
+      gateway,
       email: 'retired@example.com',
       name: 'Retired User',
       picture: null,

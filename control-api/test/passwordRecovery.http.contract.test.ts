@@ -15,6 +15,7 @@ import {
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { responseDropProxyApp } from './helpers/passwordRecoveryResponseProxy.js'
 
 // The edge publishes these bodies and profile-ui classifies them by `code`
@@ -429,13 +430,15 @@ async function publicApp() {
   return child.baseUrl
 }
 
+const gateway = fakeChannelGateway({ channels: [] })
+
 function producerResponseApp() {
   const app = express()
   app.use(express.json())
   app.use(
     '/api/v1',
     requireInternalToken,
-    createExternalInvitationsRouter(),
+    createExternalInvitationsRouter(gateway),
     createExternalUsersRouter({} as never)
   )
   // control-api's own error handler, so a typed failure a route passes on
@@ -749,6 +752,7 @@ describe('invitation/password producer response mappings', () => {
       /r6-|example\.invalid|producer|sql|stack|password_hash|token/i
     )
     expect(directory.setInvitationPasswordForUser).toHaveBeenCalledWith(
+      gateway,
       'r6-user',
       'r6-member@example.invalid',
       scenario.invitationId,
