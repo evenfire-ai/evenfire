@@ -213,16 +213,17 @@ async function connectedAdapter() {
 
 /**
  * `messages` newest first, served by a history stub with cursors, in pages of
- * the call's `limit`, or of `returned(limit)` for a Slack that returns fewer.
+ * the call's `limit`, or of `returned(limit, start)` for a Slack that returns
+ * fewer.
  */
 function serveHistory(
   history: ReturnType<typeof vi.fn>,
   messagesNewestFirst: SlackContextRawMessage[],
-  returned: (limit: number) => number = limit => limit
+  returned: (limit: number, start: number) => number = limit => limit
 ): void {
   history.mockImplementation(async (args: { cursor?: string; limit: number }) => {
     const start = args.cursor ? Number(args.cursor) : 0
-    const end = start + returned(args.limit)
+    const end = start + returned(args.limit, start)
     return {
       ok: true,
       messages: messagesNewestFirst.slice(start, end),
@@ -441,7 +442,7 @@ describe('slackContextRead', () => {
     })
   })
 
-  it('a channel read at N = 1000 makes 2 history calls, of 999 and 2, and keeps the newest 1000 (Z-M6, R2-L6)', async () => {
+  it('a channel read at N = 1000 makes 2 history calls of 999 and keeps the newest 1000 (Z-M6, R4-L1)', async () => {
     const { adapter, readClient } = await connectedAdapter()
     const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
     const posts = Array.from({ length: 3000 }, (_, index) =>
@@ -460,7 +461,7 @@ describe('slackContextRead', () => {
     expect(readClient.conversations.history).toHaveBeenCalledTimes(2)
     expect(readClient.conversations.history.mock.calls.map(([args]) => args)).toEqual([
       { channel: CHANNEL_ID, limit: 999 },
-      { channel: CHANNEL_ID, limit: 2, cursor: '999' },
+      { channel: CHANNEL_ID, limit: 999, cursor: '999' },
     ])
     expect(body.messages).toHaveLength(1000)
     expect(body.messages[0]!.ts).toBe(ts(3001))
@@ -486,8 +487,8 @@ describe('slackContextRead', () => {
     },
     {
       name: 'a full page, then short ones',
-      returned: (limit: number) => (limit === 999 ? 999 : 1),
-      calls: [{ limit: 999 }, { limit: 2, cursor: '999' }, { limit: 2, cursor: '1000' }],
+      returned: (limit: number, start: number) => (start === 0 ? limit : 1),
+      calls: [{ limit: 999 }, { limit: 999, cursor: '999' }, { limit: 999, cursor: '1000' }],
     },
   ])(
     'short history pages with a cursor do not shrink the next request: $name (R3-L1)',
@@ -518,6 +519,87 @@ describe('slackContextRead', () => {
       expect(body.omittedOutside).toBe(0)
     }
   )
+
+  it.each([
+    {
+      name: 'N = 1000, 60 hidden after 999',
+      n: 1000,
+      visible: 999,
+      hidden: 60,
+      limits: [999, 999],
+    },
+    {
+      name: 'N = 1000, 4100 hidden after 999',
+      n: 1000,
+      visible: 999,
+      hidden: 4100,
+      limits: [999, 999, 999, 999, 999, 999],
+    },
+    { name: 'N = 10, the newest 230 hidden', n: 10, visible: 0, hidden: 230, limits: [999] },
+    {
+      name: 'N = 10, the newest 4100 hidden',
+      n: 10,
+      visible: 0,
+      hidden: 4100,
+      limits: [999, 999, 999, 999, 999],
+    },
+    { name: 'N = 1, 50 hidden after 1', n: 1, visible: 1, hidden: 50, limits: [999] },
+  ])(
+    'messages Slack leaves out of its pages do not use up the page cap: $name (R4-L1)',
+    async ({ n, visible, hidden, limits }) => {
+      const { adapter, readClient } = await connectedAdapter()
+      // Newest first: `visible` messages, then `hidden` ones the cursor passes
+      // without returning them, then more visible ones.
+      const channel = Array.from({ length: visible + hidden + 3000 }, (_, index) => ({
+        message: msg(20_000 - index, MEMBER_IDS[index % 3]),
+        shown: index < visible || index >= visible + hidden,
+      }))
+      readClient.conversations.history.mockImplementation(
+        async (args: { cursor?: string; limit: number }) => {
+          const start = Number(args.cursor ?? 0)
+          const end = start + args.limit
+          return {
+            ok: true,
+            messages: channel
+              .slice(start, end)
+              .filter(entry => entry.shown)
+              .map(entry => entry.message),
+            ...(end < channel.length ? { response_metadata: { next_cursor: String(end) } } : {}),
+          }
+        }
+      )
+
+      const held = await adapter.readHistory(CHANNEL_ID, n)
+
+      expect(readClient.conversations.history.mock.calls.map(([args]) => args.limit)).toEqual(
+        limits
+      )
+      expect(held.slice(0, n + 1)).toEqual(
+        channel
+          .filter(entry => entry.shown)
+          .slice(0, n + 1)
+          .map(entry => entry.message)
+      )
+    }
+  )
+
+  it.each([
+    { n: 1, calls: 1 },
+    { n: 500, calls: 1 },
+    { n: 998, calls: 1 },
+    { n: 999, calls: 2 },
+  ])('a channel read at N = $n takes $calls page(s) of 999 (R4-L1)', async ({ n, calls }) => {
+    const { adapter, readClient } = await connectedAdapter()
+    const posts = Array.from({ length: 3000 }, (_, index) => msg(4000 - index, MEMBER_IDS[0]))
+    serveHistory(readClient.conversations.history, posts)
+
+    const held = await adapter.readHistory(CHANNEL_ID, n)
+
+    expect(readClient.conversations.history.mock.calls.map(([args]) => args.limit)).toEqual(
+      Array.from({ length: calls }, () => 999)
+    )
+    expect(held.slice(0, n + 1)).toEqual(posts.slice(0, n + 1))
+  })
 
   it('empty history pages that keep a cursor fail as slack_unavailable after 20 calls (R3-L1)', async () => {
     const { adapter, readClient } = await connectedAdapter()
@@ -559,7 +641,7 @@ describe('slackContextRead', () => {
     expect(held).toHaveLength(1020)
   })
 
-  it('a channel read at N = 10 asks for 11 messages in one history call (R2-L6)', async () => {
+  it('a channel read at N = 10 makes one history call of 999 and keeps the newest 10 (R4-L1)', async () => {
     const { adapter, readClient } = await connectedAdapter()
     const mention = { ts: ts(5000), user: MEMBER_IDS[0], text: 'the mention' }
     const posts = Array.from({ length: 3000 }, (_, index) =>
@@ -576,7 +658,7 @@ describe('slackContextRead', () => {
     )
 
     expect(readClient.conversations.history.mock.calls.map(([args]) => args)).toEqual([
-      { channel: CHANNEL_ID, limit: 11 },
+      { channel: CHANNEL_ID, limit: 999 },
     ])
     expect(body.messages).toHaveLength(10)
     expect(body.messages[0]!.ts).toBe(ts(3991))

@@ -310,7 +310,7 @@ describe('Slack context read in handleMessages (X4)', () => {
       slackHandoff({ providerEventId: `top-${String(threadTs)}`, threadTs })
     )
 
-    // ⌈(N+1)/999⌉ = 2 calls: a page of 999, then a page of 2 (Z-M6, R2-L6).
+    // ⌈(N+1)/999⌉ = 2 calls of 999 (Z-M6, R4-L1).
     expect(readClient.conversations.history).toHaveBeenCalledTimes(Math.ceil((N + 1) / 999))
     expect(readClient.conversations.replies).not.toHaveBeenCalled()
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)

@@ -38,10 +38,12 @@ export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
 export const SLACK_CONTEXT_MAX_SENDER_IDS = MAX_SLACK_CONTEXT_MAX_MESSAGES + 1
 
 /**
- * Largest page of a channel read (`conversations.history`). A read asks for the
- * N + 1 messages it needs, and lowers that to the ones still missing only after
- * a full page: N = 10 asks for 11 in one call and N = 1000 takes two calls, of
- * 999 and 2, when Slack fills the pages.
+ * Page size of a channel read (`conversations.history`), the largest Slack
+ * takes. Every page asks for it, whatever N is and however many messages are
+ * still missing: Slack may leave messages out of a page while its cursor moves
+ * past them, so smaller pages could use up `SLACK_CONTEXT_HISTORY_MAX_PAGES` on
+ * a short stretch of the channel. When Slack fills the pages, N = 10 takes one
+ * call and N = 1000 two.
  */
 export const SLACK_CONTEXT_HISTORY_PAGE_LIMIT = 999
 
