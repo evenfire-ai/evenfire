@@ -717,7 +717,7 @@ model along with the message, as context only.
   Every other message is left out, and its text is never passed: a post from a
   sender who is not linked and is a guest, a user of another workspace or
   organization, a deactivated account or a user Slack does not show to the
-  app, a post from Slackbot, a post from a bot that is not listed, a post with
+  app, a post from Slackbot or another bot that is not listed, a post with
   no user ID (an incoming webhook), a post from a listed ID that Slack does not
   mark as a bot post, and a post from a sender the read did not check: past the
   50 lookups, after a lookup Slack did not answer, or the one Slack did not
@@ -753,9 +753,9 @@ model along with the message, as context only.
   deliberate choice of this release, not an oversight. What it admits is
   bounded: the text of the senders listed under **Who is included**, marked as
   untrusted data, in the turn of a mention that only a linked Evenfire user who
-  may use the channel can start. Guests, Slack Connect users, deactivated
-  accounts, Slackbot, unlisted bots, webhooks and senders the read did not check
-  are left out and only counted. At `allow_all` a tool call a guardrail would
+  may use the channel can start. Guests, Slack Connect users and deactivated
+  accounts that are not linked, Slackbot and other bots that are not listed,
+  webhooks and senders the read did not check are left out and only counted. At `allow_all` a tool call a guardrail would
   ask about is refused, as is a schedule a stateless Host would keep alive. An
   approver policy (`defaultPolicy: cli_only` or `designated_approvers`) caps at
   `manual` every Slack session whose sender it does not allow to approve (see

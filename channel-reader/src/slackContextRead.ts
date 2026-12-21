@@ -98,7 +98,9 @@ export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
 /**
  * Slackbot's user id. Slack answers `users.info` for it with the workspace's
  * team and `is_bot: false`, so a lookup would make it a `workspace_member`; a
- * context read never looks it up, and its messages are excluded and counted.
+ * context read never looks it up. Its messages are excluded and counted, except
+ * a post with `bot_id` when `readableExternalBots` lists the id: that one is
+ * read as `external_bot`.
  */
 export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
 
