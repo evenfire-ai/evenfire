@@ -253,8 +253,8 @@ save, then change it back to "Everyone in Evenfire" and save. This also gives it
 back to people you removed. Two cases need it:
 
 - You deleted the agent, left its channel open, and created the agent again.
-  Members who joined in between do not have it, and creating the agent in the
-  Control UI gives it only to the people you select there.
+  Members who joined in between do not have it. If you select people while you
+  create it in the Control UI, everyone else loses the agent they had directly.
 - You opened the channel with `kubectl`, by setting `spec.access.mode` to
   `workspace`. That gives the agent to nobody. People who already have the agent
   can talk to it in the channel, and members who join later get it.
