@@ -284,10 +284,15 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
 
       const support = start(open('support'))
       const supportPid = (await blockedBy(gate.pid)).pid
-      // An edited row moves to the end of the table, so the second save reads
-      // the last user first and the first user last.
-      await observer.query(`UPDATE users SET name = 'edited' WHERE id = $1`, [middle])
-      await observer.query(`UPDATE users SET name = 'edited' WHERE id = $1`, [first])
+      // A row whose indexed role changes moves to the end of the table and of
+      // its indexes, so the second save reads the last user first and the first last.
+      const changeRole = `UPDATE users SET role = 'reviewer' WHERE id = $1`
+      await observer.query(changeRole, [middle])
+      await observer.query(changeRole, [first])
+      const { rows } = await observer.query<{ id: string }>(
+        `SELECT id::text AS id FROM users WHERE lifecycle_state = 'active'`
+      )
+      expect(rows.map(row => row.id)).toEqual([...users].reverse())
       const sales = start(open('sales'))
       const salesPid = (await anyBlocked([supportPid])).pid
       await gate.undo()
