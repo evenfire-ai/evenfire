@@ -1,7 +1,5 @@
-import { randomBytes, randomUUID } from 'node:crypto'
-import { Pool, type PoolClient } from 'pg'
-import { waitForDatabaseConnectionsToClose } from '../realPostgresCleanup.ts'
-import { endPoolAndWaitForClients } from './realPostgresTeardown.js'
+import { randomUUID } from 'node:crypto'
+import type { Pool, PoolClient } from 'pg'
 
 type Db = typeof import('../../src/db.js')
 type StatementHook = {
@@ -11,11 +9,10 @@ type StatementHook = {
 }
 
 /**
- * A real PostgreSQL database for the routes that write a channel with its
- * grants. This module imports no value from `src/db.js`, so a suite can use it
+ * Puts the routes that write a channel with its grants on the real PostgreSQL
+ * database of a suite, with hooks on their statements. This module imports no value from `src/db.js`, so a suite can use it
  * inside `vi.mock('../src/db.js')`.
  */
-let actualDb: Db | null = null
 let pool: Pool | null = null
 let idleTimeoutMs: number | null = null
 let hooks: StatementHook[] = []
@@ -23,7 +20,7 @@ const statements: string[] = []
 const instrumented = new WeakSet<PoolClient>()
 
 function currentPool(): Pool {
-  if (!pool) throw new Error('the test database is not open')
+  if (!pool) throw new Error('the suite has not given its test pool')
   return pool
 }
 
@@ -52,7 +49,6 @@ async function connect(): Promise<PoolClient> {
 
 /** `src/db.js` with its pool, its transactions and its idle bound on the test database. */
 export function onTestDatabase(actual: Db): Db {
-  actualDb = actual
   return {
     ...actual,
     pool: {
@@ -73,30 +69,11 @@ export function onTestDatabase(actual: Db): Db {
 }
 
 export const channelGrantDatabase = {
-  name: '',
-  adminPool: null as Pool | null,
-
-  async open(adminUrl: string): Promise<void> {
-    this.name = `channel_grants_${randomBytes(6).toString('hex')}`
-    this.adminPool = new Pool({ connectionString: adminUrl })
-    await this.adminPool.query(`CREATE DATABASE "${this.name}"`)
-    const url = new URL(adminUrl)
-    url.pathname = `/${this.name}`
-    pool = new Pool({ connectionString: url.toString() })
+  /** The suite creates the database and its pool, and closes both. */
+  use(target: Pool): void {
+    pool = target
     // A connection that a test ends on purpose reports it here as well.
     pool.on('error', () => undefined)
-    await actualDb!.initDb({ connect: () => currentPool().connect() })
-  },
-
-  async close(): Promise<void> {
-    try {
-      if (pool) await endPoolAndWaitForClients(pool)
-      if (!this.adminPool || !this.name) return
-      await waitForDatabaseConnectionsToClose(this.adminPool, this.name)
-      await this.adminPool.query(`DROP DATABASE IF EXISTS "${this.name}"`)
-    } finally {
-      await this.adminPool?.end()
-    }
   },
 
   /** Empties the people, the teams and their grants, and forgets every hook. */
