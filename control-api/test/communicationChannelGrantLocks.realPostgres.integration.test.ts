@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express, { type ErrorRequestHandler } from 'express'
+import bcrypt from 'bcryptjs'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Pool } from 'pg'
@@ -9,9 +10,11 @@ import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import { createAdminRouter } from '../src/routes/admin/index.js'
 import { createUserSession } from '../src/services/auth/userSessionService.js'
 import {
+  createAdminUser,
   getUserAgents,
   googleLoginData,
   listUsersByAgent,
+  passwordLoginData,
   retireDesktopUser,
   setUserAgents,
 } from '../src/services/directory/index.js'
@@ -771,7 +774,7 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
       ])
 
       const email = `${person}@example.test`
-      const signedIn = await finish(start(googleLoginData({ email, name: 'signed in' })))
+      const signedIn = await finish(start(googleLoginData({ gateway, email, name: 'signed in' })))
       expect(signedIn).toMatchObject({ isNewUser: false, user: { id: person, name: 'signed in' } })
       const session = { userId: person!, email, authenticationMethods: ['google'] }
       await finish(start(createUserSession(session)))
@@ -784,6 +787,65 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
       write.release()
       expect((await finish(opening)).status).toBe(200)
       expect(await database.holders('user_agents', AGENT)).toEqual([person, other])
+    })
+
+    it('a password sign-in is not blocked', async () => {
+      const [person, other] = await database.addUsers(2)
+      const email = `${person}@example.test`
+      const password = `fixture-${randomUUID()}`
+      await observer.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
+        person,
+        await bcrypt.hash(password, 12),
+      ])
+      cluster.putChannel('support', list())
+      const write = holdChannelWrite('support')
+
+      const opening = start(open())
+      await within(write.arrived, 'the channel write')
+      const savePid = await onlyOpenTransaction()
+      const signedIn = await finish(start(passwordLoginData({ email, password })))
+
+      expect(signedIn).toMatchObject({ user: { id: person, email } })
+      const sharedUserLocks = database.statements.filter(sql =>
+        /FROM users\s+WHERE id = \$1 AND email = \$2 FOR SHARE/.test(sql)
+      )
+      expect(sharedUserLocks.length).toBeGreaterThan(0)
+      expect(await onlyOpenTransaction()).toBe(savePid)
+      expect(await database.holders('user_agents', AGENT)).toEqual([])
+      write.release()
+      expect((await finish(opening)).status).toBe(200)
+      expect(await database.holders('user_agents', AGENT)).toEqual([person, other])
+    })
+
+    it('a user created behind a member save that waits for the channel write gets the open agents', async () => {
+      const users = await database.addUsers(2)
+      const person = users[0]!
+      await database.addGrant('user_agents', person, AGENT)
+      cluster.putHost('agent-c')
+      cluster.putChannel('support', list())
+      cluster.putChannel('sales', { hostRef: OTHER_AGENT, access: { mode: 'workspace' } })
+      const write = holdChannelWrite('support')
+
+      const opening = start(open())
+      await within(write.arrived, 'the channel write')
+      const holderPid = await onlyOpenTransaction()
+      const member = start(saveMember(person, [AGENT, 'agent-c'], [AGENT]))
+      const memberPid = (await blockedBy(holderPid)).pid
+      const email = `${randomUUID()}@example.test`
+      const creating = start(createAdminUser({ gateway, operatorSub, email, name: 'new member' }))
+      const queued = await blockedBy(memberPid)
+      expect(queued.query).toMatch(/^INSERT INTO user_agents/)
+      expect(await blockersOf(queued.pid)).toEqual([memberPid])
+      write.release()
+
+      expect((await finish(opening)).body.grantedEveryone).toEqual({ agent: AGENT, users: 1 })
+      expect((await finish(member)).status).toBe(200)
+      const created = await finish(creating)
+      expect(errorCodes).toEqual([])
+      expect((await getUserAgents(created.id)).agentNames).toEqual([OTHER_AGENT])
+      expect(await database.grantEvents(`agent:${OTHER_AGENT}`, operatorSub)).toEqual([created.id])
+      expect(await database.holders('user_agents', AGENT)).toEqual(users)
+      expect(await database.holders('user_agents', 'agent-c')).toEqual([person])
     })
 
     it('a member save waits for the channel write, another opening waits behind it, and all finish', async () => {
