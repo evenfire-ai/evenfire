@@ -10,8 +10,6 @@ import { grantAgentAdditively } from './agentGrantAdditive.js'
 /** The two gateway reads that the creation of a user needs. */
 export type NewUserChannelGrantsGateway = Pick<K8sGateway, 'listResource' | 'getResource'>
 
-const logger = rootLogger.child({ module: 'new-user-channel-grants' })
-
 function agentsOfOpenChannels(channels: readonly unknown[]): string[] {
   const agentNames = new Set<string>()
   for (const channel of channels) {
@@ -63,8 +61,13 @@ export async function grantWorkspaceChannelAgentsToNewUser(params: {
       )) as typeof host
     } catch (error) {
       if (!(error instanceof K8sNotFoundError)) throw error
-      logger.warn(
-        { event: 'new_user_channel_grant_skipped', agentName, userId },
+      rootLogger.warn(
+        {
+          component: 'new_user_channel_grants',
+          event: 'new_user_channel_grant_skipped',
+          agentName,
+          userId,
+        },
         'An open channel names an agent that does not exist; the new user does not get it'
       )
       continue
