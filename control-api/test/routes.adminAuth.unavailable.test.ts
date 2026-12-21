@@ -6,6 +6,7 @@ import {
   MemberRegistrationUnavailableError,
   memberRegistrationErrorResponse,
 } from '../src/services/memberRegistrationErrors.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const adminReg = vi.hoisted(() => ({
   registerAndSendControlAdminInvitation: vi.fn(),
@@ -25,7 +26,7 @@ vi.mock('../src/middleware/rateLimitMiddleware.js', () => ({
 function app(): express.Express {
   const a = express()
   a.use(express.json())
-  a.use(createAdminAuthRouter())
+  a.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const mapped = memberRegistrationErrorResponse(err)

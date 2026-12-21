@@ -26,6 +26,7 @@ import {
   expectContractFile,
   normalizeContractBody,
 } from './helpers/contractFixture.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import {
   type FakeIdTokenClaims,
   OIDC_MEMBER_SIGN_IN_FAKE_PUBLIC_IP,
@@ -243,7 +244,7 @@ describeRealPostgres('Desktop sign-in through the routes on real PostgreSQL', ()
   function chainApp(redeemDependencies: ExternalOidcDesktopSignInDependencies = {}) {
     const app = express()
     app.use(express.json())
-    app.use(createExternalOidcProfileFlowRouter())
+    app.use(createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] })))
     app.use(createExternalOidcDesktopSignInRouter(redeemDependencies))
     app.use(clerumErrorHandler)
     return app
@@ -352,7 +353,11 @@ describeRealPostgres('Desktop sign-in through the routes on real PostgreSQL', ()
   /** Joins a team the way a member does: an invitation, accepted by the directory as the app. */
   async function acceptInvitationAs(member: Member, teamId: string, role: InviteRole) {
     const invitation = await seedInvitation(member.email, teamId, role)
-    const accepted = await acceptInvitationForEmail(member.email, invitation.token)
+    const accepted = await acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
+      member.email,
+      invitation.token
+    )
     expect(accepted).toMatchObject({ data: { userId: member.userId } })
   }
 

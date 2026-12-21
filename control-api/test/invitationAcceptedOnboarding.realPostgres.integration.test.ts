@@ -10,6 +10,7 @@ import {
   setInvitationPasswordForEmail,
   setInvitationPasswordForUser,
 } from '../src/services/directory/membership.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -129,7 +130,12 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
     )
 
     await expect(
-      acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+      acceptInvitationForEmail(
+        fakeChannelGateway({ channels: [] }),
+        invitation.email,
+        invitation.token,
+        invitation.id
+      )
     ).resolves.toEqual({ error: 'expired' })
   })
 
@@ -138,6 +144,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
     async purpose => {
       const invitation = await createPending(purpose, `accepted-${purpose}`)
       const accepted = await acceptInvitationForEmail(
+        fakeChannelGateway({ channels: [] }),
         invitation.email,
         invitation.token,
         invitation.id
@@ -156,6 +163,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
 
       await expect(
         setInvitationPasswordForUser(
+          fakeChannelGateway({ channels: [] }),
           userId,
           invitation.email,
           invitation.id,
@@ -164,7 +172,12 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
       ).resolves.toMatchObject({ data: { passwordUpdated: true, status: 'accepted' } })
 
       await expect(
-        acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+        acceptInvitationForEmail(
+          fakeChannelGateway({ channels: [] }),
+          invitation.email,
+          invitation.token,
+          invitation.id
+        )
       ).resolves.toMatchObject({
         data: { accepted: true, userId, status: 'accepted', replay: true },
       })
@@ -231,7 +244,13 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
     )
 
     await expect(
-      setInvitationPasswordForUser(userId, email, invitationId, 'Replacement-Password-1!')
+      setInvitationPasswordForUser(
+        fakeChannelGateway({ channels: [] }),
+        userId,
+        email,
+        invitationId,
+        'Replacement-Password-1!'
+      )
     ).resolves.toEqual({ error: 'expired' })
     const stored = await databasePool.query<{ password_hash: string | null }>(
       `SELECT password_hash FROM users WHERE id = $1`,
@@ -243,6 +262,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
   it('preserves normal within-TTL onboarding completion', async () => {
     const invitation = await createPending('member_invitation', 'within-ttl')
     const accepted = await acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
       invitation.email,
       invitation.token,
       invitation.id
@@ -251,6 +271,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
 
     await expect(
       setInvitationPasswordForUser(
+        fakeChannelGateway({ channels: [] }),
         String(accepted.data.userId),
         invitation.email,
         invitation.id,

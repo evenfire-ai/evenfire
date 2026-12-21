@@ -3,6 +3,7 @@ import express from 'express'
 import request from 'supertest'
 import { createAdminControlAdminsRouter } from '../src/routes/admin/controlAdmins.js'
 import { GfsDesktopOperatorLinkError } from '../src/services/gfsDesktopOperatorLinkService.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const adminSvc = vi.hoisted(() => ({
   createControlAdminEmailChangeRequest: vi.fn(),
@@ -95,7 +96,7 @@ function createTestApp() {
     }
     next()
   })
-  app.use(createAdminControlAdminsRouter())
+  app.use(createAdminControlAdminsRouter(fakeChannelGateway({ channels: [] })))
   return app
 }
 

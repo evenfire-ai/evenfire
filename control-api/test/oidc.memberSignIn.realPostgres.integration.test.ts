@@ -40,6 +40,7 @@ import { createSilentPasswordResetInvitation } from '../src/services/directory/p
 import type { InviteRole } from '../src/services/directory/types.js'
 import { createAdminUser, listUsers, retireDesktopUser } from '../src/services/directory/users.js'
 import { verifyExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { DESKTOP_CODE_ISSUED_RESULT, fieldPaths } from './helpers/oidcDesktopCodeIssuedResult.js'
 import {
   OIDC_MEMBER_SIGN_IN_FAKE_PUBLIC_IP,
@@ -225,6 +226,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
   ): Promise<OidcMemberSignInResult> {
     return signInOidcMember(
       {
+        gateway: fakeChannelGateway({ channels: [] }),
         proof,
         provider: fake.provider,
         policy: policyOf(fake),
@@ -790,7 +792,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     // no accepted invitation to heal from and the role stays admin. That login
     // never heals a linked account is proven by the "does not restore the
     // teams of an account that OIDC sign-in re-created" tests.
-    const google = await googleLoginData({ email })
+    const google = await googleLoginData({ gateway: fakeChannelGateway({ channels: [] }), email })
 
     expect(google).toMatchObject({
       isNewUser: false,
@@ -1224,6 +1226,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       await waitForLockWaiter()
       const acceptedByLink = await acceptInvitationForEmailInTransaction(
         acceptance as unknown as DbClient,
+        fakeChannelGateway({ channels: [] }),
         acceptEmail,
         accepted.token
       )
@@ -1792,7 +1795,11 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       const email = `${uniqueLabel(label)}@entra.fixture.test`
       const teamId = await seedTeam(`${label}-team`)
       const invitation = await seedInvitation({ email, teamId, role: 'admin' })
-      const accepted = await acceptInvitationForEmail(email, invitation.token)
+      const accepted = await acceptInvitationForEmail(
+        fakeChannelGateway({ channels: [] }),
+        email,
+        invitation.token
+      )
       if (!('data' in accepted) || !accepted.data) {
         throw new Error(`invitation acceptance failed: ${JSON.stringify(accepted)}`)
       }
@@ -1884,7 +1891,10 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       const orphan = await orphanedAdminInvitation('recreated-google')
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-google')
 
-      const google = await googleLoginData({ email: orphan.email })
+      const google = await googleLoginData({
+        gateway: fakeChannelGateway({ channels: [] }),
+        email: orphan.email,
+      })
 
       expect(google).toMatchObject({
         isNewUser: false,
@@ -1902,7 +1912,12 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     it('control: an account without an OIDC link is still healed by password and Google login', async () => {
       // Password login heals an account with no active team.
       const byPassword = await orphanedAdminInvitation('recreated-unlinked-password')
-      const passwordUser = await createAdminUser(byPassword.email, 'Re-created Member')
+      const passwordUser = await createAdminUser({
+        gateway: fakeChannelGateway({ channels: [] }),
+        operatorSub: randomUUID(),
+        email: byPassword.email,
+        name: 'Re-created Member',
+      })
       await setPasswordThroughReset(byPassword.email, passwordUser.id)
 
       const login = await passwordLogin(byPassword.email)
@@ -1921,9 +1936,17 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
 
       // Google login heals on every login.
       const byGoogle = await orphanedAdminInvitation('recreated-unlinked-google')
-      const googleUser = await createAdminUser(byGoogle.email, 'Re-created Member')
+      const googleUser = await createAdminUser({
+        gateway: fakeChannelGateway({ channels: [] }),
+        operatorSub: randomUUID(),
+        email: byGoogle.email,
+        name: 'Re-created Member',
+      })
 
-      const google = await googleLoginData({ email: byGoogle.email })
+      const google = await googleLoginData({
+        gateway: fakeChannelGateway({ channels: [] }),
+        email: byGoogle.email,
+      })
 
       expect(google).toMatchObject({
         isNewUser: false,
@@ -2016,7 +2039,12 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
 
     it('control: an account without an OIDC link is still offered password setup, and resend copies the invitation', async () => {
       const orphan = await orphanedAdminInvitation('recreated-unlinked-resend')
-      const user = await createAdminUser(orphan.email, 'Re-created Member')
+      const user = await createAdminUser({
+        gateway: fakeChannelGateway({ channels: [] }),
+        operatorSub: randomUUID(),
+        email: orphan.email,
+        name: 'Re-created Member',
+      })
       const managerId = await managedByTeamAdmin(user.id, 'recreated-unlinked-resend')
 
       expect(await listUsers(orphan.email)).toMatchObject([
@@ -2085,6 +2113,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const proof = await defaultFake.signIn({ sub: subject, email, email_verified: true })
 
     const result = await signInOidcMember({
+      gateway: fakeChannelGateway({ channels: [] }),
       proof,
       provider: defaultFake.provider,
       policy: policyOf(defaultFake),
@@ -2175,6 +2204,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     ): Promise<OidcMemberSignInResult> {
       return signInOidcMember(
         {
+          gateway: fakeChannelGateway({ channels: [] }),
           proof,
           provider: fake.provider,
           policy: policyOf(fake),

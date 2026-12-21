@@ -2,6 +2,10 @@ import type { DbClient, DbTransactionClient } from '../../db.js'
 import type { OidcMemberSignInPolicy, OidcProviderConfiguration } from '../../oidc/configuration.js'
 import { evaluateOidcEligibility, oidcEmailState } from '../../oidc/memberEligibility.js'
 import type { VerifiedOidcIdentityProof } from '../../oidc/protocol.js'
+import {
+  type NewUserChannelGrantsGateway,
+  grantWorkspaceChannelAgentsToNewUser,
+} from '../directory/newUserChannelGrants.js'
 
 export type OidcRefusalReason =
   | 'account_disabled'
@@ -251,13 +255,14 @@ async function invitationQualifies(
 export async function resolveOidcAccount(
   db: DbTransactionClient,
   input: Readonly<{
+    gateway: NewUserChannelGrantsGateway
     proof: VerifiedOidcIdentityProof
     provider: OidcProviderConfiguration
     policy: OidcMemberSignInPolicy
     invitation: OidcInvitationContext | null
   }>
 ): Promise<OidcResolution> {
-  const { proof, provider, policy, invitation } = input
+  const { gateway, proof, provider, policy, invitation } = input
   if (
     proof.registrationId !== provider.registrationId ||
     proof.issuer !== provider.issuer ||
@@ -370,6 +375,13 @@ export async function resolveOidcAccount(
   // existing account. That includes a password acceptance of this very
   // invitation, so the invitation no longer creates anything.
   if ((inserted.rowCount ?? 0) === 0) return resolveExistingAccount(db, user, identity, guest)
+  // Before the invitation is locked, so its row is not held during the reads.
+  await grantWorkspaceChannelAgentsToNewUser({
+    db,
+    gateway,
+    userId: user.id,
+    operatorSub: user.id,
+  })
   if (
     creatingInvitation !== null &&
     !(await invitationQualifies(db, creatingInvitation, 'for_update'))

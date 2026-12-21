@@ -24,6 +24,7 @@ import {
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({
@@ -248,7 +249,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       req.internalService = { name: 'external-rest-api' }
       next()
     })
-    app.use(createExternalInvitationsRouter())
+    app.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
     app.use(createExternalAuthRouter({} as Parameters<typeof createExternalAuthRouter>[0]))
     app.use(
       (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) =>

@@ -2,6 +2,7 @@ import { beforeEach, vi } from 'vitest'
 import { describe, expect, it } from 'vitest'
 import type { DbClient } from '../src/db.js'
 import { ensureDefaultTeamAndGrants } from '../src/services/directory/adminProvisioning.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const dbMocks = vi.hoisted(() => ({ txQuery: vi.fn() }))
 const traceMocks = vi.hoisted(() => ({ appendPermissionEvents: vi.fn() }))
@@ -313,6 +314,7 @@ describe('provisionMemberFromAdmin', () => {
 
     const mod = await import('../src/services/directory/adminProvisioning.js')
     const result = await mod.provisionMemberFromAdmin({
+      gateway: fakeChannelGateway({ channels: [] }),
       adminId: 'admin-1',
       operatorSub: 'operator-admin-1',
       teamAssignments: [],
@@ -371,6 +373,7 @@ describe('provisionMemberFromAdmin', () => {
 
     const mod = await import('../src/services/directory/adminProvisioning.js')
     await mod.provisionMemberFromAdmin({
+      gateway: fakeChannelGateway({ channels: [] }),
       adminId: 'admin-1',
       operatorSub: 'operator-admin-1',
       teamAssignments: [],
@@ -426,6 +429,7 @@ describe('provisionMemberFromAdmin', () => {
 
     const mod = await import('../src/services/directory/adminProvisioning.js')
     await mod.provisionMemberFromAdmin({
+      gateway: fakeChannelGateway({ channels: [] }),
       adminId: 'admin-1',
       operatorSub: 'operator-admin-1',
       teamAssignments: [{ teamId: 'team-1', role: 'admin' }],
