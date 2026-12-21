@@ -57,6 +57,23 @@
 # `replayed` is set; null: no row). The cleanup delete adds 1 to `db.cleanups`
 # and zeroes the counts.
 #
+# The access checks (mode C). The stub answers the command lines of run_admission
+# and of its cleanup, and keeps in `state.json` under `admission`:
+#   mode, users   the stored access of lane-slack-a, set by `set-access`
+#   agent         whether the second person holds the agent
+#   member        the email of the active second person (absent: no such user)
+#   openedAt      true once an open channel gave the agent to everyone, until the
+#                 grant cleanup deletes those rows
+#   log, notices  the channel-reader lines and the fake provider lines added by the
+#                 messages sent so far
+#   operations    the admin operations done, in order, without their secrets
+# A test may set `admissionOutcome` ({"<number>": "admitted|refused|none"}) to give
+# a message another answer than the one its state asks for, `admissionNotice`
+# ({"<number>": true|false}) to do the same for its notice, and
+# `admissionOrigin` (default "email"; null: no row) for the identity read. The
+# secret of a call is checked against the environment's ADMIN_PASSWORD or the
+# session of the login, and is written to no file.
+#
 # `state.json` fields about channel-reader's redirect to the fake provider:
 #   nodeOptions               NODE_OPTIONS of clerum-channel-reader-config
 #                             (empty: the key is absent)
@@ -247,6 +264,11 @@ if ($line eq 'create -f -') {
   local $/;
   $stdin = <STDIN> // '';
 }
+my $control_api_exec = '-n control-plane exec deployment/control-api -i -c control-api -- node -';
+if ($line eq $control_api_exec) {
+  local $/;
+  $stdin = <STDIN> // '';
+}
 
 # Count this call against every action line and collect the ones that fire.
 my @fired = with_lock(sub {
@@ -299,6 +321,8 @@ for my $hit (@fired) {
   }
 }
 
+my $member_id = '00000000-0000-4000-8000-000000000002';
+
 sub manifest_objects {
   my ($file) = @_;
   open my $fh, '<', $file or fatal("cannot read $file: $!");
@@ -326,6 +350,73 @@ sub resource_of {
   return 'secrets' if $kind eq 'secret';
   return 'configmaps' if $kind eq 'configmap';
   fatal("no resource name for kind '$kind'");
+}
+
+# What the program of admin-operations.cjs prints in the control-api pod for one
+# operation, from the state: (stdout, message of a failure).
+sub admin_answer {
+  my ($state, $call) = @_;
+  my $admission = $state->{admission} //= {};
+  my ($operation, $input) = @$call{qw(operation input)};
+  my $session = 'fixture-admin-session';
+  if ($operation eq 'login') {
+    return ('', 'POST /api/v1/admin/auth/login: HTTP 401 Unauthorized')
+      unless $input->{username} eq 'admin' && $input->{password} eq ($ENV{ADMIN_PASSWORD} // '');
+    push @{ $admission->{operations} }, 'login';
+    return ("$session\n", '');
+  }
+  return ('', "$operation: HTTP 401 Unauthorized") unless ($call->{session} // '') eq $session;
+  my $json = JSON::PP->new->canonical;
+  if ($operation eq 'set-access' && $input->{channel} eq 'lane-slack-a') {
+    my $everyone;
+    if ($input->{mode} eq 'workspace') {
+      $everyone = { agent => 'chatllm', users => 1 };
+      $admission->{openedAt} = JSON::PP::true;
+      $admission->{agent} = JSON::PP::true if defined $admission->{member};
+    }
+    $admission->{mode} = $input->{mode};
+    push @{ $admission->{operations} }, "set-access $input->{mode}";
+    return ($json->encode({ channel => 'lane-slack-a', mode => $input->{mode}, grantedEveryone => $everyone }) . "\n", '');
+  }
+  if ($operation eq 'create-user' && $input->{email} =~ /^slack-lane-member-\d+\@evenfire\.local$/) {
+    return ('', 'POST /api/v1/admin/users: HTTP 409 email_already_exists') if defined $admission->{member};
+    $admission->{member} = $input->{email};
+    $admission->{agent} = JSON::PP::true if ($admission->{mode} // '') eq 'workspace';
+    push @{ $admission->{operations} }, 'create-user';
+    return (qq({"id":"$member_id"}\n), '');
+  }
+  if ($operation eq 'revoke-agent' && $input->{userId} eq $member_id && $input->{agent} eq 'chatllm') {
+    return ('', 'the user does not hold chatllm') unless $admission->{agent};
+    $admission->{agent} = JSON::PP::false;
+    push @{ $admission->{operations} }, 'revoke-agent';
+    return (qq({"userId":"$member_id","agentNames":[]}\n), '');
+  }
+  if ($operation eq 'retire-user' && $input->{idempotencyKey} =~ /^slack-lane-\d+$/) {
+    push @{ $admission->{operations} }, 'retire-user';
+    return (qq({"retired":null}\n), '')
+      unless defined $admission->{member} && $admission->{member} eq $input->{email};
+    delete $admission->{member};
+    return (qq({"retired":"$member_id"}\n), '');
+  }
+  fatal("unknown admin operation '$operation'");
+}
+
+# channel-reader's lines (channel-reader/src/main.ts) and the fake provider's
+# notice line for one message of the second person.
+sub admission_message {
+  my ($state, $number, $event_id) = @_;
+  my $admission = $state->{admission} //= {};
+  my $admitted = $admission->{agent} && ($admission->{mode} // '') eq 'workspace';
+  my $outcome = ($state->{admissionOutcome} // {})->{$number} // ($admitted ? 'admitted' : 'refused');
+  my $log = "[Main]   Provider Event: $event_id\n";
+  $log .= "[Main] Forwarding message to mcp-host...\n" if $outcome eq 'admitted';
+  if ($outcome eq 'refused') {
+    # One notice per cause, app, person and conversation in 24 hours.
+    my $notice = ($state->{admissionNotice} // {})->{$number} // !$admission->{notices};
+    $admission->{notices} .= qq({"event":"chat.postEphemeral","app":"A","ok":true,"user":"U00000002"}\n) if $notice;
+    $log .= "[Main] Ignoring unauthorized slack message from U00000002 in C00000001\n";
+  }
+  $admission->{log} .= $log;
 }
 
 my $state = read_state();
@@ -356,6 +447,14 @@ my %db_seed = (
   emailLinkOrigin => 'email',
 );
 my $db = { %db_seed, %{ $state->{db} // {} } };
+my $timestamp = '2026-12-21 21:55:33.674092+00';
+my %admission_sql = (
+  now => 'SELECT now()',
+  identity => "SELECT origin FROM external_channel_identities WHERE medium = 'slack' AND provider_scope_id = $team "
+    . "AND provider_account_id = 'U00000002' AND user_id = '$member_id' AND disabled_at IS NULL",
+  grants => "DELETE FROM user_agents WHERE agent_name = 'chatllm' AND created_at >= '$timestamp'; "
+    . "DELETE FROM user_contexts WHERE context_id = 'context1' AND created_at >= '$timestamp'",
+);
 my $reader_config = 'clerum-channel-reader-config';
 
 if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_env/) {
@@ -469,6 +568,7 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
       my $late = read_fixture("$dir/channel-reader-late.log");
       $out .= $late if $now - $state->{windowReadAt}[0] >= $late_after;
     }
+    $out .= ($state->{admission} // {})->{log} // '';
   }
 } elsif ($line eq '-n channels get pod channel-reader-pod -o jsonpath={.status.containerStatuses[0].restartCount}') {
   $out = '0';
@@ -481,7 +581,9 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
     $err = "error: the stub's replay fails in mode B\n";
   }
 } elsif ($mode eq 'C' && $line eq '-n channels logs fake-slack-provider-pod -c server') {
-  # The fake provider's log of the run: empty.
+  # The fake provider's log of the run: empty, but for the notices of the access
+  # checks.
+  $out = ($state->{admission} // {})->{notices} // '';
 } elsif ($mode eq 'C'
   && $line eq '-n channels logs -l app.kubernetes.io/name=workflow-approval-request-reader --tail=-1') {
   # The reader pods' log: empty.
@@ -511,6 +613,34 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   $db->{laneIdentities} = 0;
   $db->{laneUnmatched} = 0;
   $state->{db} = $db;
+} elsif ($mode eq 'C' && $line eq $control_api_exec) {
+  # `kubectl exec -i` runs `node -` with the lane's stdin as its program; only the
+  # first line of that program differs between calls. When the remote command ends
+  # with a status other than 0, kubectl adds its own line and ends with that status.
+  my ($call) = $stdin =~ /\AglobalThis\.LANE_ADMIN_CALL = (\{.*\})\n'use strict'\n/
+    or fatal('the program on stdin is not one of admin-operations.cjs');
+  ($out, my $message) = admin_answer($state, JSON::PP->new->utf8->decode($call));
+  if ($message ne '') {
+    $status = 1;
+    $err = "admin-operations: $message\ncommand terminated with exit code 1\n";
+  }
+} elsif ($mode eq 'C'
+  && $line =~ m{^-n channels exec fake-slack-provider-pod -c server -- node /app/server\.cjs admission (\d+) ([1-4])$}) {
+  my ($epoch, $number) = ($1, $2);
+  my $event_id = sprintf 'slack:T00000001:C00000001:%08x-0000-4000-8000-%012d', $epoch, 200 + $number;
+  $out = qq({"number":$number,"app":"A","providerEventId":"$event_id","status":200,"body":{"ok":true},"verdict":"handoff"}\n);
+  admission_message($state, $number, $event_id);
+} elsif ($mode eq 'C' && $line eq '-n mcp-host get host chatllm -o jsonpath={.spec.contextRef}') {
+  $out = 'context1';
+} elsif ($mode eq 'C' && $line eq "$psql$admission_sql{now}") {
+  $out = "$timestamp\n";
+} elsif ($mode eq 'C' && $line eq "$psql$admission_sql{identity}") {
+  my $origin = exists $state->{admissionOrigin} ? $state->{admissionOrigin} : 'email';
+  $out = "$origin\n" if defined $origin;
+} elsif ($mode eq 'C' && $line eq "$psql$admission_sql{grants}") {
+  # psql prints one command tag per statement of a -c string.
+  $out = "DELETE 1\nDELETE 1\n";
+  delete $state->{admission}{openedAt};
 } else {
   append_log("unknown $logged");
   fatal("unknown command line '$line'");
