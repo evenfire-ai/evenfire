@@ -335,6 +335,56 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(mergeSecret).toHaveBeenCalledOnce()
   })
 
+  it('an unreadable credentials Secret whose error carries no numeric code logs no status', async () => {
+    const marker = 'fixture-secret-read-failure-marker'
+    const cases = [
+      { label: 'plain error', failure: new Error(marker) },
+      {
+        label: 'string code',
+        failure: Object.assign(new Error(marker), { code: 'ECONNRESET' }),
+      },
+    ]
+    for (const { label, failure } of cases) {
+      fake.reset()
+      const warn = vi.spyOn(slackSharedWorkspaceLogger, 'warn')
+      const cluster = fakeSlackChannelCluster()
+      const mergeSecret = attachMergeSecret(cluster)
+      addStoredSlackChannel(cluster, 'a', BOT_A)
+      addStoredSlackChannel(cluster, 'b', BOT_B)
+      const getSecret = cluster.gateway.getSecret.getMockImplementation()!
+      cluster.gateway.getSecret.mockImplementation(async (name: string, namespace?: string) => {
+        if (name === 'cc-a-credentials') throw failure
+        return getSecret(name, namespace)
+      })
+      const token = fixtureBotToken('unreadable-no-status')
+      fake.identity(token, T1, BOT_C)
+
+      const res = await request(cluster.app())
+        .put('/admin/communication-channels/b/credentials')
+        .send({ 'slack-bot-token': token })
+
+      expect(res.status, label).toBe(503)
+      expect(res.body, label).toMatchObject({ code: 'slack_app_check_unavailable' })
+      expect(mergeSecret, label).not.toHaveBeenCalled()
+      const unreadable = warn.mock.calls
+        .map(call => call[0] as Record<string, unknown>)
+        .filter(line => line.event === 'slack_app_check_secret_unreadable')
+      // `toStrictEqual`: a `status: undefined` key would fail too.
+      expect(unreadable, label).toStrictEqual([
+        {
+          event: 'slack_app_check_secret_unreadable',
+          channel: 'channels/a',
+          savedChannel: 'channels/b',
+          errorName: 'Error',
+        },
+      ])
+      const logged = JSON.stringify(warn.mock.calls)
+      expect(logged, label).not.toContain(marker)
+      expect(logged, label).not.toContain('cc-a-credentials')
+      warn.mockRestore()
+    }
+  })
+
   it('a candidate Secret that cannot be read gives no verdict and stores nothing', async () => {
     const unavailable = {
       code: 'slack_app_check_unavailable',
@@ -428,6 +478,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
           channel: 'channels/a',
           savedChannel: `channels/${name}`,
           errorName: 'Error',
+          status: 403,
         },
       ])
       expect(JSON.stringify(warn.mock.calls), label).not.toContain(SECRET_FAILURE_MARKER)

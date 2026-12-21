@@ -1,5 +1,6 @@
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
+import { extractK8sStatus } from './resourceServiceHelpers.js'
 import { slackAuthTest } from './slackAuthTest.js'
 import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificationService.js'
 
@@ -347,9 +348,11 @@ async function appOfToken(botToken: string): Promise<TokenApp> {
 /**
  * What the save check knows about another channel: the answer for its stored
  * token, or `unreadable` when its credentials Secret could not be read for
- * another reason than a missing Secret (`errorName` is the error's class).
+ * another reason than a missing Secret (`errorName` is the error's class;
+ * `status` is the numeric status code of the Kubernetes error, or null when
+ * the error carries none).
  */
-type CandidateRead = TokenApp | { kind: 'unreadable'; errorName: string }
+type CandidateRead = TokenApp | { kind: 'unreadable'; errorName: string; status: number | null }
 
 export type SlackAppPerChannelVerdict =
   | { kind: 'unique' }
@@ -380,10 +383,11 @@ export type SlackAppPerChannelVerdict =
  * channel and holds no token is dropped without a log line. When the list request
  * fails (logged by error name only), when another channel's credentials Secret
  * cannot be read for another reason than a missing Secret (logged as
- * `slack_app_check_secret_unreadable`, by error name only), or when Slack gives
- * no verdict on the saved token or on another channel's token, and no other
- * channel was found with the same app, the save is not decided
- * (`slackUnavailable`).
+ * `slack_app_check_secret_unreadable`, with the error name and, when the
+ * Kubernetes error carries one, its numeric status code; never its message),
+ * or when Slack gives no verdict on the saved token or on another channel's
+ * token, and no other channel was found with the same app, the save is not
+ * decided (`slackUnavailable`).
  */
 export async function checkSlackAppPerChannel(
   gateway: K8sGateway,
@@ -445,10 +449,12 @@ export async function checkSlackAppPerChannel(
         )
       } catch (err) {
         // The Secret could not be read for another reason than a missing
-        // Secret: no verdict for this channel. Only the error's class is kept.
+        // Secret: no verdict for this channel. Only the error's class and its
+        // numeric status code, when it carries one, are kept.
         const unreadable: CandidateRead = {
           kind: 'unreadable',
           errorName: err instanceof Error ? err.name : typeof err,
+          status: extractK8sStatus(err),
         }
         return { channel, app: unreadable }
       }
@@ -480,6 +486,7 @@ export async function checkSlackAppPerChannel(
           channel: channel.ref,
           savedChannel: savedRef,
           errorName: app.errorName,
+          ...(app.status === null ? {} : { status: app.status }),
         },
         'Channel save check could not read the credentials Secret of another channel'
       )

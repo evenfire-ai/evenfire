@@ -254,8 +254,9 @@ channel in that namespace is compared with it.
   channels (logged as `slack_app_check_channel_list_failed`, with the error
   name only), or it could not read another channel's credentials Secret for
   another reason than a missing Secret (logged as
-  `slack_app_check_secret_unreadable`, with `channel`, `savedChannel` and
-  `errorName` only). A conflict found on another channel
+  `slack_app_check_secret_unreadable`, with `channel`, `savedChannel`,
+  `errorName` and, when the Kubernetes error carries a numeric status code,
+  `status`; never the error message). A conflict found on another channel
   still answers 409. This request saved nothing; try again.
 
 A sharing these checks do not see (a token stored before this check, or
