@@ -15,6 +15,7 @@ import {
   signExternalSessionToken,
   verifyExternalSessionToken,
 } from '../src/utils/auth/externalSessionAuthToken.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 // Session paths lock the user row FOR NO KEY UPDATE (owner Q-B): an FK
@@ -111,7 +112,7 @@ function quoteIdentifier(value: string): string {
 function app(): express.Express {
   const a = express()
   a.use(express.json())
-  a.use(createExternalInvitationsRouter())
+  a.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const message = err instanceof Error ? err.message : 'unknown route failure'

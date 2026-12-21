@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Client, Pool, type PoolClient } from 'pg'
 import type { AuthzKey, SessionHint } from '../src/services/gfsWatch/notifySchemas.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -781,7 +782,11 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
 
     const migrator = await pool.connect()
     try {
-      const login = googleLoginData({ email, name: 'slow login' }).then(
+      const login = googleLoginData({
+        gateway: fakeChannelGateway({ channels: [] }),
+        email,
+        name: 'slow login',
+      }).then(
         result => ({ ok: true as const, result }),
         (error: unknown) => ({ ok: false as const, error })
       )
