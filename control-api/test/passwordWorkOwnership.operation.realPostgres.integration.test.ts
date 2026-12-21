@@ -17,6 +17,7 @@ import {
   withMemberPasswordWorkLease,
 } from '../src/services/directory/membership.js'
 import { createSilentPasswordResetInvitation } from '../src/services/directory/passwordResetInvitations.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { createPostgresCommitReplyBlackhole } from './helpers/realPostgresCancellation.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
@@ -113,10 +114,16 @@ realPg('password-work operation preservation on PostgreSQL 16', () => {
       purpose: 'admin_desktop_access',
     })
     const result = await withMemberPasswordWorkLease(async lease => {
-      const accepted = await acceptInvitationForEmail(email, invitation.token, invitation.id)
+      const accepted = await acceptInvitationForEmail(
+        fakeChannelGateway({ channels: [] }),
+        email,
+        invitation.token,
+        invitation.id
+      )
       if (!('data' in accepted)) throw new Error('fixture acceptance failed')
       expect(await ownerCount()).toBe(1)
       return setInvitationPasswordForUser(
+        fakeChannelGateway({ channels: [] }),
         accepted.data.userId!,
         email,
         invitation.id,

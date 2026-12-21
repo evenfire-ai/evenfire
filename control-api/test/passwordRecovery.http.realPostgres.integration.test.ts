@@ -8,6 +8,7 @@ import {
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -82,7 +83,7 @@ realPg('R2-M1/R2-M2 public password authority contract on PostgreSQL 16', () => 
     controlApp.use(requireInternalToken)
     const controlApi = express.Router()
     controlApi.use('/external', requireInternalService('external-rest-api'))
-    controlApi.use(createExternalInvitationsRouter())
+    controlApi.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
     controlApi.use(createExternalAuthRouter({} as Parameters<typeof createExternalAuthRouter>[0]))
     controlApi.use(createExternalUsersRouter({} as Parameters<typeof createExternalUsersRouter>[0]))
     controlApp.use('/api/v1', controlApi)
@@ -134,7 +135,12 @@ realPg('R2-M1/R2-M2 public password authority contract on PostgreSQL 16', () => 
       teamAssignments: [],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationForEmail(email, invitation.token, invitation.id)
+    const accepted = await acceptInvitationForEmail(
+      fakeChannelGateway({ channels: [] }),
+      email,
+      invitation.token,
+      invitation.id
+    )
     expect(accepted).not.toHaveProperty('error')
     if (!('data' in accepted) || !accepted.data) throw new Error('invitation acceptance failed')
     const user = await db.pool.query('SELECT lifecycle_version FROM users WHERE id = $1', [
