@@ -200,6 +200,9 @@ async function harness(options: { withAdapter?: boolean } = {}) {
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
+    // The Slack context read (PR11) of a mention finds an empty conversation.
+    readHistory: vi.fn(async () => []),
+    readThread: vi.fn(async () => undefined),
     sendMessage: vi.fn(async (channelId: string, content: string, replyTo?: string) => {
       sent.push({ channelId, content, replyTo })
       return `sent-${sent.length}`
@@ -1453,6 +1456,8 @@ describe('Slack hand-offs that report their own failures', () => {
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
       fetchMessages: vi.fn(async () => []),
+      readHistory: vi.fn(async () => []),
+      readThread: vi.fn(async () => undefined),
       sendMessage: vi.fn(async (_channelId: string, content: string) => {
         sentBy[name]!.push(content)
         return 'sent'

@@ -360,6 +360,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     expect(sendOptions?.slackBlocks).toEqual([
       {
         type: 'section',
+        block_id: 'evenfire_notice:approval_requested',
         text: {
           type: 'mrkdwn',
           text: 'Approve workflow due-diligence-package?',
@@ -852,6 +853,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
         slackBlocks: [
           {
             type: 'section',
+            block_id: 'evenfire_notice:workflow_run_completed',
             text: {
               type: 'mrkdwn',
               text: '<@U123> Workflow due-diligence-package completed. Results are ready for the verified user.',

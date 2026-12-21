@@ -61,6 +61,11 @@ import {
 } from './rpcClient'
 import { logCaughtError } from './safeLog'
 import { TASK_NO_LONGER_AVAILABLE_TEXT } from './sendErrorText'
+import {
+  readSlackContext,
+  slackContextFailureReplyText,
+  slackContextReadKind,
+} from './slackContextRead'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -942,6 +947,7 @@ type ChannelReaderRpcClient = Pick<
 > & {
   authorizeProviderMessage?: RPCClient['authorizeProviderMessage']
   ingestChannelAttachment?: RPCClient['ingestChannelAttachment']
+  contextSenders?: RPCClient['contextSenders']
   downloadWorkflowResultByRun?: RPCClient['downloadWorkflowResultByRun']
   confirmSlackLinkSession?: RPCClient['confirmSlackLinkSession']
   confirmTeamsLinkSession?: RPCClient['confirmTeamsLinkSession']
@@ -1736,6 +1742,11 @@ export class ChannelReader {
       // The hand-off body is not validated, so a reader that predates the field
       // omits it; anything but an explicit true counts as not mentioned.
       mentionedTargetBot: handoff.mentionedTargetBot === true,
+      // The Slack context read decides its kind and removes the triggering
+      // message with these two, never with `messageId` (an edit identity) or
+      // `threadId` (derived, may be the message's own ts).
+      slackInboundThreadTs: inboundThreadTs,
+      slackMessageTs: messageTs,
     }
   }
 
@@ -3024,6 +3035,60 @@ export class ChannelReader {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
           continue
+        }
+
+        // Slack context read (PR11): a mention outside a 1:1 DM reads its thread
+        // or channel before the hand-off. A failed read ends the message here:
+        // no turn runs without the context it asked for. The Slack hand-off
+        // builder (`slackMessageFromHandoff`) refuses a body without the target,
+        // the workspace id or the message ts, so every Slack message it returns
+        // carries all three; only a hand-built message can lack them.
+        if (
+          msg.channelType === 'slack' &&
+          msg.mentionedTargetBot === true &&
+          msg.providerIdentity?.providerTarget &&
+          typeof msg.providerIdentity.providerWorkspaceId === 'string' &&
+          msg.slackMessageTs
+        ) {
+          const readKind = slackContextReadKind({
+            channelId: msg.channelId,
+            inboundThreadTs: msg.slackInboundThreadTs,
+            messageTs: msg.slackMessageTs,
+          })
+          if (readKind !== 'none') {
+            const read = await readSlackContext(
+              {
+                kind: readKind,
+                channelId: msg.channelId,
+                inboundThreadTs: msg.slackInboundThreadTs ?? null,
+                messageTs: msg.slackMessageTs,
+                maxMessages: config.slackContextMaxMessages,
+                providerTarget: msg.providerIdentity.providerTarget,
+                providerWorkspaceId: msg.providerIdentity.providerWorkspaceId,
+              },
+              {
+                readThread: adapter?.readThread?.bind(adapter),
+                readHistory: adapter?.readHistory?.bind(adapter),
+                contextSenders: this.rpcClient.contextSenders?.bind(this.rpcClient),
+                userAccounts: adapter?.readUserAccounts?.bind(adapter),
+              }
+            )
+            if (!read.ok) {
+              if (providerEventKey) {
+                this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
+              }
+              // Ids and the reason only: never message text.
+              logCaughtError('warn', 'slack_context_read_failed', read.error, {
+                reason: read.reason,
+                channelId: msg.channelId,
+                providerEventKey,
+                detail: read.detail,
+              })
+              await this.sendReply(msg, slackContextFailureReplyText(read.reason))
+              continue
+            }
+            runtimeMsg = { ...runtimeMsg, channelContext: read.channelContext }
+          }
         }
 
         // Forward to mcp-host

@@ -122,6 +122,9 @@ export const HELPER_LOOP_CONFIG_DIFFERS: ReadonlySet<keyof LoopConfig> = new Set
   'events',
   'contextManager',
   'onAttachments',
+  // The parent's Slack channel context block is the member's turn input; a
+  // helper's loop never carries it.
+  'modelOnlyContext',
 ])
 
 /**
