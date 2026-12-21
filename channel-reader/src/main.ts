@@ -19,6 +19,25 @@ import {
   telegramGroupPromptForReceivingBot,
   telegramGroupToolApprovalSentence,
 } from './approvalTextCommand'
+import {
+  QUESTION_AMBIGUOUS_LINE,
+  QUESTION_ANSWERED_LINE,
+  QUESTION_NOT_ANSWERED_LINE,
+  QUESTION_NOT_APPLIED_LINE,
+  QUESTION_SHARED_LINE,
+  QUESTION_TIMED_OUT_LINE,
+  QUESTION_WAITING_STATUS,
+  type QuestionReply,
+  isSharedQuestionSurface,
+  normalizeQuestionChannelId,
+  parseAskUserAction,
+  questionDelivery,
+  questionMessageOptions,
+  questionPromptText,
+  questionTypedAnswer,
+  selectionForAskIndex,
+  typedReplyNeedsMention,
+} from './askUserAction'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
 import {
@@ -155,6 +174,27 @@ interface PendingApprovalState {
   toolDisplayName?: string
   startResultPollingFallback?: () => void
   updateStatusAfterDecision?: (content: string) => Promise<void>
+}
+
+/**
+ * One open question for a task. Kept apart from pending approvals so storing
+ * it does not retire another prompt in the session.
+ */
+interface PendingQuestionState {
+  taskId: string
+  requestId: string
+  userId: string
+  actionToken: string
+  options: string[]
+  body: string
+  ordinal: number
+  originalMessage: Message
+  createdAt: Date
+  promptMessageId?: string
+  resolved: boolean
+  nativeThread: boolean
+  freeze: (line: string) => Promise<void>
+  watchResult?: () => void
 }
 
 /**
@@ -575,7 +615,7 @@ function toolApprovalActionValue(code: 'a' | 'l' | 'c' | 's' | 'd', actionToken:
   return `tool:${code}:${actionToken}`
 }
 
-function parseToolApprovalAction(content: string): ParsedToolApproval | null {
+export function parseToolApprovalAction(content: string): ParsedToolApproval | null {
   const trimmed = content.trim()
   const match = TOOL_APPROVAL_ACTION_RE.exec(trimmed)
   if (!match) return UNKNOWN_TOOL_APPROVAL_RE.test(trimmed) ? { rejected: true } : null
@@ -945,6 +985,7 @@ type ChannelReaderRpcClient = Pick<
   downloadWorkflowResultByRun?: RPCClient['downloadWorkflowResultByRun']
   confirmSlackLinkSession?: RPCClient['confirmSlackLinkSession']
   confirmTeamsLinkSession?: RPCClient['confirmTeamsLinkSession']
+  answerQuestion?: RPCClient['answerQuestion']
 }
 
 type ChannelType = ChannelAdapter['channelType']
@@ -1060,6 +1101,10 @@ export class ChannelReader {
    * (pendingApprovalStoreKey).
    */
   private pendingApprovals: Map<string, PendingApprovalState> = new Map()
+  /** Open and answered questions, keyed like a pending approval. Not storePendingApproval. */
+  private pendingQuestions: Map<string, PendingQuestionState> = new Map()
+  private questionOrdinalByTask: Map<string, number> = new Map()
+  private questionResultPolls = new Set<string>()
   /**
    * Recently processed provider events keyed by the stable provider event id
    * (scoped to the receiving CommunicationChannel when the message names one),
@@ -2763,6 +2808,26 @@ export class ChannelReader {
         const runtimeContent = contentWithoutAddressedBotMention(msg)
         let runtimeMsg: Message =
           runtimeContent === msg.content ? msg : { ...msg, content: runtimeContent }
+        const askUserAction = parseAskUserAction(runtimeContent)
+        if (askUserAction) {
+          if (providerEventKey) {
+            this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
+          }
+          const pending = this.pendingQuestionByToken(msg, askUserAction.token)
+          const selection = pending
+            ? selectionForAskIndex(askUserAction.index, pending.options)
+            : null
+          if (!pending || !selection) {
+            await this.sendReply(msg, QUESTION_NOT_APPLIED_LINE)
+            continue
+          }
+          const applied = await this.submitQuestionAnswer(msg, pending, {
+            status: 'answered',
+            selection,
+          })
+          if (!applied) await this.sendReply(msg, QUESTION_NOT_APPLIED_LINE)
+          continue
+        }
         const toolApprovalAction = parseToolApprovalAction(runtimeContent)
         if (toolApprovalAction && 'rejected' in toolApprovalAction) {
           if (providerEventKey) {
@@ -3026,6 +3091,14 @@ export class ChannelReader {
           continue
         }
 
+        const typedQuestion = await this.tryTypedQuestionAnswer(runtimeMsg)
+        if (typedQuestion === 'handled') {
+          if (providerEventKey) {
+            this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
+          }
+          continue
+        }
+
         // Forward to mcp-host
         console.log('[Main] Forwarding message to mcp-host...')
 
@@ -3047,6 +3120,10 @@ export class ChannelReader {
           const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
 
           if (response.success && response.status === 'waiting_approval' && response.approval) {
+            if (response.approval.reason === 'question_required' || response.approval.question) {
+              await this.deliverSyncQuestion(msg, response.approval)
+              continue
+            }
             const { taskId, requestId, userId } = response.approval
             console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
             const actionToken = newToolApprovalActionToken()
@@ -3457,6 +3534,198 @@ export class ChannelReader {
     return null
   }
 
+  private questionStoreKey(msg: Message, taskId: string): string {
+    return this.pendingApprovalStoreKey(msg, taskId)
+  }
+
+  private nextQuestionOrdinal(msg: Message, taskId: string): number {
+    const key = this.questionStoreKey(msg, taskId)
+    const next = (this.questionOrdinalByTask.get(key) ?? 0) + 1
+    this.questionOrdinalByTask.set(key, next)
+    return next
+  }
+
+  private openQuestionForTask(msg: Message, taskId: string): PendingQuestionState | undefined {
+    const pending = this.pendingQuestions.get(this.questionStoreKey(msg, taskId))
+    return pending && !pending.resolved ? pending : undefined
+  }
+
+  private rememberQuestion(msg: Message, entry: PendingQuestionState): void {
+    this.pendingQuestions.set(this.questionStoreKey(msg, entry.taskId), entry)
+  }
+
+  private pendingQuestionByToken(msg: Message, actionToken: string): PendingQuestionState | null {
+    const channelScope = this.pendingApprovalChannelScope(msg)
+    for (const pending of this.pendingQuestions.values()) {
+      if (
+        !pending.resolved &&
+        pending.actionToken === actionToken &&
+        pending.originalMessage.sender === msg.sender &&
+        this.pendingApprovalChannelScope(pending.originalMessage) === channelScope
+      ) {
+        return pending
+      }
+    }
+    return null
+  }
+
+  /** Same sender, same bot, same thread. A Slack DM has no thread id. */
+  private openQuestionsForReply(msg: Message): PendingQuestionState[] {
+    const channelScope = this.pendingApprovalChannelScope(msg)
+    const channelId = normalizeQuestionChannelId(msg.channelId)
+    const slackDm = msg.channelType === 'slack' && msg.channelId.startsWith('D')
+    const found: PendingQuestionState[] = []
+    for (const pending of this.pendingQuestions.values()) {
+      if (pending.resolved) continue
+      if (pending.originalMessage.sender !== msg.sender) continue
+      if (this.pendingApprovalChannelScope(pending.originalMessage) !== channelScope) continue
+      if (normalizeQuestionChannelId(pending.originalMessage.channelId) !== channelId) continue
+      if (!slackDm && (pending.originalMessage.threadId ?? '') !== (msg.threadId ?? '')) continue
+      found.push(pending)
+    }
+    return found
+  }
+
+  private async submitQuestionAnswer(
+    msg: Message,
+    pending: PendingQuestionState,
+    answer: QuestionReply
+  ): Promise<boolean> {
+    if (!this.rpcClient.answerQuestion) return false
+    const result = await this.rpcClient.answerQuestion({
+      userId: pending.userId,
+      requestId: pending.requestId,
+      channelType: msg.channelType,
+      channelId: pending.originalMessage.channelId,
+      ...(answer.status === 'skipped' ? { status: 'skipped' as const } : {}),
+      ...(answer.status === 'answered' && 'selection' in answer
+        ? { selection: answer.selection }
+        : {}),
+      ...(answer.status === 'answered' && 'text' in answer ? { text: answer.text } : {}),
+    })
+    if (!result.success) return false
+    pending.resolved = true
+    const line = answer.status === 'skipped' ? QUESTION_NOT_ANSWERED_LINE : QUESTION_ANSWERED_LINE
+    await pending.freeze(line)
+    pending.watchResult?.()
+    return true
+  }
+
+  /**
+   * A typed reply to the one open question. It does not call sendMessage.
+   * Returns handled when the message belongs to that question, including a
+   * shared-room reply that does not name this bot.
+   */
+  private async tryTypedQuestionAnswer(msg: Message): Promise<'none' | 'handled'> {
+    const open = this.openQuestionsForReply(msg)
+    if (open.length === 0) return 'none'
+    if (open.length > 1) {
+      await this.sendReply(msg, QUESTION_AMBIGUOUS_LINE)
+      return 'handled'
+    }
+    const pending = open[0]!
+    if (typedReplyNeedsMention(msg) && msg.mentionedTargetBot !== true) return 'handled'
+    const answer = questionTypedAnswer(msg.content, pending.options)
+    if (!answer) {
+      await this.sendReply(msg, QUESTION_NOT_APPLIED_LINE)
+      return 'handled'
+    }
+    const applied = await this.submitQuestionAnswer(msg, pending, answer)
+    if (!applied) await this.sendReply(msg, QUESTION_NOT_APPLIED_LINE)
+    return 'handled'
+  }
+
+  /** Email and any send that already returned waiting_approval. No approval row. */
+  private async deliverSyncQuestion(
+    msg: Message,
+    approval: NonNullable<MessageResponse['approval']>
+  ): Promise<void> {
+    if (this.openQuestionForTask(msg, approval.taskId)) return
+    const ordinal = this.nextQuestionOrdinal(msg, approval.taskId)
+    const actionToken = newToolApprovalActionToken()
+    const options = approval.question?.options ?? []
+    const body = questionPromptText({
+      question: approval.question?.question ?? QUESTION_SHARED_LINE,
+      options,
+      shared: isSharedQuestionSurface(msg),
+      numbered: msg.channelType === 'email',
+    })
+    const sentId = await this.sendReply(
+      msg,
+      body,
+      undefined,
+      questionMessageOptions(msg.channelType, body, options, actionToken)
+    )
+    let frozen = false
+    const entry: PendingQuestionState = {
+      taskId: approval.taskId,
+      requestId: approval.requestId,
+      userId: approval.userId,
+      actionToken,
+      options: [...options],
+      body,
+      ordinal,
+      originalMessage: msg,
+      createdAt: new Date(),
+      promptMessageId: sentId,
+      resolved: false,
+      nativeThread: false,
+      freeze: async (line: string) => {
+        if (frozen) return
+        frozen = true
+        if (!sentId) {
+          await this.sendReply(msg, line)
+          return
+        }
+        const adapter = this.adapterForMessage(msg)
+        if (!adapter) return
+        await adapter.editMessage(this.replyChannelId(msg), sentId, line)
+      },
+      watchResult: () => {
+        void this.pollSyncQuestionResult(msg, approval.taskId)
+      },
+    }
+    this.rememberQuestion(msg, entry)
+  }
+
+  /** The sync path has no progress stream. Read the result until the turn ends. */
+  private async pollSyncQuestionResult(msg: Message, taskId: string): Promise<void> {
+    const key = this.questionStoreKey(msg, taskId)
+    if (this.questionResultPolls.has(key)) return
+    this.questionResultPolls.add(key)
+    const deadline = Date.now() + RESULT_POLL_FALLBACK_TIMEOUT_MS
+    try {
+      while (Date.now() < deadline) {
+        await this.sleepImpl(RESULT_POLL_FALLBACK_INTERVAL_MS)
+        let result: MessageResponse
+        try {
+          result = await this.rpcClient.getTaskResult(taskId, msg)
+        } catch (err) {
+          logCaughtError('error', 'question_result_poll_failed', err, { taskId })
+          return
+        }
+        const nextQuestion = result.approval
+        if (
+          result.status === 'waiting_approval' &&
+          nextQuestion &&
+          (nextQuestion.reason === 'question_required' || nextQuestion.question) &&
+          nextQuestion.requestId !== this.pendingQuestions.get(key)?.requestId
+        ) {
+          await this.deliverSyncQuestion(msg, nextQuestion)
+          continue
+        }
+        if (result.status === 'waiting_approval' || result.status === 'pending') continue
+        if (!result.status && result.success !== false) return
+        if (result.success && result.response) {
+          await this.sendReply(msg, result.response, result.attachments)
+        }
+        return
+      }
+    } finally {
+      this.questionResultPolls.delete(key)
+    }
+  }
+
   /**
    * The store key of an entry: the receiving bot's scope and the task id. When
    * two of our bots forward one chat message, mcp-host admits each bot's
@@ -3604,6 +3873,10 @@ export class ChannelReader {
     if (!response.taskId) {
       console.log('[Main] No taskId returned from async send, using its answer')
       if (response.success && response.status === 'waiting_approval' && response.approval) {
+        if (response.approval.reason === 'question_required' || response.approval.question) {
+          await this.deliverSyncQuestion(msg, response.approval)
+          return 'ok'
+        }
         const { taskId, requestId, userId } = response.approval
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
         const actionToken = newToolApprovalActionToken()
@@ -3709,6 +3982,9 @@ export class ChannelReader {
 
       let statusEditQueue: Promise<void> = Promise.resolve()
       let acceptProgressUpdates = true
+      // The status bubble was a question and is now frozen. Later progress and
+      // the final answer post a new message instead of editing it.
+      let questionStatusFrozen = false
 
       // 'final' writes a terminal text: always queued, a failure is rethrown.
       // 'status' is any other write: refused once the run's terminal text is
@@ -3772,6 +4048,7 @@ export class ChannelReader {
 
       // A note about the run that is not its answer.
       const showNote = (note: string, bubbleText: string = note): Promise<void> => {
+        if (questionStatusFrozen) return sendForRun(bubbleText).then(() => undefined)
         if (!nativeStatus) return editStatus(bubbleText, 'status')
         nativeStatus.show({ kind: 'step', text: note })
         return Promise.resolve()
@@ -3784,7 +4061,15 @@ export class ChannelReader {
       // native run), below a prompt still being posted. A failed send rejects;
       // Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
-        if (nativeStatus || statusMessageId === undefined) {
+        const openQuestion = this.openQuestionForTask(msg, taskId)
+        if (openQuestion) {
+          openQuestion.resolved = true
+          const line =
+            text === QUESTION_TIMED_OUT_LINE ? QUESTION_TIMED_OUT_LINE : QUESTION_NOT_ANSWERED_LINE
+          await openQuestion.freeze(line)
+          if (text === QUESTION_TIMED_OUT_LINE) return
+        }
+        if (nativeStatus || statusMessageId === undefined || questionStatusFrozen) {
           await nativeThreadSettled()
           await sendForRun(text)
           return
@@ -3851,6 +4136,103 @@ export class ChannelReader {
         nativeStatus?.clear()
       }
 
+      const deliverQuestionPrompt = async (params: {
+        requestId: string
+        userId: string
+        question: string
+        options: string[]
+      }): Promise<void> => {
+        if (finalDelivered || terminalDeliveryStarted) return
+        if (this.openQuestionForTask(msg, taskId)) return
+        const stored = this.pendingQuestions.get(this.questionStoreKey(msg, taskId))
+        if (stored?.requestId === params.requestId) return
+        const ordinal = this.nextQuestionOrdinal(msg, taskId)
+        const actionToken = newToolApprovalActionToken()
+        const nativeThread = nativeStatus !== null
+        const delivery =
+          nativeThread ||
+          statusMessageId === undefined ||
+          questionDelivery(ordinal) === 'new-message'
+            ? 'new-message'
+            : 'edit-status'
+        const body = questionPromptText({
+          question: params.question,
+          options: params.options,
+          shared: isSharedQuestionSurface(msg),
+          numbered: msg.channelType === 'email',
+        })
+        const promptOptions = questionMessageOptions(
+          msg.channelType,
+          body,
+          params.options,
+          actionToken
+        )
+        const promptText = msg.channelType === 'slack' ? escapeSlackText(body) : body
+        let frozen = false
+        const entry: PendingQuestionState = {
+          taskId,
+          requestId: params.requestId,
+          userId: params.userId,
+          actionToken,
+          options: params.options,
+          body: promptText,
+          ordinal,
+          originalMessage: msg,
+          createdAt: new Date(),
+          promptMessageId: delivery === 'edit-status' ? statusMessageId : undefined,
+          resolved: false,
+          nativeThread,
+          freeze: async (line: string) => {
+            if (frozen) return
+            frozen = true
+            const keepText = nativeThread && line !== QUESTION_NOT_ANSWERED_LINE
+            const text = keepText ? promptText : line
+            if (delivery === 'edit-status') {
+              // Status edits stop once the terminal latch is set. This line
+              // replaces the question, so the latch is lifted for this write.
+              const heldTerminal = terminalDeliveryStarted
+              terminalDeliveryStarted = false
+              try {
+                await editStatus(text, 'status')
+              } finally {
+                terminalDeliveryStarted = heldTerminal
+              }
+              questionStatusFrozen = true
+            } else if (entry.promptMessageId) {
+              try {
+                await adapter.editMessage(responseChannelId, entry.promptMessageId, text, {
+                  runId: taskId,
+                })
+              } catch (err) {
+                logCaughtError('error', 'question_freeze_failed', err, { taskId })
+              }
+            }
+            nativeStatus?.clear()
+            acceptProgressUpdates = true
+          },
+        }
+        this.rememberQuestion(msg, entry)
+        acceptProgressUpdates = false
+        if (nativeThread) nativeStatus?.show({ kind: 'step', text: QUESTION_WAITING_STATUS })
+        if (delivery === 'edit-status') {
+          await editStatus(promptText, 'status', promptOptions)
+          return
+        }
+        try {
+          const promptMessageId = await adapter.sendMessage(
+            responseChannelId,
+            promptText,
+            replyTarget,
+            undefined,
+            { ...promptOptions, runId: taskId }
+          )
+          if (promptMessageId) entry.promptMessageId = promptMessageId
+        } catch (err) {
+          logCaughtError('error', 'question_prompt_failed', err, { taskId })
+          this.pendingQuestions.delete(this.questionStoreKey(msg, taskId))
+        }
+      }
+
       const deliverApprovalPrompt = async (params: {
         requestId: string
         userId: string
@@ -3860,7 +4242,18 @@ export class ChannelReader {
         notificationRendered: boolean
         /** The `suspended` event's displayName; absent when the prompt comes from a task result. */
         toolDisplayName?: string
+        reason?: string
+        question?: { question: string; options?: string[] }
       }): Promise<void> => {
+        if (params.reason === 'question_required' || params.question) {
+          await deliverQuestionPrompt({
+            requestId: params.requestId,
+            userId: params.userId,
+            question: params.question?.question ?? QUESTION_SHARED_LINE,
+            options: params.question?.options ?? [],
+          })
+          return
+        }
         if (finalDelivered || terminalDeliveryStarted) return
         const existing = this.pendingApprovals.get(this.pendingApprovalStoreKey(msg, taskId))
         if (statusMessageId === undefined) {
@@ -3968,6 +4361,8 @@ export class ChannelReader {
               notificationRendered: Boolean(result.approval.notification),
               shellCard: readShellCard(result.approval.shellCard),
               ...lastingGrantState(result.approval),
+              reason: result.approval.reason,
+              question: result.approval.question,
             })
             return false
           }
@@ -4005,6 +4400,19 @@ export class ChannelReader {
 
           try {
             if (result.success && result.response) {
+              const openQuestion = this.openQuestionForTask(msg, taskId)
+              if (openQuestion) {
+                openQuestion.resolved = true
+                const line =
+                  result.response === QUESTION_TIMED_OUT_LINE
+                    ? QUESTION_TIMED_OUT_LINE
+                    : QUESTION_NOT_ANSWERED_LINE
+                await openQuestion.freeze(line)
+              }
+              if (msg.channelType === 'slack' && result.response === QUESTION_TIMED_OUT_LINE) {
+                endRun()
+                return true
+              }
               const finalText = formatFinalMessage(msg.channelType, streamSteps(), result.response)
               if (msg.channelType === 'slack') {
                 await nativeThreadSettled()
@@ -4019,7 +4427,7 @@ export class ChannelReader {
                     }),
                     taskId,
                     retryWhenNothingPosted: false,
-                    ...(statusMessageId === undefined
+                    ...(statusMessageId === undefined || questionStatusFrozen
                       ? {}
                       : {
                           edit: (content: string, fallbackText?: string) =>
@@ -4158,6 +4566,7 @@ export class ChannelReader {
         onProgress: (steps: ProgressStep[]) => {
           // Tool progress is activity: it moves the poll deadline.
           if (!noteRunActivity()) return
+          if (questionStatusFrozen && !nativeStatus) return
           if (!nativeStatus) {
             void editStatus(formatProgressUpdate(steps), 'status')
             return
@@ -4201,6 +4610,8 @@ export class ChannelReader {
           // so a failed task-result read below does not offer one.
           let grantState = lastingGrantState(suspended)
           let shellCard = readShellCard(suspended.shellCard)
+          let question = suspended.question
+          let reason = suspended.reason
           // A final answer read here is shown below instead of the prompt.
           let heldOutcome: MessageResponse | null = null
           try {
@@ -4214,6 +4625,8 @@ export class ChannelReader {
               notificationRendered = true
               grantState = lastingGrantState(result.approval)
               shellCard = readShellCard(result.approval.shellCard)
+              question = result.approval.question ?? question
+              reason = result.approval.reason ?? reason
             } else if (
               result.success === false ||
               result.status === 'completed' ||
@@ -4257,6 +4670,8 @@ export class ChannelReader {
             notificationRendered,
             shellCard,
             ...grantState,
+            reason,
+            question,
             ...(typeof suspended.displayName === 'string' && suspended.displayName.trim()
               ? { toolDisplayName: suspended.displayName.trim() }
               : {}),

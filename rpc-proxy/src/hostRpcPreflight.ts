@@ -266,7 +266,7 @@ function parseRoute(req: AuthedRequest): ParseResult {
     return { value: { ...base, taskId } }
   }
 
-  if (route.includes('/approvals/')) {
+  if (route.includes('/approvals/') || route.endsWith('/questions/answer')) {
     if (!hostRef) return fail('hostRef is required')
     const body = req.body as Record<string, unknown> | null | undefined
     const validation = validateHostApprovalRequestId(body?.toolCallId || body?.requestId)

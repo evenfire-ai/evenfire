@@ -689,6 +689,20 @@ const clerum = Object.freeze({
         hostRefs,
         ...options,
       }),
+    answerQuestion: (
+      hostRef: string,
+      taskId: string,
+      toolCallId: string,
+      answer: { selection?: string; text?: string; status?: 'skipped' },
+      hostRefs?: string[]
+    ) =>
+      ipcRenderer.invoke('rpc:answerQuestion', {
+        hostRef,
+        taskId,
+        toolCallId,
+        hostRefs,
+        ...answer,
+      }),
     denyToolCall: (
       hostRef: string,
       taskId: string,

@@ -34,6 +34,7 @@ import { parseSessionKey } from '../../../session/types'
 import { projectGfsApproval } from '../../../visualInput/suspension'
 import { type ApprovalMode, normalizeApprovalMode } from '../../approval/approvalMode'
 import { ConversationError, ConversationErrorCode } from '../../errors'
+import { ASK_USER_WAIT_MS } from '../../tools/askUserPolicy'
 import {
   type ChatMessage,
   type Conversation,
@@ -1121,7 +1122,11 @@ export class SqliteConversationStore implements ConversationStore {
       source_message: approval.sourceMessage ? JSON.stringify(approval.sourceMessage) : null,
       registered_at: now / 1000,
       expires_at:
-        (now + (this.opts.pendingApprovalTtlMs ?? DEFAULT_PENDING_APPROVAL_TTL_MS)) / 1000,
+        (now +
+          (approval.reason === 'question_required'
+            ? ASK_USER_WAIT_MS
+            : (this.opts.pendingApprovalTtlMs ?? DEFAULT_PENDING_APPROVAL_TTL_MS))) /
+        1000,
       trace_context: approval.traceContext ? JSON.stringify(approval.traceContext) : null,
       // U5 — durable connect_required discriminator + oauth server, so a
       // cold restart rehydrates the reactive-consent suspension (never a generic

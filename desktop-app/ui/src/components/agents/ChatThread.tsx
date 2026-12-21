@@ -767,6 +767,13 @@ export function ChatThread({
                 }
               : undefined
           }
+          onAnswerQuestion={
+            canAct && si?.reason === 'question_required' && selectedAgent && taskId
+              ? answer => {
+                  void window.clerum.rpc.answerQuestion(selectedAgent, taskId, si.requestId, answer)
+                }
+              : undefined
+          }
           onCancel={canCancel ? () => onCancelTask!(taskId!) : undefined}
           onConnect={
             // U5: a connect_required suspension opens the provider OAuth flow,

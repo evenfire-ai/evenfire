@@ -224,8 +224,13 @@ const spawnThenAnswer: Respond = messages => {
  * (control-api/test/services.mcpHostNativeToolNames.test.ts names the same
  * exception). Once the fixture records a name, the test below fails until it
  * is removed here.
+ *
+ * `ask_user` is in NativeToolRegistry but only on an interactive channel turn
+ * (`includeAskUser`), which the producer's chat contexts do not set. It
+ * suspends for the person's answer and is never an approval-configurable tool,
+ * so neither the fixture nor control-api's catalog lists it.
  */
-const REGISTERED_OUTSIDE_THE_PRODUCER_FIXTURE: readonly string[] = [SPAWN]
+const REGISTERED_OUTSIDE_THE_PRODUCER_FIXTURE: readonly string[] = [SPAWN, 'ask_user']
 
 describe('clerum__spawn_agent registration', () => {
   it('registered on a channel turn with the flag on, and counted as a native tool', async () => {

@@ -701,9 +701,10 @@ describe('T2 — independence matrix (I1, I2 with deviation D1)', () => {
         // I1: natives depend on native mode only; auto hides exactly the generators.
         const nonBridgeNatives = (tools: string[]) =>
           tools.filter(name => !isMcp(name) && !BRIDGE_TOOL_NAMES.has(name)).sort()
-        expect(nonBridgeNatives(direct.tools)).toEqual(DEV_NATIVES)
+        const withQuestion = (names: string[]) => [...names, 'ask_user'].sort()
+        expect(nonBridgeNatives(direct.tools)).toEqual(withQuestion(DEV_NATIVES))
         expect(nonBridgeNatives(auto.tools)).toEqual(
-          DEV_NATIVES.filter(name => !GENERATORS.includes(name))
+          withQuestion(DEV_NATIVES.filter(name => !GENERATORS.includes(name)))
         )
         expect(DEV_NATIVES).toEqual(expect.arrayContaining(GENERATORS))
         expect(auto.tools).toEqual(expect.arrayContaining(BRIDGE))
@@ -770,9 +771,18 @@ describe('I4 — native direct sends exactly what origin/dev sends', () => {
       expect(run.providerCalls).toHaveLength(1)
       const { tools, messages } = run.providerCalls[0]
       const expected = NATIVE_DIRECT_DEV_BASELINE[key]
-      expect(names(tools)).toEqual(expected.toolNames)
-      expect(sha256(withoutMachinePaths(JSON.stringify(tools)))).toBe(expected.toolsSha256)
-      expect(sha256(withoutMachinePaths(systemText(messages)))).toBe(expected.systemSha256)
+      // A channel turn adds ask_user. The dev baseline is the catalog without it.
+      expect(names(tools)).toContain('ask_user')
+      const withoutQuestion = tools.filter(tool => tool.name !== 'ask_user')
+      expect(names(withoutQuestion)).toEqual(expected.toolNames)
+      expect(sha256(withoutMachinePaths(JSON.stringify(withoutQuestion)))).toBe(
+        expected.toolsSha256
+      )
+      const systemWithoutQuestion = withoutMachinePaths(systemText(messages))
+        .split('\n')
+        .filter(line => !line.startsWith('- **ask_user**:'))
+        .join('\n')
+      expect(sha256(systemWithoutQuestion)).toBe(expected.systemSha256)
     }
   )
 })

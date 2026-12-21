@@ -1317,8 +1317,9 @@ build_image "webhook-gateway" \
   "clerum/webhook-gateway:test"
 
 build_image "channel-reader" \
-  "${PROJECT_DIR}/channel-reader" \
-  "clerum/channel-reader:test"
+  "${PROJECT_DIR}" \
+  "clerum/channel-reader:test" \
+  "${PROJECT_DIR}/channel-reader/Dockerfile"
 
 build_image "workflow-approval-request-reader" \
   "${PROJECT_DIR}/workflow-approval-request-reader" \

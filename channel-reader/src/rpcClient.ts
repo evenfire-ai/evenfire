@@ -93,6 +93,8 @@ export interface MessageResponse {
     alwaysApproveAllowed?: false
     /** Present on an auto shell card. Absent means today's approve / always / deny buttons. */
     shellCard?: ShellCardDescriptor
+    reason?: 'approval_required' | 'connect_required' | 'question_required'
+    question?: { question: string; options?: string[] }
   }
 }
 
@@ -763,6 +765,50 @@ export class RPCClient {
     } catch (error) {
       logCaughtError('error', 'rpc_approval_failed', error)
       // The call threw: mcp-host may or may not have applied the approval.
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+        outcomeUnknown: true,
+      }
+    }
+  }
+
+  /**
+   * Resume a question. This is not an approval. A skipped answer sends no text.
+   */
+  async answerQuestion(input: {
+    userId: string
+    requestId: string
+    channelType: string
+    channelId: string
+    selection?: string
+    text?: string
+    status?: 'skipped'
+  }): Promise<ApprovalDecisionResult> {
+    const skipped = input.status === 'skipped'
+    try {
+      const response = await fetch(`${this.baseUrl}/v1/runtime/questions/answer`, {
+        method: 'POST',
+        headers: this.runtimeHeaders({
+          channelType: input.channelType as ChannelReaderRuntimeSource['channelType'],
+          channelId: input.channelId,
+          sender: input.userId,
+        }),
+        body: JSON.stringify({
+          userId: input.userId,
+          requestId: input.requestId,
+          channelType: input.channelType,
+          channelId: input.channelId,
+          ...(skipped ? { status: 'skipped' } : {}),
+          ...(!skipped && input.selection ? { selection: input.selection } : {}),
+          ...(!skipped && input.text ? { text: input.text } : {}),
+        }),
+      })
+      return approvalDecisionResult(
+        (await response.json()) as { success?: boolean; error?: string; code?: string }
+      )
+    } catch (error) {
+      logCaughtError('error', 'rpc_question_answer_failed', error)
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',

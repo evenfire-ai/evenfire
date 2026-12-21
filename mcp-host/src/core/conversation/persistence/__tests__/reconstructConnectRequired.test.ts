@@ -20,6 +20,7 @@ import { buildConnectRequiredApproval } from '../../../extensions/mcpApprovalGat
 import { SimpleEventEmitter } from '../../../orchestration/eventEmitter'
 import { ConversationState, type PendingApproval } from '../../../types'
 import { ConversationManager } from '../../conversation'
+import { pendingApprovalWireFields } from '../../pendingApprovalView'
 import { reconstructPendingApproval } from '../reconstruct'
 import { type StoreHandle, makeSqliteStore } from './testHelpers'
 
@@ -77,6 +78,23 @@ describe('U5 — connect_required durable round-trip', () => {
     expect(rehydrated.reason).toBe('connect_required')
     expect(rehydrated.mcpServerName).toBe('monday')
     expect(rehydrated.tool_name).toBe('monday__list_boards')
+  })
+
+  it('keeps question_required and does not offer Always approve', async () => {
+    const approval: PendingApproval = {
+      request_id: 'req-question-1',
+      tool_name: 'ask_user',
+      parameters: { question: 'Which quarter?', options: ['Q1', 'Q2'] },
+      description: 'A choice is needed',
+      tool_call_id: 'call-q',
+      context_snapshot: [],
+      reason: 'question_required',
+      authorization_scope: 'exact_invocation',
+    }
+    const { approval: rehydrated } = await roundTrip(approval)
+    expect(rehydrated.reason).toBe('question_required')
+    expect(rehydrated.authorization_scope).toBe('exact_invocation')
+    expect(pendingApprovalWireFields(rehydrated).alwaysApproveAllowed).toBe(false)
   })
 
   it('a generic HITL approval rehydrates with no reason/mcpServerName', async () => {

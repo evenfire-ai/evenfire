@@ -61,6 +61,7 @@ const HOST_EDGE_RPC_PROXY_ROUTE_SCOPES = Object.freeze({
   'POST /v1/runtime/messages': 'host:message:invoke',
   'POST /v1/runtime/approvals/approve': 'host:approval:write',
   'POST /v1/runtime/approvals/deny': 'host:approval:write',
+  'POST /v1/runtime/questions/answer': 'host:approval:write',
   'GET /v1/runtime/sessions/search': 'host:session:read',
   'GET /v1/runtime/sessions': 'host:session:read',
   'GET /v1/runtime/sessions/:agent/:chatId/messages': 'host:session:read',
@@ -1078,7 +1079,7 @@ targets(
   ['task.manage'],
   ['runtime_session'],
   targetSchema(['hostRef', 'taskId', 'action'], ['approvalRequestId'], {
-    action: ['cancel', 'approve', 'deny'],
+    action: ['cancel', 'approve', 'deny', 'answer'],
   })
 )
 targets(['model.read'], ['runtime_session'], targetSchema(['hostRef', 'agent', 'chatId']))

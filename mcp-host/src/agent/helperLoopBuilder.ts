@@ -107,7 +107,9 @@ export interface HelperLoop {
 /**
  * LoopConfig fields whose helper value is not the parent's: helper limits,
  * helper state, or helper prompt. Every other field the parent sets is set
- * for helpers too (the parity test reads this list).
+ * for helpers too (the parity test reads this list). `askUserEnabled` stays
+ * unset: a helper cannot ask the person a question, as it cannot take an
+ * approval card; only the parent turn can.
  */
 export const HELPER_LOOP_CONFIG_DIFFERS: ReadonlySet<keyof LoopConfig> = new Set<keyof LoopConfig>([
   'progressReporter',
@@ -122,6 +124,7 @@ export const HELPER_LOOP_CONFIG_DIFFERS: ReadonlySet<keyof LoopConfig> = new Set
   'events',
   'contextManager',
   'onAttachments',
+  'askUserEnabled',
 ])
 
 /**

@@ -1,0 +1,20 @@
+{
+  "name": "@clerum/reply-text-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared checks for a question or an answer that must not carry a secret or an internal id",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.cjs",
+      "default": "./index.cjs"
+    }
+  },
+  "scripts": {
+    "build": "node --check index.cjs",
+    "test": "node --test index.test.cjs"
+  },
+  "license": "MPL-2.0"
+}

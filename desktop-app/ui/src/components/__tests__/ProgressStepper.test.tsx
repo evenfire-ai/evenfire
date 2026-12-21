@@ -851,6 +851,36 @@ describe('ProgressStepper — suspended status (approval flow)', () => {
   })
 })
 
+describe('ProgressStepper — question_required', () => {
+  it('shows the question and does not show Approve', () => {
+    const onAnswerQuestion = vi.fn()
+    const onApprove = vi.fn()
+    render(
+      <ProgressStepper
+        progress={makeProgress({
+          status: 'suspended',
+          suspendedInfo: {
+            requestId: 'req-q',
+            displayName: 'ask_user',
+            reason: 'question_required',
+            alwaysApproveAllowed: false,
+            question: { question: 'Which quarter?', options: ['Q1', 'Q2'] },
+          },
+        })}
+        onApprove={onApprove}
+        onAlwaysApprove={vi.fn()}
+        onDeny={vi.fn()}
+        onAnswerQuestion={onAnswerQuestion}
+      />
+    )
+    expect(screen.getByText('Which quarter?')).toBeDefined()
+    expect(screen.queryByTestId('approval-approve-btn')).toBeNull()
+    fireEvent.click(screen.getByTestId('question-option-Q2'))
+    expect(onAnswerQuestion).toHaveBeenCalledWith({ selection: 'Q2' })
+    expect(onApprove).not.toHaveBeenCalled()
+  })
+})
+
 describe('ProgressStepper — connect_required suspension (U5, T5 invariant c)', () => {
   const connectProgress = () =>
     makeProgress({

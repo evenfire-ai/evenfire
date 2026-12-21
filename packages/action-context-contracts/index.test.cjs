@@ -74,12 +74,12 @@ test('Host edge assertion constants pin the wire contract and no static edge tok
   assert.equal(contracts.HOST_EDGE_ASSERTION_MAX_TTL_SECONDS, 300)
   assert.equal(contracts.HOST_EDGE_ASSERTION_MAX_IAT_SKEW_SECONDS, 5)
   assert.equal(Object.isFrozen(contracts.HOST_EDGE_RPC_PROXY_ROUTE_SCOPES), true)
-  assert.equal(Object.keys(contracts.HOST_EDGE_RPC_PROXY_ROUTE_SCOPES).length, 19)
+  assert.equal(Object.keys(contracts.HOST_EDGE_RPC_PROXY_ROUTE_SCOPES).length, 20)
   assert.equal('RPC_PROXY_MCP_HOST_EDGE_TOKEN_HEADER' in contracts, false)
   assert.equal('RPC_PROXY_MCP_HOST_EDGE_TOKEN_DEV_DEFAULT' in contracts, false)
 })
 
-test('Host edge route scope map pins the scope of each of the 19 Host routes', () => {
+test('Host edge route scope map pins the scope of each of the 20 Host routes', () => {
   assert.deepEqual(contracts.HOST_EDGE_RPC_PROXY_ROUTE_SCOPES, {
     'GET /v1/runtime/status': 'host:status:read',
     'GET /v1/runtime/activity': 'host:activity:read',
@@ -87,6 +87,7 @@ test('Host edge route scope map pins the scope of each of the 19 Host routes', (
     'POST /v1/runtime/messages': 'host:message:invoke',
     'POST /v1/runtime/approvals/approve': 'host:approval:write',
     'POST /v1/runtime/approvals/deny': 'host:approval:write',
+    'POST /v1/runtime/questions/answer': 'host:approval:write',
     'GET /v1/runtime/sessions/search': 'host:session:read',
     'GET /v1/runtime/sessions': 'host:session:read',
     'GET /v1/runtime/sessions/:agent/:chatId/messages': 'host:session:read',

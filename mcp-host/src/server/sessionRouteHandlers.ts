@@ -167,6 +167,7 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
             // Host would refuse it. One projection for every view.
             ...pendingApprovalWireFields({
               ...approval,
+              parameters: previewApproval?.parameters,
               shellCard: previewApproval?.shellCard,
             }),
             ...(approval.reason !== 'connect_required' && previewApproval

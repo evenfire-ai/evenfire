@@ -50,6 +50,8 @@ import { BasicSafety } from '../safety/safety'
 import type { SessionSearchService } from '../sessionSearch'
 import type { SpilloverStorage } from '../spillover'
 import { ToolDefinition, ToolOutput } from '../types'
+import { ASK_USER_TOOL_NAME } from './askUserPolicy'
+import { AskUserTool } from './askUserTool'
 import { AttachmentReadTool } from './attachmentRead'
 import { CronManageTool } from './cronManage'
 import { DocumentReadTool } from './documentRead'
@@ -701,6 +703,14 @@ export class NativeToolRegistry implements ToolRegistry {
         )
       )
     }
+    this.register(new AskUserTool())
+  }
+
+  private includeAskUser = false
+
+  /** Channel person-facing turns show the tool. Cron and /bg leave it out of the prompt. */
+  setAskUserInPrompt(enabled: boolean): void {
+    this.includeAskUser = enabled
   }
 
   get(name: string): Tool | null {
@@ -708,11 +718,13 @@ export class NativeToolRegistry implements ToolRegistry {
   }
 
   listDefinitions(): ToolDefinition[] {
-    const defs = Array.from(this.tools.values()).map(tool => ({
-      name: tool.name(),
-      description: tool.description(),
-      parameters: tool.parametersSchema(),
-    }))
+    const defs = Array.from(this.tools.values())
+      .filter(tool => this.includeAskUser || tool.name() !== ASK_USER_TOOL_NAME)
+      .map(tool => ({
+        name: tool.name(),
+        description: tool.description(),
+        parameters: tool.parametersSchema(),
+      }))
     return defs
   }
 

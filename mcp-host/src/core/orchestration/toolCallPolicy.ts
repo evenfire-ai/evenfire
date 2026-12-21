@@ -22,6 +22,7 @@ import {
   resolveToolIdentityFromRegistry,
 } from '../guardrails'
 import type { RequestImageUsage } from '../interfaces'
+import { ASK_USER_TOOL_NAME, askUserResultJson, evaluateAskUserCall } from '../tools/askUserPolicy'
 import { gitReadReturnsContent } from '../tools/gitRead/definition'
 import type { PendingApproval, ToolCall, ToolResult, ValidationResult } from '../types'
 import type { LoopConfig } from './loopConfig'
@@ -90,12 +91,51 @@ function guardrailSuspension(
  * the live approval gate. Both model-generated calls and Host preparation use
  * this exact boundary; no caller may execute a tool directly after policy.
  */
+function admitAskUser(call: ToolCall, config: LoopConfig): ToolCallAdmission {
+  const decision = evaluateAskUserCall({
+    args: call.arguments,
+    blocked: config.askUser?.blocked !== false,
+    completed: config.askUser?.completed ?? 0,
+    open: false,
+    promptVisible: config.askUser !== undefined && config.executionMode !== 'unattended',
+  })
+  if ('error' in decision) {
+    const unavailable = decision.error === 'unavailable'
+    return {
+      kind: 'result',
+      toolResult: {
+        tool_call_id: call.id,
+        name: call.name,
+        content: unavailable ? askUserResultJson({ status: 'unavailable' }) : decision.error,
+        is_error: true,
+      },
+    }
+  }
+  return {
+    kind: 'suspend',
+    approval: {
+      request_id: randomUUID(),
+      authorization_scope: 'exact_invocation',
+      reason: 'question_required',
+      tool_name: call.name,
+      parameters: {
+        question: decision.question.question,
+        ...(decision.question.options ? { options: decision.question.options } : {}),
+      },
+      description: 'A choice is needed',
+      tool_call_id: call.id,
+      context_snapshot: [],
+    },
+  }
+}
+
 export async function admitToolCall(
   inputCall: ToolCall,
   config: LoopConfig,
   iteration: number
 ): Promise<ToolCallAdmission> {
   let call = inputCall
+  if (call.name === ASK_USER_TOOL_NAME) return admitAskUser(call, config)
   // Non-object arguments are refused before any validator reads a field of them.
   let validation: ValidationResult =
     nonObjectArgumentsRefusal(call.arguments) ??

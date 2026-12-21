@@ -3,7 +3,8 @@
     {
       "name": "channel-reader",
       "path": "channel-reader",
-      "source_paths": ["channel-reader/**"],
+      "rooted": true,
+      "source_paths": ["channel-reader/**", "packages/reply-text-guard/**"],
       "published": true,
       "deployed_to_minikube": true
     },
@@ -82,6 +83,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/reply-text-guard/**",
         "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
@@ -101,6 +103,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/reply-text-guard/**",
         "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
@@ -120,6 +123,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/reply-text-guard/**",
         "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",
@@ -139,6 +143,7 @@
       "source_paths": [
         "mcp-host/**",
         "packages/action-context-contracts/**",
+        "packages/reply-text-guard/**",
         "packages/session-catalog-contract/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/codex-catalog-projection/**",

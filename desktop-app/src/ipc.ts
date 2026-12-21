@@ -2035,6 +2035,33 @@ export function registerIpcHandlers(
   )
 
   ipcMain.handle(
+    'rpc:answerQuestion',
+    async (event, { hostRef, taskId, toolCallId, hostRefs, selection, text, status }) => {
+      assertTrustedSender(event)
+      const targetHostRef = sanitizeString(hostRef)
+      const targetTaskId = sanitizeString(taskId)
+      const targetToolCallId = sanitizeString(toolCallId)
+      const targetHostRefs = Array.isArray(hostRefs)
+        ? hostRefs.map(v => String(v).trim()).filter(Boolean)
+        : undefined
+      const answer = {
+        ...(status === 'skipped' ? { status: 'skipped' as const } : {}),
+        ...(typeof selection === 'string' && selection.trim()
+          ? { selection: selection.trim() }
+          : {}),
+        ...(typeof text === 'string' && text.trim() ? { text: text.trim() } : {}),
+      }
+      return service.answerQuestion(
+        targetHostRef,
+        targetTaskId,
+        targetToolCallId,
+        answer,
+        targetHostRefs
+      )
+    }
+  )
+
+  ipcMain.handle(
     'rpc:denyToolCall',
     async (event, { hostRef, taskId, toolCallId, reason, hostRefs, teamId }) => {
       assertTrustedSender(event)

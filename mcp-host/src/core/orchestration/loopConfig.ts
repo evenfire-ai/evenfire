@@ -81,6 +81,14 @@ export interface LoopConfig {
   executionMode?: 'interactive' | 'unattended'
 
   /**
+   * Person-facing ask_user gate for this loop. Absent means the call is
+   * unavailable: cron, /bg, and any loop that did not opt in cannot suspend.
+   */
+  askUser?: { blocked: boolean; completed: number }
+  /** Set only for a person-facing channel turn. /bg and every other source leave it false. */
+  askUserEnabled?: boolean
+
+  /**
    * Set only for an interactive approval chain. Absent for cron and when
    * approval is off, which keep today's per-task snapshot.
    */

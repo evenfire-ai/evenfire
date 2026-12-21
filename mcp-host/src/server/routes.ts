@@ -71,6 +71,7 @@ export type RouteHandlers = {
   messageHandler: MessageHandler | null
   statusHandler: StatusHandler | null
   approvalHandler: ApprovalHandler | null
+  questionHandler?: QuestionHandler | null
   providerWorkflowApprovalDecisionHandler: ProviderWorkflowApprovalDecisionHandler | null
   providerWorkflowApprovalResolveHandler: ProviderWorkflowApprovalResolveHandler | null
   providerWorkflowResultRequestHandler: ProviderWorkflowResultRequestHandler | null
@@ -192,6 +193,7 @@ export function runtimeApiInfo() {
         'Authorize a provider message against current identity and channel access',
       'POST /v1/runtime/approvals/approve': 'Approve a pending tool execution',
       'POST /v1/runtime/approvals/deny': 'Deny a pending tool execution',
+      'POST /v1/runtime/questions/answer': 'Answer a pending question',
       'POST /v1/runtime/workflow-approvals/decide':
         'Submit a provider-originated workflow approval decision',
       'POST /v1/runtime/workflow-approvals/resolve':
@@ -1145,6 +1147,81 @@ export async function handleApprovalRoute(
       { detail: approved ? 'approval' : 'denial', err: error },
       '[Server] Error handling approval decision'
     )
+    json(res, 500, {
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error',
+    })
+  }
+}
+
+export type QuestionAnswer =
+  | { status: 'answered'; selection: string }
+  | { status: 'answered'; text: string }
+  | { status: 'skipped' }
+
+export type QuestionHandler = (
+  userId: string,
+  requestId: string,
+  answer: QuestionAnswer,
+  channelType?: string,
+  channelId?: string
+) => Promise<{ success: boolean; error?: string; code?: 'approval_not_pending' }>
+
+export async function handleQuestionRoute(
+  req: Request,
+  res: Response,
+  handlers: RouteHandlers
+): Promise<void> {
+  try {
+    if (!handlers.questionHandler) {
+      json(res, 501, { success: false, error: 'Question handler not configured' })
+      return
+    }
+    const parsed = req.body as Record<string, unknown>
+    const caller = getRuntimeCallerContext(req)
+    if (caller?.caller === 'rpc-proxy' && !caller.userId) {
+      json(res, 401, { error: 'Missing rpc edge caller context' })
+      return
+    }
+    const userId =
+      caller?.caller === 'rpc-proxy' ? caller.userId : (parsed.userId as string | undefined)
+    const requestId = parsed.requestId as string | undefined
+    const requestIdValidation = validateHostApprovalRequestId(requestId)
+    if (!userId || !requestIdValidation.ok) {
+      badRequest(res, 'Missing userId or requestId')
+      return
+    }
+    let channelType = parsed.channelType as string | undefined
+    let channelId = parsed.channelId as string | undefined
+    if (caller?.caller === 'rpc-proxy') {
+      channelType = 'rpc'
+      channelId = caller.hostRef
+    } else if (channelRuntimeSourceMismatch(caller, { channelType, channelId, sender: userId })) {
+      json(res, 403, { error: 'Runtime edge source mismatch' })
+      return
+    }
+    const selection = typeof parsed.selection === 'string' ? parsed.selection : undefined
+    const text = typeof parsed.text === 'string' ? parsed.text : undefined
+    const skipped = parsed.status === 'skipped'
+    if (!selection && !text && !skipped) {
+      badRequest(res, 'Missing selection, text, or skipped')
+      return
+    }
+    const answer: QuestionAnswer = skipped
+      ? { status: 'skipped' }
+      : selection
+        ? { status: 'answered', selection }
+        : { status: 'answered', text: text as string }
+    const result = await handlers.questionHandler(
+      userId,
+      requestIdValidation.requestId as string,
+      answer,
+      channelType,
+      channelId
+    )
+    json(res, 200, result)
+  } catch (error) {
+    logger.error({ err: error }, '[Server] Error handling question answer')
     json(res, 500, {
       success: false,
       error: error instanceof Error ? error.message : 'Unknown error',

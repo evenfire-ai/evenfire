@@ -23,6 +23,7 @@
   ],
   "license": "MPL-2.0",
   "dependencies": {
+    "@clerum/reply-text-guard": "file:../packages/reply-text-guard",
     "@kubernetes/client-node": "^1.0.0",
     "@slack/web-api": "^7.0.0",
     "grammy": "^1.21.0",
