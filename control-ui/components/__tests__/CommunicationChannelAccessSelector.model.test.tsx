@@ -92,7 +92,8 @@ type Real = {
   refusePut: boolean
   failReads: boolean
   nextRequestIsCount: boolean
-  failCount: boolean
+  /** Requests whose name starts with one of these fail, besides the random faults. */
+  failing: string[]
 }
 
 const counts: Record<string, number> = {}
@@ -162,9 +163,10 @@ function installApi(model: Reference, real: Real) {
   /** Holds one answer until the scheduler releases it; it may be a failure. */
   async function answer<T>(name: string, read: () => T): Promise<T> {
     const fails = real.faults[real.requests % real.faults.length]
+    const forced = real.failing.some(prefix => name.startsWith(prefix))
     real.requests += 1
     await real.scheduler.schedule(Promise.resolve(), name)
-    if (!fails && !(real.failCount && name.startsWith('count'))) return read()
+    if (!fails && !forced) return read()
     count(`${name.split(' ')[0]} failed`)
     throw new Error(`${name} failed`)
   }
@@ -561,10 +563,11 @@ class PressSave implements Cmd {
       return
     }
     if (isEvent(model)) {
-      real.failCount = this.countFails
+      real.failing = this.countFails ? ['count'] : []
       real.nextRequestIsCount = true
       fireEvent.click(button)
       real.nextRequestIsCount = false
+      real.failing = []
       model.counting = true
       await flush()
       expect(real.puts).toHaveLength(before)
@@ -722,6 +725,23 @@ async function learnCount(model: Reference, real: Real) {
   }
 }
 
+/** The access step opened while its requests fail, and opened again. */
+class OpenWithFailures implements Cmd {
+  check = inListMode
+  async run(model: Reference, real: Real) {
+    goToStep(model, 0)
+    await check(model, real)
+    real.failing = ['holders', 'search']
+    goToStep(model, 2)
+    real.failing = []
+    await new Answer(20).run(model, real)
+    goToStep(model, 0)
+    await check(model, real)
+    await reachList(model, real, true)
+  }
+  toString = () => 'openWithFailures'
+}
+
 /** A list channel opened to everyone, up to the answer to the question. */
 class OpenToEveryone implements Cmd {
   constructor(
@@ -756,6 +776,7 @@ const OPENINGS: Array<() => Cmd[]> = [
   ],
   () => [
     new ThereAndBack(true),
+    new OpenWithFailures(),
     new Toggle('u5', true),
     new GiveAccess(0),
     new PressSave('refused', true),
@@ -877,7 +898,7 @@ it('sends only the access the operator saw, whatever the order of the answers', 
           refusePut: false,
           failReads: false,
           nextRequestIsCount: false,
-          failCount: false,
+          failing: [],
         }
         installApi(model, real)
         try {
