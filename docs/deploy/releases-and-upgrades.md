@@ -455,10 +455,10 @@ Read the notes for every release you skip over, not only the target release.
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                  |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                                                                                                                                                                    |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.                                                                                                                     |
-| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then channel-reader and mcp-host close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled. |
+| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then mcp-host and channel-reader close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled. |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                       |
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                  |
-| [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, and only then roll channel-reader. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply.                                                                                                  |
+| [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply.                                                                                                  |
 
 #### Snippet runner Node permissions
 
@@ -1290,10 +1290,12 @@ Roll the images in this order:
    user starts again in Profile. A confirmed code then records the Telegram
    target on the same channel, and that update reads the channel again.
 
-3. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
-   host-context-controller), then mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on
+3. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), then
+   channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), with as little time between them as you can.
-   Wait until every `channel-reader-<host>` Deployment and every Host pod runs
+   Before channel-reader, restart `nginx-workflow-approval-gateway` as in
+   [Upgrade order](../how-to/connect-slack.md#upgrade-order).
+   Wait until every Host pod and every `channel-reader-<host>` Deployment runs
    this release; the commands in
    [Slack email linking rollout order](#slack-email-linking-rollout-order)
    check both.
@@ -1303,9 +1305,9 @@ control-api refuses their Teams notification claims with
 `provider_channel_id_required`. workflow-approval-request-reader goes first
 because the v0.14.0 images accept what it sends, which keeps it out of the
 window below. For Teams, channel-reader and mcp-host stop the same flows in
-either order; channel-reader first matches the Slack email linking order. When
-the same upgrade also brings the Slack conversation read, roll mcp-host before
-channel-reader (see [Upgrade order](../how-to/connect-slack.md#upgrade-order)).
+either order; mcp-host goes first because the same release adds the Slack
+conversation read, which needs it (see
+[Upgrade order](../how-to/connect-slack.md#upgrade-order)).
 
 Each Teams flow needs a different set of images of this release. Until step 2,
 Teams works as in v0.14.0, except for the two step 1 refusals above. From the
