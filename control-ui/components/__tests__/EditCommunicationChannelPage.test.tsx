@@ -3082,6 +3082,21 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     })
   })
 
+  it('does not save with Enter in the search of members', async () => {
+    const user = userEvent.setup()
+    serveChannel('agent-a', { users: ['x1'], teams: [] })
+    await openAccessStep()
+    await user.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+    await waitFor(() => expect(saveButton()).toBeEnabled())
+    await user.type(screen.getByRole('textbox', { name: 'Search members...' }), 'a1{Enter}')
+    expect(puts()).toHaveLength(0)
+
+    // The same form saves with its button.
+    await user.click(saveButton())
+    await left()
+    expect(puts()).toHaveLength(1)
+  })
+
   it('can save when "Give access" is the only change', async () => {
     const server = serveChannel('agent-a', { users: ['x1'], teams: [] })
     await openAccessStep()

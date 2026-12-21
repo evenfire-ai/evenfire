@@ -183,6 +183,11 @@ export function SelectionDropdown({
             setQuery(nextQuery)
             onSearchQueryChange?.(nextQuery)
           }}
+          onKeyDown={event => {
+            // The search only filters the options: Enter in it must not submit
+            // the form around the dropdown.
+            if (event.key === 'Enter') event.preventDefault()
+          }}
           placeholder={searchPlaceholder}
           aria-label={searchPlaceholder}
           disabled={disabled}

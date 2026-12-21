@@ -14,6 +14,7 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { ToastProvider } from '@components/Toast'
 import CreateCommunicationChannelPage from '../../app/communication-channels/new/page'
 import * as api from '../../lib/api'
@@ -1317,6 +1318,20 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       spec: { access: { mode: 'members', users: ['u1'], teams: [] } },
       accessChange: {},
     })
+  })
+
+  it('does not create the channel with Enter in the search of members', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })
+    renderPage()
+    await openAccessStep()
+    await user.click(screen.getByRole('radio', { name: SELECTED }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    await user.type(screen.getByRole('textbox', { name: 'Search members...' }), 'u1{Enter}')
+    expect(posts()).toHaveLength(0)
+
+    await user.click(createButton())
+    await waitFor(() => expect(posts()).toHaveLength(1))
   })
 
   it('disables the form from the press and sends what it held then, once', async () => {
