@@ -177,6 +177,8 @@ describe('HostAccessTab — extracted access behavior', () => {
     const headerActions = screen.getByLabelText('Header actions')
     expect(headerActions).toHaveTextContent('Add member')
     expect(screen.getAllByRole('button', { name: 'Add member' })).toHaveLength(1)
+    // Usable as soon as the access is loaded, without a visit to the other tab.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Add member' })).toBeEnabled())
 
     fireEvent.click(screen.getByRole('tab', { name: 'Teams' }))
 

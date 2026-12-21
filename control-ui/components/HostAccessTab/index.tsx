@@ -402,7 +402,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       </button>
     )
     return () => onActionsChange(null)
-  }, [busy, onActionsChange, subTab])
+  }, [busy, initialLoading, onActionsChange, subTab])
 
   return (
     <section className="cu-access-tab" aria-label="Access">
