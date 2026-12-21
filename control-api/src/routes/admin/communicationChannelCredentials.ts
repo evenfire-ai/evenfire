@@ -85,7 +85,8 @@ export function sendSlackAppCheckRefusal(
         `This channel's bot token belongs to the same Slack app as the External channel ${names}. ` +
         'Each External channel needs its own Slack app. Enter the bot token of another Slack app in ' +
         "this channel's credentials and save again. If a channel named here does not use Slack, " +
-        'clear its Slack bot token first.',
+        'clear its Slack bot token first: on its Edit page, choose Slack as the provider, clear the ' +
+        'token and save.',
       conflictingChannels: verdict.conflictingChannels,
     })
     return true

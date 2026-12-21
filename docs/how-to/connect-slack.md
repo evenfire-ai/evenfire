@@ -246,7 +246,8 @@ answers `422` with `spec is required` and writes nothing.
   another Slack app in this channel's credentials and save again. The channel
   named can be one that does not use Slack but still holds a bot token, for
   example after Slack was removed from it and its key was kept. In that case
-  clear its Slack bot token first: on its Edit page, or with
+  clear its Slack bot token first: on its Edit page, choose Slack as the
+  provider, clear the token and save, or call
   `DELETE /api/v1/admin/communication-channels/<name>/credentials/slack-bot-token`.
   Then save this channel again.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
