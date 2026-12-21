@@ -219,7 +219,7 @@ export function SelectionDropdown({
                   aria-selected={option.selectionUnknown ? undefined : selected}
                   disabled={disabled}
                   aria-disabled={option.disabled || undefined}
-                  data-selected={selected ? 'true' : undefined}
+                  data-selected={selected && !option.selectionUnknown ? 'true' : undefined}
                   onFocus={() => setFocusedOption(option.value)}
                   onBlur={() => setFocusedOption(null)}
                   onClick={() => {
