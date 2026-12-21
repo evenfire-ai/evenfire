@@ -40,19 +40,24 @@ export const AGENT_ACCESS_CHANNELS_NOTE =
   "Giving access to an agent also adds the person or team to the agent's channels that use a member list. Channels open to everyone need no list."
 
 /**
- * The channel whose member list could not be updated, when that is why a grant
- * was refused. The server updates the lists first, so no agent was granted.
+ * What failed in the agent's channels, when that is why a grant was refused.
+ * The server updates the channel lists first, so no agent was granted. It names
+ * no channel when it could not read them.
  */
-export function channelOfFailedAgentGrant(error: unknown): string | undefined {
+export function channelFailureOfAgentGrant(error: unknown): string | undefined {
   const { code, body } = error as ApiRequestError
-  return code === 'channel_access_propagation_failed' ? String(body?.channel) : undefined
+  if (code !== 'channel_access_propagation_failed') return undefined
+  const { channel } = body as { channel: string | null }
+  return channel === null
+    ? "the agent's channels could not be read"
+    : `the channel ${channel} could not be updated`
 }
 
 /** The error of a member or team page whose agent write was refused. */
 export function describeAgentSaveError(error: unknown, fallback: string): string {
-  const channel = channelOfFailedAgentGrant(error)
-  if (channel !== undefined) {
-    return `The agents were not changed: the channel ${channel} could not be updated. Save again.`
+  const channelFailure = channelFailureOfAgentGrant(error)
+  if (channelFailure) {
+    return `The agents were not changed: ${channelFailure}. Save again.`
   }
   return error instanceof Error ? error.message : fallback
 }

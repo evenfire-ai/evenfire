@@ -12,7 +12,7 @@ import { CONTROL_ROUTES } from '@constants/routes'
 import {
   AGENT_ACCESS_CHANNELS_NOTE,
   applyAgentAccessCompatibilityUpdate,
-  channelOfFailedAgentGrant,
+  channelFailureOfAgentGrant,
   teamAccessNote,
 } from '@lib/agentAccessCompatibility'
 import {
@@ -50,9 +50,9 @@ const ACCESS_SUB_TABS: { key: AccessSubTab; label: string }[] = [
 
 function describeGrantError(error: unknown, subjectName: (id: string) => string): string {
   const { status, code, body } = error as ApiRequestError
-  const channel = channelOfFailedAgentGrant(error)
-  if (channel !== undefined) {
-    return `Nobody was given access: the channel ${channel} could not be updated. Try again.`
+  const channelFailure = channelFailureOfAgentGrant(error)
+  if (channelFailure) {
+    return `Nobody was given access: ${channelFailure}. Try again.`
   }
   if (code === 'access_subject_not_found') {
     const { userIds, teamIds } = body as { userIds: string[]; teamIds: string[] }

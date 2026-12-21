@@ -114,7 +114,7 @@ const hostItems = [
   { metadata: { name: 'agent-beta' }, spec: { contextRef: 'ctx-beta' } },
 ]
 
-function channelUpdateFailure(channel: string) {
+function channelUpdateFailure(channel: string | null) {
   const body = JSON.stringify({ error: 'channel_access_propagation_failed', channel })
   return api.formatApiError(new Response(body, { status: 503 }), body)
 }
@@ -930,6 +930,27 @@ describe('profile-admin agent compatibility access', () => {
     expect(api.updateAdminTeamAgents).toHaveBeenCalledTimes(1)
     expect(api.updateAdminTeamContexts).not.toHaveBeenCalled()
     expect(option).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('says that the channels could not be read when the refusal names none', async () => {
+    vi.mocked(api.getAdminUserContexts).mockResolvedValue({ userId: 'user-1', contextIds: [] })
+    vi.mocked(api.getAdminUserAgents).mockResolvedValue({
+      userId: 'user-1',
+      agentNames: [],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.updateAdminUserAgents).mockRejectedValue(channelUpdateFailure(null))
+    renderUserDetails()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Grant agent' }))
+    const dialog = screen.getByRole('dialog', { name: 'Grant agent access' })
+    fireEvent.click(within(dialog).getByRole('option', { name: /agent-alpha/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Grant agent' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      "The agents were not changed: the agent's channels could not be read. Save again."
+    )
   })
 
   it('says what giving an agent does to channels and names the team that keeps a revoked one', async () => {

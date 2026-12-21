@@ -226,6 +226,11 @@ describe('HostAccessTab — extracted access behavior', () => {
       'Nobody was given access: the channel support-chat could not be updated. Try again.',
     ],
     [
+      'the channels that could not be read',
+      () => apiError(503, { error: 'channel_access_propagation_failed', channel: null }),
+      "Nobody was given access: the agent's channels could not be read. Try again.",
+    ],
+    [
       'the people who are gone',
       () => apiError(422, { error: 'access_subject_not_found', userIds: ['u3'], teamIds: [] }),
       'Nobody was given access: Carol are no longer active or were deleted. Remove them from the selection and try again.',

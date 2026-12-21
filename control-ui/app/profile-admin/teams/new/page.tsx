@@ -13,7 +13,7 @@ import { IconUsers } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { Button, Field, TextInput } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { channelOfFailedAgentGrant, planAgentAccessUpdate } from '@lib/agentAccessCompatibility'
+import { channelFailureOfAgentGrant, planAgentAccessUpdate } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
 import {
   addAdminTeamMember,
@@ -221,10 +221,10 @@ export default function CreateTeamPage() {
     } catch (createError) {
       if (createdTeamId) {
         setCreatedTeamRecoveryId(createdTeamId)
-        const channel = channelOfFailedAgentGrant(createError)
-        if (channel !== undefined) {
+        const channelFailure = channelFailureOfAgentGrant(createError)
+        if (channelFailure) {
           setError(
-            `The team was created, but it did not get its agents: the channel ${channel} could not be updated. Open the team and give access there.`
+            `The team was created, but it did not get its agents: ${channelFailure}. Open the team and give access there.`
           )
         } else {
           setError(
