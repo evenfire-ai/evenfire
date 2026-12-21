@@ -78,11 +78,14 @@ export function useChannelAccess(shown: boolean): ChannelAccessEditor {
 
   useEffect(() => {
     if (!shown || !agent) return
-    let cancelled = false
+    // A read with a signal is never shared, so this load cannot receive the
+    // answer of a read that started before the last save.
+    const controller = new AbortController()
+    const { signal } = controller
     function settle(holders: AgentHolders) {
-      if (!cancelled) setLoad({ agent, loaded, holders })
+      if (!signal.aborted) setLoad({ agent, loaded, holders })
     }
-    Promise.all([getAgentUsers(agent), getAgentTeams(agent)]).then(
+    Promise.all([getAgentUsers(agent, { signal }), getAgentTeams(agent, { signal })]).then(
       ([users, teams]) => {
         const people = users.items ?? []
         const groups = teams.items ?? []
@@ -111,7 +114,7 @@ export function useChannelAccess(shown: boolean): ChannelAccessEditor {
       }
     )
     return () => {
-      cancelled = true
+      controller.abort()
       setLoad(null)
     }
   }, [shown, agent, loaded, learn])

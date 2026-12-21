@@ -2923,15 +2923,23 @@ export async function getContextTeams(contextId: string) {
  * of active users without a direct grant; a control-api older than that field
  * does not send it.
  */
-export async function getAgentUsers(agentName: string) {
-  return apiGet(`/api/v1/admin/agents/${encodeURIComponent(agentName)}/users`) as Promise<{
+export async function getAgentUsers(agentName: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/users`,
+    {},
+    options
+  ) as Promise<{
     items?: AgentUser[]
     activeMembersWithoutAgent?: number
   }>
 }
 
-export async function getAgentTeams(agentName: string) {
-  return apiGet(`/api/v1/admin/agents/${encodeURIComponent(agentName)}/teams`) as Promise<{
+export async function getAgentTeams(agentName: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/teams`,
+    {},
+    options
+  ) as Promise<{
     items?: AgentTeam[]
   }>
 }
