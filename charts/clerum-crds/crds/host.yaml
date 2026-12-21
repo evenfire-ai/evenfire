@@ -495,8 +495,11 @@ spec:
                         and the operator may scale the Deployment to 0 while
                         status.lifecycle.state is suspended.
                 subAgents:
-                  # Helper sub-agents (opt-in). OFF by default: a Host with no
-                  # subAgents block behaves exactly as before.
+                  # Helper sub-agents. ON by default: mcp-host reads a Host with
+                  # no subAgents block, or a block without `enabled`, as on with
+                  # the defaults below. Only `enabled: false` turns helpers off.
+                  # No `default: {}` here on purpose: an absent block stays absent
+                  # in the stored Host, and the runtime supplies the defaults.
                   #
                   # ROLLOUT ORDER — CRD FIRST. apiextensions/v1 silently PRUNES
                   # unknown fields: if the runtime writes a Host with `subAgents`
@@ -509,14 +512,17 @@ spec:
                   # control-api).
                   type: object
                   description: >-
-                    Helper sub-agents (opt-in). When enabled, a channel task can
-                    spawn short-lived helper agents that work on sub-tasks in
-                    parallel and hand their results back to the parent.
+                    Helper sub-agents, on by default (an absent block is on).
+                    A chat task can spawn short-lived helper agents that work
+                    on sub-tasks in parallel and hand their results back to the
+                    parent. Set enabled to false to turn them off.
                   properties:
                     enabled:
                       type: boolean
-                      default: false
-                      description: Turn helper sub-agents on for this Host.
+                      default: true
+                      description: >-
+                        Helper sub-agents for this Host. On by default; false
+                        turns them off.
                     helperTimeoutSeconds:
                       type: integer
                       minimum: 30

@@ -4,9 +4,26 @@ export interface SubAgentsConfig {
   helperApprovalCards: boolean
 }
 
+/** Running time of one helper when the Host names none: the CRD's helperTimeoutSeconds default. */
+export const DEFAULT_HELPER_TIMEOUT_MS = 900_000
+
+/**
+ * What a Host with no `spec.subAgents` block gets: helpers on with the CRD
+ * defaults. Only an explicit `enabled: false` turns them off.
+ */
+export const SUB_AGENTS_DEFAULT: SubAgentsConfig = {
+  enabled: true,
+  helperTimeoutMs: DEFAULT_HELPER_TIMEOUT_MS,
+  helperApprovalCards: false,
+}
+
+/**
+ * Helpers off: a Host with `enabled: false`, a block that could not be read,
+ * or the agent before its Host was read (and dev mode, which has no Host).
+ */
 export const SUB_AGENTS_DISABLED: SubAgentsConfig = {
   enabled: false,
-  helperTimeoutMs: 900_000,
+  helperTimeoutMs: DEFAULT_HELPER_TIMEOUT_MS,
   helperApprovalCards: false,
 }
 
@@ -25,12 +42,13 @@ function invalid(field: string, message: string): ReadResult {
 }
 
 /**
- * Read `spec.subAgents`. An absent block is off with no error. An invalid
- * block is off and carries the first offending field, so the caller can log it;
- * the feature never turns on from a block it could not read.
+ * Read `spec.subAgents`. Helpers are on by default: an absent block, or a block
+ * without `enabled`, is on with the defaults. Only `enabled: false` turns them
+ * off. An invalid block is off and carries the first offending field, so the
+ * caller can log it; the feature never turns on from a block it could not read.
  */
 export function readSubAgentsConfig(raw: unknown): ReadResult {
-  if (raw === undefined || raw === null) return { config: SUB_AGENTS_DISABLED }
+  if (raw === undefined || raw === null) return { config: SUB_AGENTS_DEFAULT }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     return invalid('', 'spec.subAgents must be an object')
   }
@@ -43,7 +61,7 @@ export function readSubAgentsConfig(raw: unknown): ReadResult {
     return invalid('.enabled', 'enabled must be a boolean')
   }
   // A block that is switched off needs no further checks.
-  if (enabled !== true) return { config: SUB_AGENTS_DISABLED }
+  if (enabled === false) return { config: SUB_AGENTS_DISABLED }
 
   if (
     helperTimeoutSeconds !== undefined &&
@@ -65,7 +83,7 @@ export function readSubAgentsConfig(raw: unknown): ReadResult {
       enabled: true,
       helperTimeoutMs:
         helperTimeoutSeconds === undefined
-          ? SUB_AGENTS_DISABLED.helperTimeoutMs
+          ? DEFAULT_HELPER_TIMEOUT_MS
           : helperTimeoutSeconds * 1000,
       helperApprovalCards: helperApprovalCards ?? false,
     },

@@ -515,9 +515,10 @@ also makes `git_read` card. See
 
 ### Helpers
 
-When `spec.subAgents.enabled` is `true` on the Host, the agent can start up to
-four helpers in one call with `clerum__spawn_agent`, in a chat on a channel or
-the Desktop. At most eight helpers run on a Host at once. Each helper runs a
+Helpers are on by default. Unless `spec.subAgents.enabled` is `false` on the
+Host, the agent can start up to four helpers in one call with
+`clerum__spawn_agent`, in a chat on a channel or the Desktop. A Host with no
+`spec.subAgents` block has helpers on. At most eight helpers run on a Host at once. Each helper runs a
 short task with its own context and returns one answer. The agent decides when
 to start helpers: it starts them for a request with independent parts that each
 need several steps, and does short or dependent work itself. By default, the
@@ -545,11 +546,17 @@ retry succeeds once the other download ends.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `spec.subAgents.enabled` | `false` | Registers `clerum__spawn_agent` on interactive turns |
+| `spec.subAgents.enabled` | `true` | Registers `clerum__spawn_agent` on interactive turns. `false` turns helpers off |
 | `spec.subAgents.helperTimeoutSeconds` | `900` | Running time of one helper, 30 to 900 seconds |
 | `spec.subAgents.helperApprovalCards` | `false` | Reserved. Accepted and ignored in this release: the call is always handed back |
 
 The switch is read live: turning it off stops new spawns without a restart.
+Control UI has no switch for it yet. To turn helpers off for one Host:
+
+```bash
+kubectl --context <your-context> -n mcp-host patch host <host-name> --type merge \
+  -p '{"spec":{"subAgents":{"enabled":false}}}'
+```
 
 ## Option C — the Control UI
 

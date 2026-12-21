@@ -32,7 +32,10 @@ describe('host.yaml spec.subAgents schema', () => {
     const s = asRecord(specProperties().subAgents)
     const props = asRecord(s?.properties)
     expect(s?.type).toBe('object')
-    expect(props?.enabled).toEqual(expect.objectContaining({ type: 'boolean', default: false }))
+    // Helpers are on by default. mcp-host reads an absent block as on, so the
+    // block itself carries no default and stays absent in a stored Host.
+    expect(s).not.toHaveProperty('default')
+    expect(props?.enabled).toEqual(expect.objectContaining({ type: 'boolean', default: true }))
     expect(props?.helperApprovalCards).toEqual(
       expect.objectContaining({ type: 'boolean', default: false })
     )

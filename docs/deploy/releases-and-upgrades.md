@@ -1417,3 +1417,40 @@ control-api runs one replica with the `Recreate` strategy, so once
 `rollout status` returns no old process is serving. After a rotation because
 the key leaked, the rebuild is also what replaces the titles
 encrypted under the old key in the database.
+
+### Helper sub-agents on by default
+
+From v0.14.1, helper sub-agents (`clerum__spawn_agent`, see
+[Helpers](../how-to/configure-approvals.md#helpers)) are on for every Host
+whose spec does not say `spec.subAgents.enabled: false`. That includes every
+Host with no `spec.subAgents` block, which in v0.14.0 had them off. The
+default helper running time is now 900 seconds (was 300), and an agent on a
+subscription provider runs up to four helper model calls at once (was two).
+
+1. **Decide which Hosts keep helpers off**, and set `enabled: false` on them
+   before you roll out mcp-host:
+
+   ```bash
+   KCTX=<your-context>
+   kubectl --context "$KCTX" -n mcp-host patch host <host-name> --type merge \
+     -p '{"spec":{"subAgents":{"enabled":false}}}'
+   ```
+
+2. **Apply the CRDs** (chart 0.8.2) as in [General order](#general-order).
+   `enabled` now defaults to `true` and `helperTimeoutSeconds` to `900`.
+3. **Roll out mcp-host.** Each Host reads the change from its watch when the
+   new pods start.
+
+A block written under the v0.14.0 CRD keeps the values that CRD stored: a
+block that left out `enabled` was stored with `false` and stays off, and one
+that left out `helperTimeoutSeconds` keeps `300`. Check what each Host
+stores:
+
+```bash
+kubectl --context "$KCTX" -n mcp-host get hosts \
+  -o custom-columns='HOST:.metadata.name,HELPERS:.spec.subAgents.enabled,TIMEOUT:.spec.subAgents.helperTimeoutSeconds'
+```
+
+An empty `HELPERS` column means no block, so helpers are on. Rolling back
+mcp-host to v0.14.0 turns helpers off again on every Host without
+`enabled: true`.
