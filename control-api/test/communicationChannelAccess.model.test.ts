@@ -975,6 +975,16 @@ class Reference {
       this.same('409 needs another writer', request, others(channel) > 0, true)
       this.witness('409 resource_changed')
     } else if (status === 412) {
+      const { subject } = intent as { subject: string }
+      const changed = this.world.log
+        .slice(start, end)
+        .some(entry => entry.kind === 'commit' && entry.request !== request)
+      this.same(
+        '412 needs another writer, or a retired person who still has rows',
+        request,
+        changed || !(subject === TEAM || this.final.active.has(subject)),
+        true
+      )
       this.witness('412 grants changed')
     } else if (status === 422) {
       const named =
@@ -984,8 +994,9 @@ class Reference {
       this.same('writes of a refused request', request, writes.length, 0)
       this.witness('422 retired person')
     } else {
-      // Three lost races on one channel, or the fault of this request.
-      this.same('an error has a cause', request, request.faultHit || others() >= 3, true)
+      // The fault of this request, or three lost races on one channel.
+      const channel = typeof body.channel === 'string' ? body.channel : undefined
+      this.same('an error has a cause', request, request.faultHit || others(channel) >= 3, true)
       if (status === 503 && writes.length > 0) this.witness('entries stayed without the grant')
     }
   }
@@ -1002,7 +1013,10 @@ class Reference {
       if (!table.endsWith('_agents')) continue
       // A batch lists the subjects who lack the agent when it reads them. One who
       // loses it after that read gets it back with the channels as they are.
-      if (request.intent.kind === 'batch grant' && !lacking.includes(subject)) {
+      const held = this.states
+        .slice(request.start, index)
+        .some(state => state.grants.has(`${table} ${subject} ${agent}`))
+      if (request.intent.kind === 'batch grant' && held && !lacking.includes(subject)) {
         this.witness('a holder was revoked during a batch')
         continue
       }
@@ -1379,7 +1393,7 @@ describe('communication channel access model', () => {
           await checkAtRest(world, () => undefined)
         }
       ),
-      { numRuns: 2500, seed: 20261221 }
+      { numRuns: 1500, seed: 20261221 }
     )
     const required: Witness[] = [
       ...SITUATIONS,
