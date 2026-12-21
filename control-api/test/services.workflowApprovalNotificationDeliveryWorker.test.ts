@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import { createHash } from 'node:crypto'
 import {
   claimUserBoundNotificationDeliveries,
@@ -664,7 +665,9 @@ describe('workflowApprovalNotificationDeliveryWorker', () => {
     expect(errorSpy).not.toHaveBeenCalled()
     expectConsoleUntouched()
 
-    // Case 2: the resolver throws an error whose message holds a marker.
+    // Case 2: the resolver throws the Kubernetes client's error for a Secret
+    // read refused by RBAC: ApiException carries the HTTP status as a numeric
+    // `code`, and its message embeds the response body (here, a marker).
     resetCapture()
     claimMock.mockReset()
     sentMock.mockReset().mockResolvedValue(true)
@@ -678,7 +681,7 @@ describe('workflowApprovalNotificationDeliveryWorker', () => {
       resolve: vi
         .fn()
         .mockRejectedValue(
-          Object.assign(new Error(resolveFailureMarker), { code: 'fixture-code' })
+          new ApiException(403, 'Forbidden', { message: resolveFailureMarker }, {})
         ),
     }
     await expect(
@@ -692,9 +695,49 @@ describe('workflowApprovalNotificationDeliveryWorker', () => {
       deliveryId: 'delivery-1',
       medium: 'telegram',
       errorName: 'Error',
-      errorCode: 'fixture-code',
+      errorCode: 403,
     })
     expect(resolveSendLine).not.toHaveProperty('message')
+    expect(warnSpy).not.toHaveBeenCalled()
+    expect(JSON.stringify([...errorSpy.mock.calls, ...warnSpy.mock.calls])).not.toContain(
+      resolveFailureMarker
+    )
+    expectConsoleUntouched()
+
+    // Case 2b: the resolver throws a network error with a string `code`. This
+    // is the shape of node-fetch's FetchError, which the Kubernetes client uses
+    // (`this.code = this.errno = systemError.code`, node-fetch/lib/index.js:150);
+    // node-fetch is not a direct dependency, so the error is built here.
+    resetCapture()
+    claimMock.mockReset()
+    sentMock.mockReset().mockResolvedValue(true)
+    failedMock.mockReset().mockResolvedValue(true)
+    skippedMock.mockReset().mockResolvedValue(true)
+    claimMock
+      .mockResolvedValueOnce([approvalDelivery({ communicationChannelRef: 'channels/cc-a' })])
+      .mockResolvedValueOnce([])
+    const networkFailureResolver = {
+      resolve: vi.fn().mockRejectedValue(
+        Object.assign(new Error(resolveFailureMarker), {
+          name: 'FetchError',
+          code: 'ECONNREFUSED',
+        })
+      ),
+    }
+    await expect(
+      deliverWorkflowApprovalNotificationsOnce(baseConfig, networkFailureResolver)
+    ).resolves.toBe(1)
+    expect(failedMock).toHaveBeenCalledOnce()
+    expect(errorSpy).toHaveBeenCalledOnce()
+    const networkFailureLine = loggerLineOf(errorSpy)
+    expect(networkFailureLine).toEqual({
+      event: 'workflow_approval_delivery_resolve_send_failed',
+      deliveryId: 'delivery-1',
+      medium: 'telegram',
+      errorName: 'FetchError',
+      errorCode: 'ECONNREFUSED',
+    })
+    expect(networkFailureLine).not.toHaveProperty('message')
     expect(warnSpy).not.toHaveBeenCalled()
     expect(JSON.stringify([...errorSpy.mock.calls, ...warnSpy.mock.calls])).not.toContain(
       resolveFailureMarker

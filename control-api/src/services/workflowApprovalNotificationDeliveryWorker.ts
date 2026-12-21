@@ -394,7 +394,7 @@ async function deliverOne(
         deliveryId: delivery.id,
         medium: delivery.medium,
         errorName: error instanceof Error ? error.name : typeof error,
-        ...(typeof code === 'string' ? { errorCode: code } : {}),
+        ...(typeof code === 'string' || typeof code === 'number' ? { errorCode: code } : {}),
       },
       'Workflow approval delivery resolve or send failed'
     )
