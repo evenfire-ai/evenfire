@@ -179,6 +179,33 @@ describe('stored entries without direct access', () => {
     expect(getAdminUsers).toHaveBeenCalledWith('retired')
   })
 
+  it('keeps the focus in the access step when a press takes its button away', async () => {
+    const user = userEvent.setup()
+    render(<Harness stored={listChannel(['a1', 'gone', 'x1'], ['sales'])} />)
+    await settled()
+    const button = (name: string) => screen.getByRole('button', { name })
+    await screen.findByRole('button', { name: 'Remove Person x1 from this channel' })
+    await screen.findByRole('button', { name: 'Remove Team sales from this channel' })
+
+    await user.click(button('Give access to Person x1'))
+    expect(access.grantUsers).toEqual(['x1'])
+    expect(button('Remove Person x1 from this channel')).toHaveFocus()
+
+    // The next entry, the previous one after the last, and then the picker.
+    await user.click(button('Remove Person x1 from this channel'))
+    expect(button('Remove Team sales from this channel')).toHaveFocus()
+    await user.click(button('Remove Team sales from this channel'))
+    expect(button('Remove gone from this channel')).toHaveFocus()
+    await user.click(button('Remove gone from this channel'))
+    expect(access).toMatchObject({ users: ['a1'], teams: [] })
+    const search = screen.getByRole('textbox', { name: 'Search members...' })
+    expect(search).toHaveFocus()
+
+    await user.click(button('Remove all'))
+    expect(access.users).toEqual([])
+    expect(search).toHaveFocus()
+  })
+
   it('offers only Remove for a person who is no longer active', async () => {
     render(<Harness stored={listChannel(['retired', 'x1'])} />)
     const section = await screen.findByRole('region', { name: WITHOUT_ACCESS })
