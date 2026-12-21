@@ -2,8 +2,11 @@ import { createHash, randomInt } from 'node:crypto'
 import { config } from '../config.js'
 import { pool } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
+import {
+  checkCommunicationChannelAccess,
+  loadCommunicationChannelAccessSubject,
+} from './communicationChannelAccess.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
-import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
 import { type VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 
 export { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramAccountService.js'
@@ -33,11 +36,6 @@ type TelegramGroup = {
   replyOnlyWhenMentioned?: boolean
 }
 
-type CommunicationChannelAccess = {
-  users: string[]
-  teams: string[]
-}
-
 export type TelegramApprovalTarget = {
   id: string
   medium: 'telegram'
@@ -49,11 +47,6 @@ export type TelegramApprovalTarget = {
   botDeepLink: string | null
   replyOnlyWhenMentioned: boolean
   status: 'ready'
-}
-
-type UserTelegramTargetAccess = {
-  agentNames: Set<string>
-  teamIds: Set<string>
 }
 
 export type TelegramProviderEventChallengeRow = {
@@ -103,14 +96,6 @@ function normalizeStringArray(value: unknown): string[] {
   return items
 }
 
-function normalizeChannelAccess(value: unknown): CommunicationChannelAccess {
-  const access = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
-  return {
-    users: normalizeStringArray(access.users),
-    teams: normalizeStringArray(access.teams),
-  }
-}
-
 function hasTelegramProviderEnabled(channel: CommunicationChannelResource): boolean {
   const telegram = normalizeTelegramGroups(channel.spec?.telegram)
   if (telegram.length > 0) return true
@@ -130,34 +115,6 @@ function telegramSettings(channel: CommunicationChannelResource): Record<string,
     !Array.isArray(channel.spec.telegramSettings)
     ? (channel.spec.telegramSettings as Record<string, unknown>)
     : {}
-}
-
-async function loadTelegramTargetAccess(userId: string): Promise<UserTelegramTargetAccess> {
-  const [directAgents, teams] = await Promise.all([getUserAgents(userId), listTeams(userId, '')])
-  const teamItems = Array.isArray(teams.items) ? teams.items : []
-  const teamIds = new Set(teamItems.map(team => String(team.id)).filter(Boolean))
-  const agentNames = new Set(directAgents.agentNames)
-  await Promise.all(
-    [...teamIds].map(async teamId => {
-      const teamAgents = await getTeamAgents(teamId)
-      for (const agentName of teamAgents.agentNames) {
-        agentNames.add(agentName)
-      }
-    })
-  )
-  return { agentNames, teamIds }
-}
-
-function userCanAccessChannel(
-  channel: CommunicationChannelResource,
-  userId: string,
-  access: UserTelegramTargetAccess
-): boolean {
-  const hostRef = optionalString(channel.spec?.hostRef)
-  if (!hostRef || !access.agentNames.has(hostRef)) return false
-  const channelAccess = normalizeChannelAccess(channel.spec?.access)
-  if (channelAccess.users.includes(userId)) return true
-  return channelAccess.teams.some(teamId => access.teamIds.has(teamId))
 }
 
 function targetId(namespace: string, name: string): string {
@@ -228,8 +185,8 @@ export async function listTelegramApprovalTargets(params: {
   gateway: K8sGateway
   userId: string
 }): Promise<{ items: TelegramApprovalTarget[] }> {
-  const access = await loadTelegramTargetAccess(params.userId)
-  if (access.agentNames.size === 0) return { items: [] }
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (subject.agentNames.size === 0) return { items: [] }
   const channels = (await params.gateway.listResource(
     'communicationchannels',
     '*'
@@ -237,7 +194,7 @@ export async function listTelegramApprovalTargets(params: {
   const items = channels
     .flatMap(channel => {
       const target = projectTarget(channel)
-      if (!target || !userCanAccessChannel(channel, params.userId, access)) return []
+      if (!target || checkCommunicationChannelAccess(channel.spec, subject) !== null) return []
       return [target]
     })
     .sort(
@@ -256,8 +213,8 @@ export async function telegramProviderEventTargetFromChannel(params: {
 }): Promise<TelegramApprovalTarget> {
   const target = projectTarget(params.channel)
   if (!target) throw new Error('telegram_target_not_ready')
-  const access = await loadTelegramTargetAccess(params.userId)
-  if (!userCanAccessChannel(params.channel, params.userId, access)) {
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (checkCommunicationChannelAccess(params.channel.spec, subject) !== null) {
     throw new Error('telegram_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('telegram_target_not_found')
@@ -297,8 +254,8 @@ export async function userCanAccessTelegramCommunicationChannel(params: {
   if (!channel) return false
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
-  const access = await loadTelegramTargetAccess(params.userId)
-  return userCanAccessChannel(channel, params.userId, access)
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  return checkCommunicationChannelAccess(channel.spec, subject) === null
 }
 
 export async function createTelegramProviderEventChallenge(params: {
