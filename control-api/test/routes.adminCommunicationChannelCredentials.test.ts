@@ -3,6 +3,7 @@ import express from 'express'
 import request from 'supertest'
 import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { channelSaveCluster } from './helpers/channelSaveCluster.js'
 
 // The CC delete disables the channel's account rows in the database;
 // these route tests have no database, so the service is replaced and its call
@@ -15,13 +16,13 @@ vi.mock('../src/services/externalChannelIdentityService.js', () => identityMocks
 // vi.fn() arrays mirror the pattern in routes.adminChannelSecrets.test.ts —
 // minimal hand-crafted gateway double that exposes only the K8sGateway methods
 // the CC-credentials cascade touches. K8sGateway has no `patchResource`; the
-// in-place patch is implemented via `getResource` (read current spec) +
-// `updateResource` (replace with merged spec).
+// credentials save changes one field of the channel through `mutateResource`.
 const gatewayMock = {
   createResource: vi.fn(),
   deleteResource: vi.fn(),
   getResource: vi.fn(),
   updateResource: vi.fn(),
+  mutateResource: vi.fn(),
   createSecret: vi.fn(),
   mergeSecret: vi.fn(),
   removeSecretKey: vi.fn(),
@@ -275,7 +276,7 @@ describe('admin communicationchannels — credentials cascade', () => {
     )
     // Existing-ref branch must NOT recreate the Secret or rewrite the CC.
     expect(gatewayMock.createSecret).not.toHaveBeenCalled()
-    expect(gatewayMock.updateResource).not.toHaveBeenCalled()
+    expect(gatewayMock.mutateResource).not.toHaveBeenCalled()
   })
 
   it('SECURITY: PUT credentials (rotated:true) response is names-only and leaks no secret VALUE', async () => {
@@ -349,7 +350,7 @@ describe('admin communicationchannels — credentials cascade', () => {
       spec: { hostRef: 'h1' },
     })
     gatewayMock.createSecret.mockResolvedValue({})
-    gatewayMock.updateResource.mockResolvedValue({
+    gatewayMock.mutateResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
       spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
@@ -376,17 +377,48 @@ describe('admin communicationchannels — credentials cascade', () => {
         stringData: { 'telegram-bot-token': 'tok', 'slack-bot-token': 'slack-tok' },
       })
     )
-    expect(gatewayMock.updateResource).toHaveBeenCalledWith(
+    expect(gatewayMock.mutateResource).toHaveBeenCalledExactlyOnceWith(
       'communicationchannels',
       'foo',
-      expect.objectContaining({
-        spec: expect.objectContaining({
-          hostRef: 'h1',
-          credentialsSecretRef: { name: 'cc-foo-credentials' },
-        }),
-      }),
+      expect.any(Function),
       'channels'
     )
+    const mutate = gatewayMock.mutateResource.mock.calls[0]![2]
+    expect(mutate({ spec: { hostRef: 'h1' } })).toEqual({
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+    })
+  })
+
+  it('PUT credentials keeps an access restriction saved after the route read the channel', async () => {
+    const cluster = channelSaveCluster()
+    cluster.addChannel('foo', { hostRef: 'h1', access: { mode: 'workspace', users: ['u1'] } })
+    cluster.on('replace', 'before', () => {
+      cluster.setSpec('foo', { hostRef: 'h1', access: { mode: 'members', users: ['u2'] } })
+    })
+
+    const res = await request(cluster.app())
+      .put('/admin/communication-channels/foo/credentials')
+      .send({ 'telegram-bot-token': 'fixture-token' })
+
+    expect(res.status).toBe(200)
+    expect(cluster.spec('foo')).toEqual({
+      hostRef: 'h1',
+      access: { mode: 'members', users: ['u2'] },
+      credentialsSecretRef: { name: 'cc-foo-credentials' },
+    })
+    // The first write lost to the restriction, and the second one read it.
+    expect(cluster.calls.filter(call => call === 'replace foo')).toHaveLength(2)
+  })
+
+  it('PUT credentials on a missing channel answers 404 and creates no Secret', async () => {
+    const cluster = channelSaveCluster()
+    const res = await request(cluster.app())
+      .put('/admin/communication-channels/foo/credentials')
+      .send({ 'telegram-bot-token': 'fixture-token' })
+
+    expect(res.status).toBe(404)
+    expect(cluster.calls).toEqual(['get foo'])
+    expect(cluster.secret('cc-foo-credentials')).toBeUndefined()
   })
 
   it('DELETE credential key removes only the requested Secret key', async () => {
