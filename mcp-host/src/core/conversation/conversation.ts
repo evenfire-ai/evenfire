@@ -329,7 +329,9 @@ export class ConversationManager {
 
     // Number after the last turn, not by count: stored histories can skip a
     // number, and a cold-loaded idle session's store counter resumes at the
-    // highest stored number + 1, so a count would give a number the disk skips.
+    // highest stored number + 1. For stored turns {1, 2, 4} a count gives 4,
+    // which the previous turn already holds, while the store writes the new
+    // turn at 5.
     const turn: Turn = {
       number: (conversation.turns.at(-1)?.number ?? 0) + 1,
       user_input: userInput,
