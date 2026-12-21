@@ -2021,14 +2021,15 @@ describe('turn counter after a cold load', () => {
     }
   })
 
-  // Guard: passes before and after the fix (fails if the cancel branch advances twice).
-  it('a cancel during an approval does not skip a turn number', async () => {
+  it('a cancel resolution after the turn was already cancelled does not skip a turn number', async () => {
     const handle = await freshStore()
     try {
       const manager = await awaitingSecondTurn(handle)
-      manager.cancelTurnBySessionKey(SESSION_KEY)
-      await manager.clearPendingApproval(SESSION_KEY)
       const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      const requestId = conv.pending_approval?.request_id
+      expect(requestId).toBe('req-open')
+      manager.cancelTurn(conv)
+      await handle.store.persistApprovalResolved(conv, requestId!, 'cancel')
       await manager.startTurn(conv, 'third', 'task-3')
 
       const rows = await readRows(handle)

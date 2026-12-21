@@ -1157,8 +1157,11 @@ export class SqliteConversationStore implements ConversationStore {
     if (sessionKey) this.reconcilePinning(sessionKey, conv)
     const deniedToolsJson = decision === 'cancel' ? undefined : serializeDenials(conv)
     if (decision === 'cancel') {
-      // Idempotent on purpose: after persistTurnCancel the counter is already past
-      // this turn and the max leaves it; the boot loader's drop has no such advance.
+      // Today only SqliteColdStartLoader.releaseDropped reaches this arm: its cold
+      // load left the counter on the dropped (last) turn, so the next turn starts one
+      // past that turn's number. clearPendingApproval does not reach it, because
+      // cancelTurn has already cleared pending_approval. The max is defensive: a
+      // cancel resolution after persistTurnCancel advanced the counter leaves it.
       const state = this.ordinals.get(conv.id) ?? this.initOrdinalState(conv.id)
       state.nextTurnNumber = Math.max(state.nextTurnNumber, (conv.turns.at(-1)?.number ?? 0) + 1)
     } else if (decision === 'deny') {
