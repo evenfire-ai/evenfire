@@ -3,8 +3,12 @@ import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
+import {
+  checkCommunicationChannelAccess,
+  loadCommunicationChannelAccessSubject,
+} from './communicationChannelAccess.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
-import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
+import { getUserAgents } from './directory/index.js'
 import { extractK8sStatus } from './resourceServiceHelpers.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import { slackAuthTest } from './slackAuthTest.js'
@@ -39,11 +43,6 @@ type SlackGroup = {
   confirmedAt?: string
 }
 
-type CommunicationChannelAccess = {
-  users: string[]
-  teams: string[]
-}
-
 export type SlackApprovalTarget = {
   id: string
   medium: 'slack'
@@ -56,11 +55,6 @@ export type SlackApprovalTarget = {
   providerWorkspaceId: string | null
   replyOnlyWhenMentioned: boolean
   status: 'ready'
-}
-
-type UserSlackTargetAccess = {
-  agentNames: Set<string>
-  teamIds: Set<string>
 }
 
 export type SlackIdentity = {
@@ -109,14 +103,6 @@ function normalizeSlackGroups(value: unknown): SlackGroup[] {
     .filter((group): group is SlackGroup => !!group)
 }
 
-function normalizeChannelAccess(value: unknown): CommunicationChannelAccess {
-  const access = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
-  return {
-    users: normalizeStringArray(access.users),
-    teams: normalizeStringArray(access.teams),
-  }
-}
-
 function slackSettings(channel: CommunicationChannelResource): Record<string, unknown> {
   return channel.spec?.slackSettings &&
     typeof channel.spec.slackSettings === 'object' &&
@@ -149,34 +135,6 @@ export function hasSlackProviderEnabled(channel: CommunicationChannelResource): 
   return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
     key => settings[key] !== undefined
   )
-}
-
-async function loadSlackTargetAccess(userId: string): Promise<UserSlackTargetAccess> {
-  const [directAgents, teams] = await Promise.all([getUserAgents(userId), listTeams(userId, '')])
-  const teamItems = Array.isArray(teams.items) ? teams.items : []
-  const teamIds = new Set(teamItems.map(team => String(team.id)).filter(Boolean))
-  const agentNames = new Set(directAgents.agentNames)
-  await Promise.all(
-    [...teamIds].map(async teamId => {
-      const teamAgents = await getTeamAgents(teamId)
-      for (const agentName of teamAgents.agentNames) {
-        agentNames.add(agentName)
-      }
-    })
-  )
-  return { agentNames, teamIds }
-}
-
-function userCanAccessChannel(
-  channel: CommunicationChannelResource,
-  userId: string,
-  access: UserSlackTargetAccess
-): boolean {
-  const hostRef = optionalString(channel.spec?.hostRef)
-  if (!hostRef || !access.agentNames.has(hostRef)) return false
-  const channelAccess = normalizeChannelAccess(channel.spec?.access)
-  if (channelAccess.users.includes(userId)) return true
-  return channelAccess.teams.some(teamId => access.teamIds.has(teamId))
 }
 
 function botHandleForChannel(channel: CommunicationChannelResource): string | null {
@@ -221,8 +179,8 @@ export async function listSlackApprovalTargets(params: {
   gateway: K8sGateway
   userId: string
 }): Promise<{ items: SlackApprovalTarget[] }> {
-  const access = await loadSlackTargetAccess(params.userId)
-  if (access.agentNames.size === 0) return { items: [] }
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (subject.agentNames.size === 0) return { items: [] }
   const channels = (await params.gateway.listResource(
     'communicationchannels',
     '*'
@@ -236,7 +194,7 @@ export async function listSlackApprovalTargets(params: {
   // reads to the caller's own channels.
   const candidates = channels.flatMap(channel => {
     const target = projectTarget(channel)
-    if (!target || !userCanAccessChannel(channel, params.userId, access)) return []
+    if (!target || checkCommunicationChannelAccess(channel.spec, subject) !== null) return []
     return [{ channel, target }]
   })
 
@@ -360,8 +318,8 @@ export async function resolveSlackProviderEventTarget(params: {
   )) as CommunicationChannelResource
   const target = projectTarget(channel)
   if (!target) throw new Error('slack_target_not_ready')
-  const access = await loadSlackTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (checkCommunicationChannelAccess(channel.spec, subject) !== null) {
     throw new Error('slack_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('slack_target_not_found')
@@ -387,8 +345,8 @@ export async function userCanAccessSlackCommunicationChannel(params: {
   if (!channel) return false
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
-  const access = await loadSlackTargetAccess(params.userId)
-  return userCanAccessChannel(channel, params.userId, access)
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  return checkCommunicationChannelAccess(channel.spec, subject) === null
 }
 
 export async function resolveSlackCommunicationChannelTarget(params: {
@@ -404,8 +362,8 @@ export async function resolveSlackCommunicationChannelTarget(params: {
   )) as CommunicationChannelResource
   const target = projectTarget(channel)
   if (!target) throw new Error('slack_target_not_ready')
-  const access = await loadSlackTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (checkCommunicationChannelAccess(channel.spec, subject) !== null) {
     throw new Error('slack_target_not_found')
   }
   return target
