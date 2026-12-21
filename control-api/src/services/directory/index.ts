@@ -95,6 +95,9 @@ export {
   setUserAgents,
 } from './agentAccess.js'
 
+export { grantAgentAdditively } from './agentGrantAdditive.js'
+export type { AgentGrantSubjects } from './agentGrantAdditive.js'
+
 export {
   listTeamWorkflowGrants,
   listWorkflowGrants,
