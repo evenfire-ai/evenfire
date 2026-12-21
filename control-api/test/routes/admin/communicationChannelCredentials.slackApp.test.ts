@@ -617,6 +617,69 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     }
   })
 
+  it('another channel whose credentials Secret does not exist holds no token and refuses nothing', async () => {
+    const cases = [
+      {
+        label: 'credentials PUT',
+        status: 200,
+        savedChannel: 'channels/b',
+        send: (cluster: FakeCluster, token: string) => {
+          addStoredSlackChannel(cluster, 'b', null)
+          return request(cluster.app())
+            .put('/admin/communication-channels/b/credentials')
+            .send({ 'slack-bot-token': token })
+        },
+      },
+      {
+        label: 'create',
+        status: 201,
+        savedChannel: 'channels/saved',
+        send: (cluster: FakeCluster, token: string) =>
+          request(cluster.app())
+            .post('/admin/communicationchannels')
+            .send({
+              metadata: { name: 'saved' },
+              spec: slackSpec({ flag: true }),
+              credentials: { 'slack-bot-token': token, 'slack-signing-secret': signingSecret() },
+            }),
+      },
+    ]
+
+    for (const { label, status, savedChannel, send } of cases) {
+      fake.reset()
+      const warn = vi.spyOn(slackSharedWorkspaceLogger, 'warn')
+      const cluster = fakeSlackChannelCluster()
+      attachMergeSecret(cluster)
+      // The Slack channel names a Secret that was never stored, so its read is a 404.
+      cluster.addChannel('gone', slackSpec({ flag: true, secret: 'cc-gone-credentials' }))
+      const token = fixtureBotToken(`missing-secret-${status}`)
+      fake.identity(token, T1, BOT_B)
+
+      const res = await send(cluster, token)
+
+      expect(res.status, label).toBe(status)
+      // Liveness witnesses: the missing Secret was read and the channel was skipped by name.
+      expect(cluster.gateway.getSecret, label).toHaveBeenCalledWith(
+        'cc-gone-credentials',
+        'channels'
+      )
+      const events = warn.mock.calls.map(call => call[0] as Record<string, unknown>)
+      expect(events, label).toEqual([
+        {
+          event: 'slack_app_check_channel_skipped',
+          channel: 'channels/gone',
+          savedChannel,
+          providerError: 'slack_bot_token_missing',
+        },
+      ])
+      expect(
+        fake.requests.map(entry => entry.token),
+        label
+      ).toEqual([token])
+      warn.mockRestore()
+    }
+  })
+
   it('a holder that is not Slack: no verdict is 503, a rejected token is skipped', async () => {
     const unavailable = {
       code: 'slack_app_check_unavailable',
