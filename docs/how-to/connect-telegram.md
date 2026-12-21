@@ -79,8 +79,8 @@ distinct from the legacy per-entry `telegram[].userIds` pre-filter.
 ## Confirm your Telegram identity
 
 Telegram gives no email, so nobody is linked automatically. Each person links
-their account with a code, once per bot. Until then the agent does not act on
-their messages.
+their account with a code in their private chat with the bot, once per bot.
+Until then the agent does not act on their messages there.
 
 1. In the Profile UI, open **Social channels**, tab **Telegram**
    (`/channels/telegram`), and choose **Connect Telegram**. You can connect only
@@ -95,6 +95,15 @@ their messages.
 
 The bot replies `Telegram identity confirmed.` and the agent answers your
 messages from then on.
+
+**In a group,** one person sends the code in the group. After that, everyone in
+the group who has linked their Telegram account, with this bot or another one,
+and may use the channel can talk to the agent there without a new code.
+
+**With a second bot,** the first link keeps working for messages: you can talk to
+both agents in their private chats. Workflow approvals are different. In a
+private chat you can decide them only with the bot you linked last. To decide
+them with the first bot again, link it again with a new code.
 
 ## Approvals over Telegram
 
