@@ -1058,10 +1058,20 @@ class Reference {
       this.witness('a message was admitted')
       return
     }
+    // The check reads the person's own agents and the agents of their teams in
+    // separate statements. A person whose grant moves from one to the other in
+    // between can be refused once, so one of the two must have held all along.
+    const heldAllAlong = (rows: (agent: string) => string[]) =>
+      window.every(
+        state =>
+          admits(state, user, channel) &&
+          rows(state.channels.get(channel)!.hostRef).some(row => state.grants.has(row))
+      )
     this.same(
       'a refused person',
       request,
-      window.every(state => admits(state, user, channel)),
+      heldAllAlong(agent => [`user_agents ${user} ${agent}`]) ||
+        heldAllAlong(agent => teamsOf(user).map(team => `team_agents ${team} ${agent}`)),
       false
     )
     this.witness('a message was refused')
