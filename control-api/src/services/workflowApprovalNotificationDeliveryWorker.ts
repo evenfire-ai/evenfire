@@ -183,8 +183,7 @@ function slackProviderBinding(
 
 // Sends the provider request and classifies the result. On failure it returns a
 // SAFE summary only — HTTP status + the provider's own error_code/description —
-// and NEVER logs request headers or body (those carry the bot token, and the
-// worker logs via console which is outside pino redaction). Every non-ok HTTP
+// and NEVER logs request headers or body (those carry the bot token). Every non-ok HTTP
 // response is treated as a (retryable) failure; the attempts ladder caps retries
 // and settles to `failed`, so even a permanent provider error (403 bot-blocked,
 // 400 chat-not-found) terminates — just a few attempts later.

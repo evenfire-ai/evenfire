@@ -1784,7 +1784,7 @@
       "expectProviderEvents": 1,
       "expectAcceptDuplicates": 1,
       "expectForwards": 1,
-      "note": "Red until the C-UI1 cap change lands: before it, channel-reader looks up all 55 senders and forwards 55 workspace_member authors with omittedOutside 0. With it, at most 50 senders are looked up, newest first, and the 5 oldest are counted in omittedOutside.",
+      "note": "At most 50 senders are looked up, newest first, and the 5 oldest are counted in omittedOutside.",
       "expectContext": {
         "scope": "channel",
         "authors": [
