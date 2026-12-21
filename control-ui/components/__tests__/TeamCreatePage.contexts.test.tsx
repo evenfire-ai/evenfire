@@ -73,7 +73,9 @@ describe('team create Context membership', () => {
 
     await createTeamWithAgent('agent-a')
 
-    expect(api.updateAdminTeamContexts).toHaveBeenCalledWith('team-1', ['ctx-a'])
+    await waitFor(() =>
+      expect(api.updateAdminTeamContexts).toHaveBeenCalledWith('team-1', ['ctx-a'])
+    )
   })
 
   it('sends the Host contextRef to the API unnormalized', async () => {
@@ -83,7 +85,7 @@ describe('team create Context membership', () => {
 
     await createTeamWithAgent('agent-a')
 
-    expect(api.updateAdminTeamContexts).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(api.updateAdminTeamContexts).toHaveBeenCalledTimes(1))
     expect(api.updateAdminTeamContexts).toHaveBeenCalledWith('team-1', ['ctx-a '])
   })
   it('names the channel that kept the created team from getting its agents', async () => {
@@ -108,6 +110,8 @@ describe('team create Context membership', () => {
     expect(screen.getByRole('button', { name: 'Open created team' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Create team' })).toBeDisabled()
     expect(api.createAdminTeam).toHaveBeenCalledTimes(1)
+    expect(api.updateAdminTeamAgents).toHaveBeenCalledTimes(1)
+    expect(api.updateAdminTeamContexts).not.toHaveBeenCalled()
   })
 
   it('keeps the general message for any other failure after the team was created', async () => {

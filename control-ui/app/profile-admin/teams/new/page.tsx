@@ -208,14 +208,14 @@ export default function CreateTeamPage() {
           addAdminTeamMember(teamId, userId, role)
         )
       )
-      await Promise.all([
-        selectedContextValues.length > 0
-          ? updateAdminTeamContexts(teamId, selectedContextValues)
-          : Promise.resolve(),
-        selectedAgentValues.length > 0
-          ? updateAdminTeamAgents(teamId, selectedAgentValues, [])
-          : Promise.resolve(),
-      ])
+      // The Contexts follow the agents: a Context stored without its agent would
+      // make the team page show that agent as granted and not offer it.
+      if (selectedAgentValues.length > 0) {
+        await updateAdminTeamAgents(teamId, selectedAgentValues, [])
+      }
+      if (selectedContextValues.length > 0) {
+        await updateAdminTeamContexts(teamId, selectedContextValues)
+      }
       showToast('Team created.', { tone: 'success' })
       router.push(CONTROL_ROUTES.usersAndTeams.teams)
     } catch (createError) {
