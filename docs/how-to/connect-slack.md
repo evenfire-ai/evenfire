@@ -669,7 +669,10 @@ model along with the message, as context only.
   after 20 pages; one that still needs messages then fails as
   `slack_unavailable`. Of the messages kept,
   the newest are passed up to 256,000 characters in all; the older ones are
-  replaced by a line that counts them. The read uses the `*:history` scopes the
+  replaced by a line that counts them. Of each message only the top-level
+  `text` Slack returns is passed, not its blocks or attachments, so a message
+  built from blocks can reach the model empty or shorter than people see it in
+  Slack; the model is told so. The read uses the `*:history` scopes the
   manifest already requests. To tell full members of the workspace from guests,
   it also calls `users.info` (the `users:read` scope the manifest already
   requests) once for each sender it does not know otherwise: a sender that is
