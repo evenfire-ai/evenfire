@@ -197,6 +197,13 @@ create the channel. The secret is stored as `teams-app-password` in a Secret
 named `cc-<channel-name>-credentials` in the `channels` namespace, and is
 write-only: it renders masked and is never returned.
 
+Before you create the channel, set "Who can talk to this agent". Keep "Everyone
+in Evenfire", or choose "Only selected members and teams" and pick them. Both
+options give the agent to people: the first to every active Evenfire member and
+to members who join later, the second to the people and teams you add. To undo
+it, see
+[Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels).
+
 Treat the generated `.env` as a secret. Do not paste it into a document, a chat,
 or a screenshot.
 
@@ -261,16 +268,27 @@ spec:
 `Host.spec.channels` at the channel. See the
 [CRD reference](../crds/communicationchannel.md).
 
+The example has no `spec.access`, so nobody can talk to the agent yet. List the
+ids of people and teams in `spec.access.users` and `spec.access.teams`; they
+also need the agent. Before you set `spec.access.mode: workspace` with
+`kubectl`, read
+[Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels):
+it opens the channel but gives the agent to nobody.
+
 ## Confirm your Teams identity
 
 **Teams recognizes most organization accounts automatically.** When you message
 the bot, it looks you up in the conversation. If you are a member of the
 channel's tenant (not a guest account) and the email of your Teams account
 matches the email of your Evenfire profile, the bot recognizes you on your
-first message and no code is needed.
+first message and no code is needed. You must also be able to use the channel:
+you have its agent and, when the channel is for "Only selected members and
+teams", its list names you or one of your teams.
 
-**Otherwise, link the account with a code before trying to chat.** Until the
-account is linked, the agent will not act on your messages.
+**Otherwise, link the account once with a code before trying to chat.** You need
+a code when your Teams email differs from your Evenfire email or Teams reports
+none, when you are a guest, or when you or an administrator removed the link.
+Until the account is linked, the agent will not act on your messages.
 
 1. Open **Profile UI > Settings > Social channels > Teams** and choose
    **Connect Teams**. This is a tab under **Settings**, not the
