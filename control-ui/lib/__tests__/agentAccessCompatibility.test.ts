@@ -22,7 +22,7 @@ describe('planAgentAccessUpdate', () => {
     ).toEqual(['agent-alpha', 'agent-beta'])
   })
 
-  it('keeps only the member’s already-assigned unowned scopes', () => {
+  it('keeps a member’s assigned scope and adds none that was not assigned', () => {
     const result = planAgentAccessUpdate(['member-private-scope'], ['agent-alpha'], [], hosts)
 
     expect(result).toEqual({
@@ -32,7 +32,7 @@ describe('planAgentAccessUpdate', () => {
     expect(result.contextIds).not.toContain('unrelated-unowned-scope')
   })
 
-  it('keeps only the team’s already-assigned unowned scopes', () => {
+  it('adds no scope to a team besides those of the next Agents', () => {
     const result = planAgentAccessUpdate([], ['agent-beta'], [], hosts)
 
     expect(result).toEqual({
@@ -120,7 +120,7 @@ describe('applyAgentAccessCompatibilityUpdate', () => {
   )
 
   it.each(['member', 'team'])(
-    'does not restore an unowned Context revoked after the %s page loaded',
+    'does not restore a Context revoked after the %s page loaded',
     async () => {
       const calls: string[] = []
       const updateContexts = vi.fn(async (contextIds: string[]) => {

@@ -572,7 +572,7 @@ describe('profile-admin agent compatibility access', () => {
     expect(api.updateAdminTeamContexts).toHaveBeenCalledWith('team-1', ['ctx-beta'])
   })
 
-  it('removes only owned Context grants when a member loses final agent access', async () => {
+  it('removes only the Context of the revoked agent when a member loses final agent access', async () => {
     vi.mocked(api.getAdminUserContexts)
       .mockResolvedValueOnce({ userId: 'user-1', contextIds: ['ctx-alpha', 'ctx-unrelated'] })
       .mockResolvedValueOnce({ userId: 'user-1', contextIds: ['ctx-alpha', 'ctx-unrelated'] })
@@ -685,7 +685,7 @@ describe('profile-admin agent compatibility access', () => {
     ])
   })
 
-  it('removes only owned Context grants when a team loses final agent access', async () => {
+  it('removes only the Context of the revoked agent when a team loses final agent access', async () => {
     vi.mocked(api.getAdminTeamContexts)
       .mockResolvedValueOnce({ teamId: 'team-1', contextIds: ['ctx-alpha', 'ctx-unrelated'] })
       .mockResolvedValueOnce({ teamId: 'team-1', contextIds: ['ctx-alpha', 'ctx-unrelated'] })

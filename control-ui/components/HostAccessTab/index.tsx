@@ -195,6 +195,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       setTeamsWithAccess(Array.isArray(agentTeamsResult.items) ? agentTeamsResult.items : [])
     } catch (e) {
       if (!mountedRef.current) return
+      // A toast, because the dialog shows the result of the grant itself.
       showToast(e instanceof Error ? e.message : 'Failed to load access data', { tone: 'error' })
     }
   }
