@@ -13,6 +13,10 @@ import {
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
+import {
+  type NewUserChannelGrantsGateway,
+  grantWorkspaceChannelAgentsToNewUser,
+} from './newUserChannelGrants.js'
 import { normalizeChannels } from './types.js'
 
 export type DesktopUserRetirementActor = GfsDesktopOperatorLifecycleActor
@@ -232,7 +236,13 @@ const ADMIN_USER_SELECT = `SELECT u.id,
 const ADMIN_USER_GROUP_ORDER = `GROUP BY u.id, u.email, u.name, u.picture, p.display_name, u.lifecycle_state, ca.id
   ORDER BY (u.lifecycle_state = 'active') DESC, u.email ASC`
 
-export async function createAdminUser(email: string, name: string) {
+export async function createAdminUser(input: {
+  gateway: NewUserChannelGrantsGateway
+  operatorSub: string
+  email: string
+  name: string
+}) {
+  const { gateway, operatorSub, email, name } = input
   const normalizedEmail = email.trim().toLowerCase()
   if (!normalizedEmail) throw new Error('email is required')
 
@@ -256,6 +266,8 @@ export async function createAdminUser(email: string, name: string) {
        ON CONFLICT (user_id) DO NOTHING`,
       [user.id, name.trim() || null]
     )
+
+    await grantWorkspaceChannelAgentsToNewUser({ db, gateway, userId: user.id, operatorSub })
 
     return user
   })

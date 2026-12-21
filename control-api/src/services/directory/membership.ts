@@ -23,6 +23,7 @@ import {
   normalizeInvitationTeamAssignments,
 } from './invitationStore.js'
 import { hasOidcLink } from './login.js'
+import type { NewUserChannelGrantsGateway } from './newUserChannelGrants.js'
 import type { InviteRole, TeamRole } from './types.js'
 import {
   normalizeChannels,
@@ -904,13 +905,14 @@ const ACCEPTANCE_USER_SAVEPOINT = 'invitation_acceptance_user'
  * response and session issuance use the locked user row.
  *
  * Every refusal decided after ensureInvitationUser rolls back to a savepoint
- * taken before it, so the user and profile rows inserted for a refused call
+ * taken before it, so the user, profile and agent rows inserted for a refused call
  * are not committed with the refusal (#1541). Both callers run inside a
  * transaction. An error propagates with the savepoint still open; the caller's
  * transaction is then rolled back whole.
  */
 async function acceptInvitationInTransaction(
   db: Pick<DbClient, 'query'>,
+  gateway: NewUserChannelGrantsGateway,
   email: string,
   lookup: InvitationAcceptanceLookup
 ) {
@@ -929,7 +931,7 @@ async function acceptInvitationInTransaction(
   // ensureInvitationUser locks the user before the profile insert (users ->
   // profiles, the order Google login uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
-  const ensured = await ensureInvitationUser(db, candidate.email, candidate.invitee_name)
+  const ensured = await ensureInvitationUser(db, gateway, candidate.email, candidate.invitee_name)
   const locked = await db.query(
     `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [ensured.id]
@@ -972,21 +974,37 @@ async function acceptInvitationInTransaction(
 
 export async function acceptInvitationForEmailInTransaction(
   db: Pick<DbClient, 'query'>,
+  gateway: NewUserChannelGrantsGateway,
   email: string,
   token: string,
   invitationId = ''
 ) {
-  return acceptInvitationInTransaction(db, email, { by: 'token_or_id', token, invitationId })
+  return acceptInvitationInTransaction(db, gateway, email, {
+    by: 'token_or_id',
+    token,
+    invitationId,
+  })
 }
 
-export async function acceptInvitationForEmail(email: string, token: string, invitationId = '') {
+export async function acceptInvitationForEmail(
+  gateway: NewUserChannelGrantsGateway,
+  email: string,
+  token: string,
+  invitationId = ''
+) {
   return withTransaction(db =>
-    acceptInvitationForEmailInTransaction(db, email, token, invitationId)
+    acceptInvitationForEmailInTransaction(db, gateway, email, token, invitationId)
   )
 }
 
-export async function acceptInvitationById(email: string, invitationId: string) {
-  return withTransaction(db => acceptInvitationInTransaction(db, email, { by: 'id', invitationId }))
+export async function acceptInvitationById(
+  gateway: NewUserChannelGrantsGateway,
+  email: string,
+  invitationId: string
+) {
+  return withTransaction(db =>
+    acceptInvitationInTransaction(db, gateway, email, { by: 'id', invitationId })
+  )
 }
 
 export const DIRECTORY_SEARCH_MAX_QUERY_LENGTH = 100

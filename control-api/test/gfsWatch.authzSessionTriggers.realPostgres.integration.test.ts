@@ -744,6 +744,8 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
     const { CONTROL_API_MIGRATIONS } = dbMod
     const { applyPendingPr1Migrations } = await import('../src/migrations/migrationRunner.js')
     const { googleLoginData } = await import('../src/services/directory/login.js')
+    // It loads config.ts, which must not run before beforeAll sets the environment.
+    const { fakeChannelGateway } = await import('./helpers/fakeChannelGateway.js')
     const email = `watch-login-${randomUUID()}@example.invalid`
     await pool.query('INSERT INTO users (email) VALUES ($1)', [email])
     // Every migration after the resource trigger, so a single-transaction
@@ -781,7 +783,11 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
 
     const migrator = await pool.connect()
     try {
-      const login = googleLoginData({ email, name: 'slow login' }).then(
+      const login = googleLoginData({
+        gateway: fakeChannelGateway({ channels: [] }),
+        email,
+        name: 'slow login',
+      }).then(
         result => ({ ok: true as const, result }),
         (error: unknown) => ({ ok: false as const, error })
       )

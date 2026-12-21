@@ -34,7 +34,7 @@ export function createAdminRouter(gateway: K8sGateway): Router {
   const router = Router()
   router.use(createAdminSubscriptionCapabilitiesRouter())
   router.use(createAdminHostsOverviewRouter(gateway))
-  router.use(createAdminControlAdminsRouter())
+  router.use(createAdminControlAdminsRouter(gateway))
   router.use(createAdminHostArtifactsRouter(gateway))
   router.use(createAdminHostEnvRouter(gateway))
   router.use(createAdminOutputsRouter(gateway))
