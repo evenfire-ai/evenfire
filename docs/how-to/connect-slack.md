@@ -247,13 +247,16 @@ channel in that namespace is compared with it.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
   `providerError` is Slack's error, or `invalid_token_format` when the token
   holds a character an HTTP header cannot carry.
-- `503 slack_app_check_unavailable`: Slack did not answer the check,
-  control-api could not list the other channels (logged as
-  `slack_app_check_channel_list_failed`, with the error name only), or it
-  could not read another channel's credentials Secret for another reason than
-  a missing Secret (logged as `slack_app_check_secret_unreadable`, with the
-  channel and the error name only). A conflict found on another channel still
-  answers 409. This request saved nothing; try again.
+- `503 slack_app_check_unavailable`: control-api could not make the check.
+  Slack gave no usable answer for this channel's token or for another
+  channel's (for example a timeout, a network or HTTP failure, or a Slack error
+  that is not a verdict on the token), control-api could not list the other
+  channels (logged as `slack_app_check_channel_list_failed`, with the error
+  name only), or it could not read another channel's credentials Secret for
+  another reason than a missing Secret (logged as
+  `slack_app_check_secret_unreadable`, with `channel`, `savedChannel` and
+  `errorName` only). A conflict found on another channel
+  still answers 409. This request saved nothing; try again.
 
 A sharing these checks do not see (a token stored before this check, or
 outside the API, on a channel that a spec PUT later turns into a Slack channel;

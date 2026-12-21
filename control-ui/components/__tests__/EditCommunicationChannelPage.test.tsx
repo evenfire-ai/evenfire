@@ -79,9 +79,9 @@ const slackBotTokenRejected = () =>
   })
 /** F-UNAVAILABLE: `sendSlackAppCheckRefusal`, same file. */
 const SLACK_APP_CHECK_TEXT =
-  'Slack did not answer, or control-api could not list the other External channels, while ' +
-  'this save checked that no other External channel uses the same Slack app. This request ' +
-  'saved nothing. Try again.'
+  'control-api could not check that no other External channel uses the same Slack app: Slack ' +
+  'gave no usable answer, or control-api could not list the other External channels or read ' +
+  'the credentials Secret of one of them. This request saved nothing. Try again.'
 const slackAppCheckUnavailable = () =>
   answer(503, 'Service Unavailable', {
     code: 'slack_app_check_unavailable',
