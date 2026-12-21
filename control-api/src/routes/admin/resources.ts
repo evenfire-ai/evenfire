@@ -162,7 +162,7 @@ function droppedCommunicationChannelField(
   return null
 }
 
-function sendDroppedChannelFieldError(res: Response, field: string): void {
+function sendPrunedProviderSettingError(res: Response, field: string): void {
   log.warn({ field }, 'CommunicationChannel field was pruned')
   res.status(409).json({
     code: 'communication_channel_crd_outdated',
@@ -930,7 +930,7 @@ export function createAdminResourcesRouter(
       res.status(200).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))
     } catch (err) {
       if (err instanceof CommunicationChannelFieldDroppedError) {
-        sendDroppedChannelFieldError(res, err.field)
+        sendPrunedProviderSettingError(res, err.field)
         return
       }
       // AP-6: the resource changed after it was read. Machine-readable so the UI
@@ -1163,7 +1163,7 @@ export function createAdminResourcesRouter(
             )
           }
           if (err instanceof CommunicationChannelFieldDroppedError) {
-            sendDroppedChannelFieldError(res, err.field)
+            sendPrunedProviderSettingError(res, err.field)
             return
           }
           throw err
@@ -1196,7 +1196,7 @@ export function createAdminResourcesRouter(
           res.status(201).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))
         } catch (err) {
           if (!(err instanceof CommunicationChannelFieldDroppedError)) throw err
-          sendDroppedChannelFieldError(res, err.field)
+          sendPrunedProviderSettingError(res, err.field)
         }
         return
       }
