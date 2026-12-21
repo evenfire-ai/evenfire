@@ -458,6 +458,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then channel-reader and mcp-host close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled. |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                       |
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                  |
+| [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                           |
 
 #### Snippet runner Node permissions
 
@@ -1346,8 +1347,9 @@ A person links again in one of two ways:
   - the member is not a guest;
   - Teams reports an email for the member, and exactly one active Evenfire
     user has that email, ignoring letter case;
-  - that user can use the channel: its Host is one of their agents, and the
-    channel's `spec.access` names them or one of their teams.
+  - that user can use the channel: its Host is one of their agents, and, unless
+    the channel is open to everyone, its `spec.access` names them or one of
+    their teams.
 
   Evenfire trusts the email that the channel's tenant reports for its members.
   An administrator of that tenant who gives a member the email of an Evenfire
@@ -1629,3 +1631,64 @@ control-api runs one replica with the `Recreate` strategy, so once
 `rollout status` returns no old process is serving. After a rotation because
 the key leaked, the rebuild is also what replaces the titles
 encrypted under the old key in the database.
+
+### Channels open to everyone
+
+The release that adds the setting "Who can talk to this agent" to Slack, Teams
+and Telegram channels changes who gets an agent:
+
+- **New channels are open.** A Slack, Teams or Telegram channel created in the
+  Control UI is set to "Everyone in Evenfire" unless you choose "Only selected
+  members and teams". Creating it gives its agent to every active member, and
+  members who join later get it too.
+- **Existing channels do not change.** They keep their list, and the upgrade
+  gives an agent to nobody. A channel that an API client creates without
+  `spec.access.mode` also uses a list.
+- **Adding to a list gives the agent.** Adding a person or team to a channel's
+  list in the Control UI also gives them the agent. Giving someone an agent also
+  adds them to the agent's channels that use a list.
+- **Giving an agent to few people again takes two separate steps:** restrict the
+  channel, and revoke the agent on the agent's page. Restricting or deleting a
+  channel takes the agent from nobody.
+- **Opening a channel again gives the agent back to everyone,** also to people
+  you removed earlier. Saving a channel that is already open gives it to nobody.
+- **Invited people** who have not accepted have no account and cannot talk to
+  the agent. They get the agents of the open channels when they accept.
+- **People who join after a channel was restricted** get neither the agent nor a
+  place in the list from that channel. An operator adds them.
+- **No user can be created while Kubernetes does not answer.** Accepting an
+  invitation, a first sign-in or creating a member then fails. Try again when
+  the cluster answers.
+
+[Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)
+describes the setting. People link their Slack, Teams or Telegram account as
+before.
+
+Roll out in this order:
+
+1. The CRDs (see [General order](#general-order)). With the earlier
+   CommunicationChannel CRD, the new control-api refuses a save that sets
+   `spec.access.mode` with `409 communication_channel_crd_outdated`, undoes it
+   and gives the agent to nobody.
+2. control-api.
+3. Control UI. Until it is rolled out, the earlier Control UI keeps creating
+   channels with a list. If you give an agent to several people at once there,
+   it can fail for some of them: give it to those again.
+
+Roll control-api back together with Control UI. While an earlier control-api
+runs, an open channel behaves as a channel with a list: only the people and
+teams in its stored list can talk to the agent there, and nobody can when that
+list is empty. Nobody loses the agent, but users created meanwhile do not get
+it. After you roll forward, restrict each open channel and save, then open it
+again and save. This also gives the agent back to people you removed. Saving a
+channel that is already open does not repair it.
+
+Rolling back only one of the two has more effects:
+
+- **Only control-api.** The new Control UI cannot open a channel to everyone,
+  because it cannot load how many members would get the agent. It saves a
+  channel's list but reports that the server did not process the access change,
+  and people added there may not have the agent. Giving access on the agent's
+  **Access** tab fails.
+- **Only Control UI.** The earlier channel page can change the agent of an open
+  channel. Every active member then gets the new agent, with no confirmation.

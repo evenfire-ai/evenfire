@@ -8,10 +8,11 @@ Reach an evenfire agent from Telegram.
 2. Create a bot via [@BotFather](https://t.me/BotFather); copy the bot token.
 3. In the Control UI, open **External Channels** (`/external-channels`) →
    **Create**, pick your Host and the Telegram provider, enter the bot handle,
-   paste the bot token as the write-only credential, and grant access to the
-   users who may use it. See
-   [In the Control UI](#in-the-control-ui) below.
-4. Message the bot from the allowed user account.
+   paste the bot token as the write-only credential, and choose who can talk to
+   the agent. See [In the Control UI](#in-the-control-ui) below.
+4. Link your Telegram account with a code
+   ([Confirm your Telegram identity](#confirm-your-telegram-identity)), then
+   message the bot.
 
 Putting `CLERUM_TELEGRAM_BOT_TOKEN` / `CLERUM_TELEGRAM_USER_ID` in `.env` and
 re-running `make minikube-setup` does **not** enable Telegram: setup no longer
@@ -19,8 +20,8 @@ writes channel credentials from `.env`, and the default minikube
 `CommunicationChannel` declares no Telegram entry. channel-reader reads those
 variables only in its standalone dev mode.
 
-`channel-reader` polls Telegram and forwards allowed senders to `mcp-host`.
-Users not in the allowlist are dropped.
+`channel-reader` polls Telegram. Only messages from people who are linked and
+may use the channel reach the agent.
 
 ## Any cluster (CRD path)
 
@@ -53,14 +54,47 @@ spec:
 Both `channelId` and `chatType` are required on every `telegram[]` entry; the
 API server rejects the resource without them.
 
+The example has no `spec.access`, so nobody can talk to the agent yet. List the
+ids of people and teams in `spec.access.users` and `spec.access.teams`; they
+also need the agent. Before you set `spec.access.mode: workspace` with
+`kubectl`, read
+[Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels):
+it opens the channel but gives the agent to nobody.
+
 ## In the Control UI
 
 External Channels → `/external-channels` → **Create** builds the same
 `CommunicationChannel` resource as the CRD path above: pick the host, the
-Telegram provider, add the bot token as a write-only credential, and grant
-access to specific users/teams — writing `spec.access.users` /
-`spec.access.teams` (distinct from the legacy per-entry `telegram[].userIds`
-pre-filter). See [Control UI](../surfaces/control-ui.md).
+Telegram provider, and add the bot token as a write-only credential. See
+[Control UI](../surfaces/control-ui.md).
+
+Under "Who can talk to this agent", keep "Everyone in Evenfire", or choose "Only
+selected members and teams" and pick them. Both options give the agent to
+people: the first to every active Evenfire member and to members who join later,
+the second to the people and teams you add. To undo it, see
+[Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels).
+The list is stored in `spec.access.users` and `spec.access.teams`, which are
+distinct from the legacy per-entry `telegram[].userIds` pre-filter.
+
+## Confirm your Telegram identity
+
+Telegram gives no email, so nobody is linked automatically. Each person links
+their account with a code, once per bot. Until then the agent does not act on
+their messages.
+
+1. In the Profile UI, open **Social channels**, tab **Telegram**
+   (`/channels/telegram`), and choose **Connect Telegram**. You can connect only
+   the bots of channels you can use.
+2. Pick the bot if you are asked to, and copy the code. It expires after two
+   minutes by default. If it expires, generate a new one.
+3. Send the code to the bot in Telegram:
+
+   ```text
+   /verify 123456
+   ```
+
+The bot replies `Telegram identity confirmed.` and the agent answers your
+messages from then on.
 
 ## Approvals over Telegram
 
@@ -161,10 +195,10 @@ service is deployed:
 
 ## Troubleshooting
 
-| Symptom                        | Check                                                                       |
-| ------------------------------ | --------------------------------------------------------------------------- |
-| Bot never replies              | Token set in `.env`? channel-reader deployed and READY? `mcp-host` healthy? |
-| Your messages ignored          | `CLERUM_TELEGRAM_USER_ID` / CRD `userIds` match your numeric id             |
-| Channel looks wired but silent | Channel CRD `hostRef`, secrets, channel-reader logs, NetworkPolicies        |
+| Symptom                        | Check                                                                                                                                                                     |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bot never replies              | Token set in `.env`? channel-reader deployed and READY? `mcp-host` healthy?                                                                                               |
+| Your messages ignored          | [Account linked](#confirm-your-telegram-identity)? Do you have the agent, and a place in the channel's list if it uses one? CRD `userIds`, if set, match your numeric id? |
+| Channel looks wired but silent | Channel CRD `hostRef`, secrets, channel-reader logs, NetworkPolicies                                                                                                      |
 
 More FAQ: [FAQ](../faq.md).
