@@ -35,15 +35,18 @@ vi.mock('@components/DetailPageShell', () => ({
     actions,
     children,
     contentClassName,
+    error,
     title,
   }: {
     actions?: React.ReactNode
     children: React.ReactNode
     contentClassName?: string
+    error?: string
     title?: React.ReactNode
   }) => (
     <main>
       <h1>{title}</h1>
+      <div data-testid="page-error">{error}</div>
       <div aria-label="Detail actions">{actions}</div>
       <div className={contentClassName} data-testid="detail-page-content">
         {children}
@@ -72,6 +75,7 @@ vi.mock('../../lib/api', async () => {
     getAdminUserContexts: vi.fn(),
     getAdminUserTeams: vi.fn(),
     getAdminUsers: vi.fn(),
+    getAgentTeams: vi.fn(),
     getContexts: vi.fn(),
     getHosts: vi.fn(),
     inviteAdminTeamMember: vi.fn(),
@@ -110,6 +114,11 @@ const hostItems = [
   { metadata: { name: 'agent-beta' }, spec: { contextRef: 'ctx-beta' } },
 ]
 
+function channelUpdateFailure(channel: string) {
+  const body = JSON.stringify({ error: 'channel_access_propagation_failed', channel })
+  return api.formatApiError(new Response(body, { status: 503 }), body)
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   navigationState.params = { tab: 'agents' }
@@ -120,6 +129,7 @@ beforeEach(() => {
     items: [{ id: 'team-1', name: 'Platform', memberCount: 1 }],
   })
   vi.mocked(api.getAdminUserTeams).mockResolvedValue({ items: [] })
+  vi.mocked(api.getAgentTeams).mockResolvedValue({ items: [] })
   vi.mocked(api.getAdminUsers).mockResolvedValue({
     items: [
       {
@@ -650,7 +660,7 @@ describe('profile-admin agent compatibility access', () => {
     })
     vi.mocked(api.updateAdminUserAgents).mockResolvedValue({
       userId: 'user-1',
-      agentNames: ['agent-alpha'],
+      agentNames: [],
       deletedAgentNames: ['agent-beta'],
       deletedHistoryLimit: 10,
     })
@@ -667,11 +677,7 @@ describe('profile-admin agent compatibility access', () => {
     fireEvent.click((await screen.findByRole('alertdialog')).querySelector('.cu-btn--danger')!)
 
     await waitFor(() => {
-      expect(api.updateAdminUserAgents).toHaveBeenCalledWith(
-        'user-1',
-        ['agent-alpha'],
-        ['agent-beta']
-      )
+      expect(api.updateAdminUserAgents).toHaveBeenCalledWith('user-1', [], ['agent-beta'])
     })
     expect(api.updateAdminUserContexts).toHaveBeenCalledWith('user-1', [
       'ctx-alpha',
@@ -767,7 +773,7 @@ describe('profile-admin agent compatibility access', () => {
     })
     vi.mocked(api.updateAdminTeamAgents).mockResolvedValue({
       teamId: 'team-1',
-      agentNames: ['agent-alpha'],
+      agentNames: [],
       deletedAgentNames: ['agent-beta'],
       deletedHistoryLimit: 10,
     })
@@ -784,16 +790,201 @@ describe('profile-admin agent compatibility access', () => {
     fireEvent.click((await screen.findByRole('alertdialog')).querySelector('.cu-btn--danger')!)
 
     await waitFor(() => {
-      expect(api.updateAdminTeamAgents).toHaveBeenCalledWith(
-        'team-1',
-        ['agent-alpha'],
-        ['agent-beta']
-      )
+      expect(api.updateAdminTeamAgents).toHaveBeenCalledWith('team-1', [], ['agent-beta'])
     })
     expect(api.updateAdminTeamContexts).toHaveBeenCalledWith('team-1', [
       'ctx-alpha',
       'ctx-unrelated',
     ])
+  })
+
+  it('grants a member an Agent without sending the one shown because of a Context', async () => {
+    vi.mocked(api.getAdminUserContexts).mockResolvedValue({
+      userId: 'user-1',
+      contextIds: ['ctx-alpha', 'ctx-unrelated'],
+    })
+    vi.mocked(api.getAdminUserAgents).mockResolvedValue({
+      userId: 'user-1',
+      agentNames: [],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.updateAdminUserAgents).mockResolvedValue({
+      userId: 'user-1',
+      agentNames: ['agent-beta'],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.updateAdminUserContexts).mockResolvedValue({
+      userId: 'user-1',
+      contextIds: ['ctx-alpha', 'ctx-beta', 'ctx-unrelated'],
+    })
+    renderUserDetails()
+
+    expect(
+      await screen.findByRole('button', { name: 'Actions for agent-alpha' })
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Grant agent' }))
+    const dialog = screen.getByRole('dialog', { name: 'Grant agent access' })
+    fireEvent.click(within(dialog).getByRole('option', { name: /agent-beta/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Grant agent' }))
+
+    await waitFor(() =>
+      expect(api.updateAdminUserContexts).toHaveBeenCalledWith('user-1', [
+        'ctx-alpha',
+        'ctx-beta',
+        'ctx-unrelated',
+      ])
+    )
+    expect(api.updateAdminUserAgents).toHaveBeenCalledTimes(1)
+    expect(api.updateAdminUserAgents).toHaveBeenCalledWith('user-1', ['agent-beta'], [])
+  })
+
+  it('names the channel that kept a member from getting an Agent and keeps the selection', async () => {
+    vi.mocked(api.getAdminUserContexts).mockResolvedValue({ userId: 'user-1', contextIds: [] })
+    vi.mocked(api.getAdminUserAgents).mockResolvedValue({
+      userId: 'user-1',
+      agentNames: [],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.updateAdminUserAgents).mockRejectedValue(channelUpdateFailure('support-chat'))
+    renderUserDetails()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Grant agent' }))
+    const dialog = screen.getByRole('dialog', { name: 'Grant agent access' })
+    const option = within(dialog).getByRole('option', { name: /agent-alpha/ })
+    fireEvent.click(option)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Grant agent' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'The agents were not changed: the channel support-chat could not be updated. Save again.'
+    )
+    expect(api.updateAdminUserAgents).toHaveBeenCalledTimes(1)
+    expect(api.updateAdminUserContexts).not.toHaveBeenCalled()
+    expect(option).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('grants a team an Agent without sending the one shown because of a Context', async () => {
+    vi.mocked(api.getAdminTeamContexts).mockResolvedValue({
+      teamId: 'team-1',
+      contextIds: ['ctx-alpha', 'ctx-unrelated'],
+    })
+    vi.mocked(api.getAdminTeamAgents).mockResolvedValue({
+      teamId: 'team-1',
+      agentNames: [],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.updateAdminTeamAgents).mockResolvedValue({
+      teamId: 'team-1',
+      agentNames: ['agent-beta'],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.updateAdminTeamContexts).mockResolvedValue({
+      teamId: 'team-1',
+      contextIds: ['ctx-alpha', 'ctx-beta', 'ctx-unrelated'],
+    })
+    renderTeamDetails()
+
+    expect(
+      await screen.findByRole('button', { name: 'Actions for agent agent-alpha' })
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Add agent' }))
+    const dialog = screen.getByRole('dialog', { name: 'Add agent access' })
+    fireEvent.click(within(dialog).getByRole('option', { name: /agent-beta/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add agent' }))
+
+    await waitFor(() =>
+      expect(api.updateAdminTeamContexts).toHaveBeenCalledWith('team-1', [
+        'ctx-alpha',
+        'ctx-beta',
+        'ctx-unrelated',
+      ])
+    )
+    expect(api.updateAdminTeamAgents).toHaveBeenCalledTimes(1)
+    expect(api.updateAdminTeamAgents).toHaveBeenCalledWith('team-1', ['agent-beta'], [])
+  })
+
+  it('names the channel that kept a team from getting an Agent and keeps the selection', async () => {
+    vi.mocked(api.getAdminTeamContexts).mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    vi.mocked(api.getAdminTeamAgents).mockResolvedValue({
+      teamId: 'team-1',
+      agentNames: [],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.updateAdminTeamAgents).mockRejectedValue(channelUpdateFailure('support-chat'))
+    renderTeamDetails()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Add agent' }))
+    const dialog = screen.getByRole('dialog', { name: 'Add agent access' })
+    const option = within(dialog).getByRole('option', { name: /agent-alpha/ })
+    fireEvent.click(option)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add agent' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'The agents were not changed: the channel support-chat could not be updated. Save again.'
+    )
+    expect(api.updateAdminTeamAgents).toHaveBeenCalledTimes(1)
+    expect(api.updateAdminTeamContexts).not.toHaveBeenCalled()
+    expect(option).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('says what giving an agent does to channels and names the team that keeps a revoked one', async () => {
+    vi.mocked(api.getAdminUserContexts).mockResolvedValue({ userId: 'user-1', contextIds: [] })
+    vi.mocked(api.getAdminUserAgents).mockResolvedValue({
+      userId: 'user-1',
+      agentNames: ['agent-alpha'],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.getAdminUserTeams).mockResolvedValue({
+      items: [
+        { id: 'team-1', name: 'Platform', role: 'member' },
+        { id: 'team-2', name: 'Support', role: 'member' },
+      ] as never,
+    })
+    vi.mocked(api.getAgentTeams).mockResolvedValue({
+      items: [{ id: 'team-1', name: 'Platform' }] as never,
+    })
+    renderUserDetails()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for agent-alpha' }))
+    expect(
+      screen.getByText(
+        "Giving access to an agent also adds the person or team to the agent's channels that use a member list. Channels open to everyone need no list."
+      )
+    ).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Revoke access' }))
+
+    expect(
+      within(await screen.findByRole('alertdialog')).getByText(
+        'Member One also has this agent through the team Platform. Revoking here does not remove that access.'
+      )
+    ).toBeInTheDocument()
+    expect(api.getAgentTeams).toHaveBeenCalledWith('agent-alpha')
+  })
+
+  it('does not ask to revoke when the teams with the agent cannot be read', async () => {
+    vi.mocked(api.getAdminUserContexts).mockResolvedValue({ userId: 'user-1', contextIds: [] })
+    vi.mocked(api.getAdminUserAgents).mockResolvedValue({
+      userId: 'user-1',
+      agentNames: ['agent-alpha'],
+      deletedAgentNames: [],
+      deletedHistoryLimit: 10,
+    })
+    vi.mocked(api.getAgentTeams).mockRejectedValue(new Error('Teams unavailable'))
+    renderUserDetails()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Actions for agent-alpha' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Revoke access' }))
+
+    await waitFor(() =>
+      expect(screen.getByTestId('page-error')).toHaveTextContent('Teams unavailable')
+    )
+    expect(screen.queryByRole('alertdialog')).toBeNull()
   })
 })
 

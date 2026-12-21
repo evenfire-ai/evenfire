@@ -21,7 +21,9 @@ vi.mock('@components/Toast', () => ({
   useToast: () => ({ showToast: vi.fn() }),
 }))
 
-vi.mock('../../lib/api', () => ({
+vi.mock('../../lib/api', async () => ({
+  formatApiError: (await vi.importActual<typeof import('../../lib/api')>('../../lib/api'))
+    .formatApiError,
   addAdminTeamMember: vi.fn(),
   createAdminTeam: vi.fn(),
   getAdminUsers: vi.fn(),
@@ -83,5 +85,41 @@ describe('team create Context membership', () => {
 
     expect(api.updateAdminTeamContexts).toHaveBeenCalledTimes(1)
     expect(api.updateAdminTeamContexts).toHaveBeenCalledWith('team-1', ['ctx-a '])
+  })
+  it('names the channel that kept the created team from getting its agents', async () => {
+    vi.mocked(api.getHosts).mockResolvedValue({
+      items: [{ metadata: { name: 'agent-a' }, spec: { contextRef: 'ctx-a' } }],
+    })
+    const body = JSON.stringify({
+      error: 'channel_access_propagation_failed',
+      channel: 'support-chat',
+    })
+    vi.mocked(api.updateAdminTeamAgents).mockRejectedValue(
+      api.formatApiError(new Response(body, { status: 503 }), body)
+    )
+
+    await createTeamWithAgent('agent-a')
+
+    expect(
+      await screen.findByText(
+        'The team was created, but it did not get its agents: the channel support-chat could not be updated. Open the team and give access there.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Open created team' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create team' })).toBeDisabled()
+    expect(api.createAdminTeam).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the general message for any other failure after the team was created', async () => {
+    vi.mocked(api.getHosts).mockResolvedValue({
+      items: [{ metadata: { name: 'agent-a' }, spec: { contextRef: 'ctx-a' } }],
+    })
+    vi.mocked(api.updateAdminTeamAgents).mockRejectedValue(new Error('Agent grant failed'))
+
+    await createTeamWithAgent('agent-a')
+
+    expect(
+      await screen.findByText('Team was created, but setup did not finish: Agent grant failed')
+    ).toBeInTheDocument()
   })
 })

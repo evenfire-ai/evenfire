@@ -23,7 +23,7 @@ describe('planAgentAccessUpdate', () => {
   })
 
   it('keeps only the member’s already-assigned unowned scopes', () => {
-    const result = planAgentAccessUpdate(['member-private-scope'], ['agent-alpha'], hosts)
+    const result = planAgentAccessUpdate(['member-private-scope'], ['agent-alpha'], [], hosts)
 
     expect(result).toEqual({
       agentNames: ['agent-alpha'],
@@ -33,7 +33,7 @@ describe('planAgentAccessUpdate', () => {
   })
 
   it('keeps only the team’s already-assigned unowned scopes', () => {
-    const result = planAgentAccessUpdate([], ['agent-beta'], hosts)
+    const result = planAgentAccessUpdate([], ['agent-beta'], [], hosts)
 
     expect(result).toEqual({
       agentNames: ['agent-beta'],
@@ -42,17 +42,19 @@ describe('planAgentAccessUpdate', () => {
     expect(result.contextIds).not.toContain('unrelated-unowned-scope')
   })
 
-  it('drops a revoked Agent scope while retaining a shared selected scope once', () => {
+  it('drops the scope of a removed Agent and keeps one that a next Agent shares', () => {
     const sharedHosts: HostResource[] = [
       { metadata: { name: 'agent-alpha' }, spec: { contextRef: 'ctx-shared' } },
       { metadata: { name: 'agent-beta' }, spec: { contextRef: 'ctx-shared' } },
       { metadata: { name: 'agent-revoked' }, spec: { contextRef: 'ctx-revoked' } },
+      { metadata: { name: 'agent-revoked-shared' }, spec: { contextRef: 'ctx-shared' } },
     ]
 
     expect(
       planAgentAccessUpdate(
         ['ctx-shared', 'ctx-revoked'],
         ['agent-beta', 'agent-alpha'],
+        ['agent-revoked', 'agent-revoked-shared'],
         sharedHosts
       )
     ).toEqual({
@@ -61,19 +63,30 @@ describe('planAgentAccessUpdate', () => {
     })
   })
 
+  it('keeps the scope of an Agent that is neither sent nor removed', () => {
+    expect(planAgentAccessUpdate(['ctx-alpha'], ['agent-beta'], [], hosts)).toEqual({
+      agentNames: ['agent-beta'],
+      contextIds: ['ctx-alpha', 'ctx-beta'],
+    })
+    expect(planAgentAccessUpdate(['ctx-alpha', 'ctx-beta'], [], ['agent-beta'], hosts)).toEqual({
+      agentNames: [],
+      contextIds: ['ctx-alpha'],
+    })
+  })
+
   it('matches a Host to a membership only by the exact Context name it references', () => {
     const paddedHosts: HostResource[] = [
       { metadata: { name: 'agent-alpha' }, spec: { contextRef: 'ctx-alpha ' } },
     ]
 
-    expect(planAgentAccessUpdate([], ['agent-alpha'], paddedHosts).contextIds).not.toContain(
+    expect(planAgentAccessUpdate([], ['agent-alpha'], [], paddedHosts).contextIds).not.toContain(
       'ctx-alpha'
     )
     expect(agentNamesForContextAccess(['ctx-alpha'], paddedHosts)).toEqual([])
   })
 
   it('keeps a membership stored under a name no Host references while granting by name', () => {
-    expect(planAgentAccessUpdate(['ctx-wire'], ['agent-alpha'], hosts)).toEqual({
+    expect(planAgentAccessUpdate(['ctx-wire'], ['agent-alpha'], [], hosts)).toEqual({
       agentNames: ['agent-alpha'],
       contextIds: ['ctx-alpha', 'ctx-wire'],
     })
@@ -95,6 +108,7 @@ describe('applyAgentAccessCompatibilityUpdate', () => {
           hosts,
           loadCurrentContextIds,
           nextGrantedAgentNames: ['agent-alpha'],
+          removedAgentNames: [],
           updateAgents,
           updateContexts,
         })
@@ -123,6 +137,7 @@ describe('applyAgentAccessCompatibilityUpdate', () => {
           return []
         },
         nextGrantedAgentNames: ['agent-alpha'],
+        removedAgentNames: [],
         updateAgents: async agentNames => {
           calls.push('agents')
           return { agentNames }
@@ -146,6 +161,7 @@ describe('applyAgentAccessCompatibilityUpdate', () => {
         return ['member-private-scope']
       },
       nextGrantedAgentNames: ['agent-alpha'],
+      removedAgentNames: [],
       updateAgents: async () => {
         calls.push('agents')
         return { agentNames: ['agent-alpha'] }
@@ -161,5 +177,21 @@ describe('applyAgentAccessCompatibilityUpdate', () => {
       { agentNames: ['agent-alpha'] },
       { contextIds: ['ctx-alpha', 'member-private-scope'] },
     ])
+  })
+  it('drops only the Context of the removed Agent from the refreshed Contexts', async () => {
+    const updateAgents = vi.fn(async (agentNames: string[]) => ({ agentNames }))
+    const updateContexts = vi.fn(async (contextIds: string[]) => ({ contextIds }))
+
+    await applyAgentAccessCompatibilityUpdate({
+      hosts,
+      loadCurrentContextIds: async () => ['ctx-alpha', 'ctx-beta', 'member-private-scope'],
+      nextGrantedAgentNames: [],
+      removedAgentNames: ['agent-beta'],
+      updateAgents,
+      updateContexts,
+    })
+
+    expect(updateAgents).toHaveBeenCalledWith([])
+    expect(updateContexts).toHaveBeenCalledWith(['ctx-alpha', 'member-private-scope'])
   })
 })

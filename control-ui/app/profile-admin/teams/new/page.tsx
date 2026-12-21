@@ -13,7 +13,7 @@ import { IconUsers } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { Button, Field, TextInput } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { planAgentAccessUpdate } from '@lib/agentAccessCompatibility'
+import { channelOfFailedAgentGrant, planAgentAccessUpdate } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
 import {
   addAdminTeamMember,
@@ -196,7 +196,12 @@ export default function CreateTeamPage() {
       const selectedAgentValues = overrides?.agentNames ?? selectedAgentNames
       // The wizard picks agents; both mappings are written so scope-based and
       // agent-based enforcement agree.
-      const selectedContextValues = planAgentAccessUpdate([], selectedAgentValues, hosts).contextIds
+      const selectedContextValues = planAgentAccessUpdate(
+        [],
+        selectedAgentValues,
+        [],
+        hosts
+      ).contextIds
 
       await Promise.all(
         Object.entries(selectedMemberRoles).map(([userId, role]) =>
@@ -216,11 +221,18 @@ export default function CreateTeamPage() {
     } catch (createError) {
       if (createdTeamId) {
         setCreatedTeamRecoveryId(createdTeamId)
-        setError(
-          createError instanceof Error
-            ? `Team was created, but setup did not finish: ${createError.message}`
-            : 'Team was created, but setup did not finish.'
-        )
+        const channel = channelOfFailedAgentGrant(createError)
+        if (channel !== undefined) {
+          setError(
+            `The team was created, but it did not get its agents: the channel ${channel} could not be updated. Open the team and give access there.`
+          )
+        } else {
+          setError(
+            createError instanceof Error
+              ? `Team was created, but setup did not finish: ${createError.message}`
+              : 'Team was created, but setup did not finish.'
+          )
+        }
       } else {
         setError(createError instanceof Error ? createError.message : 'Failed to create team')
       }
