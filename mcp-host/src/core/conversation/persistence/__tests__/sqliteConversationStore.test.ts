@@ -2104,6 +2104,70 @@ describe('turn counter after a cold load', () => {
       await handle.shutdown()
     }
   })
+
+  it('an approval decision on a conversation returned uncached creates no turn counter', async () => {
+    const handle = await freshStore({ cacheSize: 2 })
+    try {
+      const manager = new ConversationManager(handle.store)
+      const suspendAs = async (sessionKey: string, requestId: string) => {
+        const conv = await manager.getOrCreate(sessionKey)
+        await manager.startTurn(conv, requestId, `task-${requestId}`)
+        await manager.suspendForApproval(conv, {
+          request_id: requestId,
+          task_budget: {
+            elapsedActiveMs: 10,
+            iterationsUsed: 1,
+            durationMs: 1000,
+            maxIterations: 10,
+          },
+          tool_name: 'shell_exec',
+          tool_call_id: `tc-${requestId}`,
+          parameters: {},
+          description: requestId,
+          context_snapshot: [],
+        })
+        await handle.persistQueue.drainSessionKey(sessionKey)
+      }
+      const deniedKey = 'u-1:rpc:agent-x:chat-denied'
+      const cancelledKey = 'u-1:rpc:agent-x:chat-cancelled'
+      await suspendAs(deniedKey, 'req-denied')
+      await suspendAs(cancelledKey, 'req-cancelled')
+      handle.store['cache'].clear()
+      handle.store['ordinals'].clear()
+      handle.store['sessionKeyById'].clear()
+      // Two pinned sessions fill the cache, so the next loads come back uncached.
+      await suspendAs('u-2:rpc:agent-x:chat-pinned', 'req-pinned-a')
+      await suspendAs('u-3:rpc:agent-x:chat-pinned', 'req-pinned-b')
+
+      const denied = (await handle.store.getOrLoad(deniedKey))!
+      const cancelled = (await handle.store.getOrLoad(cancelledKey))!
+      expect([handle.store.has(deniedKey), handle.store.has(cancelledKey)]).toEqual([false, false])
+
+      await manager.deny(denied, { userId: 'user-a' })
+      cancelled.state = ConversationState.Idle
+      cancelled.pending_approval = undefined
+      await handle.store.persistApprovalResolved(cancelled, 'req-cancelled', 'cancel')
+
+      expect({
+        deny: handle.store['ordinals'].has(denied.id),
+        cancel: handle.store['ordinals'].has(cancelled.id),
+      }).toEqual({ deny: false, cancel: false })
+      // Both decisions were written: their approvals are consumed and the sessions idle.
+      const pending = handle.worker.db
+        .prepare('SELECT request_id FROM pending_approvals ORDER BY request_id')
+        .all() as Array<{ request_id: string }>
+      expect(pending.map(row => row.request_id)).toEqual(['req-pinned-a', 'req-pinned-b'])
+      const states = handle.worker.db
+        .prepare('SELECT session_key, state FROM sessions WHERE id IN (?, ?) ORDER BY session_key')
+        .all(denied.id, cancelled.id) as Array<{ session_key: string; state: string }>
+      expect(states.map(row => [row.session_key, row.state])).toEqual([
+        [cancelledKey, 'idle'],
+        [deniedKey, 'idle'],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
 })
 
 async function freshStore(opts?: { cacheSize?: number }): Promise<StoreHandle> {

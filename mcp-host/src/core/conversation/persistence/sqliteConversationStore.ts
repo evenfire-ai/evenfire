@@ -1162,13 +1162,17 @@ export class SqliteConversationStore implements ConversationStore {
       // past that turn's number. clearPendingApproval does not reach it, because
       // cancelTurn has already cleared pending_approval. The max is defensive: a
       // cancel resolution after persistTurnCancel advanced the counter leaves it.
-      const state = this.ordinals.get(conv.id) ?? this.initOrdinalState(conv.id)
-      state.nextTurnNumber = Math.max(state.nextTurnNumber, (conv.turns.at(-1)?.number ?? 0) + 1)
+      // Both arms adjust an existing counter only: a conversation returned uncached
+      // (CacheOverflowError in getOrLoad) has none, and creating one here would leak.
+      const state = this.ordinals.get(conv.id)
+      if (state) {
+        state.nextTurnNumber = Math.max(state.nextTurnNumber, (conv.turns.at(-1)?.number ?? 0) + 1)
+      }
     } else if (decision === 'deny') {
       // A deny needs AwaitingApproval, so no cancel or completion has advanced the
       // counter and the denied turn's user row sits at it: the next turn is one past.
-      const state = this.ordinals.get(conv.id) ?? this.initOrdinalState(conv.id)
-      state.nextTurnNumber = Math.max(state.nextTurnNumber + 1, conv.turns.length + 1)
+      const state = this.ordinals.get(conv.id)
+      if (state) state.nextTurnNumber = Math.max(state.nextTurnNumber + 1, conv.turns.length + 1)
     }
     try {
       await this.persistQueue.enqueueSync(
