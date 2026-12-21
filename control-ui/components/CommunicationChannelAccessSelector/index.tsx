@@ -17,6 +17,8 @@ import {
   NEW_CHANNEL_EVERYONE_HINT,
   NO_DIRECT_ACCESS_TITLE,
   OPEN_CHANNEL_CONNECTORS_NOTICE,
+  RETIRED_ENTRY_NOTE,
+  holdersUnavailableText,
   membersWithoutAgentNotice,
   newChannelEveryoneNotice,
   openChannelNotice,
@@ -76,6 +78,18 @@ const TABS = {
   members: { subject: 'user', label: 'Members', noun: 'members', fieldId: 'channel-access-users' },
   teams: { subject: 'team', label: 'Teams', noun: 'teams', fieldId: 'channel-access-teams' },
 } as const
+
+function removeButtonId(subject: ChannelAccessSubject, id: string): string {
+  return `channel-access-remove-${subject}-${id}`
+}
+
+/**
+ * For a button that its own press takes away or disables: without a new place,
+ * the focus would fall to the page.
+ */
+function moveFocusTo(elementId: string) {
+  document.getElementById(elementId)?.focus()
+}
 
 function AccessList({ editor, disabled }: AccessListProps) {
   const { access, setAccess, holders, directory, candidates, searchMembers, nameOf } = editor
@@ -158,7 +172,10 @@ function AccessList({ editor, disabled }: AccessListProps) {
               variant="ghost"
               size="sm"
               disabled={!editable || listed[subject].length === 0}
-              onClick={() => select(subject, [])}
+              onClick={() => {
+                moveFocusTo(fieldId)
+                select(subject, [])
+              }}
             >
               Remove all
             </Button>
@@ -175,6 +192,7 @@ function AccessList({ editor, disabled }: AccessListProps) {
             selectionLabel={`Selected ${noun}`}
             emptyLabel={holders.status === 'loading' ? `Loading ${noun}...` : `No ${noun} found.`}
             disabled={!editable}
+            focusSearch={false}
             inline
           />
         </div>
@@ -187,14 +205,17 @@ function AccessList({ editor, disabled }: AccessListProps) {
           <section aria-label={NO_DIRECT_ACCESS_TITLE}>
             <p className="cu-section-title">{NO_DIRECT_ACCESS_TITLE}</p>
             <RecordList>
-              {withoutAccess.map(({ kind, id }) => {
+              {withoutAccess.map(({ kind, id }, index) => {
                 const name = nameOf(kind, id)
+                const neighbour = withoutAccess[index + 1] ?? withoutAccess[index - 1]
                 return (
                   <RecordListRow className="cu-channel-access__entry" key={`${kind}:${id}`}>
                     <span className="cu-channel-access__entry-name">
                       {kind === 'team' ? `${name} (team)` : name}
                     </span>
-                    {marked[kind].includes(id) ? (
+                    {directory[kind][id]?.retired ? (
+                      <span className="cu-muted">{RETIRED_ENTRY_NOTE}</span>
+                    ) : marked[kind].includes(id) ? (
                       <span className="cu-muted">Gets the agent with this save</span>
                     ) : (
                       <Button
@@ -203,23 +224,30 @@ function AccessList({ editor, disabled }: AccessListProps) {
                         size="sm"
                         aria-label={`Give access to ${name}`}
                         disabled={!editable}
-                        onClick={() => setAccess(current => giveAccessToSubject(current, kind, id))}
+                        onClick={() => {
+                          moveFocusTo(removeButtonId(kind, id))
+                          setAccess(current => giveAccessToSubject(current, kind, id))
+                        }}
                       >
                         Give access
                       </Button>
                     )}
                     <Button
+                      id={removeButtonId(kind, id)}
                       type="button"
                       variant="ghost"
                       size="sm"
                       aria-label={`Remove ${name} from this channel`}
                       disabled={!editable}
-                      onClick={() =>
+                      onClick={() => {
+                        moveFocusTo(
+                          neighbour ? removeButtonId(neighbour.kind, neighbour.id) : fieldId
+                        )
                         select(
                           kind,
                           listed[kind].filter(entry => entry !== id)
                         )
-                      }
+                      }}
                     >
                       Remove
                     </Button>
@@ -297,7 +325,7 @@ export function CommunicationChannelAccessSelector({
       )}
       {holders.status === 'failed' ? (
         <div className="cu-banner cu-banner--error" role="alert">
-          {holders.error}
+          {holdersUnavailableText(access.hostRef)}
         </div>
       ) : null}
       {access.mode === 'workspace' ? (

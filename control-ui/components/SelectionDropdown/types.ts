@@ -26,6 +26,11 @@ export type SelectionDropdownProps = {
   /** Render the menu at document.body so ancestor overflow cannot clip it. */
   portal?: boolean
   searchable?: boolean
+  /**
+   * Focus the search when the menu appears. False for an inline menu that the
+   * page shows as part of a form step, where nobody asked to search yet.
+   */
+  focusSearch?: boolean
   invalid?: boolean
   menuClassName?: string
   showSelectedChips?: boolean

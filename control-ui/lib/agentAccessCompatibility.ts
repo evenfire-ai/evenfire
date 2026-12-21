@@ -57,7 +57,7 @@ export function channelFailureOfAgentGrant(error: unknown): string | undefined {
 export function describeAgentSaveError(error: unknown, fallback: string): string {
   const channelFailure = channelFailureOfAgentGrant(error)
   if (channelFailure) {
-    return `The agents were not changed: ${channelFailure}. Save again.`
+    return `The agents were not changed: ${channelFailure}. Try again.`
   }
   return error instanceof Error ? error.message : fallback
 }

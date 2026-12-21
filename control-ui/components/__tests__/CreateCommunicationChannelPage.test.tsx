@@ -14,6 +14,7 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { ToastProvider } from '@components/Toast'
 import CreateCommunicationChannelPage from '../../app/communication-channels/new/page'
 import * as api from '../../lib/api'
@@ -1317,6 +1318,43 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       spec: { access: { mode: 'members', users: ['u1'], teams: [] } },
       accessChange: {},
     })
+  })
+
+  it('says that the holders could not be loaded until a load succeeds', async () => {
+    const failed = 'Could not load who has the agent agent-a. Reload the page.'
+    vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('500 Internal Server Error'))
+    renderPage()
+    await openAccessStep()
+    expect(screen.getByRole('alert')).toHaveTextContent(failed)
+
+    // The question before creating reads the holders too, and fails as well.
+    fireEvent.click(createButton())
+    expect(await screen.findByText(/^Could not load how many members/)).toBeVisible()
+    expect(screen.getByText(failed)).toBeVisible()
+    expect(screen.queryByText(/500 Internal Server Error/)).not.toBeInTheDocument()
+
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: 2 })
+    fireEvent.click(createButton())
+    fireEvent.click(
+      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+    )
+    await waitFor(() => expect(screen.queryByText(failed)).not.toBeInTheDocument())
+    expect(createButton()).toHaveFocus()
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('does not create the channel with Enter in the search of members', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })
+    renderPage()
+    await openAccessStep()
+    await user.click(screen.getByRole('radio', { name: SELECTED }))
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    await user.type(screen.getByRole('textbox', { name: 'Search members...' }), 'u1{Enter}')
+    expect(posts()).toHaveLength(0)
+
+    await user.click(createButton())
+    await waitFor(() => expect(posts()).toHaveLength(1))
   })
 
   it('disables the form from the press and sends what it held then, once', async () => {

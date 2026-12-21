@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  type AdminUser,
   getAdminTeams,
   getAdminUsers,
   getAgentTeams,
@@ -20,7 +21,7 @@ import type { AccessDirectoryEntry, AgentHolders, ChannelAccessEditor } from './
 const SEARCH_DELAY_MS = 250
 const HOLDERS_LOADING: AgentHolders = { status: 'loading' }
 
-type Person = { id: string; email: string; name: string | null; displayName: string | null }
+type Person = Pick<AdminUser, 'id' | 'email' | 'name' | 'displayName' | 'lifecycleState'>
 
 function personEntry(person: Person): AccessDirectoryEntry {
   const label = person.displayName || person.name || person.email
@@ -28,7 +29,7 @@ function personEntry(person: Person): AccessDirectoryEntry {
   // own filter would hide a match it cannot see.
   const description =
     person.name && person.name !== label ? `${person.name} · ${person.email}` : person.email
-  return { label, description }
+  return { label, description, retired: person.lifecycleState === 'retired' }
 }
 
 function withNew(current: string[], ids: string[]): string[] {
@@ -49,6 +50,7 @@ export function useChannelAccess(shown: boolean): ChannelAccessEditor {
     loaded: StoredChannelAccess | null
     holders: AgentHolders
   } | null>(null)
+  const [holdersAttempt, setHoldersAttempt] = useState(0)
   const [directory, setDirectory] = useState<ChannelAccessEditor['directory']>({
     user: {},
     team: {},
@@ -107,17 +109,14 @@ export function useChannelAccess(shown: boolean): ChannelAccessEditor {
       error => {
         // A silent error is an expired session: the app is already redirecting.
         if (isSilentApiError(error)) return
-        settle({
-          status: 'failed',
-          error: error instanceof Error ? error.message : 'Failed to load agent access',
-        })
+        settle({ status: 'failed' })
       }
     )
-    return () => {
-      controller.abort()
-      setLoad(null)
-    }
-  }, [shown, agent, loaded, learn])
+    return () => controller.abort()
+  }, [shown, agent, loaded, holdersAttempt, learn])
+
+  // Apart from the load, so that a retry keeps what is on screen until it ends.
+  useEffect(() => () => setLoad(null), [shown, agent, loaded])
 
   // Holders loaded for another agent, or before the last reset, are never shown.
   const holders =
@@ -219,6 +218,9 @@ export function useChannelAccess(shown: boolean): ChannelAccessEditor {
     access,
     setAccess,
     holders,
+    retryFailedHolders: () => {
+      if (holders.status === 'failed') setHoldersAttempt(current => current + 1)
+    },
     ready: !listMissing && (!agent || settled),
     directory,
     candidates,

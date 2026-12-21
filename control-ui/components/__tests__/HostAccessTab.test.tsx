@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import * as api from '@lib/api'
 import { HostAccessTab } from '../HostAccessTab'
 import { ToastProvider } from '../Toast'
@@ -177,6 +178,8 @@ describe('HostAccessTab — extracted access behavior', () => {
     const headerActions = screen.getByLabelText('Header actions')
     expect(headerActions).toHaveTextContent('Add member')
     expect(screen.getAllByRole('button', { name: 'Add member' })).toHaveLength(1)
+    // Usable as soon as the access is loaded, without a visit to the other tab.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Add member' })).toBeEnabled())
 
     fireEvent.click(screen.getByRole('tab', { name: 'Teams' }))
 
@@ -287,6 +290,30 @@ describe('HostAccessTab — extracted access behavior', () => {
       })
     }
   )
+
+  it('keeps the focus in the dialog while a grant runs and after it fails', async () => {
+    const user = userEvent.setup()
+    let refuse: (error: Error) => void = () => {}
+    vi.mocked(api.grantAgentAccess).mockReturnValue(
+      new Promise((_resolve, reject) => {
+        refuse = reject
+      })
+    )
+    render(<HostAccessTab hostName="foo" />)
+    const dialog = await openMembersDialog()
+    await user.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
+    await user.click(within(dialog).getByRole('button', { name: 'Add member' }))
+    expect(within(dialog).getByRole('button', { name: 'Adding…' })).toBeDisabled()
+    expect(dialog).toHaveFocus()
+
+    refuse(new TypeError('Failed to fetch'))
+    expect(await within(dialog).findByText(COMPLETION_UNKNOWN)).toBeInTheDocument()
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Add member' })).toHaveFocus()
+    )
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
 
   it('reports a failed reload of the holders beside the error of the grant', async () => {
     vi.mocked(api.grantAgentAccess).mockRejectedValue(new TypeError('Failed to fetch'))

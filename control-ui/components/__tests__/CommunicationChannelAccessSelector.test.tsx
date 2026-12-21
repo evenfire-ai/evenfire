@@ -1,6 +1,9 @@
 import React, { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   type AdminUser,
   type AgentUser,
@@ -33,6 +36,8 @@ vi.mock('../../lib/api', async () => {
 const ALL_SELECTED = /^Everyone who has the agent is selected\. Remove the people and teams/
 const NOBODY = 'Nobody can talk to the agent in this channel until you add a person or a team.'
 const WITHOUT_ACCESS = 'In this channel without direct access to the agent'
+const holdersFailed = (agent: string) =>
+  `Could not load who has the agent ${agent}. Reload the page.`
 
 function person(id: string): AgentUser {
   return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
@@ -135,7 +140,7 @@ beforeEach(() => {
   vi.mocked(getAdminUsers).mockImplementation(async (q = '') => ({
     items: (q ? [...FIRST_PAGE, BEYOND_FIRST_PAGE, 'retired'] : FIRST_PAGE)
       .filter(id => !q || id.includes(q))
-      .map(admin),
+      .map(id => ({ ...admin(id), lifecycleState: id === 'retired' ? 'retired' : 'active' })),
   }))
 })
 
@@ -174,6 +179,52 @@ describe('stored entries without direct access', () => {
     expect(getAdminUsers).toHaveBeenCalledWith('retired')
   })
 
+  it('keeps the focus in the access step when a press takes its button away', async () => {
+    const user = userEvent.setup()
+    render(<Harness stored={listChannel(['a1', 'gone', 'x1'], ['sales'])} />)
+    await settled()
+    const button = (name: string) => screen.getByRole('button', { name })
+    await screen.findByRole('button', { name: 'Remove Person x1 from this channel' })
+    await screen.findByRole('button', { name: 'Remove Team sales from this channel' })
+
+    await user.click(button('Give access to Person x1'))
+    expect(access.grantUsers).toEqual(['x1'])
+    expect(button('Remove Person x1 from this channel')).toHaveFocus()
+
+    // The next entry, the previous one after the last, and then the picker.
+    await user.click(button('Remove Person x1 from this channel'))
+    expect(button('Remove Team sales from this channel')).toHaveFocus()
+    await user.click(button('Remove Team sales from this channel'))
+    expect(button('Remove gone from this channel')).toHaveFocus()
+    await user.click(button('Remove gone from this channel'))
+    expect(access).toMatchObject({ users: ['a1'], teams: [] })
+    const search = screen.getByRole('textbox', { name: 'Search members...' })
+    expect(search).toHaveFocus()
+
+    await user.click(button('Remove all'))
+    expect(access.users).toEqual([])
+    expect(search).toHaveFocus()
+  })
+
+  it('offers only Remove for a person who is no longer active', async () => {
+    render(<Harness stored={listChannel(['retired', 'x1'])} />)
+    const section = await screen.findByRole('region', { name: WITHOUT_ACCESS })
+    expect(await within(section).findByText('Person retired')).toBeVisible()
+    expect(within(section).getAllByText('No longer active')).toHaveLength(1)
+    expect(
+      within(section)
+        .getAllByRole('button')
+        .map(button => button.getAttribute('aria-label'))
+    ).toEqual([
+      'Remove Person retired from this channel',
+      'Give access to Person x1',
+      'Remove Person x1 from this channel',
+    ])
+
+    press('Remove Person retired from this channel')
+    expect(access.users).toEqual(['x1'])
+  })
+
   it('keeps an entry on screen under its id when its name cannot be loaded', async () => {
     vi.mocked(getAdminUsers).mockImplementation(async (q = '') => {
       if (q === 'gone') throw new Error('lookup failed')
@@ -198,6 +249,42 @@ describe('stored entries without direct access', () => {
 })
 
 describe('the picker', () => {
+  it('scrolls the selected people in their own area, each one within reach', async () => {
+    const user = userEvent.setup()
+    render(<Harness stored={listChannel(['a1', 'a2'])} />)
+    await settled()
+    const selected = await screen.findByLabelText('Selected members')
+    expect(selected).toHaveClass('cu-selection-dropdown__chips--scroll')
+    const rule = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8').match(
+      /\.cu-selection-dropdown__chips--scroll \{([^}]*)\}/
+    )?.[1]
+    expect(rule).toMatch(/max-height:/)
+    expect(rule).toMatch(/overflow-y: auto/)
+
+    within(selected).getByRole('button', { name: 'Remove Person a1' }).focus()
+    await user.tab()
+    expect(within(selected).getByRole('button', { name: 'Remove Person a2' })).toHaveFocus()
+  })
+
+  it('leaves the focus on the mode and on the tab that show it', async () => {
+    const user = userEvent.setup()
+    // A focus that is taken with a timer arrives before this one ends.
+    const timersRun = () => act(() => new Promise<void>(done => setTimeout(done, 20)))
+    render(<Harness stored={openChannel()} />)
+    await settled()
+
+    await user.click(screen.getByRole('radio', { name: SELECTED }))
+    expect(await screen.findByRole('textbox', { name: 'Search members...' })).toBeVisible()
+    await timersRun()
+    expect(screen.getByRole('radio', { name: SELECTED })).toHaveFocus()
+
+    const teams = screen.getByRole('tab', { name: /^Teams/ })
+    await user.click(teams)
+    expect(screen.getByRole('textbox', { name: 'Search teams...' })).toBeVisible()
+    await timersRun()
+    expect(teams).toHaveFocus()
+  })
+
   it('marks a person or team without direct access, and not a holder', async () => {
     render(<Harness stored={listChannel(['a1'])} />)
     await settled()
@@ -333,7 +420,7 @@ describe('start of the list', () => {
   it('shows a failed load, drops nothing and does not start a list', async () => {
     vi.mocked(getAgentUsers).mockRejectedValue(new Error('holders failed'))
     render(<Harness stored={listChannel(['a1', 'gone'])} />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('holders failed')
+    expect(await screen.findByRole('alert')).toHaveTextContent(holdersFailed('agent-a'))
     // A stored list was seen, so it can still be saved as it is.
     expect(ready).toBe(true)
     expect(access.users).toEqual(['a1', 'gone'])
@@ -344,7 +431,7 @@ describe('start of the list', () => {
 
     press('Choose agent-b')
     await waitFor(() => expect(getAgentUsers).toHaveBeenCalledWith('agent-b', expect.anything()))
-    expect(await screen.findByRole('alert')).toHaveTextContent('holders failed')
+    expect(await screen.findByRole('alert')).toHaveTextContent(holdersFailed('agent-b'))
     expect(ready).toBe(false)
     expect(access.listStart).toBe('notStarted')
     expect(screen.queryByText(NOBODY)).not.toBeInTheDocument()

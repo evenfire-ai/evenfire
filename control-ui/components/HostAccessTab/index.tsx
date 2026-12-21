@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useRouter } from 'next/navigation'
 import { DataTable, DialogShell, TableViewport } from '@clerum/frontend-components'
 import { useConfirmDialog } from '@components/ConfirmDialog'
@@ -218,8 +219,11 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       // again before the error says what it shows.
       await reloadHolders()
       if (!mountedRef.current) return false
-      setError(describeGrantError(e, subjectName))
-      setBusy(false)
+      // At once, so that the dialog is usable when the caller returns the focus.
+      flushSync(() => {
+        setError(describeGrantError(e, subjectName))
+        setBusy(false)
+      })
       return false
     }
     await reloadHolders()
@@ -379,9 +383,13 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     }
   }
 
-  async function submitAddAccessDialog() {
+  async function submitAddAccessDialog(submitButton: HTMLButtonElement) {
+    // The request disables the button, and the focus would fall out of the
+    // dialog, where Escape and Tab no longer reach it.
+    submitButton.closest<HTMLElement>('[role="dialog"]')?.focus()
     const granted = showAddUser ? await grantUserAccess() : await grantTeamAccess()
     if (granted) closeAddAccessDialog()
+    else submitButton.focus()
   }
 
   const subTabDescription =
@@ -402,7 +410,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       </button>
     )
     return () => onActionsChange(null)
-  }, [busy, onActionsChange, subTab])
+  }, [busy, initialLoading, onActionsChange, subTab])
 
   return (
     <section className="cu-access-tab" aria-label="Access">
@@ -576,7 +584,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
               disabled={
                 busy || (showAddUser ? selectedUserIdsToGrant : selectedTeamIdsToGrant).length === 0
               }
-              onClick={() => void submitAddAccessDialog()}
+              onClick={event => void submitAddAccessDialog(event.currentTarget)}
               type="button"
             >
               {busy

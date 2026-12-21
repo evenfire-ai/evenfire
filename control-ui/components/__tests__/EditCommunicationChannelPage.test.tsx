@@ -2896,6 +2896,8 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
   const EVERYONE = 'Everyone in Evenfire'
   const SELECTED = 'Only selected members and teams'
   const CONFIRM = 'Save and give access'
+  const holdersFailed = (agent: string) =>
+    `Could not load who has the agent ${agent}. Reload the page.`
   const INCOMPLETE_SAVE =
     "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
 
@@ -3082,6 +3084,21 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     })
   })
 
+  it('does not save with Enter in the search of members', async () => {
+    const user = userEvent.setup()
+    serveChannel('agent-a', { users: ['x1'], teams: [] })
+    await openAccessStep()
+    await user.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+    await waitFor(() => expect(saveButton()).toBeEnabled())
+    await user.type(screen.getByRole('textbox', { name: 'Search members...' }), 'a1{Enter}')
+    expect(puts()).toHaveLength(0)
+
+    // The same form saves with its button.
+    await user.click(saveButton())
+    await left()
+    expect(puts()).toHaveLength(1)
+  })
+
   it('can save when "Give access" is the only change', async () => {
     const server = serveChannel('agent-a', { users: ['x1'], teams: [] })
     await openAccessStep()
@@ -3255,6 +3272,22 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
       expect(screen.getByRole('status')).toHaveTextContent('5 members got the agent agent-a.')
     })
 
+    it('drops the failed load of the holders once the question could read them', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('500 Internal Server Error'))
+      await openAccessStep()
+      expect(await screen.findByText(holdersFailed('agent-a'))).toBeVisible()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      await pressSave()
+      fireEvent.click(
+        within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+      )
+      await waitFor(() =>
+        expect(screen.queryByText(holdersFailed('agent-a'))).not.toBeInTheDocument()
+      )
+      expect(saveButton()).toHaveFocus()
+    })
+
     it('sends nothing when cancelled or when the count is missing', async () => {
       serveChannel('agent-a', { users: ['a1'], teams: [] })
       await openAccessStep()
@@ -3336,7 +3369,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     chooseAgent('agent-b')
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('holders failed'))
     await pressSave()
-    expect(await screen.findByText('holders failed')).toBeVisible()
+    expect(await screen.findByText(holdersFailed('agent-b'))).toBeVisible()
     expect(saveButton()).toBeDisabled()
     fireEvent.submit(saveButton().closest('form')!)
     expect(puts()).toHaveLength(0)

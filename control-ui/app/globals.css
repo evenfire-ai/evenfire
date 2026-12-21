@@ -7529,6 +7529,15 @@ td.cu-registry-description {
   box-shadow: none;
 }
 
+/* The search and the options come after the chips: many chips scroll in their own
+   area instead of pushing the search down. Focusing the button of a chip scrolls
+   to it. */
+.cu-selection-dropdown__chips--scroll {
+  max-height: min(8rem, 24vh);
+  overflow-y: auto;
+  scrollbar-color: var(--cu-border-hover) var(--cu-surface);
+}
+
 .cu-selection-dropdown--inline .cu-selection-dropdown__chips + .cu-selection-dropdown__menu {
   margin-top: var(--cu-space-2);
 }

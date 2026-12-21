@@ -576,6 +576,8 @@ export default function EditCommunicationChannelPage() {
         agent: access.hostRef,
         previousAgent: previousAgent && previousAgent !== access.hostRef ? previousAgent : null,
       })
+      // The dialog has just read who has the agent, so that works again.
+      if (decision !== 'countUnavailable') channelAccess.retryFailedHolders()
       if (decision !== 'confirmed') {
         // The button is disabled until now, so the dialog could not return the
         // focus to it.
