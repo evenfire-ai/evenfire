@@ -22,7 +22,7 @@ vi.mock('../../../src/db.js', async importOriginal => ({
 /**
  * One Slack app per External channel on an admin create: a create whose
  * credentials carry `slack-bot-token` is checked before anything is written,
- * and no spec PUT is checked. Slack is a local auth.test stub; the cluster is
+ * and so is a create or a spec PUT that attaches a stored Secret. Slack is a local auth.test stub; the cluster is
  * the in-memory gateway, whose `vi.fn` methods are the call log of every write.
  */
 
@@ -148,18 +148,6 @@ const SPEC_PUT_ROWS: Array<{
       addStoredSlackChannel(cluster, 'own', BOT_A)
       addStoredSlackChannel(cluster, 'peer', BOT_A)
       const spec = slackSpec({ flag: true, botHandle: 'Renamed Bot' })
-      return { name: 'own', spec, stored: { ...spec, ...OWN_REF } }
-    },
-  },
-  {
-    row: 'Slack to Slack with the ref switched to its own Secret',
-    setup: cluster => {
-      addStoredSlackChannel(cluster, 'peer', BOT_A)
-      const ownSecretToken = fixtureBotToken('own-secret')
-      cluster.addSlackSecret('cc-own-credentials', ownSecretToken)
-      fake.identity(ownSecretToken, T1, BOT_A)
-      cluster.addChannel('own', slackSpec({ flag: true }))
-      const spec = slackSpec({ flag: false })
       return { name: 'own', spec, stored: { ...spec, ...OWN_REF } }
     },
   },
@@ -481,7 +469,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.channel('own')!.spec.slackSettings).toBeDefined()
   })
 
-  it('no spec PUT asks Slack, whichever Slack predicate its specs meet', async () => {
+  it('no spec PUT that keeps its ref asks Slack, whichever Slack predicate its specs meet', async () => {
     const cluster = fakeSlackChannelCluster()
 
     // Stored spec with only slackSettings.replyInThreads is already a Slack
@@ -513,13 +501,13 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
       botHandle: 'Fixture Bot',
     })
 
-    // Stored spec {} is not a Slack channel; a PUT whose slackSettings holds
+    // A stored spec with only its ref is not a Slack channel; a PUT whose slackSettings holds
     // only replyInThreads turns it into one, and makes no Slack call either.
     fake.requests.length = 0
     const bareToken = fixtureBotToken('bare')
     fake.identity(bareToken, T1, BOT_C)
     cluster.addSlackSecret('cc-bare-credentials', bareToken)
-    cluster.addChannel('bare', {})
+    cluster.addChannel('bare', { credentialsSecretRef: { name: 'cc-bare-credentials' } })
 
     const enabled = await request(app)
       .put('/admin/communicationchannels/bare')
@@ -700,42 +688,115 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expectNoTokenLogged([revokedToken, savedToken])
   })
 
-  it('create without a credentials envelope over its own existing Secret is not compared, and the startup log shows the sharing (R70)', async () => {
-    const cluster = fakeSlackChannelCluster()
-    const peerToken = addStoredSlackChannel(cluster, 'peer', BOT_A)
-    // The channel's own Secret is left over and holds a token of peer's app.
-    const leftoverToken = fixtureBotToken('leftover')
-    cluster.addSlackSecret('cc-leftover-credentials', leftoverToken)
-    fake.identity(leftoverToken, T1, BOT_A)
+  /** Saves that send no token and attach the Secret `cc-own-credentials`, which no channel references. */
+  const ATTACH_ROWS = [
+    { save: 'create that names it', stored: null, method: 'post', sendsRef: true, slack: true },
+    { save: 'spec PUT that names it', stored: {}, method: 'put', sendsRef: true, slack: true },
+    { save: 'spec PUT without a ref', stored: {}, method: 'put', sendsRef: false, slack: true },
+    {
+      save: 'spec PUT of a channel that is not Slack',
+      stored: {},
+      method: 'put',
+      sendsRef: false,
+      slack: false,
+    },
+  ] as const
 
-    const res = await request(cluster.app())
-      .post('/admin/communicationchannels')
-      .send({
-        metadata: { name: 'leftover' },
-        spec: slackSpec({ flag: true, secret: 'cc-leftover-credentials' }),
+  async function attachOwnSecret(
+    cluster: Cluster,
+    row: (typeof ATTACH_ROWS)[number]
+  ): Promise<request.Response> {
+    if (row.stored) cluster.addChannel('own', TELEGRAM_ONLY_SPEC)
+    const spec = {
+      ...(row.slack
+        ? slackSpec({ flag: true })
+        : { ...TELEGRAM_ONLY_SPEC, displayName: 'Renamed' }),
+      ...(row.sendsRef ? OWN_REF : {}),
+    }
+    return row.method === 'post'
+      ? request(cluster.app())
+          .post('/admin/communicationchannels')
+          .send({ metadata: { name: 'own' }, spec })
+      : request(cluster.app()).put('/admin/communicationchannels/own').send({ spec })
+  }
+
+  it.each(ATTACH_ROWS)(
+    'attaching a leftover Secret with a token of another channel app is 409: $save',
+    async row => {
+      const cluster = fakeSlackChannelCluster()
+      const peerToken = addStoredSlackChannel(cluster, 'peer', BOT_A)
+      const leftover = fixtureBotToken('leftover')
+      cluster.addSlackSecret('cc-own-credentials', leftover)
+      fake.identity(leftover, T1, BOT_A)
+
+      const res = await attachOwnSecret(cluster, row)
+
+      expect(res.status).toBe(409)
+      expect(res.body).toMatchObject({
+        code: 'slack_app_shared',
+        conflictingChannels: ['channels/peer'],
+      })
+      // Liveness witness: both tokens were compared.
+      expect(fake.requests.map(entry => entry.token).sort()).toEqual([leftover, peerToken].sort())
+      expect(cluster.gateway.createResource).not.toHaveBeenCalled()
+      expect(cluster.gateway.updateResource).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(ATTACH_ROWS)(
+    'attaching a leftover Secret with a token of its own app is written, and the next PUT asks nothing: $save',
+    async row => {
+      const cluster = fakeSlackChannelCluster()
+      const peerToken = addStoredSlackChannel(cluster, 'peer', BOT_A)
+      const leftover = fixtureBotToken('leftover')
+      cluster.addSlackSecret('cc-own-credentials', leftover)
+      fake.identity(leftover, T1, BOT_B)
+
+      const res = await attachOwnSecret(cluster, row)
+
+      expect(res.status).toBe(row.method === 'post' ? 201 : 200)
+      expect(cluster.channel('own')!.spec).toMatchObject(OWN_REF)
+      expect(fake.requests.map(entry => entry.token).sort()).toEqual([leftover, peerToken].sort())
+
+      fake.requests.length = 0
+      cluster.gateway.updateResource.mockClear()
+      const next = await request(cluster.app())
+        .put('/admin/communicationchannels/own')
+        .send({ spec: slackSpec({ flag: false }) })
+      expect(next.status).toBe(200)
+      expect(fake.requests).toHaveLength(0)
+      // Liveness witness: that PUT was written.
+      expect(cluster.gateway.updateResource).toHaveBeenCalledOnce()
+    }
+  )
+
+  it.each(ATTACH_ROWS)(
+    'attaching a leftover Secret whose token Slack rejects is refused only on a Slack channel: $save',
+    async row => {
+      const cluster = fakeSlackChannelCluster()
+      const revoked = fixtureBotToken('revoked')
+      cluster.addSlackSecret('cc-own-credentials', revoked)
+      fake.answer(revoked, {
+        kind: 'json',
+        status: 200,
+        body: { ok: false, error: 'token_revoked' },
       })
 
-    expect(res.status).toBe(201)
-    // Liveness witness: the channel was written.
-    expect(cluster.gateway.createResource).toHaveBeenCalledOnce()
-    expect(cluster.channel('leftover')).toBeDefined()
-    // That Secret's token was not compared (no Slack call), and no Secret was created.
-    expect(fake.requests).toHaveLength(0)
-    expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
+      const res = await attachOwnSecret(cluster, row)
 
-    const error = vi.spyOn(slackSharedWorkspaceLogger, 'error')
-    await runSlackSharedWorkspaceStartupCheck(cluster.gateway as unknown as K8sGateway)
-    expect(fake.requests.map(entry => entry.token).sort()).toEqual(
-      [leftoverToken, peerToken].sort()
-    )
-    expect(error.mock.calls.map(call => call[0])).toEqual([
-      {
-        event: 'slack_shared_app',
-        channels: ['channels/peer', 'channels/leftover'],
-        workspaces: [T1],
-      },
-    ])
-  })
+      // Liveness witness: Slack was asked about the leftover token.
+      expect(fake.requests.map(entry => entry.token)).toEqual([revoked])
+      if (row.slack) {
+        expect(res.status).toBe(400)
+        expect(res.body.code).toBe('slack_bot_token_rejected')
+        expect(cluster.gateway.createResource).not.toHaveBeenCalled()
+        expect(cluster.gateway.updateResource).not.toHaveBeenCalled()
+      } else {
+        expect(res.status).toBe(200)
+        expect(cluster.channel('own')!.spec).toMatchObject({ displayName: 'Renamed' })
+      }
+    }
+  )
 
   it.each(['team_access_not_granted', 'unreadable Secret'])(
     'a channel that is not Slack and gives no answer is named in the 503: %s',
@@ -953,7 +1014,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.createResource).toHaveBeenCalledOnce()
   })
 
-  it.each(SPEC_PUT_ROWS)('no spec PUT is checked: $row', async ({ setup }) => {
+  it.each(SPEC_PUT_ROWS)('no spec PUT that keeps its ref is checked: $row', async ({ setup }) => {
     const cluster = fakeSlackChannelCluster()
     const { name, spec, stored } = setup(cluster)
 

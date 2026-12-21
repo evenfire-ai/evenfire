@@ -24,20 +24,16 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  * the stored or the new spec says. The token is compared with every other
  * channel of the same namespace that holds a bot token, whatever its spec; a
  * channel holds the bot token of the Secret that its stored
- * `spec.credentialsSecretRef` names. A spec PUT is never checked: it sends no
- * token. A create or a PUT of a channel must carry a `spec` object (422
+ * `spec.credentialsSecretRef` names. A create or a spec PUT that attaches a
+ * credentials Secret the stored channel did not reference is checked too, with
+ * the bot token that Secret holds (`checkAttachedSlackApp`). Any other spec PUT
+ * makes no Slack call. A create or a PUT of a channel must carry a `spec` object (422
  * otherwise): a PUT with no `spec` would replace the stored spec, and with it
  * that reference, by nothing.
  *
  * Sharings these checks do not see:
  * - a token stored before this check existed, or by anything other than a
  *   channel create or a credentials PUT (for example kubectl or GitOps);
- * - a credentials Secret that no channel references, which a later spec PUT,
- *   or a create that names it in `spec.credentialsSecretRef`, attaches to a
- *   channel: a Secret left behind when a Kubernetes call failed (the write of
- *   the reference after the Secret was created, the rollback of a create, the
- *   cleanup of a channel DELETE), or one whose reference a PUT without `spec`
- *   dropped before such a PUT was refused;
  * - a Slack channel stored outside the namespace of the channel being saved;
  * - two saves at the same moment.
  * Such a sharing, or one older than the check, is reported once per start, in
@@ -47,7 +43,7 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  * or credentials PUT in that namespace that sends a token of that app is
  * compared like any other and gets `shared` (409), for either of the two
  * channels, once Slack has identified both tokens. A save that sends no bot
- * token, which includes every spec PUT, is not refused because of the sharing.
+ * token and attaches no Secret is not refused because of the sharing.
  */
 
 export const slackSharedWorkspaceLogger = rootLogger.child({ module: 'slack-shared-workspace' })
@@ -394,8 +390,8 @@ export type SlackAppPerChannelVerdict =
  * One Slack app per External channel, checked before a create or a credentials
  * PUT whose request carries `slack-bot-token` writes anything, whatever the
  * stored or the new spec says. `saved` names the channel being saved and
- * `botToken` is the request's token; a request without the token, and every
- * spec PUT, do not call it. The other channels are listed from
+ * `botToken` is the request's token, or the token of the Secret the save
+ * attaches (`checkAttachedSlackApp`). The other channels are listed from
  * `saved.namespace` only, and every one of them that holds a bot token, whatever
  * its spec, is compared by the bot user that token authenticates as. Another
  * channel whose token Slack rejects, or a Slack channel that has no token,
@@ -543,4 +539,30 @@ export async function checkSlackAppPerChannel(
   if (conflictingChannels.length > 0) return { kind: 'shared', conflictingChannels }
   if (unansweredChannels.length > 0) return { kind: 'slackUnavailable', unansweredChannels }
   return { kind: 'unique' }
+}
+
+/**
+ * The same check for a save that sends no token but attaches a credentials
+ * Secret: `spec` (the one to be written) references a Secret that
+ * `previousSpec` (null on a create) does not. The Secret can already hold a
+ * Slack bot token that no channel was using, so it was compared with nothing.
+ * Every other save answers `unique` with no Secret read and no Slack call. A
+ * token Slack rejects is refused only when `spec` is a Slack channel: on any
+ * other channel it is not in use.
+ */
+export async function checkAttachedSlackApp(
+  gateway: K8sGateway,
+  saved: { namespace: string; name: string },
+  spec: Record<string, unknown>,
+  previousSpec: Record<string, unknown> | null
+): Promise<SlackAppPerChannelVerdict> {
+  const secretName = credentialsSecretRefName(spec)
+  if (!secretName || secretName === credentialsSecretRefName(previousSpec ?? undefined)) {
+    return { kind: 'unique' }
+  }
+  const botToken = await readSlackBotToken(gateway, secretName, saved.namespace)
+  if (!botToken) return { kind: 'unique' }
+  const verdict = await checkSlackAppPerChannel(gateway, saved, botToken)
+  if (verdict.kind === 'ownTokenRejected' && !isSlackChannel(spec)) return { kind: 'unique' }
+  return verdict
 }

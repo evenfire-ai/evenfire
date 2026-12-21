@@ -232,9 +232,13 @@ not the channel is, or becomes, a Slack channel. It compares that token with
 every other channel stored in the same namespace as the channel being saved
 that holds a bot token, whatever providers that channel has. A channel holds
 the bot token of the Secret that its stored `spec.credentialsSecretRef` names.
-A spec PUT is never checked: it sends no token, including a spec PUT that turns
-a channel into a Slack channel on a token stored earlier. A token stored by a
-create or a credentials PUT was checked then. A later create or credentials PUT
+A create or a spec PUT that attaches a credentials Secret the stored channel did
+not reference is checked too, with the bot token that Secret holds: such a
+Secret can be left over after a Kubernetes call failed. A spec PUT that omits
+`credentialsSecretRef` on a channel without one attaches the Secret
+`cc-<name>-credentials` when it exists. Any other spec PUT makes no Slack call,
+including one that turns a channel into a Slack channel on a token stored
+earlier. A token stored by a create or a credentials PUT was checked then. A later create or credentials PUT
 of another channel in that namespace that carries a bot token is compared with
 it for as long as the channel's stored `spec.credentialsSecretRef` names the
 Secret that holds it. A spec PUT that sends no `credentialsSecretRef` keeps the
@@ -249,7 +253,12 @@ answers `422` with `spec is required` and writes nothing.
   clear its Slack bot token first: on its Edit page, choose Slack as the
   provider, clear the token and save, or call
   `DELETE /api/v1/admin/communication-channels/<name>/credentials/slack-bot-token`.
-  Then save this channel again.
+  Then save this channel again. When the refused save sent no token, the token is
+  the one of a leftover Secret `cc-<name>-credentials` that no channel
+  references. No control-api route changes that Secret while no channel
+  references it: delete it with
+  `kubectl -n channels delete secret cc-<name>-credentials` and save again with
+  credentials.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
   `providerError` is Slack's error, or `invalid_token_format` when the token
   holds a character an HTTP header cannot carry.
@@ -272,12 +281,6 @@ The check does not see every sharing:
 
 - a token stored before this check existed, or by anything other than a
   channel create or a credentials PUT (for example kubectl or GitOps);
-- a credentials Secret that no channel references, which a later spec PUT, or
-  a create that names it in `spec.credentialsSecretRef`, attaches to a channel:
-  a Secret left behind when a Kubernetes call failed (the write of the
-  reference after the Secret was created, the rollback of a create, the cleanup
-  of a channel DELETE), or one whose reference was dropped by a PUT without
-  `spec` before control-api refused such a PUT;
 - a Slack channel stored in another namespace;
 - a channel whose stored bot token Slack rejects, for example a revoked one: it
   is skipped, and logged as `slack_app_check_channel_skipped`;

@@ -74,7 +74,8 @@ function quotedChannelNames(namespace: string, refs: string[]): string {
  * Answers a save that the one-Slack-app-per-channel check refuses, before
  * anything is written. Returns false when the check lets the save go on.
  * Used by the create and the credentials PUT, when the request carries
- * `slack-bot-token`.
+ * `slack-bot-token`, and by a create or a spec PUT that attaches a stored
+ * credentials Secret.
  */
 export function sendSlackAppCheckRefusal(
   res: Response,

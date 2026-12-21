@@ -24,7 +24,7 @@ const gatewayMock = {
 
 // A create that carries slack-bot-token runs the one-app-per-channel check,
 // which asks Slack's auth.test for that token: answer it locally. A spec PUT
-// runs no such check.
+// that keeps the stored credentials ref runs no such check.
 let fakeSlack: FakeSlackAuthTest
 let previousSlackApiRoot: string
 
@@ -200,7 +200,7 @@ describe('admin communicationchannels — provider transition validation (#312)'
     // so the keys can only have come from the preserved ref being read.
     expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
     expect(gatewayMock.updateResource).toHaveBeenCalled()
-    // A spec PUT runs no one-app check: the stored token is not sent to Slack.
+    // A spec PUT that keeps its ref runs no one-app check: the stored token is not sent to Slack.
     expect(fakeSlack.requests).toEqual([])
   })
 

@@ -37,7 +37,10 @@ import {
 } from '../../services/resourceService.js'
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
-import { checkSlackAppPerChannel } from '../../services/slackSharedWorkspaceCheck.js'
+import {
+  checkAttachedSlackApp,
+  checkSlackAppPerChannel,
+} from '../../services/slackSharedWorkspaceCheck.js'
 import {
   ClerumResourceType,
   type ResourcePreconditions,
@@ -822,6 +825,18 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
+        // A create without credentials can name a Secret left over from an
+        // earlier channel: its bot token is checked like a sent one.
+        const createdName = body.metadata?.name
+        if (createdName && !body.credentials) {
+          const attachedVerdict = await checkAttachedSlackApp(
+            gateway,
+            { namespace: ns, name: createdName },
+            body.spec,
+            null
+          )
+          if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
+        }
       }
 
       if (plural === 'communicationchannels' && body.credentials) {
@@ -1347,6 +1362,15 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
+        // Only a PUT that attaches a Secret the stored channel did not reference
+        // (sent, or found by the preserve step above) can call Slack.
+        const attachedVerdict = await checkAttachedSlackApp(
+          gateway,
+          { namespace: ns, name: req.params.name },
+          updateBody.spec,
+          previousCommunicationChannelSpec.spec ?? null
+        )
+        if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
       }
       try {
         // Only the ratchet path (hosts/contexts) has a pre-read to hand off; the
@@ -1470,7 +1494,7 @@ export function createAdminResourcesRouter(
       // Secret survives. It does nothing while no CC references it, but once
       // a channel of the same name exists again, a spec PUT, or the create
       // when it names the Secret in `spec.credentialsSecretRef`, attaches it
-      // without the one-Slack-app check (`slackSharedWorkspaceCheck.ts`).
+      // after the one-Slack-app check (`checkAttachedSlackApp`).
       // It is still easier to clean up than an orphan CC.
       // A ref that names another Secret is not cleaned up: that Secret is not
       // this channel's, so it is neither read nor deleted.
