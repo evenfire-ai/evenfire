@@ -902,8 +902,13 @@ export class SqliteConversationStore implements ConversationStore {
     const state = this.ordinals.get(conv.id) ?? this.initOrdinalState(conv.id)
     // Reserve before the durability await. If persistTurnComplete already
     // reserved this completed turn, keep that reservation rather than skipping
-    // another number while failing the same in-RAM turn.
-    state.nextTurnNumber = Math.max(state.nextTurnNumber, conv.turns.length + 1)
+    // another number while failing the same in-RAM turn. After a cold load the
+    // counter sits on the open turn's stored number, which can exceed the turn count.
+    state.nextTurnNumber = Math.max(
+      state.nextTurnNumber,
+      conv.turns.length + 1,
+      (conv.turns.at(-1)?.number ?? 0) + 1
+    )
     await this.persistQueue.enqueueSync(
       {
         kind: 'update_session_state',
