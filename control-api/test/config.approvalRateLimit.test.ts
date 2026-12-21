@@ -43,6 +43,7 @@ function expectAdvisory(values: readonly number[], sources: readonly string[]) {
 
 const RATE_LIMIT_KEYS = [
   'APPROVAL_RL_REQUEST_PER_MIN',
+  'APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN',
   'APPROVAL_RL_EXTERNAL_PER_MIN',
   'APPROVAL_RL_EXTERNAL_EDGE_PER_MIN',
   'APPROVAL_RL_EXTERNAL_CLIENT_IP_PER_MIN',
@@ -96,6 +97,26 @@ describe('control-api approval rate limit config', () => {
     })
 
     expect(config.approvalRlRequestPerMin).toBe(30)
+  })
+
+  it('reads the Telegram sender limit', async () => {
+    expect((await loadConfigWith({})).approvalRlTelegramCodeConfirmSenderPerMin).toBe(10)
+    expect(
+      (
+        await loadConfigWith({
+          APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN: '7',
+        })
+      ).approvalRlTelegramCodeConfirmSenderPerMin
+    ).toBe(7)
+    for (const value of ['0', 'abc', '1.5']) {
+      await expect(
+        loadConfigWith({
+          APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN: value,
+        })
+      ).rejects.toThrow(
+        'APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN must be a positive integer'
+      )
+    }
   })
 
   it('uses the recommended external defaults without a boot advisory', async () => {

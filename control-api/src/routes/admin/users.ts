@@ -32,6 +32,23 @@ async function userExists(userId: string): Promise<boolean> {
 export function createAdminUsersRouter(gateway: K8sGateway): Router {
   const router = Router()
 
+  // Every route of this router with a :userId or :teamId segment, including the access and
+  // agent-grant routes registered below, refuses a malformed id before its handler runs.
+  router.param('userId', (_req, res, next, value: string) => {
+    if (!UUID_RE.test(value)) {
+      res.status(400).json({ error: 'Invalid user id format' })
+      return
+    }
+    next()
+  })
+  router.param('teamId', (_req, res, next, value: string) => {
+    if (!UUID_RE.test(value)) {
+      res.status(400).json({ error: 'Invalid team id format' })
+      return
+    }
+    next()
+  })
+
   router.get('/admin/users', async (req, res, next) => {
     try {
       const q = String(req.query.q || '')
@@ -94,11 +111,7 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
     '/admin/users/:userId/workflow-approval-mediums/identities/:identityId',
     async (req, res, next) => {
       try {
-        const userId = String(req.params.userId || '').trim()
-        if (!UUID_RE.test(userId)) {
-          res.status(400).json({ error: 'Invalid user id format' })
-          return
-        }
+        const userId = req.params.userId
         const identityId = String(req.params.identityId || '').trim()
         if (!UUID_RE.test(identityId)) {
           res.status(400).json({ error: 'Invalid identity id format' })
