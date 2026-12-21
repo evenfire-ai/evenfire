@@ -546,7 +546,7 @@ retry succeeds once the other download ends.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `spec.subAgents.enabled` | `false` | Registers `clerum__spawn_agent` on interactive turns |
-| `spec.subAgents.helperTimeoutSeconds` | `300` | Running time of one helper, 30 to 900 seconds |
+| `spec.subAgents.helperTimeoutSeconds` | `900` | Running time of one helper, 30 to 900 seconds |
 | `spec.subAgents.helperApprovalCards` | `false` | Reserved. Accepted and ignored in this release: the call is always handed back |
 
 The switch is read live: turning it off stops new spawns without a restart.
