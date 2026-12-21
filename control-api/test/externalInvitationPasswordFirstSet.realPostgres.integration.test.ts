@@ -17,6 +17,7 @@ import {
   createSilentPasswordResetInvitation,
   setInvitationPasswordForUser,
 } from '../src/services/directory/index.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -102,8 +103,8 @@ function app(): express.Express {
   const a = express()
   a.set('trust proxy', 1)
   a.use(express.json())
-  a.use(createExternalInvitationsRouter())
-  a.use(createAdminAuthRouter())
+  a.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
+  a.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const message = err instanceof Error ? err.message : 'unknown route failure'
@@ -186,7 +187,11 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
       teamAssignments: [{ teamId, role: 'member' }],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationById(email, invitation.id)
+    const accepted = await acceptInvitationById(
+      fakeChannelGateway({ channels: [] }),
+      email,
+      invitation.id
+    )
     if ('error' in accepted) throw new Error(accepted.error)
     return { email, invitationId: invitation.id, userId: accepted.data.userId }
   }
@@ -386,6 +391,7 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
     ])
 
     const result = await setInvitationPasswordForUser(
+      fakeChannelGateway({ channels: [] }),
       member.userId,
       member.email,
       member.invitationId,
@@ -457,6 +463,7 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
     const invitation = await createSilentPasswordResetInvitation({ email, inviteeName: email })
 
     const result = await setInvitationPasswordForUser(
+      fakeChannelGateway({ channels: [] }),
       userId,
       email,
       invitation.id,

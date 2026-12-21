@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import request from 'supertest'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createExternalAuthRouter } from '../src/routes/external/auth.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const googleVerify = vi.hoisted(() => ({ verifyIdToken: vi.fn() }))
 
@@ -45,6 +46,8 @@ const requestLog = {
   debug: vi.fn(),
 }
 
+const gateway = fakeChannelGateway({ channels: [] })
+
 function buildApp() {
   const app = express()
   app.use(express.json())
@@ -52,7 +55,7 @@ function buildApp() {
     ;(req as Request & { log?: typeof requestLog }).log = requestLog
     next()
   })
-  app.use(createExternalAuthRouter({} as never))
+  app.use(createExternalAuthRouter(gateway))
   app.use(clerumErrorHandler)
   return app
 }
@@ -136,6 +139,7 @@ describe('POST /external/auth/google-login credential rejections', () => {
     expect(response.status).toBe(401)
     expect(response.body).toEqual({ error: 'Unauthorized' })
     expect(directory.googleLoginData).toHaveBeenCalledWith({
+      gateway,
       email: 'user@example.invalid',
       name: 'User',
       picture: undefined,

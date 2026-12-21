@@ -9,6 +9,7 @@ import { createExternalAuthRouter } from '../src/routes/external/auth.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
 import { passwordIdentifierKey } from '../src/services/auth/passwordAdmissionState.js'
 import { createPasswordResetInvitation } from '../src/services/directory/passwordResetInvitations.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({
@@ -82,7 +83,7 @@ realCrossService(
         req.internalService = { name: 'external-rest-api' }
         next()
       })
-      app.use(createExternalInvitationsRouter())
+      app.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
       app.use(createExternalAuthRouter({} as Parameters<typeof createExternalAuthRouter>[0]))
       app.use(
         (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) =>

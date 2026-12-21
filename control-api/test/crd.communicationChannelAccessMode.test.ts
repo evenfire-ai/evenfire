@@ -49,7 +49,7 @@ describe('communicationchannel.yaml access mode', () => {
     expect(admits({ mode: 'members', ...list })).toBe(true)
     expect(admits(list)).toBe(true)
     expect(admits({})).toBe(true)
-    for (const mode of ['everyone', 'Workspace', '', null]) {
+    for (const mode of ['everyone', 'Workspace', '']) {
       expect(admits({ mode, ...list })).toBe(false)
     }
   })

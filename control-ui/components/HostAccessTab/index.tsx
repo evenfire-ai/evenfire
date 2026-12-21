@@ -9,22 +9,33 @@ import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TabBar } from '@components/TabBar'
 import { useToast } from '@components/Toast'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { applyAgentAccessCompatibilityUpdate } from '@lib/agentAccessCompatibility'
 import {
+  AGENT_ACCESS_CHANNELS_NOTE,
+  applyAgentAccessCompatibilityUpdate,
+  channelFailureOfAgentGrant,
+  teamAccessNote,
+  teamsKeepingAgent,
+} from '@lib/agentAccessCompatibility'
+import {
+  apiGet,
   getAdminTeamAgents,
   getAdminTeamContexts,
   getAdminTeams,
   getAdminUserAgents,
   getAdminUserContexts,
+  getAdminUserTeams,
   getAdminUsers,
   getAgentTeams,
   getAgentUsers,
   getHosts,
+  grantAgentAccess,
   updateAdminTeamAgents,
   updateAdminTeamContexts,
   updateAdminUserAgents,
   updateAdminUserContexts,
 } from '@lib/api'
+import type { ApiRequestError } from '@lib/api.types'
+import type { CommunicationChannelItem } from '@lib/communicationChannels'
 import type {
   AccessSubTab,
   AccessTeamDirectoryRow,
@@ -38,6 +49,28 @@ const ACCESS_SUB_TABS: { key: AccessSubTab; label: string }[] = [
   { key: 'teams', label: 'Teams' },
 ]
 
+function describeGrantError(error: unknown, subjectName: (id: string) => string): string {
+  const { status, code, body } = error as ApiRequestError
+  const channelFailure = channelFailureOfAgentGrant(error)
+  if (channelFailure) {
+    return `Nobody was given access: ${channelFailure}. Try again.`
+  }
+  if (code === 'access_subject_not_found') {
+    const { userIds, teamIds } = body as { userIds: string[]; teamIds: string[] }
+    const names = [...userIds, ...teamIds].map(subjectName)
+    const gone =
+      names.length === 1
+        ? 'is no longer active or was deleted'
+        : 'are no longer active or were deleted'
+    return `Nobody was given access: ${names.join(', ')} ${gone}. Remove them from the selection and try again.`
+  }
+  // An error without a status is a request that got no answer.
+  if (status === undefined || status >= 500) {
+    return 'Giving access may not have completed. The list shows who has the agent now. Try again for anyone missing.'
+  }
+  return (error as Error).message
+}
+
 export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps) {
   const router = useRouter()
   const { confirm, confirmDialog } = useConfirmDialog()
@@ -50,6 +83,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
   const [allTeams, setAllTeams] = useState<AccessTeamDirectoryRow[]>([])
   const [usersWithAccess, setUsersWithAccess] = useState<AccessUserRow[]>([])
   const [teamsWithAccess, setTeamsWithAccess] = useState<AccessTeamRow[]>([])
+  const [openChannelNames, setOpenChannelNames] = useState<string[]>([])
   const [selectedUserIdsToGrant, setSelectedUserIdsToGrant] = useState<string[]>([])
   const [selectedTeamIdsToGrant, setSelectedTeamIdsToGrant] = useState<string[]>([])
   const [showAddUser, setShowAddUser] = useState(false)
@@ -71,20 +105,33 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     setInitialLoading(true)
     setError('')
     try {
-      // Four lightweight endpoints instead of the full host detail bundle —
+      // Lightweight endpoints instead of the full host detail bundle —
       // page.tsx already loads the bundle on mount, so reusing it here would
       // fetch the whole payload twice.
-      const [usersResult, teamsResult, agentUsersResult, agentTeamsResult] = await Promise.all([
-        getAdminUsers(),
-        getAdminTeams(),
-        getAgentUsers(hostName),
-        getAgentTeams(hostName),
-      ])
+      const [usersResult, teamsResult, agentUsersResult, agentTeamsResult, channelsResult] =
+        await Promise.all([
+          getAdminUsers('', { active: true }),
+          getAdminTeams(),
+          getAgentUsers(hostName),
+          getAgentTeams(hostName),
+          apiGet('/api/v1/admin/communication-channels') as Promise<{
+            items?: CommunicationChannelItem[]
+          }>,
+        ])
       if (!mountedRef.current || requestId !== loadRequestId.current) return
       setAllUsers(Array.isArray(usersResult.items) ? usersResult.items : [])
       setAllTeams(Array.isArray(teamsResult.items) ? teamsResult.items : [])
       setUsersWithAccess(Array.isArray(agentUsersResult.items) ? agentUsersResult.items : [])
       setTeamsWithAccess(Array.isArray(agentTeamsResult.items) ? agentTeamsResult.items : [])
+      setOpenChannelNames(
+        (channelsResult.items || [])
+          .filter(
+            channel =>
+              channel.spec?.hostRef === hostName && channel.spec.access?.mode === 'workspace'
+          )
+          .map(channel => channel.metadata?.name || '')
+          .filter(Boolean)
+      )
     } catch (e) {
       if (!mountedRef.current || requestId !== loadRequestId.current) return
       const message = e instanceof Error ? e.message : 'Failed to load access data'
@@ -112,27 +159,29 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     () => new Set(teamsWithAccess.map(t => t.id)),
     [teamsWithAccess]
   )
+  // A failed request can still have given access: what is selected stays in the
+  // options, so the selection that is kept is also the one on screen.
   const memberGrantOptions = useMemo(
     () =>
       allUsers
-        .filter(user => !userIdsWithAccess.has(user.id))
+        .filter(user => !userIdsWithAccess.has(user.id) || selectedUserIdsToGrant.includes(user.id))
         .map(user => ({
           value: user.id,
           label: user.displayName || user.name || user.email || user.id,
           badge: user.email || user.id,
         })),
-    [allUsers, userIdsWithAccess]
+    [allUsers, selectedUserIdsToGrant, userIdsWithAccess]
   )
   const teamGrantOptions = useMemo(
     () =>
       allTeams
-        .filter(team => !teamIdsWithAccess.has(team.id))
+        .filter(team => !teamIdsWithAccess.has(team.id) || selectedTeamIdsToGrant.includes(team.id))
         .map(team => ({
           value: team.id,
           label: team.name,
           badge: team.memberCount === 1 ? '1 member' : `${team.memberCount} members`,
         })),
-    [allTeams, teamIdsWithAccess]
+    [allTeams, selectedTeamIdsToGrant, teamIdsWithAccess]
   )
 
   async function loadCompatibilityResources() {
@@ -140,58 +189,82 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     return { hosts: Array.isArray(hostsData.items) ? hostsData.items : [] }
   }
 
-  async function grantUserAccess() {
-    if (selectedUserIdsToGrant.length === 0) return false
+  async function reloadHolders() {
+    try {
+      const [agentUsersResult, agentTeamsResult] = await Promise.all([
+        getAgentUsers(hostName),
+        getAgentTeams(hostName),
+      ])
+      if (!mountedRef.current) return
+      setUsersWithAccess(Array.isArray(agentUsersResult.items) ? agentUsersResult.items : [])
+      setTeamsWithAccess(Array.isArray(agentTeamsResult.items) ? agentTeamsResult.items : [])
+    } catch (e) {
+      if (!mountedRef.current) return
+      // A toast, because the dialog shows the result of the grant itself.
+      showToast(e instanceof Error ? e.message : 'Failed to load access data', { tone: 'error' })
+    }
+  }
+
+  async function grantAccess(
+    subjects: { userIds: string[]; teamIds: string[] },
+    successMessage: string
+  ) {
     setBusy(true)
     setError('')
     try {
-      const compatibility = await loadCompatibilityResources()
-      await Promise.all(
-        selectedUserIdsToGrant.map(async userId => {
-          const current = await getAdminUserAgents(userId)
-          const next = Array.from(new Set([...(current.agentNames || []), hostName]))
-          await applyAgentAccessCompatibilityUpdate({
-            ...compatibility,
-            loadCurrentContextIds: async () => {
-              const contexts = await getAdminUserContexts(userId)
-              return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
-            },
-            nextGrantedAgentNames: next,
-            updateAgents: agentNames =>
-              updateAdminUserAgents(userId, agentNames, [
-                ...(current.agentNames || []),
-                ...(current.deletedAgentNames || []),
-              ]),
-            updateContexts: contextIds => updateAdminUserContexts(userId, contextIds),
-          })
-        })
-      )
-      const grantedUserIds = selectedUserIdsToGrant
-      const grantedUser = allUsers.find(u => u.id === grantedUserIds[0])
-      const refreshed = await getAgentUsers(hostName)
-      if (!mountedRef.current) return false
-      setUsersWithAccess(Array.isArray(refreshed.items) ? refreshed.items : [])
-      setSelectedUserIdsToGrant([])
-      showToast(
-        grantedUserIds.length === 1
-          ? `${grantedUser?.displayName || grantedUser?.name || grantedUserIds[0]} can now use this agent.`
-          : `${grantedUserIds.length} members can now use this agent.`,
-        { tone: 'success' }
-      )
-      return true
+      await grantAgentAccess(hostName, subjects)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to grant member access')
+      // Without an answer the grant may have been written, so the list is read
+      // again before the error says what it shows.
+      await reloadHolders()
+      if (!mountedRef.current) return false
+      setError(describeGrantError(e, subjectName))
+      setBusy(false)
       return false
-    } finally {
-      if (mountedRef.current) setBusy(false)
     }
+    await reloadHolders()
+    if (!mountedRef.current) return false
+    showToast(successMessage, { tone: 'success' })
+    setBusy(false)
+    return true
+  }
+
+  function subjectName(id: string) {
+    const user = allUsers.find(item => item.id === id)
+    if (user) return user.displayName || user.name || user.email
+    return allTeams.find(item => item.id === id)?.name ?? id
+  }
+
+  function grantUserAccess() {
+    return grantAccess(
+      { userIds: selectedUserIdsToGrant, teamIds: [] },
+      selectedUserIdsToGrant.length === 1
+        ? `${subjectName(selectedUserIdsToGrant[0])} can now use this agent.`
+        : `${selectedUserIdsToGrant.length} members can now use this agent.`
+    )
   }
 
   async function revokeUserAccess(userId: string) {
     const user = usersWithAccess.find(item => item.id === userId)
+    const userLabel = user?.displayName || user?.name || user?.email
+    let keepingTeams = ''
+    setBusy(true)
+    setError('')
+    try {
+      const userTeams = await getAdminUserTeams(userId)
+      keepingTeams = teamsKeepingAgent(userTeams.items || [], teamsWithAccess)
+    } catch (e) {
+      // Without the person's teams the dialog could not say what revoking leaves.
+      setError(e instanceof Error ? e.message : 'Failed to load the teams of this member')
+      return
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+    if (!mountedRef.current) return
     const shouldRevoke = await confirm({
       title: 'Revoke Member Access',
-      message: `Revoke ${user?.displayName || user?.name || user?.email || 'this member'}'s access to ${hostName}?`,
+      message: `Revoke ${userLabel || 'this member'}'s access to ${hostName}?`,
+      details: teamAccessNote(userLabel || userId, keepingTeams),
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -210,6 +283,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
           return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
         },
         nextGrantedAgentNames: next,
+        removedAgentNames: [hostName],
         updateAgents: agentNames =>
           updateAdminUserAgents(userId, agentNames, [
             ...(current.agentNames || []),
@@ -221,7 +295,9 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       const removedUser = usersWithAccess.find(u => u.id === userId)
       setUsersWithAccess(prev => prev.filter(u => u.id !== userId))
       showToast(
-        `${removedUser?.displayName || removedUser?.name || userId} can no longer use this agent.`,
+        keepingTeams
+          ? `${userLabel || userId} no longer has this agent personally, but still has it through the ${keepingTeams}.`
+          : `${removedUser?.displayName || removedUser?.name || userId} can no longer use this agent.`,
         { tone: 'success' }
       )
     } catch (e) {
@@ -231,51 +307,13 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     }
   }
 
-  async function grantTeamAccess() {
-    if (selectedTeamIdsToGrant.length === 0) return false
-    setBusy(true)
-    setError('')
-    try {
-      const compatibility = await loadCompatibilityResources()
-      await Promise.all(
-        selectedTeamIdsToGrant.map(async teamId => {
-          const current = await getAdminTeamAgents(teamId)
-          const next = Array.from(new Set([...(current.agentNames || []), hostName]))
-          await applyAgentAccessCompatibilityUpdate({
-            ...compatibility,
-            loadCurrentContextIds: async () => {
-              const contexts = await getAdminTeamContexts(teamId)
-              return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
-            },
-            nextGrantedAgentNames: next,
-            updateAgents: agentNames =>
-              updateAdminTeamAgents(teamId, agentNames, [
-                ...(current.agentNames || []),
-                ...(current.deletedAgentNames || []),
-              ]),
-            updateContexts: contextIds => updateAdminTeamContexts(teamId, contextIds),
-          })
-        })
-      )
-      const grantedTeamIds = selectedTeamIdsToGrant
-      const grantedTeam = allTeams.find(t => t.id === grantedTeamIds[0])
-      const refreshed = await getAgentTeams(hostName)
-      if (!mountedRef.current) return false
-      setTeamsWithAccess(Array.isArray(refreshed.items) ? refreshed.items : [])
-      setSelectedTeamIdsToGrant([])
-      showToast(
-        grantedTeamIds.length === 1
-          ? `${grantedTeam?.name || grantedTeamIds[0]} can now use this agent.`
-          : `${grantedTeamIds.length} teams can now use this agent.`,
-        { tone: 'success' }
-      )
-      return true
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to grant team access')
-      return false
-    } finally {
-      if (mountedRef.current) setBusy(false)
-    }
+  function grantTeamAccess() {
+    return grantAccess(
+      { userIds: [], teamIds: selectedTeamIdsToGrant },
+      selectedTeamIdsToGrant.length === 1
+        ? `${subjectName(selectedTeamIdsToGrant[0])} can now use this agent.`
+        : `${selectedTeamIdsToGrant.length} teams can now use this agent.`
+    )
   }
 
   async function revokeTeamAccess(teamId: string) {
@@ -301,6 +339,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
           return Array.isArray(contexts.contextIds) ? contexts.contextIds : []
         },
         nextGrantedAgentNames: next,
+        removedAgentNames: [hostName],
         updateAgents: agentNames =>
           updateAdminTeamAgents(teamId, agentNames, [
             ...(current.agentNames || []),
@@ -395,6 +434,12 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
             </button>
           ) : null}
         </div>
+        <p className="cu-field__hint">{AGENT_ACCESS_CHANNELS_NOTE}</p>
+        {openChannelNames.length > 0 ? (
+          <div className="cu-banner cu-banner--info">
+            {`${hostName} has channels open to everyone: ${openChannelNames.join(', ')}. Removing a person here also stops them from talking to the agent in those channels, unless they also have it through a team; nothing gives it back unless a channel is opened to everyone again.`}
+          </div>
+        ) : null}
 
         <TableViewport className="cu-table-wrap">
           <DataTable className="eft-table cu-table cu-table--header-band">

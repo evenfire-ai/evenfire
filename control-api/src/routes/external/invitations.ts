@@ -2,6 +2,7 @@ import { type Request, Router } from 'express'
 import { randomBytes } from 'node:crypto'
 import { config } from '../../config.js'
 import { pool, withTransaction } from '../../db.js'
+import type { K8sGateway } from '../../k8s.js'
 import {
   createExternalClientRateLimiters,
   externalClientIpRateLimitKey,
@@ -76,7 +77,7 @@ async function liveSessionAccountEmail(req: ExternalAuthedRequest): Promise<stri
     : ''
 }
 
-export function createExternalInvitationsRouter(): Router {
+export function createExternalInvitationsRouter(gateway: K8sGateway): Router {
   const router = Router()
   const externalInvitationsEdgeRateLimits = createExternalClientRateLimiters(
     'invitations',
@@ -221,6 +222,7 @@ export function createExternalInvitationsRouter(): Router {
         }
 
         const result = await setInvitationPasswordForUser(
+          gateway,
           userId,
           email,
           invitationId,
@@ -351,6 +353,7 @@ export function createExternalInvitationsRouter(): Router {
         const accepted = await withTransaction(async db => {
           const result = await acceptInvitationForEmailInTransaction(
             db,
+            gateway,
             validation.email,
             validation.invitationUuid
           )

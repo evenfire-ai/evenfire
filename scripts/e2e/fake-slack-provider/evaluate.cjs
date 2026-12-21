@@ -12,6 +12,13 @@
 //     (expectAcceptDuplicates) and that no other duplicate line (provider:)
 //     names a run id; prints one line per check and exits 0 (every scenario
 //     green), 1 (a scenario is red) or 2 (the harness itself failed).
+//   node evaluate.cjs admission <message.json> <channel-reader.log>
+//     prints what channel-reader did with one message of `server.cjs admission`:
+//     admitted, refused or none (no line yet). The line that says so carries no
+//     event id, so only the lines between the message's `Provider Event:` line
+//     and the next one count.
+//   node evaluate.cjs notices <Slack user id> <fake-slack-provider.log>
+//     prints the number of notices the fake provider accepted for that user.
 
 const fs = require('node:fs')
 
@@ -128,15 +135,55 @@ function evaluate(results, logText) {
   return { exitCode: red ? 1 : 0, lines }
 }
 
+const ADMITTED_LINE = '[Main] Forwarding message to mcp-host...'
+const REFUSED_PREFIX = '[Main] Ignoring unauthorized slack message '
+
+function admissionOutcome(record, logText) {
+  if (!record.providerEventId) throw new Error('the message record has no providerEventId')
+  let own = false
+  for (const line of logText.split('\n')) {
+    const event = PROVIDER_EVENT_RE.exec(line)
+    if (event) {
+      if (own) return 'none'
+      own = event[1] === record.providerEventId
+    } else if (own && line === ADMITTED_LINE) {
+      return 'admitted'
+    } else if (own && line.startsWith(REFUSED_PREFIX)) {
+      return 'refused'
+    }
+  }
+  return 'none'
+}
+
+function countNotices(userId, logText) {
+  return logText
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line))
+    .filter(
+      entry => entry.event === 'chat.postEphemeral' && entry.ok === true && entry.user === userId
+    ).length
+}
+
 function main(argv) {
   const [command, resultsPath, logPath] = argv
-  if (!['count', 'verdict'].includes(command) || !resultsPath || !logPath) {
-    throw new Error('usage: evaluate.cjs count|verdict <results.json> <channel-reader.log>')
+  if (!['count', 'verdict', 'admission', 'notices'].includes(command) || !resultsPath || !logPath) {
+    throw new Error(
+      'usage: evaluate.cjs count|verdict <results.json> <channel-reader.log> | admission <message.json> <channel-reader.log> | notices <Slack user id> <fake-slack-provider.log>'
+    )
+  }
+  if (command === 'notices') {
+    process.stdout.write(`${countNotices(resultsPath, fs.readFileSync(logPath, 'utf8'))}\n`)
+    return 0
   }
   const results = JSON.parse(fs.readFileSync(resultsPath, 'utf8'))
   const logText = fs.readFileSync(logPath, 'utf8')
   if (command === 'count') {
     process.stdout.write(`${countProviderEvents(results, logText)}\n`)
+    return 0
+  }
+  if (command === 'admission') {
+    process.stdout.write(`${admissionOutcome(results, logText)}\n`)
     return 0
   }
   const verdict = evaluate(results, logText)
@@ -153,4 +200,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { countProviderEvents, evaluate, parseLog }
+module.exports = { admissionOutcome, countNotices, countProviderEvents, evaluate, parseLog }

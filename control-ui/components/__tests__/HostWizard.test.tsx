@@ -1060,6 +1060,32 @@ describe('HostWizard — create-only seam + compensation (R5-C1/R5-B1, V-1, V-7)
     expect(vi.mocked(api.apiSend).mock.calls.some(c => c[0] === 'DELETE')).toBe(false)
   })
 
+  it.each([
+    ['support-chat', 'the channel support-chat could not be updated'],
+    [null, "the agent's channels could not be read"],
+  ])('says who still needs access when a channel refuses the grant (%s)', async (channel, why) => {
+    const { formatApiError } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    const body = JSON.stringify({ error: 'channel_access_propagation_failed', channel })
+    vi.mocked(api.apiSend).mockImplementation(async () => ({}))
+    vi.mocked(api.updateAgentUsers).mockRejectedValueOnce(
+      formatApiError(new Response(body, { status: 503 }), body)
+    )
+
+    await renderWizard()
+    await walkToAccessStepNewSecret({ agentName: 'grantrefused' })
+    fireEvent.click(screen.getByLabelText(/alice/i))
+    continueToConnectorsStep()
+    submitFromConnectorsStep()
+
+    expect(
+      await screen.findByText(
+        `The agent was created, but not everyone you selected has access: ${why}. Give access in the agent's Access tab.`
+      )
+    ).toBeInTheDocument()
+    expect(vi.mocked(api.updateAgentUsers)).toHaveBeenCalledWith('grantrefused', ['user-a'])
+  })
+
   it('re-throws the server message untouched on a CODED 409 (CRD-outdated) — no collision remap', async () => {
     // 409 WITH a body `code` = CRD-outdated, NOT a collision: keep the server's
     // human message, do not remap to the friendly "already exists" text.

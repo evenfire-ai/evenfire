@@ -264,6 +264,9 @@ describe('CommunicationChannelsTable — row actions kebab', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
 
     expect(screen.getByRole('alertdialog')).toHaveTextContent(/Delete communication channel/)
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(
+      "Deleting it does not remove anyone's access to the agent."
+    )
   })
 
   it('still renders the kebab without a detail action when row navigation is omitted', () => {

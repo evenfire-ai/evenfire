@@ -9,6 +9,7 @@ import {
   type PendingInvitationAcceptance,
   acceptPendingMembershipInvitation,
 } from '../directory/membership.js'
+import type { NewUserChannelGrantsGateway } from '../directory/newUserChannelGrants.js'
 import type { TeamRole } from '../directory/types.js'
 import {
   type ExternalSessionContract,
@@ -58,6 +59,7 @@ type OidcMemberSignInCompletion =
   | Readonly<{ kind: 'desktop_code'; codeChallenge: string }>
 
 type OidcMemberSignInInput = Readonly<{
+  gateway: NewUserChannelGrantsGateway
   proof: VerifiedOidcIdentityProof
   provider: OidcProviderConfiguration
   policy: OidcMemberSignInPolicy
@@ -252,6 +254,7 @@ async function signInResolvedMember(
 ): Promise<OidcMemberSignInResult> {
   const context = input.proof.signInContext
   const resolution = await resolveOidcAccount(db, {
+    gateway: input.gateway,
     proof: input.proof,
     provider: input.provider,
     policy: input.policy,

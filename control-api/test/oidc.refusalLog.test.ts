@@ -13,6 +13,7 @@ import {
   createExternalOidcProfileFlowRouter,
   oidcAttemptFingerprint,
 } from '../src/routes/external/oidcProfileFlow.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { createOidcR5ProtocolFixture } from './helpers/oidcR5ProtocolFixture.js'
 
 /** What the route's own logger (component oidc_profile_flow) is asked to write. */
@@ -49,7 +50,7 @@ function appFor(engine: object, now: () => number = () => 0) {
   const app = express()
   app.use(express.json())
   app.use(
-    createExternalOidcProfileFlowRouter({
+    createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
       getProvider: () => provider,
       createEngine: () => engine as never,
       now,
