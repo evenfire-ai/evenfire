@@ -1659,6 +1659,12 @@ and Telegram channels changes who gets an agent:
 - **No user can be created while Kubernetes does not answer.** Accepting an
   invitation, a first sign-in or an API call that creates a user then fails. Try
   again when the cluster answers.
+- **Check who can create an account before you open a channel.** Every new
+  account receives the agents of the open channels, whatever way it was created.
+  If `CONTROL_API_GOOGLE_CLIENT_ID` is set, use a Google OAuth client whose
+  audience is "Internal", so that only people of your organization can sign in
+  with it. With `CONTROL_API_OIDC_ACCOUNT_CREATION=any_issuer_account`, everyone
+  your identity provider signs in gets an account, and with it those agents.
 
 [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)
 describes the setting. People link their Slack, Teams or Telegram account as
