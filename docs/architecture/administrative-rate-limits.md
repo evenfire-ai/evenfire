@@ -46,6 +46,7 @@ lower overrides lower the effective workload capacity.
 | Administrative workflow trigger | CONTROL_API_ADMIN_WORKFLOW_TRIGGER_PER_MIN=50 | Existing verified caller. External/MCP trigger contract remains 10. |
 | Outputs reads | CONTROL_API_ADMIN_OUTPUTS_READ_PER_MIN=150 | Existing administrator binding. |
 | Host wake | CONTROL_API_HOST_WAKE_RL_PER_MIN=150 | Verified Host reference after authentication and Host match. |
+| Session catalog Host ingest / rebuild | CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN=600; CONTROL_API_SESSION_CATALOG_REBUILD_RL_PER_MIN=1200 | Verified Host reference after the Host JWT; separate families. The rebuild family covers the poll and every phase and fits a first attempt of the largest accepted snapshot (10 000 pages) within the Host's 15 min hold; the hold counts from the first start, so a retried attempt of that size may not fit. mcp-host retries a 429 with backoff. |
 | Registry keys/grants/status/connect/recovery | CONTROL_API_ADMIN_REGISTRY_KEYS_PER_MIN=150; GRANTS=150; CONNECT_STATUS=150; CONNECT_REQUEST=15; CONNECT_RECOVERY=50 | Separate authenticated administrator-subject families; each suffix uses the CONTROL_API_ADMIN_REGISTRY_ prefix. |
 | Connector deletion | CONTROL_API_ADMIN_CONNECTOR_DELETE_EDGE_PER_MIN=300; CONTROL_API_ADMIN_CONNECTOR_DELETE_PER_MIN=150 | PostgreSQL 150 controls the authenticated allowance. Authorization is preserved. |
 | SDK admin/internal | CONTROL_API_PLUGIN_SDK_ADMIN_PER_MIN=600; CONTROL_API_PLUGIN_SDK_INTERNAL_PER_MIN=600 | Verified principal; internal signed iss/sub separated from invalid/anonymous IP600. |
@@ -53,7 +54,7 @@ lower overrides lower the effective workload capacity.
 | SDK anonymous preauth | CONTROL_API_PLUGIN_SDK_PREAUTH_PER_MIN=600 | Source-IP first-hit backstop; a valid attributed runtime JWT does not consume it. |
 | SDK credential operations | CONTROL_API_PLUGIN_SDK_CREDENTIAL_PER_MIN=1800 | Reissue and both introspections share this quota. Ticket authority/binding and single use remain. |
 | SDK prompt/notification defaults | CONTROL_API_PLUGIN_SDK_PROMPTBRIDGE_PER_MIN=600; CONTROL_API_PLUGIN_SDK_NOTIFICATIONS_PER_MIN=750 | Explicit grant overrides remain; existing method-quota window semantics remain. |
-| Approval request/refresh/reissue | APPROVAL_RL_REQUEST_PER_MIN=600; APPROVAL_RL_REFRESH_PER_MIN=100; APPROVAL_RL_REISSUE_PER_MIN=25 | Existing verified binding and token rotation semantics. |
+| Approval request/refresh/reissue | APPROVAL_RL_REQUEST_PER_MIN=600; APPROVAL_RL_REFRESH_PER_MIN=100; APPROVAL_RL_REISSUE_PER_MIN=25; APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN=10 | Existing verified binding and token rotation semantics. It limits the Telegram code confirm attempts of one sender through one Host; the Slack and Teams code confirm attempts of one sender in one channel through one Host are fixed at 5 per minute. |
 | Provider attempt authorization/OAuth broker | CONTROL_API_LLM_PROVIDER_ATTEMPT_AUTHORIZE_PER_MIN=300; CONTROL_API_OAUTH_BROKER_RL_PER_MIN=300 | Existing verified domain budgets; unverified attempt-authorization IP60 remains. |
 | Administrative GFS grants/shares/report | CONTROL_API_ADMIN_GFS_GRANTS_PER_MIN=150; CONTROL_API_ADMIN_GFS_SHARES_PER_MIN=150; CONTROL_API_ADMIN_GFS_LEGACY_GRANT_REPORT_PER_MIN=150 | Existing operator permissions; grants/read-write and shares keep their own families. |
 

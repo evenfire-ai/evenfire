@@ -86,6 +86,7 @@ TEST_SERVICES := \
 	packages/codex-catalog-projection \
 	packages/llm-provider-attempt-contract \
 	packages/action-context-contracts \
+	packages/session-catalog-contract \
 	packages/llm-providers \
 	packages/grok-provider-attempt-contract \
 	packages/external-channel-contracts
@@ -869,6 +870,14 @@ minikube-t2-hcc-networkpolicy-lifecycle: ## Run canonical T2 with the HCC Networ
 	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-hcc-networkpolicy-lifecycle.sh' \
 		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
 
+# Per-Host channel-reader RBAC isolation on a fresh profile: each reader
+# ServiceAccount reads only its own Host's Secrets, and the CommunicationChannel
+# SecretResolved condition follows a Secret delete and restore.
+.PHONY: minikube-t2-channel-reader-rbac
+minikube-t2-channel-reader-rbac: ## Run canonical T2 with the per-Host channel-reader RBAC isolation health gate
+	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-channel-reader-rbac-isolation.sh' \
+		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
+
 .PHONY: minikube-t2-hcc-watch-recovery
 minikube-t2-hcc-watch-recovery: ## Certify PR A recovery omission, runtime repair and API-gate recovery in owned Minikube
 	@bash scripts/tests/test-hcc-watch-api-proxy.sh
@@ -890,7 +899,10 @@ minikube-t2-hcc-stateless-cache-containment: ## Opt-in branch-owned T2 cache-con
 
 # Two Slack agent apps on one Host: a fake Slack provider replays recorded
 # envelopes to the approval reader and the lane checks which bot each message
-# reaches. Set SLACK_LANE_EVIDENCE_DIR to an existing absolute directory.
+# reaches. For the run, control-api and the Host's channel-reader call the fake
+# provider instead of Slack. Set SLACK_LANE_EVIDENCE_DIR to an existing absolute
+# directory. Run `npm ci` in control-api and channel-reader first: the lane's
+# Node suite loads `yaml` and `@slack/web-api` from their node_modules.
 .PHONY: minikube-t2-slack-bot-identity
 minikube-t2-slack-bot-identity: ## Run canonical T2 with the Slack bot identity lane as its health command (fake Slack provider, two bots on one Host)
 	@bash scripts/tests/test-slack-bot-identity-lane.sh

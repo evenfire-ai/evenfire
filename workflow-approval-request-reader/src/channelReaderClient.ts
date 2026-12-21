@@ -4,7 +4,7 @@ import type {
   ReaderMessageCommand,
   ReaderTeamsFileConsentCommand,
 } from './decisionHandler.js'
-import { fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
+import { fetchAndReadWithTimeout, timeoutErrorName } from './httpTimeout.js'
 import { readerLogger } from './logger.js'
 
 const log = readerLogger.child({ module: 'channel-reader-client' })
@@ -16,7 +16,6 @@ export type SlackTargetHandoffContext = {
   communicationChannelRef: string
   providerWorkspaceId: string
   replyInThreads: boolean
-  replyOnlyWhenMentioned: boolean
 }
 
 export type TeamsTargetHandoffContext = {
@@ -24,7 +23,6 @@ export type TeamsTargetHandoffContext = {
   hostRef: string
   communicationChannelRef: string
   providerWorkspaceId: string
-  replyOnlyWhenMentioned: boolean
 }
 
 function splitCommunicationChannelRef(
@@ -43,22 +41,58 @@ function channelReaderUrl(cfg: ReaderConfig, hostRef: string): string | null {
   return cfg.channelReaderUrlTemplate.replace(/\{host\}/g, normalized).replace(/\/+$/, '')
 }
 
+/**
+ * A failed handoff. `retryable` is true when a later delivery of the same event can
+ * succeed: channel-reader was unreachable or did not answer within the wait, it answered
+ * 503 or 500, or the wait was already spent. Every other failure is definitive.
+ */
+export type ChannelReaderHandoffFailure = {
+  ok: false
+  status?: number
+  error: string
+  retryable: boolean
+}
+export type ChannelReaderHandoffResult = { ok: true } | ChannelReaderHandoffFailure
+
+/**
+ * channel-reader's answers that a later delivery can change: 503 before it accepts the
+ * event, and 500 when its handler threw. Repeating a Slack 500 is safe with the
+ * channel-reader of this version: its Slack handlers throw only before they accept the
+ * event, so the repeat is handled as the first delivery. The channel-reader of v0.13.0 and
+ * earlier can answer an enrollment with 500 after it used the code
+ * (docs/how-to/connect-slack.md). Its 501 is a missing handler, which a repeat meets again.
+ */
+const RETRYABLE_HANDOFF_STATUSES: ReadonlySet<number> = new Set([500, 503])
+
+/**
+ * `waitMs` bounds the whole exchange, the read of an error body included. A value of 0
+ * or less sends no request.
+ */
 async function postHandoff(
   cfg: ReaderConfig,
   target: SlackTargetHandoffContext | TeamsTargetHandoffContext,
   path: '/internal/slack/handoff' | '/internal/teams/handoff',
-  body: Record<string, unknown>
-): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
+  body: Record<string, unknown>,
+  waitMs: number
+): Promise<ChannelReaderHandoffResult> {
   if (!cfg.channelReaderHandoffToken) {
-    return { ok: false, status: 503, error: 'channel_reader_handoff_not_configured' }
+    return {
+      ok: false,
+      status: 503,
+      error: 'channel_reader_handoff_not_configured',
+      retryable: false,
+    }
   }
   const baseUrl = channelReaderUrl(cfg, target.hostRef)
   if (!baseUrl) {
-    return { ok: false, status: 400, error: 'invalid_channel_reader_host_ref' }
+    return { ok: false, status: 400, error: 'invalid_channel_reader_host_ref', retryable: false }
+  }
+  if (waitMs <= 0) {
+    return { ok: false, retryable: true, error: 'slack_ack_deadline' }
   }
 
   try {
-    const response = await fetchWithTimeout(
+    return await fetchAndReadWithTimeout<ChannelReaderHandoffResult>(
       `${baseUrl}${path}`,
       {
         method: 'POST',
@@ -68,24 +102,29 @@ async function postHandoff(
         },
         body: JSON.stringify(body),
       },
-      cfg.channelReaderHandoffTimeoutMs
-    )
-    if (!response.ok) {
-      // Read only for a non-2xx answer, to name the error; an unparseable body falls back to the status.
-      const responseBody = (await response.json().catch(() => ({}))) as { error?: string }
-      return {
-        ok: false,
-        status: response.status,
-        error: responseBody.error ?? `channel_reader_handoff_failed_${response.status}`,
+      waitMs,
+      async (response, signal) => {
+        if (response.ok) return { ok: true }
+        // An error body that is not JSON reads as empty, as before; an abort of the body
+        // read is the timeout and reaches the catch below.
+        const responseBody = (await response.json().catch(err => {
+          if (signal.aborted) throw err
+          return {}
+        })) as { error?: string }
+        return {
+          ok: false,
+          status: response.status,
+          error: responseBody.error ?? `channel_reader_handoff_failed_${response.status}`,
+          retryable: RETRYABLE_HANDOFF_STATUSES.has(response.status),
+        }
       }
-    }
-    return { ok: true }
+    )
   } catch (err) {
     log.warn('channel-reader handoff failed', {
       error: timeoutErrorName(err),
       hostRef: target.hostRef,
     })
-    return { ok: false, status: 504, error: 'channel_reader_unavailable' }
+    return { ok: false, status: 504, error: 'channel_reader_unavailable', retryable: true }
   }
 }
 
@@ -93,20 +132,26 @@ async function postHandoff(
  * `mentionedTargetBot` is true when the Slack event text contains the target's own
  * mention in any position. channel-reader acts on a mentioned text approval command,
  * and on a bare one in a 1:1 DM; it answers a bare one elsewhere with a notice.
+ * For an edit the text is the edited text, `providerEventId` carries the edit identity
+ * and `providerMessageEditTs` the edit's `edited.ts`; the key is absent for every other
+ * message.
  */
 export async function handoffSlackMessageToChannelReader(
   cfg: ReaderConfig,
   target: SlackTargetHandoffContext,
   command: ReaderMessageCommand,
-  mentionedTargetBot: boolean
-): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
+  mentionedTargetBot: boolean,
+  waitMs: number
+): Promise<ChannelReaderHandoffResult> {
   const channelRef = splitCommunicationChannelRef(target.communicationChannelRef)
-  if (!channelRef) return { ok: false, status: 400, error: 'invalid_communication_channel_ref' }
+  if (!channelRef) {
+    return { ok: false, status: 400, error: 'invalid_communication_channel_ref', retryable: false }
+  }
   const responseThreadTs = target.replyInThreads
     ? command.threadTs || command.providerMessageTs
     : null
   const hasAttachments = Array.isArray(command.attachments) && command.attachments.length > 0
-  return postHandoff(cfg, target, '/internal/slack/handoff', {
+  const body = {
     kind: hasAttachments ? 'slack.attachment-message.v1' : 'slack.message',
     content: command.content,
     ...(command.workflowRunId ? { workflowRunId: command.workflowRunId } : {}),
@@ -115,6 +160,9 @@ export async function handoffSlackMessageToChannelReader(
     providerChannelId: command.providerChannelId,
     providerEventId: command.providerEventId,
     providerMessageTs: command.providerMessageTs,
+    ...(command.providerMessageEditTs
+      ? { providerMessageEditTs: command.providerMessageEditTs }
+      : {}),
     threadTs: command.threadTs ?? null,
     responseThreadTs,
     ...(command.slackEventKind ? { slackEventKind: command.slackEventKind } : {}),
@@ -125,20 +173,26 @@ export async function handoffSlackMessageToChannelReader(
       communicationChannelNamespace: channelRef.namespace,
       communicationChannelName: channelRef.name,
     },
-  })
+  }
+  return postHandoff(cfg, target, '/internal/slack/handoff', body, waitMs)
 }
 
 export async function handoffSlackEnrollmentToChannelReader(
   cfg: ReaderConfig,
   target: SlackTargetHandoffContext,
   enrollment: ReaderEnrollmentCommand,
-  providerMessageTs?: string | null,
-  threadTs?: string | null
-): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
+  providerMessageTs: string | null | undefined,
+  threadTs: string | null | undefined,
+  waitMs: number
+): Promise<ChannelReaderHandoffResult> {
   const channelRef = splitCommunicationChannelRef(target.communicationChannelRef)
-  if (!channelRef) return { ok: false, status: 400, error: 'invalid_communication_channel_ref' }
-  const responseThreadTs = target.replyInThreads ? threadTs || providerMessageTs || null : null
-  return postHandoff(cfg, target, '/internal/slack/handoff', {
+  if (!channelRef) {
+    return { ok: false, status: 400, error: 'invalid_communication_channel_ref', retryable: false }
+  }
+  // A code typed inside a thread is answered there; a top-level one is answered under
+  // itself only when the channel replies in threads.
+  const responseThreadTs = threadTs || (target.replyInThreads ? providerMessageTs || null : null)
+  const body = {
     kind: 'slack.enrollment',
     nonce: enrollment.nonce,
     providerUserId: enrollment.providerUserId,
@@ -154,7 +208,8 @@ export async function handoffSlackEnrollmentToChannelReader(
       communicationChannelNamespace: channelRef.namespace,
       communicationChannelName: channelRef.name,
     },
-  })
+  }
+  return postHandoff(cfg, target, '/internal/slack/handoff', body, waitMs)
 }
 
 export async function handoffTeamsMessageToChannelReader(
@@ -175,11 +230,17 @@ export async function handoffTeamsMessageToChannelReader(
     content: command.content,
     ...(command.workflowRunId ? { workflowRunId: command.workflowRunId } : {}),
     providerUserId: command.providerUserId,
+    ...(command.providerDirectoryUserId
+      ? { providerDirectoryUserId: command.providerDirectoryUserId }
+      : {}),
     providerWorkspaceId: command.providerWorkspaceId,
     providerChannelId: command.providerChannelId,
     providerConversationId: command.providerConversationId,
     providerThreadRootId: command.providerThreadRootId ?? null,
     providerReplyToMessageId: command.providerReplyToMessageId ?? command.providerMessageTs,
+    ...(command.providerSourceMessageId
+      ? { providerSourceMessageId: command.providerSourceMessageId }
+      : {}),
     providerChannelType: command.providerChannelType ?? null,
     providerEventId: command.providerEventId,
     providerMessageId: command.providerMessageTs,
@@ -191,7 +252,7 @@ export async function handoffTeamsMessageToChannelReader(
       communicationChannelNamespace: channelRef.namespace,
       communicationChannelName: channelRef.name,
     },
-  })
+  }, cfg.channelReaderHandoffTimeoutMs)
 }
 
 export async function handoffTeamsFileConsentToChannelReader(
@@ -209,7 +270,7 @@ export async function handoffTeamsFileConsentToChannelReader(
       communicationChannelNamespace: channelRef.namespace,
       communicationChannelName: channelRef.name,
     },
-  })
+  }, cfg.channelReaderHandoffTimeoutMs)
 }
 
 export async function handoffTeamsEnrollmentToChannelReader(
@@ -230,6 +291,9 @@ export async function handoffTeamsEnrollmentToChannelReader(
     kind: 'teams.enrollment',
     nonce: enrollment.nonce,
     providerUserId: enrollment.providerUserId,
+    ...(enrollment.providerDirectoryUserId
+      ? { providerDirectoryUserId: enrollment.providerDirectoryUserId }
+      : {}),
     providerWorkspaceId: enrollment.providerWorkspaceId,
     providerChannelId: enrollment.providerChannelId,
     providerConversationId: enrollment.providerConversationId,
@@ -246,5 +310,5 @@ export async function handoffTeamsEnrollmentToChannelReader(
       communicationChannelNamespace: channelRef.namespace,
       communicationChannelName: channelRef.name,
     },
-  })
+  }, cfg.channelReaderHandoffTimeoutMs)
 }

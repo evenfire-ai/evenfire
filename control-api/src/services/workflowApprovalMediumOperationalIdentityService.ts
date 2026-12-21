@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto'
 import { type DbClient, pool } from '../db.js'
+import type { K8sGateway } from '../k8s.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
+import type {
+  ExternalChannelAccountRowKey,
+  ExternalChannelMediumAdapter,
+} from './externalChannelMediumAdapters.js'
 import {
   type MediumIdentityInput,
   type VerifiedMediumAccount,
@@ -100,6 +106,7 @@ export type OperationalMediumChannelBinding = 'strict' | 'identity-only'
 export async function findVerifiedOperationalMediumAccount(
   identityInput: OperationalMediumIdentityInput,
   db: DbClient = pool,
+  accountRowKey: ExternalChannelAccountRowKey | null,
   options: { channelBinding?: OperationalMediumChannelBinding } = {}
 ): Promise<VerifiedMediumAccount | null> {
   const identity = normalizeMediumIdentity(identityInput)
@@ -128,6 +135,22 @@ export async function findVerifiedOperationalMediumAccount(
   if (!enforceChannelBinding) {
     const identityOnlyProviderChannelId =
       identity.medium === 'telegram' ? privateProviderChannelId : identity.providerChannelId
+    const keyPredicate = accountRowKey ? ` AND ${accountRowKey.column} = $5` : ''
+    const params: unknown[] = [
+      identity.medium,
+      identity.providerUserId,
+      identity.providerWorkspaceId,
+      identityOnlyProviderChannelId,
+    ]
+    if (accountRowKey) {
+      params.push(
+        accountRowKey.value({
+          providerWorkspaceId: identity.providerWorkspaceId,
+          providerUserId: identity.providerUserId,
+          providerDirectoryUserId: identityInput.providerDirectoryUserId ?? null,
+        })
+      )
+    }
     const result = await db.query(
       `SELECT id,
               user_id AS "userId",
@@ -143,14 +166,9 @@ export async function findVerifiedOperationalMediumAccount(
           AND provider_user_id = $2
           AND COALESCE(provider_workspace_id, '') = COALESCE($3, '')
           AND ($4::text IS NULL OR provider_channel_id = $4)
-          AND disabled_at IS NULL
+          AND disabled_at IS NULL${keyPredicate}
         LIMIT 1`,
-      [
-        identity.medium,
-        identity.providerUserId,
-        identity.providerWorkspaceId,
-        identityOnlyProviderChannelId,
-      ]
+      params
     )
     return (result.rows[0] as VerifiedMediumAccount | undefined) ?? null
   }
@@ -205,4 +223,108 @@ export async function findVerifiedOperationalMediumAccount(
     ]
   )
   return (result.rows[0] as VerifiedMediumAccount | undefined) ?? null
+}
+
+export type ButtonDecisionMatch =
+  | { status: 'not_applicable' }
+  | { status: 'accepted'; userId: string }
+  | { status: 'refused'; reason: 'cross_bot_mismatch' | 'account_not_verified' }
+
+function channelAliasForRef(ref: string): string {
+  return createHash('sha256').update(ref).digest('hex').slice(0, CHANNEL_ALIAS_LEN)
+}
+
+// A button decision whose request binding carries its CommunicationChannel ref
+// matches the clicker through an active external channel identity in the
+// click's scope, not through a per-conversation account row. One predicate for
+// the advisory can-approve check (reader) and the strict decision path. The
+// strict path locks the identity FOR SHARE before the awaited
+// CommunicationChannel and access reads, and checks that the
+// CommunicationChannel's host is one of the caller's hostRefs; can-approve
+// (reader token) checks no host (`allowedHostRefs: null`). A request whose
+// binding has no ref is `not_applicable` when the adapter claims refless
+// bindings by row: the caller keeps the base row check.
+export async function matchButtonDecisionIdentity(params: {
+  db: DbClient
+  approvalRequestId: string
+  providerUserId: string
+  providerWorkspaceId: string | null
+  providerDirectoryUserId?: string | null
+  channelAlias?: string | null
+  directChannelRef?: string | null
+  gateway: K8sGateway | undefined
+  lockIdentity: boolean
+  allowedHostRefs: readonly string[] | null
+  adapter: ExternalChannelMediumAdapter
+}): Promise<ButtonDecisionMatch> {
+  const binding = await params.db.query(
+    `SELECT payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' AS "ref"
+       FROM workflow_approval_requests
+      WHERE id::text = $1
+        AND payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = $2`,
+    [params.approvalRequestId, params.adapter.medium]
+  )
+  const bindingRef = (binding.rows[0] as { ref?: string | null } | undefined)?.ref?.trim() || null
+  if (!bindingRef) {
+    return params.adapter.claimsReflessBindingsByRow
+      ? { status: 'not_applicable' }
+      : { status: 'refused', reason: 'account_not_verified' }
+  }
+
+  const alias = params.channelAlias?.trim().toLowerCase() || null
+  const directRef = params.directChannelRef?.trim() || null
+  const aliasMatches = alias !== null && alias === channelAliasForRef(bindingRef)
+  const directMatches =
+    !params.adapter.directRefDecisionByRow && directRef !== null && directRef === bindingRef
+  if (!aliasMatches && !directMatches) {
+    return { status: 'refused', reason: 'cross_bot_mismatch' }
+  }
+  const key = params.adapter.identityKey({
+    providerWorkspaceId: params.providerWorkspaceId,
+    providerUserId: params.providerUserId,
+    providerDirectoryUserId: params.providerDirectoryUserId ?? null,
+  })
+  if (!key) return { status: 'refused', reason: 'account_not_verified' }
+  const identity = await params.db.query(
+    `SELECT user_id AS "userId"
+       FROM external_channel_identities
+      WHERE medium = $1
+        AND provider_scope_id = $2
+        AND provider_account_id = $3
+        AND disabled_at IS NULL
+      ${params.lockIdentity ? 'FOR SHARE' : ''}`,
+    [params.adapter.medium, key.providerScopeId, key.providerAccountId]
+  )
+  const userId = (identity.rows[0] as { userId?: string } | undefined)?.userId
+  if (!userId) return { status: 'refused', reason: 'account_not_verified' }
+
+  // No gateway means the CommunicationChannel cannot be checked: refuse.
+  if (!params.gateway) return { status: 'refused', reason: 'account_not_verified' }
+  const slash = bindingRef.indexOf('/')
+  const channelNamespace = slash > 0 ? bindingRef.slice(0, slash) : ''
+  const channelName = slash > 0 ? bindingRef.slice(slash + 1) : ''
+  if (!channelNamespace || !channelName)
+    return { status: 'refused', reason: 'account_not_verified' }
+  // A CommunicationChannel that does not exist cannot vouch for the clicker: the
+  // decision is refused. Any other read error propagates.
+  const channel = await readCommunicationChannelOrNull<{ spec?: { hostRef?: unknown } }>({
+    gateway: params.gateway,
+    channelName,
+    channelNamespace,
+  })
+  if (!channel) return { status: 'refused', reason: 'account_not_verified' }
+  const hostRef = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
+  if (!hostRef) return { status: 'refused', reason: 'account_not_verified' }
+  if (params.allowedHostRefs && !params.allowedHostRefs.includes(hostRef)) {
+    return { status: 'refused', reason: 'account_not_verified' }
+  }
+  const canAccess = await params.adapter.canAccessChannel({
+    gateway: params.gateway,
+    userId,
+    hostRef,
+    channelName,
+    channelNamespace,
+  })
+  if (!canAccess) return { status: 'refused', reason: 'account_not_verified' }
+  return { status: 'accepted', userId }
 }

@@ -24,10 +24,21 @@ import type { TaskError } from '../queue/types'
 export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  /** Microsoft Entra object id of the sender (`from.aadObjectId`), a GUID. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
   providerEventId?: string
+  /**
+   * Teams Bot Connector address of the delivery. The Host forwards it to
+   * control-api on resolve and code-confirm calls, copies it into a workflow
+   * trigger's `providerBinding.serviceUrl` (stored by control-api with the
+   * approval request) and into a cron job's in-memory `origin.serviceUrl`.
+   * `allowlistProviderIdentity` drops it from the identity kept on approvals,
+   * tasks and pending results.
+   */
+  serviceUrl?: string | null
   providerTarget?: {
     hostRef: string
     communicationChannelNamespace: string
@@ -114,6 +125,15 @@ export interface IncomingMessage {
   admittedLinkedUserId?: string
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
+  /**
+   * Set by `MessageQueue.createTaskFromCron` only: the origin's provider
+   * target on a cron turn, carried without a `providerIdentity` so the
+   * identity gates stay off. Read by `resolveCronTaskSessionKey` (the cron
+   * task's key) and by `cron_manage` create (the new job's origin). A channel
+   * message's key reads `providerIdentity.providerTarget` and ignores this
+   * field. The message route deletes a client-sent value.
+   */
+  providerTarget?: ProviderIdentity['providerTarget']
   traceContext?: TraceContextV1 | null
   /**
    * R2 — optional per-session model that rides WITH the message. Because a
@@ -429,6 +449,8 @@ export interface WorkflowApprovalNotificationClaim {
   medium: WorkflowApprovalNotificationMedium
   providerChannelIds: string[]
   providerWorkspaceId?: string | null
+  /** `<namespace>/<name>` of the polling CommunicationChannel; Slack and Teams claims. */
+  communicationChannelRef?: string | null
   hostRef: string
   limit: number
 }
@@ -473,9 +495,13 @@ export interface WorkflowApprovalMediumEnrollment {
   nonce: string
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
+  providerChannelTitle: string | null
+  providerTeamId: string | null
+  providerTeamsChannelId: string | null
   serviceUrl?: string | null
   communicationChannelRef?: string | null
 }
@@ -503,9 +529,20 @@ export type ProviderWorkflowResultRequestHandler = (
   input: ProviderWorkflowResultRequest,
   caller?: RuntimeCallerContext
 ) => Promise<MessageResponse>
+export interface ProviderMessageAuthorizationResult {
+  authorized: boolean
+  reason?: 'unresolved' | 'error'
+  /**
+   * Why an `unresolved` sender was refused, so channel-reader can word its notice:
+   * the account is not linked (`no_match`), or control-api denied access to this channel
+   * (`missing_channel_grant`): the person has no grant for it, or the Host or channel does
+   * not serve it. Absent for every other answer.
+   */
+  noticeReason?: 'no_match' | 'missing_channel_grant'
+}
 export type ProviderMessageAuthorizationHandler = (
   input: ProviderMessageAuthorization
-) => Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }>
+) => Promise<ProviderMessageAuthorizationResult>
 export interface ChannelAttachmentIngestResponse {
   status: number
   body: ChannelAttachmentReceiptV1

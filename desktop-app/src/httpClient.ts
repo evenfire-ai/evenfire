@@ -122,6 +122,10 @@ export async function requestJson<T>(
     /** Per-call deadline override (ms); defaults to config.requestTimeoutMs. */
     timeoutMs?: number
     retryTransientOnce?: boolean
+    /** Editor operations must retain original-route response evidence. */
+    redirect?: 'error'
+    /** Optional Main-only provenance for the existing request; does not change its redirect policy. */
+    observeResponse?: (originalRoute: boolean, status: number) => void
   }
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -138,7 +142,13 @@ export async function requestJson<T>(
       headers,
       body: options?.body === undefined ? undefined : JSON.stringify(options.body),
       signal: withTimeout(options?.signal, options?.timeoutMs),
+      ...(options?.redirect ? { redirect: options.redirect } : {}),
     })
+
+    options?.observeResponse?.(
+      !response.redirected && response.url === new URL(url).href,
+      response.status
+    )
 
     const raw = await response.text()
     if (!response.ok) {

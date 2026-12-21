@@ -113,17 +113,17 @@ export function rootTeamsConversationId(value: string): string {
   return value.replace(/[;?&]messageid=[^;?&]+.*/i, '')
 }
 
+/**
+ * Exact Teams service host rule: https, hostname exactly
+ * `smba.trafficmanager.net`, no credentials and no port; any path.
+ */
 export function isAllowedTeamsServiceUrl(value: string): boolean {
   try {
     const url = new URL(value.trim())
     if (url.protocol !== 'https:') return false
-    const hostname = url.hostname.toLowerCase()
-    return (
-      hostname === 'botframework.com' ||
-      hostname.endsWith('.botframework.com') ||
-      hostname === 'trafficmanager.net' ||
-      hostname.endsWith('.trafficmanager.net')
-    )
+    if (url.hostname.toLowerCase() !== 'smba.trafficmanager.net') return false
+    if (url.username || url.password || url.port) return false
+    return true
   } catch {
     return false
   }
@@ -213,7 +213,8 @@ function adaptiveCard(
   options?: SendMessageOptions
 ): Record<string, unknown> | null {
   const actions = options?.teamsActions ?? []
-  if (actions.length === 0) return null
+  const plainText = options?.teamsPlainText === true
+  if (actions.length === 0 && !plainText) return null
   return {
     contentType: 'application/vnd.microsoft.card.adaptive',
     content: {
@@ -226,21 +227,25 @@ function adaptiveCard(
           inlines: [{ type: 'TextRun', text: content }],
         },
       ],
-      actions: actions.map(action => ({
-        type: 'Action.Submit',
-        title: action.title,
-        data: {
-          action: action.value,
-          msteams: {
-            type: 'messageBack',
-            displayText: action.title,
-            text: action.value,
-            value: { action: action.value },
-          },
-        },
-        ...(action.style === 'destructive' ? { style: 'destructive' } : {}),
-        ...(action.style === 'positive' ? { style: 'positive' } : {}),
-      })),
+      ...(actions.length > 0
+        ? {
+            actions: actions.map(action => ({
+              type: 'Action.Submit',
+              title: action.title,
+              data: {
+                action: action.value,
+                msteams: {
+                  type: 'messageBack',
+                  displayText: action.title,
+                  text: action.value,
+                  value: { action: action.value },
+                },
+              },
+              ...(action.style === 'destructive' ? { style: 'destructive' } : {}),
+              ...(action.style === 'positive' ? { style: 'positive' } : {}),
+            })),
+          }
+        : {}),
     },
   }
 }
@@ -283,6 +288,15 @@ export class TeamsAdapter implements ChannelAdapter {
     this.tenantId = null
     this.token = null
     this.serviceUrlByConversationId.clear()
+  }
+
+  /**
+   * True when `connect` set the app id, password and tenant id that every
+   * token request needs; `disconnect` clears them. A wrong but non-empty
+   * secret is not seen here: the token is requested on the first send.
+   */
+  canDeliver(): boolean {
+    return Boolean(this.appId && this.appPassword && this.tenantId)
   }
 
   rememberConversation(conversationId: string, serviceUrl: string): void {
@@ -416,22 +430,26 @@ export class TeamsAdapter implements ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<string | undefined> {
     const card = adaptiveCard(content, options)
-    const activity: Record<string, unknown> = card
-      ? {
-          type: 'message',
-          summary: content,
-          attachments: [card],
-        }
-      : {
-          type: 'message',
-          text: content || ' ',
-        }
-    if (replyToMessageId) {
-      activity.replyToId = replyToMessageId
+    const documents = (attachments ?? []).slice(0, config.attachmentMaxCount)
+    const postedIds: Array<string | undefined> = []
+    // Without a text or a card the attachments are the message: no blank one goes before them.
+    if (content || card || documents.length === 0) {
+      const activity: Record<string, unknown> = card
+        ? {
+            type: 'message',
+            summary: content,
+            attachments: [card],
+          }
+        : {
+            type: 'message',
+            text: content || ' ',
+          }
+      if (replyToMessageId) {
+        activity.replyToId = replyToMessageId
+      }
+      postedIds.push(await this.postActivity(channelId, activity, replyToMessageId))
     }
 
-    const messageId = await this.postActivity(channelId, activity, replyToMessageId)
-    const documents = (attachments ?? []).slice(0, config.attachmentMaxCount)
     let unsupported = 0
     for (const attachment of documents) {
       const text = decodedAttachmentText(attachment)
@@ -439,28 +457,32 @@ export class TeamsAdapter implements ChannelAdapter {
         unsupported += 1
         continue
       }
-      await this.postActivity(
-        channelId,
-        {
-          type: 'message',
-          text: codeFenceForAttachment(attachment, text),
-          ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
-        },
-        replyToMessageId
+      postedIds.push(
+        await this.postActivity(
+          channelId,
+          {
+            type: 'message',
+            text: codeFenceForAttachment(attachment, text),
+            ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
+          },
+          replyToMessageId
+        )
       )
     }
     if (unsupported > 0) {
-      await this.postActivity(
-        channelId,
-        {
-          type: 'message',
-          text: `${unsupported} generated file(s) could not be delivered to Teams.`,
-          ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
-        },
-        replyToMessageId
+      postedIds.push(
+        await this.postActivity(
+          channelId,
+          {
+            type: 'message',
+            text: `${unsupported} generated file(s) could not be delivered to Teams.`,
+            ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
+          },
+          replyToMessageId
+        )
       )
     }
-    return messageId
+    return postedIds[0]
   }
 
   async sendFileConsent(

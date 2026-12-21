@@ -78,7 +78,8 @@ binary and login works without them. An `Azure CLI: not installed` line in
    80 characters is accepted, matching what the CRD and the API allow. Avoid
    quotes and shell metacharacters, since the name is interpolated into the
    command you are about to copy.
-5. Decide whether the bot answers only when mentioned.
+5. There is no reply-behavior choice: in a channel the bot answers only a
+   message that mentions it, and in a personal chat it answers every message.
 
 The panel now shows the `teams app create` command with your endpoint filled in.
 Copy it and run it. The same command is available later on the channel's edit
@@ -251,7 +252,6 @@ spec:
     appName: 'teams-support'
     appId: '00000000-0000-0000-0000-000000000000' # CLIENT_ID
     tenantId: '00000000-0000-0000-0000-000000000000' # TENANT_ID
-    replyOnlyWhenMentioned: true
   teams:
     - channelId: '19:…@thread.tacv2' # Bot Framework conversation id
       tenantId: '00000000-0000-0000-0000-000000000000'
@@ -263,11 +263,17 @@ spec:
 
 ## Confirm your Teams identity
 
-**Do this before trying to chat.** Until a conversation is confirmed, the agent
-will not act on it.
+**Teams recognizes most organization accounts automatically.** When you message
+the bot, it looks you up in the conversation. If you are a member of the
+channel's tenant (not a guest account) and the email of your Teams account
+matches the email of your Evenfire profile, the bot recognizes you on your
+first message and no code is needed.
+
+**Otherwise, link the account with a code before trying to chat.** Until the
+account is linked, the agent will not act on your messages.
 
 1. Open **Profile UI > Settings > Social channels > Teams** and choose
-   **Connect Microsoft Teams**. This is a tab under **Settings**, not the
+   **Connect Teams**. This is a tab under **Settings**, not the
    **Approval Channels** page in the sidebar, which is a different screen.
 2. Start a connection and pick the Teams channel.
 3. Copy the code it shows.
@@ -275,20 +281,40 @@ will not act on it.
    first.
 5. Send the verification command:
    - Direct message: `verify 123456`
-   - Channel with mention-only on: `@YourBot verify 123456`
+   - Channel: `@YourBot verify 123456`
 
 The bot replies `Teams identity confirmed.` and the account shows as connected.
 The code expires, so if it lapses, start the connection again rather than
 resending the old one.
 
-If you message the bot before connecting, it replies once explaining that it
-cannot accept messages from that account and pointing you here. That reply is
+If the bot cannot recognize or find a link for your account, it replies once
+explaining that it cannot accept messages from that account and pointing you to
+**Connect Teams**. That reply is
 threaded under your message, and you get it at most once per conversation per
 day.
 
+### Links without a conversation
+
+Confirming links your Teams account to your Evenfire user. The link is keyed by
+the Teams tenant and your Microsoft Entra object id, so it is the same link for
+every conversation of that tenant. Deleting a communication channel does not
+end a link. The link's conversations on that channel are removed, and your next
+message through another Teams communication channel of the same tenant that you
+can access resolves to the same Evenfire user. A link with no conversation is
+listed apart, with the tenant id in its **Tenant** column. The person sees it
+in the Profile UI, page **Social channels**, tab **Teams**, under **Linked
+identities without a conversation**, and removes it with **Remove**. An
+administrator sees it in the Control UI, under **Users & Teams**, on the user's
+page, tab **Approval DMs**, under **Identities without a conversation**, and
+removes it with **Remove**. If the link gained a conversation after the list was
+loaded, **Remove** is refused and the list reloads; the link is then removed
+with that conversation: **Delete connection** in the Profile UI or **Revoke** in
+the Control UI, either of which ends the link for every conversation of that
+tenant. Retiring the user ends it as well.
+
 ## Talk to the agent
 
-Message the bot, mentioning it if mention-only is on. In a channel the reply
+Message the bot. In a channel, mention it in each message. In a channel the reply
 arrives in a thread. Tool progress appears as the agent works, and a failed tool
 renders as a short sentence rather than a raw error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`

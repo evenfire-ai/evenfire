@@ -206,6 +206,64 @@ describe('HostReferencedRunBindingResolver', () => {
     expect(getResource).toHaveBeenCalledWith('hosts', 'chatllm-stateless', 'mcp-host')
   })
 
+  it('binds helper sub-agent llm and tool ids as it binds the parent ones', async () => {
+    const getResource = vi.fn().mockResolvedValue({
+      apiVersion: 'clerum.io/v1alpha1',
+      kind: 'Host',
+      metadata: { name: 'chatllm-stateless', namespace: 'mcp-host' },
+    })
+    const query = vi.fn().mockResolvedValue({ rows: [] })
+    const occurrence = (
+      eventType: 'run_start' | 'llm_call' | 'tool_call',
+      sourceEventId: string,
+      payload?: Record<string, unknown>
+    ): WorkflowAgentRunEventInputV1 => ({
+      ...event('run_start'),
+      eventType,
+      sourceEventId,
+      hostRef: 'chatllm-stateless',
+      origin: 'channel_event',
+      sessionId: 's-1',
+      ...(payload ? { payload } : {}),
+    })
+    const llmPayload = { status: 'succeeded', attempt: 1, model: 'claude-test' }
+    const toolPayload = {
+      status: 'succeeded',
+      tool_name: 'system_info',
+      tool_kind: 'internal_tool',
+    }
+    // Helper ids as mcp-host's subAgents/helperEvents.ts builds them
+    // (helperEvents.test.ts pins the same occurrence segments).
+    const bindings = await new HostReferencedRunBindingResolver(
+      { getResource },
+      { query },
+      'test'
+    ).resolveMany(runtimePrincipal, [
+      occurrence('run_start', 'task:task-1:start'),
+      occurrence('llm_call', 'task:task-1:llm:1797328800000-0', llmPayload),
+      occurrence('tool_call', 'task:task-1:tool:call_abc123', toolPayload),
+      occurrence('llm_call', 'task:task-1:llm:h1-0-1797328800000-1', llmPayload),
+      occurrence('tool_call', 'task:task-1:tool:h1-0-call_abc123', toolPayload),
+      // The earlier helper shape put the marker in its own segment.
+      occurrence('llm_call', 'task:task-1:helper:1-0:llm:1797328800000-1', llmPayload),
+      occurrence('tool_call', 'task:task-1:helper:1-0:tool:call_abc123', toolPayload),
+    ])
+    const [, parentLlm, parentTool, helperLlm, helperTool, oldLlm, oldTool] = bindings
+    expect(parentLlm).toMatchObject({ runId: RUN_ID, hostRef: 'chatllm-stateless' })
+    expect(parentTool).toMatchObject({ runId: RUN_ID, hostRef: 'chatllm-stateless' })
+    const withoutSpan = (binding: (typeof bindings)[number]) => {
+      if (!binding) return binding
+      const { spanId: _spanId, ...rest } = binding
+      return rest
+    }
+    expect(withoutSpan(helperLlm)).toEqual(withoutSpan(parentLlm))
+    expect(withoutSpan(helperTool)).toEqual(withoutSpan(parentTool))
+    expect(helperLlm?.spanId).not.toBe(parentLlm?.spanId)
+    expect(helperTool?.spanId).not.toBe(parentTool?.spanId)
+    expect(oldLlm).toBeNull()
+    expect(oldTool).toBeNull()
+  })
+
   it('rejects a foreign Host reference before reading Kubernetes', async () => {
     const getResource = vi.fn()
     const query = vi.fn()

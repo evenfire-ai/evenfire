@@ -237,6 +237,44 @@ describe('TelegramAdapter verification command', () => {
     warnSpy.mockRestore()
   })
 
+  const LIMIT_REPLY =
+    'Too many verification attempts. Wait a minute, then send /verify with your code again.'
+  const OUTAGE_REPLY =
+    'Telegram verification is temporarily unavailable. Try again in a few minutes.'
+  const BASE_REPLY = 'Verification failed. Check that the code is active and try again.'
+
+  it.each([
+    ['telegram_code_confirm_rate_limited', LIMIT_REPLY],
+    ['Too Many Requests', LIMIT_REPLY],
+    ['rate_limit_unavailable', OUTAGE_REPLY],
+    ['invalid_code', BASE_REPLY],
+    ['invalid_provider_identity', BASE_REPLY],
+    ['invalid_receiver_identity', BASE_REPLY],
+    ['challenge_not_found', BASE_REPLY],
+    ['telegram_target_not_found', BASE_REPLY],
+    ['challenge_expired', BASE_REPLY],
+    ['challenge_consumed', BASE_REPLY],
+    ['telegram_target_not_ready', BASE_REPLY],
+    ['telegram_identity_already_verified', BASE_REPLY],
+    ['MCP host runtime auth is not configured', BASE_REPLY],
+    ['telegram verification rejected (500)', BASE_REPLY],
+    ['unknown_error', BASE_REPLY],
+    ['invalid_response', BASE_REPLY],
+    ['telegram_verification_failed_502', BASE_REPLY],
+  ])('replies by failure code: %s', async (error, expectedReply) => {
+    const verificationClient = {
+      confirmTelegramChallenge: vi.fn(async () => ({ ok: false as const, error })),
+    }
+    const adapter = new TelegramAdapter(verificationClient)
+    await adapter.connect({ telegramBotToken: '123456:test', providerTarget: PROVIDER_TARGET })
+
+    getHandler()(makeCtx('/verify 123456'))
+    await tick()
+
+    expect(verificationClient.confirmTelegramChallenge).toHaveBeenCalledTimes(1)
+    expect(grammy.instances[0]!.api.sendMessage).toHaveBeenCalledWith('777', expectedReply)
+  })
+
   it('redacts verification codes from Telegram receive logs', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const adapter = new TelegramAdapter({
@@ -247,10 +285,16 @@ describe('TelegramAdapter verification command', () => {
     getHandler()(makeCtx('/verify 654321'))
     await tick()
 
-    expect(logSpy.mock.calls.map(call => String(call[0])).join('\n')).not.toContain('654321')
-    expect(logSpy.mock.calls.map(call => String(call[0])).join('\n')).toContain(
-      '/verify [redacted]'
-    )
+    const lines = logSpy.mock.calls.map(call => String(call[0]))
+    expect(lines.join('\n')).not.toContain('654321')
+    // Witness: the receive log line was written for this message, with its length only.
+    expect(
+      lines
+        .filter(line => line.startsWith('{'))
+        .map(line => JSON.parse(line) as { msg?: string; textLength?: number })
+        .filter(entry => entry.msg === 'telegram_message_received')
+        .map(entry => entry.textLength)
+    ).toEqual(['/verify 654321'.length])
     logSpy.mockRestore()
   })
 })

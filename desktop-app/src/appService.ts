@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { parseSessionCatalogPage } from '@clerum/session-catalog-contract'
 import { AuthClient } from './authClient.js'
 import {
   type BrowserSignInAttempt,
@@ -19,6 +20,7 @@ import {
   parseDesktopLoginLink,
   readUsableOidc,
 } from './browserSignInModel.js'
+import { sameChatDeletionIdentity } from './chatStore.js'
 import { bindChatStoreForUser, unbindChatStore } from './chatStoreBinding.js'
 import {
   clearDesktopRuntimeConfigSelection,
@@ -44,6 +46,36 @@ import {
 import { fetchBoundedBytes, streamBoundedBytes } from './gfs/boundedDownload.js'
 import { type DelegationAffordances, delegationAffordances } from './gfs/delegation.js'
 import {
+  type EditorCandidateInput,
+  type EditorInvocation,
+  type EditorReadInput,
+  type EditorRequestReceipt,
+  type EditorWorkspaceFence,
+  editorDeadlineAtReceipt,
+  editorRouteUrl,
+  editorServiceBinding,
+  isEditorIfMatch,
+  sameEditorService,
+} from './gfs/editorAuthority.js'
+import {
+  type EditorReadFailure,
+  type EditorSaveOutcome,
+  classifyEditorReadFailure,
+  classifyEditorSave,
+} from './gfs/editorOutcome.js'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from './gfs/editorPolicy.js'
+import {
+  type EditorTextCodec,
+  EditorTextError,
+  decodeEditorText,
+  encodeEditorText,
+} from './gfs/editorTextCodec.js'
+import {
+  EditorContentError,
+  fetchEditorContent,
+  resolveEditorResource,
+} from './gfs/editorTransport.js'
+import {
   DesktopGfsUploadJob,
   DesktopUploadCapabilityError,
   type DesktopUploadInput,
@@ -54,7 +86,9 @@ import {
 import {
   GfsClient,
   type GfsResourceView,
+  GfsUriError,
   type ResolvedGfsResource,
+  parseGfsUri,
   parseSubjectKey,
 } from './gfs/uriHandler.js'
 import {
@@ -73,6 +107,7 @@ import {
 } from './profileOriginDiscovery.js'
 import { RpcProxyClient } from './rpcProxyClient.js'
 import { RpcTokenManager } from './rpcTokenManager.js'
+import { mapHideBatchResponse, prepareHideBatch } from './sessionCatalogHideBatch.js'
 import {
   ContextSharedFilesystemSummary,
   SharedFileListResult,
@@ -87,6 +122,11 @@ import {
   ApprovalModeResult,
   BrowserSignInSnapshot,
   BrowserSignInStartResult,
+  CatalogHideItem,
+  CatalogHideRejectionCode,
+  CatalogHideResult,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
   ContextBreakdownResult,
   DependencyHealth,
@@ -107,7 +147,6 @@ import {
   LoginResult,
   PasswordLoginResult,
   PendingWorkflowApproval,
-  PrewarmHostResult,
   ProfileSettingsOpenOptions,
   RpcAllowedServersResult,
   RpcConnectorsResult,
@@ -127,6 +166,8 @@ import {
   TokenMetadata,
   UpdateNotificationPreferencesInput,
   UserNotificationPreferences,
+  WakeHostResult,
+  WakeUnavailableReason,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
   WorkflowRecipeListResult,
@@ -233,7 +274,8 @@ async function openExternalDataUrl(
  *   - `model`: writing the per-session selection (POST /model) is gated by the
  *     dedicated write scope (the swap's blast radius is the caller's own
  *     session); wake is added so selecting a model on a suspended Host brings it
- *     up. Reading the model list (GET /models) rides the `session` family.
+ *     up. Reading the model list (GET /models) of a chat rides the `session`
+ *     family; without a chat it rides the observability `models` entry instead.
  *   - `approval`: the tool-call surface only (approveToolCall/denyToolCall).
  *     `decideWorkflowApproval` (`host:workflow-approval:decide`) is a separate
  *     surface and is intentionally NOT in this matrix.
@@ -255,9 +297,13 @@ const HOST_FINITE_OPERATION_SCOPES: Record<
  * stay suspended under polling/streaming, or observability would defeat
  * scale-to-zero. The negative scope tests assert no entry here carries wake.
  */
-const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity', RpcScope[]> = {
+const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity' | 'models', RpcScope[]> = {
   status: ['host:status:read'],
   activity: ['host:activity:read'],
+  // The model list read with no chat: the composer of an agent without a chat
+  // loads it on mount and on every window focus, neither of which is a user
+  // gesture that may wake the host. A suspended host answers it with an error.
+  models: ['host:session:read'],
 }
 
 // Named views onto the matrices so existing call sites stay byte-identical.
@@ -269,7 +315,7 @@ const HOST_MODEL_SCOPES: RpcScope[] = HOST_FINITE_OPERATION_SCOPES.model
 // Spec 15 Fase B — explicit user rename. A dedicated WRITE scope, distinct from
 // `host:session:read` (so a read/navigation token can never rename), and
 // DELIBERATELY NOT wake-eligible: it carries no HOST_WAKE_SCOPE. Rename is
-// optimistic local-first and reconciles on the next listSessions poll, and
+// optimistic local-first and reconciles on the next session catalog read, and
 // rpc-proxy's PATCH route is non-wake too — granting wake here would turn a
 // rename into a cheap "wake my pod" primitive. Kept OUT of
 // HOST_FINITE_OPERATION_SCOPES (whose every entry carries wake, asserted by
@@ -297,26 +343,93 @@ const SANDBOX_UI_VIEW_SCOPES: RpcScope[] = ['sandbox:ui:view']
 // path doesn't read hostRefs; the cookie + path pair is the per-recipe gate.
 const SANDBOX_UI_HOST_REF_SENTINEL = 'sandbox-ui'
 
-// Pre-warm cooldown: client-side hygiene so catalog refreshes or rapid app
-// reloads don't spam the wake route (control-api rate-limits anyway). Attempts —
-// including failed ones — are recorded up front so a failing wake is never
-// silently retried by the next catalog refresh inside the window.
-const PREWARM_COOLDOWN_MS = 60_000
-// Bounded map: evict the oldest attempt entry past this many distinct hosts.
-const PREWARM_COOLDOWN_MAX_HOSTS = 256
-// Bounded wake re-emission: HCC's raw watch is known to lose events, and a
-// single projected wake annotation then goes unseen until the ~300s resync.
-// The reactive message path compensates by re-triggering every 15s while
-// holding (rpc-proxy wakeAndHold); prewarm mirrors that backstop with a
-// BOUNDED loop tied to one catalog-driven invocation: while the wake route
-// answers 202 wake-requested (HCC has not acted — the CR is still suspended),
-// re-POST up to this many more times at this interval. The interval exceeds
-// control-api's 2s coalesce window, so each re-POST bumps the Postgres
-// generation and re-projects a fresh watch event. 200 active is the
-// acknowledgment that HCC acted — stop immediately, as on any other status
-// or error. Never a persistent loop, never coupled to the status stream.
-const PREWARM_REEMIT_MAX_ATTEMPTS = 2
-const PREWARM_REEMIT_INTERVAL_MS = 10_000
+// Wake cache: one wake HTTP per host per window, for answers and failures alike.
+// A failure is cached too, so a host that keeps failing is not re-asked by every
+// chat the user opens inside the window. `fresh` callers skip it.
+const WAKE_CACHE_TTL_MS = 60_000
+// Bounded map: evict the oldest entry past this many distinct hosts.
+const WAKE_CACHE_MAX_HOSTS = 256
+// Bounds the whole wake (token issuance, the POST and its token refresh). The
+// wake route answers without holding, so 10s only cuts a half-open connection
+// or a stuck token queue, which would otherwise wait out undici's 300s.
+export const WAKE_REQUEST_TIMEOUT_MS = 10_000
+// A `fresh` wake younger than this returns the answer already in hand when it
+// is a host answer (200/202/409/rate-limited), so a renderer clicking Retry in a
+// loop cannot turn into one wake POST per click. Failures are always re-asked.
+// Well under the store's 45s re-emission, which therefore always asks again.
+export const WAKE_FRESH_MIN_INTERVAL_MS = 5_000
+
+type WakeAnswer =
+  | {
+      status: 'active' | 'wake-requested' | 'not-stateless'
+      retryAfterMs?: undefined
+      reason?: undefined
+    }
+  | { status: 'rate-limited'; retryAfterMs: number; reason?: undefined }
+  | { status: 'unavailable'; reason: WakeUnavailableReason; retryAfterMs?: undefined }
+
+/** A wake answer without its age, or the 401/403 to re-throw to every caller. */
+type WakeOutcome = { kind: 'result'; result: WakeAnswer } | { kind: 'access-error'; error: unknown }
+
+type WakeCacheEntry = {
+  authEpoch: number
+  /** `wakeClock()` at the emission of the request that produced the outcome. */
+  issuedAt: number
+  expiresAt: number
+  outcome: WakeOutcome
+}
+
+type WakeInFlight = { authEpoch: number; issuedAt: number; promise: Promise<WakeOutcome> }
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Runs `operation` against a deadline that covers all of it. On expiry the
+ * operation's signal is aborted and `onTimeout` decides the outcome (return a
+ * value or throw); a late settlement of the operation is ignored.
+ */
+function raceWithDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T
+): Promise<T> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      try {
+        resolve(onTimeout())
+      } catch (error) {
+        reject(error)
+      }
+    }, timeoutMs)
+  })
+  const run = operation(controller.signal)
+  // The loser of the race must not surface as an unhandled rejection.
+  run.catch(() => undefined)
+  return Promise.race([run, deadline]).finally(() => clearTimeout(timer))
+}
+
+/** 200/202/409 or the wake handler's own 429: not a failure to reach the host. */
+function isWakeAnswerFromHost(outcome: WakeOutcome): boolean {
+  return outcome.kind === 'result' && outcome.result.status !== 'unavailable'
+}
+
+function classifyWakeFailure(hostRef: string, error: unknown): WakeOutcome {
+  if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+    return { kind: 'access-error', error }
+  }
+  console.warn(`[AppService] wakeHost failed host=${hostRef}: ${errorText(error)}`)
+  if (error instanceof ApiError) {
+    const reason: WakeUnavailableReason =
+      error.status === 429 ? 'rate-limited-admission' : 'http-error'
+    return { kind: 'result', result: { status: 'unavailable', reason } }
+  }
+  return { kind: 'result', result: { status: 'unavailable', reason: 'network-error' } }
+}
 
 function retryAfterDelayMs(error: unknown): number {
   if (!(error instanceof ApiError) || error.status !== 429 || !error.retryAfter) return 0
@@ -398,7 +511,7 @@ const RECONNECT_MAX_DELAY_MS = 2000
 const RECONNECT_ATTEMPT_TIMEOUT_MS = 8000
 // F3: after `waiting`, mcp-host blocks in `progressReporterRegistry.waitFor(taskId,
 // 180_000)` (main.ts) before it can send `open` — and sends NO keepalive until
-// after `open` (routes.ts:1043). So the legitimate pre-`open` wait can be up to
+// after `open` (same route handler). So the legitimate pre-`open` wait can be up to
 // 180s; the 8s establishment bound must NOT police it (that synthesized a false
 // stream-loss terminal while the task was alive → false reconcile → P1/P2). This
 // longer bound matches the server's reporter-wait budget plus margin: the server
@@ -934,6 +1047,17 @@ export type GfsNavigationResolution =
   | { status: 'superseded' }
   | { status: 'unavailable' }
 
+// Only thrown before the editor transport is invoked.
+class EditorPreDispatchExpiry extends Error {}
+class EditorReadStageError extends Error {
+  constructor(
+    readonly stage: 'resolve' | 'content',
+    readonly original: unknown
+  ) {
+    super('editor_read_failure')
+  }
+}
+
 export class AppService {
   private readonly authClient = new AuthClient()
   private readonly memberRegistrationServiceClient = new MemberRegistrationServiceClient()
@@ -984,6 +1108,7 @@ export class AppService {
   // and resolves across every active membership, so the hop token reads
   // exactly what the home token would, and blocking would drop real clicks.
   private gfsTransientTeamHopDepth = 0
+  private gfsOwnedTeamTransitionDepth = 0
   // While a `runWithTeamContext` hop that will restore the original team is in
   // flight, `me.teamId` holds the borrowed team. The chat store (and the delete
   // fence derived from it) stays on the original team: rebinding it for the hop
@@ -1017,11 +1142,13 @@ export class AppService {
   private sandboxUiLifecycleQueue: Promise<void> = Promise.resolve()
   private workflowApprovalTeamById = new Map<string, string>()
   private workflowTeamByKey = new Map<string, string>()
-  private readonly prewarmAttemptAtByHostRef = new Map<string, number>()
-  private readonly prewarmReemitLoopHostRefs = new Set<string>()
-  private readonly prewarmReemitAbortControllers = new Map<string, AbortController>()
-  private prewarmAuthEpoch = 0
-  private prewarmAuthTransitionCount = 0
+  private readonly wakeCacheByHostRef = new Map<string, WakeCacheEntry>()
+  private readonly wakeInFlightByHostRef = new Map<string, WakeInFlight>()
+  private readonly wakeInvalidatedAtByHostRef = new Map<string, number>()
+  private wakeAuthEpoch = 0
+  private wakeAuthTransitionCount = 0
+  /** Monotonic clock for wake ages; injectable so tests stay deterministic. */
+  private wakeClock: () => number = () => performance.now()
   private hostStatusStreams = new Map<
     string,
     {
@@ -1360,7 +1487,7 @@ export class AppService {
     token: string,
     options: { advanceSessionGeneration?: boolean } = {}
   ) {
-    const releaseTransientHop = this.enterGfsTransientTeamHop()
+    const releaseTransientHop = this.enterOwnedGfsTeamTransition()
     const targetTeamId = String(teamId || '').trim()
     try {
       if (!targetTeamId) throw new Error('teamId is required')
@@ -1422,6 +1549,26 @@ export class AppService {
       // A hop that does not restore the original team commits its token without
       // publishing it; the watch learns it here, once the last hop is released.
       this.gfsWatch.onHopRelease(this.sessionToken)
+    }
+  }
+
+  /** Distinguish an active owner-held transition from a switch merely queued behind the owner. */
+  private markOwnedGfsTeamTransition(): () => void {
+    this.gfsOwnedTeamTransitionDepth += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.gfsOwnedTeamTransitionDepth -= 1
+    }
+  }
+
+  private enterOwnedGfsTeamTransition(): () => void {
+    const releaseHop = this.enterGfsTransientTeamHop()
+    const releaseOwned = this.markOwnedGfsTeamTransition()
+    return () => {
+      releaseOwned()
+      releaseHop()
     }
   }
 
@@ -1542,7 +1689,7 @@ export class AppService {
         let restoreFailed = false
         let restoreFailure: unknown
         let hopSessionToken: string | null = null
-        const releaseTransientHop = this.enterGfsTransientTeamHop()
+        const releaseTransientHop = this.enterOwnedGfsTeamTransition()
         if (shouldRestore) this.chatStoreHomeTeamId = originalTeamId
 
         try {
@@ -1587,6 +1734,8 @@ export class AppService {
               // session. Publish it as a new session before releasing the owner,
               // then rebind session-scoped consumers to the token that remains.
               this.sessionGeneration += 1
+              // The wake cache belongs to the outgoing team's session.
+              this.resetWakeCache()
               this.gfsWatch.onSessionToken(this.sessionToken)
             }
             if (restoreFailed && !operationFailed) throw restoreFailure
@@ -1667,6 +1816,459 @@ export class AppService {
    */
   private sandboxUiSessionEpoch = 0
 
+  private editorSessionFields() {
+    return {
+      sandboxUiSessionEpoch: this.sandboxUiSessionEpoch,
+      editorService: editorServiceBinding(
+        getActiveEnvKey(),
+        config.externalRestApiBaseUrl,
+        config.rpcProxyBaseUrl
+      ),
+    }
+  }
+
+  /** Capture Main authority at trusted IPC receipt without borrowing a transient team token. */
+  captureEditorReceipt(
+    workspace: EditorWorkspaceFence,
+    isDocumentCurrent: () => boolean,
+    allowQueuedPreviewMarker = false
+  ): EditorRequestReceipt | null {
+    if (!isDocumentCurrent() || !this.sessionToken || !this.me) return null
+    if (
+      !workspace ||
+      typeof workspace !== 'object' ||
+      typeof workspace.rendererDocumentId !== 'string' ||
+      !workspace.rendererDocumentId ||
+      typeof workspace.workspaceIncarnation !== 'string' ||
+      !workspace.workspaceIncarnation ||
+      typeof workspace.accountId !== 'string' ||
+      workspace.accountId !== this.me.id ||
+      !Number.isSafeInteger(workspace.sandboxUiSessionEpoch) ||
+      workspace.sandboxUiSessionEpoch !== this.sandboxUiSessionEpoch ||
+      !Number.isSafeInteger(workspace.birthSessionGeneration) ||
+      workspace.birthSessionGeneration < 0 ||
+      !workspace.editorService ||
+      typeof workspace.editorService !== 'object'
+    )
+      return null
+    const currentService = this.editorSessionFields().editorService
+    if (!currentService || !sameEditorService(currentService, workspace.editorService)) return null
+    // Ordinary preview dispatches independently; only its evidence projection may
+    // identify a queued marker before any owner-held team transition has begun.
+    if (
+      this.gfsTransientTeamHopDepth > 0 &&
+      this.chatStoreHomeTeamId === null &&
+      !(allowQueuedPreviewMarker && this.gfsOwnedTeamTransitionDepth === 0)
+    )
+      return null
+    return {
+      workspace: { ...workspace, editorService: { ...workspace.editorService } },
+      profileId: getActiveRuntimeConfigOptionId(),
+      committedTeamId:
+        this.gfsTransientTeamHopDepth > 0 && this.chatStoreHomeTeamId !== null
+          ? this.chatStoreHomeTeamId
+          : (this.me.teamId ?? null),
+      sessionGeneration: this.sessionGeneration,
+      isDocumentCurrent,
+    }
+  }
+
+  /** Stable lifetime/service fence used to attribute an already-dispatched Save. */
+  private editorReceiptLifetimeMatches(receipt: EditorRequestReceipt): boolean {
+    if (!receipt.isDocumentCurrent() || !this.sessionToken || !this.me) return false
+    const currentService = this.editorSessionFields().editorService
+    return Boolean(
+      currentService &&
+      sameEditorService(currentService, receipt.workspace.editorService) &&
+      this.me.id === receipt.workspace.accountId &&
+      this.sandboxUiSessionEpoch === receipt.workspace.sandboxUiSessionEpoch
+    )
+  }
+
+  /** Called only on an auth/environment owner turn, including read classification. */
+  private editorReceiptMatches(receipt: EditorRequestReceipt): boolean {
+    return (
+      this.editorReceiptLifetimeMatches(receipt) &&
+      getActiveRuntimeConfigOptionId() === receipt.profileId &&
+      (this.me?.teamId ?? null) === receipt.committedTeamId &&
+      this.sessionGeneration === receipt.sessionGeneration
+    )
+  }
+
+  private runEditorRead<T>(
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ) {
+    return this.runEditorOperation('read', receipt, deadline, operation)
+  }
+
+  private runEditorSave<T>(
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ) {
+    return this.runEditorOperation('save', receipt, deadline, operation)
+  }
+
+  /** Start once under the owner; never retain the owner while the transport settles. */
+  private async runEditorOperation<T>(
+    kind: 'read' | 'save',
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'unknown' | 'stale' }
+    | { kind: 'settled'; outcome: PromiseSettledResult<T>; authorityTupleCurrent?: boolean }
+  > {
+    let abandoned = false
+    const waitWithinDeadline = async <U>(work: Promise<U>): Promise<{ value: U } | null> => {
+      if (!Number.isFinite(deadline) || performance.now() >= deadline) return null
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          work.then(value => ({ value })),
+          new Promise<null>(resolve => {
+            timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()))
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    const startWait = await waitWithinDeadline(
+      this.withNativeAuthEnvironmentCommit(async () => {
+        if (
+          abandoned ||
+          !this.editorReceiptMatches(receipt) ||
+          !Number.isFinite(deadline) ||
+          performance.now() >= deadline
+        )
+          return null
+        const controller = new AbortController()
+        let work: Promise<T>
+        try {
+          work = Promise.resolve(operation(this.requireSessionToken(), controller.signal))
+        } catch (error) {
+          if (error instanceof EditorPreDispatchExpiry) return null
+          work = Promise.reject(error)
+        }
+        // The wrapper prevents thenable assimilation from holding the owner across the transport.
+        const settled: Promise<PromiseSettledResult<T>> = work.then(
+          value => ({ status: 'fulfilled', value }),
+          reason => ({ status: 'rejected', reason })
+        )
+        return { controller, settled }
+      })
+    )
+    if (!startWait) {
+      abandoned = true
+      return { kind: 'no_launch' }
+    }
+    const started = startWait.value
+    if (!started) return { kind: 'no_launch' }
+    const remaining = Math.max(0, deadline - performance.now())
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expired = new Promise<{ kind: 'expired' | 'unknown' }>(resolve => {
+      timer = setTimeout(() => {
+        started.controller.abort()
+        resolve({ kind: kind === 'save' ? 'unknown' : 'expired' })
+      }, remaining)
+    })
+    const result = await Promise.race([
+      started.settled.then(outcome => ({ kind: 'settled' as const, outcome })),
+      expired,
+    ])
+    if (timer) clearTimeout(timer)
+    if (result.kind !== 'settled') return result
+    const classified = await waitWithinDeadline(
+      this.withNativeAuthEnvironmentCommit(async () => {
+        if (performance.now() >= deadline)
+          return { kind: kind === 'save' ? ('unknown' as const) : ('expired' as const) }
+        const matches =
+          kind === 'save'
+            ? this.editorReceiptLifetimeMatches(receipt)
+            : this.editorReceiptMatches(receipt)
+        if (!matches) return { kind: 'stale' as const }
+        return kind === 'save'
+          ? { ...result, authorityTupleCurrent: this.editorReceiptMatches(receipt) }
+          : result
+      })
+    )
+    return classified?.value ?? { kind: kind === 'save' ? 'unknown' : 'expired' }
+  }
+
+  /** One conditional editor write. Receipt is captured synchronously before any queue wait. */
+  saveEditorFile(
+    input: EditorInvocation & { text: string; codec: EditorTextCodec; ifMatch: unknown },
+    isDocumentCurrent: () => boolean
+  ): Promise<EditorSaveOutcome | { kind: 'no_launch'; reason?: string } | { kind: 'stale' }> {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.entryIncarnation !== 'string' ||
+      !input.entryIncarnation ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.drive !== 'string' ||
+      !input.drive ||
+      input.drive !== input.drive.trim() ||
+      input.drive.includes('/') ||
+      typeof input.resourceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.resourceId) ||
+      !isEditorIfMatch(input.ifMatch)
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      config.gfsUploadTimeoutMs
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    let bytes: Uint8Array
+    try {
+      bytes = encodeEditorText(input.text, input.codec)
+      const query = new URLSearchParams({ drive: input.drive })
+      editorRouteUrl(
+        receipt.workspace.editorService.restRouteBase,
+        `/api/v1/me/gfs/resources/${encodeURIComponent(input.resourceId)}/content?${query}`
+      )
+    } catch (error) {
+      // Validation and route construction happen before transport, so this invocation cannot launch.
+      if (error instanceof EditorTextError)
+        return Promise.resolve({ kind: 'no_launch', reason: error.code })
+      if (error instanceof Error && error.message === 'invalid_editor_route')
+        return Promise.resolve({ kind: 'no_launch', reason: 'invalid_editor_route' })
+      throw error
+    }
+    const condition = input.ifMatch
+    const target = {
+      resourceId: input.resourceId,
+      drive: input.drive,
+      ifMatch: condition,
+      bytes: bytes.byteLength,
+    }
+    let responseRouteVerified = false
+    let responseStatus: number | null = null
+    const client = new GfsClient({
+      baseUrl: receipt.workspace.editorService.restRouteBase,
+      requestJson,
+      fetchBytes: (url, token, opts) => fetchBoundedBytes(url, token, opts),
+    })
+    return this.runEditorSave(receipt, deadline, (token, signal) => {
+      const remaining = Math.floor(deadline - performance.now())
+      if (remaining <= 0) throw new EditorPreDispatchExpiry()
+      return client.replaceEditorFile(
+        {
+          resourceId: target.resourceId,
+          drive: target.drive,
+          encodedData: Buffer.from(bytes).toString('base64'),
+          ifMatch: condition,
+        },
+        token,
+        signal,
+        remaining,
+        (originalRoute, status) => {
+          responseRouteVerified = originalRoute
+          responseStatus = status
+        }
+      )
+    }).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled' && responseStatus !== 200)
+          return { kind: 'unknown' as const }
+        const classified = classifyEditorSave(result.outcome, target, responseRouteVerified)
+        return classified.kind === 'saved'
+          ? { ...classified, authorityTupleCurrent: result.authorityTupleCurrent === true }
+          : classified
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'stale') return { kind: 'stale' as const }
+      return { kind: 'unknown' as const }
+    })
+  }
+
+  /** A candidate resolve precedes entry admission and has its own existing JSON budget. */
+  resolveEditorCandidate(
+    input: EditorCandidateInput,
+    isDocumentCurrent: () => boolean
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'stale' }
+    | { kind: 'failure'; reason: EditorReadFailure }
+    | { kind: 'resolved'; resource: ResolvedGfsResource }
+  > {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.uri !== 'string'
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      config.requestTimeoutMs
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    const base = receipt.workspace.editorService.restRouteBase
+    try {
+      parseGfsUri(input.uri)
+      editorRouteUrl(base, `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(input.uri)}`)
+    } catch (error) {
+      if (
+        error instanceof GfsUriError ||
+        (error instanceof Error && error.message === 'invalid_editor_route')
+      )
+        return Promise.resolve({ kind: 'no_launch' })
+      throw error
+    }
+    return this.runEditorRead(receipt, deadline, (token, signal) =>
+      resolveEditorResource(base, input.uri, token, signal)
+    ).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled')
+          return { kind: 'resolved' as const, resource: result.outcome.value }
+        return {
+          kind: 'failure' as const,
+          reason: classifyEditorReadFailure(result.outcome.reason, 'resolve'),
+        }
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'expired') return { kind: 'expired' as const }
+      return { kind: 'stale' as const }
+    })
+  }
+
+  /** Resolve again, then start at most one version-bound GET under the same receipt. */
+  readEditorFile(
+    input: EditorReadInput,
+    isDocumentCurrent: () => boolean
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'stale' }
+    | { kind: 'failure'; reason: EditorReadFailure }
+    | {
+        kind: 'content'
+        resource: ResolvedGfsResource
+        version: number
+        bytes: Uint8Array
+        text: string
+        codec: EditorTextCodec
+      }
+  > {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.entryIncarnation !== 'string' ||
+      !input.entryIncarnation ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.drive !== 'string' ||
+      !input.drive ||
+      input.drive !== input.drive.trim() ||
+      input.drive.includes('/') ||
+      typeof input.resourceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.resourceId) ||
+      input.uri !== `gfs://${input.drive}/${input.resourceId.replace(/-/g, '').toLowerCase()}`
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      300_000
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    const base = receipt.workspace.editorService.restRouteBase
+    try {
+      editorRouteUrl(base, `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(input.uri)}`)
+      editorRouteUrl(
+        base,
+        `/api/v1/me/gfs/proxy/${encodeURIComponent(input.resourceId)}?${new URLSearchParams({ drive: input.drive })}`
+      )
+    } catch (error) {
+      if (error instanceof Error && error.message === 'invalid_editor_route')
+        return Promise.resolve({ kind: 'no_launch' })
+      throw error
+    }
+    return this.runEditorRead(receipt, deadline, async (token, signal) => {
+      let resource: ResolvedGfsResource
+      try {
+        resource = await resolveEditorResource(
+          base,
+          input.uri,
+          token,
+          withTimeout(signal, config.requestTimeoutMs)
+        )
+      } catch (error) {
+        throw new EditorReadStageError('resolve', error)
+      }
+      if (
+        resource.drive !== input.drive ||
+        resource.resourceId.replace(/-/g, '').toLowerCase() !==
+          input.resourceId.replace(/-/g, '').toLowerCase()
+      ) {
+        throw new EditorReadStageError('resolve', new Error('invalid_editor_resolve'))
+      }
+      if (resource.kind !== 'file' || !isEditorSupportedName(resource.name))
+        throw new EditorReadStageError('content', new Error('unsupported_editor_type'))
+      if (typeof resource.bytes === 'number' && resource.bytes > MAX_EDITOR_BYTES)
+        throw new EditorReadStageError('content', new EditorContentError('content_too_large'))
+      const start = await this.withNativeAuthEnvironmentCommit(async () => {
+        if (!this.editorReceiptMatches(receipt) || signal.aborted || performance.now() >= deadline)
+          return null
+        const route = `/api/v1/me/gfs/proxy/${encodeURIComponent(resource.resourceId)}?${new URLSearchParams({ drive: resource.drive })}`
+        return {
+          request: fetchEditorContent(
+            editorRouteUrl(base, route),
+            this.requireSessionToken(),
+            signal
+          ),
+        }
+      })
+      if (!start) throw new EditorReadStageError('content', new Error('stale_editor_authority'))
+      try {
+        const content = await start.request
+        const decoded = decodeEditorText(content.bytes)
+        return { resource, ...content, ...decoded }
+      } catch (error) {
+        throw new EditorReadStageError('content', error)
+      }
+    }).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled')
+          return { kind: 'content' as const, ...result.outcome.value }
+        const error = result.outcome.reason
+        if (error instanceof EditorReadStageError) {
+          if (
+            error.original instanceof Error &&
+            error.original.message === 'unsupported_editor_type'
+          )
+            return { kind: 'failure' as const, reason: 'unsupported_type' as const }
+          return {
+            kind: 'failure' as const,
+            reason: classifyEditorReadFailure(error.original, error.stage),
+          }
+        }
+        return { kind: 'failure' as const, reason: 'inconclusive' as const }
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'expired') return { kind: 'expired' as const }
+      return { kind: 'stale' as const }
+    })
+  }
+
   private assertSandboxUiSessionEpoch(epoch: number): void {
     if (this.sandboxUiSessionEpoch !== epoch) {
       throw new Error('The session changed while this app request was in flight')
@@ -1700,7 +2302,7 @@ export class AppService {
     this.gfsAuthEpoch += 1
     this.gfsDispatchBlocked = true
     this.gfsScopeIdentity = null
-    this.cancelPrewarmReemissions()
+    this.resetWakeCache()
     this.stopAllStreams()
     this.sessionToken = null
     this.me = null
@@ -1807,23 +2409,22 @@ export class AppService {
     this.gfsScopeIdentity = identityOverride ?? (this.me ? desktopGfsUploadIdentity(this.me) : null)
   }
 
-  private cancelPrewarmReemissions(): void {
-    this.prewarmAuthEpoch += 1
-    this.prewarmAttemptAtByHostRef.clear()
-    this.prewarmReemitLoopHostRefs.clear()
-    for (const controller of this.prewarmReemitAbortControllers.values()) controller.abort()
-    this.prewarmReemitAbortControllers.clear()
+  private resetWakeCache(): void {
+    this.wakeAuthEpoch += 1
+    this.wakeCacheByHostRef.clear()
+    this.wakeInFlightByHostRef.clear()
+    this.wakeInvalidatedAtByHostRef.clear()
   }
 
-  private beginPrewarmAuthTransition(): () => void {
-    this.prewarmAuthTransitionCount += 1
-    this.cancelPrewarmReemissions()
+  private beginWakeAuthTransition(): () => void {
+    this.wakeAuthTransitionCount += 1
+    this.resetWakeCache()
     let released = false
     return () => {
       if (released) return
       released = true
-      this.cancelPrewarmReemissions()
-      this.prewarmAuthTransitionCount -= 1
+      this.resetWakeCache()
+      this.wakeAuthTransitionCount -= 1
     }
   }
 
@@ -1964,6 +2565,7 @@ export class AppService {
         authenticated: Boolean(this.sessionToken && this.me),
         me: this.me,
         sessionGeneration: this.sessionGeneration,
+        ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
       }))
     }
 
@@ -1982,6 +2584,7 @@ export class AppService {
       authenticated: Boolean(this.sessionToken && this.me),
       me: this.me,
       sessionGeneration: this.sessionGeneration,
+      ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
     })
 
     if (reservation.tokenReadFailed) {
@@ -2046,7 +2649,12 @@ export class AppService {
         // setup and other work prepared against the signed-out generation only
         // after the restored session and its GFS scope are coherent.
         this.sessionGeneration += 1
-        return { authenticated: true, me: restoredMe, sessionGeneration: this.sessionGeneration }
+        return {
+          authenticated: true,
+          me: restoredMe,
+          sessionGeneration: this.sessionGeneration,
+          ...this.editorSessionFields(),
+        }
       })
       if (session.authenticated && options.runLaunchMaintenance) {
         // Launch-time sandbox-ui partition GC is best-effort and must not delay
@@ -2123,7 +2731,7 @@ export class AppService {
     expectedSessionGeneration: number
   ): Promise<SessionState> {
     this.assertSessionGeneration(expectedSessionGeneration)
-    const releasePrewarm = this.beginPrewarmAuthTransition()
+    const releaseWake = this.beginWakeAuthTransition()
     try {
       const previousToken = this.sessionToken
       const previousMe = this.me
@@ -2172,9 +2780,14 @@ export class AppService {
           getActiveLegacyEnvKeys()
         ).catch(() => undefined)
       }
-      return { authenticated: true, me: result.me, sessionGeneration: this.sessionGeneration }
+      return {
+        authenticated: true,
+        me: result.me,
+        sessionGeneration: this.sessionGeneration,
+        ...this.editorSessionFields(),
+      }
     } finally {
-      releasePrewarm()
+      releaseWake()
     }
   }
 
@@ -2288,7 +2901,7 @@ export class AppService {
     const oldLegacyEnvKeys = getActiveLegacyEnvKeys()
     const oldSessionToken = this.sessionToken
     const oldMe = this.me
-    const releasePrewarm = this.beginPrewarmAuthTransition()
+    const releaseWake = this.beginWakeAuthTransition()
     try {
       const hadAuthenticatedScope = Boolean(this.sessionToken && this.me)
       this.gfsWatch.onEnvSwitchStart()
@@ -2344,7 +2957,7 @@ export class AppService {
       // that did not clear the session would drop a session that is still valid.
       // First, so that nothing thrown below leaves the watch switching for good.
       this.gfsWatch.onEnvSwitchEnd(!environmentUnchanged)
-      releasePrewarm()
+      releaseWake()
     }
   }
 
@@ -3269,7 +3882,7 @@ export class AppService {
       const logoutGeneration = this.sessionGeneration
       const logoutToken = this.sessionToken
       const logoutMe = this.me
-      const releasePrewarm = this.beginPrewarmAuthTransition()
+      const releaseWake = this.beginWakeAuthTransition()
       try {
         const envKey = getActiveEnvKey()
         const legacyEnvKeys = getActiveLegacyEnvKeys()
@@ -3289,7 +3902,7 @@ export class AppService {
         tryGetPluginSdkRuntime()?.notifySessionChanged(false)
         return this.sessionGeneration
       } finally {
-        releasePrewarm()
+        releaseWake()
       }
     })
   }
@@ -3297,6 +3910,63 @@ export class AppService {
   /** Resolve a gfs:// URI to its current resource via the API (no local mirror). */
   async resolveGfsUri(uri: string) {
     return this.gfsClient.resolveUri(uri, this.requireSessionToken())
+  }
+
+  /** Preserve the legacy resolve result while independently projecting trusted editor evidence. */
+  async resolveGfsUriWithEditorEvidence(
+    uri: string,
+    workspace: EditorWorkspaceFence,
+    isDocumentCurrent: () => boolean
+  ): Promise<{
+    legacy: { kind: 'resolved'; resource: ResolvedGfsResource } | { kind: 'error'; message: string }
+    editorEvidence: 'session_expired' | null
+  }> {
+    const receipt = this.captureEditorReceipt(workspace, isDocumentCurrent, true)
+    // The legacy request starts immediately; it cannot borrow a transient team's token as editor authority.
+    const committedAtStart = Boolean(
+      receipt && this.gfsOwnedTeamTransitionDepth === 0 && this.editorReceiptMatches(receipt)
+    )
+    let routeValid = false
+    if (receipt) {
+      try {
+        editorRouteUrl(
+          receipt.workspace.editorService.restRouteBase,
+          `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`
+        )
+        routeValid = true
+      } catch {
+        // An invalid route only withholds editor evidence; the legacy request remains unchanged.
+      }
+    }
+    let originalRoute = false
+    try {
+      const resource = await this.gfsClient.resolveUri(
+        uri,
+        this.requireSessionToken(),
+        undefined,
+        value => {
+          originalRoute = value
+        }
+      )
+      return { legacy: { kind: 'resolved', resource }, editorEvidence: null }
+    } catch (error) {
+      const original =
+        error instanceof Error && error.cause instanceof ApiError ? error.cause : error
+      const editorEvidence =
+        receipt &&
+        committedAtStart &&
+        routeValid &&
+        originalRoute &&
+        this.gfsOwnedTeamTransitionDepth === 0 &&
+        this.editorReceiptMatches(receipt) &&
+        classifyEditorReadFailure(original, 'resolve') === 'session_expired'
+          ? 'session_expired'
+          : null
+      return {
+        legacy: { kind: 'error', message: error instanceof Error ? error.message : String(error) },
+        editorEvidence,
+      }
+    }
   }
 
   /**
@@ -3454,6 +4124,52 @@ export class AppService {
   async listMyAgents(): Promise<AgentWithMcpServers[]> {
     const result = await this.authClient.getMyAgents(this.requireSessionToken())
     return Array.isArray(result.agents) ? result.agents : []
+  }
+
+  /**
+   * One page of the cross-agent session catalog, read with the session token so
+   * listing never wakes a Host. Items the contract rejects (an agent that is not
+   * a valid Host reference included) are dropped from the page, not the page.
+   */
+  async listCatalogSessions(query: CatalogSessionsQuery): Promise<CatalogSessionsPage> {
+    // The read waits for the team hops already queued: during a hop the session
+    // token is another team's, and control-api filters the page by the token's
+    // team, so the page would list that team's sessions without any change the
+    // renderer could see. No team is named: a deliberate team switch that lands
+    // while the read waits must not turn it into a hop back to the old team.
+    const raw = await this.runWithTeamContext(null, token =>
+      this.authClient.listMySessions(token, query)
+    )
+    const parsed = parseSessionCatalogPage(raw)
+    if (!parsed.ok) throw new Error(`Invalid session catalog page (${parsed.reason})`)
+    return parsed.nextCursor === undefined
+      ? { items: parsed.items }
+      : { items: parsed.items, nextCursor: parsed.nextCursor }
+  }
+
+  /**
+   * Hides one batch of deleted chats in the session catalog. The POST runs with
+   * the current session token, so the batch is refused without a request unless
+   * it was built for the bound env + user: otherwise a batch queued before a
+   * logout would write the previous user's keys into the next user's catalog.
+   * Items the contract rejects are returned as `invalid_item` without being sent.
+   */
+  async hideCatalogSessions(
+    scope: ChatAuthorityScope,
+    items: readonly unknown[]
+  ): Promise<CatalogHideResult> {
+    const prepared = prepareHideBatch(items)
+    let current: ChatAuthorityScope
+    try {
+      current = this.getChatDeletionFenceAuthority().authorityScope
+    } catch {
+      return { status: 'scope_changed' }
+    }
+    if (!sameChatDeletionIdentity(scope, current)) return { status: 'scope_changed' }
+    if (prepared.sent.length === 0) return { status: 'ok', hidden: 0, rejected: prepared.rejected }
+
+    const raw = await this.authClient.hideMySessions(this.requireSessionToken(), prepared.sent)
+    return mapHideBatchResponse(raw, prepared)
   }
 
   /**
@@ -4135,7 +4851,12 @@ export class AppService {
       const restored = await this.restoreSavedSession()
       return restored
     }
-    return { authenticated: true, me: this.me, sessionGeneration: this.sessionGeneration }
+    return {
+      authenticated: true,
+      me: this.me,
+      sessionGeneration: this.sessionGeneration,
+      ...this.editorSessionFields(),
+    }
   }
 
   /**
@@ -4598,8 +5319,8 @@ export class AppService {
     const targetTeamId = String(teamId || '').trim()
     if (!targetTeamId) throw new Error('teamId is required')
     // Explicit team changes fence opportunistic wake immediately. A failed
-    // switch can safely leave prewarm canceled; the message path remains live.
-    const releasePrewarm = this.beginPrewarmAuthTransition()
+    // switch can safely leave the wake cache cleared; the message path remains live.
+    const releaseWake = this.beginWakeAuthTransition()
     // Keep the new team token fenced until the old GFS jobs have been
     // suspended. The native owner spans the entire deliberate transition so
     // another team-context operation cannot commit between token installation
@@ -4607,47 +5328,57 @@ export class AppService {
     const releaseTransientHop = this.enterGfsTransientTeamHop()
     try {
       return await this.withNativeAuthEnvironmentCommit(async () => {
-        const previousIdentity =
-          this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
-        // §4.5-3 (GAP-N4 main half): a deliberate team switch tears down every
-        // live stream — the old team's progress/activity/status/notification
-        // sockets must not survive it. The transition owns the commit slot until
-        // GFS activation and stream/cache publication complete. Transient
-        // runWithTeamContext hops continue to reuse their existing owner and do
-        // not suspend uploads or stop streams.
-        const switchedToken = await this.switchSessionToTeam(
-          targetTeamId,
-          this.requireSessionToken()
-        )
-        const switchedMe = this.me
-        if (this.sessionToken !== switchedToken || !switchedMe) {
-          throw new Error('stale_auth_epoch: authenticated team scope changed before activation')
-        }
-        // A deliberate user switch is the only team-context boundary that fences
-        // in-flight uploads. Transient runWithTeamContext hops intentionally use
-        // switchSessionToTeam directly and must leave those jobs untouched.
+        const releaseOwnedTransition = this.markOwnedGfsTeamTransition()
         try {
-          await this.suspendDesktopGfsUploadsForAuthBoundary(previousIdentity)
-        } catch (error) {
-          // The replacement session is already installed at this point. If the
-          // auth-boundary state write fails, do not leave that token/me paired
-          // with a blocked or stale GFS scope. Cleanup remains inside the outer
-          // transient-hop gate, and the original persistence error is preserved.
-          // The window is told the session ended so it does not keep showing it.
-          await this.endCommittedSession()
-          throw error
+          const previousIdentity =
+            this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
+          // §4.5-3 (GAP-N4 main half): a deliberate team switch tears down every
+          // live stream — the old team's progress/activity/status/notification
+          // sockets must not survive it. The transition owns the commit slot until
+          // GFS activation and stream/cache publication complete. Transient
+          // runWithTeamContext hops continue to reuse their existing owner and do
+          // not suspend uploads or stop streams.
+          const switchedToken = await this.switchSessionToTeam(
+            targetTeamId,
+            this.requireSessionToken()
+          )
+          const switchedMe = this.me
+          if (this.sessionToken !== switchedToken || !switchedMe) {
+            throw new Error('stale_auth_epoch: authenticated team scope changed before activation')
+          }
+          // A deliberate user switch is the only team-context boundary that fences
+          // in-flight uploads. Transient runWithTeamContext hops intentionally use
+          // switchSessionToTeam directly and must leave those jobs untouched.
+          try {
+            await this.suspendDesktopGfsUploadsForAuthBoundary(previousIdentity)
+          } catch (error) {
+            // The replacement session is already installed at this point. If the
+            // auth-boundary state write fails, do not leave that token/me paired
+            // with a blocked or stale GFS scope. Cleanup remains inside the outer
+            // transient-hop gate, and the original persistence error is preserved.
+            // The window is told the session ended so it does not keep showing it.
+            await this.endCommittedSession()
+            throw error
+          }
+          this.activateGfsAuthScope()
+          this.gfsWatch.onSessionToken(this.sessionToken)
+          this.stopAllStreams()
+          // Grants are keyed by userId, not by team, so they carry over — but every
+          // cached org/agents/contexts answer is now about the wrong team. Drop the
+          // cache and tell mounted plugins to refetch.
+          tryGetPluginSdkRuntime()?.notifySessionChanged(true)
+          return {
+            authenticated: true,
+            me: this.me,
+            sessionGeneration: this.sessionGeneration,
+            ...this.editorSessionFields(),
+          }
+        } finally {
+          releaseOwnedTransition()
         }
-        this.activateGfsAuthScope()
-        this.gfsWatch.onSessionToken(this.sessionToken)
-        this.stopAllStreams()
-        // Grants are keyed by userId, not by team, so they carry over — but every
-        // cached org/agents/contexts answer is now about the wrong team. Drop the
-        // cache and tell mounted plugins to refetch.
-        tryGetPluginSdkRuntime()?.notifySessionChanged(true)
-        return { authenticated: true, me: this.me, sessionGeneration: this.sessionGeneration }
       })
     } finally {
-      releasePrewarm()
+      releaseWake()
       releaseTransientHop()
     }
   }
@@ -5028,162 +5759,229 @@ export class AppService {
     }
   }
 
-  async getHostStatus(hostRef: string, hostRefs?: string[]): Promise<HostRuntimeStatus> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) {
-      throw new Error('hostRef is required')
-    }
-    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
-    try {
-      return await this.rpcClient.getHostStatus(rpc.token, targetHostRef)
-    } catch (error) {
-      if (AppService.shouldRefreshRpcToken(error)) {
-        this.rpcTokenManager.clear()
-        const retried = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
-        return this.rpcClient.getHostStatus(retried.token, targetHostRef)
-      }
-      throw error
-    }
-  }
-
   /**
-   * Fire-and-forget pre-warm of a (possibly suspended) stateless host.
-   *
-   * POSTs the rpc-proxy wake route with the same RPC token the app already
-   * uses for messages so the pod is Ready by the time the user types. Every
-   * response on the wake contract is terminal (200 active / 202
-   * wake-requested / 409 not-stateless) — no polling. A 202 means HCC has NOT
-   * acted yet and its raw watch can lose the single projected event, so a
-   * bounded background re-emission ({@link runPrewarmReemissionLoop}) re-POSTs
-   * while 202 persists — up to PREWARM_REEMIT_MAX_ATTEMPTS times, then gives
-   * up to the reactive message path. Failures are
-   * warn-logged here (hostRef + reason, never the token) and returned as a
-   * structured result instead of thrown, so the renderer's login/catalog path
-   * can never be blocked or broken by prewarm.
-   *
-   * MUST only be invoked from authenticated access-catalog paths — never from
-   * the host status stream lifecycle, whose ~300s token-TTL reconnects would
-   * resurrect a suspended host forever.
+   * `timeoutMs` bounds the whole read, token issuance and refresh included, not
+   * only the HTTP request: the wake-free probes use it to keep their deadline.
    */
-  async prewarmHost(hostRef: string, hostRefs?: string[]): Promise<PrewarmHostResult> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) {
-      throw new Error('hostRef is required')
-    }
-    if (this.prewarmAuthTransitionCount > 0) {
-      return { requested: false, skipped: 'auth-changed' }
-    }
-    const authEpoch = this.prewarmAuthEpoch
-    const now = Date.now()
-    const lastAttemptAt = this.prewarmAttemptAtByHostRef.get(targetHostRef)
-    if (lastAttemptAt !== undefined && now - lastAttemptAt < PREWARM_COOLDOWN_MS) {
-      return { requested: false, skipped: 'cooldown' }
-    }
-    if (this.prewarmReemitLoopHostRefs.has(targetHostRef)) {
-      // Structural backstop behind the cooldown gate: even if this host's
-      // cooldown entry was evicted from the bounded map, never run two
-      // re-emission loops for the same host at once.
-      return { requested: false, skipped: 'in-flight' }
-    }
-    this.prewarmAttemptAtByHostRef.delete(targetHostRef)
-    if (this.prewarmAttemptAtByHostRef.size >= PREWARM_COOLDOWN_MAX_HOSTS) {
-      const oldestHostRef = this.prewarmAttemptAtByHostRef.keys().next().value
-      if (oldestHostRef !== undefined) {
-        this.prewarmAttemptAtByHostRef.delete(oldestHostRef)
-      }
-    }
-    this.prewarmAttemptAtByHostRef.set(targetHostRef, now)
-    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    try {
-      const rpc = await this.issueRpcTokenForHostRefs(
-        HOST_WAKEABLE_OPERATION_SCOPES,
-        effectiveHostRefs
-      )
-      if (this.prewarmAuthEpoch !== authEpoch || this.prewarmAuthTransitionCount > 0) {
-        return { requested: false, skipped: 'auth-changed' }
-      }
-      const result = await this.rpcClient.prewarmHost(rpc.token, targetHostRef)
-      if (
-        result.status === 'wake-requested' &&
-        this.prewarmAuthEpoch === authEpoch &&
-        this.prewarmAuthTransitionCount === 0
-      ) {
-        // HCC has not acted yet and its watch may have lost the event. Run
-        // the bounded background re-emission tied to THIS catalog-driven
-        // invocation — the renderer never awaits it, and the cooldown gate
-        // (checked above, not refreshed by re-emits) keeps it single-flight.
-        this.prewarmReemitLoopHostRefs.add(targetHostRef)
-        const controller = new AbortController()
-        this.prewarmReemitAbortControllers.set(targetHostRef, controller)
-        void this.runPrewarmReemissionLoop(targetHostRef, rpc.token, authEpoch, controller.signal)
-      }
-      return { requested: true, status: result.status }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[AppService] prewarmHost failed host=${targetHostRef}: ${message}`)
-      return { requested: false, error: message }
-    }
-  }
-
-  /** Injectable so tests stay deterministic; fake timers advance it. */
-  private prewarmReemitDelay = (ms: number, signal?: AbortSignal): Promise<void> =>
-    new Promise(resolve => {
-      if (signal?.aborted) {
-        resolve()
-        return
-      }
-      const timer = setTimeout(() => {
-        signal?.removeEventListener('abort', abort)
-        resolve()
-      }, ms)
-      const abort = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', abort)
-        resolve()
-      }
-      signal?.addEventListener('abort', abort, { once: true })
-    })
-
-  /**
-   * Bounded background wake re-emission (see PREWARM_REEMIT_* constants).
-   * Re-POSTs the wake while the route keeps answering 202 wake-requested;
-   * stops immediately on 200 active (HCC acted), on any other status, on any
-   * error, or after the bounded attempts — then the reactive message path is
-   * the backstop. Runs at most once per hostRef (prewarmReemitLoopHostRefs)
-   * and never touches the cooldown map, so re-emits cannot extend or refresh
-   * the cooldown window. Deliberately NOT reachable from the host status
-   * stream lifecycle — the anti-flap invariant is unchanged.
-   */
-  private async runPrewarmReemissionLoop(
+  async getHostStatus(
     hostRef: string,
-    rpcToken: string,
+    hostRefs?: string[],
+    options: { timeoutMs?: number } = {}
+  ): Promise<HostRuntimeStatus> {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) {
+      throw new Error('hostRef is required')
+    }
+    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
+    // The renderer may shorten a probe's deadline, never extend it past the app default.
+    const timeoutMs =
+      options.timeoutMs === undefined
+        ? undefined
+        : Math.min(options.timeoutMs, config.requestTimeoutMs)
+    const read = async (signal?: AbortSignal): Promise<HostRuntimeStatus> => {
+      const rpc = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
+      try {
+        return await this.rpcClient.getHostStatus(rpc.token, targetHostRef, { timeoutMs, signal })
+      } catch (error) {
+        if (AppService.shouldRefreshRpcToken(error)) {
+          this.rpcTokenManager.clear()
+          const retried = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
+          return this.rpcClient.getHostStatus(retried.token, targetHostRef, { timeoutMs, signal })
+        }
+        throw error
+      }
+    }
+    if (timeoutMs === undefined) return read()
+    return raceWithDeadline(read, timeoutMs, () => {
+      throw new Error(`Host status timeout after ${timeoutMs}ms for host=${targetHostRef}`)
+    })
+  }
+
+  /**
+   * Wakes a (possibly suspended) stateless host, at most once per host per
+   * window. Concurrent callers share one request; a cached answer or failure
+   * of the same auth epoch is returned without HTTP for WAKE_CACHE_TTL_MS
+   * (a rate-limited answer for at least its Retry-After). `fresh` skips the
+   * cache and shares only a request issued after the host's last
+   * {@link invalidateWake}, so a hold is never released by an answer from
+   * before it. 401/403 are thrown (and cached as a failure); every other
+   * failure is an `unavailable` result.
+   *
+   * MUST NOT be called from the host status stream lifecycle: its ~300s
+   * token-TTL reconnects would resurrect a suspended host forever.
+   */
+  async wakeHost(
+    hostRef: string,
+    options: { fresh?: boolean; hostRefs?: string[] } = {}
+  ): Promise<WakeHostResult> {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) {
+      throw new Error('hostRef is required')
+    }
+    if (this.wakeAuthTransitionCount > 0) {
+      return { status: 'unavailable', reason: 'auth-transition', ageMs: 0 }
+    }
+    const authEpoch = this.wakeAuthEpoch
+    const fresh = options.fresh === true
+    const invalidatedAt = this.wakeInvalidatedAtByHostRef.get(targetHostRef)
+
+    const inFlight = this.wakeInFlightByHostRef.get(targetHostRef)
+    if (
+      inFlight &&
+      inFlight.authEpoch === authEpoch &&
+      (!fresh || invalidatedAt === undefined || inFlight.issuedAt > invalidatedAt)
+    ) {
+      return this.settleWakeOutcome(await inFlight.promise, inFlight.issuedAt)
+    }
+
+    // A cached entry is never older than the host's last invalidation: the
+    // invalidation deletes it and a pre-invalidation answer is never written.
+    // A fresh caller only takes a recent answer from the host; a cached failure
+    // is what Retry and the hold re-verify are asking past, so it is re-asked.
+    const cached = this.wakeCacheByHostRef.get(targetHostRef)
+    const now = this.wakeClock()
+    if (
+      cached &&
+      cached.authEpoch === authEpoch &&
+      now < cached.expiresAt &&
+      (!fresh ||
+        (isWakeAnswerFromHost(cached.outcome) &&
+          now - cached.issuedAt < WAKE_FRESH_MIN_INTERVAL_MS))
+    ) {
+      return this.settleWakeOutcome(cached.outcome, cached.issuedAt)
+    }
+
+    const effectiveHostRefs =
+      options.hostRefs && options.hostRefs.length > 0 ? options.hostRefs : [targetHostRef]
+    const issuedAt = this.wakeClock()
+    const promise = raceWithDeadline(
+      signal => this.performWake(targetHostRef, effectiveHostRefs, authEpoch, signal),
+      WAKE_REQUEST_TIMEOUT_MS,
+      (): WakeOutcome => {
+        console.warn(
+          `[AppService] wakeHost timeout host=${targetHostRef} after ${WAKE_REQUEST_TIMEOUT_MS}ms`
+        )
+        return { kind: 'result', result: { status: 'unavailable', reason: 'timeout' } }
+      }
+    ).then(outcome => {
+      this.recordWakeOutcome(targetHostRef, authEpoch, issuedAt, outcome)
+      return outcome
+    })
+    const record: WakeInFlight = { authEpoch, issuedAt, promise }
+    this.wakeInFlightByHostRef.set(targetHostRef, record)
+    try {
+      return this.settleWakeOutcome(await promise, issuedAt)
+    } finally {
+      if (this.wakeInFlightByHostRef.get(targetHostRef) === record) {
+        this.wakeInFlightByHostRef.delete(targetHostRef)
+      }
+    }
+  }
+
+  /**
+   * Drops the host's cached wake answer and marks the instant, so the next
+   * `fresh` wake neither reads it nor joins a request issued before it. Called
+   * when the renderer puts the host on hold.
+   */
+  invalidateWake(hostRef: string): void {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) return
+    this.wakeCacheByHostRef.delete(targetHostRef)
+    this.wakeInvalidatedAtByHostRef.delete(targetHostRef)
+    // Accepted: past 256 held hosts the oldest mark is lost, and a fresh wake of
+    // that host may then join a request issued before its hold.
+    if (this.wakeInvalidatedAtByHostRef.size >= WAKE_CACHE_MAX_HOSTS) {
+      const oldestHostRef = this.wakeInvalidatedAtByHostRef.keys().next().value
+      if (oldestHostRef !== undefined) this.wakeInvalidatedAtByHostRef.delete(oldestHostRef)
+    }
+    this.wakeInvalidatedAtByHostRef.set(targetHostRef, this.wakeClock())
+  }
+
+  private settleWakeOutcome(outcome: WakeOutcome, issuedAt: number): WakeHostResult {
+    if (outcome.kind === 'access-error') throw outcome.error
+    return { ...outcome.result, ageMs: Math.max(0, this.wakeClock() - issuedAt) } as WakeHostResult
+  }
+
+  private recordWakeOutcome(
+    hostRef: string,
+    authEpoch: number,
+    issuedAt: number,
+    outcome: WakeOutcome
+  ): void {
+    // Also excludes every `auth-transition` result: one is only produced after
+    // the epoch moved.
+    if (authEpoch !== this.wakeAuthEpoch || this.wakeAuthTransitionCount > 0) return
+    // An answer to a request issued before the host's hold must not outlive it.
+    const invalidatedAt = this.wakeInvalidatedAtByHostRef.get(hostRef)
+    if (invalidatedAt !== undefined && issuedAt <= invalidatedAt) return
+    const ttlMs =
+      outcome.kind === 'result' && outcome.result.status === 'rate-limited'
+        ? Math.max(outcome.result.retryAfterMs ?? 0, WAKE_CACHE_TTL_MS)
+        : WAKE_CACHE_TTL_MS
+    this.wakeCacheByHostRef.delete(hostRef)
+    if (this.wakeCacheByHostRef.size >= WAKE_CACHE_MAX_HOSTS) {
+      const oldestHostRef = this.wakeCacheByHostRef.keys().next().value
+      if (oldestHostRef !== undefined) this.wakeCacheByHostRef.delete(oldestHostRef)
+    }
+    this.wakeCacheByHostRef.set(hostRef, {
+      authEpoch,
+      issuedAt,
+      // From the emission, so a cached answer is never served older than its TTL.
+      expiresAt: issuedAt + ttlMs,
+      outcome,
+    })
+  }
+
+  private async performWake(
+    hostRef: string,
+    hostRefs: string[],
     authEpoch: number,
     signal: AbortSignal
-  ): Promise<void> {
+  ): Promise<WakeOutcome> {
+    const issueToken = async (): Promise<string | WakeOutcome> => {
+      try {
+        const rpc = await this.issueRpcTokenForHostRefs(HOST_WAKEABLE_OPERATION_SCOPES, hostRefs)
+        return rpc.token
+      } catch (error) {
+        const reason: WakeUnavailableReason =
+          error instanceof ApiError && error.status === 429 ? 'token-rate-limited' : 'token-failed'
+        console.warn(`[AppService] wakeHost token failed host=${hostRef}: ${errorText(error)}`)
+        return { kind: 'result', result: { status: 'unavailable', reason } }
+      }
+    }
+    const authChanged = (): boolean =>
+      this.wakeAuthEpoch !== authEpoch || this.wakeAuthTransitionCount > 0
+    const transition: WakeOutcome = {
+      kind: 'result',
+      result: { status: 'unavailable', reason: 'auth-transition' },
+    }
+    const timedOut: WakeOutcome = {
+      kind: 'result',
+      result: { status: 'unavailable', reason: 'timeout' },
+    }
+
+    const token = await issueToken()
+    if (typeof token !== 'string') return token
+    if (authChanged()) return transition
     try {
-      for (let attempt = 1; attempt <= PREWARM_REEMIT_MAX_ATTEMPTS; attempt++) {
-        await this.prewarmReemitDelay(PREWARM_REEMIT_INTERVAL_MS, signal)
-        if (signal.aborted || this.prewarmAuthEpoch !== authEpoch) return
-        const result = await this.rpcClient.prewarmHost(rpcToken, hostRef)
-        console.info(
-          `[AppService] prewarmHost re-emit host=${hostRef} attempt=${attempt} status=${result.status}`
-        )
-        if (result.status !== 'wake-requested') {
-          return
-        }
-      }
-      console.warn(
-        `[AppService] prewarmHost re-emission gave up host=${hostRef} after ${PREWARM_REEMIT_MAX_ATTEMPTS} re-emits: wake still unacknowledged; the reactive message path will cover the user's message`
-      )
+      return { kind: 'result', result: await this.rpcClient.wakeHost(token, hostRef, { signal }) }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[AppService] prewarmHost re-emit failed host=${hostRef}: ${message}`)
-    } finally {
-      if (this.prewarmReemitAbortControllers.get(hostRef)?.signal === signal) {
-        this.prewarmReemitLoopHostRefs.delete(hostRef)
-        this.prewarmReemitAbortControllers.delete(hostRef)
+      // Aborted by the deadline, whose own outcome (and warning) already won.
+      if (signal.aborted) return timedOut
+      if (!AppService.shouldRefreshRpcToken(error)) return classifyWakeFailure(hostRef, error)
+    }
+    this.rpcTokenManager.clear()
+    const retriedToken = await issueToken()
+    if (typeof retriedToken !== 'string') return retriedToken
+    if (authChanged()) return transition
+    try {
+      return {
+        kind: 'result',
+        result: await this.rpcClient.wakeHost(retriedToken, hostRef, { signal }),
       }
+    } catch (error) {
+      if (signal.aborted) return timedOut
+      return classifyWakeFailure(hostRef, error)
     }
   }
 
@@ -5798,16 +6596,22 @@ export class AppService {
       // 300s RPC token lapsed; clear the cache, re-mint (same `options`/team so a
       // cross-team decision still acquires the right team's token) and retry once.
       // Retry-safety (verified): `shouldRefreshRpcToken` fires ONLY on 401 or
-      // 403-"missing scope". Every 401/403 reachable on this route is emitted
-      // BEFORE the approval mutation runs — by rpc-proxy's auth middleware
-      // (`requireRpcAuth`/`requireScope`, rpc-proxy/src/middleware/auth.ts:18-48,
-      // ahead of the forward at rpc-proxy/src/routes/rpc.ts:215-250) AND by
-      // mcp-host's pre-dispatch checks (`runtimeEdgeGuard`
-      // mcp-host/src/server/edgeRuntimeAuth.ts:78-97 + the guards in
-      // `handleApprovalRoute` mcp-host/src/server/routes.ts:401, all before
-      // `approvalHandler` at :443). The only POST-mutation responses are 200 or
-      // 500, neither of which triggers a refresh-retry — so a retried error is
-      // always a pre-mutation rejection and the approval is never double-applied.
+      // 403-"missing scope". With one exception, every 401/403 reachable on this
+      // route is emitted BEFORE the approval mutation runs — by rpc-proxy ahead
+      // of its first forward
+      // (`requireRpcAuth` and `requireHostRpcPreflightScope` in
+      // rpc-proxy/src/middleware/auth.ts, then the Host resolution in the approve
+      // and deny handlers of rpc-proxy/src/routes/rpc.ts) AND by mcp-host's
+      // pre-dispatch checks (`runtimeEdgeGuard` in
+      // mcp-host/src/server/edgeRuntimeAuth.ts + the guards in
+      // `handleApprovalRoute` of mcp-host/src/server/routes.ts, all before it
+      // calls `approvalHandler`). After the mutation the Host answers 200 or
+      // 500, and rpc-proxy can answer 502, 503 or 504 when that reply is lost:
+      // none of them triggers a refresh-retry. The exception is the authority
+      // re-check of rpc-proxy/src/services/wakeAndHold.ts, which runs after the
+      // connection to the Host failed. If the Host had already applied the
+      // decision, it answers the retry `approval_not_pending`, so the approval is
+      // never double-applied.
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
         const retried = await this.issueRpcTokenForHostRefs(
@@ -5964,16 +6768,24 @@ export class AppService {
         query
       )
     } catch (error) {
+      // rpc-proxy's 503 after the wake hold says the host is still waking: the
+      // renderer's reconcile keys its wake handling off this projection.
+      const availabilityError = AppService.toHostAvailabilityError(targetHostRef, error)
+      if (availabilityError) throw availabilityError
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
         const retried = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
-        return this.rpcClient.loadSessionMessages(
-          retried.token,
-          targetHostRef,
-          agent,
-          chatId,
-          query
-        )
+        try {
+          return await this.rpcClient.loadSessionMessages(
+            retried.token,
+            targetHostRef,
+            agent,
+            chatId,
+            query
+          )
+        } catch (retryError) {
+          throw AppService.toHostAvailabilityError(targetHostRef, retryError) ?? retryError
+        }
       }
       throw error
     }
@@ -6013,8 +6825,9 @@ export class AppService {
 
   /**
    * Lists the models selectable for a host's active provider plus the current
-   * per-session selection (R2). Uses the same `host:session:read` scope and
-   * token issuance as {@link getContextBreakdown}. Returns `null` when the host
+   * per-session selection (R2). With a chat it uses the same wake-capable
+   * session scope as {@link getContextBreakdown}; without one it only reads, so
+   * a suspended host stays down. Returns `null` when the host
    * predates the endpoint (404/501) so the UI hides the selector (R2.6 compat).
    */
   async getHostModels(
@@ -6032,7 +6845,8 @@ export class AppService {
       throw new Error('hostRef is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
+    const scopes = targetChatId ? HOST_SESSION_SCOPES : HOST_OBSERVABILITY_SCOPES.models
+    const rpc = await this.issueRpcTokenForHostRefs(scopes, effectiveHostRefs)
     try {
       return await this.rpcClient.getHostModels(rpc.token, targetHostRef, targetChatId)
     } catch (error) {

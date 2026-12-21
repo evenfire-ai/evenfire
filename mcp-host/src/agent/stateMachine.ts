@@ -70,11 +70,15 @@ import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
 import type { IncomingMessage } from '../server/types'
 import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
+import { HelperCapacity } from '../subAgents/capacity'
+import { SUB_AGENTS_DISABLED, type SubAgentsConfig } from '../subAgents/config'
+import { HelperModelGate } from '../subAgents/modelGate'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import {
   type ChannelReconcileFilter,
   allowlistProviderIdentity,
+  communicationChannelRefForIdentity,
   matchesChannelReconcileTarget,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
@@ -277,6 +281,10 @@ export class AgentStateMachine extends EventEmitter {
   // what the ceiling and the channel switch read. `approvalHostLoaded` is true
   // once the Host CR was read, or in dev mode; until then the ceiling is manual.
   private approvalConfig: ApprovalConfig | undefined
+  private subAgentsConfig: SubAgentsConfig = SUB_AGENTS_DISABLED
+  // One per Host process: every executor's helpers share the same running cap and model gate.
+  private readonly helperCapacity = new HelperCapacity()
+  private readonly helperModelGate = new HelperModelGate()
   private approvalHostSpec: ApprovalConfig | undefined
   private approvalHostLoaded = false
   private guardrailsConfig: GuardrailsConfig | undefined
@@ -735,6 +743,15 @@ export class AgentStateMachine extends EventEmitter {
       )
     }
     this.sweepEffectiveApprovalModes()
+  }
+
+  /** Helper sub-agents switch from the Host CRD. Dev mode (no Host) keeps it off. */
+  setSubAgentsConfig(config: SubAgentsConfig): void {
+    this.subAgentsConfig = config
+  }
+
+  subAgentsSnapshot(): SubAgentsConfig {
+    return this.subAgentsConfig
   }
 
   approvalSnapshot(): ApprovalConfigSnapshot {
@@ -1287,6 +1304,7 @@ export class AgentStateMachine extends EventEmitter {
             linkedUserId: task.admittedLinkedUserId ?? msg.admittedLinkedUserId,
             workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
             providerChannelId: identity?.providerChannelId ?? msg.channelId,
+            communicationChannelRef: communicationChannelRefForIdentity(identity),
           },
           filter
         )
@@ -1312,6 +1330,7 @@ export class AgentStateMachine extends EventEmitter {
             linkedUserId: record.linkedUserId,
             workspaceOrTargetKey: record.workspaceOrTargetKey,
             providerChannelId: record.providerChannelId ?? record.submittedChannelId,
+            communicationChannelRef: communicationChannelRefForIdentity(record.providerIdentity),
           },
           filter
         ),
@@ -1333,6 +1352,7 @@ export class AgentStateMachine extends EventEmitter {
               linkedUserId: entry.linkedUserId,
               workspaceOrTargetKey: entry.workspaceOrTargetKey,
               providerChannelId: entry.providerChannelId ?? entry.source.channelId,
+              communicationChannelRef: communicationChannelRefForIdentity(entry.providerIdentity),
             },
             filter
           )
@@ -1424,7 +1444,8 @@ export class AgentStateMachine extends EventEmitter {
         })
       } else if (filter.liveLinkedUserId === null) {
         // Revocation only: an `identity_changed` reconcile with no session id
-        // ends nothing, because the session is keyed by sender (owner decision D1).
+        // ends nothing, because the session is keyed by sender and
+        // CommunicationChannel, not by linked user (an owner decision).
         await store.endObsoleteApprovalSession({
           sessionKey,
           endReason,
@@ -1945,6 +1966,9 @@ export class AgentStateMachine extends EventEmitter {
       contextWindowTokens: effective?.contextWindowTokens,
       approvalConfig: this.approvalConfig,
       approvalConfigProvider: () => this.approvalSnapshot(),
+      subAgentsProvider: () => this.subAgentsSnapshot(),
+      helperCapacity: this.helperCapacity,
+      helperModelGate: this.helperModelGate,
       guardrailsConfig: this.guardrailsConfig,
       coreEvents: this.coreEvents,
       cronScheduler: this.cronScheduler,

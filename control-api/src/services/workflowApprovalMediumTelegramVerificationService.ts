@@ -1,18 +1,18 @@
-import { randomInt, timingSafeEqual } from 'node:crypto'
+import { createHash, randomInt } from 'node:crypto'
 import { config } from '../config.js'
 import { pool } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
-import {
-  type VerifiedMediumAccount,
-  createChallengeCodeHash,
-} from './workflowApprovalMediumIdentityService.js'
+import { type VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 
 export { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramAccountService.js'
 
 export const TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID = '__telegram_provider_event_pending__'
+export const CHALLENGE_CODE_UNAVAILABLE = 'challenge_code_unavailable'
+const TELEGRAM_PROVIDER_EVENT_CODE_ATTEMPTS = 5
 
-type CommunicationChannelResource = {
+export type CommunicationChannelResource = {
   metadata?: {
     annotations?: Record<string, string>
     name?: string
@@ -61,10 +61,8 @@ export type TelegramProviderEventChallengeRow = {
   userId: string
   userEmail: string
   targetId: string | null
-  codeHash: string
   isExpired: boolean
   consumedAt: string | null
-  attempts: number
 }
 
 const TARGET_PREFIX = 'telegram:'
@@ -73,6 +71,10 @@ const K8S_NAMESPACE_RE = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
 
 function generateSixDigitCode(): string {
   return String(randomInt(0, 1_000_000)).padStart(6, '0')
+}
+
+export function telegramProviderEventCodeHash(code: string): string {
+  return `provider-event-sha256:${createHash('sha256').update(code).digest('hex')}`
 }
 
 function optionalString(value: unknown): string | null {
@@ -162,6 +164,12 @@ function targetId(namespace: string, name: string): string {
   return `${TARGET_PREFIX}${Buffer.from(JSON.stringify({ namespace, name })).toString('base64url')}`
 }
 
+/** The target id of the CommunicationChannel `namespace/name`, or null when either is not a Kubernetes name. */
+export function telegramApprovalTargetIdOrNull(namespace: string, name: string): string | null {
+  if (!K8S_NAMESPACE_RE.test(namespace) || !K8S_NAME_RE.test(name)) return null
+  return targetId(namespace, name)
+}
+
 function decodeTargetId(id: string): { namespace: string; name: string } {
   if (!id.startsWith(TARGET_PREFIX)) throw new Error('invalid_target_id')
   try {
@@ -241,6 +249,21 @@ export async function listTelegramApprovalTargets(params: {
   return { items }
 }
 
+export async function telegramProviderEventTargetFromChannel(params: {
+  channel: CommunicationChannelResource
+  userId: string
+  targetId: string
+}): Promise<TelegramApprovalTarget> {
+  const target = projectTarget(params.channel)
+  if (!target) throw new Error('telegram_target_not_ready')
+  const access = await loadTelegramTargetAccess(params.userId)
+  if (!userCanAccessChannel(params.channel, params.userId, access)) {
+    throw new Error('telegram_target_not_found')
+  }
+  if (target.id !== params.targetId) throw new Error('telegram_target_not_found')
+  return target
+}
+
 export async function resolveTelegramProviderEventTarget(params: {
   gateway: K8sGateway
   userId: string
@@ -252,14 +275,11 @@ export async function resolveTelegramProviderEventTarget(params: {
     decoded.name,
     decoded.namespace
   )) as CommunicationChannelResource
-  const target = projectTarget(channel)
-  if (!target) throw new Error('telegram_target_not_ready')
-  const access = await loadTelegramTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
-    throw new Error('telegram_target_not_found')
-  }
-  if (target.id !== params.targetId) throw new Error('telegram_target_not_found')
-  return target
+  return telegramProviderEventTargetFromChannel({
+    channel,
+    userId: params.userId,
+    targetId: params.targetId,
+  })
 }
 
 export async function userCanAccessTelegramCommunicationChannel(params: {
@@ -269,16 +289,12 @@ export async function userCanAccessTelegramCommunicationChannel(params: {
   channelName: string
   channelNamespace: string
 }): Promise<boolean> {
-  let channel: CommunicationChannelResource
-  try {
-    channel = (await params.gateway.getResource(
-      'communicationchannels',
-      params.channelName,
-      params.channelNamespace
-    )) as CommunicationChannelResource
-  } catch {
-    return false
-  }
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: params.channelName,
+    channelNamespace: params.channelNamespace,
+  })
+  if (!channel) return false
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
   const access = await loadTelegramTargetAccess(params.userId)
@@ -296,84 +312,70 @@ export async function createTelegramProviderEventChallenge(params: {
   target: TelegramApprovalTarget
 }> {
   const target = await resolveTelegramProviderEventTarget(params)
-  const code = generateSixDigitCode()
-  const codeHash = createChallengeCodeHash({
-    userId: params.userId,
-    medium: 'telegram',
-    providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-    code,
-  })
-  const result = await pool.query(
-    `INSERT INTO workflow_approval_medium_challenges
-       (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, code_hash, expires_at)
-     VALUES ($1, 'telegram', $2, NULL, $3, $4, NOW() + interval '1 second' * $5)
-     RETURNING id, expires_at AS "expiresAt"`,
-    [
-      params.userId,
-      TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      params.targetId,
-      codeHash,
-      config.telegramProviderEventChallengeTtlSec,
-    ]
-  )
-  const row = result.rows[0] as { id: string; expiresAt: string }
-  return { challengeId: row.id, expiresAt: row.expiresAt, code, target }
-}
-
-export function verifyTelegramProviderEventChallengeCodeHash(params: {
-  row: TelegramProviderEventChallengeRow
-  code: string
-}): boolean {
-  const [, saltHex, expectedHex] = params.row.codeHash.split(':')
-  if (!saltHex || !expectedHex) return false
-  const actual = createChallengeCodeHash({
-    userId: params.row.userId,
-    medium: 'telegram',
-    providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-    code: params.code,
-    saltHex,
-  }).split(':')[2]
-  const actualBuf = Buffer.from(actual, 'hex')
-  const expectedBuf = Buffer.from(expectedHex, 'hex')
-  return actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf)
+  for (let attempt = 0; attempt < TELEGRAM_PROVIDER_EVENT_CODE_ATTEMPTS; attempt += 1) {
+    const code = generateSixDigitCode()
+    const codeHash = telegramProviderEventCodeHash(code)
+    // An expired verification that was never confirmed holds its code until it is retired here.
+    await pool.query(
+      `UPDATE workflow_approval_medium_challenges
+          SET consumed_at = NOW()
+        WHERE medium = 'telegram'
+          AND provider_user_id = '__telegram_provider_event_pending__'
+          AND code_hash = $1
+          AND consumed_at IS NULL
+          AND expires_at <= NOW()`,
+      [codeHash]
+    )
+    const result = await pool.query(
+      `INSERT INTO workflow_approval_medium_challenges
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, code_hash, issuing_host_ref, expires_at)
+       VALUES ($1, 'telegram', $2, NULL, $3, $4, $6, NOW() + interval '1 second' * $5)
+       ON CONFLICT (medium, code_hash)
+         WHERE provider_user_id = '__telegram_provider_event_pending__' AND consumed_at IS NULL
+       DO NOTHING
+       RETURNING id, expires_at AS "expiresAt"`,
+      [
+        params.userId,
+        TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
+        params.targetId,
+        codeHash,
+        config.telegramProviderEventChallengeTtlSec,
+        target.agentName,
+      ]
+    )
+    const row = result.rows[0] as { id: string; expiresAt: string } | undefined
+    if (row) return { challengeId: row.id, expiresAt: row.expiresAt, code, target }
+  }
+  throw new Error(CHALLENGE_CODE_UNAVAILABLE)
 }
 
 export async function findMatchingTelegramProviderEventChallenge(
-  code: string
+  code: string,
+  targetIds: readonly string[],
+  callerHostRefs: readonly string[]
 ): Promise<TelegramProviderEventChallengeRow | { error: string }> {
   const result = await pool.query(
-    `SELECT c.id,
-            c.user_id AS "userId",
-            u.email AS "userEmail",
+    `SELECT c.id, c.user_id AS "userId", u.email AS "userEmail",
             c.provider_channel_id AS "targetId",
-            c.code_hash AS "codeHash",
-            c.expires_at <= NOW() AS "isExpired",
-            c.consumed_at AS "consumedAt",
-            c.attempts
+            c.expires_at <= NOW() AS "isExpired", c.consumed_at AS "consumedAt"
        FROM workflow_approval_medium_challenges c
        JOIN users u ON u.id = c.user_id
       WHERE c.medium = 'telegram'
         AND c.provider_user_id = $1
+        AND c.code_hash = $2
+        AND c.provider_channel_id = ANY($3::text[])
+        AND c.issuing_host_ref = ANY($4::text[])
         AND c.created_at > NOW() - interval '1 day'
-      ORDER BY c.created_at DESC
-      LIMIT 200`,
-    [TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID]
+      ORDER BY (c.consumed_at IS NULL) DESC, c.created_at DESC, c.id DESC
+      LIMIT 1`,
+    [
+      TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
+      telegramProviderEventCodeHash(code),
+      [...targetIds],
+      [...callerHostRefs],
+    ]
   )
-  const matches = (result.rows as TelegramProviderEventChallengeRow[]).filter(row =>
-    verifyTelegramProviderEventChallengeCodeHash({ row, code })
-  )
-  if (matches.length === 0) return { error: 'challenge_not_found' }
-  const viable = matches.filter(
-    row =>
-      !row.consumedAt && !row.isExpired && row.attempts < config.approvalMediumChallengeMaxAttempts
-  )
-  if (viable.length > 1) return { error: 'ambiguous_code' }
-  if (viable.length === 1) return viable[0]!
-  const row = matches[0]!
-  if (row.consumedAt) return { error: 'challenge_consumed' }
-  if (row.isExpired) return { error: 'challenge_expired' }
-  if (row.attempts >= config.approvalMediumChallengeMaxAttempts) {
-    return { error: 'too_many_attempts' }
-  }
+  const row = result.rows[0] as TelegramProviderEventChallengeRow | undefined
+  if (!row) return { error: 'challenge_not_found' }
   return row
 }

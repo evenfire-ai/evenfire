@@ -6,8 +6,11 @@
  * approval request and wedged the host non-idle (SuspendBlocked: activeTask).
  * The sink must reject duplicates:
  *   - by task id (re-admission of an already-registered task), and
- *   - by delivery identity (the same channelType:channelId:sender:messageId
- *     re-delivered under a fresh uuid).
+ *   - by delivery identity (the same MessageQueue.deliveryKeyOf key:
+ *     channelType:channelId:sender:messageId here, since these fixtures name
+ *     no receiving channel) re-delivered under a fresh uuid.
+ * The receiving channel in the key is pinned by
+ * receivingChannelDeliveryKey.test.ts.
  * The route-level half of the fenced-503 contract (a fenced intake never
  * reaches the handler, so nothing registers) is pinned by
  * src/__tests__/server.drainingFence.test.ts.

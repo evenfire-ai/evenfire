@@ -43,17 +43,30 @@
  * call this harness reaches: the fake adapter is not a `SlackAdapter`, so a
  * snippet upload throws `slack_adapter_required` before any adapter call (R39),
  * and the model's answer plans no snippet.
+ *
+ * Those runs have a status message. The last `describe` runs the two modes
+ * whose prompt is a post of its own: native mode, and Slack bubble mode whose
+ * status post failed (it throws, or returns no message id). One or two runs,
+ * each with an adapter of its own so that every status call and post has an
+ * owner. It checks L1, L3, L6, N3, K3, K5, K7, K8 and R184.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText } from '../src/channels/slackText'
+import { runErrorText } from '../src/channels/slackText'
+import type { ChannelAdapter, RunStatus, SendMessageOptions } from '../src/types'
 import {
+  type CapturedStream,
   type ChannelReaderClass,
   type ChannelType,
   type HostAnswer,
   type Run,
   TASK_ID,
+  THREAD_TS,
+  approvalPayload,
+  buildReader,
+  channelMessage,
   completedAnswer,
+  hasButtons,
   pendingAnswer,
   settle,
   startRun,
@@ -103,7 +116,7 @@ const ACK_TEXTS = [
 ]
 const SYNCING = 'Final response is still syncing.'
 const STILL = 'Still processing — taking longer than usual…'
-const SLACK_RECOVERY = 'The answer is in the following message.'
+const ANSWER_BELOW = 'The answer is in the following message.'
 const ATTACHMENT = {
   id: 'att-model-1',
   kind: 'file',
@@ -163,7 +176,8 @@ const witness = {
   restartsAfterStop: 0,
   progressAfterAnswerOpen: 0,
   attachmentFailuresAfterAnswer: 0,
-  terminalCatchAfterAnswer: 0,
+  /** Teams and Telegram: the status message pointed to a text posted below it. */
+  pointerEdits: 0,
   sweptEntries: 0,
   /** S-a: status edits checked after a confirmed terminal write. */
   editsAfterTerminalChecked: 0,
@@ -278,6 +292,10 @@ interface Real {
   disconnected: boolean
   /** The reader marked the run delivered (its own log lines; S-g). */
   readerDelivered: boolean
+  /** Where the last confirmed terminal text was written. */
+  lastConfirmedWhere: 'status' | 'post' | undefined
+  /** The status message was pointed to a posted text. */
+  pointerEdited: boolean
   write: OpenWrite | undefined
   /** A terminal-text channel call was made in the current write (K3 groups). */
   attemptOpen: boolean
@@ -346,34 +364,33 @@ interface Real {
 /** The run being set up or driven: the sleep and log hooks report to it. */
 let current: Real | undefined
 
-function hostErrorText(channel: ChannelType): string {
-  return channel === 'slack' ? channelRunErrorText(HOST_ERROR) : `Error: ${HOST_ERROR}`
-}
-
-/** `onTerminal`'s text for a `failed` event (`src/main.ts:2458-2462`). */
-function failedEventText(channel: ChannelType): string {
-  return channel === 'slack' ? channelRunErrorText(TERMINAL_ERROR) : `Error: ${TERMINAL_ERROR}`
-}
+/**
+ * The run error texts name no cause, so the fixtures keep the sources apart by
+ * `retryable`: a stored Host error is not retryable and a `failed` event is, as
+ * `onTerminal` treats every `timeout` event.
+ */
+const HOST_ERROR_TEXT = runErrorText(false)
+const RETRYABLE_ERROR_TEXT = runErrorText(true)
 
 const CANCELLED_TEXT = 'Request cancelled.'
-const TIMED_OUT = channelRunErrorText('timed out')
-const ERROR_TEXT_PREFIX = channelRunErrorText('x').split('(')[0] as string
 
 /** The text of a `cancelled`, `timeout` or `failed` terminal event. */
 function isEventText(r: Real, content: string): boolean {
   return (
-    content === CANCELLED_TEXT || content === TIMED_OUT || content === failedEventText(r.channel)
+    content === CANCELLED_TEXT ||
+    (content === RETRYABLE_ERROR_TEXT && !isSlackDeliveryErrorText(r, content))
   )
 }
 
-/** The error text `deliverSlackAnswer` writes when the answer could not be posted. */
+/**
+ * The error text `deliverSlackAnswer` writes when the answer could not be
+ * posted. No generated failure is permanent, so it always asks for another try.
+ * An event shows the same text, so the open write decides whose it is; an event
+ * that starts during a read's write fails S-h in `Terminal`, and a delivery
+ * during an event's write fails it on its first call, which carries the answer.
+ */
 function isSlackDeliveryErrorText(r: Real, content: string): boolean {
-  return (
-    r.channel === 'slack' &&
-    content.startsWith(ERROR_TEXT_PREFIX) &&
-    !isEventText(r, content) &&
-    content !== hostErrorText(r.channel)
-  )
+  return r.channel === 'slack' && content === RETRYABLE_ERROR_TEXT && r.write?.source === 'read'
 }
 
 /**
@@ -383,7 +400,7 @@ function isSlackDeliveryErrorText(r: Real, content: string): boolean {
 function isFinalText(r: Real, content: string): boolean {
   return (
     content.includes(ANSWER) ||
-    content === hostErrorText(r.channel) ||
+    content === HOST_ERROR_TEXT ||
     isEventText(r, content) ||
     isSlackDeliveryErrorText(r, content)
   )
@@ -438,6 +455,7 @@ function noteTerminalCall(r: Real, content: string): void {
 /** A channel write of a terminal text resolved (a confirmed write, C0). */
 function markConfirmed(r: Real, content: string, where: 'status' | 'post'): void {
   r.m.confirmedWrites += 1
+  r.lastConfirmedWhere = where
   if (r.firstConfirmedSeq === undefined) r.firstConfirmedSeq = ++r.seq
   if (isEventText(r, content)) {
     // The run ended once an event text is confirmed (`src/main.ts:2448`, `:2463`).
@@ -568,10 +586,11 @@ function markAnswer(r: Real, where: 'status' | 'post'): void {
 
 /**
  * S-a and S8 (b): a status edit issued after the first confirmed write of a
- * terminal text. Only a later edit of the same Slack delivery is allowed (R28:
- * the answer was posted because the first edit failed; the status then says so,
- * or shows the delivery error). The acknowledgement (R45, R88) and "Lost
- * connection" (R46, R65) are failures.
+ * terminal text. Only a later edit of the same delivery is allowed (R28: the
+ * text was posted because the first edit failed). On Slack the status then says
+ * so, or shows the delivery error; on Teams and Telegram it points to the
+ * posted text, once. The acknowledgement (R45, R88) and "Lost connection" (R46,
+ * R65) are failures.
  */
 function checkEditAfterTerminal(r: Real, content: string): void {
   witness.editsAfterTerminalChecked += 1
@@ -579,8 +598,18 @@ function checkEditAfterTerminal(r: Real, content: string): void {
     r.channel === 'slack' &&
     r.write?.source === 'read' &&
     !r.readerDelivered &&
-    (content === SLACK_RECOVERY || isSlackDeliveryErrorText(r, content))
+    (content === ANSWER_BELOW || isSlackDeliveryErrorText(r, content))
   ) {
+    return
+  }
+  if (
+    r.channel !== 'slack' &&
+    content === ANSWER_BELOW &&
+    r.lastConfirmedWhere === 'post' &&
+    !r.pointerEdited
+  ) {
+    r.pointerEdited = true
+    witness.pointerEdits += 1
     return
   }
   violation(
@@ -625,7 +654,9 @@ function onLog(r: Real, line: unknown): void {
     case 'result_poll_failed':
     case 'terminal_result_fetch_failed':
     case 'task_reconcile_failed': {
-      if (r.answerShown && msg !== 'result_poll_failed') witness.terminalCatchAfterAnswer += 1
+      // A failed attachment send after the answer does not fail the delivery
+      // (`attachmentFailuresAfterAnswer` counts the runs that reached it).
+      if (r.answerShown) violation(r, `a delivery failed after the answer was shown: ${msg}`)
       let failure: TickFailure = { kind: 'read', terminalDuring: false }
       if (r.write?.source === 'read' && !r.readerDelivered) {
         // The delivery threw before the run was delivered: the run cleared the latch.
@@ -705,6 +736,8 @@ function newReal(s: fc.Scheduler, channel: ChannelType, m: Model): Real {
     stuck: { edit: false, post: false, upload: false },
     disconnected: false,
     readerDelivered: false,
+    lastConfirmedWhere: undefined,
+    pointerEdited: false,
     write: undefined,
     attemptOpen: false,
     attemptGroups: 0,
@@ -1186,7 +1219,7 @@ class Terminal implements Cmd {
             error: {
               code: 'model_failure',
               message: TERMINAL_ERROR,
-              retryable: false,
+              retryable: true,
               provider: 'model',
             },
           })
@@ -1406,18 +1439,20 @@ class Drain implements Cmd {
  */
 const PREFIXES: Record<string, () => Cmd[]> = {
   none: () => [],
-  // R50 (X27): onTerminal delivers the answer, then the attachment send throws.
+  // R50 (X27): onTerminal delivers the answer; its attachment send then throws.
   terminalAttachmentFails: () => [
     new FailNext('attachment'),
     new Terminal('completed', 'completedAttachment'),
     new Drain(),
   ],
-  // R42 (X15): the loop delivers, the attachment send throws, then progress.
+  // R42 (X15): the loop delivers; progress arrives while the attachment send,
+  // which then throws, is in flight (the stream closes after it).
   loopAttachmentFails: () => [
     new FailNext('attachment'),
     new HostStores('completedAttachment'),
     new Advance('2s'),
-    new Drain(),
+    new Release(),
+    new Release(),
     new Progress('tool_complete'),
     new Drain(),
   ],
@@ -1459,7 +1494,8 @@ const PREFIXES: Record<string, () => Cmd[]> = {
     new HostStores('completedAttachment'),
     new Decide('/approve', 'accepts'),
     new Advance('2s'),
-    new Drain(),
+    new Release(),
+    new Release(),
     new Progress('tool_complete'),
     new Drain(),
   ],
@@ -1867,6 +1903,655 @@ describe('progress run model', () => {
       // Liveness witnesses: each check ran on inputs that could break it.
       for (const [name, count] of Object.entries(witness)) {
         expect(count, `witness ${name}`).toBeGreaterThan(0)
+      }
+    },
+    120_000
+  )
+})
+
+// ---------------------------------------------------------------------------
+// The modes whose prompt is a post of its own: native mode (one or two Slack
+// runs in one thread that shows Slack's status) and Slack bubble mode whose
+// status post failed, a run without a status message (X7).
+// ---------------------------------------------------------------------------
+
+const NATIVE_RUNS = 1500
+/** `RUN_STATUS_REFRESH_MS` in `src/nativeRunStatus.ts`. */
+const REFRESH = 30 * SECOND
+
+const nativeWitness = {
+  nativeRuns: 0,
+  twoRunThreads: 0,
+  refusedStatusCalls: 0,
+  failedTerminalPosts: 0,
+  failedPromptPosts: 0,
+  promptsPosted: 0,
+  promptTicks: 0,
+  repeatedStatus: 0,
+  deadlineStops: 0,
+  restarts: 0,
+  endedWithText: 0,
+  /** Prompt posts whose notification carried mention markup, checked for R184. */
+  mentionPrompts: 0,
+  /** Runs whose status post failed and that went on without a status message. */
+  runsWithoutStatusMessage: 0,
+  /** Prompts posted by runs without a status message. */
+  promptsPostedWithout: 0,
+  /** Terminal texts posted by runs without a status message. */
+  endedWithTextWithout: 0,
+}
+
+/**
+ * How a run shows itself: Slack's own status in a thread, or a status post that
+ * failed (it throws, or returns no message id), so the run has no status message.
+ */
+type NativeMode = 'native' | 'without-throw' | 'without-no-id'
+const NATIVE_MODES = ['native', 'without-throw', 'without-no-id'] as const
+
+/** The model's approval notification carries Slack mention markup (R184), built from synthetic ids. */
+const MODEL_MENTION_NOTIFICATION = `Approve? ${['!channel', '!here', '@U0FIXTURE2']
+  .map(inner => `<${inner}>`)
+  .join(' ')}`
+const RAW_MENTION = /<[!@]/
+
+type NativeHostState =
+  | { kind: 'pending' | 'completed' | 'cancelled' | 'error' }
+  | { kind: 'waiting'; requestId: string }
+
+/** What the channel saw of one run. Each run has an adapter of its own, so every call has an owner. */
+interface NativeRunState {
+  taskId: string
+  mode: NativeMode
+  /** The status post of a run without a status message was tried. */
+  statusPostTried: boolean
+  /** `run_start_failed` lines logged for this run (K8). */
+  runStartFailed: number
+  /** `status_edit_failed` lines logged for this run (K8: none). */
+  statusEditFailed: number
+  adapter: ChannelAdapter
+  stream: CapturedStream
+  host: NativeHostState
+  statusInFlight: number
+  lastStatus?: RunStatus['kind']
+  /** The last `step` or `thinking` tried; unset by a `clear`. */
+  lastShown?: { key: string; at: number }
+  textsInFlight: number
+  textsPosted: number
+  prompts: Map<string, { attempts: number; posted: number; inFlight: number }>
+  edits: number
+  failPost: boolean
+  failStatus: boolean
+  /** The poll loop reached its deadline and nothing that starts another came since. */
+  stopped: boolean
+  /** A poll loop of this run reached its deadline. */
+  reachedDeadline: boolean
+  /** The result reads of this run. */
+  reads: number
+}
+
+interface NativeReal {
+  s: fc.Scheduler
+  /** False while the boundary answers at once. */
+  scheduled: boolean
+  ctx: ReturnType<typeof buildReader>
+  runs: NativeRunState[]
+  requests: number
+  problems: string[]
+}
+
+let currentNative: NativeReal | undefined
+
+function nativeBoundary<T>(r: NativeReal, label: string, produce: () => T): Promise<T> {
+  return r.scheduled
+    ? r.s.schedule(Promise.resolve(), label).then(produce)
+    : Promise.resolve().then(produce)
+}
+
+function statusKey(status: RunStatus): string {
+  return status.kind === 'step' ? `step:${status.text}` : status.kind
+}
+
+/**
+ * The adapter of one run. It checks N3, K3, K7, L3 and the write order on every
+ * call. A run without a status message has no `setRunStatus`, and its first
+ * post, the status post, fails at once.
+ */
+function nativeAdapter(r: NativeReal, mode: NativeMode, run: () => NativeRunState): ChannelAdapter {
+  const adapter = {
+    channelType: 'slack',
+    connect: async () => undefined,
+    disconnect: async () => undefined,
+    onMessage: () => undefined,
+    sendMessage: (
+      _channelId: string,
+      content: string,
+      _replyTo?: string,
+      _attachments?: unknown,
+      options?: SendMessageOptions
+    ) => {
+      // A decision confirmation is not a post of a run.
+      if (!options?.runId) return Promise.resolve('1710000000.900000')
+      const n = run()
+      if (options.runId !== n.taskId) r.problems.push(`${n.taskId}: post of ${options.runId}`)
+      if (n.mode !== 'native' && !n.statusPostTried) {
+        n.statusPostTried = true
+        if (hasButtons(options)) r.problems.push(`${n.taskId}: a prompt before the status post`)
+        return n.mode === 'without-throw'
+          ? Promise.reject(new Error('socket hang up'))
+          : Promise.resolve(undefined)
+      }
+      if (hasButtons(options)) {
+        // R184: the blocks carry the notification as it is; the plain text is escaped.
+        if (RAW_MENTION.test(JSON.stringify(options.slackBlocks ?? []))) {
+          nativeWitness.mentionPrompts += 1
+        }
+        if (RAW_MENTION.test(content))
+          r.problems.push(`R184 ${n.taskId}: a raw mention in a prompt`)
+      }
+      const prompt = hasButtons(options)
+        ? n.prompts.get(n.host.kind === 'waiting' ? n.host.requestId : '')
+        : undefined
+      if (hasButtons(options) && !prompt) {
+        // The read was answered before the Host moved on: the prompt is the last one asked.
+        const late = [...n.prompts.values()].at(-1)
+        if (!late) r.problems.push(`${n.taskId}: a prompt nobody asked for`)
+        return nativePost(r, n, late, content)
+      }
+      if (!prompt) {
+        // A `clear` in flight shows nothing over the text.
+        if (n.statusInFlight > 0 && n.lastStatus !== 'clear') {
+          r.problems.push(`${n.taskId}: text over a status call in flight`)
+        }
+        // R195: without a status message only the Slack answer waits for a
+        // prompt post in flight; another terminal text may land above it.
+        const waitsForPrompt =
+          n.mode === 'native' || content === ANSWER || options.slackMarkdown !== undefined
+        if (waitsForPrompt && [...n.prompts.values()].some(p => p.inFlight > 0)) {
+          r.problems.push(`${n.taskId}: text above a prompt in flight`)
+        }
+        if (n.textsPosted > 0) r.problems.push(`${n.taskId}: a second terminal text`)
+      }
+      return nativePost(r, n, prompt, content)
+    },
+    editMessage: () => {
+      run().edits += 1
+      return Promise.resolve()
+    },
+  }
+  if (mode !== 'native') return adapter as unknown as ChannelAdapter
+  return {
+    ...adapter,
+    setRunStatus: async (_channelId: string, threadTs: string, status: RunStatus) => {
+      const n = run()
+      if (threadTs !== THREAD_TS) r.problems.push(`${n.taskId}: status in ${threadTs}`)
+      if (n.statusInFlight > 0) r.problems.push(`K3 ${n.taskId}: two status calls in flight`)
+      if (status.kind === 'clear') {
+        n.lastShown = undefined
+      } else {
+        const key = statusKey(status)
+        if (n.textsPosted > 0 || n.textsInFlight > 0) {
+          r.problems.push(`N3 ${n.taskId}: ${key} after a terminal text`)
+        }
+        if (n.stopped) r.problems.push(`L3 ${n.taskId}: ${key} after the deadline`)
+        if (n.lastShown?.key === key) {
+          if (Date.now() - n.lastShown.at < REFRESH) r.problems.push(`K3 ${n.taskId}: ${key} early`)
+          nativeWitness.repeatedStatus += 1
+        }
+        n.lastShown = { key, at: Date.now() }
+      }
+      n.lastStatus = status.kind
+      n.statusInFlight += 1
+      const fails = n.failStatus
+      n.failStatus = false
+      try {
+        await nativeBoundary(r, 'status', () => {
+          if (!fails) return
+          nativeWitness.refusedStatusCalls += 1
+          throw new Error('status refused')
+        })
+      } finally {
+        n.statusInFlight -= 1
+      }
+    },
+  } as unknown as ChannelAdapter
+}
+
+async function nativePost(
+  r: NativeReal,
+  n: NativeRunState,
+  prompt: { attempts: number; posted: number; inFlight: number } | undefined,
+  content: string
+): Promise<string> {
+  const fails = n.failPost
+  n.failPost = false
+  if (prompt) {
+    // K7: one prompt post in flight per request, and none after one returned an id.
+    if (prompt.inFlight > 0) r.problems.push(`K7 ${n.taskId}: two prompt posts in flight`)
+    if (prompt.posted > 0) r.problems.push(`K7 ${n.taskId}: a prompt post after one was posted`)
+    prompt.attempts += 1
+    prompt.inFlight += 1
+  } else {
+    n.textsInFlight += 1
+  }
+  try {
+    return await nativeBoundary(r, prompt ? 'prompt' : `text:${content}`, () => {
+      if (fails) {
+        if (prompt) nativeWitness.failedPromptPosts += 1
+        else nativeWitness.failedTerminalPosts += 1
+        throw new Error('post refused')
+      }
+      if (prompt) {
+        prompt.posted += 1
+        nativeWitness.promptsPosted += 1
+        if (n.mode !== 'native') nativeWitness.promptsPostedWithout += 1
+      } else {
+        n.textsPosted += 1
+      }
+      return `1710000000.${100000 + r.requests}`
+    })
+  } finally {
+    if (prompt) prompt.inFlight -= 1
+    else n.textsInFlight -= 1
+  }
+}
+
+function nativeAnswer(n: NativeRunState): HostAnswer {
+  switch (n.host.kind) {
+    case 'pending':
+      return pendingAnswer()
+    case 'completed':
+      return completedAnswer(ANSWER)
+    case 'cancelled':
+      return { success: true, status: 'cancelled' }
+    case 'error':
+      return { success: false, status: 'failed', error: { message: HOST_ERROR } }
+    case 'waiting':
+      return {
+        success: true,
+        status: 'waiting_approval',
+        approval: approvalPayload(n.host.requestId, {
+          taskId: n.taskId,
+          notification: MODEL_MENTION_NOTIFICATION,
+        }),
+      }
+  }
+}
+
+async function setupNative(s: fc.Scheduler, modes: NativeMode[]): Promise<NativeReal> {
+  const r: NativeReal = {
+    s,
+    scheduled: true,
+    ctx: undefined as never,
+    runs: [],
+    requests: 0,
+    problems: [],
+  }
+  currentNative = r
+  const adapters = modes.map((mode, i) =>
+    nativeAdapter(r, mode, () => {
+      const run = r.runs[i]
+      if (!run) throw new Error(`run ${i} called its channel before it started`)
+      return run
+    })
+  )
+  r.ctx = buildReader(ChannelReader, [adapters[0] as ChannelAdapter])
+  r.ctx.host.answer = taskId => {
+    const run = r.runs.find(n => n.taskId === taskId)
+    if (!run) throw new Error(`read of an unknown task ${taskId}`)
+    run.reads += 1
+    const answer = nativeAnswer(run)
+    return nativeBoundary(r, 'read', () => answer)
+  }
+  for (const [i, adapter] of adapters.entries()) {
+    const mode = modes[i] as NativeMode
+    const taskId = `task-native-${i}`
+    const run = {
+      taskId,
+      mode,
+      statusPostTried: false,
+      runStartFailed: 0,
+      statusEditFailed: 0,
+      adapter,
+      host: { kind: 'pending' },
+      statusInFlight: 0,
+      textsInFlight: 0,
+      textsPosted: 0,
+      prompts: new Map(),
+      edits: 0,
+      failPost: false,
+      failStatus: false,
+      stopped: false,
+      reachedDeadline: false,
+      reads: 0,
+    } as unknown as NativeRunState
+    r.runs.push(run)
+    r.ctx.rpc.sendMessage.mockResolvedValueOnce({ success: true, status: 'pending', taskId })
+    const opened = streams.length
+    const message = { ...channelMessage('slack', `run ${i}`), messageId: `slack-msg-${i}` }
+    void r.ctx.reader.handleMessageWithProgress(
+      mode === 'native' ? { ...message, threadId: THREAD_TS } : message,
+      adapter
+    )
+    await settle()
+    const stream = streams[opened]
+    if (!stream) throw new Error('the run did not open a progress stream')
+    run.stream = stream
+    if (mode !== 'native') {
+      if (!run.statusPostTried) throw new Error(`${taskId} made no status post`)
+      nativeWitness.runsWithoutStatusMessage += 1
+    }
+  }
+  return r
+}
+
+async function drainNative(r: NativeReal): Promise<void> {
+  for (let i = 0; i < 500; i += 1) {
+    await settle()
+    if (r.s.count() === 0) {
+      await settle()
+      if (r.s.count() === 0) return
+    }
+    await r.s.waitNext(1)
+  }
+  throw new Error('the scheduler did not drain in 500 steps')
+}
+
+/** No held promise. The per-call checks have run; these need the end state. */
+function checkNativeAtRest(r: NativeReal): void {
+  for (const n of r.runs) {
+    // K5 in native mode, K8 without a status message: no edit at all.
+    if (n.edits > 0) r.problems.push(`K5/K8 ${n.taskId}: ${n.edits} edits`)
+    if (n.statusEditFailed > 0) {
+      r.problems.push(`K8 ${n.taskId}: ${n.statusEditFailed} status_edit_failed lines`)
+    }
+    const startFailures = n.mode === 'native' ? 0 : 1
+    if (n.runStartFailed !== startFailures) {
+      r.problems.push(`K8 ${n.taskId}: run_start_failed ${n.runStartFailed}x`)
+    }
+    // L3 is native only: a run without a status message makes no status call.
+    if (n.mode === 'native' && n.textsPosted > 0 && n.lastStatus !== 'clear') {
+      r.problems.push(`L3 ${n.taskId}: ended on ${n.lastStatus}`)
+    }
+    if (n.mode === 'native' && n.stopped && n.lastStatus !== 'clear') {
+      r.problems.push(`L3 ${n.taskId}: stopped on ${n.lastStatus}`)
+    }
+    for (const [id, prompt] of n.prompts) {
+      if (prompt.posted > 1) r.problems.push(`R119 ${n.taskId}: ${id} posted ${prompt.posted}x`)
+    }
+  }
+  expect(r.problems).toEqual([])
+}
+
+type NativeCmd = fc.AsyncCommand<object, NativeReal>
+const NATIVE_KINDS = [
+  'step',
+  'otherStep',
+  'noStep',
+  'heartbeat',
+  'suspended',
+  'wait',
+  'completed',
+  'cancelled',
+  'error',
+  'terminalEvent',
+  'timeoutEvent',
+  'approve',
+  'deny',
+  'failPost',
+  'failStatus',
+  'release',
+  'tick',
+  'halfMinute',
+  'pastDeadline',
+] as const
+type NativeKind = (typeof NATIVE_KINDS)[number]
+
+class NativeAct implements NativeCmd {
+  constructor(
+    readonly kind: NativeKind,
+    readonly index: number
+  ) {}
+  check = () => true
+  toString = () => `${this.kind}(${this.index})`
+
+  async run(_m: object, r: NativeReal): Promise<void> {
+    const n = r.runs[this.index % r.runs.length] as NativeRunState
+    await this.act(r, n)
+    await settle()
+    expect(r.problems).toEqual([])
+  }
+
+  private newRequest(r: NativeReal, n: NativeRunState): string {
+    r.requests += 1
+    const requestId = `req-${r.requests}`
+    n.host = { kind: 'waiting', requestId }
+    n.prompts.set(requestId, { attempts: 0, posted: 0, inFlight: 0 })
+    return requestId
+  }
+
+  private async act(r: NativeReal, n: NativeRunState): Promise<void> {
+    const hostEnded = n.host.kind !== 'pending' && n.host.kind !== 'waiting'
+    switch (this.kind) {
+      case 'step':
+        return n.stream.emitProgress([PROGRESS_STEP])
+      case 'otherStep':
+        return n.stream.emitProgress([
+          { ...PROGRESS_STEP, toolCallId: 'tc-2', toolName: 'web_search', displayName: 'Search' },
+        ])
+      case 'noStep':
+        return n.stream.emitProgress([])
+      case 'heartbeat':
+        return n.stream.emitActivity()
+      case 'suspended': {
+        if (n.host.kind !== 'pending') return
+        const requestId = this.newRequest(r, n)
+        void n.stream.emitSuspended({ ...suspendedEvent(requestId), taskId: n.taskId })
+        return
+      }
+      case 'wait':
+        if (n.host.kind === 'pending') this.newRequest(r, n)
+        return
+      case 'completed':
+      case 'cancelled':
+      case 'error':
+        if (!hostEnded) n.host = { kind: this.kind }
+        return
+      case 'terminalEvent':
+        if (!hostEnded) return
+        // A result that is not delivered starts a new loop. A cancelled run has none.
+        if (n.host.kind !== 'cancelled' && !n.stream.closed) n.stopped = false
+        void n.stream.emitTerminal({
+          taskId: n.taskId,
+          status: n.host.kind === 'cancelled' ? 'cancelled' : 'completed',
+        })
+        return
+      case 'timeoutEvent':
+        if (n.host.kind === 'pending') n.host = { kind: 'error' }
+        void n.stream.emitTerminal({ taskId: n.taskId, status: 'timeout' })
+        return
+      case 'approve':
+      case 'deny': {
+        // Only a prompt the user can see is decided.
+        const entry = r.ctx.entries().find(e => e.taskId === n.taskId)
+        if (!entry || !n.prompts.get(entry.requestId)?.posted) return
+        if (n.host.kind === 'waiting') n.host = { kind: 'pending' }
+        if (this.kind === 'approve') {
+          if (n.stopped) nativeWitness.restarts += 1
+          n.stopped = false
+        }
+        const decide = r.ctx.reader.handleApprovalCommand as unknown as (
+          ...args: unknown[]
+        ) => Promise<void>
+        const press = channelMessage('slack', `/${this.kind}`)
+        await decide.call(
+          r.ctx.reader,
+          n.mode === 'native' ? { ...press, threadId: THREAD_TS } : press,
+          `/${this.kind}`,
+          'neutral',
+          entry.actionToken
+        )
+        return
+      }
+      case 'failPost':
+        n.failPost = true
+        return
+      case 'failStatus':
+        n.failStatus = true
+        return
+      case 'release':
+        if (r.s.count() > 0) await r.s.waitNext(1)
+        return
+      case 'tick': {
+        await drainNative(r)
+        const waiting = r.runs.flatMap(run =>
+          run.host.kind === 'waiting' && !run.stopped && run.textsPosted === 0
+            ? [{ run, prompt: run.prompts.get(run.host.requestId) }]
+            : []
+        )
+        const before = waiting.map(({ prompt }) => prompt?.attempts ?? 0)
+        await vi.advanceTimersByTimeAsync(POLL_SLEEP_MS)
+        await drainNative(r)
+        for (const [i, { run, prompt }] of waiting.entries()) {
+          nativeWitness.promptTicks += 1
+          if (run.stopped || prompt?.posted === 1) continue
+          if ((prompt?.attempts ?? 0) <= (before[i] ?? 0)) {
+            r.problems.push(`L6 ${run.taskId}: no visible prompt and no new attempt`)
+          }
+        }
+        checkNativeAtRest(r)
+        return
+      }
+      case 'halfMinute':
+        r.scheduled = false
+        await drainNative(r)
+        await vi.advanceTimersByTimeAsync(REFRESH)
+        r.scheduled = true
+        checkNativeAtRest(r)
+        return
+      case 'pastDeadline':
+        r.scheduled = false
+        await drainNative(r)
+        await vi.advanceTimersByTimeAsync(DEADLINE + MIN)
+        r.scheduled = true
+        checkNativeAtRest(r)
+    }
+  }
+}
+
+describe('progress run model in native mode', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW)
+    for (const key of Object.keys(nativeWitness) as Array<keyof typeof nativeWitness>) {
+      nativeWitness[key] = 0
+    }
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      // K8: the start failure is logged once per run, and no status edit fails.
+      const line = String(args[0])
+      const startFailed = line.includes('"run_start_failed"')
+      if (!startFailed && !line.includes('"status_edit_failed"')) return
+      const { taskId } = JSON.parse(line) as { taskId: string }
+      const run = currentNative?.runs.find(n => n.taskId === taskId)
+      if (!run) return
+      if (startFailed) run.runStartFailed += 1
+      else run.statusEditFailed += 1
+    })
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      const line = String(args[0])
+      if (!line.includes('result_poll_deadline_reached')) return
+      const { taskId } = JSON.parse(line) as { taskId: string }
+      const run = currentNative?.runs.find(n => n.taskId === taskId)
+      if (!run) return
+      run.stopped = true
+      run.reachedDeadline = true
+      nativeWitness.deadlineStops += 1
+    })
+  })
+
+  afterEach(() => {
+    currentNative = undefined
+    streams.length = 0
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it.each(SEEDS)(
+    'keeps L1, L3, L6, N3, K3, K5, K7, K8 and R184 at rest with one and two runs, native or without a status message (seed %i)',
+    async seed => {
+      let checked = 0
+      const act = (index: number) =>
+        fc
+          .oneof(
+            {
+              weight: 8,
+              arbitrary: fc.constantFrom(...NATIVE_KINDS.filter(k => k !== 'pastDeadline')),
+            },
+            { weight: 2, arbitrary: fc.constantFrom<NativeKind>('release', 'tick') },
+            { weight: 1, arbitrary: fc.constantFrom<NativeKind>('pastDeadline') }
+          )
+          .map(kind => new NativeAct(kind, index))
+      await fc.assert(
+        fc.asyncProperty(
+          fc.scheduler(),
+          fc.array(fc.constantFrom<NativeMode>(...NATIVE_MODES), { minLength: 1, maxLength: 2 }),
+          fc.commands([act(0), act(1)], { maxCommands: 30, size: 'max' }),
+          async (s, modes, cmds) => {
+            const count = modes.length
+            streams.length = 0
+            vi.clearAllTimers()
+            let real: NativeReal | undefined
+            await fc.asyncModelRun(async () => {
+              real = await setupNative(s, modes)
+              return { model: {}, real }
+            }, cmds)
+            if (!real) throw new Error('the model run did not set up')
+            const r = real
+
+            // Epilogue: the channel accepts every call and the Host has a result.
+            for (const n of r.runs) {
+              n.failPost = false
+              n.failStatus = false
+            }
+            await drainNative(r)
+            checkNativeAtRest(r)
+            r.scheduled = false
+            for (const n of r.runs) {
+              if (n.host.kind === 'pending' || n.host.kind === 'waiting')
+                n.host = { kind: 'completed' }
+            }
+            const readsBefore = r.runs.map(n => n.reads)
+            await vi.advanceTimersByTimeAsync(2 * POLL_SLEEP_MS)
+            for (const n of r.runs) {
+              // Past the deadline only the stream's end brings the result.
+              if (n.textsPosted === 0 && !n.stream.closed) {
+                await n.stream.emitTerminal({ taskId: n.taskId, status: 'completed' })
+              }
+            }
+            await vi.advanceTimersByTimeAsync(2 * POLL_SLEEP_MS)
+            for (const [i, n] of r.runs.entries()) {
+              nativeWitness.nativeRuns += 1
+              // L1. Its exception (R45): past the deadline with the stream closed
+              // nothing reads the result any more.
+              const abandoned = n.reachedDeadline && n.stream.closed && n.reads === readsBefore[i]
+              if (n.textsPosted === 0 && !abandoned) {
+                r.problems.push(`L1 ${n.taskId}: no terminal text`)
+              }
+              if (n.textsPosted > 0) nativeWitness.endedWithText += 1
+              if (n.textsPosted > 0 && n.mode !== 'native') nativeWitness.endedWithTextWithout += 1
+            }
+            if (count === 2) nativeWitness.twoRunThreads += 1
+            checkNativeAtRest(r)
+            checked += 1
+          }
+        ),
+        { numRuns: NATIVE_RUNS, seed }
+      )
+      expect(checked).toBe(NATIVE_RUNS)
+      process.stdout.write(`Native witnesses: ${JSON.stringify(nativeWitness)}\n`)
+      for (const [name, seen] of Object.entries(nativeWitness)) {
+        expect(seen, `witness ${name}`).toBeGreaterThan(0)
       }
     },
     120_000

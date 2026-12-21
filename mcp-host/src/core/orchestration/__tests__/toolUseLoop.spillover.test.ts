@@ -11,6 +11,7 @@ import * as os from 'os'
 import * as path from 'path'
 import { parseCodexCompletionRequestV1 } from '@clerum/llm-provider-attempt-contract'
 import { createToolDescribeTool } from '../../../capabilities/toolCatalogTools'
+import { makeFakeConversation } from '../../conversation/__testing__/makeFakeConversation'
 import type { Tool, ToolRegistry } from '../../interfaces'
 import { BasicSafety } from '../../safety/safety'
 import { DefaultToolOutputProcessor } from '../../safety/toolOutputProcessor'
@@ -86,6 +87,21 @@ describe('executeSingleTool — T1.5 spillover wiring', () => {
   afterEach(async () => {
     storage.stopGc()
     await fs.rm(workspace, { recursive: true, force: true })
+  })
+
+  it('two configs with different spilloverKeyPrefix and the same call id store two entries', async () => {
+    const big = 'X'.repeat(512)
+    const run = (spilloverKeyPrefix: string) =>
+      executeSingleTool(
+        { id: 'call-1', name: 'file_read', arguments: {} },
+        {
+          ...configFor({ tools: [tool('file_read', big)], storage, taskId: 'taskP' }),
+          spilloverKeyPrefix,
+        }
+      )
+    const [a, b] = [await run('h1-'), await run('h2-')]
+    expect(a.spillover_ref).toBe('spillover://taskP/h1-call-1.json')
+    expect(b.spillover_ref).toBe('spillover://taskP/h2-call-1.json')
   })
 
   it('persists oversized output and replaces content with the summary JSON', async () => {
@@ -212,6 +228,8 @@ describe('executeSingleTool — T1.5 spillover wiring', () => {
       ],
       {
         ...configFor({ tools: [target], taskId: 'schema-task' }),
+        // LoopConfig.conversation is required; the batch reads its redirect flag.
+        conversation: makeFakeConversation(),
         loopController: new DefaultLoopController(),
         bridge: {
           nativeNames: new Set([reader.name(), 'clerum__tool_call']),

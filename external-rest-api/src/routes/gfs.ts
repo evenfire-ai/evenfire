@@ -1,4 +1,4 @@
-import { Router } from 'express'
+import express, { Router } from 'express'
 import type { NextFunction, Request, Response } from 'express'
 import { type AugmentedRequest, ipKeyGenerator, rateLimit } from 'express-rate-limit'
 import { randomUUID } from 'node:crypto'
@@ -220,6 +220,12 @@ export function createGfsEdgeLimiter(
     },
   })
 }
+
+// A base64 file write is the only large JSON this service accepts. The cap is the
+// one the next hops enforce: client_max_body_size of profile-control-funnel
+// (deploy/base/profiles/configmaps.yaml) and GFS_MAX_WRITE_BODY_BYTES of gfsc
+// (deploy/base/control-plane/host-context-controller.yaml).
+const GFS_WRITE_JSON_LIMIT_BYTES = 24 * 1024 * 1024
 
 export function createGfsRouter(options: GfsRouterOptions = {}): Router {
   const router = Router()
@@ -447,6 +453,12 @@ export function createGfsRouter(options: GfsRouterOptions = {}): Router {
     }
   })
 
+  // app.ts keeps these two routes out of the general JSON parser, so their body is
+  // read here, after requireAuth.
+  const writeJsonParser = express.json({ limit: GFS_WRITE_JSON_LIMIT_BYTES, inflate: false })
+  router.post('/me/gfs/resources/:id/children', writeJsonParser)
+  router.put('/me/gfs/resources/:id/content', writeJsonParser)
+
   router.post('/me/gfs/resources/:id/children', async (req: AuthedRequest, res, next) => {
     try {
       const data = await gfsControlApiRequest(
@@ -512,6 +524,10 @@ export function createGfsRouter(options: GfsRouterOptions = {}): Router {
         })
       )
       res.status(upstream.status)
+      if (upstream.status >= 200 && upstream.status < 300) {
+        const version = upstream.headers.get('x-gfs-version')
+        if (version) res.setHeader('x-gfs-version', version)
+      }
       for (const header of STREAM_HEADERS) {
         const value = upstream.headers.get(header)
         if (value) res.setHeader(header, value)
@@ -527,6 +543,7 @@ export function createGfsRouter(options: GfsRouterOptions = {}): Router {
         res
       )
     } catch (error) {
+      if (!res.headersSent) res.removeHeader('x-gfs-version')
       forwardControlApiError(error, res, next)
     }
   })

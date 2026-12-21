@@ -79,6 +79,7 @@ vi.mock('electron', () => ({
     }
   },
   app: {
+    getAppPath: () => '/Applications/Evenfire.app/Contents/Resources/app.asar',
     dock: undefined,
     isPackaged: false,
     isReady: () => true,
@@ -106,6 +107,8 @@ vi.mock('electron', () => ({
     removeHandler: vi.fn(),
   },
   nativeTheme: { shouldUseDarkColors: false, on: vi.fn() },
+  // main.ts installs the file-host request guard on the default session.
+  session: { defaultSession: { webRequest: { onBeforeRequest: vi.fn() } } },
   powerMonitor: { on: vi.fn() },
   Notification: vi.fn(),
   clipboard: { writeText: vi.fn() },
@@ -244,6 +247,35 @@ describe('main.ts GFS navigation-generation composition', () => {
       expect(harness.registeredLogout).toBeTypeOf('function')
       expect(harness.windows).toHaveLength(1)
     })
+  })
+
+  it('installs the file-host request guard on the default session before the main window loads', async () => {
+    const { session } = await import('electron')
+    const onBeforeRequest = vi.mocked(session.defaultSession.webRequest.onBeforeRequest)
+    const mainWindow = harness.windows[0]
+    await vi.waitFor(() => expect(mainWindow?.loadFile).toHaveBeenCalled())
+
+    expect(onBeforeRequest).toHaveBeenCalledTimes(1)
+    const [filter, listener] = onBeforeRequest.mock.calls[0] as unknown as [
+      { urls: string[] },
+      (details: { url: string }, callback: (response: { cancel: boolean }) => void) => void,
+    ]
+    expect(filter).toEqual({ urls: ['file://*/*'] })
+    expect(onBeforeRequest.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(mainWindow!.loadFile).mock.invocationCallOrder[0]!
+    )
+    const decide = (url: string) => {
+      const callback = vi.fn()
+      listener({ url }, callback)
+      return callback.mock.calls[0]?.[0]
+    }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    expect(decide('file://unc-probe-host.invalid/share/x.png')).toEqual({ cancel: true })
+    expect(decide('file:///app/ui-dist/assets/index.js')).toEqual({ cancel: false })
+    expect(warn).toHaveBeenCalledWith(
+      '[Desktop] Blocked a renderer request to a file: URL with a host'
+    )
+    warn.mockRestore()
   })
 
   it('keeps the frameless custom chrome square on Linux only', () => {

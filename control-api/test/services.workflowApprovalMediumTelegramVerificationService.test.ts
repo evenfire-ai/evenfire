@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
-import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
+import { ResourceService } from '../src/services/resourceService.js'
 import {
   confirmTelegramProviderEventChallenge,
   disableVerifiedMediumAccountWithTelegramAssociations,
@@ -11,6 +11,8 @@ import {
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
+  telegramApprovalTargetIdOrNull,
+  telegramProviderEventCodeHash,
   userCanAccessTelegramCommunicationChannel,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
@@ -31,6 +33,25 @@ const mockedWithTransaction = vi.mocked(withTransaction)
 const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)
 const mockedListTeams = vi.mocked(listTeams)
+
+type ClerumPlural = Parameters<ResourceService['getResource']>[0]
+
+// The channel read goes through the real ResourceService, so each failure is
+// the error that service raises for that Kubernetes answer (see the Slack twin
+// in services.workflowApprovalMediumSlackVerificationService.test.ts).
+function gatewayOverCustomApi(getNamespacedCustomObject: () => Promise<unknown>) {
+  const customApi = {
+    getNamespacedCustomObject: vi.fn(getNamespacedCustomObject),
+    listNamespacedCustomObject: vi.fn(),
+  }
+  const resources = new ResourceService(customApi as never, 'control-plane', {
+    communicationchannels: 'channels',
+  })
+  const getResource = vi.fn((plural: ClerumPlural, name: string, namespace?: string) =>
+    resources.getResource(plural, name, namespace)
+  )
+  return { gateway: { getResource } as never, getResource, customApi }
+}
 
 function telegramProviderTarget(hostRef = 'agent-a') {
   return {
@@ -209,13 +230,89 @@ describe('Telegram workflow approval medium verification', () => {
     await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(false)
   })
 
+  it('a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
+    const gateway = new MockGateway('channels')
+    await seedTelegramChannel(gateway)
+    const input = {
+      gateway: gateway as never,
+      userId: 'user-1',
+      hostRef: 'agent-a',
+      channelName: 'agent-a-telegram',
+      channelNamespace: 'channels',
+    }
+
+    await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(true)
+
+    gateway.failGetResource(
+      'communicationchannels',
+      Object.assign(new Error('apiserver unavailable'), { statusCode: 503 })
+    )
+    await expect(userCanAccessTelegramCommunicationChannel(input)).rejects.toMatchObject({
+      statusCode: 503,
+    })
+
+    await expect(
+      userCanAccessTelegramCommunicationChannel({ ...input, channelName: 'missing-telegram' })
+    ).resolves.toBe(false)
+  })
+
+  it('only a missing channel means not linked', async () => {
+    const accessInput = (gateway: never, channelNamespace = 'channels') => ({
+      gateway,
+      userId: 'user-1',
+      hostRef: 'agent-a',
+      channelName: 'agent-a-telegram',
+      channelNamespace,
+    })
+    mockedGetUserAgents.mockClear()
+
+    const missing = gatewayOverCustomApi(async () => {
+      throw Object.assign(new Error('HTTP-Code: 404 Message: not found'), { code: 404 })
+    })
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(missing.gateway))
+    ).resolves.toBe(false)
+    expect(missing.getResource).toHaveBeenCalledTimes(1)
+    expect(missing.customApi.getNamespacedCustomObject).toHaveBeenCalledTimes(1)
+
+    const serverError = Object.assign(new Error('HTTP-Code: 503 Message: service unavailable'), {
+      code: 503,
+    })
+    const unavailable = gatewayOverCustomApi(async () => {
+      throw serverError
+    })
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(unavailable.gateway))
+    ).rejects.toBe(serverError)
+    expect(unavailable.getResource).toHaveBeenCalledTimes(1)
+
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    const timedOut = gatewayOverCustomApi(async () => {
+      throw timeout
+    })
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(timedOut.gateway))
+    ).rejects.toBe(timeout)
+    expect(timedOut.getResource).toHaveBeenCalledTimes(1)
+
+    const outsideNamespace = gatewayOverCustomApi(async () => ({}))
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(outsideNamespace.gateway, 'other-ns'))
+    ).rejects.toThrow('Namespace not allowed: other-ns')
+    expect(outsideNamespace.getResource).toHaveBeenCalledTimes(1)
+    expect(outsideNamespace.customApi.getNamespacedCustomObject).not.toHaveBeenCalled()
+
+    // No case reached the access lookup: each one ended at the channel read.
+    expect(mockedGetUserAgents).not.toHaveBeenCalled()
+  })
+
   it('creates a target-scoped challenge with a provider-event pending marker', async () => {
     const gateway = new MockGateway('channels')
     await seedTelegramChannel(gateway)
     const [target] = (
       await listTelegramApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
     ).items
-    mockedQuery.mockResolvedValueOnce({
+    mockedQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 } as never).mockResolvedValueOnce({
       rows: [{ id: 'challenge-1', expiresAt: '2026-06-02T12:00:00.000Z' }],
       rowCount: 1,
     } as never)
@@ -227,12 +324,26 @@ describe('Telegram workflow approval medium verification', () => {
     })
 
     expect(challenge.code).toMatch(/^\d{6}$/)
-    expect(mockedQuery.mock.calls[0]![1]).toEqual([
+    expect(mockedQuery).toHaveBeenCalledTimes(2)
+    const seededChannel = (await gateway.getResource(
+      'communicationchannels',
+      'agent-a-telegram',
+      'channels'
+    )) as { spec: { hostRef?: unknown } }
+    expect(seededChannel.spec.hostRef).toBe('agent-a')
+    expect(target!.agentName).toBe('agent-a')
+    expect(String(mockedQuery.mock.calls[0]![0])).toContain('SET consumed_at = NOW()')
+    expect(mockedQuery.mock.calls[0]![1]).toEqual([telegramProviderEventCodeHash(challenge.code)])
+    expect(String(mockedQuery.mock.calls[1]![0])).toContain('ON CONFLICT (medium, code_hash)')
+    expect(String(mockedQuery.mock.calls[1]![0])).toContain('DO NOTHING')
+    expect(String(mockedQuery.mock.calls[1]![0])).toContain('issuing_host_ref')
+    expect(mockedQuery.mock.calls[1]![1]).toEqual([
       'user-1',
       TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
       target!.id,
-      expect.stringMatching(/^sha256:/),
+      telegramProviderEventCodeHash(challenge.code),
       expect.any(Number),
+      'agent-a',
     ])
   })
 
@@ -269,30 +380,21 @@ describe('Telegram workflow approval medium verification', () => {
     expect(accounts[0]?.providerChannelType).toBeNull()
   })
 
-  it('rejects provider confirmation when the receiving bot hostRef does not match the target', async () => {
+  it('answers challenge_not_found when the named channel does not exist', async () => {
     const gateway = new MockGateway('channels')
     await seedTelegramChannel(gateway, 'agent-a')
-    const [target] = (
-      await listTelegramApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
-    ).items
-    const codeHash = createChallengeCodeHash({
-      userId: 'user-1',
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code: '123456',
-      saltHex: 'abcd'.repeat(8),
-    })
+    const getResource = vi.spyOn(gateway, 'getResource')
+    const missingTargetId = telegramApprovalTargetIdOrNull('channels', 'agent-b-telegram')
+    if (!missingTargetId) throw new Error('agent-b-telegram is not a Kubernetes name')
     mockedQuery.mockResolvedValueOnce({
       rows: [
         {
           id: 'challenge-1',
           userId: 'user-1',
           userEmail: 'user@example.com',
-          targetId: target!.id,
-          codeHash,
+          targetId: missingTargetId,
           isExpired: false,
           consumedAt: null,
-          attempts: 0,
         },
       ],
       rowCount: 1,
@@ -301,13 +403,21 @@ describe('Telegram workflow approval medium verification', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
         providerChannelType: 'private',
         providerTarget: telegramProviderTarget('agent-b'),
       })
-    ).resolves.toEqual({ ok: false, error: 'telegram_target_not_found' })
+    ).resolves.toEqual({ ok: false, error: 'challenge_not_found' })
+    // Witness: the lookup ran and the named channel was read once.
+    expect(mockedQuery).toHaveBeenCalledTimes(1)
+    expect(getResource).toHaveBeenCalledWith(
+      'communicationchannels',
+      'agent-b-telegram',
+      'channels'
+    )
     expect(mockedWithTransaction).not.toHaveBeenCalled()
     const channel = (await gateway.getResource(
       'communicationchannels',
@@ -321,12 +431,53 @@ describe('Telegram workflow approval medium verification', () => {
     })
   })
 
+  it("answers telegram_target_not_found when the body hostRef differs from the channel's", async () => {
+    const gateway = new MockGateway('channels')
+    await seedTelegramChannel(gateway, 'agent-a')
+    const [target] = (
+      await listTelegramApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
+    ).items
+    mockedQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: 'challenge-1',
+          userId: 'user-1',
+          userEmail: 'user@example.com',
+          targetId: target!.id,
+          isExpired: false,
+          consumedAt: null,
+        },
+      ],
+      rowCount: 1,
+    } as never)
+
+    await expect(
+      confirmTelegramProviderEventChallenge({
+        gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
+        code: '123456',
+        providerUserId: '777',
+        providerChannelId: '777',
+        providerChannelType: 'private',
+        providerTarget: {
+          hostRef: 'agent-b',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: 'agent-a-telegram',
+        },
+      })
+    ).resolves.toEqual({ ok: false, error: 'telegram_target_not_found' })
+    // Witness: the challenge lookup ran.
+    expect(mockedQuery).toHaveBeenCalledTimes(1)
+    expect(mockedWithTransaction).not.toHaveBeenCalled()
+  })
+
   it('rejects provider confirmation when Telegram private chat identity is inconsistent', async () => {
     const gateway = new MockGateway('channels')
 
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '778',

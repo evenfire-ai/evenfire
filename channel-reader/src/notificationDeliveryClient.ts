@@ -3,9 +3,12 @@ export type NotificationDeliveryMedium = 'telegram' | 'slack' | 'teams'
 type NotificationDeliveryBase = {
   id: string
   medium: NotificationDeliveryMedium
+  /** The recipient as control-api claims it: the Slack user id, the Telegram user id, or, for Teams, the person's Microsoft Entra object id in lower case. */
   providerUserId: string
   providerWorkspaceId?: string | null
   providerChannelId: string
+  /** Teams `serviceUrl` returned with the claim. */
+  serviceUrl?: string | null
   attempts: number
 }
 
@@ -44,6 +47,7 @@ export type WorkflowRunCompletedNotificationDelivery = NotificationDeliveryBase 
     providerChannelId: string
     providerWorkspaceId?: string | null
     providerConversationId?: string | null
+    serviceUrl?: string | null
     providerThreadId?: string | null
     hasDownloadableItems?: boolean
     completedAt?: string
@@ -83,6 +87,7 @@ export interface NotificationDeliveryClient {
     medium: NotificationDeliveryMedium
     providerChannelIds: string[]
     providerWorkspaceId?: string | null
+    communicationChannelRef?: string | null
     hostRef: string
     limit: number
   }): Promise<NotificationDelivery[]>

@@ -16,6 +16,7 @@ import type {
   ChannelAttachmentIngestMetadataV1,
   ChannelAttachmentReceiptV1,
   ProviderTargetIdentity,
+  UnresolvedNoticeReason,
 } from './types'
 
 /**
@@ -100,12 +101,28 @@ export interface MessageResponse {
  * routes send it. `code` is `approval_not_pending` when the request can no
  * longer be decided (unknown, no longer waiting, or expired), and
  * `denial_not_saved` when the denied call was cancelled and its request
- * consumed, but the denial could not be stored.
+ * consumed, but the denial could not be stored. `outcomeUnknown` is true only
+ * when the call threw (unreachable mcp-host, a dropped connection, an
+ * unparsable body), so mcp-host may have applied the decision; an answer with
+ * `success: false` is a known failure.
  */
-export interface ApprovalDecisionResult {
-  success: boolean
+export type ApprovalDecisionResult =
+  | { success: true }
+  | { success: false; error?: string; code?: string; outcomeUnknown: boolean }
+
+/** Normalizes a parsed approve or deny answer: its outcome is known. */
+function approvalDecisionResult(body: {
+  success?: boolean
   error?: string
   code?: string
+}): ApprovalDecisionResult {
+  if (body.success === true) return { success: true }
+  return {
+    success: false,
+    ...(body.error !== undefined ? { error: body.error } : {}),
+    ...(body.code !== undefined ? { code: body.code } : {}),
+    outcomeUnknown: false,
+  }
 }
 
 export interface WorkflowApprovalDecisionPayload {
@@ -171,11 +188,50 @@ export type SlackLinkSessionConfirmResponse =
       error?: string
     }
 
+/**
+ * Codes the Slack link-session confirm chain returns when it refuses a code
+ * before consuming the nonce. Sixteen are `{ ok: false, error }` answers of
+ * control-api: from `confirmMediumLinkSessionFromReader`
+ * (`control-api/src/services/workflowApprovalMediumLinkSessionService.ts`),
+ * from the route's `validateSession` closure, and from the route's own checks
+ * before the session is read
+ * (`control-api/src/routes/mcp-host/user-approval-requests.routes.ts`). Two,
+ * `rate_limit_unavailable` and `Too Many Requests`, are bodies of control-api's
+ * rate limit middleware (`control-api/src/middleware/rateLimitMiddleware.ts`)
+ * that carry no `ok` field; mcp-host's enrollment client keeps `body.error`
+ * whenever `body.ok` is not true, so they arrive as codes too. mcp-host passes
+ * each one through as a 409. Any other non-ok answer (any other control-api 5xx, a
+ * dynamic error text, mcp-host's own texts and statuses) leaves the outcome
+ * unknown. Codes the chain returns only for another medium are not here:
+ * channel-reader always confirms with `medium: 'slack'`.
+ */
+export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
+  new Set([
+    'slack_workspace_id_required',
+    'provider_channel_id_required',
+    'communication_channel_ref_required',
+    'invalid_nonce',
+    'link_session_not_found',
+    'link_session_consumed',
+    'link_session_expired',
+    'link_session_workspace_mismatch',
+    'link_session_channel_mismatch',
+    'medium_identity_already_bound',
+    'invalid_communication_channel_ref',
+    'slack_target_not_ready',
+    'slack_target_not_found',
+    'communication_channel_not_found',
+    'channel_host_not_allowed',
+    'link_session_rate_limited',
+    'rate_limit_unavailable',
+    'Too Many Requests',
+  ])
+)
+
 export type TeamsLinkSessionConfirmResponse =
   | {
       ok: true
       account?: unknown
-      replyInThreads?: boolean | null
     }
   | {
       ok?: false
@@ -186,6 +242,17 @@ export interface ChannelReaderRuntimeSource {
   channelType: 'telegram' | 'email' | 'slack' | 'teams'
   channelId: string
   sender: string
+}
+
+/**
+ * The origin of a cron result as mcp-host returns it: the runtime source of
+ * the turn that created the job, plus that turn's provider target when it had
+ * one (mcp-host copies it into the job origin).
+ */
+export interface CronResultOrigin extends ChannelReaderRuntimeSource {
+  providerTarget?: ProviderTargetIdentity
+  /** Teams `serviceUrl` of the turn that created the job, returned by the Host. */
+  serviceUrl?: string | null
 }
 
 export interface RPCClientOptions {
@@ -457,7 +524,7 @@ export class RPCClient {
             },
           }
         }
-        console.error('[RPC] Attachment ingest network error:', error)
+        logCaughtError('error', 'attachment_ingest_network_error', error)
         return {
           ok: false,
           error: {
@@ -499,7 +566,7 @@ export class RPCClient {
       ...(options?.traceContext ? { traceContext: options.traceContext } : {}),
     }
 
-    console.log(`[RPC] Sending message to mcp-host: ${message.messageId}`)
+    console.log(`[RPC] Sending ${message.channelType} message to mcp-host`)
 
     const query = options?.async ? '?async=true' : ''
     const startedAt = Date.now()
@@ -512,6 +579,12 @@ export class RPCClient {
           method: 'POST',
           headers: this.runtimeHeaders(message),
           body: JSON.stringify(payload),
+          // An async create only enqueues the task, so it answers quickly; bound
+          // each attempt like the other runtime calls, so that a Host that does
+          // not answer does not block the conversation's queue. The Host may
+          // still run a create that timed out here (#1918). A synchronous create
+          // waits for the whole run and gets no timeout.
+          ...(options?.async === true ? { signal: AbortSignal.timeout(15_000) } : {}),
         })
 
         if (response.status === 503) {
@@ -558,9 +631,10 @@ export class RPCClient {
             console.log(`[RPC] Message processed successfully by ${result.model}`)
           }
         } else {
-          console.error(
-            `[RPC] Message processing failed: ${result.error?.message ?? 'unknown error'}`
-          )
+          logCaughtError('error', 'create_refused', result.error?.message || 'no error message', {
+            channelType: message.channelType,
+            errorCode: result.error?.code ?? null,
+          })
         }
 
         return result
@@ -579,9 +653,16 @@ export class RPCClient {
     }
   }
 
-  async authorizeProviderMessage(
-    identity: ProviderIdentity
-  ): Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }> {
+  /**
+   * Ask mcp-host whether this sender may use the agent here. `noticeReason` says
+   * why an 'unresolved' sender was refused. It is absent when mcp-host sends
+   * none, as older versions do, or a value this version does not know.
+   */
+  async authorizeProviderMessage(identity: ProviderIdentity): Promise<{
+    authorized: boolean
+    reason?: 'unresolved' | 'error'
+    noticeReason?: UnresolvedNoticeReason
+  }> {
     try {
       const response = await fetch(`${this.baseUrl}/v1/runtime/provider-messages/authorize`, {
         method: 'POST',
@@ -593,13 +674,49 @@ export class RPCClient {
         }),
         body: JSON.stringify({ providerIdentity: identity }),
       })
-      if (!response.ok) return { authorized: false, reason: 'error' }
-      const body = (await response.json()) as { authorized?: unknown; reason?: unknown } | null
-      if (!body || typeof body !== 'object') return { authorized: false, reason: 'error' }
+      if (!response.ok) {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'provider_authorization_not_ok',
+            medium: identity.medium,
+            status: response.status,
+          })
+        )
+        return { authorized: false, reason: 'error' }
+      }
+      const body = (await response.json()) as {
+        authorized?: unknown
+        reason?: unknown
+        noticeReason?: unknown
+      } | null
+      if (!body || typeof body !== 'object') {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'provider_authorization_body_undecided',
+            medium: identity.medium,
+            status: response.status,
+          })
+        )
+        return { authorized: false, reason: 'error' }
+      }
       if (body.authorized === true) return { authorized: true }
-      return body.reason === 'unresolved'
-        ? { authorized: false, reason: 'unresolved' }
-        : { authorized: false, reason: 'error' }
+      if (body.reason === 'unresolved') {
+        const { noticeReason } = body
+        return noticeReason === 'no_match' || noticeReason === 'missing_channel_grant'
+          ? { authorized: false, reason: 'unresolved', noticeReason }
+          : { authorized: false, reason: 'unresolved' }
+      }
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          msg: 'provider_authorization_body_undecided',
+          medium: identity.medium,
+          status: response.status,
+        })
+      )
+      return { authorized: false, reason: 'error' }
     } catch (error) {
       logCaughtError('warn', 'provider_authorization_failed', error)
       return { authorized: false, reason: 'error' }
@@ -640,12 +757,16 @@ export class RPCClient {
           ...(forwardedShellAction ? { shellAction: forwardedShellAction } : {}),
         }),
       })
-      return (await response.json()) as ApprovalDecisionResult
+      return approvalDecisionResult(
+        (await response.json()) as { success?: boolean; error?: string; code?: string }
+      )
     } catch (error) {
       logCaughtError('error', 'rpc_approval_failed', error)
+      // The call threw: mcp-host may or may not have applied the approval.
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
+        outcomeUnknown: true,
       }
     }
   }
@@ -675,12 +796,16 @@ export class RPCClient {
           channelId,
         }),
       })
-      return (await response.json()) as ApprovalDecisionResult
+      return approvalDecisionResult(
+        (await response.json()) as { success?: boolean; error?: string; code?: string }
+      )
     } catch (error) {
       logCaughtError('error', 'rpc_denial_failed', error)
+      // The call threw: mcp-host may or may not have applied the denial.
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
+        outcomeUnknown: true,
       }
     }
   }
@@ -832,6 +957,7 @@ export class RPCClient {
     medium: NotificationDeliveryMedium
     providerChannelIds: string[]
     providerWorkspaceId?: string | null
+    communicationChannelRef?: string | null
     hostRef: string
     limit: number
   }): Promise<NotificationDelivery[]> {
@@ -969,7 +1095,7 @@ export class RPCClient {
     providerChannelType?: string | null
     providerChannelTitle?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string; refused: boolean }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -1004,18 +1130,23 @@ export class RPCClient {
         ...(body.account !== undefined ? { account: body.account } : {}),
       }
     }
+    const error =
+      body && typeof body === 'object' && 'error' in body && body.error
+        ? String(body.error)
+        : `slack_verification_failed_${response.status}`
     return {
       ok: false,
-      error:
-        body && typeof body === 'object' && 'error' in body && body.error
-          ? String(body.error)
-          : `slack_verification_failed_${response.status}`,
+      error,
+      // A refusal is a 409 carrying one of the chain's refusal codes; mcp-host
+      // answers every refused confirm with 409, whatever control-api's status.
+      refused: response.status === 409 && SLACK_LINK_SESSION_REFUSAL_CODES.has(error),
     }
   }
 
   async confirmTeamsLinkSession(params: {
     nonce: string
     providerUserId: string
+    providerDirectoryUserId?: string | null
     providerWorkspaceId: string
     providerChannelId: string
     providerChannelType?: string | null
@@ -1024,9 +1155,7 @@ export class RPCClient {
     providerTeamsChannelId?: string | null
     serviceUrl?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<
-    { ok: true; account?: unknown; replyInThreads?: boolean | null } | { ok: false; error: string }
-  > {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string; refused: boolean }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -1046,6 +1175,9 @@ export class RPCClient {
           nonce: params.nonce,
           medium: 'teams',
           providerUserId: params.providerUserId,
+          ...(params.providerDirectoryUserId
+            ? { providerDirectoryUserId: params.providerDirectoryUserId }
+            : {}),
           providerWorkspaceId: params.providerWorkspaceId,
           providerChannelId: params.providerChannelId,
           providerChannelType: params.providerChannelType ?? null,
@@ -1062,7 +1194,6 @@ export class RPCClient {
       return {
         ok: true,
         ...(body.account !== undefined ? { account: body.account } : {}),
-        ...(body.replyInThreads !== undefined ? { replyInThreads: body.replyInThreads } : {}),
       }
     }
     return {
@@ -1071,6 +1202,7 @@ export class RPCClient {
         body && typeof body === 'object' && 'error' in body && body.error
           ? String(body.error)
           : `teams_verification_failed_${response.status}`,
+      refused: response.status === 409,
     }
   }
 
@@ -1110,12 +1242,14 @@ export class RPCClient {
   }
 
   /**
-   * Get pending cron task results for delivery.
+   * Get pending cron task results for delivery. Rejects when the request
+   * fails, mcp-host answers non-2xx, the body is not JSON, or the body has no
+   * `results` array.
    */
   async getCronResults(): Promise<
     Array<{
       id: string
-      origin: ChannelReaderRuntimeSource
+      origin: CronResultOrigin
       response: string
       attachments?: Attachment[]
       cronJobId: string
@@ -1124,29 +1258,16 @@ export class RPCClient {
       status?: 'completed'
     }>
   > {
-    try {
-      const response = await fetch(`${this.baseUrl}/v1/runtime/cron/results`, {
-        method: 'GET',
-        headers: this.runtimeHeaders(),
-      })
-      if (!response.ok) return []
-      const data = (await response.json()) as {
-        results: Array<{
-          id: string
-          origin: ChannelReaderRuntimeSource
-          response: string
-          attachments?: Attachment[]
-          cronJobId: string
-          cronJobName: string
-          timestamp: string
-          status?: 'completed'
-        }>
-      }
-      return data.results || []
-    } catch {
-      // Silent — cron results are best-effort
-      return []
+    const response = await fetch(`${this.baseUrl}/v1/runtime/cron/results`, {
+      method: 'GET',
+      headers: this.runtimeHeaders(),
+    })
+    if (!response.ok) throw new Error(`cron results read failed: HTTP ${response.status}`)
+    const data = (await response.json()) as { results?: unknown } | null
+    if (!Array.isArray(data?.results)) {
+      throw new Error('cron results read failed: malformed response body')
     }
+    return data.results
   }
 
   /**

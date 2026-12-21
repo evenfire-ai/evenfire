@@ -249,4 +249,135 @@ describe('useAppController team context', () => {
     expect(app.result.current.currentTeamId).toBe('team-2')
     expect(app.result.current.navItem).toBe(DESKTOP_ROUTES.files)
   })
+
+  it('invalidates an artifact presentation fence across a team switch and return', async () => {
+    const { handle } = installAppControllerClerum()
+    const initial = await window.clerum.auth.getSessionState()
+    handle.getSessionState.mockResolvedValue({ ...initial, sandboxUiSessionEpoch: 10001 })
+    const switchTeam = handle.switchTeam.getMockImplementation() as typeof window.clerum.team.switch
+    handle.switchTeam.mockImplementation(async teamId => ({
+      ...(await switchTeam(teamId)),
+      sandboxUiSessionEpoch: 10001,
+    }))
+    const app = renderAppController()
+    unmount = app.unmount
+    await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
+    await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
+    const {
+      artifactPresentationScope: scope,
+      artifactPresentationRevision: revision,
+      getHostAuthorityEpoch,
+      isArtifactPresentationScopeCurrent: current,
+    } = app.result.current
+    const epoch = getHostAuthorityEpoch('agent-x')
+    expect(current(scope, revision, 'agent-x', epoch)).toBe(true)
+    await act(async () => {
+      await app.result.current.handleEnsureTeamContext({ teamId: 'team-2' })
+    })
+    expect(handle.switchTeam).toHaveBeenCalledWith('team-2')
+    expect(current(scope, revision, 'agent-x', epoch)).toBe(false)
+    await act(async () => {
+      await app.result.current.handleEnsureTeamContext({ teamId: HARNESS_ME.teamId })
+    })
+    expect(app.result.current.currentTeamId).toBe(HARNESS_ME.teamId)
+    expect(current(scope, revision, 'agent-x', epoch)).toBe(false)
+    const now = app.result.current
+    expect(
+      now.isArtifactPresentationScopeCurrent(
+        now.artifactPresentationScope,
+        now.artifactPresentationRevision,
+        'agent-x',
+        now.getHostAuthorityEpoch('agent-x')
+      )
+    ).toBe(true)
+  })
+
+  it('fences an old conversation in a same-turn A to B to A selection', async () => {
+    installAppControllerClerum()
+    const app = renderAppController()
+    unmount = app.unmount
+    await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
+    await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
+    act(() => {
+      app.result.current.handleSelectChatAgent('agent-x', { chatId: 'chat-a', selectLatest: false })
+    })
+    await waitFor(() => expect(app.result.current.activeChatId).toBe('chat-a'))
+    await waitFor(() =>
+      expect(
+        app.result.current.isChatPresentationCurrent(
+          'chat-a',
+          'agent-x',
+          app.result.current.chatPresentationRevision
+        )
+      ).toBe(true)
+    )
+    const before = app.result.current.chatPresentationRevision
+    const current = app.result.current.isChatPresentationCurrent
+    act(() => {
+      app.result.current.handleSelectChatAgent('agent-x', { chatId: 'chat-a', selectLatest: false })
+      expect(current('chat-a', 'agent-x', before)).toBe(true)
+      app.result.current.handleSelectChatAgent('agent-x', { chatId: 'chat-b', selectLatest: false })
+      app.result.current.handleSelectChatAgent('agent-x', { chatId: 'chat-a', selectLatest: false })
+      expect(current('chat-a', 'agent-x', before)).toBe(false)
+    })
+  })
+
+  it('does not treat the signed-out renderer scope as eligible for retained presentation', async () => {
+    const { handle } = installAppControllerClerum()
+    const app = renderAppController()
+    unmount = app.unmount
+    await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
+    handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 2 })
+    handle.getSessionState.mockResolvedValue({ authenticated: false, me: null })
+    await act(async () => {
+      await app.result.current.handleLogout()
+    })
+    await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
+    const now = app.result.current
+    expect(
+      now.isArtifactPresentationScopeCurrent(
+        now.artifactPresentationScope,
+        now.artifactPresentationRevision,
+        'agent-x',
+        now.getHostAuthorityEpoch('agent-x')
+      )
+    ).toBe(false)
+  })
+
+  it('does not bind retained presentation to a rejected same-epoch account publication', async () => {
+    const { handle } = installAppControllerClerum()
+    const initial = await window.clerum.auth.getSessionState()
+    if (!initial.me) throw new Error('expected fixture account')
+    handle.getSessionState.mockResolvedValue({ ...initial, sandboxUiSessionEpoch: 20000 })
+    const app = renderAppController()
+    unmount = app.unmount
+    await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
+    const first = app.result.current
+    expect(
+      first.isArtifactPresentationScopeCurrent(
+        first.artifactPresentationScope,
+        first.artifactPresentationRevision,
+        'agent-x',
+        first.getHostAuthorityEpoch('agent-x')
+      )
+    ).toBe(true)
+    handle.getSessionState.mockResolvedValue({
+      ...initial,
+      sandboxUiSessionEpoch: 20000,
+      me: { ...initial.me, id: 'different-fixture-account' },
+    })
+    await act(async () => {
+      await app.result.current.loadSession()
+    })
+    expect(app.result.current.me?.id).toBe('different-fixture-account')
+    const next = app.result.current
+    expect(
+      next.isArtifactPresentationScopeCurrent(
+        next.artifactPresentationScope,
+        next.artifactPresentationRevision,
+        'agent-x',
+        next.getHostAuthorityEpoch('agent-x')
+      )
+    ).toBe(false)
+  })
 })

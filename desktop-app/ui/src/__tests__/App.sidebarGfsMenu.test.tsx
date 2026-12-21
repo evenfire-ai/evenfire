@@ -18,11 +18,14 @@ import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
 import { ERROR_TOAST_DURATION_MS } from '@constants/toasts'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import { installEditorCloseGuard } from '@lib/editor/closeGuard'
+import { destroyEditorDocumentOwner, editorDocumentOwner } from '@lib/editor/documentOwner'
 import { resolveGfsPreview } from '@lib/gfsPreview'
 import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
 import { withPermissionGate } from '@lib/gfsResourceMenuPermissionGate'
 import { gfsRowActionAvailability } from '@lib/gfsRowActionAvailability'
+import { desktopQueryClient } from '@lib/queryClient'
 import { App } from '@/App'
 import {
   accessibleResource,
@@ -37,15 +40,20 @@ import {
   resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
+import { type WatchServerLike, newWatchHarness } from '@/gfs/__fixtures__/mainWatchHarness'
 import {
   appServiceAffordanceProducer,
   heldPermissionResponse,
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
 import { GfsClient } from '../../../src/gfs/uriHandler.js'
+import type { GfsWatchEvent } from '../../../src/types.js'
 import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../testSupport/appService.nativeCommitTestHarness'
+import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'
+import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import {
   type ChromiumFocusShim,
@@ -56,7 +64,13 @@ import {
 import { type PointerDriver, createPointerDriver } from './__fixtures__/pointerDriver'
 
 // The real App: real SidebarNav, FileExplorerTree, GfsActionHost, FilesPage
-// and SandboxUiPage. Only `window.clerum.*` is stubbed.
+// and SandboxUiPage. Tests control the bridge and, where needed, import timing.
+
+const toolbarLoad = vi.hoisted(() => ({ wait: undefined as Promise<void> | undefined }))
+vi.mock('@components/EditorMarkdownToolbar', async importOriginal => {
+  await toolbarLoad.wait
+  return importOriginal()
+})
 
 const frames: FrameRequestCallback[] = []
 let compact = false
@@ -137,11 +151,44 @@ async function flushFrames() {
   }
 }
 
-function installBridge(desktopEnvironmentHandoffProducer?: any) {
+function installBridge(
+  desktopEnvironmentHandoffProducer?: any,
+  editorReady = false,
+  notesName = 'notes.txt'
+) {
   const { handle } = installAppControllerClerum({
     agentNames: ['agent-x'],
     desktopEnvironmentHandoffProducer,
+    ...(editorReady
+      ? {
+          runtimeConfigState: {
+            configured: true,
+            isLocalhost: false,
+            selectorVisible: true,
+            activeOptionId: null,
+            currentConfig: {
+              externalRestApiBaseUrl: 'https://service.example.test',
+              rpcProxyBaseUrl: '',
+            },
+            envKey: 'dev',
+            storagePath: '/harness/runtime-configs',
+            options: [],
+          },
+        }
+      : {}),
   })
+  if (editorReady) {
+    const original = handle.getSessionState.getMockImplementation()! as () => Promise<object>
+    handle.getSessionState.mockImplementation(async () => ({
+      ...(await original()),
+      sandboxUiSessionEpoch: 1,
+      editorService: {
+        environmentKey: 'dev',
+        restRouteBase: 'https://service.example.test',
+        configuredRpcOrigin: null,
+      },
+    }))
+  }
   // Main's generation is the one its session state publishes.
   const sessionState = handle.getSessionState as () => Promise<{ sessionGeneration: number }>
   handle.getSessionGeneration.mockImplementation(
@@ -197,7 +244,7 @@ function installBridge(desktopEnvironmentHandoffProducer?: any) {
   }
   bridge.pluginSdk = { onOpenGfsResource: vi.fn(() => vi.fn()) }
   // The listing follows what the rename receipt says the server now holds.
-  const notes = { name: 'notes.txt', version: 3 }
+  const notes = { name: notesName, version: 3 }
   bridge.gfs = {
     ...(bridge.gfs ?? {}),
     listAccessible: vi.fn(async () =>
@@ -362,12 +409,774 @@ describe('App sidebar GFS resource menu', () => {
   afterEach(async () => {
     vi.useRealTimers()
     cleanup()
+    destroyEditorDocumentOwner(document)
     await new Promise(resolve => window.setTimeout(resolve, 0))
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     uninstallMockClerum()
     await cleanupNativeCommitTestHarness()
   })
+
+  async function openRecoveryEditor() {
+    const name = 'notes.txt'
+    const { bridge } = installBridge(undefined, true, name)
+    const producer = await createEditorProducerComposition({
+      resourceId: NOTES_ID,
+      name,
+      text: 'accepted\nbase',
+      restA: 'https://service.example.test',
+    })
+    const state = producer.state as typeof producer.state & { sessionGenerationValue: number }
+    state.me = { ...state.me, ...SIGNED_IN_USER, role: 'member' }
+    state.sandboxUiSessionEpoch = 1
+    state.sessionGenerationValue = 1
+    bridge.auth.getSessionState = vi.fn(producer.session)
+    bridge.auth.getSessionGeneration = vi.fn(async () => state.sessionGenerationValue)
+    let notifySessionCleared: (() => void) | undefined
+    bridge.auth.onSessionCleared = vi.fn((listener: () => void) => {
+      notifySessionCleared = listener
+      return vi.fn()
+    })
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    bridge.window = {
+      getControlsState: vi.fn(async () => ({ isMaximized: false, isFullScreen: false })),
+      onControlsStateChange: vi.fn(() => vi.fn()),
+      getVisibility: vi.fn(async () => ({ visible: true, focused: true })),
+      onVisibilityChange: vi.fn(() => vi.fn()),
+      showEditorClosePrompt: vi.fn(async () => ({ kind: 'resolve' })),
+    }
+    let notifyWatch: ((event: GfsWatchEvent) => void) | undefined
+    bridge.gfsWatch = {
+      open: vi.fn(async (listener: (event: GfsWatchEvent) => void) => {
+        notifyWatch = listener
+        return { setSubscriptions: vi.fn(async () => ({})), close: vi.fn(async () => {}) }
+      }),
+    }
+    const read = vi.fn(producer.bridge.editorRead)
+    const save = vi.fn(producer.bridge.editorSave)
+    Object.assign(bridge.gfs, {
+      editorRead: read,
+      editorSave: save,
+      editorResolve: producer.bridge.editorResolve,
+    })
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    await flushFrames()
+    const menu = await openRowMenu(name)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    const editor = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: `Edit ${name}` })
+    expect(editor.value).toBe('accepted\nbase')
+    const entry = editorDocumentOwner(document).getLiveEntryForLifecycle(
+      read.mock.calls[0]![0].workspace.workspaceIncarnation,
+      read.mock.calls[0]![0].entryIncarnation
+    )!
+    const deliverWatchEvents = (watchEvents: GfsWatchEvent[]) =>
+      act(() => {
+        if (!notifyWatch) throw new Error('App did not register its watch listener')
+        for (const event of watchEvents) notifyWatch(event)
+      })
+    const publishNextSession = async () => {
+      if (!notifySessionCleared) throw new Error('App did not register its session listener')
+      state.sessionGenerationValue += 1
+      await act(async () => notifySessionCleared?.())
+      await waitFor(() =>
+        expect(editorDocumentOwner(document).getWorkspace()?.workspace.generationFloor).toBe(
+          state.sessionGenerationValue
+        )
+      )
+    }
+    return {
+      producer,
+      editor,
+      reader: entry.value.reader,
+      read,
+      save,
+      entry,
+      deliverWatchEvents,
+      publishNextSession,
+    }
+  }
+
+  it.each([
+    ['lost', 'matching'],
+    ['lost', 'foreign'],
+    ['accepted without verification', 'matching'],
+    ['accepted without verification', 'foreign'],
+  ] as const)(
+    'Zach R5-M2: Check file after %s reads %s bytes without a write or consent',
+    async (scenario, bytes) => {
+      const { producer, editor, reader, read, save } = await openRecoveryEditor()
+      const accepted = 'accepted\nlocal'
+      if (scenario === 'lost') {
+        producer.server.setSaveMode('lost')
+      } else {
+        const fetch = producer.fetcher.getMockImplementation()!
+        let staleContent: Response | null = null
+        producer.fetcher.mockImplementation(async (input, init) => {
+          const url = String(input)
+          if (init?.method === 'PUT') {
+            const response = await fetch(input, init)
+            const body = await response.json()
+            delete body.data.version
+            const incomplete = Response.json(body, { status: response.status })
+            Object.defineProperty(incomplete, 'url', { value: url })
+            return incomplete
+          }
+          if (!new URL(url).pathname.endsWith('/gfs/resolve') && staleContent) {
+            const response = staleContent
+            staleContent = null
+            return response
+          }
+          return fetch(input, init)
+        })
+        const initial = producer.requests.find(request => !request.route.endsWith('/gfs/resolve'))!
+        staleContent = await fetch(new URL(initial.route, producer.restA))
+      }
+      fireEvent.change(editor, { target: { value: accepted } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      const result = scenario === 'lost' ? 'unknown' : 'success_unverified'
+      await waitFor(() => expect(reader.saveResult()).toEqual({ kind: result }))
+      expect(reader.status()).toBe('ready')
+      expect(editor.value).toBe(accepted)
+      expect(producer.server.current()).toEqual({ version: 2, text: accepted })
+      expect(save).toHaveBeenCalledTimes(1)
+      const reads = read.mock.calls.length
+      if (bytes === 'foreign') producer.server.externalWrite('foreign\nupdate')
+      fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(reads + 1))
+      await waitFor(() => expect(reader.status()).toBe('ready'))
+      expect(editor.value).toBe(accepted)
+      expect(reader.hasConflictChoice()).toBe(false)
+      expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(1)
+      expect(reader.view()).toMatchObject({ verifiedFloor: bytes === 'foreign' ? 3 : 2 })
+      if (scenario === 'lost' && bytes === 'matching') {
+        expect(reader.hasUnresolvedText()).toBe(false)
+        expect(reader.mayStillChange()).toBe(false)
+        expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+        expect(screen.getByText('The Save result is unknown.')).toBeTruthy()
+      } else {
+        expect(reader.hasUnresolvedText()).toBe(true)
+        const dialog = screen.getByRole('dialog', { name: 'Resolve file change' })
+        expect(within(dialog).getByRole('button', { name: 'Continue editing' })).toBeTruthy()
+        expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+      }
+    }
+  )
+
+  it('Zach R5-M2: a degraded watch still needs a Check file after its fallback read succeeds', async () => {
+    vi.doMock('electron', () => ({ app: { isReady: () => false, isPackaged: false } }))
+
+    const watch = await newWatchHarness()
+    const key = mainDriveKey('file', NOTES_ID)
+    await watch.start()
+    let rejected: GfsWatchEvent[]
+    let resync: GfsWatchEvent[]
+    let otherRejection: GfsWatchEvent[]
+    try {
+      await watch.login()
+      await watch.subscribe([key])
+      const start = watch.owner().events.length
+      const server = watch.server as WatchServerLike & { getPolicy: () => unknown }
+      server.getPolicy = () => ({ kind: 'error', status: 403, code: 'gfs_operator_link_invalid' })
+      server.frame({ type: 'stream.closing', reason: 'reauthorize' })
+      await watch.settle()
+      await watch.fireNext()
+      rejected = watch.owner().events.slice(start)
+      expect(rejected).toContainEqual({ type: 'rejected', keys: [key] })
+      server.getPolicy = () => ({ kind: 'ready' })
+      const recover = watch.owner().events.length
+      await watch.fireNext()
+      resync = watch.owner().events.slice(recover)
+      expect(resync).toContainEqual({ type: 'resync', keys: [key] })
+      const other = mainDriveKey('file', REPORTS_ID)
+      await watch.subscribe([other])
+      const unrelated = watch.owner().events.length
+      server.getPolicy = () => ({ kind: 'error', status: 403, code: 'gfs_operator_link_invalid' })
+      server.frame({ type: 'stream.closing', reason: 'reauthorize' })
+      await watch.settle()
+      await watch.fireNext()
+      otherRejection = watch.owner().events.slice(unrelated)
+      expect(otherRejection).toContainEqual({ type: 'rejected', keys: [other] })
+    } finally {
+      await watch.stop()
+    }
+    const { producer, editor, reader, read, entry, deliverWatchEvents, publishNextSession } =
+      await openRecoveryEditor()
+    deliverWatchEvents(otherRejection)
+    expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+    expect(read).toHaveBeenCalledTimes(1)
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    deliverWatchEvents(rejected)
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    expect(editor.value).toBe('accepted draft')
+    expect(reader.hasConflictChoice()).toBe(false)
+    expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+    expect(screen.getByRole('button', { name: 'Check file' })).toBeTruthy()
+    deliverWatchEvents(resync)
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+    expect(editor.value).toBe('accepted draft')
+
+    deliverWatchEvents(rejected)
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(5))
+    await waitFor(() => expect(reader.status()).toBe('ready'))
+    expect(screen.getByRole('button', { name: 'Check file' })).toBeTruthy()
+    await publishNextSession()
+    await flushFrames()
+    await waitFor(() => expect(screen.queryByText('Loading session…')).toBeNull())
+    const tabs = within(screen.getByRole('toolbar', { name: 'Workspace tabs' }))
+    const user = userEvent.setup()
+    await user.click(tabs.getByRole('button', { name: 'New chat' }))
+    await user.click(tabs.getByRole('button', { name: 'Editor' }))
+    const concealed = screen.queryByRole('region', { name: 'Editor unavailable' })
+    if (concealed) await user.click(within(concealed).getByRole('button', { name: 'Retry' }))
+    const returned = await screen.findByRole('textbox', { name: 'Edit notes.txt' })
+    expect(returned).toHaveProperty('value', 'accepted draft')
+    expect(
+      editorDocumentOwner(document).getLiveEntryForLifecycle(entry.workspaceId, entry.id)
+    ).toBe(entry)
+    expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+    expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+  })
+
+  it.each([false, true])(
+    'Zach R5-M1: the existing Discard and Check file can supply an exact replacement (held read: %s)',
+    async holdBeforeDiscard => {
+      const { producer, editor, reader, entry, read } = await openRecoveryEditor()
+      const owner = editorDocumentOwner(document)
+      fireEvent.change(editor, { target: { value: 'unsaved work' } })
+      // Establish the incompatible source before recovery. Every recovery click
+      // reads the same producer version, including the one after Discard.
+      producer.server.externalWrite('remote\r\nversion')
+      act(() => expect(owner.deliverWatch(entry.workspaceId, entry.id, entry.key, 1)).toBe(true))
+      await waitFor(() => expect(editor.readOnly).toBe(true))
+      expect(editor.value).toBe('unsaved work')
+      expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+      const version = producer.server.current()
+
+      let releaseRead: (() => void) | undefined
+      const disposeGuard = installEditorCloseGuard(window, owner)
+      try {
+        if (holdBeforeDiscard) {
+          let producerFinished!: () => void
+          const reached = new Promise<void>(resolve => {
+            producerFinished = resolve
+          })
+          const hold = new Promise<void>(resolve => {
+            releaseRead = resolve
+          })
+          read.mockImplementationOnce(async input => {
+            const result = await producer.bridge.editorRead(input)
+            producerFinished()
+            await hold
+            return result
+          })
+          fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+          await reached
+          expect(reader.status()).toBe('loading')
+          expect(editor.value).toBe('unsaved work')
+        }
+
+        const beforeUnload = new Event('beforeunload', { cancelable: true })
+        act(() => window.dispatchEvent(beforeUnload))
+        expect(beforeUnload.defaultPrevented).toBe(true)
+        const dialog = await screen.findByRole('dialog', {
+          name: 'Resolve editor work before closing',
+        })
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Discard draft' }))
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+        if (holdBeforeDiscard) await act(async () => releaseRead?.())
+        await waitFor(() => expect(reader.status()).toBe('ready'))
+        expect(editor.value).toBe('accepted\nbase')
+        expect(editor.readOnly).toBe(true)
+        expect(reader.sourceRestrictionState()).toBe('incompatible_source')
+        expect(reader.hasUnresolvedText()).toBe(false)
+        expect(screen.queryByRole('button', { name: 'Use current version' })).toBeNull()
+        expect(read).toHaveBeenCalledTimes(holdBeforeDiscard ? 3 : 2)
+
+        fireEvent.click(screen.getByRole('button', { name: 'Check file' }))
+        const use = await screen.findByRole('button', { name: 'Use current version' })
+        expect(screen.queryByRole('button', { name: 'Check file' })).toBeNull()
+        expect(screen.getByRole('textbox', { name: 'Edit notes.txt' })).toBe(editor)
+        expect(editor.value).toBe('accepted\nbase')
+        expect(read).toHaveBeenCalledTimes(holdBeforeDiscard ? 4 : 3)
+        expect(reader.hasConflictChoice()).toBe(false)
+        fireEvent.click(use)
+        expect(editor.value).toBe('remote\nversion')
+        expect(editor.readOnly).toBe(false)
+        expect(reader.view()).toMatchObject({ verifiedFloor: version.version })
+        expect(reader.hasConflictChoice()).toBe(false)
+        expect(producer.server.current()).toEqual(version)
+        expect(producer.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
+      } finally {
+        releaseRead?.()
+        disposeGuard()
+      }
+    }
+  )
+
+  it('presents the admitted editor from an open Apps picker', async () => {
+    const user = userEvent.setup()
+    const { bridge } = installBridge(undefined, true)
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    let releaseContent!: () => void
+    producer.setHold(
+      new Promise<void>(resolve => {
+        releaseContent = resolve
+      })
+    )
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    Object.assign(bridge.gfs, producer.bridge)
+    bridge.window = {
+      showEditorClosePrompt: vi.fn(async () => ({ kind: 'resolve' })),
+      cancelEditorClosePrompt: vi.fn(async () => undefined),
+      getControlsState: vi.fn(async () => ({ platform: 'linux', visible: true })),
+      onControlsStateChange: vi.fn(() => vi.fn()),
+      getVisibility: vi.fn(async () => ({ visible: true, focused: true })),
+      onVisibilityChange: vi.fn(() => vi.fn()),
+    }
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    const menu = await openRowMenu('notes.txt')
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    expect(menu.isConnected).toBe(true)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledOnce())
+    await act(async () => releaseContent())
+    const editor = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    expect(editor).toHaveProperty('value', producer.text)
+    const documentOwner = editorDocumentOwner(document)
+    const workspace = documentOwner.getWorkspace()!
+    const readInput = producer.bridge.editorRead.mock.calls[0]![0]
+    const admitted = workspace.registry.get({
+      drive: readInput.drive,
+      resourceId: readInput.resourceId,
+    })
+    expect(admitted).toBeTruthy()
+    expect(
+      documentOwner.getLiveEntryForLifecycle(
+        workspace.workspace.identity.workspaceIncarnation,
+        admitted!.id
+      )
+    ).toBe(admitted)
+    fireEvent.change(editor, { target: { value: 'accepted editor draft' } })
+    expect(editor.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.queryByRole('button', { name: /^Reload$/ })).toBeNull()
+    editor.focus()
+    editor.setSelectionRange(2, 9)
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    const tabStrip = screen.getByRole('toolbar', { name: 'Workspace tabs' })
+    const editorTab = within(tabStrip).getByRole('button', { name: 'Editor' })
+    await user.click(editorTab)
+    await waitFor(() => expect(editor.isConnected).toBe(true))
+    expect(await screen.findByRole('textbox', { name: /Edit notes.txt/ })).toBe(editor)
+    expect(editor.value).toBe('accepted editor draft')
+    expect(editor.selectionStart).toBe(2)
+    expect(editor.selectionEnd).toBe(9)
+    expect(document.activeElement).toBe(editorTab)
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    await user.click(editorTab)
+    await waitFor(() => expect(editor.isConnected).toBe(true))
+    expect(editor.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    const prompt = bridge.window.showEditorClosePrompt
+    act(() =>
+      window.dispatchEvent(
+        new CustomEvent('editor:close-resolution-requested', {
+          detail: {
+            target: {
+              workspaceId: workspace.workspace.identity.workspaceIncarnation,
+              entryId: admitted!.id,
+            },
+          },
+        })
+      )
+    )
+    await waitFor(() => expect(prompt).toHaveBeenCalledOnce())
+    await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reveal' }))
+    await waitFor(() => expect(editor.isConnected).toBe(true))
+    expect(screen.getByRole('textbox', { name: /Edit notes.txt/ })).toBe(editor)
+    expect(editor.value).toBe('accepted editor draft')
+    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByTestId('nav-files'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    expect(document.body.textContent).not.toContain('accepted editor draft')
+    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+  })
+
+  it('restores the current editor under production query and owner notifications', async () => {
+    const user = userEvent.setup()
+    const { bridge } = installBridge(undefined, true)
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    let releaseContent!: () => void
+    producer.setHold(
+      new Promise<void>(resolve => {
+        releaseContent = resolve
+      })
+    )
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    Object.assign(bridge.gfs, producer.bridge)
+    bridge.window = {
+      showEditorClosePrompt: vi.fn(async () => ({ kind: 'resolve' })),
+      cancelEditorClosePrompt: vi.fn(async () => undefined),
+      getControlsState: vi.fn(async () => ({ platform: 'linux', visible: true })),
+      onControlsStateChange: vi.fn(() => vi.fn()),
+      getVisibility: vi.fn(async () => ({ visible: true, focused: true })),
+      onVisibilityChange: vi.fn(() => vi.fn()),
+    }
+    desktopQueryClient.clear()
+    render(
+      <QueryClientProvider client={desktopQueryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitForShell()
+    openExplorer()
+    const menu = await openRowMenu('notes.txt')
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    expect(menu.isConnected).toBe(true)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledOnce())
+    await act(async () => releaseContent())
+    const editor = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    expect(editor).toHaveProperty('value', producer.text)
+    const documentOwner = editorDocumentOwner(document)
+    const workspace = documentOwner.getWorkspace()!
+    const readInput = producer.bridge.editorRead.mock.calls[0]![0]
+    const admitted = workspace.registry.get({
+      drive: readInput.drive,
+      resourceId: readInput.resourceId,
+    })
+    expect(admitted).toBeTruthy()
+    expect(
+      documentOwner.getLiveEntryForLifecycle(
+        workspace.workspace.identity.workspaceIncarnation,
+        admitted!.id
+      )
+    ).toBe(admitted)
+    fireEvent.change(editor, { target: { value: 'accepted editor draft' } })
+    expect(editor.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.queryByRole('button', { name: /^Reload$/ })).toBeNull()
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    act(() => {
+      desktopQueryClient.setQueryData(['r7-fixture-notification'], 'updated')
+      const hold = documentOwner.holdCloseDecision(
+        workspace.workspace.identity.workspaceIncarnation,
+        admitted!.id
+      )
+      hold.release()
+    })
+    const editorTab = within(screen.getByRole('toolbar', { name: 'Workspace tabs' })).getByRole(
+      'button',
+      { name: 'Editor' }
+    )
+    await user.click(editorTab)
+    const returned = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    expect(returned.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+
+    let finishReload!: () => void
+    producer.setHold(
+      new Promise<void>(resolve => {
+        finishReload = resolve
+      })
+    )
+    act(() => expect(admitted!.value.reader.startReload()).toBe('started'))
+    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(returned.isConnected).toBe(false))
+    expect(admitted!.value.reader.status()).toBe('loading')
+    await act(async () => {
+      finishReload()
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(admitted!.value.reader.status()).toBe('ready'))
+    expect(returned.isConnected).toBe(false)
+    const prompt = bridge.window.showEditorClosePrompt
+    act(() =>
+      window.dispatchEvent(
+        new CustomEvent('editor:close-resolution-requested', {
+          detail: {
+            target: {
+              workspaceId: workspace.workspace.identity.workspaceIncarnation,
+              entryId: admitted!.id,
+            },
+          },
+        })
+      )
+    )
+    await waitFor(() => expect(prompt).toHaveBeenCalledOnce())
+    await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reveal' }))
+    const revealed = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    expect(revealed.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])(
+    'keeps producer-backed invalid UTF-8 copyable and blocks dialog Save (write restriction=%s)',
+    async writeRestricted => {
+      const { bridge } = installBridge(undefined, true)
+      const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+      bridge.auth.getSessionState = vi.fn(async () => producer.session)
+      bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+        producer.runtimeConfig.getDesktopRuntimeConfigState()
+      )
+      Object.assign(bridge.gfs, producer.bridge)
+      const fetchMock = vi.mocked(globalThis.fetch)
+      const originalFetch = fetchMock.getMockImplementation()
+      if (!originalFetch) throw new Error('producer fixture fetcher is missing')
+      let invalidContent = false
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input)
+        if (invalidContent && !url.includes('/gfs/resolve?')) {
+          const response = new Response(new Uint8Array([0xff]), {
+            status: 200,
+            headers: { 'content-length': '1', 'x-gfs-version': String(producer.version) },
+          })
+          Object.defineProperty(response, 'url', { value: url })
+          return response
+        }
+        return originalFetch(input, init)
+      })
+      renderApp()
+      await waitForShell()
+      openExplorer()
+      const menu = await openRowMenu('notes.txt')
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+      const editor = (await screen.findByRole('textbox', {
+        name: /Edit notes.txt/,
+      })) as HTMLTextAreaElement
+      fireEvent.change(editor, { target: { value: 'accepted draft' } })
+      expect(editor.value).toBe('accepted draft')
+      invalidContent = true
+      const watchOwner = editorDocumentOwner(document)
+      const watchWorkspace = watchOwner.getWorkspace()!
+      const readRequest = producer.bridge.editorRead.mock.calls[0]![0]
+      const watchedEntry = watchWorkspace.registry.getById(
+        readRequest.workspace.workspaceIncarnation,
+        readRequest.entryIncarnation
+      )
+      if (!watchedEntry) throw new Error('expected the active editor entry')
+      act(() => {
+        expect(
+          watchOwner.deliverWatch(watchedEntry.workspaceId, watchedEntry.id, watchedEntry.key, 1)
+        ).toBe(true)
+      })
+      await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
+      await waitFor(() => expect(editor.value).toBe('accepted draft'))
+      expect(editor.readOnly).toBe(true)
+      expect(editor.disabled).toBe(false)
+      editor.focus()
+      editor.setSelectionRange(0, editor.value.length)
+      expect(editor.selectionStart).toBe(0)
+      expect(editor.selectionEnd).toBe(editor.value.length)
+      expect(
+        screen
+          .getAllByRole('status')
+          .some(status => status.textContent?.includes('not valid UTF-8'))
+      ).toBe(true)
+      expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+        true
+      )
+      fireEvent.keyDown(editor, { key: 's', ctrlKey: true })
+      if (writeRestricted) {
+        const owner = editorDocumentOwner(document)
+        const workspace = owner.getWorkspace()!
+        const request = producer.bridge.editorRead.mock.calls[0]![0]
+        act(() => {
+          expect(
+            owner.restrictWriteResource(workspace.workspace.identity.workspaceIncarnation, {
+              drive: request.drive,
+              resourceId: request.resourceId,
+            })
+          ).toBe(true)
+        })
+        await screen.findByRole('button', { name: 'Attempt Save (may modify file)' })
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Close Editor' }))
+      const closeDialog = await screen.findByRole('dialog', {
+        name: 'Resolve editor work before closing',
+      })
+      expect(editor.value).toBe('accepted draft')
+      const dialogSave = within(closeDialog).getByRole('button', {
+        name: writeRestricted ? 'Attempt Save (may modify file)' : 'Save draft',
+      }) as HTMLButtonElement
+      expect(dialogSave.disabled).toBe(true)
+      fireEvent.click(dialogSave)
+      fireEvent.click(screen.getByRole('button', { name: 'Discard and close tab' }))
+      await waitFor(() =>
+        expect(screen.queryByRole('textbox', { name: /Edit notes.txt/ })).toBeNull()
+      )
+      expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2)
+    }
+  )
+
+  it.each(['notes.txt', 'notes.md'])(
+    'opens an editor for %s and preserves its draft on reopening',
+    async name => {
+      const { bridge } = installBridge(undefined, true, name)
+      const producer = await createEditorMainProducerFixture(NOTES_ID, name)
+      let releaseToolbar!: () => void
+      if (name === 'notes.md') {
+        toolbarLoad.wait = new Promise<void>(resolve => (releaseToolbar = resolve))
+      }
+      let releaseContent!: () => void
+      producer.setHold(
+        new Promise<void>(resolve => {
+          releaseContent = resolve
+        })
+      )
+      bridge.auth.getSessionState = vi.fn(async () => producer.session)
+      bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+        producer.runtimeConfig.getDesktopRuntimeConfigState()
+      )
+      Object.assign(bridge.gfs, producer.bridge)
+      renderApp()
+      await waitForShell()
+      openExplorer()
+      const menu = await openRowMenu(name)
+      const permissionCalls = bridge.gfs.affordances.mock.calls.length
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+      const loading = await screen.findByText('Loading editor…')
+      expect(loading.getAttribute('role')).toBe('status')
+      expect(loading.closest('section')?.querySelector('.editor-loading-skeleton')).toBeTruthy()
+      const placeholders = loading.closest('section')?.querySelector('.editor-loading-toolbar')
+      if (name === 'notes.md') expect(placeholders?.children.length).toBeGreaterThan(0)
+      else expect(placeholders).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+      let editor: HTMLElement
+      try {
+        await act(async () => releaseContent())
+        editor = await screen.findByRole('textbox', { name: `Edit ${name}` })
+        if (name === 'notes.md') {
+          expect(
+            editor.closest('section')?.querySelector('.editor-loading-toolbar')?.children.length
+          ).toBe(placeholders?.children.length)
+          expect(screen.queryByRole('group', { name: 'Markdown formatting' })).toBeNull()
+        }
+      } finally {
+        if (name === 'notes.md') releaseToolbar()
+        toolbarLoad.wait = undefined
+      }
+      expect(editor).toHaveProperty('value', producer.text)
+      expect(screen.queryByText('Loading editor…')).toBeNull()
+      if (name === 'notes.md') {
+        const toolbar = await screen.findByRole('group', { name: 'Markdown formatting' })
+        expect(within(toolbar).getAllByRole('button')).toHaveLength(placeholders!.children.length)
+      }
+      expect(bridge.gfs.affordances).toHaveBeenCalledTimes(permissionCalls)
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      fireEvent.change(editor, { target: { value: 'my draft' } })
+      const reopened = await openRowMenu(name)
+      fireEvent.click(within(reopened).getByRole('menuitem', { name: 'Edit' }))
+      expect(await screen.findByDisplayValue('my draft')).toBeTruthy()
+      expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
+
+      const owner = editorDocumentOwner(document)
+      const workspace = owner.getWorkspace()!
+      const request = producer.bridge.editorRead.mock.calls[0]![0]
+      const entry = workspace.registry.getById(
+        request.workspace.workspaceIncarnation,
+        request.entryIncarnation
+      )
+      if (!entry) throw new Error('expected the active editor entry')
+      let releaseObservation!: () => void
+      producer.setHold(new Promise<void>(resolve => (releaseObservation = resolve)))
+      act(() => {
+        expect(owner.deliverWatch(entry.workspaceId, entry.id, entry.key, 1)).toBe(true)
+      })
+      await waitFor(() => expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(2))
+      expect(entry.value.reader.status()).toBe('loading')
+      expect(screen.getByRole('textbox', { name: `Edit ${name}` })).toBe(editor)
+      expect(editor).toHaveProperty('value', 'my draft')
+      expect(screen.queryByText('Loading editor…')).toBeNull()
+      await act(async () => releaseObservation())
+      await waitFor(() => expect(entry.value.reader.status()).toBe('ready'))
+      expect(editor).toHaveProperty('value', 'my draft')
+    }
+  )
+
+  it('opens the editor from the File View title menu', async () => {
+    const { bridge } = installBridge(undefined, true)
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    bridge.gfs.resolve = vi.fn(async () => producer.resource)
+    Object.assign(bridge.gfs, producer.bridge)
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    fireEvent.click(await screen.findByRole('button', { name: 'notes.txt' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Options for notes.txt' }))
+    const menu = await screen.findByRole('menu', { name: 'Actions for notes.txt' })
+    const edit = await within(menu).findByRole('menuitem', { name: 'Edit' })
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    fireEvent.click(edit)
+    expect(await screen.findByRole('textbox', { name: /Edit notes.txt/ })).toHaveProperty(
+      'value',
+      producer.text
+    )
+    expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['denied', 'inconclusive'])(
+    'keeps editor content concealed after a %s read',
+    async reason => {
+      const { bridge } = installBridge(undefined, true)
+      const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+      producer.setMode(reason === 'inconclusive' ? 'invalid' : 'denied')
+      bridge.auth.getSessionState = vi.fn(async () => producer.session)
+      bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+        producer.runtimeConfig.getDesktopRuntimeConfigState()
+      )
+      Object.assign(bridge.gfs, producer.bridge)
+      renderApp()
+      await waitForShell()
+      openExplorer()
+      const menu = await openRowMenu('notes.txt')
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+      expect(await screen.findByRole('region', { name: 'Editor unavailable' })).toBeTruthy()
+      expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
+      expect(screen.queryByRole('textbox', { name: /Edit notes.txt/ })).toBeNull()
+    }
+  )
 
   it('crossing the compact threshold with the menu open keeps the native view hidden', async () => {
     const { bridge } = installBridge()
@@ -1262,7 +2071,7 @@ describe('App sidebar GFS resource menu', () => {
     const ENABLED: Record<Row, Partial<Record<Bits, LevelKeys>>> = {
       notes: {
         ok: {
-          panel: ['share', 'rename', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
       },
@@ -1272,7 +2081,7 @@ describe('App sidebar GFS resource menu', () => {
           submenu: ['copy-link'],
         },
         ok: {
-          panel: ['share', 'rename', 'move', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'move', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
         error: {
@@ -1280,7 +2089,7 @@ describe('App sidebar GFS resource menu', () => {
           submenu: ['copy-link'],
         },
         okWithoutParent: {
-          panel: ['share', 'rename', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
       },
@@ -1288,24 +2097,28 @@ describe('App sidebar GFS resource menu', () => {
 
     /**
      * The keys the keyboard walks: every offered item, enabled or greyed out
-     * with a reason. They depend on the row alone, never on its bits.
+     * with a reason. Edit appears once write eligibility is known.
      */
     const SUMMARY_FOCUSABLE: LevelKeys = {
       panel: ['share', 'rename', 'move', 'preview', 'download', 'delete'],
       submenu: ['share-access', 'copy-link'],
     }
+    const SUMMARY_EDIT_FOCUSABLE: LevelKeys = {
+      panel: ['share', 'rename', 'move', 'edit', 'preview', 'download', 'delete'],
+      submenu: ['share-access', 'copy-link'],
+    }
     const FOCUSABLE: Record<Row, Partial<Record<Bits, LevelKeys>>> = {
       notes: {
         ok: {
-          panel: ['share', 'rename', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
       },
       summary: {
         pending: SUMMARY_FOCUSABLE,
-        ok: SUMMARY_FOCUSABLE,
+        ok: SUMMARY_EDIT_FOCUSABLE,
         error: SUMMARY_FOCUSABLE,
-        okWithoutParent: SUMMARY_FOCUSABLE,
+        okWithoutParent: SUMMARY_EDIT_FOCUSABLE,
       },
     }
 
@@ -1347,6 +2160,7 @@ describe('App sidebar GFS resource menu', () => {
               share: handler,
               delete: handler,
               preview: handler,
+              edit: row === 'notes' || settled ? handler : undefined,
               download: handler,
             },
           })
