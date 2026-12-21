@@ -248,6 +248,7 @@ kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec
 
 Apply each patch only to a channel that already has that provider:
 `slackSettings.replyOnlyWhenMentioned` alone makes a channel a Slack channel
-for control-api (`workflowApprovalMediumSlackVerificationService.ts:149-151`),
+for control-api (`hasSlackProviderEnabled` in
+`workflowApprovalMediumSlackVerificationService.ts`),
 and `teamsSettings.replyOnlyWhenMentioned` alone makes it a Teams channel
 (`workflowApprovalMediumTeamsVerificationService.ts`).

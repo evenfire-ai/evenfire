@@ -7,9 +7,10 @@ import { slackOpensThread } from '../src/server.js'
  * `opensThread` from a payload before it reads the target bot's id
  * (`slackOpensThread`); control-api, which knows the bot's id, reads a reader
  * `false` as `true` when the text mentions exactly one other user
- * (`workflowApprovalReader.ts:531`). Each case carries the text, the target
- * bot's own user id, the reader's expected `opensThread`, and the effective
- * value control-api must apply. The control-api half runs the same file in
+ * (`slackThreadParticipation` in control-api's `workflowApprovalReader.ts`).
+ * Each case carries the text, the target bot's own user id, the reader's
+ * expected `opensThread`, and the effective value control-api must apply. The
+ * control-api half runs the same file in
  * `control-api/test/slackThreadParticipation.model.realPostgres.test.ts`.
  */
 type SlackThreadOpenCase = {
