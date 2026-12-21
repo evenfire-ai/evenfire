@@ -1974,6 +1974,68 @@ describe('turn counter after a cold load', () => {
       await handle.shutdown()
     }
   })
+
+  it('the turn after a denied turn gets the next number (hot)', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.slice(-2)).toEqual([
+        ['user', 'second', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // Passes on origin/dev (the cold load's +1 hid the deny bug); fails with only the
+  // cold-load fix, because that sets the counter to the open turn's own number.
+  it('the turn after a denied turn gets the next number after a cold load', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['user', 'second', 2])
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cold read after a deny keeps the denied turn and the next turn apart', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const page = await handle.store.getSessionMessagesByKey(SESSION_KEY, 'u-1:rpc:')
+      expect(page).toBeDefined()
+      expect(page!.turns.map(t => [t.number, t.user_input])).toEqual([
+        [1, 'first'],
+        [2, 'second'],
+        [3, 'third'],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
 })
 
 async function freshStore(opts?: { cacheSize?: number }): Promise<StoreHandle> {

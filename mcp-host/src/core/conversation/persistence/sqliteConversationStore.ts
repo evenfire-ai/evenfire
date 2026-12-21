@@ -1156,6 +1156,11 @@ export class SqliteConversationStore implements ConversationStore {
       // this turn and the max leaves it; the boot loader's drop has no such advance.
       const state = this.ordinals.get(conv.id) ?? this.initOrdinalState(conv.id)
       state.nextTurnNumber = Math.max(state.nextTurnNumber, (conv.turns.at(-1)?.number ?? 0) + 1)
+    } else if (decision === 'deny') {
+      // A deny needs AwaitingApproval, so no cancel or completion has advanced the
+      // counter and the denied turn's user row sits at it: the next turn is one past.
+      const state = this.ordinals.get(conv.id) ?? this.initOrdinalState(conv.id)
+      state.nextTurnNumber = Math.max(state.nextTurnNumber + 1, conv.turns.length + 1)
     }
     try {
       await this.persistQueue.enqueueSync(
