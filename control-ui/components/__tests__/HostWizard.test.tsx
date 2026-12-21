@@ -1094,38 +1094,9 @@ describe('HostWizard — baseline render', () => {
 })
 
 describe('HostWizard — Agent type (stateless lifecycle)', () => {
-  it('shows the Agent type selector in the create flow', async () => {
+  it('does not show an agent type selector during creation', async () => {
     await renderWizard()
-
-    expect(screen.getByText('Agent type')).toBeInTheDocument()
-    const agentTypes = screen.getAllByRole('radio')
-    expect(agentTypes[0]).toHaveAccessibleName(/Stateless/i)
-    expect(agentTypes[0]).toBeChecked()
-    expect(agentTypes[1]).toHaveAccessibleName(/Stateful/i)
-    expect(screen.getByRole('radio', { name: /Stateful \(always on\)/i })).toBeInTheDocument()
-    expect(
-      screen.getByRole('radio', { name: /Stateless \(suspends when idle\)/i })
-    ).toBeInTheDocument()
-  })
-
-  it('omits spec.lifecycle from the created Host when Stateful is selected (absent = disabled)', async () => {
-    await renderWizard()
-    fireEvent.click(screen.getByRole('radio', { name: /Stateful \(always on\)/i }))
-    await walkToAccessStep({ agentName: 'stateful-agent' })
-    continueToConnectorsStep()
-    submitFromConnectorsStep()
-
-    await waitFor(() => {
-      // Create-only contract (R5-C1/R5-B1): POST to the collection, not PUT to a name.
-      expect(api.apiSend).toHaveBeenCalledWith('POST', '/api/v1/admin/hosts', expect.any(Object))
-    })
-    const hostCall = vi
-      .mocked(api.apiSend)
-      .mock.calls.find(call => call[0] === 'POST' && call[1] === '/api/v1/admin/hosts')
-    expect(hostCall).toBeDefined()
-    const payload = hostCall![2] as { spec: Record<string, unknown> }
-    expect('lifecycle' in payload.spec).toBe(false)
-    expect('workflowControl' in payload.spec).toBe(false)
+    expect(screen.queryByText('Agent type')).not.toBeInTheDocument()
   })
 
   it('sends spec.lifecycle.stateless by default', async () => {

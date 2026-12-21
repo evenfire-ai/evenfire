@@ -316,7 +316,6 @@ export function HostWizard({
   const [grantCatalogError, setGrantCatalogError] = useState('')
   const [grantInventoryLoading, setGrantInventoryLoading] = useState(false)
   const [inventoryRetryNonce, setInventoryRetryNonce] = useState(0)
-  const [stateless, setStateless] = useState(true)
   const [users, setUsers] = useState<
     Array<{ id: string; email: string; name: string | null; displayName: string | null }>
   >([])
@@ -820,7 +819,6 @@ export function HostWizard({
     setModelName(resolveDefaultModel('openai', getModelOptions(allowedCatalog, 'openai')))
     setConnectionRef(CODEX_UNASSIGNED_CONNECTION_KEY)
     setCodexModels([])
-    setStateless(true)
     setSelectedUserIds([])
     setSelectedTeamIds([])
     setAccessTab('teams')
@@ -945,7 +943,7 @@ export function HostWizard({
         // operator restricted at least one provider to a genuine subset;
         // unrestricted providers are omitted so absent=all-global holds.
         ...(allowedModelsSpec.length > 0 ? { allowedModels: allowedModelsSpec } : {}),
-        ...(stateless ? { lifecycle: { stateless: true } } : {}),
+        lifecycle: { stateless: true },
       }
 
       // Create-only POST (R5-C1/R5-B1): the Host is the seam boundary. A name
@@ -1081,48 +1079,7 @@ export function HostWizard({
               </span>
             </div>
             <div className="cu-agent-namespace">Namespace: {HOST_NAMESPACE}</div>
-            <div className="cu-agent-access-section">
-              <strong id="agent-type-label">Agent type</strong>
-              <span className="cu-muted cu-agent-access-hint">
-                Stateless agents suspend after the idle window and wake on demand. Communication
-                channels currently keep an agent always-on, and desktop agents still require a
-                stateful agent.
-              </span>
-              <div
-                className="cu-agent-radio-group"
-                role="radiogroup"
-                aria-labelledby="agent-type-label"
-              >
-                <label className="cu-agent-radio cu-agent-radio--card">
-                  <input
-                    type="radio"
-                    name="agent-type"
-                    checked={stateless}
-                    onChange={() => setStateless(true)}
-                  />
-                  <span className="cu-agent-radio__copy">
-                    <span className="cu-agent-radio__title">Stateless (suspends when idle)</span>
-                    <span className="cu-agent-radio__description">
-                      The platform suspends the agent when idle and wakes it on demand.
-                    </span>
-                  </span>
-                </label>
-                <label className="cu-agent-radio cu-agent-radio--card">
-                  <input
-                    type="radio"
-                    name="agent-type"
-                    checked={!stateless}
-                    onChange={() => setStateless(false)}
-                  />
-                  <span className="cu-agent-radio__copy">
-                    <span className="cu-agent-radio__title">Stateful (always on)</span>
-                    <span className="cu-agent-radio__description">
-                      The agent keeps running continuously and responds immediately.
-                    </span>
-                  </span>
-                </label>
-              </div>
-            </div>
+
           </div>
         )}
 

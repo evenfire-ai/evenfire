@@ -15,6 +15,8 @@ function renderHeaderMode(initialLoading = false) {
         <div aria-label="Header actions">{actions}</div>
         <HostAdvancedTab
           busy={false}
+          agentType="stateless"
+          onSaveAgentType={vi.fn().mockResolvedValue(true)}
           hostName="foo"
           initialGuardrails={undefined}
           initialLoading={initialLoading}
@@ -80,10 +82,21 @@ describe('HostAdvancedTab sub-tabs', () => {
     expect(screen.queryByRole('link', { name: 'Approvals tab' })).toBeNull()
   })
 
+  it('allows changing the agent type in Advanced', () => {
+    const save = vi.fn().mockResolvedValue(true)
+    render(<HostAdvancedTab busy={false} hostName="foo" initialLoading={false}
+      initialGuardrails={undefined} onSaveGuardrails={vi.fn()} agentType="stateless" onSaveAgentType={save} />)
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent type' }))
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Agent type'), { target: { value: 'stateful' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(save).toHaveBeenCalledWith('stateful')
+  })
+
   it('Advanced renders no Per-tool approval sub-tab', () => {
     renderHeaderMode()
 
     expect(screen.queryByRole('tab', { name: 'Per-tool approval' })).toBeNull()
-    expect(screen.getAllByRole('tab')).toHaveLength(2)
+    expect(screen.getAllByRole('tab')).toHaveLength(3)
   })
 })

@@ -1359,6 +1359,34 @@ export default function HostDetailsPage() {
     )
   }
 
+  async function saveAgentType(nextType: AgentLifecycleType): Promise<boolean> {
+    const version = formResourceVersionRef.current
+    if (!version) {
+      setError(HOST_RELOAD_TO_SAVE_MESSAGE)
+      return false
+    }
+    beginBusy()
+    setError('')
+    try {
+      const currentHost = await getHost(routeName, { signal: NEVER_ABORTED_SIGNAL })
+      await apiSend('PUT', `/api/v1/admin/hosts/${encodeURIComponent(routeName)}`, {
+        metadata: { resourceVersion: version },
+        spec: { ...currentHost.spec, lifecycle: { ...currentHost.spec?.lifecycle, stateless: nextType === 'stateless' } },
+      })
+      await loadData('none')
+      showToast('Agent type saved.', { tone: 'success' })
+      return true
+    } catch (e) {
+      const error = e as { status?: number; code?: string } | null
+      setError(error?.status === 409 && error.code === 'conflict'
+        ? "This agent changed since you opened the form (another edit, or the agent's own lifecycle state updated). Reload to see the latest, then re-apply your change."
+        : e instanceof Error ? e.message : 'Failed to save agent type')
+      return false
+    } finally {
+      endBusy()
+    }
+  }
+
   // Persist Host.spec.guardrails (hook references + built-ins). Owns only the
   // guardrails object — every other spec field is preserved via the
   // `...currentHost.spec` spread (full-replace semantics). Carries the
@@ -1681,6 +1709,8 @@ export default function HostDetailsPage() {
         {activeTab === 'advanced' && (
           <HostAdvancedTab
             busy={busy}
+            agentType={hostAgentType}
+            onSaveAgentType={saveAgentType}
             hostName={routeName}
             initialGuardrails={guardrailsData}
             initialLoading={initialLoading}
