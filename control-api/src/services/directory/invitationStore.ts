@@ -1,4 +1,8 @@
 import { type DbClient, pool } from '../../db.js'
+import {
+  type NewUserChannelGrantsGateway,
+  grantWorkspaceChannelAgentsToNewUser,
+} from './newUserChannelGrants.js'
 import { type InviteRole, normalizeTeamRoleInput } from './types.js'
 
 export const INVITATION_TTL_HOURS = 7 * 24
@@ -182,9 +186,13 @@ export async function lockInvitationUserForPasswordSetup(
  * waits on the user row lock that login holds. The profile insert's foreign-key
  * KEY SHARE lock on the user is not the conflict: it does not conflict with
  * the NO KEY UPDATE lock that login's `UPDATE users` takes.
+ *
+ * A user this call inserts also gets the agents of the channels open to
+ * everyone, so a caller that rolls the insert back rolls those grants back too.
  */
 export async function ensureInvitationUser(
   db: Pick<DbClient, 'query'>,
+  gateway: NewUserChannelGrantsGateway,
   email: string,
   inviteeName: string | null
 ): Promise<InvitationUserRow> {
@@ -200,6 +208,7 @@ export async function ensureInvitationUser(
   )
 
   let user = (existing.rows[0] as InvitationUserRow | undefined) || null
+  let created = false
   if (!user) {
     const inserted = await db.query(
       `INSERT INTO users(email, name)
@@ -209,6 +218,7 @@ export async function ensureInvitationUser(
       [normalizedEmail, normalizedInviteeName]
     )
     user = (inserted.rows[0] as InvitationUserRow | undefined) || null
+    created = user !== null
     if (!user) {
       const racedExisting = await db.query(
         `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
@@ -229,6 +239,14 @@ export async function ensureInvitationUser(
      ON CONFLICT (user_id) DO NOTHING`,
     [user.id, user.name || null]
   )
+  if (created) {
+    await grantWorkspaceChannelAgentsToNewUser({
+      db,
+      gateway,
+      userId: user.id,
+      operatorSub: user.id,
+    })
+  }
 
   return user
 }
