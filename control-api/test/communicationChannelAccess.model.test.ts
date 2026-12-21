@@ -626,7 +626,6 @@ const SITUATIONS = [
   'a commit was applied and its answer lost',
   'a message was admitted',
   'a message was refused',
-  'a message was refused before the commit of an opening',
   'a failed request was repeated',
 ] as const
 type Witness = (typeof SITUATIONS)[number] | `fault: ${FailurePoint}` | `success: ${Kind}`
@@ -1075,15 +1074,6 @@ class Reference {
       false
     )
     this.witness('a message was refused')
-    const [list] = this.entries(request, 'read')
-    const waiting = this.world.requests.some(other => {
-      const [write] = this.entries(other, 'write')
-      const [commit] = this.entries(other, 'commit')
-      if (!write || !commit || write.channel !== channel) return false
-      const opened = isEvent(accessOf(write.before), accessOf(write.after))
-      return opened && write.index < list!.index && commit.index > request.end
-    })
-    if (waiting) this.witness('a message was refused before the commit of an opening')
   }
 }
 
@@ -1381,6 +1371,52 @@ const commandArbs: Array<{
 ]
 
 describe('communication channel access model', () => {
+  it('refuses a person between the write that opens a channel and its commit, and admits them after it', async () => {
+    const world = new World(fc.schedulerFor([]))
+    world.sequential = true
+    let commit = () => undefined as void
+    const held = new Promise<void>(resolve => {
+      commit = resolve
+    })
+    const beforeStatement = world.grants.beforeStatement
+    world.grants.beforeStatement = async kind => {
+      if (kind === 'commit') await held
+      await beforeStatement(kind)
+    }
+    const until = async (condition: () => boolean) => {
+      for (let i = 0; i < 100 && !condition(); i += 1) await flush()
+      expect(condition()).toBe(true)
+    }
+    const message = async () => {
+      const request = world.start({ kind: 'message', user: USERS[1]!, channel: 'list-one' }, null)
+      await until(() => request.end >= 0)
+      return request.answer.body.refusal
+    }
+
+    const loaded = accessOf(world.stored('list-one'))
+    const opening = world.start(
+      {
+        kind: 'event save',
+        channel: 'list-one',
+        loaded,
+        access: { ...loaded, mode: 'workspace' },
+        grantUsers: [],
+        grantTeams: [],
+      },
+      null
+    )
+    await until(() => world.log.some(entry => entry.kind === 'write'))
+    expect(accessOf(world.stored('list-one')).mode).toBe('workspace')
+    expect(await message()).toBe('agent_missing')
+    expect(opening.end).toBe(-1)
+
+    commit()
+    await world.rest()
+    expect(opening.answer.status).toBe(200)
+    expect(await message()).toBeNull()
+    await checkAtRest(world, () => undefined)
+  })
+
   it('keeps the channel, the grants and the access check in agreement whatever the order and the failures', async () => {
     const seen = new Map<Witness, number>()
     const count = (name: Witness) => seen.set(name, (seen.get(name) ?? 0) + 1)
