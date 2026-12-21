@@ -1056,7 +1056,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     )
   })
 
-  it('a token stored on a channel that is not Slack is a peer of a later Slack create (PR #2167 round-1 finding M1)', async () => {
+  it('a token stored on a channel that is not Slack is a peer of a later Slack create', async () => {
     const cluster = fakeSlackChannelCluster()
     const app = cluster.app()
     const xToken = fixtureBotToken('x-telegram')
@@ -1103,7 +1103,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-x-credentials', 'channels')
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([xToken, yToken].sort())
 
-    // x's enabling spec PUT is not checked (OC2): 200, no Slack call.
+    // x's enabling spec PUT is not checked, because it carries no token: 200, no Slack call.
     fake.requests.length = 0
     const enableX = await request(app)
       .put('/admin/communicationchannels/x')
