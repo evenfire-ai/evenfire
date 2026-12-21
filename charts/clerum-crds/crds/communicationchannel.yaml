@@ -68,9 +68,19 @@ spec:
                 access:
                   type: object
                   description: >
-                    Users and teams allowed to connect conversations to this channel. Control UI
-                    restricts these values to principals that already have access to hostRef.
+                    Who can talk to the agent in the Slack, Teams and Telegram conversations of
+                    this channel. In every mode the person must have the agent named by hostRef,
+                    directly or through a team. Being listed here does not give the agent.
                   properties:
+                    mode:
+                      type: string
+                      enum: [workspace, members]
+                      description: >
+                        workspace admits every person who has the agent and does not read users
+                        and teams. members admits only the people who have the agent and are
+                        listed in users, or belong to a team listed in teams. A channel without
+                        a mode works as members. control-api refuses workspace on a channel that
+                        has spec.email, because email admits senders by its own list.
                     users:
                       type: array
                       items:
