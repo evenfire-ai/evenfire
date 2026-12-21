@@ -254,11 +254,14 @@ function asSentence(text: string) {
   return /[.!?]$/.test(text) ? text : `${text}.`
 }
 
+/** A 5xx or no answer: the operator reloads, so no "Retry Save" follows it. */
+const INCOMPLETE_SAVE =
+  "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
 const SAVED_PREFIX = 'Channel settings were saved, but '
 const REFRESH_KEYS_ERROR = 'Could not refresh authoritative credential presence after saving.'
 
 /**
- * The message row of the C0 save-order table for the facts of one submit's
+ * The message for the facts of one submit's
  * request log, or `null` for the success path (no banner).
  */
 function expectedMessage(
@@ -286,6 +289,15 @@ function expectedMessage(
           : credentialsSaved
             ? `Credential changes were saved, but channel settings were not: ${sentence} Retry Save to apply the channel settings.`
             : errorText,
+      }
+    }
+    if ((spec!.error as { status?: number }).status !== 409) {
+      return {
+        exact: failed.length
+          ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${INCOMPLETE_SAVE}`
+          : credentialsSaved
+            ? `Credential changes were saved, but channel settings may not have been saved: ${INCOMPLETE_SAVE}`
+            : INCOMPLETE_SAVE,
       }
     }
     return {
