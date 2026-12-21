@@ -1302,6 +1302,81 @@ describe('workflow approval request reader server', () => {
     }
   )
 
+  it('carries the verified Teams directory object id on valid handoffs and refuses a non-GUID one', async () => {
+    const mixedCaseDirectoryId = 'A1B2C3D4-e5f6-4a7b-8C9D-0e1f2a3b4c5d'
+    const activityBody = (activityId: string, from: Record<string, unknown>) =>
+      JSON.stringify({
+        type: 'message',
+        id: activityId,
+        text: '<at>evenfire</at> hello',
+        value: { aadObjectId: '00000000-0000-4000-8000-0000000000c1' },
+        serviceUrl: 'https://smba.trafficmanager.net/amer/',
+        from,
+        conversation: {
+          id: '19:channel-1@thread.tacv2',
+          conversationType: 'channel',
+          tenantId: 'tenant-1',
+        },
+        channelData: {
+          tenant: { id: 'tenant-1' },
+          channel: { id: '19:channel-1@thread.tacv2' },
+        },
+      })
+
+    const validResponse = await postWebhook(
+      { ...baseConfig, enabledMedia: new Set(['teams']) },
+      'teams',
+      activityBody('teams-directory-id-activity-1', {
+        id: 'teams-user-1',
+        aadObjectId: mixedCaseDirectoryId,
+      }),
+      { authorization: 'Bearer teams-token' },
+      TEAMS_TARGET_ID
+    )
+    expect(validResponse).toEqual({ status: 200, body: { ok: true } })
+    await waitForMockCall(handoffTeamsMessageToChannelReader)
+    expect(handoffTeamsMessageToChannelReader).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ hostRef: 'sandbox-recipes/figure-d-recipe' }),
+      expect.objectContaining({
+        content: 'hello',
+        providerUserId: 'teams-user-1',
+        providerDirectoryUserId: mixedCaseDirectoryId,
+      })
+    )
+
+    const absentResponse = await postWebhook(
+      { ...baseConfig, enabledMedia: new Set(['teams']) },
+      'teams',
+      activityBody('teams-directory-id-activity-2', { id: 'teams-user-1' }),
+      { authorization: 'Bearer teams-token' },
+      TEAMS_TARGET_ID
+    )
+    expect(absentResponse).toEqual({ status: 200, body: { ok: true } })
+    await waitForMockCall(handoffTeamsMessageToChannelReader, 2)
+    const absentCommand = handoffTeamsMessageToChannelReader.mock.calls[1]?.[2] as Record<
+      string,
+      unknown
+    >
+    expect(absentCommand.providerUserId).toBe('teams-user-1')
+    expect(Object.prototype.hasOwnProperty.call(absentCommand, 'providerDirectoryUserId')).toBe(
+      false
+    )
+
+    const invalidResponse = await postWebhook(
+      { ...baseConfig, enabledMedia: new Set(['teams']) },
+      'teams',
+      activityBody('teams-directory-id-activity-3', {
+        id: 'teams-user-1',
+        aadObjectId: 'not-a-guid-fixture',
+      }),
+      { authorization: 'Bearer teams-token' },
+      TEAMS_TARGET_ID
+    )
+    expect(invalidResponse).toEqual({ status: 400, body: { error: 'invalid_decision_payload' } })
+    expect(handoffTeamsMessageToChannelReader).toHaveBeenCalledTimes(2)
+  })
+
   it('hands Slack tool approval actions to channel-reader without a required mention', async () => {
     vi.mocked(verifySlackTargetSignature).mockImplementationOnce(
       slackTargetAnswer({

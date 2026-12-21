@@ -447,8 +447,9 @@ describe('workflow approval claim groups', () => {
     })
     expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith({
       medium: 'teams',
-      providerChannelIds: ['19:room-1@thread.tacv2'],
+      providerChannelIds: [],
       providerWorkspaceId: 'tenant-1',
+      communicationChannelRef: 'channels/teams-a',
       hostRef: 'chatllm',
       limit: expect.any(Number),
     })
@@ -685,20 +686,40 @@ describe('workflow approval claim groups', () => {
         },
       }
       notificationDeliveryClient.fetchDeliveries.mockImplementation((async (claim: {
+        medium: string
         providerChannelIds: string[]
-      }) => (claim.providerChannelIds.includes(providerChannelB) ? [deliveryB] : [])) as never)
+        communicationChannelRef?: string
+      }) =>
+        medium === 'teams'
+          ? claim.communicationChannelRef === `channels/${channelB.name}`
+            ? [deliveryB]
+            : []
+          : claim.providerChannelIds.includes(providerChannelB)
+            ? [deliveryB]
+            : []) as never)
 
       await reader.pollCycle()
 
       // Witness: CC A was polled once, with its own group.
       expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(1)
-      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith({
-        medium,
-        providerChannelIds: [providerChannelA],
-        providerWorkspaceId,
-        hostRef: 'chatllm',
-        limit: expect.any(Number),
-      })
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith(
+        medium === 'teams'
+          ? {
+              medium,
+              providerChannelIds: [],
+              providerWorkspaceId,
+              communicationChannelRef: `channels/${channelA.name}`,
+              hostRef: 'chatllm',
+              limit: expect.any(Number),
+            }
+          : {
+              medium,
+              providerChannelIds: [providerChannelA],
+              providerWorkspaceId,
+              hostRef: 'chatllm',
+              limit: expect.any(Number),
+            }
+      )
       expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
         expect.objectContaining({
           medium,
@@ -707,7 +728,9 @@ describe('workflow approval claim groups', () => {
         }),
       ])
       expect(notificationDeliveryClient.fetchDeliveries).not.toHaveBeenCalledWith(
-        expect.objectContaining({ providerChannelIds: [providerChannelB] })
+        medium === 'teams'
+          ? expect.objectContaining({ communicationChannelRef: `channels/${channelB.name}` })
+          : expect.objectContaining({ providerChannelIds: [providerChannelB] })
       )
       expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
       expect(notificationDeliveryClient.acknowledge).not.toHaveBeenCalled()

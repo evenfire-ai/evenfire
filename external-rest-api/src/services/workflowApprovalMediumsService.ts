@@ -32,10 +32,11 @@ export type ApprovalChannelTarget = {
   status: 'ready'
 }
 
-/** An active identity of the person that no active account row stands for. */
+/** An active Slack or Teams identity of the person that no active account row stands for. */
 export type ExternalChannelIdentityWithoutAccount = {
   id: string
   medium: 'slack' | 'teams'
+  /** The scope of the identity's key: the Slack workspace or the Teams tenant. */
   providerWorkspaceId: string
   createdAt: string
 }

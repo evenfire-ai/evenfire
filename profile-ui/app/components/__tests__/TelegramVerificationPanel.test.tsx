@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { AuthExpiredError, isSilentApiError } from '@lib/api'
+import { AuthExpiredError } from '@lib/api'
 import type {
   ApprovalChannelTarget,
   WorkflowApprovalMediumAccount,
@@ -515,6 +515,39 @@ describe('TelegramVerificationPanel Teams link session', () => {
       { medium: 'teams', targetId: 'teams-target-1' },
     ])
   })
+
+  it('presents automatic recognition before the verification code fallback', async () => {
+    const panel = (connectRequestCount: number) => (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={[]}
+          disabled={false}
+          medium="teams"
+          onAccountsRefresh={vi.fn()}
+          onRemoveAccount={() => undefined}
+          targets={[teamsTarget]}
+          connectRequestCount={connectRequestCount}
+        />
+      </ToastProvider>
+    )
+    const { rerender } = render(panel(0))
+    rerender(panel(1))
+
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Microsoft Teams channel' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(mocks.createLinkSession).toHaveBeenCalledTimes(1))
+
+    expect(
+      await within(dialog).findByText(
+        'If your Teams account email matches your Profile email, the bot recognizes you automatically on your first message. Otherwise, post this verification code to link your account.'
+      )
+    ).toBeInTheDocument()
+    expect(
+      within(dialog).getByText(
+        'If your Teams account was not recognized automatically, send this one-time code in any post in that Teams channel and mention the bot. You will not need to verify each post or thread.'
+      )
+    ).toBeInTheDocument()
+  })
 })
 
 describe('TelegramVerificationPanel empty state', () => {
@@ -570,6 +603,161 @@ describe('TelegramVerificationPanel empty state', () => {
       expect(within(cell).getByText('Not connected')).toHaveClass('cu-status-tag--not-connected')
     }
     expect(screen.queryByText('No Telegram channels are assigned to you.')).not.toBeInTheDocument()
+  })
+})
+
+describe('TelegramVerificationPanel accounts refresh after the connection dialog closes', () => {
+  const target: ApprovalChannelTarget = {
+    id: 'target-1',
+    medium: 'telegram',
+    agentName: 'Ops agent',
+    channelName: 'Ops chat',
+    channelNamespace: 'ops',
+    botLabel: 'Ops bot',
+    botUsername: 'ops_bot',
+    botDeepLink: null,
+    status: 'ready',
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  const refreshAccount: WorkflowApprovalMediumAccount = {
+    id: 'account-refresh-1',
+    userId: 'user-1',
+    medium: 'telegram',
+    providerUserId: 'provider-user',
+    providerWorkspaceId: null,
+    providerChannelId: 'chat-1',
+    providerChannelType: 'supergroup',
+    providerChannelTitle: 'Ops chat',
+    displayName: 'Operations approvals',
+    targets: [target],
+  }
+
+  function panelWithAccounts(
+    accountsForPanel: WorkflowApprovalMediumAccount[],
+    onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>,
+    count: number
+  ) {
+    return (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={accountsForPanel}
+          disabled={false}
+          medium="telegram"
+          onAccountsRefresh={onAccountsRefresh}
+          onRemoveAccount={() => undefined}
+          targets={[target]}
+          connectRequestCount={count}
+        />
+      </ToastProvider>
+    )
+  }
+
+  function panel(onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>, count: number) {
+    return (
+      <ToastProvider>
+        <TelegramVerificationPanel
+          accounts={[]}
+          disabled={false}
+          medium="telegram"
+          onAccountsRefresh={onAccountsRefresh}
+          onRemoveAccount={() => undefined}
+          targets={[target]}
+          connectRequestCount={count}
+        />
+      </ToastProvider>
+    )
+  }
+
+  async function openAndCloseDialog(
+    onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>
+  ) {
+    const view = render(panel(onAccountsRefresh, 0))
+    view.rerender(panel(onAccountsRefresh, 1))
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Telegram channel' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    // Let the rejected refresh settle before reading the page.
+    await act(async () => {})
+    return view
+  }
+
+  it('shows the refresh error after the connection dialog closes', async () => {
+    const onAccountsRefresh = vi.fn().mockRejectedValue(new Error('accounts refresh failed'))
+
+    const { container } = await openAndCloseDialog(onAccountsRefresh)
+
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+    await waitFor(() =>
+      expect(container.querySelector('.message--error')).toHaveTextContent(
+        'accounts refresh failed'
+      )
+    )
+  })
+
+  it('shows no banner for a session-expiry refresh error after the dialog closes', async () => {
+    const onAccountsRefresh = vi.fn().mockRejectedValue(new AuthExpiredError())
+
+    const { container } = await openAndCloseDialog(onAccountsRefresh)
+
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('.message--error')).toBeNull()
+  })
+
+  it('clears the close-time refresh error when a new accounts array arrives', async () => {
+    const onAccountsRefresh = vi.fn().mockRejectedValue(new Error('accounts refresh failed'))
+    const updatedAccount = { ...refreshAccount, displayName: 'Updated operations approvals' }
+    const { container, rerender } = render(
+      panelWithAccounts([refreshAccount], onAccountsRefresh, 0)
+    )
+
+    rerender(panelWithAccounts([refreshAccount], onAccountsRefresh, 1))
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Telegram channel' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+
+    await waitFor(() =>
+      expect(container.querySelector('.message--error')).toHaveTextContent(
+        'accounts refresh failed'
+      )
+    )
+    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
+
+    rerender(panelWithAccounts([updatedAccount], onAccountsRefresh, 1))
+
+    expect(screen.getByRole('cell', { name: 'Updated operations approvals' })).toBeInTheDocument()
+    await waitFor(() => expect(container.querySelector('.message--error')).toBeNull())
+  })
+
+  it('keeps a start-connection error after a new accounts array arrives', async () => {
+    mocks.createChallenge.mockRejectedValue(new Error('verification start failed'))
+    const onAccountsRefresh = vi.fn().mockResolvedValue([])
+    const updatedAccount = { ...refreshAccount, displayName: 'Updated operations approvals' }
+    const { container, rerender } = render(panelWithAccounts([], onAccountsRefresh, 0))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Ops chat' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Connect' }))
+    const dialog = screen.getByRole('dialog', { name: 'Verify your Telegram channel' })
+    await waitFor(() =>
+      expect(within(dialog).getByText('verification start failed')).toBeInTheDocument()
+    )
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(onAccountsRefresh).toHaveBeenCalledTimes(1))
+    expect(container.querySelector('.message--error')).toHaveTextContent(
+      'verification start failed'
+    )
+
+    rerender(panelWithAccounts([updatedAccount], onAccountsRefresh, 0))
+
+    expect(screen.getByRole('cell', { name: 'Updated operations approvals' })).toBeInTheDocument()
+    expect(container.querySelector('.message--error')).toHaveTextContent(
+      'verification start failed'
+    )
   })
 })
 
@@ -664,104 +852,4 @@ describe('TelegramVerificationPanel mention hint', () => {
       }
     }
   )
-})
-
-/**
- * X12 (AUI-03, D5): closing the modal refreshes the accounts list; a failed
- * refresh shows an error toast unless the API layer already handled the error.
- */
-describe('TelegramVerificationPanel closing the modal', () => {
-  const slackTarget: ApprovalChannelTarget = {
-    id: 'slack-target-refresh',
-    medium: 'slack',
-    agentName: 'Ops agent',
-    channelName: 'Ops slack',
-    channelNamespace: 'ops',
-    botLabel: 'Fixture App',
-    botUsername: null,
-    botDeepLink: null,
-    status: 'ready',
-  }
-
-  beforeEach(() => {
-    vi.clearAllMocks()
-  })
-
-  function deferredRefresh() {
-    let resolve!: (accounts: WorkflowApprovalMediumAccount[]) => void
-    let reject!: (reason: unknown) => void
-    const promise = new Promise<WorkflowApprovalMediumAccount[]>((res, rej) => {
-      resolve = res
-      reject = rej
-    })
-    return { promise, resolve, reject }
-  }
-
-  function renderPanelAndCloseConnectModal(
-    onAccountsRefresh: () => Promise<WorkflowApprovalMediumAccount[]>
-  ) {
-    const panel = (connectRequestCount: number) => (
-      <ToastProvider>
-        <TelegramVerificationPanel
-          accounts={[]}
-          disabled={false}
-          medium="slack"
-          onAccountsRefresh={onAccountsRefresh}
-          onRemoveAccount={() => undefined}
-          targets={[slackTarget]}
-          connectRequestCount={connectRequestCount}
-        />
-      </ToastProvider>
-    )
-    const { rerender } = render(panel(0))
-    rerender(panel(1))
-    const dialog = screen.getByRole('dialog', { name: 'Verify your Slack channel' })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
-  }
-
-  it('closing the modal reports a failed refresh', async () => {
-    const refresh = deferredRefresh()
-    const onAccountsRefresh = vi.fn(() => refresh.promise)
-    renderPanelAndCloseConnectModal(onAccountsRefresh)
-    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
-    expect(screen.queryByRole('dialog')).toBeNull()
-
-    await act(async () => {
-      refresh.reject(new Error('refresh failed'))
-    })
-
-    const toastText = await screen.findByText('Could not refresh your channels.')
-    expect(toastText).toHaveClass('cu-toast__text')
-    expect(toastText.closest('.cu-toast')).toHaveClass('cu-toast--error')
-  })
-
-  it('closing the modal does not report a silent API error', async () => {
-    const silentError = new AuthExpiredError()
-    expect(isSilentApiError(silentError)).toBe(true)
-    const refresh = deferredRefresh()
-    const onAccountsRefresh = vi.fn(() => refresh.promise)
-    renderPanelAndCloseConnectModal(onAccountsRefresh)
-    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
-    expect(screen.queryByRole('dialog')).toBeNull()
-
-    await act(async () => {
-      refresh.reject(silentError)
-    })
-
-    expect(screen.queryByText('Could not refresh your channels.')).not.toBeInTheDocument()
-  })
-
-  it('closing the modal does not report a successful refresh', async () => {
-    const refresh = deferredRefresh()
-    const onAccountsRefresh = vi.fn(() => refresh.promise)
-    renderPanelAndCloseConnectModal(onAccountsRefresh)
-    expect(onAccountsRefresh).toHaveBeenCalledTimes(1)
-    expect(screen.queryByRole('dialog')).toBeNull()
-
-    await act(async () => {
-      refresh.resolve([account])
-    })
-
-    expect(screen.queryByText('Could not refresh your channels.')).not.toBeInTheDocument()
-  })
 })
