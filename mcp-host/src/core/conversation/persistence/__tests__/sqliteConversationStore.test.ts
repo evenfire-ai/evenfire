@@ -1771,6 +1771,13 @@ describe('turn counter after a cold load', () => {
       .all() as Array<{ role: string; content: string; turn_number: number }>
     return rows.map(row => [row.role, row.content, row.turn_number])
   }
+  // Stored histories can skip a turn number: move every row from `from` on up by one.
+  const skipTurnNumber = (handle: Handle, sessionId: string, from: number) =>
+    handle.worker.db
+      .prepare(
+        'UPDATE messages SET turn_number = turn_number + 1 WHERE session_id = ? AND turn_number >= ?'
+      )
+      .run(sessionId, from)
   const awaitingSecondTurn = async (handle: Handle, opts?: { channelType: 'rpc' }) => {
     const manager = new ConversationManager(handle.store)
     const conv = await manager.getOrCreate(SESSION_KEY, opts)
@@ -1917,6 +1924,35 @@ describe('turn counter after a cold load', () => {
       const rows = await readRows(handle)
       expect(rows).toContainEqual(['assistant', 'second reply', 2])
       expect(rows.at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a new turn in a cold-loaded session with a stored gap numbers after the last stored turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      for (const input of ['first', 'second', 'fourth']) {
+        await manager.startTurn(first, input, `task-${input}`)
+        await manager.completeTurn(first, `${input} reply`)
+      }
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      skipTurnNumber(handle, first.id, 3)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.Idle)
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4])
+      await manager.startTurn(conv, 'next', 'task-next')
+      await manager.completeTurn(conv, 'next reply')
+
+      expect(conv.turns.at(-1)?.number).toBe(5)
+      expect((await readRows(handle)).slice(-2)).toEqual([
+        ['user', 'next', 5],
+        ['assistant', 'next reply', 5],
+      ])
     } finally {
       await handle.shutdown()
     }
