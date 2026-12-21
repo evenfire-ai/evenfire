@@ -13,11 +13,10 @@ import type {
 /**
  * One claim group: the deliveries one CommunicationChannel polls for.
  *
- * Telegram and Teams groups list the configured conversations
- * (`providerChannelIds`) and, for Teams, the tenant. A Slack group lists no
- * conversation: it carries the channel's `communicationChannelRef`, and
- * `buildNotificationPollTargets` adds the workspace from the channel's own
- * Slack adapter (`auth.test` `team_id`) when the adapters are initialized.
+ * Telegram groups list the configured conversations (`providerChannelIds`).
+ * A Slack or Teams group lists no conversation: it carries the channel's
+ * `communicationChannelRef` and its workspace (Slack, from the bound adapter's
+ * `auth.test` `team_id`) or tenant (Teams, `spec.teamsSettings.tenantId`).
  */
 export type ConfiguredProviderChannelGroup = {
   hostRef: string
@@ -25,7 +24,7 @@ export type ConfiguredProviderChannelGroup = {
   providerWorkspaceId?: string | null
   communicationChannelNamespace: string
   communicationChannelName: string
-  /** `<namespace>/<name>`; set for Slack groups only. */
+  /** `<namespace>/<name>`; set for Slack and Teams groups. */
   communicationChannelRef?: string
 }
 
@@ -103,16 +102,63 @@ export function hostRefForProviderIdentity(
   return null
 }
 
-export function getConfiguredProviderChannelGroups(
-  medium: NotificationDeliveryMedium,
+function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
+  if (spec.teams && spec.teams.length > 0) return true
+  const settings = spec.teamsSettings
+  return !!(
+    settings?.tenantId?.trim() ||
+    settings?.appId?.trim() ||
+    settings?.appName?.trim() ||
+    settings?.replyOnlyWhenMentioned !== undefined
+  )
+}
+
+/**
+ * One Teams claim group per Teams CommunicationChannel, with the tenant of
+ * `spec.teamsSettings.tenantId` and the channel's ref, and no conversation
+ * ids. A Teams channel without that tenant gets no group and one warn line.
+ */
+function teamsChannelGroups(channels: CommunicationChannelCRD[]): ConfiguredProviderChannelGroup[] {
+  const groups: ConfiguredProviderChannelGroup[] = []
+  for (const channelCRD of channels) {
+    if (!hasTeamsChannelConfig(channelCRD.spec)) continue
+    const hostRef = channelCRD.spec.hostRef?.trim()
+    if (!hostRef) continue
+    const communicationChannelNamespace = channelCRD.namespace?.trim()
+    const communicationChannelName = channelCRD.name?.trim()
+    if (!communicationChannelNamespace || !communicationChannelName) continue
+    const providerWorkspaceId = channelCRD.spec.teamsSettings?.tenantId?.trim()
+    if (!providerWorkspaceId) {
+      logCaughtError(
+        'warn',
+        'workflow_notification_group_skipped',
+        new Error('tenant id is required for workflow approval delivery'),
+        {
+          medium: 'teams',
+          communicationChannel: `${communicationChannelNamespace}/${communicationChannelName}`,
+        }
+      )
+      continue
+    }
+    groups.push({
+      hostRef,
+      providerChannelIds: [],
+      providerWorkspaceId,
+      communicationChannelNamespace,
+      communicationChannelName,
+      communicationChannelRef: `${communicationChannelNamespace}/${communicationChannelName}`,
+    })
+  }
+  return groups
+}
+
+function telegramChannelGroups(
   channels: CommunicationChannelCRD[]
 ): ConfiguredProviderChannelGroup[] {
-  if (medium === 'slack') return slackChannelGroups(channels)
   const byBinding = new Map<
     string,
     {
       hostRef: string
-      providerWorkspaceId?: string | null
       communicationChannelNamespace: string
       communicationChannelName: string
       providerChannelIds: Set<string>
@@ -124,40 +170,20 @@ export function getConfiguredProviderChannelGroups(
     const communicationChannelNamespace = channelCRD.namespace?.trim()
     const communicationChannelName = channelCRD.name?.trim()
     if (!communicationChannelNamespace || !communicationChannelName) continue
-    const groups = medium === 'telegram' ? channelCRD.spec.telegram : channelCRD.spec.teams
-    for (const group of groups ?? []) {
+    for (const group of channelCRD.spec.telegram ?? []) {
       const channelId = group.channelId?.trim()
       if (!channelId) continue
-      const providerWorkspaceId =
-        medium === 'teams' && 'tenantId' in group && typeof group.tenantId === 'string'
-          ? group.tenantId.trim()
-          : null
-      if (medium === 'teams' && !providerWorkspaceId) {
-        logCaughtError(
-          'warn',
-          'workflow_notification_group_skipped',
-          new Error('tenant id is required for workflow approval delivery'),
-          {
-            medium,
-            communicationChannel: `${communicationChannelNamespace}/${communicationChannelName}`,
-            providerChannelId: channelId,
-          }
-        )
-        continue
-      }
       // Keep delivery groups scoped to the owning CommunicationChannel. This is required for
-      // per-channel adapter routing and access boundaries, and intentionally means Teams CCs
-      // in the same tenant are polled separately instead of merged by tenant only.
+      // per-channel adapter routing and access boundaries, and intentionally means chats are
+      // polled separately per CommunicationChannel.
       const key = [
-        medium,
+        'telegram',
         hostRef,
-        providerWorkspaceId ?? '',
         communicationChannelNamespace,
         communicationChannelName,
       ].join('\0')
       const existing = byBinding.get(key) ?? {
         hostRef,
-        providerWorkspaceId,
         communicationChannelNamespace,
         communicationChannelName,
         providerChannelIds: new Set<string>(),
@@ -168,11 +194,20 @@ export function getConfiguredProviderChannelGroups(
   }
   return Array.from(byBinding.values()).map(group => ({
     hostRef: group.hostRef,
-    providerWorkspaceId: group.providerWorkspaceId,
+    providerChannelIds: Array.from(group.providerChannelIds),
+    providerWorkspaceId: null,
     communicationChannelNamespace: group.communicationChannelNamespace,
     communicationChannelName: group.communicationChannelName,
-    providerChannelIds: Array.from(group.providerChannelIds),
   }))
+}
+
+export function getConfiguredProviderChannelGroups(
+  medium: NotificationDeliveryMedium,
+  channels: CommunicationChannelCRD[]
+): ConfiguredProviderChannelGroup[] {
+  if (medium === 'slack') return slackChannelGroups(channels)
+  if (medium === 'teams') return teamsChannelGroups(channels)
+  return telegramChannelGroups(channels)
 }
 
 /** The claim a poll target sends; the poll adds the `limit` it reads at poll time. */
@@ -252,6 +287,24 @@ export function buildNotificationPollTargets(
             medium,
             providerChannelIds: [],
             providerWorkspaceId: teamId,
+            communicationChannelRef: communicationChannel,
+            hostRef: group.hostRef,
+          },
+        })
+        continue
+      }
+      if (medium === 'teams') {
+        // A Teams group claims by the channel's ref and the tenant of its
+        // CommunicationChannel, with no conversation ids.
+        targets.push({
+          medium,
+          adapter,
+          hostRef: group.hostRef,
+          channelRef,
+          claim: {
+            medium,
+            providerChannelIds: [],
+            providerWorkspaceId: group.providerWorkspaceId,
             communicationChannelRef: communicationChannel,
             hostRef: group.hostRef,
           },

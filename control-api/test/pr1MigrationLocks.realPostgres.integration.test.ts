@@ -71,7 +71,10 @@ const ALLOWED_BLOCKING_LOCKS = [
  * alone. 0163 swaps the Slack approval-medium index atomically with its
  * identity backfill, and adds the case-insensitive email index. 0165 adds the
  * index on users.email_set_at. 0166 retires the link sessions that share a code
- * and builds its unique index in the same commit.
+ * and builds its unique index in the same commit. 0169 ends the unfinished
+ * Telegram verifications and builds its unique index in the same commit. 0170
+ * rebuilds the active approval-medium account indexes for the Teams /
+ * other-media predicates in the same commit.
  */
 const ALLOWED_POST_PR1_INDEX_LOCKS = [
   {
@@ -101,6 +104,20 @@ const ALLOWED_POST_PR1_INDEX_LOCKS = [
     mode: 'ShareLock',
     reason:
       'SHARE lets reads go on and blocks every write of the previous image to the table until COMMIT, for the build of idx_wamc_unconsumed_link_code',
+  },
+  {
+    versions: '0169_workflow_approval_link_code_limits',
+    relname: 'workflow_approval_medium_challenges',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN issuing_host_ref until COMMIT, so the build of idx_wamc_unconsumed_provider_event_code adds no blocking',
+  },
+  {
+    versions: '0170_workflow_approval_medium_directory_user_id',
+    relname: 'workflow_approval_medium_accounts',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN provider_directory_user_id until COMMIT, so the rebuilt active account indexes add no blocking',
   },
 ] as const
 const ACCESS_FOUNDATION_MARKER = 'CREATE TABLE IF NOT EXISTS external_user_sessions'
@@ -638,7 +655,7 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     }
   })
 
-  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163, 0165 and 0166 list', async () => {
+  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163, 0165, 0166, 0169 and 0170 list', async () => {
     // Liveness: the transactions after PR1 were recorded, including 0151's own
     // table and the in-transaction index on it, which the pattern below must see.
     const transactionSql = fresh.pr2Transactions.flatMap(transaction => transaction.sql).join('\n')
