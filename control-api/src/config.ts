@@ -259,6 +259,8 @@ type Config = {
   workflowArtifactDownloadMaxBytes: number
   // Per-minute rate limits (PG-backed token buckets).
   approvalRlRequestPerMin: number
+  /** Telegram code confirm attempts one sender may make through one Host per limiter window. */
+  approvalRlTelegramCodeConfirmSenderPerMin: number
   adminSubscriptionReadPerMin: number
   adminSubscriptionWritePerMin: number
   subscriptionOAuthCallbackPerMin: number
@@ -1231,6 +1233,10 @@ export const config: Config = {
     150
   ),
   approvalRlRequestPerMin: positiveIntegerFromEnv('APPROVAL_RL_REQUEST_PER_MIN', 600),
+  approvalRlTelegramCodeConfirmSenderPerMin: positiveIntegerFromEnv(
+    'APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN',
+    10
+  ),
   approvalRlRefreshPerMin: positiveIntegerFromEnv('APPROVAL_RL_REFRESH_PER_MIN', 100),
   approvalRlExternalPerMin: externalRateLimitConfig.operation,
   approvalRlExternalEdgePerMin: externalRateLimitConfig.session,

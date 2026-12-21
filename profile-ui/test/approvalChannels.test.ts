@@ -432,6 +432,34 @@ test('listWorkflowApprovalMediumsAndIdentities exposes the accounts and identiti
   }
 })
 
+// The field set of control-api's ExternalChannelIdentityWithoutAccount for a Teams identity:
+// providerWorkspaceId holds the Teams tenant id, createdAt is an ISO 8601 string.
+const linkedTeamsIdentity: WorkflowApprovalMediumIdentity = {
+  id: '8b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e',
+  medium: 'teams',
+  providerWorkspaceId: '3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f',
+  createdAt: '2026-12-03T10:00:00.000Z',
+}
+
+test('listWorkflowApprovalMediumsAndIdentities returns Teams identities next to Slack ones', async () => {
+  const previousFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return new Response(
+      JSON.stringify({ items: [], identities: [linkedIdentity, linkedTeamsIdentity] }),
+      { status: 200 }
+    )
+  }) as typeof fetch
+  try {
+    const result = await listWorkflowApprovalMediumsAndIdentities()
+    assert.equal(calls, 1)
+    assert.deepEqual(result, { accounts: [], identities: [linkedIdentity, linkedTeamsIdentity] })
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
 test('listWorkflowApprovalMediumsAndIdentities refuses a list without identities', async () => {
   const previousFetch = globalThis.fetch
   let calls = 0

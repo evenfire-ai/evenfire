@@ -15,6 +15,7 @@ import {
   markThreadShared,
   readThreadState,
 } from '../../services/communicationChannelThreadParticipation.js'
+import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
 import {
   SLACK_BOT_USER_ID_MAX_ENTRIES,
   SLACK_BOT_USER_ID_TTL_MS,
@@ -27,7 +28,11 @@ import {
 } from '../../services/slackAuthTest.js'
 import { type SlackPersonMessage, slackPersonMessage } from '../../services/slackEventFields.js'
 import { scanSlackMentions } from '../../services/slackMentionParser.js'
-import { matchSlackButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
+import {
+  teamsBotAccessTokenForTarget,
+  teamsServiceBase,
+} from '../../services/teamsBotConnectorClient.js'
+import { matchButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
 import { type SlackTargetIdParts, tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -71,7 +76,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // (16 hex / 64-bit).
 const CHANNEL_ALIAS_LEN = 16
 const CHANNEL_ALIAS_RE = new RegExp(`^[0-9a-f]{${CHANNEL_ALIAS_LEN}}$`, 'i')
-const TEAMS_BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
 
 type CanApproveReason =
   | 'approval_not_found'
@@ -355,110 +359,7 @@ function slackApprovalDecisionNoticeBlock(text: string) {
   }
 }
 
-const TEAMS_SERVICE_HOST = 'smba.trafficmanager.net'
-
-/**
- * The base URL for Bot Connector calls, rebuilt from a Teams `serviceUrl`, or
- * null when the value is not an accepted one. Accepted: https, host exactly
- * TEAMS_SERVICE_HOST, no credentials, no port other than 443, no `?` or `#`,
- * and path segments that percent-encoding leaves unchanged. The scheme and
- * host of the result are the constant; its path segments are the caller's,
- * taken after the URL parser has resolved `.` and `..`, so the caller still
- * chooses the path prefix under that host. The result has no trailing slash.
- */
-function teamsServiceBase(serviceUrl: string): string | null {
-  // A bare `?` or `#` leaves `url.search` and `url.hash` empty.
-  if (serviceUrl.includes('?') || serviceUrl.includes('#')) return null
-  let url: URL
-  try {
-    url = new URL(serviceUrl)
-  } catch {
-    return null
-  }
-  if (url.protocol !== 'https:' || url.hostname !== TEAMS_SERVICE_HOST) return null
-  if (url.username || url.password || url.port) return null
-  let base = `https://${TEAMS_SERVICE_HOST}`
-  for (const segment of url.pathname.split('/')) {
-    if (!segment) continue
-    const encoded = encodeURIComponent(segment)
-    if (encoded !== segment) return null
-    base += `/${encoded}`
-  }
-  return base
-}
-
-async function fetchTeamsBotAccessToken(params: {
-  appId: string
-  tenantId: string
-  appPassword: string
-}): Promise<{ ok: true; accessToken: string } | { ok: false; status: number; error: string }> {
-  const body = new URLSearchParams({
-    client_id: params.appId,
-    client_secret: params.appPassword,
-    grant_type: 'client_credentials',
-    scope: TEAMS_BOT_CONNECTOR_SCOPE,
-  })
-  const response = await fetch(
-    `https://login.microsoftonline.com/${encodeURIComponent(params.tenantId)}/oauth2/v2.0/token`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body,
-    }
-  )
-  // A body that is not JSON reads as {}: it has no access_token, so the check
-  // below answers the exchange as failed. Dropping the parse error fails closed.
-  const tokenBody = (await response.json().catch(() => ({}))) as {
-    access_token?: string
-    error?: string
-  }
-  if (!response.ok || !tokenBody.access_token) {
-    return {
-      ok: false,
-      status: response.status || 502,
-      error: tokenBody.error || 'teams_token_exchange_failed',
-    }
-  }
-  return { ok: true, accessToken: tokenBody.access_token }
-}
-
 type ResolvedTeamsTarget = Extract<Awaited<ReturnType<typeof resolveTeamsTarget>>, { ok: true }>
-
-/**
- * Reads the target channel's app password and exchanges it for a Bot Framework
- * access token. Shared by the Teams update and send routes, so both refuse with
- * the same status and body.
- */
-async function teamsBotAccessTokenForTarget(
-  gateway: K8sGateway,
-  resolved: ResolvedTeamsTarget
-): Promise<
-  { ok: true; accessToken: string } | { ok: false; status: number; body: Record<string, string> }
-> {
-  const secret = (await gateway.getSecret(
-    resolved.secretName,
-    resolved.channelNamespace
-  )) as SecretResource
-  const appPassword = decodeSecretString(secret, 'teams-app-password')
-  if (!appPassword) {
-    return { ok: false, status: 409, body: { error: 'teams_app_password_missing' } }
-  }
-  const token = await fetchTeamsBotAccessToken({
-    appId: resolved.appId,
-    tenantId: resolved.tenantId,
-    appPassword,
-  })
-  if (!token.ok) {
-    return {
-      ok: false,
-      status: 502,
-      body: { error: 'teams_token_exchange_failed', providerError: token.error },
-    }
-  }
-  return { ok: true, accessToken: token.accessToken }
-}
 
 /** The message a Teams channel thread hangs from: the `;messageid=` of its conversation id. */
 function teamsThreadRootId(conversationId: string): string | null {
@@ -1140,6 +1041,18 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         const channelAlias = String(req.query.channelAlias || '')
           .trim()
           .toLowerCase()
+        const rawProviderDirectoryUserId = req.query.providerDirectoryUserId
+        let providerDirectoryUserId: string | null = null
+        if (rawProviderDirectoryUserId !== undefined) {
+          if (
+            typeof rawProviderDirectoryUserId !== 'string' ||
+            !UUID_RE.test(rawProviderDirectoryUserId.trim())
+          ) {
+            res.status(400).json({ error: 'invalid_provider_directory_user_id' })
+            return
+          }
+          providerDirectoryUserId = rawProviderDirectoryUserId.trim()
+        }
 
         if (medium !== 'telegram' && medium !== 'slack' && medium !== 'teams') {
           res.status(400).json({ error: 'unsupported_medium' })
@@ -1190,25 +1103,29 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           return
         }
 
-        // A Slack request whose binding carries its CommunicationChannel
-        // ref is decided through the clicker's identity (the same predicate as
-        // the strict decision path, advisory here: no lock, no host check).
-        if (medium === 'slack') {
-          const slackMatch = await matchSlackButtonDecisionIdentity({
+        // A request whose binding carries its CommunicationChannel ref is
+        // decided through the clicker's identity (the same predicate as the
+        // strict decision path, advisory here: no lock, no host check).
+        const adapter = externalChannelMediumAdapterFor(medium)
+        if (adapter) {
+          const identityMatch = await matchButtonDecisionIdentity({
             db: pool,
             approvalRequestId,
             providerUserId,
             providerWorkspaceId: providerWorkspaceId || null,
+            providerDirectoryUserId,
             channelAlias,
+            directChannelRef: null,
             gateway,
             lockIdentity: false,
             allowedHostRefs: null,
+            adapter,
           })
-          if (slackMatch.status === 'refused') {
-            deny(slackMatch.reason)
+          if (identityMatch.status === 'refused') {
+            deny(identityMatch.reason)
             return
           }
-          if (slackMatch.status === 'accepted') {
+          if (identityMatch.status === 'accepted') {
             res.status(200).json({ canApprove: true })
             return
           }

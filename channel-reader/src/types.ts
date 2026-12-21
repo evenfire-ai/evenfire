@@ -151,9 +151,24 @@ export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
   providerWorkspaceId?: string | null
+  /**
+   * Microsoft Entra object id of a Teams sender (`from.aadObjectId` of the
+   * verified activity). Optional on every hop: absent on media without one and
+   * on events from a previous reader image. When present it is a GUID.
+   */
+  providerDirectoryUserId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
   providerEventId: string
+  /**
+   * Teams `serviceUrl` of the delivery. Optional on every hop. The Host
+   * forwards it to control-api on resolve and code-confirm calls and keeps it
+   * for result delivery: in a workflow trigger's `providerBinding.serviceUrl`,
+   * stored by control-api with the approval request, and in a cron job's
+   * in-memory `origin.serviceUrl`. The identity the Host keeps on approvals,
+   * tasks and pending results leaves it out.
+   */
+  serviceUrl?: string | null
   providerTarget?: ProviderTargetIdentity
 }
 

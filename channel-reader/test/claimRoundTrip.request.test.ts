@@ -234,8 +234,9 @@ describe('Slack delivery claim round trip: channel-reader request', () => {
       },
       {
         medium: 'teams',
-        providerChannelIds: ['19:room-1@thread.tacv2'],
+        providerChannelIds: [],
         providerWorkspaceId: 'tenant-1',
+        communicationChannelRef: 'channels/teams-cc',
         hostRef: 'test-host',
         limit: 10,
       },

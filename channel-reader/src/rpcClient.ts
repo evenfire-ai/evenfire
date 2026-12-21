@@ -197,15 +197,17 @@ export type SlackLinkSessionConfirmResponse =
 
 /**
  * Codes the Slack link-session confirm chain returns when it refuses a code
- * before consuming the nonce. control-api returns them from
- * `confirmMediumLinkSessionFromReader`
+ * before consuming the nonce. Sixteen are `{ ok: false, error }` answers of
+ * control-api: from `confirmMediumLinkSessionFromReader`
  * (`control-api/src/services/workflowApprovalMediumLinkSessionService.ts`),
  * from the route's `validateSession` closure, and from the route's own checks
- * before the session is read (the channel's owner Host and the limits of the
- * link codes) (`control-api/src/routes/mcp-host/user-approval-requests.routes.ts`).
- * `Too Many Requests` is the answer `{ error: 'Too Many Requests' }` of the
- * Host's shared request limit (`medium-resolve:<caller>`). mcp-host passes each
- * one through as a 409. Any other non-ok answer (any other control-api 5xx, a
+ * before the session is read
+ * (`control-api/src/routes/mcp-host/user-approval-requests.routes.ts`). Two,
+ * `rate_limit_unavailable` and `Too Many Requests`, are bodies of control-api's
+ * rate limit middleware (`control-api/src/middleware/rateLimitMiddleware.ts`)
+ * that carry no `ok` field; mcp-host's enrollment client keeps `body.error`
+ * whenever `body.ok` is not true, so they arrive as codes too. mcp-host passes
+ * each one through as a 409. Any other non-ok answer (any other control-api 5xx, a
  * dynamic error text, mcp-host's own texts and statuses) leaves the outcome
  * unknown. Codes the chain returns only for another medium are not here:
  * channel-reader always confirms with `medium: 'slack'`.
@@ -256,6 +258,8 @@ export interface ChannelReaderRuntimeSource {
  */
 export interface CronResultOrigin extends ChannelReaderRuntimeSource {
   providerTarget?: ProviderTargetIdentity
+  /** Teams `serviceUrl` of the turn that created the job, returned by the Host. */
+  serviceUrl?: string | null
 }
 
 export interface RPCClientOptions {
@@ -1189,6 +1193,7 @@ export class RPCClient {
   async confirmTeamsLinkSession(params: {
     nonce: string
     providerUserId: string
+    providerDirectoryUserId?: string | null
     providerWorkspaceId: string
     providerChannelId: string
     providerChannelType?: string | null
@@ -1197,7 +1202,7 @@ export class RPCClient {
     providerTeamsChannelId?: string | null
     serviceUrl?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string; refused: boolean }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -1217,6 +1222,9 @@ export class RPCClient {
           nonce: params.nonce,
           medium: 'teams',
           providerUserId: params.providerUserId,
+          ...(params.providerDirectoryUserId
+            ? { providerDirectoryUserId: params.providerDirectoryUserId }
+            : {}),
           providerWorkspaceId: params.providerWorkspaceId,
           providerChannelId: params.providerChannelId,
           providerChannelType: params.providerChannelType ?? null,
@@ -1241,6 +1249,7 @@ export class RPCClient {
         body && typeof body === 'object' && 'error' in body && body.error
           ? String(body.error)
           : `teams_verification_failed_${response.status}`,
+      refused: response.status === 409,
     }
   }
 

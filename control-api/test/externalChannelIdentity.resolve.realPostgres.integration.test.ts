@@ -13,6 +13,7 @@ import {
   matchActiveUserByEmail,
   resolveExternalChannelSender,
 } from '../src/services/externalChannelIdentityService.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import {
   disableVerifiedMediumAccount,
   getVerifiedMediumAccountById,
@@ -313,6 +314,8 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       {
         providerUserId: SENDER,
         providerWorkspaceId: options.workspaceId ?? WORKSPACE,
+        providerDirectoryUserId: null,
+        serviceUrl: null,
         providerChannelId: options.conv ?? CONV,
         providerChannelType: 'im',
         providerTarget: {
@@ -321,7 +324,8 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
           communicationChannelName: channelName,
         },
       },
-      { gateway }
+      { gateway },
+      slackChannelMediumAdapter
     )
   }
 
@@ -423,6 +427,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
         providerChannelId: CONV,
         communicationChannelRef: `${NS}/${channelName}`,
       },
+      adapter: slackChannelMediumAdapter,
     })
   }
 

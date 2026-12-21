@@ -169,12 +169,13 @@ describe('RPCClient Slack link-session confirm', () => {
   })
 
   // The eighteen codes the confirm chain returns for medium 'slack' before the
-  // nonce is consumed: control-api's confirmMediumLinkSessionFromReader
-  // (workflowApprovalMediumLinkSessionService.ts), the validateSession closure
-  // of user-approval-requests.routes.ts, and that route's own checks before the
-  // session is read (the channel's owner Host and the limits of the link codes).
-  // 'Too Many Requests' is the answer of the Host's shared request limit
-  // (medium-resolve:<caller>).
+  // nonce is consumed. Sixteen are {ok:false, error} answers of control-api:
+  // confirmMediumLinkSessionFromReader (workflowApprovalMediumLinkSessionService.ts),
+  // the validateSession closure of user-approval-requests.routes.ts, and that
+  // route's own checks before the session is read. Two, 'rate_limit_unavailable'
+  // and 'Too Many Requests', are bodies of control-api's rate limit middleware
+  // that carry no ok field; mcp-host's enrollment client keeps body.error
+  // whenever body.ok is not true, so they reach channel-reader as codes too.
   const refusalCodes = [
     'slack_workspace_id_required',
     'provider_channel_id_required',
@@ -196,9 +197,10 @@ describe('RPCClient Slack link-session confirm', () => {
     'Too Many Requests',
   ]
 
-  // Each body is the one the producer trace gives: control-api answers
-  // {ok:false, error} by code, mcp-host's enrollment client keeps body.error
-  // (else its own text), and mcp-host's route answers 409 for every non-ok
+  // Each body is the one the producer trace gives: control-api answers with an
+  // error by code ({ok:false, error}, or a rate limit middleware body without
+  // ok), mcp-host's enrollment client keeps body.error whenever body.ok is not
+  // true (else its own text), and mcp-host's route answers 409 for every non-ok
   // result and 500 when the confirm throws.
   const unknownOutcomes: Array<[string, number, unknown]> = [
     [
