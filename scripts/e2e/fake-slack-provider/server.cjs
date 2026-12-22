@@ -551,7 +551,8 @@ function messageTarget(headers, rawBody) {
 
 // chat.postMessage, chat.update and chat.postEphemeral, as Slack answers an app it
 // knows; any other caller gets invalid_auth. Slack answers chat.postEphemeral
-// with `message_ts` and no channel; its log line also names the user who sees it. channel-reader needs both to work: when its status
+// with `message_ts` and no channel; its log line also names the user who sees it.
+// channel-reader needs chat.postMessage and chat.update to work: when its status
 // message fails, it sends the message to the Host a second time and waits for
 // the model's answer (channel-reader/src/main.ts, the progress_flow_failed
 // branch). The messages of one channel and user are handled in order, so that

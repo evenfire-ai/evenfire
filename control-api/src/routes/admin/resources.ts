@@ -930,7 +930,8 @@ export function createAdminResourcesRouter(
             resourcePreconditionsFromResource(updated)
           ),
         // An open channel without its grants must not stay. A list entry without
-        // its grant admits nobody, and the page can grant it again.
+        // its grant admits only a person who already has the agent, and the page
+        // can grant it again.
         undoOnFailedCommit: prepared.grant?.subjects.kind === 'every_active_user',
       })
       res.status(200).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))

@@ -51,10 +51,11 @@ vi.mock('../src/services/directory/index.js', () => ({
   AgentGrantPreconditionError: serviceErrors.AgentGrantPreconditionError,
 }))
 
+const agentAccess = vi.hoisted(() => ({ listGrantableSubjects: vi.fn() }))
+
 vi.mock('../src/services/directory/agentAccess.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/services/directory/agentAccess.js')>()),
-  // Every subject of these tests is an active user or an existing team.
-  listGrantableSubjects: async (subjects: unknown) => subjects,
+  ...agentAccess,
 }))
 
 const TEST_ADMIN_SUB = '11111111-1111-4111-8111-111111111111'
@@ -79,6 +80,9 @@ function createApp(gateway = gatewayStub as unknown as K8sGateway) {
 describe('routes/admin agent grants', () => {
   beforeEach(() => {
     Object.values(svc).forEach(fn => fn.mockReset())
+    // Unless a test says otherwise, every subject is an active user or an existing team.
+    agentAccess.listGrantableSubjects.mockReset()
+    agentAccess.listGrantableSubjects.mockImplementation(async (subjects: unknown) => subjects)
     gatewayStub.listResource.mockReset()
     gatewayStub.listResource.mockResolvedValue([])
   })
@@ -254,6 +258,46 @@ describe('routes/admin agent grants', () => {
         .expect(200)
       expect(accessAtGrant).toEqual([{ ...members, [list]: [id] }])
       expect(cluster.channelCalls('replace')).toEqual(['of-new'])
+    }
+  )
+
+  it.each([
+    [
+      `/admin/users/${USER_1}/agents`,
+      svc.getUserAgents,
+      svc.setUserAgents,
+      USER_1,
+      { userIds: [USER_1], teamIds: [] },
+    ],
+    [
+      '/admin/teams/t1/agents',
+      svc.getTeamAgents,
+      svc.setTeamAgents,
+      't1',
+      { userIds: [], teamIds: ['t1'] },
+    ],
+  ] as const)(
+    'writes no channel through %s for a subject that is not an active user or an existing team',
+    async (path, getCurrent, replace, id, subjects) => {
+      const cluster = createInMemoryResources()
+      cluster.putHost('agent-new', { enabled: true })
+      const members = { mode: 'members', users: [], teams: [] }
+      cluster.putChannel('of-new', { hostRef: 'agent-new', access: members })
+      getCurrent.mockResolvedValue({ agentNames: [] })
+      replace.mockResolvedValue({ agentNames: ['agent-new'] })
+      agentAccess.listGrantableSubjects.mockResolvedValue({ userIds: [], teamIds: [] })
+
+      await request(createApp(cluster.gateway))
+        .put(path)
+        .send({ agentNames: ['agent-new'], expectedCurrentAgentNames: [] })
+        .expect(200)
+
+      expect(replace).toHaveBeenCalledOnce()
+      expect(replace).toHaveBeenCalledWith(id, ['agent-new'], TEST_ADMIN_SUB, [])
+      expect(agentAccess.listGrantableSubjects).toHaveBeenCalledOnce()
+      expect(agentAccess.listGrantableSubjects).toHaveBeenCalledWith(subjects)
+      expect(cluster.channelCalls('replace')).toEqual([])
+      expect(cluster.channelSpec('of-new')?.access).toEqual(members)
     }
   )
 

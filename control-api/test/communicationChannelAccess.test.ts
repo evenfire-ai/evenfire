@@ -5,9 +5,23 @@ import {
   readCommunicationChannelAccessMode,
 } from '../src/services/communicationChannelAccess.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
-import { userCanAccessSlackCommunicationChannel } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
-import { userCanAccessTeamsCommunicationChannel } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
-import { userCanAccessTelegramCommunicationChannel } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import {
+  resolveSlackProviderEventTarget,
+  userCanAccessSlackCommunicationChannel,
+} from '../src/services/workflowApprovalMediumSlackVerificationService.js'
+import {
+  listTeamsApprovalTargets,
+  resolveTeamsProviderEventTarget,
+  userCanAccessTeamsCommunicationChannel,
+} from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
+import {
+  listTelegramApprovalTargets,
+  telegramApprovalTargetIdOrNull,
+  telegramProviderEventTargetFromChannel,
+  userCanAccessTelegramCommunicationChannel,
+} from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
+import { encodeTeamsTargetId } from '../src/utils/teamsTargetId.js'
 
 vi.mock('../src/db.js', () => ({
   pool: { query: vi.fn() },
@@ -66,11 +80,15 @@ function setHolder(holder: Holder): void {
   })
 }
 
-function channelAccess(provider: (typeof PROVIDERS)[number], spec: Record<string, unknown>) {
-  const getResource = vi.fn(async () => ({
+function channelFixture(provider: (typeof PROVIDERS)[number], spec: Record<string, unknown>) {
+  return {
     metadata: { name: 'channel-fixture', namespace: 'channels' },
     spec: { credentialsSecretRef: { name: 'cc-channel-fixture' }, ...provider.settings, ...spec },
-  }))
+  }
+}
+
+function channelAccess(provider: (typeof PROVIDERS)[number], spec: Record<string, unknown>) {
+  const getResource = vi.fn(async () => channelFixture(provider, spec))
   return provider.canAccess({
     gateway: { getResource } as never,
     userId: USER,
@@ -304,6 +322,124 @@ describe('open channels ask only for the agent', () => {
         await expect(channelAccess(provider, open()), provider.medium).rejects.toBe(failure)
       }
     }
+  })
+})
+
+describe('open channels in the target lists and provider event targets', () => {
+  const [SLACK, TEAMS, TELEGRAM] = PROVIDERS
+  const SLACK_TARGET = encodeSlackTargetId('channels', 'channel-fixture')
+  const TEAMS_TARGET = encodeTeamsTargetId('channels', 'channel-fixture')
+  const TELEGRAM_TARGET = telegramApprovalTargetIdOrNull('channels', 'channel-fixture')!
+
+  type Channel = ReturnType<typeof channelFixture>
+  type TargetReader = {
+    name: string
+    provider: (typeof PROVIDERS)[number]
+    target: string
+    /** The gateway read the function makes, or null when it receives the channel. */
+    read: 'listResource' | 'getResource' | null
+    /** The error of a refusal, or null when the target is left out of the list. */
+    refusal: string | null
+    run: (gateway: never, channel: Channel) => Promise<string[]>
+  }
+
+  const READERS: TargetReader[] = [
+    {
+      name: 'listTeamsApprovalTargets',
+      provider: TEAMS,
+      target: TEAMS_TARGET,
+      read: 'listResource',
+      refusal: null,
+      run: async gateway =>
+        (await listTeamsApprovalTargets({ gateway, userId: USER })).items.map(item => item.id),
+    },
+    {
+      name: 'resolveTeamsProviderEventTarget',
+      provider: TEAMS,
+      target: TEAMS_TARGET,
+      read: 'getResource',
+      refusal: 'teams_target_not_found',
+      run: async gateway => [
+        (await resolveTeamsProviderEventTarget({ gateway, userId: USER, targetId: TEAMS_TARGET }))
+          .id,
+      ],
+    },
+    {
+      name: 'resolveSlackProviderEventTarget',
+      provider: SLACK,
+      target: SLACK_TARGET,
+      read: 'getResource',
+      refusal: 'slack_target_not_found',
+      run: async gateway => [
+        (await resolveSlackProviderEventTarget({ gateway, userId: USER, targetId: SLACK_TARGET }))
+          .id,
+      ],
+    },
+    {
+      name: 'listTelegramApprovalTargets',
+      provider: TELEGRAM,
+      target: TELEGRAM_TARGET,
+      read: 'listResource',
+      refusal: null,
+      run: async gateway =>
+        (await listTelegramApprovalTargets({ gateway, userId: USER })).items.map(item => item.id),
+    },
+    {
+      name: 'telegramProviderEventTargetFromChannel',
+      provider: TELEGRAM,
+      target: TELEGRAM_TARGET,
+      read: null,
+      refusal: 'telegram_target_not_found',
+      run: async (_gateway, channel) => [
+        (
+          await telegramProviderEventTargetFromChannel({
+            channel,
+            userId: USER,
+            targetId: TELEGRAM_TARGET,
+          })
+        ).id,
+      ],
+    },
+  ]
+
+  describe.each(READERS)('$name', ({ provider, target, read, refusal, run }) => {
+    const OTHERS = { users: ['user-2'], teams: ['team-2'] }
+
+    async function expectTarget(access: Record<string, unknown>, admitted: boolean) {
+      const channel = channelFixture(provider, { hostRef: AGENT, access })
+      const gateway = {
+        listResource: vi.fn(async () => [channel]),
+        getResource: vi.fn(async () => channel),
+      }
+      const result = run(gateway as never, channel)
+      if (admitted) expect(await result).toEqual([target])
+      else if (refusal === null) expect(await result).toEqual([])
+      else await expect(result).rejects.toThrow(refusal)
+
+      expect(getUserAgents).toHaveBeenCalledWith(USER)
+      expect(gateway.listResource).toHaveBeenCalledTimes(read === 'listResource' ? 1 : 0)
+      expect(gateway.getResource).toHaveBeenCalledTimes(read === 'getResource' ? 1 : 0)
+    }
+
+    it('returns the target of an open channel to a direct holder who is not listed', async () => {
+      setHolder('user')
+      await expectTarget({ mode: 'workspace', ...OTHERS }, true)
+    })
+
+    it('returns the target of an open channel to a holder through a team that is not listed', async () => {
+      setHolder('team')
+      await expectTarget({ mode: 'workspace', ...OTHERS }, true)
+    })
+
+    it('refuses a listed person without the agent on an open channel', async () => {
+      setHolder('none')
+      await expectTarget({ mode: 'workspace', users: [USER], teams: [TEAM] }, false)
+    })
+
+    it('refuses a holder who is not listed on a list channel', async () => {
+      setHolder('user')
+      await expectTarget({ mode: 'members', ...OTHERS }, false)
+    })
   })
 })
 

@@ -45,9 +45,9 @@ function specWithSubjects(
 
 /**
  * Adds the subjects to the member list of every list channel of the agents. The
- * caller runs it before it writes the grant, and outside any transaction: an
- * entry admits nobody without the agent, so a failure in between leaves no
- * access behind, and repeating the request completes it.
+ * caller runs it before it writes the grant, and outside any transaction. A
+ * failure in between leaves an entry, which admits only a person who already has
+ * the agent, for example through a team. Repeating the request completes it.
  */
 export async function addSubjectsToAgentListChannels(params: {
   gateway: K8sGateway

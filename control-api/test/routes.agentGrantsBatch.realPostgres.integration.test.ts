@@ -369,6 +369,39 @@ describeRealPostgres('agent grants and list channels on real PostgreSQL', () => 
     expect(await holders('user')).toEqual([holder, added, retired].sort())
   })
 
+  it('lists an active member and not a retired one through the agents of a member', async () => {
+    const [active, retired] = [await seedUser(), await seedUser()]
+    await retireUser(retired)
+    putListChannel('list-1')
+
+    for (const id of [active, retired]) {
+      await request(app)
+        .put(`/admin/users/${id}/agents`)
+        .send({ agentNames: [AGENT], expectedCurrentAgentNames: [] })
+        .expect(200)
+    }
+
+    expect(listed('list-1', 'user')).toEqual([active])
+    expect(await holders('user')).toEqual([active, retired].sort())
+  })
+
+  it('does not list a team that does not exist through the agents of a team', async () => {
+    const team = await seedTeam()
+    putListChannel('list-1')
+    const grant = (id: string) =>
+      request(app)
+        .put(`/admin/teams/${id}/agents`)
+        .send({ agentNames: [AGENT], expectedCurrentAgentNames: [] })
+
+    await grant(team).expect(200)
+    expect(listed('list-1', 'team')).toEqual([team])
+
+    // The foreign key of team_agents refuses the grant.
+    await grant(randomUUID()).expect(500)
+    expect(listed('list-1', 'team')).toEqual([team])
+    expect(await holders('team')).toEqual([team])
+  })
+
   it('gives the agent to forty people with one write per list channel and one transaction', async () => {
     const people = await Promise.all(Array.from({ length: 40 }, () => seedUser()))
     const [holderWithoutContext] = people as [string, ...string[]]
