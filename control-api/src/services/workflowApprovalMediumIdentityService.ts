@@ -1,8 +1,16 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
-import { disableExternalChannelIdentityKey } from './externalChannelIdentityService.js'
-import { externalChannelMediumAdapterFor } from './externalChannelMediumAdapters.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
+import {
+  disableExternalChannelIdentityKey,
+  selectIdentitiesOfKeyForUpdate,
+} from './externalChannelIdentityService.js'
+import {
+  type ExternalChannelIdentityKey,
+  type ExternalChannelMediumAdapter,
+  externalChannelMediumAdapterFor,
+} from './externalChannelMediumAdapters.js'
 import { enqueueWorkflowApprovalMediumChallengeDelivery } from './workflowApprovalMediumChallengeDeliveryService.js'
 
 export type WorkflowApprovalMedium = 'telegram' | 'slack' | 'teams' | 'discord'
@@ -349,13 +357,55 @@ export async function getVerifiedMediumAccountById(
   return (result.rows[0] as VerifiedMediumAccount | undefined) ?? null
 }
 
+/**
+ * Key-wide disable that starts from one account row, inside the caller's
+ * transaction. The caller learned the key from that row without a lock, so the
+ * row is read again under the key lock: when it is no longer an active row of
+ * this user and key, nothing is written and the result is null. Without that
+ * check the disable would end the link that another person made of the key in
+ * the meantime.
+ *
+ * Every active account row of the key is locked, by ascending id, and not only
+ * the one asked for: a channel deletion takes no key lock and locks the same
+ * rows in that order.
+ */
+export async function disableIdentityKeyOfAccount(
+  db: DbClient,
+  params: {
+    adapter: ExternalChannelMediumAdapter
+    key: ExternalChannelIdentityKey
+    userId: string
+    accountId: string
+    reason: 'user_unlink' | 'admin_removal'
+  }
+): Promise<Awaited<ReturnType<typeof disableExternalChannelIdentityKey>> | null> {
+  const { adapter, key } = params
+  await lockExternalChannelIdentityKey(db, adapter.medium, key)
+  await selectIdentitiesOfKeyForUpdate(db, adapter, key)
+  const active = await db.query(
+    `SELECT id, user_id AS "userId"
+       FROM workflow_approval_medium_accounts
+      WHERE medium = $1 AND provider_workspace_id = $2 AND ${adapter.accountRowKey.column} = $3
+        AND disabled_at IS NULL
+      ORDER BY id
+      FOR UPDATE`,
+    [adapter.medium, key.providerScopeId, key.providerAccountId]
+  )
+  const stillActive = (active.rows as Array<{ id: string; userId: string }>).some(
+    row => row.id === params.accountId && row.userId === params.userId
+  )
+  if (!stillActive) return null
+  return disableExternalChannelIdentityKey(db, adapter, key, params.reason)
+}
+
 export async function disableVerifiedMediumAccount(params: {
   userId: string
   accountId: string
 }): Promise<boolean> {
   return withTransaction(async db => {
     // An admin unlink of an identity-medium row removes the key: its identity
-    // (`admin_removal`) and every active row of the key.
+    // (`admin_removal`) and every active row of the key. This read takes no
+    // lock: it only gives the key, which has to be locked before the row.
     const selected = await db.query(
       `SELECT medium,
               provider_workspace_id AS "providerWorkspaceId",
@@ -383,8 +433,14 @@ export async function disableVerifiedMediumAccount(params: {
         })
       : null
     if (adapter && key) {
-      await disableExternalChannelIdentityKey(db, adapter, key, 'admin_removal')
-      return true
+      const disabledRows = await disableIdentityKeyOfAccount(db, {
+        adapter,
+        key,
+        userId: params.userId,
+        accountId: params.accountId,
+        reason: 'admin_removal',
+      })
+      return disabledRows !== null
     }
     const result = await db.query(
       `UPDATE workflow_approval_medium_accounts
