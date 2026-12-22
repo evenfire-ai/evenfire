@@ -168,7 +168,7 @@ given access. Grant it from either side:
 
 People also get agents through Slack, Teams and Telegram channels, and giving
 an agent on these pages also adds the person or team to the agent's channels
-that use a member list. See
+that use a list. See
 [Agent access through external channels](#agent-access-through-external-channels).
 
 A member can use an agent if it is granted to them directly, or to the team
@@ -215,6 +215,19 @@ because email admits senders by its own list.
 The access is the same as the one you give on the agent's page: the agent in
 the Desktop App, its MCP tools and its files. People who have it can also
 disconnect a shared connector of the agent for everyone.
+
+**Giving the agent changes the lists.** When you give an agent to a person or
+team, control-api also adds them to every channel of that agent that uses a list.
+This widens a list that you shortened by hand, so check the agent's channels
+afterwards.
+
+- These actions add to the lists: giving the agent on the agent's **Access** tab
+  or on the **Agents** tab of a member or team, selecting people and teams while
+  you create the agent, and the grant APIs. A person or team that already had the
+  agent directly is not added.
+- These actions do not: adding people or teams on a channel's page, which changes
+  the list of that channel only, opening a channel to everyone, and creating an
+  account.
 
 Having the agent is not enough to talk to it in a channel. The person's account
 there must also be linked to their Evenfire account. See how that works in

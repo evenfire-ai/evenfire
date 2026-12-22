@@ -1657,8 +1657,9 @@ and Telegram channels changes who gets an agent:
   gives an agent to nobody. A channel that an API client creates without
   `spec.access.mode` also uses a list.
 - **Adding to a list gives the agent.** Adding a person or team to a channel's
-  list in the Control UI also gives them the agent. Giving someone an agent also
-  adds them to the agent's channels that use a list.
+  list in the Control UI also gives them the agent. Giving someone an agent on
+  the agent's, member's or team's page also adds them to the agent's channels that
+  use a list.
 - **Giving an agent to few people again takes two separate steps:** restrict the
   channel, and revoke the agent on the agent's page. Restricting or deleting a
   channel takes the agent from nobody.
