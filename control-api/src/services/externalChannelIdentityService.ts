@@ -2,6 +2,7 @@ import { type DbClient, pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { hostOwnsCommunicationChannel } from './communicationChannelReader.js'
+import { recheckEmailLinkIfDue } from './externalChannelEmailLinkRecheck.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import { enterLookupGate, settleLookup } from './externalChannelLookupPause.js'
 import type {
@@ -110,7 +111,10 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * mcp-host resolve route. Every provider-specific read goes through `adapter`.
  *
  * The route has already refused a `providerTarget.hostRef` that is not one of
- * the caller's `hostRefs`. In order:
+ * the caller's `hostRefs`. First, an active email link of the key whose last
+ * check is a day old is checked with the provider again
+ * (`recheckEmailLinkIfDue`), so a link that check ends is not found below. Then,
+ * in order:
  *
  * 1. An account row of the conversation whose key column holds the adapter's
  *    key value (Slack: sender id; Teams: lower-case directory object id).
@@ -145,6 +149,27 @@ export async function resolveExternalChannelSender(
   adapter: ExternalChannelMediumAdapter
 ): Promise<ResolveExternalChannelSenderResult> {
   const { hostRef, channel } = receivingChannel(input.providerTarget)
+  const key = adapter.identityKey({
+    providerWorkspaceId: input.providerWorkspaceId,
+    providerUserId: input.providerUserId,
+    providerDirectoryUserId: input.providerDirectoryUserId,
+  })
+  if (channel && key) {
+    await recheckEmailLinkIfDue({
+      adapter,
+      key,
+      resolveChannel: () => channel,
+      gateway: deps.gateway,
+      ownsChannel: () =>
+        hostOwnsCommunicationChannel({
+          gateway: deps.gateway,
+          hostRef,
+          communicationChannelRef: channel.ref,
+        }),
+      conversationId: input.providerChannelId ?? null,
+      serviceUrl: input.serviceUrl ?? null,
+    })
+  }
   const account = await findVerifiedOperationalMediumAccount(
     {
       medium: adapter.medium,
@@ -164,11 +189,6 @@ export async function resolveExternalChannelSender(
     return finishResolve(input, deps, adapter, account.userId, account.communicationChannelRef)
   }
 
-  const key = adapter.identityKey({
-    providerWorkspaceId: input.providerWorkspaceId,
-    providerUserId: input.providerUserId,
-    providerDirectoryUserId: input.providerDirectoryUserId,
-  })
   if (!key) {
     log.warn(
       {
