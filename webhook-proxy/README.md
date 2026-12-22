@@ -100,6 +100,9 @@ first bullet says where the limits sit among the other checks.
   which can take up to 2.5 seconds, and the request counts until then. When many
   Slack channels deliver from one address, size the limit for that wait: Slack
   sends a refused event again, but not a refused click.
+- **Microsoft Teams** — a Teams app with the permission to receive all messages
+  sends far more requests to these limits; see
+  [Microsoft Teams volume](#microsoft-teams-volume).
 - **Namespace pin** — `:recipeNs` must equal `WEBHOOK_PROXY_SANDBOX_NAMESPACE`
   or the request gets a generic 404 `webhook_not_found`.
 - **Segment revalidation** — `:webhookId` is checked against `WEBHOOK_ID_RE`
@@ -127,6 +130,47 @@ first bullet says where the limits sit among the other checks.
   8095 and monitoring on 9090; egress only to control-api, labelled
   webhook-gateway pods in the sandbox namespace,
   workflow-approval-request-reader, and DNS (port 53 to kube-system).
+
+## Microsoft Teams volume
+
+Without extra permissions, Teams sends a bot only 1:1 messages, messages that
+mention it, and button presses. Once a team or a group chat accepts
+`ChannelMessage.Read.Group` or `ChatMessage.Read.Chat` (see
+[Connect Teams](../docs/how-to/connect-teams.md#let-the-bot-receive-messages-that-do-not-mention-it)),
+Teams sends every message that people write there. Each one is a request to
+`/webhooks/teams/:id`, and the proxy counts it before the reader decides that
+the message does not address the bot. The limits are per client address and per
+pod, and many teams can arrive from one Microsoft address:
+
+| Setting                                           | Deployed value | What it limits for Teams                                                         |
+| ------------------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
+| `WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE`      | `600`          | Messages and presses per minute for one Teams bot (one `:id`)                    |
+| `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE`             | `3000`         | Requests per minute for all targets that the address delivers to, added up       |
+| `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS` | `40`           | Requests that wait for the reader at the same time, all provider routes together |
+
+The deployed values are in the `webhook-proxy-config` ConfigMap of
+`deploy/base/webhook-ingress/webhook-proxy.yaml`. Pods read them at start, so
+restart the Deployment after a change.
+
+A request over a limit gets 429 whatever it carries, so a busy team can also
+make a mention or an approval button fail. Microsoft does not document whether
+Teams sends a refused message again: treat it as lost.
+
+Raise a limit when Teams traffic makes its log line appear:
+
+- `rate_limited: path=reader limit=target`: raise
+  `WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE`. Raise it before you add the
+  permissions if the teams and chats of one bot together write more than 600
+  messages in a minute.
+- `rate_limited: path=reader limit=address`: raise
+  `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE`. Keep it above the limit of one target,
+  so that one bot cannot use up the total of the others.
+- `concurrency_limited: path=reader`: raise
+  `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS`. For a channel message that
+  mentions the bot or is a reply in a thread, the reader asks control-api about
+  the thread before it answers, and the request counts until then. Check first
+  that the reader and control-api answer at their usual speed: a slow
+  control-api fills this limit without more traffic.
 
 ## Testing
 

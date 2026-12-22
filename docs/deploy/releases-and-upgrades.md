@@ -456,6 +456,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                                                                                                                                                                    |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.                                                                                                                     |
 | [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then mcp-host and channel-reader close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled. |
+| [Teams thread follow-ups](#teams-thread-follow-ups-rollout-order)                        | You use Microsoft Teams channels and upgrade to the release that lets the bot answer thread replies without a mention. The order of the images differs from a Slack release, and the app permissions come last.                                                                                                                                                                                                                                                             |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                       |
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                  |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply.                                                                                      |
@@ -1442,6 +1443,51 @@ activity has no `serviceUrl`, or whose body does not parse, now gets HTTP 401
 including the service hosts of other Microsoft clouds, or with `http`,
 credentials or a port, gets HTTP 401 `teams_service_url_not_allowed`. The
 reader logs neither refusal. This applies from step 1 of the order above.
+
+### Teams thread follow-ups rollout order
+
+This section covers the release that lets a Teams bot answer replies in a thread
+it follows without a mention. What people see is in
+[Who is answered](../how-to/connect-teams.md#who-is-answered).
+
+Roll the images in this order, and wait for each step to finish before the next:
+
+1. control-api. It adds the internal route that tells the reader whether the bot
+   follows a thread. The previous reader does not call it.
+2. workflow-approval-request-reader. With an older control-api that route does
+   not exist: a channel message that mentions only this bot is still processed,
+   with an error in the reader's log, but one that also names another bot gets
+   HTTP 502 `teams_thread_participation_failed` and is not processed.
+3. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`) and mcp-host
+   (`CONTEXT_MAPPER_HOST_IMAGE`), both on host-context-controller. The new
+   channel-reader decides a typed approval command in a Teams channel or group
+   chat only when the reader says that the message names the bot. The previous
+   reader does not say it, so if channel-reader goes first, every typed approval
+   command there is refused, also `@YourBot /approve`, until the reader is
+   updated. The approval buttons and the commands in 1:1 chats keep working.
+4. Last, and only when every service runs the new version: the app permissions
+   `ChannelMessage.Read.Group` and `ChatMessage.Read.Chat`. Someone in each team
+   and chat accepts them; see
+   [Let the bot receive messages that do not mention it](../how-to/connect-teams.md#let-the-bot-receive-messages-that-do-not-mention-it).
+   Check the limits of `webhook-proxy` before this step
+   ([Microsoft Teams volume](../../webhook-proxy/README.md#microsoft-teams-volume)).
+
+**This is not the order of a Slack release.** The
+[upgrade order in Connect Slack](../how-to/connect-slack.md#upgrade-order) puts
+channel-reader before the reader, because the reader answers Slack only after
+channel-reader has answered it. That order stays as it is for a release that
+changes the Slack path.
+
+If your upgrade also crosses [Teams directory ids](#teams-directory-ids), follow
+the order of that section, which puts the reader first, and add the permissions
+after its last step. Between its first two steps the reader runs with an older
+control-api, with the effect that step 2 above describes.
+
+**Rolling back.** While no team or chat has accepted the permissions, roll back
+in the reverse order: channel-reader and mcp-host, then the reader, then
+control-api. Once one has accepted them, fix a defect forward: the previous
+version receives every message and would execute commands meant for another bot.
+See [Rolling back](../how-to/connect-teams.md#rolling-back) in Connect Teams.
 
 ### Approval mode in Telegram, Slack and Teams
 
