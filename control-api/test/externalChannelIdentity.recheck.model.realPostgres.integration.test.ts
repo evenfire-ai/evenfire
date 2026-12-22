@@ -1132,6 +1132,15 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
               (lookup?.kind === 'email' && lookup.email === emailOf(before, old.userId)))
           if (!allowed) fail(op, 'stamped a link it may not stamp', { old, row, lookup })
           count(`stamped after ${lookup!.kind}`)
+          const { before: atStart } = op
+          if (
+            lookup?.kind === 'email' &&
+            atStart &&
+            lookup.email !== emailOf(atStart, old.userId) &&
+            activeIdentityOf(atStart, op.key!)?.id === old.id
+          ) {
+            count('kept because the member took the email in the meantime')
+          }
         }
       }
       const checkEnds = endedHere.filter(
@@ -1233,6 +1242,12 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       count(`command ${spec.kind}`)
       count(`answer ${result.label}`)
       if (op.seen.dueEmailLink && op.lookup) count(`checked ${op.lookup.kind}`)
+      if ((spec.kind === 'userUnlink' || spec.kind === 'adminRemoval') && !result.ok) {
+        const holder = activeIdentityOf(after, op.key!)
+        if (holder && holder.userId !== op.userId) {
+          count('an unlink left the link another person made in the meantime')
+        }
+      }
       if (op.key && CHECKING_KINDS.has(spec.kind)) {
         const active = activeIdentityOf(after, op.key)
         const endKind =
@@ -1522,6 +1537,14 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     }
   }
 
+  type Rival =
+    | 'ownerConfirms'
+    | 'otherConfirms'
+    | 'ownerTakesSlackEmail'
+    | 'userUnlink'
+    | 'adminRemoval'
+    | 'message'
+
   // A day after the last check, Slack answers for the link of one key while other
   // calls on that key are in flight. The scheduler picks the order.
   class RaceCommand implements fc.AsyncCommand<object, World> {
@@ -1529,7 +1552,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       readonly key: Key,
       readonly answer: UserAnswer,
       readonly checker: 'message' | 'buttonClick' | 'typedReply',
-      readonly rivals: Array<'ownerConfirms' | 'userUnlink' | 'adminRemoval' | 'message'>
+      readonly rivals: Rival[]
     ) {}
 
     check(): boolean {
@@ -1552,7 +1575,13 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       )
       for (const rival of this.rivals) {
         if (rival === 'ownerConfirms') run.launch({ kind: 'codeConfirm', key, slot })
-        else if (rival === 'message') run.launch({ kind: 'message', key, uploads: 0 })
+        else if (rival === 'otherConfirms') {
+          run.launch({ kind: 'codeConfirm', key, slot: slot === 0 ? 1 : 0 })
+        } else if (rival === 'ownerTakesSlackEmail') {
+          if (this.answer.kind === 'email') {
+            run.launch({ kind: 'changeMemberEmail', slot, email: this.answer.email })
+          }
+        } else if (rival === 'message') run.launch({ kind: 'message', key, uploads: 0 })
         else run.launch({ kind: rival, key })
       }
       count('command race')
@@ -1651,15 +1680,19 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       keyArb,
       answerArb,
       fc.constantFrom('message' as const, 'buttonClick' as const, 'typedReply' as const),
-      fc.array(
-        fc.constantFrom(
-          'ownerConfirms' as const,
-          'ownerConfirms' as const,
-          'userUnlink' as const,
-          'adminRemoval' as const,
-          'message' as const
+      fc.oneof(
+        fc.array(
+          fc.constantFrom<Rival>(
+            'ownerConfirms',
+            'ownerConfirms',
+            'userUnlink',
+            'adminRemoval',
+            'message'
+          ),
+          { minLength: 1, maxLength: 3 }
         ),
-        { minLength: 1, maxLength: 3 }
+        fc.constant<Rival[]>(['ownerTakesSlackEmail']),
+        fc.constant<Rival[]>(['userUnlink', 'adminRemoval', 'otherConfirms'])
       )
     )
     .map(([key, answer, checker, rivals]) => new RaceCommand(key, answer, checker, rivals))
@@ -1737,6 +1770,8 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     'end with other calls in flight',
     'end overtaken by a code confirm',
     'code confirm after an end by the check',
+    'kept because the member took the email in the meantime',
+    'an unlink left the link another person made in the meantime',
     'code confirm of an active email link',
     'code confirm on the own unlinked link',
     'stamped after email',
