@@ -22,6 +22,7 @@ import { type HelperGovernedSink, createHelperEventEmitter } from '../subAgents/
 import { helperTaskMessages, loadHelperIdentity } from '../subAgents/helperPrompt'
 import { HELPER_MAX_ITERATIONS } from '../subAgents/limits'
 import type { HelperModelGate } from '../subAgents/modelGate'
+import { type DeniedReason, type SpawnDenials, withSpawnDenials } from '../subAgents/spawnDenials'
 import { isHelperToolAllowed } from '../subAgents/toolPolicy'
 import type { VisualInputContext } from '../visualInput/policy'
 import type { Workspace } from '../workspace/service'
@@ -94,6 +95,12 @@ export interface HelperLoopSpec {
   task: string
   context: string
   signal: AbortSignal
+  /**
+   * The spawn's denial set, present when approval cards apply. A call in it
+   * is refused before the approval chain sees it, and `onSpawnDenied` fires.
+   */
+  spawnDenials?: SpawnDenials
+  onSpawnDenied?: (toolName: string, params: Record<string, unknown>, reason: DeniedReason) => void
 }
 
 export interface HelperLoop {
@@ -102,6 +109,12 @@ export interface HelperLoop {
   files: Attachment[]
   registry: ToolRegistry
   iterationsUsed: () => number
+  /**
+   * Records that a person allowed the helper's call `toolCallId` under
+   * approval request `requestId`; the call's governed `tool_call` event
+   * carries the id, once.
+   */
+  correlateApproval(toolCallId: string, requestId: string): void
 }
 
 /**
@@ -122,13 +135,18 @@ export const HELPER_LOOP_CONFIG_DIFFERS: ReadonlySet<keyof LoopConfig> = new Set
   'events',
   'contextManager',
   'onAttachments',
+  // The parent's Slack channel context block is the member's turn input; a
+  // helper's loop never carries it.
+  'modelOnlyContext',
 ])
 
 /**
  * One helper's tool-use loop, built from the parent executor's own
  * construction code: the parent's approval closures, guardrail, LLM lane,
  * secret redactor and authority wrappers, over a filtered registry, the
- * helper conversation view, the helper prompt and the helper limits.
+ * helper conversation view, the helper prompt and the helper limits. With
+ * `spec.spawnDenials`, the loop controller refuses the spawn's denied calls
+ * first (`withSpawnDenials`).
  */
 export async function buildHelperLoop(
   ctx: HelperLoopContext,
@@ -177,7 +195,14 @@ export async function buildHelperLoop(
     safety: ctx.safety,
     events,
     conversation,
-    loopController: tools.loopController,
+    loopController: spec.spawnDenials
+      ? withSpawnDenials(
+          tools.loopController,
+          spec.spawnDenials,
+          // Without a listener the refusal itself is the whole effect.
+          spec.onSpawnDenied ?? (() => {})
+        )
+      : tools.loopController,
     isVerifiedInternalTool: name => nativeNames.has(name),
     contextManager: ctx.wrapAuthority?.contextManager(contextManager) ?? contextManager,
     progressReporter: undefined,
@@ -212,6 +237,7 @@ export async function buildHelperLoop(
     files,
     registry: tools.registry,
     iterationsUsed: () => events.iterations(),
+    correlateApproval: (toolCallId, requestId) => events.correlateApproval(toolCallId, requestId),
   }
 }
 

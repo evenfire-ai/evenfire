@@ -1,6 +1,11 @@
 /**
  * Shared types for the channel reader.
  */
+import type {
+  SlackChannelContextV1,
+  SlackContextRawMessage,
+  SlackContextUserAccount,
+} from './slackContextRead'
 
 /**
  * Telegram channel configuration.
@@ -146,9 +151,24 @@ export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
   providerWorkspaceId?: string | null
+  /**
+   * Microsoft Entra object id of a Teams sender (`from.aadObjectId` of the
+   * verified activity). Optional on every hop: absent on media without one and
+   * on events from a previous reader image. When present it is a GUID.
+   */
+  providerDirectoryUserId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
   providerEventId: string
+  /**
+   * Teams `serviceUrl` of the delivery. Optional on every hop. The Host
+   * forwards it to control-api on resolve and code-confirm calls and keeps it
+   * for result delivery: in a workflow trigger's `providerBinding.serviceUrl`,
+   * stored by control-api with the approval request, and in a cron job's
+   * in-memory `origin.serviceUrl`. The identity the Host keeps on approvals,
+   * tasks and pending results leaves it out.
+   */
+  serviceUrl?: string | null
   providerTarget?: ProviderTargetIdentity
 }
 
@@ -314,6 +334,20 @@ export interface Message {
    * Kept off providerIdentity, which is forwarded verbatim to mcp-host.
    */
   mentionedTargetBot?: boolean
+  /**
+   * Slack hand-offs only: the hand-off's `threadTs` as Slack sent it, before
+   * `threadId` is derived; null when it had none. Decides the read kind of a
+   * Slack context read. channel-reader-local, never sent to mcp-host.
+   */
+  slackInboundThreadTs?: string | null
+  /**
+   * Slack hand-offs only: the hand-off message ts (`providerMessageTs`); for an
+   * edit, the original message's ts, while `messageId` is the edit identity.
+   * channel-reader-local, never sent to mcp-host.
+   */
+  slackMessageTs?: string
+  /** The Slack context read's body, sent to mcp-host as `channelContext`. */
+  channelContext?: SlackChannelContextV1
   /**
    * Telegram only: the forum topic the message was sent in, which is its
    * `message_thread_id` when `is_topic_message` is true. Absent for every
@@ -510,6 +544,40 @@ export interface ChannelAdapter {
     descriptor: ProviderAttachmentDescriptorV1,
     options?: DownloadAttachmentOptions
   ): Promise<ChannelAttachmentDownloadResult>
+
+  /**
+   * Slack only: page `conversations.replies` of one thread to its end, at most
+   * `SLACK_CONTEXT_THREAD_MAX_PAGES` pages, for a context read, handing every
+   * page to `onPage`. Rejects when a page fails or the thread is longer
+   * (`thread_too_long`).
+   */
+  readThread?(
+    channelId: string,
+    threadTs: string,
+    onPage: (messages: readonly SlackContextRawMessage[]) => void
+  ): Promise<void>
+
+  /**
+   * Slack only: page `conversations.history` until at least `maxMessages + 1`
+   * messages are held or no cursor is left, at most
+   * `SLACK_CONTEXT_HISTORY_MAX_PAGES` pages, for a context read. Rejects when a
+   * page fails or the read still needs messages after the last page.
+   */
+  readHistory?(channelId: string, maxMessages: number): Promise<SlackContextRawMessage[]>
+
+  /**
+   * Slack only: `users.info` for the senders a context read left
+   * unclassified. Cached answers are given for every id; at most
+   * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ other ids, the first in the order
+   * given, are asked, and an id past that cap has no key (C-UI1). An answer is
+   * `null` when Slack does not show the user. An id whose call Slack did not
+   * answer (a rate limit, a timeout or network error, an HTTP 5xx), or that was
+   * not asked after a failed call, has no key either. Rejects when a lookup
+   * fails in any other way.
+   */
+  readUserAccounts?(
+    userIds: readonly string[]
+  ): Promise<Map<string, SlackContextUserAccount | null>>
 
   /**
    * Whether the adapter can send: a synchronous read of its own connection

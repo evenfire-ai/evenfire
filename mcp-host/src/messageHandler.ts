@@ -1,7 +1,9 @@
 import { AgentStateMachine } from './agent'
+import { type SuspendedCardPayload, redactHelperCardPayload } from './agent/helperApprovalBroker'
 import type { ShellCardDescriptor } from './core/approval/shellCard'
 import { LlmErrorCode } from './core/errors'
-import type { Attachment } from './core/types'
+import type { AgentEventEmitter } from './core/interfaces'
+import type { AgentEvent, Attachment } from './core/types'
 import type { TaskLifecycle } from './lifecycle/taskLifecycle'
 import type { TaskRecord } from './lifecycle/types'
 import { logger } from './logger'
@@ -88,6 +90,42 @@ export function projectTaskResultApproval(
   }
 }
 
+/**
+ * A helper sub-agent's open card as a task-result poll shows it, and as a
+ * synchronous message returns it when it is the turn's first card: the same
+ * `waiting_approval` approval as the parent's own card, built at read time
+ * from the card the parent's progress stream carried, so a client that reads
+ * no stream finds the request id to decide. Nothing is stored for it.
+ *
+ * - `displayName` and `inputPreview` are redacted again, as the session views
+ *   do; the input preview exists only for a shell call.
+ * - `notification` names the card only. The parent's notification lists the
+ *   call's parameters; a helper card never carries its raw arguments.
+ * - `alwaysApproveAllowed` is always false: a helper's decision stores no grant.
+ * - No `shellCard` and no `mcpServerName`: a helper card has no shell grant
+ *   buttons, and a connector sign-in is handed back to the parent instead of
+ *   carded, so `reason` is always `approval_required`.
+ */
+export function projectHelperCardTaskResultApproval(
+  taskId: string,
+  card: SuspendedCardPayload,
+  userId: string,
+  redact: (text: string) => string
+): NonNullable<MessageResponse['approval']> {
+  const shown = redactHelperCardPayload(card, redact)
+  return {
+    ...projectTaskResultApproval(taskId, {
+      requestId: shown.requestId,
+      userId,
+      notification: `Approval needed: ${shown.displayName}.`,
+      reason: shown.reason,
+      alwaysApproveAllowed: false,
+    }),
+    displayName: shown.displayName,
+    ...(shown.inputPreview ? { inputPreview: shown.inputPreview } : {}),
+  }
+}
+
 function isShellCard(value: unknown): value is ShellCardDescriptor {
   if (!value || typeof value !== 'object') return false
   const card = value as Record<string, unknown>
@@ -142,6 +180,18 @@ export interface MessageHandlerDeps {
   timeoutMs?: number
   sessionProcessor?: SessionProcessor
   taskLifecycle: TaskLifecycle
+  /**
+   * Helper sub-agent cards for the synchronous path. A helper card is
+   * announced only on the agent's core event bus (`events`), never on the
+   * agent emitter the parent's own card uses. `approval` is the task's open
+   * helper card as a task-result poll shows it, or undefined. Without this, a
+   * synchronous message whose first card is a helper's waits until its
+   * timeout.
+   */
+  helperCards?: {
+    events: Pick<AgentEventEmitter, 'on' | 'off'>
+    approval: (taskId: string) => MessageResponse['approval']
+  }
 }
 
 /**
@@ -159,6 +209,7 @@ export class IncomingMessageHandler {
 
   // Bound listener refs for cleanup
   private onApprovalNeeded: ((event: { data: unknown }) => void) | null = null
+  private onHelperCardShown: ((event: AgentEvent) => void) | null = null
   private onApprovalConsumed: ((event: { data: unknown }) => void) | null = null
   private onComplete: ((event: { task?: Task }) => void) | null = null
   private onFail: ((event: { task?: Task }) => void) | null = null
@@ -596,6 +647,34 @@ export class IncomingMessageHandler {
       this.deps.agent.on('tool:approval_needed', this.onApprovalNeeded)
     }
 
+    // A helper's card reaches only the core event bus, so the listener above
+    // never sees it. When it is the turn's first card, return it as the poll
+    // shows it; nothing is stored. A later helper card is left to the poll,
+    // which builds it on each read. The parent's own card also reaches this
+    // bus, from its tool loop and without a task id, and is skipped here.
+    const helperCards = this.deps.helperCards
+    if (helperCards) {
+      this.onHelperCardShown = event => {
+        if (this.resolved || event.data.taskId !== this.task.id) return
+        const approval = helperCards.approval(this.task.id)
+        // Only the card this event announced, as the poll would show it now.
+        if (!approval || approval.requestId !== event.data.requestId) return
+        this.resolved = true
+        this.removeHelperCardListener()
+        logger.info(
+          { taskId: this.task.id, requestId: approval.requestId },
+          'Returning helper approval card'
+        )
+        this.resolve({
+          success: true,
+          status: 'waiting_approval',
+          approval,
+          model: this.deps.getModel(),
+        })
+      }
+      helperCards.events.on('tool:approval_needed', this.onHelperCardShown)
+    }
+
     // See executeAsync's onApprovalConsumed for the rationale — same staleness
     // bug applies to subsequent-approval entries stored after the first resolve.
     this.onApprovalConsumed = (event: { data: unknown }) => {
@@ -686,6 +765,7 @@ export class IncomingMessageHandler {
       this.deps.agent?.removeListener('tool:approval_needed', this.onApprovalNeeded)
       this.onApprovalNeeded = null
     }
+    this.removeHelperCardListener()
     if (this.onApprovalConsumed) {
       this.deps.agent?.removeListener('tool:approval_granted', this.onApprovalConsumed)
       this.deps.agent?.removeListener('tool:approval_denied', this.onApprovalConsumed)
@@ -703,5 +783,11 @@ export class IncomingMessageHandler {
       this.deps.messageQueue.off('task:cancelled', this.onCancel)
       this.onCancel = null
     }
+  }
+
+  private removeHelperCardListener(): void {
+    if (!this.onHelperCardShown) return
+    this.deps.helperCards?.events.off('tool:approval_needed', this.onHelperCardShown)
+    this.onHelperCardShown = null
   }
 }

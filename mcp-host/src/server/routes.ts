@@ -25,8 +25,10 @@ import {
 } from '../runtime/actionAuthority'
 import { serializeSessionKey } from '../session/types'
 import { parseChannelAttachmentMetaHeader } from './channelAttachmentIngest'
+import { validateChannelContext } from './channelContextValidation'
 import { getRuntimeCallerContext, runtimeActionTargetMatches } from './edgeRuntimeAuth'
 import { badRequest, json } from './httpUtils'
+import { READER_CHANNEL_REQUIRED_ERROR, readerChannelRefused } from './readerChannel'
 import type {
   ActivitySnapshotHandler,
   ActivityStreamCheckpointHandler,
@@ -55,6 +57,7 @@ import type {
   SetApprovalModeHandler,
   SetModelHandler,
   SetTitleHandler,
+  SlackContextSendersHandler,
   StatusHandler,
   TaskResultHandler,
   TelegramWorkflowApprovalVerificationHandler,
@@ -75,6 +78,7 @@ export type RouteHandlers = {
   providerWorkflowApprovalResolveHandler: ProviderWorkflowApprovalResolveHandler | null
   providerWorkflowResultRequestHandler: ProviderWorkflowResultRequestHandler | null
   providerMessageAuthorizationHandler: ProviderMessageAuthorizationHandler | null
+  slackContextSendersHandler: SlackContextSendersHandler | null
   channelAttachmentIngestHandler?: ChannelAttachmentIngestHandler | null
   workflowApprovalNotificationClaimHandler: WorkflowApprovalNotificationClaimHandler | null
   workflowApprovalNotificationTerminalHandler: WorkflowApprovalNotificationTerminalHandler | null
@@ -190,6 +194,8 @@ export function runtimeApiInfo() {
         'Stream and retain a raw inbound channel attachment in Host PVC storage',
       'POST /v1/runtime/provider-messages/authorize':
         'Authorize a provider message against current identity and channel access',
+      'POST /v1/runtime/provider-messages/context-senders':
+        'Classify the senders of a Slack context read through control-api',
       'POST /v1/runtime/approvals/approve': 'Approve a pending tool execution',
       'POST /v1/runtime/approvals/deny': 'Deny a pending tool execution',
       'POST /v1/runtime/workflow-approvals/decide':
@@ -228,6 +234,7 @@ export function runtimeApiInfo() {
       'POST /v1/runtime/messages': 'onMessage(handler)',
       'POST /v1/runtime/channel-attachments/ingest': 'onChannelAttachmentIngest(handler)',
       'POST /v1/runtime/provider-messages/authorize': 'onProviderMessageAuthorization(handler)',
+      'POST /v1/runtime/provider-messages/context-senders': 'onSlackContextSenders(handler)',
       'POST /v1/runtime/approvals/approve': 'onApproval(handler)',
       'POST /v1/runtime/approvals/deny': 'onApproval(handler)',
       'POST /v1/runtime/workflow-approvals/decide': 'onProviderWorkflowApprovalDecision(handler)',
@@ -536,6 +543,10 @@ export async function handleMessageRoute(
         )
         return
       }
+      if (message.channelContext !== undefined) {
+        badRequest(res, 'channelContext is not allowed on rpc channel')
+        return
+      }
       const caller = getRuntimeCallerContext(req)
       if (caller?.caller === 'rpc-proxy' && caller.userId) {
         const metadata =
@@ -668,6 +679,24 @@ export async function handleMessageRoute(
           )
         ) {
           badRequest(res, 'Invalid attachmentIngestErrors payload')
+          return
+        }
+      }
+      if (message.channelContext !== undefined) {
+        if (
+          caller.caller !== 'channel-reader' ||
+          message.channelType !== 'slack' ||
+          !message.providerIdentity
+        ) {
+          badRequest(
+            res,
+            'channelContext is accepted only from channel-reader on a Slack message with providerIdentity'
+          )
+          return
+        }
+        const channelContext = validateChannelContext(message.channelContext)
+        if (!channelContext.ok) {
+          badRequest(res, channelContext.reason)
           return
         }
       }
@@ -1108,6 +1137,12 @@ export async function handleApprovalRoute(
         json(res, 403, { error: 'Runtime edge source mismatch' })
         return
       }
+      // A reader caller decides only for its own channel. A Desktop card is
+      // bound to channel type rpc, and its decision comes through rpc-proxy.
+      if (readerChannelRefused(channelType)) {
+        json(res, 403, { error: READER_CHANNEL_REQUIRED_ERROR })
+        return
+      }
     }
 
     // Persistent consent must be an explicit boolean: a truthy string such as
@@ -1160,6 +1195,10 @@ function readShellAction(value: unknown): ShellAction | undefined | 'invalid' {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+function isOptionalProviderDirectoryUserId(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === 'string' && UUID_RE.test(value))
+}
+
 function isProviderIdentity(
   value: unknown
 ): value is ProviderWorkflowApprovalDecision['providerIdentity'] {
@@ -1182,6 +1221,7 @@ function isProviderIdentity(
   ) {
     return false
   }
+  if (!isOptionalProviderDirectoryUserId(record.providerDirectoryUserId)) return false
   if (record.medium === 'slack' || record.medium === 'teams') {
     return (
       typeof record.providerWorkspaceId === 'string' && record.providerWorkspaceId.trim().length > 0
@@ -1202,6 +1242,7 @@ function isProviderResolveIdentity(
     typeof record.providerChannelId === 'string' &&
     record.providerChannelId.trim().length > 0
   if (!hasRequiredIdentity) return false
+  if (!isOptionalProviderDirectoryUserId(record.providerDirectoryUserId)) return false
   if (record.medium === 'slack' || record.medium === 'teams') {
     return (
       typeof record.providerWorkspaceId === 'string' && record.providerWorkspaceId.trim().length > 0
@@ -1242,6 +1283,48 @@ export async function handleProviderMessageAuthorizationRoute(
   } catch (error) {
     logger.error({ err: error }, '[Server] Error authorizing provider message')
     json(res, 500, { authorized: false, error: 'Provider authorization unavailable' })
+  }
+}
+
+/**
+ * Slack context sender classification (channel-reader only). The body is
+ * forwarded to control-api unchanged and its status and body are relayed;
+ * this route never answers 404 itself, because channel-reader reads a Host
+ * 404 as a Host without this route.
+ */
+export async function handleSlackContextSendersRoute(
+  req: Request,
+  res: Response,
+  handlers: RouteHandlers
+): Promise<void> {
+  try {
+    if (!handlers.slackContextSendersHandler) {
+      json(res, 501, { error: 'Slack context sender classification is not configured' })
+      return
+    }
+    const parsed = req.body as Record<string, unknown>
+    const providerTarget = parsed?.providerTarget
+    if (
+      !providerTarget ||
+      typeof providerTarget !== 'object' ||
+      Array.isArray(providerTarget) ||
+      typeof parsed.providerWorkspaceId !== 'string' ||
+      parsed.providerWorkspaceId.trim().length === 0 ||
+      !Array.isArray(parsed.senderIds) ||
+      parsed.senderIds.some(id => typeof id !== 'string')
+    ) {
+      badRequest(res, 'providerTarget, providerWorkspaceId and senderIds are required')
+      return
+    }
+    const result = await handlers.slackContextSendersHandler({
+      providerTarget: providerTarget as Record<string, unknown>,
+      providerWorkspaceId: parsed.providerWorkspaceId,
+      senderIds: parsed.senderIds as string[],
+    })
+    json(res, result.status, result.body)
+  } catch (error) {
+    logger.error({ err: error }, '[Server] Error classifying Slack context senders')
+    json(res, 502, { error: 'Slack context sender classification unavailable' })
   }
 }
 
@@ -1379,6 +1462,29 @@ function isWorkflowResultSource(value: unknown): value is ProviderWorkflowResult
   )
 }
 
+/** A Teams channel conversation id: the channel id, then one `;messageid=<root>` suffix. */
+const TEAMS_CONVERSATION_MESSAGE_SUFFIX_RE = /^;messageid=[^;?&]+$/i
+/** A `messageid=` parameter anywhere in an id: such an identity already names a thread. */
+const TEAMS_MESSAGE_ID_PARAM_RE = /[;?&]messageid=/i
+
+/**
+ * True when the source conversation is the one the identity was resolved for.
+ * Slack, Telegram and Teams chats use one id for both. A Teams channel identity
+ * names the channel, and its source names a thread of that channel.
+ */
+function sourceIsIdentityConversation(
+  identity: ProviderWorkflowResultRequest['providerIdentity'],
+  source: ProviderWorkflowResultRequest['source']
+): boolean {
+  if (identity.providerChannelId === source.channelId) return true
+  if (identity.medium !== 'teams') return false
+  if (TEAMS_MESSAGE_ID_PARAM_RE.test(identity.providerChannelId)) return false
+  if (!source.channelId.startsWith(identity.providerChannelId)) return false
+  return TEAMS_CONVERSATION_MESSAGE_SUFFIX_RE.test(
+    source.channelId.slice(identity.providerChannelId.length)
+  )
+}
+
 export async function handleProviderWorkflowResultRequestRoute(
   req: Request,
   res: Response,
@@ -1424,7 +1530,7 @@ export async function handleProviderWorkflowResultRequestRoute(
     }
     if (
       parsed.providerIdentity.medium !== parsed.source.channelType ||
-      parsed.providerIdentity.providerChannelId !== parsed.source.channelId ||
+      !sourceIsIdentityConversation(parsed.providerIdentity, parsed.source) ||
       parsed.providerIdentity.providerUserId !== parsed.source.sender
     ) {
       json(res, 403, { success: false, error: 'Provider identity/source mismatch' })
@@ -1531,11 +1637,11 @@ export async function handleWorkflowApprovalNotificationClaimRoute(
       return
     }
     const providerWorkspaceId = nullableString(body.providerWorkspaceId)
-    // A Slack group claims by its CommunicationChannel ref in one workspace and
-    // lists no conversations; Telegram and Teams groups list their conversations.
+    // A Slack or Teams group claims by its CommunicationChannel ref in one
+    // workspace and lists no conversations; Telegram groups list conversations.
     let providerChannelIds: string[] = []
     let communicationChannelRef: string | null = null
-    if (medium === 'slack') {
+    if (medium === 'slack' || medium === 'teams') {
       communicationChannelRef = communicationChannelRefParam(body.communicationChannelRef)
       if (!communicationChannelRef) {
         badRequest(res, 'communicationChannelRef is required')
@@ -1649,12 +1755,22 @@ export async function handleWorkflowApprovalMediumEnrollmentRoute(
     const providerUserId = nullableString(body.providerUserId)
     const providerChannelId = nullableString(body.providerChannelId)
     const communicationChannelRef = nullableString(body.communicationChannelRef)
+    const providerDirectoryUserId = nullableString(body.providerDirectoryUserId)
     if (!nonce || (medium !== 'telegram' && medium !== 'slack' && medium !== 'teams')) {
       badRequest(res, 'nonce and medium are required')
       return
     }
     if (!providerUserId || !providerChannelId) {
       badRequest(res, 'provider identity is required')
+      return
+    }
+    if (
+      (body.providerDirectoryUserId !== undefined &&
+        body.providerDirectoryUserId !== null &&
+        providerDirectoryUserId === null) ||
+      (providerDirectoryUserId !== null && !UUID_RE.test(providerDirectoryUserId))
+    ) {
+      badRequest(res, 'providerDirectoryUserId must be a GUID')
       return
     }
     if (
@@ -1671,9 +1787,13 @@ export async function handleWorkflowApprovalMediumEnrollmentRoute(
       nonce,
       medium,
       providerUserId,
+      ...(providerDirectoryUserId ? { providerDirectoryUserId } : {}),
       providerWorkspaceId: nullableString(body.providerWorkspaceId),
       providerChannelId,
       providerChannelType: nullableString(body.providerChannelType),
+      providerChannelTitle: nullableString(body.providerChannelTitle),
+      providerTeamId: nullableString(body.providerTeamId),
+      providerTeamsChannelId: nullableString(body.providerTeamsChannelId),
       serviceUrl: nullableString(body.serviceUrl),
       communicationChannelRef,
     })

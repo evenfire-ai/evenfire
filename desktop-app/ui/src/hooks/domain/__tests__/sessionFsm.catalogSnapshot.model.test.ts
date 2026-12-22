@@ -38,6 +38,10 @@ import { nextApprovalState } from '../useNotificationsController'
  * - a landed page replaces the phase, except a pending approval of the task the
  *   entry is already awaiting, which keeps its card and its dedupe; a page
  *   applied by that general rule marks the entry `catalog`;
+ * - a page past the grace that shows the task of a card this device holds as
+ *   live without an approval changes nothing, is not applied, and asks for a
+ *   Host read: the catalog never lists a helper's card, so only the live
+ *   session can drop it;
  * - every local life event that is not dropped as obsolete hands a `catalog`
  *   entry back to `local`;
  * - a reconcile runs in three steps that other commands interleave with: it
@@ -177,6 +181,7 @@ const stats = {
   pagesApplied: 0,
   sameTaskMarkedCatalog: 0,
   liveCardKept: 0,
+  cardReread: 0,
   graceRejected: 0,
   seqRejected: 0,
   notifications: 0,
@@ -716,13 +721,24 @@ function applyPage(m: Model, r: Real, page: Model['pages'][number], label: strin
   if (!item) throw new Error('model: a page carries one row')
   const sourceBefore = m.source
   const phaseBefore = r.fsm.getState(KEY)?.phase ?? 'idle'
-  let rule: 'refused' | 'live-approval' | 'general' = 'refused'
+  let rule: 'refused' | 'live-approval' | 'reread' | 'general' = 'refused'
 
   const newer = page.issueSeq > Math.max(m.lastSeq, m.floor)
   const quiet = m.lastLocalAt === null || page.issuedAt - m.lastLocalAt >= CATALOG_LAG_GRACE_MS
+  const cardUnlisted =
+    !item.pendingApproval &&
+    m.phase === 'awaiting_approval' &&
+    m.card !== undefined &&
+    item.activeTaskId !== undefined &&
+    item.activeTaskId === m.task &&
+    hostPhase(item.state) !== 'idle'
   if (!newer) stats.seqRejected += 1
   else if (!quiet) stats.graceRejected += 1
-  else {
+  else if (cardUnlisted) {
+    // The card, its task, its dedupe, its source and the last page applied stay.
+    rule = 'reread'
+    stats.cardReread += 1
+  } else {
     stats.pagesApplied += 1
     m.lastSeq = page.issueSeq
     const pageTask = item.activeTaskId
@@ -783,8 +799,13 @@ function applyPage(m: Model, r: Real, page: Model['pages'][number], label: strin
       }
     }
   }
-  seedCatalogSnapshots(r.fsm, page.items, page)
+  const effects: SessionFsmEffect[] = []
+  seedCatalogSnapshots(r.fsm, page.items, page, (_chatKey, emitted) => effects.push(...emitted))
   assertAgrees(m, r, label)
+  // Only a page that leaves a card it does not list asks for the Host read.
+  expect(effects, `${label}: effects`).toEqual(
+    rule === 'reread' ? [expect.objectContaining({ type: 'schedule_reconcile' })] : []
+  )
   const observedSource = r.fsm.getState(KEY)?.source
   if (rule === 'general' && r.fsm.getState(KEY)) {
     expect(observedSource, `${label}: a general-rule page marks the entry catalog`).toBe('catalog')
@@ -1283,6 +1304,9 @@ const commands = fc.commands<Model, Real, false>(
     pageRow.filter(row => row.state !== 'idle').map(row => new ReincarnateCommand(row)),
     pageRow.map(row => new PageCommand(row)),
     pageRow.map(row => new PageCommand(row)),
+    // Weighted: how the catalog lists a helper's open card (its task live, no
+    // approval), so a page reaches a card this device follows (re-read rule).
+    task.map(t => new PageCommand({ state: 'processing', task: t, pending: false })),
     hostAnswer.map(answer => new ReconcileCommand(answer)),
     hostAnswer.map(answer => new ReconcileCommand(answer)),
     fc.nat({ max: 3 }).map(back => new ReplayCommand(back)),

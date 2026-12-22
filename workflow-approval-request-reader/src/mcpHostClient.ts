@@ -25,6 +25,9 @@ function providerIdentity(command: ReaderDecisionCommand): Record<string, unknow
   return {
     medium: command.medium,
     providerUserId: command.providerUserId,
+    ...(command.providerDirectoryUserId
+      ? { providerDirectoryUserId: command.providerDirectoryUserId }
+      : {}),
     providerWorkspaceId: command.providerWorkspaceId ?? null,
     providerChannelId: command.providerChannelId ?? null,
     providerEventId: command.providerEventId,
@@ -100,6 +103,7 @@ export async function submitMcpHostDecision(
       approvalRequestId,
       medium: command.medium,
       providerUserId: command.providerUserId,
+      providerDirectoryUserId: command.providerDirectoryUserId ?? null,
       providerWorkspaceId: command.providerWorkspaceId ?? null,
       providerChannelId: command.providerChannelId ?? null,
       channelAlias: command.channelAlias,
@@ -197,6 +201,9 @@ export async function submitMcpHostEnrollment(
           nonce: command.nonce,
           medium: command.medium,
           providerUserId: command.providerUserId,
+          ...(command.providerDirectoryUserId
+            ? { providerDirectoryUserId: command.providerDirectoryUserId }
+            : {}),
           providerWorkspaceId: command.providerWorkspaceId ?? null,
           providerChannelId: command.providerChannelId ?? null,
           providerChannelType: command.providerChannelType ?? null,
