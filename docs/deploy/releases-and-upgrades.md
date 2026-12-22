@@ -1469,7 +1469,8 @@ Roll the images in this order:
    `external_channel_unmatched_senders` wait from the statement that changes
    each table until the migration commits. Each lock wait is limited to 10
    seconds and each statement to 15 seconds. The migration runs again after a
-   lock wait that runs out, with the same limits as migration 0170 in
+   lock wait that runs out, with the same limits as
+   `0170_workflow_approval_medium_directory_user_id` in
    [Teams directory ids](#teams-directory-ids). A rollback does not reverse it:
    there is no down migration.
 
