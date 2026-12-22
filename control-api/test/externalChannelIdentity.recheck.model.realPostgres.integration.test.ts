@@ -1139,7 +1139,10 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
             lookup.email !== emailOf(atStart, old.userId) &&
             activeIdentityOf(atStart, op.key!)?.id === old.id
           ) {
-            count('kept because the member took the email in the meantime')
+            const inTheEnd = this.trace.at(-1) === `${op.name}:transaction`
+            count(
+              `kept because the member took the email before the ${inTheEnd ? 'end' : 'comparison'}`
+            )
           }
         }
       }
@@ -1675,27 +1678,36 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
   const commandArb = fc
     .tuple(specArb, fc.boolean())
     .map(([spec, joins]) => new ModelCommand(spec, joins))
-  const raceArb = fc
-    .tuple(
-      keyArb,
-      answerArb,
-      fc.constantFrom('message' as const, 'buttonClick' as const, 'typedReply' as const),
-      fc.oneof(
-        fc.array(
-          fc.constantFrom<Rival>(
-            'ownerConfirms',
-            'ownerConfirms',
-            'userUnlink',
-            'adminRemoval',
-            'message'
-          ),
-          { minLength: 1, maxLength: 3 }
-        ),
-        fc.constant<Rival[]>(['ownerTakesSlackEmail']),
-        fc.constant<Rival[]>(['userUnlink', 'adminRemoval', 'otherConfirms'])
+  const checkerArb = fc.constantFrom(
+    'message' as const,
+    'buttonClick' as const,
+    'typedReply' as const
+  )
+  const rivalsArb = fc.oneof(
+    fc.array(
+      fc.constantFrom<Rival>(
+        'ownerConfirms',
+        'ownerConfirms',
+        'userUnlink',
+        'adminRemoval',
+        'message'
+      ),
+      { minLength: 1, maxLength: 3 }
+    ),
+    fc.constant<Rival[]>(['userUnlink', 'adminRemoval', 'otherConfirms'])
+  )
+  const raceArb = fc.oneof(
+    fc
+      .tuple(keyArb, answerArb, checkerArb, rivalsArb)
+      .map(([key, answer, checker, rivals]) => new RaceCommand(key, answer, checker, rivals)),
+    // An address no member has at the start, so that the owner can take it.
+    fc
+      .tuple(keyArb, fc.constantFrom(2, 3), checkerArb)
+      .map(
+        ([key, email, checker]) =>
+          new RaceCommand(key, { kind: 'email', email }, checker, ['ownerTakesSlackEmail'])
       )
-    )
-    .map(([key, answer, checker, rivals]) => new RaceCommand(key, answer, checker, rivals))
+  )
   const anyCommandArb: fc.Arbitrary<fc.AsyncCommand<object, World>> = fc.oneof(
     { weight: 12, arbitrary: commandArb },
     { weight: 1, arbitrary: raceArb }
@@ -1770,7 +1782,8 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     'end with other calls in flight',
     'end overtaken by a code confirm',
     'code confirm after an end by the check',
-    'kept because the member took the email in the meantime',
+    'kept because the member took the email before the comparison',
+    'kept because the member took the email before the end',
     'an unlink left the link another person made in the meantime',
     'code confirm of an active email link',
     'code confirm on the own unlinked link',
