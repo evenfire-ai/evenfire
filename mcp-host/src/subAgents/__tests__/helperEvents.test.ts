@@ -185,6 +185,35 @@ describe('helper event emitter', () => {
     })
   })
 
+  describe('approval request id on an approved tool call', () => {
+    const completed = (id: string) =>
+      ev('tool:completed', { toolCallId: id, toolName: 'shell_exec', is_error: false })
+
+    it('after correlateApproval the tool_call for that id carries the request id, and the next one carries none', () => {
+      const { emitter, record } = setup('1-0')
+      emitter.correlateApproval('c1', 'r1')
+      emitter.emit(completed('c1'))
+      emitter.emit(completed('c1'))
+      const toolCalls = record.mock.calls.filter(call => call[0] === 'tool_call')
+      expect(toolCalls).toHaveLength(2)
+      expect(toolCalls[0]![4]).toBe('r1')
+      expect(toolCalls[1]![4]).toBeUndefined()
+    })
+
+    it('a correlation waits for its own call id and does not leak onto another call or an llm_call', () => {
+      const { emitter, record } = setup('1-0')
+      emitter.correlateApproval('c1', 'r1')
+      emitter.emit(ev('llm:completed', { iteration: 0 }))
+      emitter.emit(completed('c2'))
+      emitter.emit(completed('c1'))
+      expect(record.mock.calls.map(call => [call[0], call[4]])).toEqual([
+        ['llm_call', undefined],
+        ['tool_call', undefined],
+        ['tool_call', 'r1'],
+      ])
+    })
+  })
+
   it('on and off act on the helper own listeners', () => {
     const { emitter } = setup('h1')
     const h = vi.fn()

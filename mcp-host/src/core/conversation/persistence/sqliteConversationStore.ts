@@ -1207,6 +1207,26 @@ export class SqliteConversationStore implements ConversationStore {
     }
   }
 
+  /**
+   * Saves only the denial list. The caller's turn is still running, so the
+   * active task id, the trace context and the pending approval row are left
+   * as they are (they are omitted from the op, which keeps the columns).
+   * A failed write rejects.
+   */
+  async persistDeniedTools(conv: Conversation): Promise<void> {
+    const sessionKey = this.sessionKeyById.get(conv.id)
+    if (sessionKey) this.reconcilePinning(sessionKey, conv)
+    await this.persistQueue.enqueueSync(
+      {
+        kind: 'update_session_state',
+        sessionId: conv.id,
+        state: conv.state,
+        deniedToolsJson: serializeDenials(conv),
+      },
+      sessionKey
+    )
+  }
+
   private async consumeAfterFailedDecision(
     conv: Conversation,
     requestId: string,

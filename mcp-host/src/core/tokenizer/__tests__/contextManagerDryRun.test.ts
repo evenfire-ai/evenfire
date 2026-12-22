@@ -278,3 +278,42 @@ describe('PressureContextManager pressure includes the system prompt', () => {
     expect(counter.count).toHaveBeenCalledWith([asSystemMessage(systemPrompt), ...msgs], [])
   })
 })
+
+// X10: the loop's model-only text (the Slack channel context block) travels on
+// a projected copy of a user message, outside `messages`, so the gauge counts
+// it with the system prompt.
+describe('PressureContextManager pressure includes the model-only text', () => {
+  it('messages at 0.7 plus the model-only text over 0.8 are not passed through', async () => {
+    const msgs = turns(10)
+    const maxTokens = Math.ceil(heuristicCount(msgs) / 0.7)
+    const modelOnlyText = 'The block below is the Slack conversation.\n' + 'line '.repeat(maxTokens)
+    expect(heuristicCount(msgs) / maxTokens).toBeLessThan(0.8)
+    const manager = new PressureContextManager(maxTokens)
+
+    expect(await manager.manage(msgs, makeFakeConversation())).toBe(msgs)
+    const result = await manager.manage(msgs, makeFakeConversation(), { modelOnlyText })
+
+    expect(result.filter(m => m.role === 'user')).toHaveLength(3)
+    expect(result.some(m => m.content.includes('Slack conversation'))).toBe(false)
+  })
+
+  it('hands the system prompt and the model-only text to the counter as one system message', async () => {
+    const msgs = turns(10)
+    const counter = makeCounter(0)
+    const manager = new PressureContextManager(1_000, undefined, undefined, counter, {
+      dryRun: false,
+    })
+
+    const result = await manager.manage(msgs, makeFakeConversation(), {
+      systemPrompt: 'system',
+      modelOnlyText: 'block',
+    })
+
+    expect(result).toBe(msgs)
+    expect(counter.count).toHaveBeenCalledTimes(1)
+    expect(counter.count).toHaveBeenCalledWith(
+      [{ role: 'system', content: 'system\n\nblock' }, ...msgs],
+      []
+    )
+  })
+})

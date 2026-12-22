@@ -8,6 +8,11 @@ import type {
   NotificationDeliveryMedium,
 } from './notificationDeliveryClient'
 import { logCaughtError } from './safeLog'
+import type {
+  SlackChannelContextV1,
+  SlackContextSendersRequest,
+  SlackContextSendersResult,
+} from './slackContextRead'
 import type { TraceContextV1 } from './traceContext'
 import { Message, ProviderIdentity } from './types'
 import type {
@@ -40,6 +45,8 @@ export interface OutgoingMessage {
   replyThreadId?: string | null
   channelAttachmentIds?: string[]
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
+  /** Slack mention hand-offs only: the context read's body (PR11). */
+  channelContext?: SlackChannelContextV1
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
   traceContext?: TraceContextV1
@@ -561,6 +568,7 @@ export class RPCClient {
       ...(message.attachmentIngestErrors && message.attachmentIngestErrors.length > 0
         ? { attachmentIngestErrors: message.attachmentIngestErrors }
         : {}),
+      ...(message.channelContext ? { channelContext: message.channelContext } : {}),
       metadata: message.rawData,
       ...(message.providerIdentity ? { providerIdentity: message.providerIdentity } : {}),
       ...(options?.traceContext ? { traceContext: options.traceContext } : {}),
@@ -720,6 +728,45 @@ export class RPCClient {
     } catch (error) {
       logCaughtError('warn', 'provider_authorization_failed', error)
       return { authorized: false, reason: 'error' }
+    }
+  }
+
+  /**
+   * Ask mcp-host which of the senders of a Slack context read are included
+   * (PR11 X5). Only ids go out; the answer is checked by the caller
+   * (`parseSlackContextSendersAnswer`). HTTP 404 means a Host that predates
+   * the route (`host_upgrading`); any other non-2xx answer, an unreadable body,
+   * a network error or the timeout is `sender_check_unavailable`.
+   */
+  async contextSenders(request: SlackContextSendersRequest): Promise<SlackContextSendersResult> {
+    try {
+      const response = await fetch(`${this.baseUrl}/v1/runtime/provider-messages/context-senders`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(15_000),
+        headers: this.runtimeHeaders(),
+        body: JSON.stringify({
+          providerTarget: request.providerTarget,
+          providerWorkspaceId: request.providerWorkspaceId,
+          senderIds: request.senderIds,
+        }),
+      })
+      if (response.status === 404) {
+        return {
+          ok: false,
+          reason: 'host_upgrading',
+          error: new Error(`HTTP ${response.status}: context-senders route not found`),
+        }
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          reason: 'sender_check_unavailable',
+          error: new Error(`HTTP ${response.status}: context-senders refused`),
+        }
+      }
+      return { ok: true, answer: (await response.json()) as unknown }
+    } catch (error) {
+      return { ok: false, reason: 'sender_check_unavailable', error }
     }
   }
 

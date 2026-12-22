@@ -1,0 +1,10 @@
+{
+  "type": "suspended",
+  "data": {
+    "taskId": "fixture-helper-card-task",
+    "requestId": "fixture-helper-card-request",
+    "displayName": "Helper jira: Jira",
+    "reason": "approval_required",
+    "alwaysApproveAllowed": false
+  }
+}

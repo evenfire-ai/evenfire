@@ -3,16 +3,20 @@ import { SPAWN_AGENT_TOOL_NAME } from '../core/orchestration/toolUseLoopMessages
 import { isInternalGeneratedArtifactAttachment } from '../core/tools/generatedArtifactAttachments'
 import type { Attachment, ToolOutput } from '../core/types'
 import { logger } from '../logger'
-import type { HelperCapacity } from './capacity'
+import type { HelperCapacity, HelperSlot } from './capacity'
 import type { SubAgentsConfig } from './config'
+import { type HelperClock, createHelperClock } from './helperClock'
 import { type HelperResult, errorLogFields } from './helperOutcome'
 import {
   HELPER_LABEL_MAX_CHARS,
   HELPER_TEXT_MAX_CHARS,
   HOST_CAP_TEXT,
+  SPAWN_CARD_DEADLINE_MS,
   SPAWN_DEADLINE_GRACE_MS,
   SPAWN_MAX_TASKS,
 } from './limits'
+import type { HelperCardPort } from './runHelper'
+import { SpawnDenials } from './spawnDenials'
 
 export interface ValidatedHelperTask {
   index: number
@@ -115,6 +119,18 @@ export const SPAWN_AGENT_DESCRIPTION = [
   'A partial answer covers only what that helper could do.',
 ].join(' ')
 
+/**
+ * What the spawn gives one helper when approval cards apply. The executor
+ * adds the parent's side (the broker, the denial record and save, the
+ * spillover resolver) to make the helper's card port.
+ */
+export type HelperSpawnCards = Pick<
+  HelperCardPort,
+  'spawnDenials' | 'denied' | 'slot' | 'clock' | 'waiting'
+>
+
+type HelperWaitState = Parameters<HelperSpawnCards['waiting']>[0]
+
 export interface SpawnAgentDeps {
   /** The parent task's id, for log lines. */
   taskId: string
@@ -123,14 +139,25 @@ export interface SpawnAgentDeps {
   capacity: HelperCapacity
   safety: Safety
   parentIterationsLeft: () => number
+  /** Approval cards apply: the Host's `helperApprovalCards` is on and the parent turn is a Desktop (`rpc`) turn. */
+  cardsApply: () => boolean
+  /** The parent's active-time clock, paused while every helper of the spawn waits on a person. */
+  parentClock?: { pause(): void; resume(): void }
+  /** `cards` is set only when the spawn read `cardsApply` as true. */
   startHelper: (
     task: ValidatedHelperTask,
     helperKey: string,
-    signals: { signal: AbortSignal; timeoutSignal: AbortSignal }
+    signals: { signal: AbortSignal; timeoutSignal: AbortSignal },
+    cards?: HelperSpawnCards
   ) => Promise<HelperResult>
 }
 
-type HelperLifecycleStatus = HelperResult['status'] | 'running'
+/** A helper's progress line after its position and label (spec section 10). */
+type HelperLifecycleStatus =
+  | HelperResult['status']
+  | 'running'
+  | `waiting for you: ${string}`
+  | `queued for you: ${string}`
 
 type ErrorCode = SpawnArgsError['code'] | 'disabled' | 'unattended' | 'parent_budget' | 'host_cap'
 
@@ -156,6 +183,14 @@ function emptyResult(label: string, status: HelperResult['status'], answer = '')
 export class SpawnAgentTool implements Tool {
   /** Counts spawn calls of this executor, so helper keys stay unique per task. */
   private spawnSeq = 0
+  /**
+   * `cardsApply` as `executionTimeoutMs` read it, for the `execute` call that
+   * follows. The tool loop reads the deadline once, before `execute`, so the
+   * spawn uses the same answer for its deadline and its cards even when the
+   * Host flips the flag in between. A parent runs its tool calls one at a
+   * time, so one field is enough.
+   */
+  private cardsApplyRead: boolean | undefined
 
   constructor(private readonly deps: SpawnAgentDeps) {}
 
@@ -207,8 +242,16 @@ export class SpawnAgentTool implements Tool {
   spilloverExempt(): boolean {
     return true
   }
+  /**
+   * 30 minutes wall clock when approval cards apply, card waits included;
+   * otherwise the helper running-time limit plus SPAWN_DEADLINE_GRACE_MS.
+   */
   executionTimeoutMs(): number {
-    return this.deps.config().helperTimeoutMs + SPAWN_DEADLINE_GRACE_MS
+    const cardsApply = this.deps.cardsApply()
+    this.cardsApplyRead = cardsApply
+    return cardsApply
+      ? SPAWN_CARD_DEADLINE_MS
+      : this.deps.config().helperTimeoutMs + SPAWN_DEADLINE_GRACE_MS
   }
 
   private error(code: ErrorCode, message: string, startedAt: number, index?: number): ToolOutput {
@@ -222,6 +265,10 @@ export class SpawnAgentTool implements Tool {
   }
 
   async execute(params: Record<string, unknown>, context?: ExecutionContext): Promise<ToolOutput> {
+    // Taken before any early return, so a refused call leaves no answer for
+    // the next one. A call with no deadline read first reads the flag itself.
+    const cardsApply = this.cardsApplyRead ?? this.deps.cardsApply()
+    this.cardsApplyRead = undefined
     const startedAt = Date.now()
     const { deps } = this
     const config = deps.config()
@@ -235,27 +282,88 @@ export class SpawnAgentTool implements Tool {
     if (deps.parentIterationsLeft() <= 0) {
       return this.error('parent_budget', ERROR_MESSAGES.parent_budget, startedAt)
     }
-    const admitted = deps.capacity.admit(validated.tasks.length)
-    if (admitted === 0) return this.error('host_cap', HOST_CAP_TEXT, startedAt)
+    const slots = deps.capacity.admitSlots(validated.tasks.length)
+    if (slots.length === 0) return this.error('host_cap', HOST_CAP_TEXT, startedAt)
 
+    const clocks: HelperClock[] = []
+    const parentClock = new SpawnParentClock(deps.parentClock)
+    try {
+      return await this.runSpawn(validated.tasks, slots, clocks, parentClock, {
+        cardsApply,
+        config,
+        context,
+        startedAt,
+      })
+    } finally {
+      // Every exit leaves the parent's clock running and holds no slot or timer.
+      parentClock.release()
+      for (const slot of slots) slot.release()
+      for (const clock of clocks) clock.dispose()
+    }
+  }
+
+  private async runSpawn(
+    tasks: ValidatedHelperTask[],
+    slots: HelperSlot[],
+    clocks: HelperClock[],
+    parentClock: SpawnParentClock,
+    spawn: {
+      cardsApply: boolean
+      config: SubAgentsConfig
+      context: ExecutionContext | undefined
+      startedAt: number
+    }
+  ): Promise<ToolOutput> {
+    const { deps } = this
+    const { config, context } = spawn
     this.spawnSeq += 1
     const seq = this.spawnSeq
     const parentSignal = context?.signal ?? new AbortController().signal
     const progress = (task: ValidatedHelperTask, status: HelperLifecycleStatus): void => {
       context?.onOutput?.(`${task.index + 1} ${task.label}  ${status}\n`)
     }
+    // One set for the whole spawn: every helper reads the refusals of all.
+    const spawnDenials = spawn.cardsApply ? new SpawnDenials() : undefined
 
-    const run = async (task: ValidatedHelperTask): Promise<HelperResult> => {
+    const cardsFor = (
+      task: ValidatedHelperTask,
+      slot: HelperSlot,
+      clock: HelperClock
+    ): HelperSpawnCards | undefined => {
+      if (!spawnDenials) return undefined
+      return {
+        spawnDenials,
+        denied: [],
+        slot,
+        clock,
+        waiting: (state, displayName) => {
+          // A helper that has settled is no longer counted, whatever it reports.
+          if (!parentClock.has(task.index)) return
+          parentClock.set(task.index, state)
+          // The line goes last: a progress sink that throws must not leave the
+          // helper's state or the parent's clock behind.
+          if (state === 'card') progress(task, `waiting for you: ${displayName ?? ''}`)
+          else if (state === 'queued') progress(task, `queued for you: ${displayName ?? ''}`)
+        },
+      }
+    }
+
+    const run = async (task: ValidatedHelperTask, slot: HelperSlot): Promise<HelperResult> => {
+      const clock = createHelperClock(config.helperTimeoutMs)
+      clocks.push(clock)
       try {
-        const timeoutSignal = AbortSignal.timeout(config.helperTimeoutMs)
+        const timeoutSignal = clock.signal
         const signal = AbortSignal.any([parentSignal, timeoutSignal])
         if (signal.aborted) {
           return emptyResult(task.label, timeoutSignal.aborted ? 'timed_out' : 'cancelled')
         }
         progress(task, 'running')
         const helperKey = `${seq}-${task.index}`
+        const cards = cardsFor(task, slot, clock)
         try {
-          return await deps.startHelper(task, helperKey, { signal, timeoutSignal })
+          return cards
+            ? await deps.startHelper(task, helperKey, { signal, timeoutSignal }, cards)
+            : await deps.startHelper(task, helperKey, { signal, timeoutSignal })
         } catch (err) {
           // A rejection after a signal fired is that signal's outcome, as
           // runHelper maps a thrown loop: the helper's own deadline first,
@@ -275,17 +383,26 @@ export class SpawnAgentTool implements Tool {
           return { ...emptyResult(task.label, 'failed'), reason: 'error' }
         }
       } finally {
-        deps.capacity.release()
+        // A helper can end on a card or slot wait (a rejected retake); that
+        // state must not keep the parent's clock paused.
+        parentClock.settle(task.index)
+        // Frees the slot only when the helper still holds it: one given back
+        // for a card and never taken again frees nothing.
+        slot.release()
+        clock.dispose()
       }
     }
 
-    const started = validated.tasks.slice(0, admitted)
+    const started = tasks.slice(0, slots.length)
+    // Every helper counts as running from the start, so the first to reach a
+    // card does not pause the parent's clock before its siblings begin.
+    if (spawnDenials) for (const task of started) parentClock.set(task.index, 'running')
     // allSettled, so one entry that throws (a progress line that fails, as
     // `run` itself catches the helper's own rejection) cannot settle the
     // spawn while its siblings keep running.
     const outcomes = await Promise.allSettled(
-      started.map(async task => {
-        const result = await run(task)
+      started.map(async (task, index) => {
+        const result = await run(task, slots[index]!)
         progress(task, result.status)
         return result
       })
@@ -303,7 +420,7 @@ export class SpawnAgentTool implements Tool {
       )
       return { ...emptyResult(started[index]!.label, 'failed'), reason: 'error' }
     })
-    const refused = validated.tasks.slice(admitted).map(task => {
+    const refused = tasks.slice(slots.length).map(task => {
       progress(task, 'refused')
       return emptyResult(task.label, 'refused', HOST_CAP_TEXT)
     })
@@ -316,13 +433,62 @@ export class SpawnAgentTool implements Tool {
     const attachments: Attachment[] = all.flatMap(result =>
       result.attachments.filter(isInternalGeneratedArtifactAttachment)
     )
+    // `denied` is part of each visible result, so a shell entry's command is
+    // redacted with the rest.
     const results = all.map(({ attachments: _internal, ...visible }) => visible)
     const sanitized = deps.safety.sanitizeOutput(this.name(), JSON.stringify({ results }))
     return {
       content: sanitized.content,
-      duration_ms: Date.now() - startedAt,
+      duration_ms: Date.now() - spawn.startedAt,
       is_error: false,
       ...(attachments.length > 0 ? { attachments } : {}),
+    }
+  }
+}
+
+/**
+ * The parent's active-time clock during one spawn, with cards: paused while no
+ * helper of the spawn runs and at least one waits on a card, is queued behind
+ * one, or waits for a slot after one; running again as soon as one runs, and
+ * on every exit from the spawn (Decision 7). Only helpers started with cards
+ * are tracked, so without cards it never pauses.
+ */
+class SpawnParentClock {
+  private readonly states = new Map<number, HelperWaitState>()
+  private paused = false
+
+  constructor(private readonly clock: SpawnAgentDeps['parentClock']) {}
+
+  has(index: number): boolean {
+    return this.states.has(index)
+  }
+
+  set(index: number, state: HelperWaitState): void {
+    this.states.set(index, state)
+    this.apply()
+  }
+
+  /** The helper settled: whatever it last reported no longer counts. */
+  settle(index: number): void {
+    if (this.states.delete(index)) this.apply()
+  }
+
+  /** Runs the clock again if this spawn paused it. */
+  release(): void {
+    this.states.clear()
+    this.apply()
+  }
+
+  private apply(): void {
+    if (!this.clock) return
+    const states = [...this.states.values()]
+    const pause = !states.includes('running') && states.length > 0
+    if (pause && !this.paused) {
+      this.paused = true
+      this.clock.pause()
+    } else if (!pause && this.paused) {
+      this.paused = false
+      this.clock.resume()
     }
   }
 }
