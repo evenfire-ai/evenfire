@@ -71,7 +71,8 @@
 #   log, notices  the channel-reader lines and the fake provider lines added by the
 #                 messages sent so far
 #   operations    the admin operations done, in order, without their secrets
-# A test may set `admissionOutcome` ({"<number>": "admitted|refused|none"}) to give
+# A test may set `admissionOutcome`
+# ({"<number>": "admitted|refused|read-failed|none"}) to give
 # a message another answer than the one its state asks for, `admissionNotice`
 # ({"<number>": true|false}) to do the same for its notice, and
 # `admissionOrigin` (default "email"; null: no row) for the identity read. The
@@ -414,6 +415,8 @@ sub admission_message {
   my $outcome = ($state->{admissionOutcome} // {})->{$number} // ($admitted ? 'admitted' : 'refused');
   my $log = "[Main]   Provider Event: $event_id\n";
   $log .= "[Main] Forwarding message to mcp-host...\n" if $outcome eq 'admitted';
+  $log .= qq({"level":"warn","msg":"slack_context_read_failed","reason":"slack_unavailable","channelId":"C00000001"}\n)
+    if $outcome eq 'read-failed';
   if ($outcome eq 'refused') {
     # One notice per cause, app, person and conversation in 24 hours.
     my $notice = ($state->{admissionNotice} // {})->{$number} // !$admission->{notices};

@@ -96,8 +96,9 @@
 #   4. the agent is taken from the person: refused. No second notice: channel-reader
 #      sends one in 24 hours per cause, app, person and conversation.
 # The verdict of each message comes from the channel-reader lines after its own
-# `Provider Event:` line. The first check that is red ends the phase, because the
-# later ones build on it. When a scenario or the email link is red the phase does
+# `Provider Event:` line. channel-reader reads the channel's context after it let
+# the sender in, so a failed read is reported as such and not as a refusal. The
+# first check that is red ends the phase, because the later ones build on it. When a scenario or the email link is red the phase does
 # not run: messages of the replay can still be waiting in channel-reader, and
 # their lines would be read as the answer to a message of the phase.
 # Opening the channel gives $HOST_REF to every active user of the profile. On exit
@@ -893,6 +894,10 @@ admission_check() {
   done
   if [ "$outcome" = none ]; then
     admission_say "ADMISSION FAIL: $text: expected $want, no answer in the $CHANNEL_READER log after ${ADMISSION_WAIT_SECONDS}s"
+    return 1
+  fi
+  if [ "$outcome" = read-failed ]; then
+    admission_say "ADMISSION FAIL: $text: expected $want, the sender was let in and then the context read of the message failed"
     return 1
   fi
   if [ "$outcome" != "$want" ]; then

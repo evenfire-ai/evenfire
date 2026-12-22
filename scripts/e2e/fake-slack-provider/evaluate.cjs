@@ -30,9 +30,10 @@
 //     itself failed).
 //   node evaluate.cjs admission <message.json> <channel-reader.log>
 //     prints what channel-reader did with one message of `server.cjs admission`:
-//     admitted, refused or none (no line yet). The line that says so carries no
-//     event id, so only the lines between the message's `Provider Event:` line
-//     and the next one count.
+//     admitted, refused, read-failed (the sender was let in, but the context
+//     read failed and nothing was forwarded) or none (no line yet). Only the
+//     lines between the message's `Provider Event:` line and the next one count,
+//     because the admitted and refused lines carry no event id.
 //   node evaluate.cjs notices <Slack user id> <fake-slack-provider.log>
 //     prints the number of notices the fake provider accepted for that user.
 
@@ -378,6 +379,9 @@ function evaluate(results, logText, fakeLogText) {
 
 const ADMITTED_LINE = '[Main] Forwarding message to mcp-host...'
 const REFUSED_PREFIX = '[Main] Ignoring unauthorized slack message '
+// channel-reader reads the context after it authorized the sender and before it
+// logs ADMITTED_LINE; a failed read logs this instead.
+const READ_FAILED_MSG = '"msg":"slack_context_read_failed"'
 
 function admissionOutcome(record, logText) {
   if (!record.providerEventId) throw new Error('the message record has no providerEventId')
@@ -391,19 +395,17 @@ function admissionOutcome(record, logText) {
       return 'admitted'
     } else if (own && line.startsWith(REFUSED_PREFIX)) {
       return 'refused'
+    } else if (own && line.includes(READ_FAILED_MSG)) {
+      return 'read-failed'
     }
   }
   return 'none'
 }
 
 function countNotices(userId, logText) {
-  return logText
-    .split('\n')
-    .filter(Boolean)
-    .map(line => JSON.parse(line))
-    .filter(
-      entry => entry.event === 'chat.postEphemeral' && entry.ok === true && entry.user === userId
-    ).length
+  return parseFakeLog(logText).filter(
+    entry => entry.event === 'chat.postEphemeral' && entry.ok === true && entry.user === userId
+  ).length
 }
 
 function main(argv) {

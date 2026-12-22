@@ -1540,6 +1540,7 @@ for shell in $shells; do
 2~,"admissionOutcome":{"2":"admitted"}~2~$ADMISSION_2: expected refused, the message was admitted
 3~,"admissionOutcome":{"3":"refused"}~3~$ADMISSION_3: expected admitted, the message was refused
 4~,"admissionOutcome":{"4":"admitted"}~4~$ADMISSION_4: expected refused, the message was admitted
+read-failed~,"admissionOutcome":{"1":"read-failed"}~1~$ADMISSION_1: expected admitted, the sender was let in and then the context read of the message failed
 no-notice~,"admissionNotice":{"2":false}~2~$ADMISSION_2: expected 1 notice(s) to U00000002 in this run, the fake provider got 0
 second-notice~,"admissionNotice":{"4":true}~4~$ADMISSION_4: expected 1 notice(s) to U00000002 in this run, the fake provider got 2
 linked-by-code~,"admissionOrigin":"code"~1~$ADMISSION_1: Slack account U00000002 is not linked to the member by email (origin 'code')

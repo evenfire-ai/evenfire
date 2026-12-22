@@ -910,12 +910,16 @@ test('the outcome of a message is read only from the lines after its own Provide
   const other = '[Main]   Provider Event: slack:T00000001:C00000001:other'
   const admitted = '[Main] Forwarding message to mcp-host...'
   const refused = '[Main] Ignoring unauthorized slack message from U00000002 in C00000001'
+  // The line logCaughtError writes for it (channel-reader/src/safeLog.ts).
+  const readFailed = JSON.stringify({ level: 'warn', msg: 'slack_context_read_failed', reason: 'slack_unavailable' })
   const noise = `[Main] Duplicate provider message ignored: accepted:channels/lane-slack-a:${id}`
   const cases = [
     [[own, noise, admitted], 'admitted'],
     [[own, noise, refused], 'refused'],
     [[other, admitted, own, refused], 'refused'],
     [[other, refused, own, admitted], 'admitted'],
+    [[own, readFailed], 'read-failed'],
+    [[other, readFailed, own, admitted], 'admitted'],
     [[own], 'none'],
     [[other, admitted], 'none'],
     [[admitted, own], 'none'],
@@ -927,7 +931,7 @@ test('the outcome of a message is read only from the lines after its own Provide
   for (const [lines, outcome] of cases) {
     assert.equal(evaluator.admissionOutcome({ providerEventId: id }, lines.join('\n')), outcome, lines.join(' | '))
   }
-  assert.equal(cases.length, 11)
+  assert.equal(cases.length, 13)
   assert.throws(() => evaluator.admissionOutcome({}, own), /no providerEventId/)
 })
 
@@ -2245,10 +2249,11 @@ test('S22t, S22b, S22p: signals in both attempts, during setup, and with closed 
 })
 
 test('a signal during the access checks still removes the person, the grants and the session', { concurrency: 4 }, async t => {
-  const { results, log, accepted } = await headRun()
+  const { results, log, accepted, witness, fake } = await headRun()
   const files = {
     'replay.json': `${JSON.stringify(results)}\n`,
-    'channel-reader.log': `${[...log, ...accepted].join('\n')}\n`,
+    'channel-reader.log': `${[...log, ...accepted, ...witness].join('\n')}\n`,
+    'fake-slack-provider.log': fake,
   }
   const adminLine = '-n control-plane exec deployment/control-api -i -c control-api -- node -'
   // The user create is the fourth admin call; the second message comes after it.
