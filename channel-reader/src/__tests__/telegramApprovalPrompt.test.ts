@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
-  TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
+  APPROVAL_BUTTONS_ONLY_SENTENCE,
   parseApprovalTextCommand,
   telegramGroupApprovalCommands,
   telegramGroupPromptForReceivingBot,
@@ -628,10 +628,10 @@ describe('S4: the fallback prompt names the commands for its conversation', () =
       sentence: 'Reply \\approve or \\deny to this message.',
     },
     {
-      name: 'Teams',
+      name: 'Teams channel',
       channelType: 'teams',
       deliver: h => h.reader.handleTeamsHandoff(teamsHandoff('prime', 'run the tool')),
-      sentence: 'Reply approve or deny to this message.',
+      sentence: 'Use the approval buttons to continue or cancel.',
     },
   ]
   for (const row of rows) {
@@ -800,16 +800,20 @@ describe('S5: the shell-card sentence names the command for its conversation', (
     name: string
     channelType: 'slack' | 'teams'
     deliver: (h: Harness) => Promise<unknown>
+    /** False where the prompt keeps the server text and teaches the buttons only. */
+    teachesCommand: boolean
   }> = [
     {
       name: 'Slack',
       channelType: 'slack',
       deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool')),
+      teachesCommand: true,
     },
     {
-      name: 'Teams',
+      name: 'Teams channel',
       channelType: 'teams',
       deliver: h => h.reader.handleTeamsHandoff(teamsHandoff('prime', 'run the tool')),
+      teachesCommand: false,
     },
   ]
   for (const channel of otherChannels) {
@@ -830,6 +834,10 @@ describe('S5: the shell-card sentence names the command for its conversation', (
             shellCard: SHELL_CARD,
           }
         )
+        if (!channel.teachesCommand) {
+          expect(prompt.content).toBe(serverText)
+          return
+        }
         expect(shellSentenceCount(prompt.content)).toBe(1)
         expect(prompt.content.endsWith(' /approve allows this command once.')).toBe(true)
       })
@@ -1208,7 +1216,7 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
     expect(telegramGroupWorkflowApprovalSentence(fixture.botUsername)).toBe(
       fixture.workflowSentence
     )
-    expect(TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE).toBe(fixture.buttonsOnlySentence)
+    expect(APPROVAL_BUTTONS_ONLY_SENTENCE).toBe(fixture.buttonsOnlySentence)
   })
 
   for (const form of [

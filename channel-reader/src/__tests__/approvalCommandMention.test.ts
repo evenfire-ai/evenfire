@@ -632,7 +632,7 @@ function teamsPersonalChatHandoff(activityId: string, content: string): TeamsMes
 }
 
 describe('Teams and Telegram text approval commands outside the group gate', () => {
-  it('a Teams command and a Telegram private-chat command decide without a mention', async () => {
+  it('a Teams personal-chat command and a Telegram private-chat command decide without a mention', async () => {
     const cases: Array<{
       channelType: 'telegram' | 'teams'
       deliver: (reader: ChannelReader, id: number, content: string) => Promise<unknown>
