@@ -70,7 +70,7 @@ vi.mock('../src/db.js', async importOriginal => {
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
-const NUM_RUNS = 200
+const NUM_RUNS = 400
 const MAX_COMMANDS = 24
 const MAX_IN_FLIGHT = 5
 const DEFAULT_SEED = 20261222
@@ -280,6 +280,7 @@ type Op = {
   userId: string | null
   state: 'waiting' | 'running' | 'parked' | 'done'
   stop: { promise: Promise<void>; resolve: () => void }
+  gate: string | null
   before: Snapshot | null
   prediction: Prediction | null
   disturbed: boolean
@@ -351,7 +352,11 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
   class World {
     readonly ops: Op[] = []
     readonly trace: string[] = []
-    readonly userIds: [string, string] = [randomUUID(), randomUUID()]
+    // Fixed ids: the rows are read in id order, and a seed must repeat its run.
+    readonly userIds: [string, string] = [
+      '00000000-0000-4000-8000-000000000001',
+      '00000000-0000-4000-8000-000000000002',
+    ]
     // A token per run: the cached `auth.test` answer of another run is not hit.
     readonly token = `xoxb-fixture-${randomBytes(6).toString('hex')}`
     readonly answers: Record<Key, UserAnswer>
@@ -390,6 +395,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     async park(op: Op, gate: string): Promise<void> {
       if (op.state === 'parked') fail(op, `two stops at once at ${gate}`)
       op.state = 'parked'
+      op.gate = gate
       op.stop.resolve()
       const label = `${op.name}:${gate}`
       await this.scheduler.schedule(Promise.resolve(label), label)
@@ -416,6 +422,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
         userId: null,
         state: 'waiting',
         stop: stopSignal(),
+        gate: null,
         before: null,
         prediction: null,
         disturbed: false,
@@ -480,16 +487,29 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     // Lets the calls in flight finish in the order the scheduler picks.
     async drain(): Promise<void> {
       await this.quiesce()
-      while (this.scheduler.count() > 0) {
-        const parked = this.ops.filter(op => op.state === 'parked')
-        await this.scheduler.waitNext(1)
-        await this.quiesce()
-        await this.judge(parked)
-      }
+      while (this.scheduler.count() > 0) await this.releaseNext()
       const stuck = this.inFlight()
       if (stuck.length > 0) fail(stuck[0]!, 'never finished')
       this.checkAtRest()
       await this.preferLinkedRows()
+    }
+
+    private async releaseNext(): Promise<void> {
+      const parked = this.ops.filter(op => op.state === 'parked')
+      await this.scheduler.waitNext(1)
+      await this.quiesce()
+      await this.judge(parked)
+    }
+
+    // Runs the only call in flight until its next transaction is about to begin.
+    async runToTransaction(): Promise<void> {
+      await this.quiesce()
+      for (;;) {
+        const [op, other] = this.inFlight()
+        if (other) fail(other, 'is in flight with the call that runs alone')
+        if (!op || op.gate === 'transaction') return
+        await this.releaseNext()
+      }
     }
 
     // --- the Kubernetes and Slack boundary ---
@@ -1549,13 +1569,15 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     | 'message'
 
   // A day after the last check, Slack answers for the link of one key while other
-  // calls on that key are in flight. The scheduler picks the order.
+  // calls on that key are in flight. They start with the check, or once it has
+  // its answer and is about to write. The scheduler picks the order.
   class RaceCommand implements fc.AsyncCommand<object, World> {
     constructor(
       readonly key: Key,
       readonly answer: UserAnswer,
       readonly checker: 'message' | 'buttonClick' | 'typedReply',
-      readonly rivals: Rival[]
+      readonly rivals: Rival[],
+      readonly rivalsStart: 'with the check' | 'before its transaction'
     ) {}
 
     check(): boolean {
@@ -1576,6 +1598,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
           ? { kind: 'message', key, uploads: 0 }
           : { kind: this.checker, key }
       )
+      if (this.rivalsStart === 'before its transaction') await run.runToTransaction()
       for (const rival of this.rivals) {
         if (rival === 'ownerConfirms') run.launch({ kind: 'codeConfirm', key, slot })
         else if (rival === 'otherConfirms') {
@@ -1591,7 +1614,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     }
 
     toString(): string {
-      return `race${JSON.stringify([this.key, this.answer, this.checker, this.rivals])}`
+      return `race${JSON.stringify([this.key, this.answer, this.checker, this.rivals, this.rivalsStart])}`
     }
   }
 
@@ -1606,8 +1629,8 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
         account: fc.nat(2),
       }),
     },
-    { weight: 1, arbitrary: fc.constant({ kind: 'external_team' as const }) },
-    { weight: 1, arbitrary: fc.constant({ kind: 'no_email' as const }) }
+    { weight: 2, arbitrary: fc.constant({ kind: 'external_team' as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: 'no_email' as const }) }
   )
   const specArb: fc.Arbitrary<CommandSpec> = fc.oneof(
     {
@@ -1655,14 +1678,14 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       }),
     },
     {
-      weight: 1,
+      weight: 2,
       arbitrary: fc.record({
         kind: fc.constant('setSlackAuth' as const),
         auth: fc.constantFrom('other_team' as const, 'no_scope' as const),
       }),
     },
     {
-      weight: 1,
+      weight: 2,
       arbitrary: fc.record({
         kind: fc.constant('slackFails' as const),
         failure: fc.record({
@@ -1696,16 +1719,23 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     ),
     fc.constant<Rival[]>(['userUnlink', 'adminRemoval', 'otherConfirms'])
   )
+  const rivalsStartArb = fc.constantFrom(
+    'with the check' as const,
+    'before its transaction' as const
+  )
   const raceArb = fc.oneof(
     fc
-      .tuple(keyArb, answerArb, checkerArb, rivalsArb)
-      .map(([key, answer, checker, rivals]) => new RaceCommand(key, answer, checker, rivals)),
+      .tuple(keyArb, answerArb, checkerArb, rivalsArb, rivalsStartArb)
+      .map(
+        ([key, answer, checker, rivals, start]) =>
+          new RaceCommand(key, answer, checker, rivals, start)
+      ),
     // An address no member has at the start, so that the owner can take it.
     fc
-      .tuple(keyArb, fc.constantFrom(2, 3), checkerArb)
+      .tuple(keyArb, fc.constantFrom(2, 3), checkerArb, rivalsStartArb)
       .map(
-        ([key, email, checker]) =>
-          new RaceCommand(key, { kind: 'email', email }, checker, ['ownerTakesSlackEmail'])
+        ([key, email, checker, start]) =>
+          new RaceCommand(key, { kind: 'email', email }, checker, ['ownerTakesSlackEmail'], start)
       )
   )
   const anyCommandArb: fc.Arbitrary<fc.AsyncCommand<object, World>> = fc.oneof(
