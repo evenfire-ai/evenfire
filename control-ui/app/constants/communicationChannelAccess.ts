@@ -121,7 +121,7 @@ export const SAVE_MAY_BE_INCOMPLETE =
   "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
 
 export const CREATE_MAY_BE_INCOMPLETE =
-  'The channel may have been created. Check the External Channels list before you create it again. Do not reload this page: that clears the form.'
+  'The channel may have been created. Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
 
 export const LIST_CHANGE_NOT_PROCESSED =
   'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.'

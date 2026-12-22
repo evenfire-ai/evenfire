@@ -1162,6 +1162,16 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
 
     await screen.findByRole('button', { name: 'Communication channel provider' })
+    selectTelegramAndToken()
+    await submitFromProviderStep()
+
+    await waitFor(() =>
+      expect(api.apiSend).toHaveBeenCalledWith(
+        'POST',
+        '/api/v1/admin/communication-channels',
+        expect.objectContaining({ spec: expect.objectContaining({ hostRef: 'agent-a' }) })
+      )
+    )
   })
 })
 
@@ -1553,7 +1563,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
   })
 
   const MAY_BE_CREATED =
-    'The channel may have been created. Check the External Channels list before you create it again. Do not reload this page: that clears the form.'
+    'The channel may have been created. Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
   const apiError = (status: number, body: Record<string, unknown>) =>
     api.formatApiError(new Response(null, { status }), JSON.stringify(body))
 
