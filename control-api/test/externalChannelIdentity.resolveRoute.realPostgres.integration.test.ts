@@ -1113,7 +1113,7 @@ describeRealPostgres(
       ).resolves.toEqual(answer)
       expect(slack.usersInfoCalls).toBe(1)
       expect(await unmatched()).toEqual([
-        { communication_channel_ref: 'channels/slack-a', attempt_count: 2 },
+        { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
         { communication_channel_ref: 'channels/slack-z', attempt_count: 1 },
       ])
       expect(await identities()).toEqual([])

@@ -287,7 +287,7 @@ function rememberLookup(
   lookup: Pick<ModelUnmatched, 'outcome' | 'matchedUserId' | 'lookedUpAt'>
 ): void {
   const row = findUnmatched(m, key, bot)
-  if (row) Object.assign(row, lookup, { attempts: row.attempts + 1 })
+  if (row) Object.assign(row, lookup)
   else m.unmatched.push({ key, bot, attempts: 1, ...lookup })
 }
 
@@ -315,7 +315,6 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
     if (row.outcome !== 'provider_only' && usersSetAfter(m, row.lookedUpAt).length > 0) {
       m.branches.push(`stale ${row.outcome}`)
     } else {
-      row.attempts += 1
       if (row.outcome !== 'match_denied') {
         m.branches.push(`remembered ${row.outcome}`)
         return NOT_FOUND
@@ -1525,7 +1524,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     const { rows } = await pool.query(
       `SELECT outcome, matched_user_id, attempt_count FROM external_channel_unmatched_senders`
     )
-    expect(rows).toEqual([{ outcome: 'no_user_match', matched_user_id: null, attempt_count: 3 }])
+    expect(rows).toEqual([{ outcome: 'no_user_match', matched_user_id: null, attempt_count: 1 }])
   }, 60_000)
 
   it('a lookup that is remembered after a code link and an unlink of its key keeps the key unlinked', async () => {

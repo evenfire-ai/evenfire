@@ -378,8 +378,8 @@ type SenderLookup =
   | { outcome: 'match_denied'; matchedUserId: string; lookedUpAt: string }
 
 /**
- * Step 3: the sender's row when its lookup is less than a day old, counting
- * this message on it; else null. A row with no outcome was written before
+ * Step 3: the sender's row when its lookup is less than a day old, with this
+ * message as its last seen time; else null. A row with no outcome was written before
  * migration 0165_external_channel_remembered_senders and is not remembered. A
  * row whose lookup compared the email with the users is not remembered once a
  * user was added, or changed email, after that lookup: the sender may match
@@ -397,7 +397,7 @@ async function readRememberedSender(
 ): Promise<RememberedSender | null> {
   const result = await pool.query(
     `UPDATE external_channel_unmatched_senders sender
-        SET attempt_count = sender.attempt_count + 1, last_seen_at = now()
+        SET last_seen_at = now()
       WHERE sender.communication_channel_ref = $1
         AND sender.medium = $2
         AND sender.provider_scope_id = $3
@@ -426,11 +426,10 @@ async function rememberSender(
   await pool.query(
     `INSERT INTO external_channel_unmatched_senders
        (communication_channel_ref, medium, provider_scope_id, provider_account_id,
-        attempt_count, first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id)
-     VALUES ($1, $2, $3, $4, 1, now(), now(), COALESCE($5::timestamptz, now()), $6, $7)
+        first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id)
+     VALUES ($1, $2, $3, $4, now(), now(), COALESCE($5::timestamptz, now()), $6, $7)
      ON CONFLICT (communication_channel_ref, medium, provider_scope_id, provider_account_id)
-     DO UPDATE SET attempt_count = external_channel_unmatched_senders.attempt_count + 1,
-                   last_seen_at = now(),
+     DO UPDATE SET last_seen_at = now(),
                    looked_up_at = EXCLUDED.looked_up_at,
                    outcome = EXCLUDED.outcome,
                    matched_user_id = EXCLUDED.matched_user_id`,

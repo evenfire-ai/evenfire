@@ -1341,7 +1341,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         expect((await remembered())[0]).toMatchObject({
           outcome: 'no_user_match',
           matched_user_id: null,
-          attempt_count: 2,
+          attempt_count: 1,
         })
         expect(
           capture.lines.some(
@@ -1591,8 +1591,11 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('remembered senders', () => {
-    it('a valid remembered sender answers 404 without a member call and counts the attempt', async () => {
+    it('a valid remembered sender answers 404 without a member call and moves its last seen time', async () => {
       await insertRemembered({ outcome: 'provider_only', attemptCount: 1 })
+      await pool.query(
+        `UPDATE external_channel_unmatched_senders SET last_seen_at = now() - interval '1 hour'`
+      )
 
       const answer = await resolveThroughRoute(resolveBodyFor())
 
@@ -1601,8 +1604,13 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(botFake.calls.token).toHaveLength(0)
       expect((await remembered())[0]).toMatchObject({
         outcome: 'provider_only',
-        attempt_count: 2,
+        attempt_count: 1,
       })
+      const seen = await pool.query(
+        `SELECT last_seen_at > now() - interval '30 minutes' AS moved
+           FROM external_channel_unmatched_senders`
+      )
+      expect(seen.rows).toEqual([{ moved: true }])
     })
 
     it.each(['no_user_match', 'match_denied'] as const)(
@@ -1641,7 +1649,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
 
       expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
       expect(botFake.calls.member).toHaveLength(0)
-      expect((await remembered())[0]).toMatchObject({ attempt_count: 2, outcome: 'provider_only' })
+      expect((await remembered())[0]).toMatchObject({ attempt_count: 1, outcome: 'provider_only' })
     })
 
     it('a remembered match_denied sender whose user now has access passes the access check and makes a new member call', async () => {

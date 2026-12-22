@@ -769,7 +769,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await accounts()).toEqual([])
   })
 
-  it('concurrent messages through one channel with no match write one unmatched row counted twice after two lookups', async () => {
+  it('concurrent messages through one channel with no match write one unmatched row after two lookups', async () => {
     addChannel('slack-a', [])
     slack.email = 'nobody@example.test'
 
@@ -784,7 +784,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        attempt_count: 2,
+        attempt_count: 1,
       },
     ])
     expect(await identities()).toEqual([])
