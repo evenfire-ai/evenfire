@@ -111,6 +111,8 @@ function slackUser(kind: string, id: string | null, email: string | null) {
 type SlackAnswer =
   | { kind: 'user'; email: string | null; account?: string }
   | { kind: 'status'; status: number; retryAfter?: string }
+  /** HTTP 200 with `ok: false` and the Slack error code. */
+  | { kind: 'error'; error: string }
   | { kind: 'destroy' }
   | { kind: 'hang' }
 
@@ -204,6 +206,10 @@ describeRealPostgres(
           ...(answer.retryAfter === undefined ? {} : { 'retry-after': answer.retryAfter }),
         })
         return void res.end('{}')
+      }
+      if (answer?.kind === 'error') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        return void res.end(JSON.stringify({ ok: false, error: answer.error }))
       }
       if (answer === null) {
         res.writeHead(200, { 'content-type': 'application/json', 'x-oauth-scopes': bot.scopes })
@@ -633,6 +639,11 @@ describeRealPostgres(
           2,
         ],
         ['a 503', channel => (channel.bot.authFailure = { kind: 'status', status: 503 }), 1],
+        [
+          'a Slack error that is not about the sender',
+          channel => (channel.bot.usersFailure = { kind: 'error', error: 'internal_error' }),
+          2,
+        ],
         ['a broken connection', channel => (channel.bot.usersFailure = { kind: 'destroy' }), 2],
         ['no answer in time', channel => (channel.bot.authFailure = { kind: 'hang' }), 1],
         [
@@ -659,6 +670,35 @@ describeRealPostgres(
         expect(await slackMessage(channel, 'U0TWO')).toEqual(LOOKUP_FAILED)
         expect(externalReads()).toEqual(before)
       })
+
+      it.each(['user_not_found', 'user_not_visible'])(
+        'a Slack answer %s for one sender does not pause the channel',
+        async error => {
+          const ana = await insertUser('ana@example.test')
+          const channel = addChannel('slack-a', [ana])
+          channel.bot.users.set('U0ONE', { kind: 'error', error })
+          channel.bot.users.set('U0ANA', { kind: 'user', email: 'ana@example.test' })
+
+          expect(await slackMessage(channel, 'U0ONE')).toEqual(NOT_FOUND)
+          expect(slackCalls(channel, 'users.info')).toBe(1)
+          const remembered = await pool.query(
+            `SELECT communication_channel_ref AS ref, provider_account_id AS account, outcome
+               FROM external_channel_unmatched_senders`
+          )
+          expect(remembered.rows).toEqual([
+            { ref: channel.ref, account: 'U0ONE', outcome: 'provider_only' },
+          ])
+          expect(await pauses()).toEqual([])
+
+          // Another sender of the channel is looked up and linked.
+          expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+          expect(slackCalls(channel, 'users.info')).toBe(2)
+
+          // The first sender is remembered, so Slack is not asked again.
+          expect(await slackMessage(channel, 'U0ONE')).toEqual(NOT_FOUND)
+          expect(slackCalls(channel, 'users.info')).toBe(2)
+        }
+      )
 
       it('a missing email permission pauses the channel and keeps its own answer', async () => {
         const channel = addChannel('slack-a')
@@ -799,6 +839,16 @@ describeRealPostgres(
               email: 'ana@example.test',
               account: 'multi-channel guest',
             }),
+          false,
+        ],
+        [
+          'a sender Slack does not know',
+          bot => bot.users.set('U0ANA', { kind: 'error', error: 'user_not_found' }),
+          false,
+        ],
+        [
+          'a sender Slack does not show',
+          bot => bot.users.set('U0ANA', { kind: 'error', error: 'user_not_visible' }),
           false,
         ],
         ['a bot of another workspace', bot => (bot.teamId = OTHER_WORKSPACE), false],

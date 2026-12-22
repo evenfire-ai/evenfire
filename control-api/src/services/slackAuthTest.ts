@@ -305,6 +305,15 @@ export function createSlackAuthTestCache(
 }
 
 /**
+ * Whether a `users.info` error is about the asked user and not about the token
+ * or the call: Slack does not know the user, or does not show it to this app (a
+ * user of another organization).
+ */
+export function isSlackUserNotFoundError(providerError: string): boolean {
+  return providerError === 'user_not_found' || providerError === 'user_not_visible'
+}
+
+/**
  * The time limit of the `users.info` read that tells whether a user named in a
  * thread is a bot. It runs inside the reader's verify window (about 1,500 ms),
  * which the 3000 ms of the other calls do not fit.
@@ -333,9 +342,7 @@ export async function slackUserIsBot(
     SLACK_USER_IS_BOT_TIMEOUT_MS
   )
   if (!answer.ok) {
-    if (answer.providerError === 'user_not_found' || answer.providerError === 'user_not_visible') {
-      return { ok: true, isBot: false }
-    }
+    if (isSlackUserNotFoundError(answer.providerError)) return { ok: true, isBot: false }
     return { ok: false, providerError: answer.providerError }
   }
   return { ok: true, isBot: recordValue(answer.body.user)?.is_bot === true }

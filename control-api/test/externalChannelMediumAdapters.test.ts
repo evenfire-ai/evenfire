@@ -198,6 +198,7 @@ describe('Slack adapter member 5 kind mapping', () => {
     ],
     [{ kind: 'permission_missing' }, { kind: 'permission_missing' }],
     [{ kind: 'workspace_mismatch' }, { kind: 'refused_unremembered' }],
+    [{ kind: 'sender_not_found' }, { kind: 'refused_remembered' }],
     [{ kind: 'external_team' }, { kind: 'refused_remembered' }],
     [{ kind: 'not_email_linkable' }, { kind: 'refused_remembered' }],
     [{ kind: 'no_email' }, { kind: 'refused_remembered' }],

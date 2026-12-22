@@ -240,8 +240,11 @@ function slackFinding(lookup: Awaited<ReturnType<typeof lookupSlackSenderEmail>>
     case 'external_team':
     case 'no_email':
       return { action: 'keep', cause: lookup.kind, stamp: true, failure: null }
-    // Not stamped: another channel's bot, of the link's workspace, can check it.
+    // Not stamped: another channel's bot, of the link's workspace, can check it,
+    // or Slack did not show this bot the sender, which does not say that the link
+    // is wrong.
     case 'workspace_mismatch':
+    case 'sender_not_found':
       return { action: 'keep', cause: lookup.kind, stamp: false, failure: null }
     case 'permission_missing':
       return {
