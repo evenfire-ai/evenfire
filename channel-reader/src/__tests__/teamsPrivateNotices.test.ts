@@ -113,7 +113,15 @@ type ActivityPost = {
 }
 type Answer = () => Response | Promise<Response>
 const posted: Answer = () => new Response(JSON.stringify({ id: 'activity-1' }), { status: 201 })
+const REFUSAL_TEXT = 'fixture refusal text that must not be logged'
+/** Bot Connector's error answer. */
 const refused =
+  (status: number): Answer =>
+  () =>
+    new Response(JSON.stringify({ error: { code: `Fixture${status}`, message: REFUSAL_TEXT } }), {
+      status,
+    })
+const refusedWithText =
   (status: number): Answer =>
   () =>
     new Response(JSON.stringify({ error: `fixture_${status}` }), { status })
@@ -422,8 +430,61 @@ describe('refused, unknown, not sent', () => {
       const failures = h.warnLines().filter(line => line.includes('public_sender_notice_failed'))
       expect(failures).toHaveLength(1)
       expect(failures[0]).not.toContain('29:user')
+      expect(JSON.parse(failures[0]!)).toMatchObject({
+        httpStatus: 500,
+        providerCode: 'Fixture500',
+      })
     }
   )
+
+  it("a refused private notice logs its status and the provider's code, not the provider's text", async () => {
+    const h = await harness(UNLINKED, refused(403))
+
+    await h.deliver(handoff('channel'))
+
+    const failures = h.warnLines().filter(line => line.includes('sender_notice_failed'))
+    expect(failures).toHaveLength(1)
+    // Witness for the absences below: the failed send wrote its line.
+    expect(JSON.parse(failures[0]!)).toMatchObject({
+      msg: 'sender_notice_failed',
+      name: 'TeamsActivityError',
+      message: 'teams_activity_failed_403',
+      httpStatus: 403,
+      providerCode: 'Fixture403',
+    })
+    for (const line of h.warnLines()) {
+      expect(line).not.toContain(REFUSAL_TEXT)
+      expect(line).not.toContain('[object Object]')
+      expect(line).not.toContain('fixture-access-token')
+      expect(line).not.toContain(LINK_NOTICE)
+    }
+  })
+
+  it('a string error answer keeps its message', async () => {
+    const h = await harness(UNLINKED, refusedWithText(403))
+
+    await h.deliver(handoff('channel'))
+
+    const failures = h.warnLines().filter(line => line.includes('sender_notice_failed'))
+    expect(failures).toHaveLength(1)
+    expect(JSON.parse(failures[0]!)).toMatchObject({
+      message: 'fixture_403',
+      httpStatus: 403,
+      providerCode: null,
+    })
+  })
+
+  it('an answer that never arrives logs no status', async () => {
+    const h = await harness(UNLINKED, () => {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    })
+
+    await h.deliver(handoff('channel'))
+
+    const failures = h.warnLines().filter(line => line.includes('sender_notice_failed'))
+    expect(failures).toHaveLength(1)
+    expect(JSON.parse(failures[0]!)).toMatchObject({ httpStatus: null, providerCode: null })
+  })
 
   it('public texts count towards the cap of the link and grant notices', async () => {
     const h = await harness(UNLINKED, refused(403))
