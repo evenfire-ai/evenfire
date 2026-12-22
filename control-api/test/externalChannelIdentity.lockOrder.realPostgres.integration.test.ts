@@ -1045,18 +1045,28 @@ describeRealPostgres(
             account: 'active' as const,
             endReason: 'admin_removal',
             endedBy: 'an admin removal',
+            answer: 'false',
           },
           {
             held: 'an admin removal',
             account: 'active' as const,
             endReason: 'user_unlink',
             endedBy: 'an unlink',
+            answer: 'false',
           },
           {
             held: 'a disable by identity id',
             account: null,
             endReason: 'user_unlink',
             endedBy: 'a disable by identity id',
+            answer: 'false',
+          },
+          {
+            held: 'a retire',
+            account: 'active' as const,
+            endReason: 'admin_removal',
+            endedBy: 'an admin removal',
+            answer: 'retired',
           },
         ]
 
@@ -1090,7 +1100,7 @@ describeRealPostgres(
               known.push(waiting.pid)
             }
             await holder.commit()
-            expect(await Promise.all(started)).toEqual(['true', 'confirmed', 'false'])
+            expect(await Promise.all(started)).toEqual(['true', 'confirmed', test.answer])
           } finally {
             await holder.rollback()
             await Promise.all(started)
