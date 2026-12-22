@@ -750,6 +750,9 @@ export class TaskExecutor {
       const hasChannelAttachmentIds = (msg?.channelAttachmentIds?.length ?? 0) > 0
       const hasAttachmentIngestErrors = (msg?.attachmentIngestErrors?.length ?? 0) > 0
       const rawUserInput = msg?.content || this.task.conversationHistory[0]?.content || ''
+      // What people and the model read: the stored turn and the session title.
+      // Decisions about the text read `rawUserInput`, which holds ids, not names.
+      const shownUserInput = msg?.readableContent ?? rawUserInput
 
       if (isExternalChannelMsg && (msg.providerIdentity || hasChannelAttachmentIds)) {
         const preSessionOutcome = await withAbort(
@@ -825,7 +828,7 @@ export class TaskExecutor {
       const currentReceived = this.hydratedChannelAttachments.filter(item => item.isCurrentTurn)
       const persistedUserInput = isChannelAttachmentOnly
         ? attachmentOnlyUserInputMarker(currentReceived.length)
-        : rawUserInput
+        : shownUserInput
 
       // Auto-title (spec 15): derive the title from the first turn's non-empty
       // text. #1640 R32 / X114: on external channels only, where attachment-only
@@ -833,12 +836,12 @@ export class TaskExecutor {
       // `conversation.title == null`. Attachment-only turns never derive a title.
       const shouldDeriveTitle =
         !isChannelAttachmentOnly &&
-        rawUserInput.trim().length > 0 &&
+        shownUserInput.trim().length > 0 &&
         (this.conversation.turns.length === 0 ||
           (isExternalChannelMsg && this.conversation.title == null))
       const derivedTitle = shouldDeriveTitle
         ? deriveAutoTitle(
-            this.responseSafety.sanitizeFreeformContent(rawUserInput, {
+            this.responseSafety.sanitizeFreeformContent(shownUserInput, {
               secretWarning: 'Potential secret detected in session title',
             }).content
           )
