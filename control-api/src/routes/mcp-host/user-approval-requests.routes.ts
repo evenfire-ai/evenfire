@@ -9,9 +9,12 @@ import {
 } from '../../middleware/rateLimitMiddleware.js'
 import {
   createCommunicationChannelOwnerCache,
+  hostOwnsCommunicationChannel,
+  isCommunicationChannelRefWellFormed,
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
+import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
 import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
@@ -19,6 +22,7 @@ import {
   normalizeNotificationDeliveryMedium,
   resolvePendingWorkflowApprovalDelivery,
 } from '../../services/notificationDeliveryQueueService.js'
+import { classifySlackContextSenders } from '../../services/slackContextSenders.js'
 import type { DirectRunAttributionBindingService } from '../../services/tracing/directRunAttributionBindingService.js'
 import {
   InvalidWorkflowApprovalRunBindingError,
@@ -49,7 +53,11 @@ import {
   addTeamsTargetAssociation,
   resolveTeamsCommunicationChannelTarget,
 } from '../../services/workflowApprovalMediumTeamsVerificationService.js'
-import { confirmTelegramProviderEventChallenge } from '../../services/workflowApprovalMediumTelegramProviderEventService.js'
+import {
+  confirmTelegramProviderEventChallenge,
+  normalizeTelegramIdentity,
+  telegramCodeConfirmSenderKey,
+} from '../../services/workflowApprovalMediumTelegramProviderEventService.js'
 import { userCanAccessTelegramCommunicationChannel } from '../../services/workflowApprovalMediumTelegramVerificationService.js'
 import { recordProviderApprovalDecision } from '../../services/workflowApprovalProviderDecisionService.js'
 import { verifyTelegramOperationalChannelBinding } from '../../services/workflowApprovalTelegramChannelGateService.js'
@@ -194,8 +202,6 @@ function statusForProviderEventError(error: string): number {
       return 404
     case 'challenge_expired':
     case 'challenge_consumed':
-    case 'too_many_attempts':
-    case 'ambiguous_code':
     case 'telegram_target_not_ready':
     case 'telegram_identity_already_verified':
       return 409
@@ -248,10 +254,80 @@ function isProviderTargetTooLong(target: ProviderTargetBindingInput | null): boo
   )
 }
 
+/**
+ * The most sender ids one Slack context senders request may carry: N at its
+ * highest (channel-reader `MAX_SLACK_CONTEXT_MAX_MESSAGES`, 1000) plus the
+ * thread root, the most distinct senders one Slack context read can hold.
+ * channel-reader (`SLACK_CONTEXT_MAX_SENDER_IDS`) sends at most the same number.
+ */
+const SLACK_CONTEXT_SENDER_IDS_MAX = 1001
+
+type SlackContextSendersBody = {
+  hostRef: string
+  communicationChannelRef: string
+  providerWorkspaceId: string
+  senderIds: string[]
+}
+
+/**
+ * `{ providerTarget, providerWorkspaceId, senderIds }`: the receiving channel
+ * named by `providerTarget` (namespace and name), the read's Slack workspace,
+ * and 1 to 1001 distinct sender ids. A missing `providerTarget.hostRef` is
+ * left to the caller's `hostRefs` check, as on the resolve route.
+ */
+function parseSlackContextSendersBody(
+  body: unknown
+): { ok: true; parsed: SlackContextSendersBody } | { ok: false; error: string } {
+  const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+  const providerTarget = parseProviderTarget(record.providerTarget)
+  const namespace = providerTarget?.communicationChannelNamespace ?? ''
+  const name = providerTarget?.communicationChannelName ?? ''
+  if (!namespace || !name) {
+    return { ok: false, error: 'providerTarget communication channel is required' }
+  }
+  const providerWorkspaceId =
+    typeof record.providerWorkspaceId === 'string' ? record.providerWorkspaceId : ''
+  if (!providerWorkspaceId.trim()) {
+    return { ok: false, error: 'slack workspace identity is required' }
+  }
+  if (
+    isProviderTargetTooLong(providerTarget) ||
+    isProviderIdentityPartTooLong(providerWorkspaceId)
+  ) {
+    return { ok: false, error: 'provider identity exceeds maximum length' }
+  }
+  const senderIds = record.senderIds
+  if (
+    !Array.isArray(senderIds) ||
+    senderIds.length < 1 ||
+    senderIds.length > SLACK_CONTEXT_SENDER_IDS_MAX ||
+    !senderIds.every(
+      (id): id is string => typeof id === 'string' && !!id && !isProviderIdentityPartTooLong(id)
+    ) ||
+    new Set(senderIds).size !== senderIds.length
+  ) {
+    return {
+      ok: false,
+      error: `senderIds must be 1 to ${SLACK_CONTEXT_SENDER_IDS_MAX} distinct sender ids`,
+    }
+  }
+  return {
+    ok: true,
+    parsed: {
+      hostRef: providerTarget?.hostRef ?? '',
+      communicationChannelRef: `${namespace}/${name}`,
+      providerWorkspaceId,
+      senderIds,
+    },
+  }
+}
+
 type ProviderIdentityParts = {
   medium: string
   providerUserId: string
   providerWorkspaceId: string | null
+  providerDirectoryUserId: string | null
+  serviceUrl: string | null
   providerChannelId: string | null
   providerChannelType: string | null
   providerEventId: string | null
@@ -340,6 +416,21 @@ function parseProviderIdentityFromBody(
   const providerTarget = parseProviderTarget(identity.providerTarget)
   const providerEventId =
     typeof identity.providerEventId === 'string' ? identity.providerEventId : null
+  const rawProviderDirectoryUserId = identity.providerDirectoryUserId
+  let providerDirectoryUserId: string | null = null
+  if (rawProviderDirectoryUserId !== undefined && rawProviderDirectoryUserId !== null) {
+    if (
+      typeof rawProviderDirectoryUserId !== 'string' ||
+      !UUID_RE.test(rawProviderDirectoryUserId.trim())
+    ) {
+      return { ok: false, status: 400, error: 'invalid_provider_directory_user_id' }
+    }
+    providerDirectoryUserId = rawProviderDirectoryUserId.trim()
+  }
+  const serviceUrl =
+    typeof identity.serviceUrl === 'string' && identity.serviceUrl.trim()
+      ? identity.serviceUrl.trim()
+      : null
 
   if (!providerUserId.trim() || (options.requireEventId && !providerEventId?.trim())) {
     return {
@@ -379,6 +470,8 @@ function parseProviderIdentityFromBody(
       medium,
       providerUserId,
       providerWorkspaceId,
+      providerDirectoryUserId,
+      serviceUrl,
       providerChannelId,
       providerChannelType,
       providerEventId,
@@ -442,10 +535,10 @@ function canAccessApprovalBinding(
   )
 }
 
-/** How long the Slack delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
+/** How long the Slack and Teams delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
 const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
-/** Code confirm attempts one sender may make in one channel per limiter window. */
+/** Link-session code confirm attempts one sender may make in one channel through one caller per limiter window. */
 const LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW = 5
 
 function classifyMcpHostCaller(
@@ -463,7 +556,10 @@ export function createUserApprovalRequestsRoutes(
   const router = Router()
   // The caller key is known only after the handler authenticates the caller,
   // so these routes use the enforcer instead of the middleware. One instance
-  // serves all five routes: they share the `medium-resolve:<caller>` bucket.
+  // serves four routes (the two resolves, the Slack context senders and the
+  // notification claim): they share the `medium-resolve:<caller>` bucket. The
+  // Slack/Teams and Telegram code confirm routes share another instance and
+  // their own Host bucket, `code-confirm-host:<caller>`.
   // A 503 would fail the approval a user is waiting on, so while Postgres
   // cannot count, the limit is counted in this process's memory.
   const enforceMediumResolveRateLimit = createRateLimitEnforcer({
@@ -473,8 +569,15 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceMediumResolve = (req: Request, res: Response, callerKey: string) =>
     enforceMediumResolveRateLimit(req, res, `medium-resolve:${callerKey}`)
-  // Code confirm attempts, counted per sender in a channel in PostgreSQL only:
-  // a request that cannot be counted is refused.
+  const enforceCodeConfirmHostRateLimit = createRateLimitEnforcer({
+    bucketType: 'mcp_host_workflow_approval_code_confirm_host',
+    maxPerMinute: config.approvalRlRequestPerMin,
+    onBackendUnavailable: 'process-memory',
+  })
+  const enforceCodeConfirmHost = (req: Request, res: Response, callerKey: string) =>
+    enforceCodeConfirmHostRateLimit(req, res, `code-confirm-host:${callerKey}`)
+  // Link-session code confirm attempts, counted per sender in a channel through
+  // one caller in PostgreSQL only: a request that cannot be counted is refused.
   const enforceLinkSessionConfirmAttempts = createRateLimitEnforcer({
     bucketType: 'mcp_host_workflow_approval_link_session_confirm',
     maxPerMinute: LINK_SESSION_CONFIRM_ATTEMPTS_PER_WINDOW,
@@ -483,7 +586,17 @@ export function createUserApprovalRequestsRoutes(
       res.status(429).json({ ok: false, error: 'link_session_rate_limited', retryAfterSeconds })
     },
   })
-  // channel-reader claims each polled Slack channel every cycle, so the claim,
+  // Telegram code confirm attempts, counted per sender for each confirming Host
+  // in PostgreSQL only: a request that cannot be counted is refused.
+  const enforceTelegramCodeConfirmAttempts = createRateLimitEnforcer({
+    bucketType: 'mcp_host_workflow_approval_telegram_code_confirm',
+    maxPerMinute: config.approvalRlTelegramCodeConfirmSenderPerMin,
+    onBackendUnavailable: 'closed',
+    onLimited: (_req, res, retryAfterSeconds) => {
+      res.status(429).json({ error: 'telegram_code_confirm_rate_limited', retryAfterSeconds })
+    },
+  })
+  // channel-reader claims each polled Slack and Teams channel every cycle, so the claim,
   // ack and fail routes keep the owner of each CommunicationChannel for a short
   // time instead of reading it from the apiserver on every request. The resolve
   // path does not use it and reads the owner live.
@@ -911,6 +1024,8 @@ export function createUserApprovalRequestsRoutes(
             medium,
             providerUserId,
             providerWorkspaceId,
+            providerDirectoryUserId,
+            serviceUrl,
             providerChannelId,
             providerChannelType,
             providerTarget,
@@ -923,19 +1038,24 @@ export function createUserApprovalRequestsRoutes(
             return res.status(403).json({ error: 'communication_channel_access_denied' })
           }
 
-          // Slack senders resolve through the External channel identity (account
-          // row, identity, email lookup); see resolveExternalChannelSender.
+          // Every medium with an adapter resolves through its external channel
+          // identity (account row, identity, email lookup); see
+          // resolveExternalChannelSender. Telegram keeps the account lookup here.
+          const adapter = externalChannelMediumAdapterFor(medium)
           let resolvedUserId: string
-          if (medium === 'slack') {
+          if (adapter) {
             const resolved = await resolveExternalChannelSender(
               {
                 providerUserId,
                 providerWorkspaceId,
+                providerDirectoryUserId,
+                serviceUrl,
                 providerChannelId: providerChannelId!,
                 providerChannelType,
                 providerTarget,
               },
-              { gateway }
+              { gateway },
+              adapter
             )
             if (!resolved.ok) {
               return res.status(resolved.status).json({ error: resolved.error })
@@ -951,11 +1071,13 @@ export function createUserApprovalRequestsRoutes(
                 medium,
                 providerUserId,
                 providerWorkspaceId,
+                providerDirectoryUserId,
                 providerChannelId: providerChannelId!,
                 providerChannelType,
                 providerTarget,
               },
               undefined,
+              null,
               { channelBinding: 'identity-only' }
             )
             if (!account) {
@@ -1017,6 +1139,49 @@ export function createUserApprovalRequestsRoutes(
     }
   )
 
+  // Sender classification of a Slack context read (channel-reader through the
+  // Host). The answer holds only sender ids the request sent. Never a 404: the
+  // Host reads a 404 as an older control-api.
+  router.post(
+    '/workflow-approval-mediums/slack/context-senders',
+    mcpHostHttpMetrics('mcp_host_workflow_approval_medium_slack_context_senders'),
+    (req, res, next) => {
+      void (async () => {
+        try {
+          const caller = requireMcpHostControlWorkflowCaller(req, res)
+          if (!caller) return
+          if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
+          const callerKey = getMcpHostCallerKey(caller.claims)
+          if (!(await enforceMediumResolve(req, res, callerKey))) return
+
+          const body = parseSlackContextSendersBody(req.body)
+          if (!body.ok) return res.status(400).json({ error: body.error })
+          const { hostRef, communicationChannelRef, providerWorkspaceId, senderIds } = body.parsed
+
+          if (!hostRef || !caller.claims.hostRefs.includes(hostRef)) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+          // The receiving channel must belong to that Host before any identity
+          // row, channel spec or Secret is read.
+          if (
+            !(await hostOwnsCommunicationChannel({ gateway, hostRef, communicationChannelRef }))
+          ) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+
+          const result = await classifySlackContextSenders(
+            { receivingChannelRef: communicationChannelRef, providerWorkspaceId, senderIds },
+            { gateway }
+          )
+          if (!result.ok) return res.status(result.status).json({ error: result.error })
+          return res.status(200).json(result.answer)
+        } catch (err) {
+          next(err)
+        }
+      })()
+    }
+  )
+
   router.get(
     '/workflow-approval-notifications/deliveries',
     mcpHostHttpMetrics('mcp_host_workflow_approval_notification_claim'),
@@ -1029,14 +1194,18 @@ export function createUserApprovalRequestsRoutes(
           const callerKey = getMcpHostCallerKey(caller.claims)
           if (!(await enforceMediumResolve(req, res, callerKey))) return
 
-          // A Slack plugin delivery is addressed to a user, not to a Host: only the
-          // CommunicationChannel records its owner Host, so the caller must own the
-          // polled channel, as read within the last 30 seconds, before any
-          // delivery of it is claimed. Ack and fail check the owner of the
-          // channel the delivery was claimed through against the same cache.
+          // A medium with an adapter (Slack, Teams) claims per
+          // CommunicationChannel, and only the channel records its owner Host:
+          // the caller must own the polled channel, as read within the last 30
+          // seconds, before any delivery of it is claimed. Ack and fail check
+          // the owner of the channel the delivery was claimed through against
+          // the same cache.
+          const adapter = externalChannelMediumAdapterFor(
+            normalizeNotificationDeliveryMedium(req.query.medium)
+          )
           const communicationChannelRef = singleQueryString(req.query.communicationChannelRef)
           if (
-            normalizeNotificationDeliveryMedium(req.query.medium) === 'slack' &&
+            adapter !== null &&
             communicationChannelRef !== null &&
             !(await communicationChannelOwners.ownerIs(communicationChannelRef, callerKey))
           ) {
@@ -1051,6 +1220,7 @@ export function createUserApprovalRequestsRoutes(
             communicationChannelRef,
             hostRef: callerKey,
             limit: req.query.limit,
+            adapter,
           })
           res.status(200).json({ deliveries })
         } catch (err) {
@@ -1088,6 +1258,9 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
             hostRef: callerKey,
+            adapter: externalChannelMediumAdapterFor(
+              normalizeNotificationDeliveryMedium(body.medium)
+            ),
             ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
@@ -1126,6 +1299,9 @@ export function createUserApprovalRequestsRoutes(
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
             hostRef: callerKey,
+            adapter: externalChannelMediumAdapterFor(
+              normalizeNotificationDeliveryMedium(body.medium)
+            ),
             ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
@@ -1149,22 +1325,73 @@ export function createUserApprovalRequestsRoutes(
           const caller = requireMcpHostControlWorkflowCaller(req, res)
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
-          if (!(await enforceMediumResolve(req, res, getMcpHostCallerKey(caller.claims)))) return
+          const callerKey = getMcpHostCallerKey(caller.claims)
 
           const body = requestBodyRecord(req.body)
           const medium = String(body.medium || '')
             .trim()
             .toLowerCase()
           const nonce = String(body.nonce || '').trim()
+          let providerDirectoryUserId: string | null = null
+          if (body.providerDirectoryUserId !== undefined && body.providerDirectoryUserId !== null) {
+            if (
+              typeof body.providerDirectoryUserId !== 'string' ||
+              !UUID_RE.test(body.providerDirectoryUserId.trim())
+            ) {
+              return res
+                .status(400)
+                .json({ ok: false, error: 'invalid_provider_directory_user_id' })
+            }
+            providerDirectoryUserId = body.providerDirectoryUserId.trim()
+          }
           const identityInput = {
             medium,
             providerUserId: String(body.providerUserId || '').trim(),
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
+            providerDirectoryUserId,
             providerChannelId: nullableString(body.providerChannelId),
             communicationChannelRef: nullableString(body.communicationChannelRef),
           }
-          const parsed = parseLinkSessionConfirmRequest({ nonce, identity: identityInput })
-          if (!parsed.ok) return res.status(400).json({ ok: false, error: parsed.error })
+          let parseOutcome:
+            | { threw: false; parsed: ReturnType<typeof parseLinkSessionConfirmRequest> }
+            | { threw: true; error: unknown }
+          try {
+            parseOutcome = {
+              threw: false,
+              parsed: parseLinkSessionConfirmRequest({ nonce, identity: identityInput }),
+            }
+          } catch (err) {
+            parseOutcome = { threw: true, error: err }
+          }
+
+          // Only a well-formed body counts its sender, before the Host limit is checked.
+          if (
+            !parseOutcome.threw &&
+            parseOutcome.parsed.ok &&
+            isCommunicationChannelRefWellFormed(
+              parseOutcome.parsed.request.identity.communicationChannelRef
+            )
+          ) {
+            if (
+              !(await enforceLinkSessionConfirmAttempts(
+                req,
+                res,
+                linkSessionConfirmSenderKey(callerKey, parseOutcome.parsed.request.identity)
+              ))
+            ) {
+              return
+            }
+          }
+
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
+
+          if (parseOutcome.threw) throw parseOutcome.error
+          const parsed = parseOutcome.parsed
+          if (!parsed.ok) {
+            return res
+              .status(parsed.error === 'teams_directory_id_missing' ? 409 : 400)
+              .json({ ok: false, error: parsed.error })
+          }
           const communicationChannelRef = parsed.request.identity.communicationChannelRef
 
           // A code is confirmed only through the Host that owns its channel.
@@ -1180,15 +1407,6 @@ export function createUserApprovalRequestsRoutes(
           }
           // The reader accepted the ref as exactly `namespace/name`.
           const [refNamespace, refName] = communicationChannelRef.split('/') as [string, string]
-          if (
-            !(await enforceLinkSessionConfirmAttempts(
-              req,
-              res,
-              linkSessionConfirmSenderKey(parsed.request.identity)
-            ))
-          ) {
-            return
-          }
 
           let validatedSlackTarget: Awaited<
             ReturnType<typeof resolveSlackCommunicationChannelTarget>
@@ -1199,6 +1417,7 @@ export function createUserApprovalRequestsRoutes(
           const result = await confirmMediumLinkSessionFromReader({
             nonce,
             identity: identityInput,
+            adapter: externalChannelMediumAdapterFor(medium),
             validateSession:
               medium === 'slack' || medium === 'teams'
                 ? async (userId, identity) => {
@@ -1255,6 +1474,7 @@ export function createUserApprovalRequestsRoutes(
                 : result.error === 'link_session_expired' ||
                     result.error === 'link_session_consumed' ||
                     result.error === 'medium_identity_already_bound' ||
+                    result.error === 'teams_directory_id_missing' ||
                     result.error === 'link_session_workspace_mismatch' ||
                     result.error === 'link_session_channel_mismatch'
                   ? 409
@@ -1362,7 +1582,6 @@ export function createUserApprovalRequestsRoutes(
           if (!caller) return
           if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
           const callerKey = getMcpHostCallerKey(caller.claims)
-          if (!(await enforceMediumResolve(req, res, callerKey))) return
 
           const body = requestBodyRecord(req.body)
           const code = String(body.code || '').trim()
@@ -1371,11 +1590,34 @@ export function createUserApprovalRequestsRoutes(
           const providerChannelType = String(body.providerChannelType || '').trim()
           const providerChannelTitle = nullableString(body.providerChannelTitle)
           const providerChannelHandle = nullableString(body.providerChannelHandle)
-          if (!/^\d{6}$/.test(code)) {
-            return res.status(400).json({ error: 'invalid_code' })
+          const codeValid = /^\d{6}$/.test(code)
+          const identity = normalizeTelegramIdentity({
+            providerUserId,
+            providerChannelId,
+            providerChannelType,
+            providerChannelTitle,
+            providerChannelHandle,
+          })
+
+          // Only a well-formed body counts its sender, before the Host limit is checked.
+          if (codeValid && identity) {
+            if (
+              !(await enforceTelegramCodeConfirmAttempts(
+                req,
+                res,
+                telegramCodeConfirmSenderKey(callerKey, identity.providerUserId)
+              ))
+            ) {
+              return
+            }
           }
+          if (!(await enforceCodeConfirmHost(req, res, callerKey))) return
+
+          if (!codeValid) return res.status(400).json({ error: 'invalid_code' })
+          if (!identity) return res.status(400).json({ error: 'invalid_provider_identity' })
           const result = await confirmTelegramProviderEventChallenge({
             gateway,
+            callerHostRefs: caller.claims.hostRefs,
             code,
             providerUserId,
             providerChannelId,
@@ -1493,6 +1735,7 @@ export function createUserApprovalRequestsRoutes(
             medium,
             providerUserId,
             providerWorkspaceId,
+            providerDirectoryUserId,
             providerChannelId,
             providerChannelType,
             providerEventId,
@@ -1507,6 +1750,7 @@ export function createUserApprovalRequestsRoutes(
               medium,
               providerUserId,
               providerWorkspaceId,
+              providerDirectoryUserId,
               providerChannelId,
               providerChannelType,
               providerTarget,

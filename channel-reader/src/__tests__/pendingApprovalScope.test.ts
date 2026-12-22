@@ -81,6 +81,9 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']) {
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
+    // The Slack context read (PR11) of a mention finds an empty conversation.
+    readHistory: vi.fn(async () => []),
+    readThread: vi.fn(async () => undefined),
     sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
       sent.push({ content, options })
       return `sent-${sent.length}`

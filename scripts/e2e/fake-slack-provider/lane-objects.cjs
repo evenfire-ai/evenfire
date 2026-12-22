@@ -59,6 +59,12 @@ function buildLaneObjects(
       stringData: { 'apps.json': JSON.stringify({ readerOrigin, apps }) },
     },
   ]
+  const context = fixture.context
+  if (!context || !context.channels || !Array.isArray(context.readableExternalBots)) {
+    throw new Error('fixture has no context channels or readableExternalBots')
+  }
+  const contextChannelIds = Object.keys(context.channels).filter(id => id !== channelId)
+  const contextExternalBots = context.readableExternalBots
   for (const { key, channel } of APPS) {
     items.push({
       apiVersion: 'v1',
@@ -83,8 +89,17 @@ function buildLaneObjects(
           workspaceId: teamId,
           replyOnlyWhenMentioned: true,
           replyInThreads: false,
+          // The context read of scenario M1 keeps the allowlisted bot's posts
+          // only through app A's channel.
+          ...(key === 'A' ? { readableExternalBots: contextExternalBots } : {}),
         },
-        slack: [{ channelId, workspaceId: teamId, userIds: [humanUserId] }],
+        // The identity scenarios' channel, then one channel per context-read
+        // scenario (M1-M4), each for the same person.
+        slack: [channelId, ...contextChannelIds].map(id => ({
+          channelId: id,
+          workspaceId: teamId,
+          userIds: [humanUserId],
+        })),
       },
     })
   }

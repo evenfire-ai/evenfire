@@ -6,9 +6,10 @@ import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TeamsSetupPrerequisites } from '@components/TeamsSetupPrerequisites'
 import { useToast } from '@components/Toast'
 import { IconCopy } from '@components/icons'
-import { Button, Field, TextInput } from '@components/ui'
+import { Button, Field, TextAreaInput, TextInput } from '@components/ui'
 import { SLACK_NEW_APP_URL } from '@constants/slack'
 import { copyTextToClipboard } from '@lib/clipboard'
+import { slackReadableExternalBotsError } from '@lib/communicationChannelEdit'
 import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   COMMUNICATION_CHANNEL_PROVIDER_OPTIONS,
@@ -130,6 +131,7 @@ export function CommunicationChannelProviderSetup({
     return slackAppManifest(appName, slackRequestUrl)
   }, [draft.slackBotHandle, slackRequestUrl])
   const teamsBotNameError = teamsAppNameError(draft.teamsAppName)
+  const slackReadableBotsError = slackReadableExternalBotsError(draft.slackReadableExternalBots)
 
   useEffect(() => {
     setCanUseBrowserWebhookOrigin(true)
@@ -316,6 +318,34 @@ export function CommunicationChannelProviderSetup({
               placeholder="Your Slack App"
               disabled={saving}
               autoComplete="off"
+            />
+          </Field>
+          <Field
+            description="One member ID per line (U... or W..., from the bot's Slack profile: Copy member ID). When the app is mentioned, it may read these bots' posts in the thread or channel as context. Their posts never trigger the app. Posts of any other bot that is not an Evenfire app are left out."
+            error={slackReadableBotsError}
+            errorId="slack-readable-external-bots-error"
+            htmlFor="slack-readable-external-bots"
+            label="Other bots the app may read"
+          >
+            <TextAreaInput
+              id="slack-readable-external-bots"
+              value={draft.slackReadableExternalBots.join('\n')}
+              onChange={event =>
+                onChange(
+                  { ...draft, slackReadableExternalBots: event.target.value.split('\n') },
+                  'slackReadableExternalBots'
+                )
+              }
+              placeholder="U0123ABCD"
+              rows={3}
+              monospace
+              invalid={Boolean(slackReadableBotsError)}
+              aria-describedby={
+                slackReadableBotsError ? 'slack-readable-external-bots-error' : undefined
+              }
+              disabled={saving}
+              autoComplete="off"
+              spellCheck={false}
             />
           </Field>
           {showRequestUrls ? (

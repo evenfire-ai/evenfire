@@ -230,6 +230,9 @@ export async function handoffTeamsMessageToChannelReader(
     content: command.content,
     ...(command.workflowRunId ? { workflowRunId: command.workflowRunId } : {}),
     providerUserId: command.providerUserId,
+    ...(command.providerDirectoryUserId
+      ? { providerDirectoryUserId: command.providerDirectoryUserId }
+      : {}),
     providerWorkspaceId: command.providerWorkspaceId,
     providerChannelId: command.providerChannelId,
     providerConversationId: command.providerConversationId,
@@ -288,6 +291,9 @@ export async function handoffTeamsEnrollmentToChannelReader(
     kind: 'teams.enrollment',
     nonce: enrollment.nonce,
     providerUserId: enrollment.providerUserId,
+    ...(enrollment.providerDirectoryUserId
+      ? { providerDirectoryUserId: enrollment.providerDirectoryUserId }
+      : {}),
     providerWorkspaceId: enrollment.providerWorkspaceId,
     providerChannelId: enrollment.providerChannelId,
     providerConversationId: enrollment.providerConversationId,

@@ -61,6 +61,11 @@ import {
 } from './rpcClient'
 import { logCaughtError } from './safeLog'
 import { TASK_NO_LONGER_AVAILABLE_TEXT } from './sendErrorText'
+import {
+  readSlackContext,
+  slackContextFailureReplyText,
+  slackContextReadKind,
+} from './slackContextRead'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -294,16 +299,26 @@ const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."
 // Slack: one notice for every sender without a linked account here (no matching
-// email, not linked, or removed); it names no email address. Teams links only
-// through Connect Microsoft Teams, so its notice says that.
+// email, not linked, or removed); it names no email address. Teams recognizes a
+// linked organization account automatically first, and then names the profile
+// button that links one.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
   'If you have an Evenfire account, link this Slack account from your Evenfire ' +
   'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
-  "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-  'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+  "I can't accept messages from this Teams account. Teams can recognize an already linked " +
+  'organization account automatically; if it is not linked, open the profile UI, go to ' +
+  'Social channels > Teams and choose Connect Teams. ' +
   'If you think you should already have access, contact your admin.'
+/**
+ * Reply to a Teams code confirm that control-api refused with 409
+ * `teams_directory_id_missing`: without the sender's object id the code cannot
+ * link the account.
+ */
+const TEAMS_DIRECTORY_ID_MISSING_TEXT =
+  'Teams did not send a directory ID for your account, so this code cannot link it. ' +
+  'Sign in to Teams with your organization account and send the code again.'
 /**
  * Reply to a Slack tool-approval click whose approve or deny call threw:
  * mcp-host may have applied the choice, so the reply states neither.
@@ -453,6 +468,28 @@ class TransferSlots {
     }
     this.available += 1
   }
+}
+
+const PROVIDER_DIRECTORY_USER_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Whether an optional provider directory object id from a hand-off is absent
+ * or a GUID. Absent stays absent; any other value is refused at the hop.
+ */
+function isValidOptionalProviderDirectoryUserId(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === 'string' && PROVIDER_DIRECTORY_USER_ID_RE.test(value))
+  )
+}
+
+/** The provider identity field of a present object id, omitted when absent. */
+function optionalProviderDirectoryUserId(
+  value: string | null | undefined
+): { providerDirectoryUserId: string } | Record<string, never> {
+  return typeof value === 'string' ? { providerDirectoryUserId: value } : {}
 }
 
 /** The thread root a Teams channel conversation id names in its `;messageid=` suffix. */
@@ -910,6 +947,7 @@ type ChannelReaderRpcClient = Pick<
 > & {
   authorizeProviderMessage?: RPCClient['authorizeProviderMessage']
   ingestChannelAttachment?: RPCClient['ingestChannelAttachment']
+  contextSenders?: RPCClient['contextSenders']
   downloadWorkflowResultByRun?: RPCClient['downloadWorkflowResultByRun']
   confirmSlackLinkSession?: RPCClient['confirmSlackLinkSession']
   confirmTeamsLinkSession?: RPCClient['confirmTeamsLinkSession']
@@ -1704,6 +1742,11 @@ export class ChannelReader {
       // The hand-off body is not validated, so a reader that predates the field
       // omits it; anything but an explicit true counts as not mentioned.
       mentionedTargetBot: handoff.mentionedTargetBot === true,
+      // The Slack context read decides its kind and removes the triggering
+      // message with these two, never with `messageId` (an edit identity) or
+      // `threadId` (derived, may be the message's own ts).
+      slackInboundThreadTs: inboundThreadTs,
+      slackMessageTs: messageTs,
     }
   }
 
@@ -1720,6 +1763,7 @@ export class ChannelReader {
     if (
       !hasContentOrAttachments ||
       !handoff.providerUserId?.trim() ||
+      !isValidOptionalProviderDirectoryUserId(handoff.providerDirectoryUserId) ||
       !handoff.providerWorkspaceId?.trim() ||
       !handoff.providerChannelId?.trim() ||
       !handoff.providerConversationId?.trim() ||
@@ -1768,9 +1812,11 @@ export class ChannelReader {
         medium: 'teams',
         providerUserId: handoff.providerUserId,
         providerWorkspaceId: handoff.providerWorkspaceId,
+        ...optionalProviderDirectoryUserId(handoff.providerDirectoryUserId),
         providerChannelId: handoff.providerChannelId,
         providerChannelType: handoff.providerChannelType ?? null,
         providerEventId: handoff.providerEventId,
+        serviceUrl: handoff.serviceUrl,
         providerTarget,
       },
       rawData: {
@@ -2149,6 +2195,7 @@ export class ChannelReader {
       !handoff.workflowRunId?.trim() ||
       !handoff.artifactName?.trim() ||
       !handoff.providerUserId?.trim() ||
+      !isValidOptionalProviderDirectoryUserId(handoff.providerDirectoryUserId) ||
       !handoff.providerWorkspaceId?.trim() ||
       !handoff.providerChannelId?.trim() ||
       !handoff.providerConversationId?.trim() ||
@@ -2194,9 +2241,11 @@ export class ChannelReader {
         medium: 'teams',
         providerUserId: handoff.providerUserId,
         providerWorkspaceId: handoff.providerWorkspaceId,
+        ...optionalProviderDirectoryUserId(handoff.providerDirectoryUserId),
         providerChannelId: handoff.providerChannelId,
         providerChannelType: handoff.providerChannelType ?? null,
         providerEventId: handoff.providerEventId,
+        serviceUrl: handoff.serviceUrl,
         providerTarget,
       },
       rawData: { serviceUrl: handoff.serviceUrl },
@@ -2357,6 +2406,7 @@ export class ChannelReader {
     if (
       !handoff.nonce?.trim() ||
       !handoff.providerUserId?.trim() ||
+      !isValidOptionalProviderDirectoryUserId(handoff.providerDirectoryUserId) ||
       !handoff.providerWorkspaceId?.trim() ||
       !handoff.providerChannelId?.trim() ||
       !handoff.providerConversationId?.trim() ||
@@ -2392,6 +2442,7 @@ export class ChannelReader {
     const result = await this.rpcClient.confirmTeamsLinkSession({
       nonce: handoff.nonce,
       providerUserId: handoff.providerUserId,
+      providerDirectoryUserId: handoff.providerDirectoryUserId ?? undefined,
       providerWorkspaceId: handoff.providerWorkspaceId,
       providerChannelId: handoff.providerChannelId,
       providerChannelType: handoff.providerChannelType ?? null,
@@ -2435,7 +2486,9 @@ export class ChannelReader {
       replyChannelId,
       result.ok
         ? 'Teams identity confirmed.'
-        : 'Teams verification failed. Check that the code is active and try again.',
+        : result.refused && result.error === 'teams_directory_id_missing'
+          ? TEAMS_DIRECTORY_ID_MISSING_TEXT
+          : 'Teams verification failed. Check that the code is active and try again.',
       repliesInThreads || (inChannel && insideThread)
         ? handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
         : undefined
@@ -2982,6 +3035,60 @@ export class ChannelReader {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
           continue
+        }
+
+        // Slack context read (PR11): a mention outside a 1:1 DM reads its thread
+        // or channel before the hand-off. A failed read ends the message here:
+        // no turn runs without the context it asked for. The Slack hand-off
+        // builder (`slackMessageFromHandoff`) refuses a body without the target,
+        // the workspace id or the message ts, so every Slack message it returns
+        // carries all three; only a hand-built message can lack them.
+        if (
+          msg.channelType === 'slack' &&
+          msg.mentionedTargetBot === true &&
+          msg.providerIdentity?.providerTarget &&
+          typeof msg.providerIdentity.providerWorkspaceId === 'string' &&
+          msg.slackMessageTs
+        ) {
+          const readKind = slackContextReadKind({
+            channelId: msg.channelId,
+            inboundThreadTs: msg.slackInboundThreadTs,
+            messageTs: msg.slackMessageTs,
+          })
+          if (readKind !== 'none') {
+            const read = await readSlackContext(
+              {
+                kind: readKind,
+                channelId: msg.channelId,
+                inboundThreadTs: msg.slackInboundThreadTs ?? null,
+                messageTs: msg.slackMessageTs,
+                maxMessages: config.slackContextMaxMessages,
+                providerTarget: msg.providerIdentity.providerTarget,
+                providerWorkspaceId: msg.providerIdentity.providerWorkspaceId,
+              },
+              {
+                readThread: adapter?.readThread?.bind(adapter),
+                readHistory: adapter?.readHistory?.bind(adapter),
+                contextSenders: this.rpcClient.contextSenders?.bind(this.rpcClient),
+                userAccounts: adapter?.readUserAccounts?.bind(adapter),
+              }
+            )
+            if (!read.ok) {
+              if (providerEventKey) {
+                this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
+              }
+              // Ids and the reason only: never message text.
+              logCaughtError('warn', 'slack_context_read_failed', read.error, {
+                reason: read.reason,
+                channelId: msg.channelId,
+                providerEventKey,
+                detail: read.detail,
+              })
+              await this.sendReply(msg, slackContextFailureReplyText(read.reason))
+              continue
+            }
+            runtimeMsg = { ...runtimeMsg, channelContext: read.channelContext }
+          }
         }
 
         // Forward to mcp-host
@@ -4573,8 +4680,15 @@ export class ChannelReader {
     }
 
     this.cronResultAttempts.set(result.id, { at: now, posted: false })
+    if (
+      result.origin.channelType === 'teams' &&
+      adapter instanceof TeamsAdapter &&
+      result.origin.serviceUrl?.trim()
+    ) {
+      adapter.rememberConversation(result.origin.channelId, result.origin.serviceUrl)
+    }
     console.log(
-      `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
+      `[Main] Delivering cron result: ${result.cronJobId} → ${result.origin.channelType}:${result.origin.channelId}`
     )
     switch (result.origin.channelType) {
       case 'slack':

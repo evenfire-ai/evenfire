@@ -3,8 +3,8 @@
  * posts for a claim group goes through the real claim route
  * (`handleWorkflowApprovalNotificationClaimRoute`) and the real client
  * (`claimProviderWorkflowApprovalNotifications`) to the control-api URL.
- * A Slack group claims by its CommunicationChannel ref in one workspace and
- * sends no conversation; Telegram and Teams groups send their conversations.
+ * A Slack or Teams group claims by its CommunicationChannel ref in one
+ * workspace and sends no conversation; Telegram groups send their conversations.
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { Response as ExpressResponse, Request } from 'express'
@@ -104,6 +104,27 @@ describe('workflow approval notification claim', () => {
     expect(url.searchParams.getAll('providerChannelId')).toEqual([])
   })
 
+  it('claims a Teams group by communicationChannelRef and workspace, with no providerChannelId', async () => {
+    const result = await claimThroughRoute({
+      medium: 'teams',
+      providerChannelIds: ['19:fixture-room@thread.tacv2', 'fixture-personal-chat'],
+      providerWorkspaceId: 'tenant-fixture',
+      communicationChannelRef: 'channels/teams-a',
+      hostRef: 'agent-a',
+      limit: 10,
+    })
+
+    expect(result.status).toBe(200)
+    expect(result.claimHandler).toHaveBeenCalledTimes(1)
+    expect(result.urls).toHaveLength(1)
+    const url = new URL(result.urls[0])
+    expect(url.searchParams.get('medium')).toBe('teams')
+    expect(url.searchParams.get('limit')).toBe('10')
+    expect(url.searchParams.get('communicationChannelRef')).toBe('channels/teams-a')
+    expect(url.searchParams.get('providerWorkspaceId')).toBe('tenant-fixture')
+    expect(url.searchParams.has('providerChannelId')).toBe(false)
+  })
+
   it.each([
     [
       'no communicationChannelRef',
@@ -141,30 +162,59 @@ describe('workflow approval notification claim', () => {
     expect(result.urls).toEqual([])
   })
 
-  it.each([
-    ['teams', 'tenant-1', ['19:room-1@thread.tacv2', 'personal-1']],
-    ['telegram', null, ['-100987']],
-  ] as const)(
-    'keeps the %s claim on providerChannelIds, with no ref',
-    async (medium, workspace, channelIds) => {
-      const result = await claimThroughRoute({
-        medium,
-        providerChannelIds: channelIds,
-        ...(workspace ? { providerWorkspaceId: workspace } : {}),
-        communicationChannelRef: 'channels/ignored',
-        hostRef: 'agent-a',
-        limit: 10,
-      })
+  it('keeps the Telegram claim on providerChannelIds, with no ref', async () => {
+    const result = await claimThroughRoute({
+      medium: 'telegram',
+      providerChannelIds: ['-100987'],
+      communicationChannelRef: 'channels/ignored',
+      hostRef: 'agent-a',
+      limit: 10,
+    })
 
-      expect(result.status).toBe(200)
-      expect(result.urls).toHaveLength(1)
-      const url = new URL(result.urls[0])
-      expect(url.searchParams.get('medium')).toBe(medium)
-      expect(url.searchParams.getAll('providerChannelId')).toEqual(channelIds)
-      expect(url.searchParams.get('providerWorkspaceId')).toBe(workspace)
-      expect(url.searchParams.has('communicationChannelRef')).toBe(false)
-    }
-  )
+    expect(result.status).toBe(200)
+    expect(result.urls).toHaveLength(1)
+    const url = new URL(result.urls[0])
+    expect(url.searchParams.get('medium')).toBe('telegram')
+    expect(url.searchParams.getAll('providerChannelId')).toEqual(['-100987'])
+    expect(url.searchParams.get('providerWorkspaceId')).toBe(null)
+    expect(url.searchParams.has('communicationChannelRef')).toBe(false)
+  })
+
+  it.each([
+    [
+      'no communicationChannelRef',
+      { providerWorkspaceId: 'tenant-fixture' },
+      'communicationChannelRef is required',
+    ],
+    [
+      'a ref without a name',
+      { providerWorkspaceId: 'tenant-fixture', communicationChannelRef: 'channels/' },
+      'communicationChannelRef is required',
+    ],
+    [
+      'a ref with three parts',
+      { providerWorkspaceId: 'tenant-fixture', communicationChannelRef: 'a/b/c' },
+      'communicationChannelRef is required',
+    ],
+    [
+      'no workspace',
+      { communicationChannelRef: 'channels/teams-a' },
+      'providerWorkspaceId is required',
+    ],
+  ])('refuses a Teams claim with %s', async (_label, fields, error) => {
+    const result = await claimThroughRoute({
+      medium: 'teams',
+      providerChannelIds: ['19:room-1@thread.tacv2'],
+      hostRef: 'agent-a',
+      limit: 10,
+      ...fields,
+    })
+
+    expect(result.status).toBe(400)
+    expect(JSON.stringify(result.body)).toContain(error)
+    expect(result.claimHandler).not.toHaveBeenCalled()
+    expect(result.urls).toEqual([])
+  })
 
   it('fails loud when a Slack claim reaches the client without a ref', async () => {
     const fetchImpl = vi.fn()
@@ -181,6 +231,24 @@ describe('workflow approval notification claim', () => {
         fetchImpl as unknown as typeof fetch
       )
     ).rejects.toThrow('communicationChannelRef is required for a Slack claim')
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('fails loud when a Teams claim reaches the client without a ref', async () => {
+    const fetchImpl = vi.fn()
+    await expect(
+      claimProviderWorkflowApprovalNotifications(
+        {
+          medium: 'teams',
+          providerChannelIds: ['19:fixture-room@thread.tacv2'],
+          providerWorkspaceId: 'tenant-fixture',
+          hostRef: 'agent-a',
+          limit: 10,
+        },
+        runtimeAuth(),
+        fetchImpl as unknown as typeof fetch
+      )
+    ).rejects.toThrow('communicationChannelRef is required for a Teams claim')
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 })

@@ -537,12 +537,14 @@ need several steps, and does short or dependent work itself. By default, the
 spawn call itself shows no card. A `spec.approval.tools` entry or a guardrail `ask`
 rule that names `clerum__spawn_agent` can still card it.
 
-A helper follows the chat's approval mode, with one difference. When a helper
-makes a call that would show a card, the call does not run and no card is shown
-to the person. The call is handed back to the agent in the result, as an entry
-in `needs_approval`. The agent says which helper asked for it and why, and may
-make the call itself. The person then sees the normal card. In `allow_all`, a
-helper's calls run as the chat's own do. A helper cannot start helpers or
+A helper follows the chat's approval mode, with one difference: where a
+helper call that would show a card goes. If Desktop helper cards apply
+(below), the person decides it on a card in the parent chat. Otherwise, the
+call does not run and no card is shown to the person: it is handed back to the
+agent in the result, as an entry in `needs_approval`. The agent says which
+helper asked for it and why, and may make the call itself. The person then
+sees the normal card. In `allow_all`, a helper's calls run as the chat's own
+do. A helper cannot start helpers or
 workflows, change schedules, or use the browser or desktop. It has no
 `memory_write` tool, and its `file_write` refuses `MEMORY.md`, `daily/` and
 `memories/`. Its `shell_exec` is not limited the same way: where the chat's
@@ -560,9 +562,59 @@ retry succeeds once the other download ends.
 | --- | --- | --- |
 | `spec.subAgents.enabled` | `false` | Registers `clerum__spawn_agent` on interactive turns |
 | `spec.subAgents.helperTimeoutSeconds` | `300` | Running time of one helper, 30 to 900 seconds |
-| `spec.subAgents.helperApprovalCards` | `false` | Reserved. Accepted and ignored in this release: the call is always handed back |
+| `spec.subAgents.helperApprovalCards` | `false` | Shows a helper's approval card on a Desktop turn; elsewhere, and when `false`, the call is handed back |
 
 The switch is read live: turning it off stops new spawns without a restart.
+
+#### Helper cards on the Desktop
+
+With `spec.subAgents.helperApprovalCards` set to `true`, a helper call that
+needs the person's approval on a Desktop turn shows a card in the parent chat
+instead of being handed back. The setting is read once, when the spawn starts.
+A connector sign-in is still handed back to the parent. A call to a tool the
+helper does not have gets an error result and is not listed, as without cards.
+
+- One card is visible at a time for each parent turn. The other calls wait in
+  order. The card's name is `Helper <label>: <tool>`, with ` (N more waiting)`
+  added while other cards wait.
+- A card expires 10 minutes after it becomes visible. This time is fixed and
+  is not the Host's approval timeout.
+- The card shows the same reason as the parent's own card, and the same input
+  preview where the parent's card has one (for shell calls). It has no "always
+  approve" choice, and a helper's decision never stores a grant.
+- If the person denies the call, or the card expires, the call does not run. The
+  helper is told so, and a later call to the same tool in the same spawn (for
+  `shell_exec`, the same command) is refused without a card. The spawn result
+  lists each such call in `denied`, with the reason `denied` or
+  `approval_timeout`.
+- A deny on a helper card is also recorded on the chat, as a deny of the
+  agent's own card is: it removes the tool's "always" grant and its grant for
+  the rest of the task (for `shell_exec`, also the auto shell grants), and the
+  chat's later calls to that tool ask again, except at `allow_all`. An expiry
+  is not recorded on the chat.
+- Cards apply to every `rpc` turn, which includes an API client sending
+  through rpc-proxy. A client that only polls
+  `GET /api/v1/rpc/hosts/<host>/tasks/<taskId>/result` sees the open card as
+  `status: "waiting_approval"` with its `approval.requestId`, and decides it
+  with that id as it would the agent's own card. The poll's `approval` also
+  carries the card's `displayName` and, for a shell call, its `inputPreview`,
+  never the call's raw arguments. Nothing is stored for the card; once it is
+  decided or expires, the poll no longer shows it. A client that sends its
+  message without `async=true` and waits for the reply gets the turn's first
+  card in that reply, as the poll shows it, with the parent task id in
+  `approval.taskId`. It decides the card by its request id and polls that
+  task for the rest of the turn, which also shows any later card.
+- On every other surface (a channel such as Telegram, Slack or Teams, or a
+  Desktop turn with the setting off), the behaviour described above applies:
+  the call is handed back to the agent in `needs_approval`.
+- When cards apply, the spawn's overall time limit is 30 minutes, card waits
+  included. Otherwise it is the helper running-time limit plus 30 seconds.
+
+Two counters record the outcome. `clerum_mcp_host_helper_cards_total` counts
+helper cards by `outcome` (`allow`, `deny` or `expired`) and the approval mode
+in force when the card was decided. `clerum_mcp_host_helper_needs_approval_total`
+counts calls handed back, by mode, surface and reason; a call that gets a card is
+not counted there.
 
 ## Option C — the Control UI
 
@@ -1032,6 +1084,16 @@ Telegram's webhook secret token, Slack's HMAC signature, or Teams'
 authorization. Wiring a chat surface up:
 [Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md),
 [Connect Teams](connect-teams.md).
+
+### Teams identity linking
+
+In Profile UI, the Teams list under **Social channels** shows the Teams
+accounts linked to your profile, which decide where approval requests reach
+you. Automatic recognition comes first: a person whose Teams account email
+matches their Profile email is recognised on their first message, with no code.
+The verification code is the fallback: choose **Connect Teams**, pick the Teams
+channel, and send the code the dialog shows in a Teams message to the bot
+(mention the bot in a channel).
 
 ## Verify
 

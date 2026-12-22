@@ -27,9 +27,14 @@ vi.mock('../src/teamsAuth.js', () => ({
   verifyTeamsAuthorization: vi.fn().mockResolvedValue({ ok: true }),
 }))
 
-const FIXTURE_PATH = new URL('../../scripts/e2e/fake-slack-provider/envelopes.json', import.meta.url)
+const FIXTURE_PATH = new URL(
+  '../../scripts/e2e/fake-slack-provider/envelopes.json',
+  import.meta.url
+)
 const PROVIDER_PATH = new URL('../../scripts/e2e/fake-slack-provider/server.cjs', import.meta.url)
 const HANDOFF_TOKEN = 'fixture-handoff-token'
+// The lane's context-read scenarios, by the id each name starts with.
+const CONTEXT_SCENARIO_IDS = ['M1', 'M2', 'M3', 'M4'] as const
 
 type AppKey = 'A' | 'B'
 type Verdict = 'handoff' | 'ignored' | 'rejected' | 'unexpected'
@@ -136,8 +141,9 @@ afterEach(() => {
 
 /**
  * control-api, faked per app: the target of each app's route answers with that app's
- * bot user id from the fixture and thread state `none` (no delivery of the fixture is in
- * a thread), as the real client returns it: the bot id only for a `required` request,
+ * bot user id from the fixture and thread state `none` (neither bot follows a thread of
+ * the fixture: M2's thread holds human posts only, and its mentions are acted on for their
+ * text), as the real client returns it: the bot id only for a `required` request,
  * the thread state only for a request that sent `opensThread`.
  */
 function fakeControlApiPerApp(): void {
@@ -212,6 +218,19 @@ describe('Slack bot identity lane fixture (envelopes.json)', () => {
         verdicts.filter(verdict => verdict === 'handoff').length
       )
       expect(mcpHost.received).toHaveLength(0)
+
+      // The context-read scenarios (E2E-0, M1-M4) are among those replayed, each with
+      // every one of its deliveries: the count above holds whatever the fixture's names.
+      for (const id of CONTEXT_SCENARIO_IDS) {
+        const named = fixture.scenarios.filter(scenario => scenario.name.startsWith(`${id} `))
+        expect(
+          named.map(scenario => scenario.name),
+          `${id} in envelopes.json`
+        ).toHaveLength(1)
+        const replayed = result.deliveries.filter(delivery => delivery.scenario === named[0].name)
+        expect(replayed.length, `${id} deliveries replayed`).toBeGreaterThan(0)
+        expect(replayed).toHaveLength(named[0].deliveries.length)
+      }
 
       // Every delivery's answer equals its `expect`.
       const verdictMismatches = result.deliveries

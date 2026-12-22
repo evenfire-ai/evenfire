@@ -683,7 +683,8 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    [`deploy/scripts/gen-jwt-keys.sh`](../../deploy/scripts/gen-jwt-keys.sh)
    with `CONTEXT="$KCTX"`. It creates the four RSA-4096 key pairs
    (session, rpc, admin, wrc), the OAuth state HMAC and encryption key, the
-   Control UI CSRF secret, the prompt-history encryption key, and the
+   Control UI CSRF secret, the prompt-history encryption key, the session
+   catalog title key (`SESSION_CATALOG_TITLE_ENCRYPTION_KEY`), and the
    Secrets and public-key ConfigMaps that carry them. Then run
    [`deploy/scripts/apply-inter-service-tokens.sh`](../../deploy/scripts/apply-inter-service-tokens.sh)
    for the service-to-service tokens with the same explicit context:

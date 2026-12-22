@@ -24,7 +24,8 @@ export interface HelperGovernedSink {
     kind: K,
     key: string,
     payload: HelperGovernedPayloads[K],
-    at: Date
+    at: Date,
+    approvalRequestId?: string
   ): void
 }
 
@@ -103,10 +104,20 @@ export function createHelperEventEmitter(opts: {
   coreEvents: SimpleEventEmitter
   consumeParentIteration: () => void
   governed: HelperGovernedSink
-}): AgentEventEmitter & { iterations(): number } {
+}): AgentEventEmitter & {
+  iterations(): number
+  /**
+   * Marks the next `tool_call` event of `toolCallId` as the run of the call a
+   * person allowed under approval request `requestId`. One shot: that event
+   * consumes it, so a later call with the same id carries none. Held per
+   * emitter; the parent's own approval correlation is never read or set.
+   */
+  correlateApproval(toolCallId: string, requestId: string): void
+} {
   const { taskId, helperKey, coreEvents, consumeParentIteration, governed } = opts
   const own = new SimpleEventEmitter()
   let n = 0
+  const approvedCalls = new Map<string, string>()
 
   return {
     emit(event: AgentEvent): void {
@@ -131,6 +142,8 @@ export function createHelperEventEmitter(opts: {
             : `${event.data.toolName ?? 'tool'}:${event.timestamp.getTime()}`
         const sourceRef =
           typeof event.data.toolSourceRef === 'string' ? event.data.toolSourceRef.trim() : ''
+        const approvalRequestId = approvedCalls.get(callId)
+        approvedCalls.delete(callId)
         governed.record(
           'tool_call',
           helperToolSourceEventId(taskId, helperKey, callId),
@@ -143,7 +156,8 @@ export function createHelperEventEmitter(opts: {
                 : 'internal_tool',
             ...(sourceRef ? { tool_source_ref: sourceRef } : {}),
           },
-          event.timestamp
+          event.timestamp,
+          ...(approvalRequestId ? [approvalRequestId] : [])
         )
       }
       const marked: AgentEvent = { ...event, data: { ...event.data, helper: helperKey } }
@@ -153,5 +167,8 @@ export function createHelperEventEmitter(opts: {
     on: (type, handler) => own.on(type, handler),
     off: (type, handler) => own.off(type, handler),
     iterations: () => n,
+    correlateApproval: (toolCallId, requestId) => {
+      approvedCalls.set(toolCallId, requestId)
+    },
   }
 }

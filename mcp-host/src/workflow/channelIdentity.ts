@@ -5,6 +5,8 @@ import { communicationChannelRefOf } from '../session/types'
 
 export type ExternalChannelType = 'telegram' | 'slack' | 'teams'
 
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export function isExternalChannelType(
   channelType: string | null | undefined
 ): channelType is ExternalChannelType {
@@ -13,8 +15,9 @@ export function isExternalChannelType(
 
 /**
  * Minimal allowlisted `ProviderIdentity` persisted on approvals, tasks, and
- * pending results (`X11`). Strips volatile per-delivery fields (`providerEventId`)
- * and any unexpected caller-supplied keys.
+ * pending results. Keeps the Teams object id when it is a GUID, strips
+ * volatile per-delivery fields (`providerEventId`, `serviceUrl`) and any
+ * unexpected caller-supplied keys.
  */
 export function allowlistProviderIdentity(
   identity: ProviderIdentity | undefined | null
@@ -47,9 +50,16 @@ export function allowlistProviderIdentity(
     }
   }
 
+  const providerDirectoryUserId =
+    typeof identity.providerDirectoryUserId === 'string' &&
+    GUID_RE.test(identity.providerDirectoryUserId)
+      ? identity.providerDirectoryUserId
+      : undefined
+
   return {
     medium: identity.medium,
     providerUserId,
+    ...(providerDirectoryUserId !== undefined ? { providerDirectoryUserId } : {}),
     ...(identity.providerWorkspaceId !== undefined
       ? { providerWorkspaceId: identity.providerWorkspaceId }
       : {}),

@@ -206,7 +206,8 @@ export async function executeSingleTool(
     // threshold (and is not an error), persist the blob out-of-band and
     // replace `content` with a rich JSON summary. The lateral `spillover_ref`
     // field carries the URI (P0-002 Opción D) so the resume path can resolve
-    // in O(1) without re-parsing the LLM-bound JSON body.
+    // in O(1) without re-parsing the LLM-bound JSON body. A post-result hook
+    // drops it again (below).
     //
     // A tool whose output is already bounded by its own contract declares
     // `spilloverExempt()` (`clerum__spillover_read` reads back a blob that was
@@ -270,7 +271,15 @@ export async function executeSingleTool(
     // Post-result hooks execute once. Measure after them; a preview never
     // repeats a hook, tool execution, progress event or spillover write.
     finalizingResult = true
-    if (transformResult) result = await transformResult(result)
+    if (transformResult) {
+      result = await transformResult(result)
+      // A post-result hook sees `content`, which for a spilled result is the
+      // summary: the stored body never went through it. A resume resolves a
+      // batch result's ref to that body (`resolveApprovedBatch`), so a
+      // result that went through a hook keeps no ref and resumes with the
+      // content the hook returned, as the loop sends it.
+      if (result.spillover_ref !== undefined) result = { ...result, spillover_ref: undefined }
+    }
     if (config.measureToolMessage) {
       result = { ...result, emittedMessageCost: measureContent(result.content) }
     }

@@ -145,7 +145,7 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 - `GET /api/v1/admin/auth/me`
 - `POST /api/v1/admin/auth/logout`
 - `GET /api/v1/admin/users`
-- `DELETE /api/v1/admin/users/:userId` — hard-deletes the user row (profiles, personal context/agent links, and their `team_members` rows CASCADE). Teams are retained even if this leaves them with zero members. User-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. **Destructive and irreversible** for that user id.
+- `DELETE /api/v1/admin/users/:userId` — retires the user; requires a `reason` in the body and an `Idempotency-Key` header. A user with operator-link or OIDC-link history, and every user removed while OIDC member sign-in is on, is kept as a `retired` row. Otherwise the user row is hard-deleted (profiles, personal context/agent links, and their `team_members` rows CASCADE), and user-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. Teams are retained even if this leaves them with zero members. **Destructive and irreversible** for that user id.
 - `GET /api/v1/admin/teams`
 - `POST /api/v1/admin/teams` — creates a team shell without assigning initial members
 - `DELETE /api/v1/admin/teams/:teamId` — hard-deletes an empty team (invitations, inactive memberships, team context/agent links CASCADE). Active members block deletion (`409 team_not_empty`); a team referenced by workflow audit history is kept (`409 team_has_audit_history`). **Destructive and irreversible** for that team id.
@@ -268,6 +268,14 @@ OAuth secrets — **both are required in production**; control-api refuses to st
 
 - `CONTROL_API_OAUTH_STATE_HMAC_SECRET`: HMAC secret for OAuth state parameters.
 - `CONTROL_API_OAUTH_ENCRYPTION_KEY`: encryption key for stored OAuth tokens.
+
+Session catalog (the cross-agent session list the Desktop App reads; see
+[Session catalog rollout](../docs/deploy/releases-and-upgrades.md#session-catalog-rollout)):
+
+- `SESSION_CATALOG_TITLE_ENCRYPTION_KEY` (Secret `control-api-secrets`): AES-256-GCM key, exactly 64 hex characters (`openssl rand -hex 32`), that encrypts session titles at rest. control-api starts without it, but logs `session_catalog_titles_unavailable` (`reason: key_absent`, `key_malformed` or `key_version_malformed`) at startup and stores every session **without a title** until a valid key is set, control-api restarts (it reads the key only at startup), and the Host writes the session again or a rebuild runs.
+- `SESSION_CATALOG_TITLE_KEY_VERSION` (default `v1`, set in `control-api-config`): label stored with each encrypted title, 1–32 characters of `A-Z a-z 0-9 . _ -`. An invalid value disables titles the same way a missing key does (`reason: key_version_malformed`). A title stored under another version, or one that fails to decrypt under the current key, is served as "no title"; control-api logs `session_catalog_title_unreadable` and counts `session_catalog_title_unreadable_total{reason}`. After you change the key, change the version too, restart control-api (it reads both values only at startup) and, once the rollout has finished, run a rebuild so every title is written again.
+- `SESSION_CATALOG_REBUILD_TIMEOUT_MS` (default `1200000`, 20 min): how long a catalog rebuild may stay pending or running, counted from its registration, before control-api marks it `failed` with error `timeout`.
+- `CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN` / `CONTROL_API_SESSION_CATALOG_REBUILD_RL_PER_MIN`: per-Host rate limits of the ingest and rebuild endpoints; see [Administrative rate limits](../docs/architecture/administrative-rate-limits.md).
 
 Route-policy controls:
 
@@ -498,6 +506,14 @@ Secret built by hand without these will crash-loop:
 openssl rand -hex 32
 
 # CONTROL_API_OAUTH_ENCRYPTION_KEY
+openssl rand -hex 32
+```
+
+Generate the session catalog title key the same way. It is optional for
+startup, but without it the catalog stores sessions without titles:
+
+```bash
+# SESSION_CATALOG_TITLE_ENCRYPTION_KEY
 openssl rand -hex 32
 ```
 

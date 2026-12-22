@@ -8,8 +8,9 @@ export const DELIVERY_CLAIMED_MEDIUM_MIGRATION = '0164_delivery_claimed_medium'
  * - `notification_deliveries.claimed_medium`: the medium of the
  *   `claimNotificationDeliveries` call that last claimed the delivery.
  * - `notification_deliveries.claimed_communication_channel_ref`: the polled
- *   CommunicationChannel ref of that call when it was a Slack claim of a
- *   `plugin_workload_sdk.notification` delivery, else NULL.
+ *   CommunicationChannel ref of that call when it claimed a
+ *   `plugin_workload_sdk.notification` delivery through a medium with an
+ *   adapter (Slack or Teams), else NULL.
  *
  * Neither column is backfilled. A plugin delivery claimed by the previous image
  * before the deploy keeps both NULL, so its ack or fail answers 404 and it is

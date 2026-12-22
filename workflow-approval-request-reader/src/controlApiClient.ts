@@ -97,6 +97,7 @@ export async function canApprove(
     approvalRequestId: string
     medium: string
     providerUserId: string
+    providerDirectoryUserId?: string | null
     providerWorkspaceId?: string | null
     providerChannelId?: string | null
     channelAlias: string
@@ -112,6 +113,8 @@ export async function canApprove(
   )
   url.searchParams.set('medium', params.medium)
   url.searchParams.set('providerUserId', params.providerUserId)
+  if (params.providerDirectoryUserId)
+    url.searchParams.set('providerDirectoryUserId', params.providerDirectoryUserId)
   if (params.providerWorkspaceId)
     url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
   if (params.providerChannelId) url.searchParams.set('providerChannelId', params.providerChannelId)

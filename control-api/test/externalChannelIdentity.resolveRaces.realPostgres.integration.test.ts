@@ -11,6 +11,7 @@ import type { K8sGateway } from '../src/k8s.js'
 import type { Logger } from '../src/observability/logger.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
@@ -395,6 +396,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
         providerChannelId: CONV,
         communicationChannelRef: `${NS}/${channelName}`,
       },
+      adapter: slackChannelMediumAdapter,
     })
   }
 
