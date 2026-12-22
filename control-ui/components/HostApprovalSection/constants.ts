@@ -1,5 +1,5 @@
-import type { LooseningItem, LooseningRule } from '@/lib/approvalLoosening'
-import { NATIVE_TOOLS } from '@/lib/approvalNativeTools'
+import type { LooseningItem, LooseningRule } from '@lib/approvalLoosening'
+import { NATIVE_TOOLS } from '@lib/approvalNativeTools'
 import type { ApprovalToolsDraft, FirstSavePolicy, LooseningItemSubject } from './types'
 
 /** Shown while the draft differs from the base. */
