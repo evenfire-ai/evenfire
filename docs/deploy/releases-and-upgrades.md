@@ -459,6 +459,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                       |
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                  |
 | [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                           |
+| [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists, and you can delete the setting.                                                                                                                                                                                                                                                                                                                 |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply.                                                                                      |
 
 #### Snippet runner Node permissions
@@ -1670,9 +1671,10 @@ and Telegram channels changes who gets an agent:
   the agent. They get the agents of the open channels when they accept.
 - **People who join after a channel was restricted** get neither the agent nor a
   place in the list from that channel. An operator adds them.
-- **An account that would get the agents cannot be created while Kubernetes does
-  not answer.** Accepting an invitation, a first sign-in or an API call that
-  creates a user then fails. Try again when the cluster answers.
+- **No user can be created while Kubernetes does not answer,** except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+  Accepting an invitation, a first sign-in or an API call that creates a user then
+  fails. Try again when the cluster answers.
 - **Check who can create an account before you open a channel.** An account
   created after the first-run setup receives the agents of the open channels,
   except the
@@ -1682,10 +1684,6 @@ and Telegram channels changes who gets an agent:
   - A member who is Leader or Inviter of a team can invite any email address, and
     no operator approves it. Any signed-in member can create a team through the
     API and is its Leader.
-  - Google sign-in creates an account for any verified address that the client of
-    `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a Google OAuth client whose
-    audience is "Internal", so that only people of your organization can sign in
-    with it.
   - Your OIDC provider creates accounts on a first sign-in when its settings let
     it. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
     [control-api README](../../control-api/README.md). Entra ID creates them
@@ -1736,3 +1734,15 @@ Rolling back only one of the two has more effects:
   the agent of an open channel: control-api refuses the save with
   [`409 access_change_required`](../crds/communicationchannel.md#change-the-access-through-control-api)
   and changes nothing.
+
+### Google ID token sign-in removed
+
+`POST /api/v1/auth/google` of external-rest-api no longer exists. Evenfire no
+longer validates a Google ID token that a client sends to it. No client of the
+product used this sign-in by default.
+
+- To sign in with Google, set up Google as the OIDC provider: see "OIDC member
+  sign-in" in the [control-api README](../../control-api/README.md).
+- If your own client calls `POST /api/v1/auth/google`, change it before you
+  upgrade.
+- You can delete `CONTROL_API_GOOGLE_CLIENT_ID` from your deployment.

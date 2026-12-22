@@ -151,15 +151,11 @@ port-forwards; set them in your overlay:
 | `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`, `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL` | `control-api-config` |
 | `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`                                                                                       | `external-rest-api`  |
 | `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                 | `control-api-config` |
-| `CONTROL_API_GOOGLE_CLIENT_ID` (placeholder in base)                                                                                  | `control-api-config` |
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
 
-Set `CONTROL_API_GOOGLE_CLIENT_ID` to a Google OAuth client whose audience is
-"Internal". The first Google sign-in creates a member account for any verified
-address that the client admits. That account does not get the agents of the
-channels that are already open to everyone, but it gets the agent of every channel
-that you open later, and its owner can create a team and invite other people. See
-[Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
+Sign-in with Google goes through OIDC. The earlier sign-in with a Google ID token
+is no longer available: see
+[Google ID token sign-in removed](releases-and-upgrades.md#google-id-token-sign-in-removed).
 
 host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
 `control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they

@@ -1337,7 +1337,7 @@ This ensures that:
 The platform runs three distinct token flows, all RS256-signed:
 
 - **External (session → RPC-token brokerage).** The desktop app and tenant
-  callers authenticate to `external-rest-api` (password or Google login → a
+  callers authenticate to `external-rest-api` (password or OIDC sign-in → a
   session JWT), then call `POST /api/v1/rpc/token`, which brokers a
   **short-lived, scope-narrowed RPC token** signed by `control-api` (dropped
   scopes are surfaced to the caller, never silently widened). `rpc-proxy`
