@@ -3369,6 +3369,19 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
       })
     })
 
+    it('shows the cause and to reload when nothing says whether it was stored', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      server.putFailure = failure(500, { error: 'Internal Server Error' }, 'Internal Server Error')
+      await deleteFixtureConversation()
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`
+      )
+      expect(puts()).toHaveLength(1)
+      expect(screen.getByText('Fixture chat')).toBeInTheDocument()
+    })
+
     it('does not learn the access another writer stored, so a later edit is refused', async () => {
       const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
       await openAccessStep()
