@@ -125,6 +125,13 @@ export function useChannelAccess(shown: boolean, initialAgent: string): ChannelA
     shown && load && load.agent === agent && load.loaded === loaded ? load.holders : HOLDERS_LOADING
   const listMissing = accessListIsMissing(access)
 
+  // A save asks its question between the press and the retry, and the holders may
+  // arrive meanwhile: the retry has to read their state then, not at the press.
+  const holdersStatusRef = useRef(holders.status)
+  useEffect(() => {
+    holdersStatusRef.current = holders.status
+  }, [holders.status])
+
   useEffect(() => {
     if (!shown || !listMissing || holders.status !== 'ready') return
     setAccess(current => startAccessList(current, holders))
@@ -221,7 +228,7 @@ export function useChannelAccess(shown: boolean, initialAgent: string): ChannelA
     setAccess,
     holders,
     retryFailedHolders: () => {
-      if (holders.status === 'failed') setHoldersAttempt(current => current + 1)
+      if (holdersStatusRef.current === 'failed') setHoldersAttempt(current => current + 1)
     },
     ready: !listMissing && (!agent || settled),
     directory,

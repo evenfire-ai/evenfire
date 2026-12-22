@@ -4041,6 +4041,42 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
       expect(saveButton()).toHaveFocus()
     })
 
+    it('does not load the holders again when they arrived while the question was open', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('500 Internal Server Error'))
+      await openAccessStep()
+      expect(await screen.findByText(holdersFailed('agent-a'))).toBeVisible()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      const holderLoads = () =>
+        vi.mocked(api.getAgentUsers).mock.calls.filter(([, options]) => options?.signal)
+      const cancel = async () =>
+        fireEvent.click(
+          within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+        )
+
+      // The first question starts a retry, held until the second one is open.
+      const answer = await vi.mocked(api.getAgentUsers)('agent-a')
+      let arrive!: (value: typeof answer) => void
+      await pressSave()
+      await screen.findByRole('alertdialog')
+      vi.mocked(api.getAgentUsers).mockReturnValueOnce(
+        new Promise(resolve => {
+          arrive = resolve
+        })
+      )
+      await cancel()
+      await waitFor(() => expect(holderLoads()).toHaveLength(2))
+      await pressSave()
+      await screen.findByRole('alertdialog')
+      expect(screen.getByText(holdersFailed('agent-a'))).toBeInTheDocument()
+      await act(async () => arrive(answer))
+      expect(screen.queryByText(holdersFailed('agent-a'))).not.toBeInTheDocument()
+
+      await cancel()
+      await waitFor(() => expect(saveButton()).toHaveFocus())
+      expect(holderLoads()).toHaveLength(2)
+    })
+
     it('sends nothing when cancelled or when the count is missing', async () => {
       serveChannel('agent-a', { users: ['a1'], teams: [] })
       await openAccessStep()

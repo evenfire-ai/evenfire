@@ -149,10 +149,14 @@ const isEvent = (model: Reference) =>
  * a retry of a failed load runs, the page keeps the failure.
  */
 function currentLoad(model: Reference, real: Real): Load | undefined {
-  const [previous, load] = [undefined, undefined, ...real.loads].slice(-2)
+  const load = real.loads.at(-1)
   if (load?.visit !== model.visit) return undefined
-  const retried = previous?.visit === model.visit && failedLoad(previous)
-  if (!retried || settledLoad(load)) return load
+  // A retry can replace one that had not ended, so the failure on screen is the
+  // last load of this visit that ended, not always the one before.
+  const previous = real.loads
+    .slice(0, -1)
+    .findLast(candidate => candidate.visit === model.visit && settledLoad(candidate))
+  if (settledLoad(load) || !previous || !failedLoad(previous)) return load
   count('failure kept during a retry')
   return previous
 }
