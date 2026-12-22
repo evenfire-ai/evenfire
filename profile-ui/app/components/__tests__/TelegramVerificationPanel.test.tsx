@@ -762,9 +762,9 @@ describe('TelegramVerificationPanel accounts refresh after the connection dialog
 })
 
 /**
- * S17 (X22): the Slack and Teams readers decide from the mentions, not from the
- * stored reply option, so their mention hint is shown whatever the option. The
- * Telegram hint still follows it.
+ * S17 (X22): the Slack and Teams readers decide from the mentions and the
+ * thread, not from the stored reply option, so their mention hint is shown
+ * whatever the option. The Telegram hint still follows it.
  */
 describe('TelegramVerificationPanel mention hint', () => {
   /** Written out, not imported: the copy is what the user reads. */

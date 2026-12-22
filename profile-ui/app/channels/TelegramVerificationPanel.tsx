@@ -559,9 +559,10 @@ export function TelegramVerificationPanel({
                                 botHandle || `the selected ${providerLabel} App`
                               } in the conversation you want to connect.`}
                       </p>
-                      {/* The Slack and Teams readers decide from the mentions (and, for
-                          Slack, the thread), not from the stored reply option, so their
-                          hint does not read it. Telegram still follows the option. */}
+                      {/* The Slack and Teams readers decide from the mentions and the
+                          thread (Teams also from a quote in a group chat), not from the
+                          stored reply option, so their hint does not read it. Telegram
+                          still follows the option. */}
                       {activeTarget &&
                       (medium === 'slack' ||
                         medium === 'teams' ||
