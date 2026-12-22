@@ -32,9 +32,10 @@ const gatewayMock = {
   listResource: vi.fn(),
 }
 
-// A request that carries slack-bot-token runs the one-app-per-channel check,
-// which asks Slack's auth.test for that token and lists the other channels:
-// Slack is answered locally, and the cluster holds no other channel.
+// A request that carries slack-bot-token runs the one-app-per-channel check
+// when the stored channel has Slack on: the check asks Slack's auth.test for
+// that token and lists the other channels. Slack is answered locally, and the
+// cluster holds no other channel.
 const SLACK_TEAM = 'T0FIXTURE1'
 const SLACK_BOT = 'U0CREDBOT01'
 let fakeSlack: FakeSlackAuthTest
@@ -270,7 +271,11 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('PUT /admin/communication-channels/:name/credentials patches existing Secret', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+      spec: {
+        hostRef: 'h1',
+        slackSettings: { botHandle: 'Fixture Bot' },
+        credentialsSecretRef: { name: 'cc-foo-credentials' },
+      },
     })
     gatewayMock.mergeSecret.mockResolvedValue({
       name: 'cc-foo-credentials',
@@ -320,7 +325,11 @@ describe('admin communicationchannels — credentials cascade', () => {
     // handler ever echoes the Secret object again (e.g. `result: merged`).
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+      spec: {
+        hostRef: 'h1',
+        slackSettings: { botHandle: 'Fixture Bot' },
+        credentialsSecretRef: { name: 'cc-foo-credentials' },
+      },
     })
     const NEW_TOKEN_PLAIN = 'tg-new-token'
     const SLACK_TOKEN_PLAIN = 'xoxb-super-secret'
@@ -377,7 +386,7 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('PUT credentials on CC without credentialsSecretRef creates Secret + patches CC', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1' },
+      spec: { hostRef: 'h1', slackSettings: { botHandle: 'Fixture Bot' } },
     })
     gatewayMock.createSecret.mockResolvedValue({})
     gatewayMock.updateResource.mockResolvedValue({
@@ -616,7 +625,11 @@ describe('admin communicationchannels — credentials cascade', () => {
 
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+      spec: {
+        hostRef: 'h1',
+        slackSettings: { botHandle: 'Fixture Bot' },
+        credentialsSecretRef: { name: 'cc-foo-credentials' },
+      },
     })
     gatewayMock.mergeSecret.mockResolvedValue({
       name: 'cc-foo-credentials',

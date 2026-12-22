@@ -24,7 +24,8 @@ vi.mock('../../../src/db.js', async importOriginal => {
 
 /**
  * No sequence of admin requests, one at a time and without Kubernetes
- * failures, ends with two channels that hold bot tokens of one Slack app.
+ * failures, ends with two channels that have Slack on and hold bot tokens of
+ * one Slack app.
  *
  * The walk starts from an empty cluster and sends every operation of a fixed
  * set to every state it reaches, through the real admin routes and the real
@@ -309,12 +310,25 @@ describe('one Slack app per External channel over every request sequence', () =>
     ]
   }
 
-  /** The app of the bot token a stored channel holds through its reference. */
+  /** Whether the stored spec has Slack on: a non-empty `slack` list or any Slack setting. */
+  function hasSlackOn(spec: Record<string, unknown> | undefined): boolean {
+    if (!spec) return false
+    if (Array.isArray(spec.slack) && spec.slack.length > 0) return true
+    const settings = spec.slackSettings
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false
+    return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
+      key => (settings as Record<string, unknown>)[key] !== undefined
+    )
+  }
+
+  /**
+   * The app of the bot token a stored channel holds through its reference,
+   * when the channel has Slack on.
+   */
   function appHeldBy(state: ClusterState, name: ChannelName): AppName | null {
-    const reference = state[name].channel?.spec?.credentialsSecretRef as
-      | { name?: string }
-      | null
-      | undefined
+    const spec = state[name].channel?.spec
+    if (!hasSlackOn(spec)) return null
+    const reference = spec?.credentialsSecretRef as { name?: string } | null | undefined
     const owner = NAMES.find(candidate => secretName(candidate) === reference?.name)
     const token = owner && state[owner].secret?.['slack-bot-token']
     return APPS.find(app => b64(tokens[app]) === token) ?? null
