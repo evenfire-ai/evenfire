@@ -480,6 +480,8 @@ TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
   - `package_eta` estimates time left in the **current package**. It excludes
     later packages and cleanup. `(cache)` uses positive Vitest durations for
     every selected file and adds the observed average setup time per file.
+    Vitest keeps these timings in each package's `node_modules/.vite-t1`
+    so ordinary runs that skip PostgreSQL files preserve their durations.
     Without a complete successful cache, `estimating` changes to `(recent)`
     after 20 results. That estimate uses the median interval between the
     latest 20 completions. A change in file mix can move it in either direction.
