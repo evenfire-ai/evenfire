@@ -314,13 +314,15 @@ export async function startFakeControlApi(params: {
       teamsThreadRequests.push({ targetId, serviceToken: req.headers['x-service-token'], body })
       if (teamsThreadGate) await teamsThreadGate(targetId)
       if (!isTeamsThreadBody(body)) {
-        return send(res, { status: 400, body: { error: 'invalid_thread_participation_payload' } })
+        return send(res, { status: 400, body: { error: 'invalid_teams_thread_message' } })
       }
       const override = teamsThreadOverrides.get(targetId)
       if (override === 'never') return
       if (override) return send(res, override)
       const target = teamsTargets.get(targetId)
-      if (!target) return send(res, { status: 404, body: { error: 'teams_target_not_found' } })
+      if (!target) {
+        throw new Error('fake control-api: thread question for a Teams target no test registered')
+      }
       return send(res, {
         status: 200,
         body: { ok: true, threadState: target.threadState ?? 'none' },
