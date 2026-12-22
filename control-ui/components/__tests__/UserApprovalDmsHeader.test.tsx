@@ -85,7 +85,7 @@ vi.mock('../../lib/workflowApprovalMediums', async importOriginal => {
 
 afterEach(cleanup)
 
-describe('UserDetailsPage Approval DM refresh action', () => {
+describe('UserDetailsPage linked accounts refresh action', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -107,7 +107,7 @@ describe('UserDetailsPage Approval DM refresh action', () => {
 
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     expect(refresh).toBeDisabled()
     finishFirstLoad({ items: [], identities: [], endedIdentities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
@@ -126,17 +126,44 @@ describe('UserDetailsPage Approval DM refresh action', () => {
     mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [], endedIdentities: [] })
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     fireEvent.click(screen.getByRole('button', { name: 'Contact' }))
-    expect(screen.queryByRole('button', { name: 'Reload approval DMs' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reload linked accounts' })).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Approval DMs' }))
-    const reloadedRefresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    fireEvent.click(screen.getByRole('button', { name: 'Linked accounts' }))
+    const reloadedRefresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     await waitFor(() => expect(reloadedRefresh).toBeEnabled())
     fireEvent.click(reloadedRefresh)
 
     await waitFor(() => expect(mocks.getApprovalMediums).toHaveBeenCalledTimes(3))
+  })
+
+  it("names an account without a name of its own by the member's name", async () => {
+    mocks.getApprovalMediums.mockResolvedValue({
+      items: [
+        {
+          id: '00000000-0000-4000-8000-000000000031',
+          userId: 'user-1',
+          medium: 'slack',
+          providerUserId: 'UFIXTURE01',
+          providerWorkspaceId: 'TFIXTURE01',
+          providerChannelId: 'DFIXTURE01',
+          displayName: null,
+          isPreferred: false,
+        },
+      ],
+      identities: [],
+      endedIdentities: [],
+    })
+    render(<UserDetailsPage />)
+
+    const providerAccount = await screen.findByText(/user UFIXTURE01/)
+    const row = providerAccount.closest('tr')
+    await waitFor(() => expect(row?.children[1]).toHaveTextContent(/^Ada Lovelace$/))
+    expect(screen.getByRole('columnheader', { name: 'Account' })).toBe(
+      screen.getAllByRole('columnheader')[1]
+    )
   })
 })

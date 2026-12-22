@@ -7,6 +7,7 @@ import {
   type ExternalChannelIdentityWithoutConversation,
   type ExternalChannelLinkEndReason,
   type WorkflowApprovalMediumAccount,
+  approvalMediumAccountName,
   getAdminUserWorkflowApprovalMediums,
   preferAdminUserWorkflowApprovalMedium,
   removeAdminUserExternalChannelIdentity,
@@ -25,6 +26,8 @@ const END_REASON_LABELS: Record<ExternalChannelLinkEndReason, string> = {
 
 type Props = {
   userId: string
+  /** Names the accounts that have no name of their own. */
+  memberName: string
   legacySlackHandles: string[]
   legacyTelegramIds: string[]
   onRefreshDisabledChange?: (disabled: boolean) => void
@@ -33,6 +36,7 @@ type Props = {
 
 export function UserApprovalMediumsPanel({
   userId,
+  memberName,
   legacySlackHandles,
   legacyTelegramIds,
   onRefreshDisabledChange,
@@ -65,7 +69,7 @@ export function UserApprovalMediumsPanel({
       return true
     } catch (e) {
       setLoadFailed(true)
-      setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
+      setError(e instanceof Error ? e.message : 'Failed to load linked accounts')
       return false
     } finally {
       setLoading(false)
@@ -100,11 +104,11 @@ export function UserApprovalMediumsPanel({
     try {
       await preferAdminUserWorkflowApprovalMedium(userId, accountId)
       await reloadAfterApplied(
-        'Preferred approval DM updated.',
-        'The preferred approval DM was updated.'
+        'Preferred linked account updated.',
+        'The preferred linked account was updated.'
       )
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to update preferred approval DM')
+      setError(e instanceof Error ? e.message : 'Failed to update the preferred linked account')
     } finally {
       setBusy(false)
     }
@@ -113,8 +117,10 @@ export function UserApprovalMediumsPanel({
   async function revoke(accountId: string) {
     const account = items.find(item => item.id === accountId)
     const shouldRevoke = await confirm({
-      title: 'Revoke Approval DM',
-      message: `Revoke ${account?.medium || 'this'} approval DM${account?.providerUserId ? ` for ${account.providerUserId}` : ''}?`,
+      title: 'Revoke Linked Account',
+      message: account
+        ? `Revoke the ${account.medium} linked account of ${approvalMediumAccountName(account, memberName)} (${account.providerUserId})?`
+        : 'Revoke this linked account?',
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -124,9 +130,9 @@ export function UserApprovalMediumsPanel({
     setError('')
     try {
       await revokeAdminUserWorkflowApprovalMedium(userId, accountId)
-      await reloadAfterApplied('Approval DM revoked.', 'The approval DM was revoked.')
+      await reloadAfterApplied('Linked account revoked.', 'The linked account was revoked.')
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to revoke approval DM')
+      setError(e instanceof Error ? e.message : 'Failed to revoke linked account')
     } finally {
       setBusy(false)
     }
@@ -161,10 +167,11 @@ export function UserApprovalMediumsPanel({
     <div className="cu-form-stack">
       <div>
         <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
-          Verified approval DMs
+          Accounts with a conversation
         </p>
         <p className="cu-muted" style={{ fontSize: '0.875rem', margin: 0 }}>
-          Telegram and Slack bindings are verified by the user through the approval reader.
+          Telegram, Slack and Teams accounts linked to this member, each with the conversation it
+          was linked in.
         </p>
       </div>
 
@@ -172,12 +179,13 @@ export function UserApprovalMediumsPanel({
 
       {(legacySlackHandles.length > 0 || legacyTelegramIds.length > 0) && (
         <div className="cu-banner cu-banner--warning">
-          Legacy profile Slack handles and Telegram IDs are contact metadata only. Approval DM
-          verification now requires the channel-scoped approval setup for each provider.
+          Legacy profile Slack handles and Telegram IDs are contact metadata only. Linking an
+          account now requires the channel-scoped setup for each provider.
         </div>
       )}
 
       <UserApprovalMediumsTable
+        memberName={memberName}
         items={items}
         loading={loading}
         loadFailed={loadFailed}
@@ -241,35 +249,38 @@ export function UserApprovalMediumsPanel({
         </TableViewport>
       </div>
 
-      {endedIdentities.length > 0 ? (
-        <div>
-          <p className="cu-section-title">Ended links</p>
-          <TableViewport className="cu-table-wrap">
-            <DataTable className="eft-table cu-table">
-              <thead>
-                <tr>
-                  <th>Medium</th>
-                  <th>Reason</th>
-                  <th>Ended</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  <TableStateRow colSpan={3} kind="loading" message="Loading ended links…" />
-                ) : (
-                  endedIdentities.map(identity => (
-                    <tr key={identity.id}>
-                      <td>{identity.medium}</td>
-                      <td>{END_REASON_LABELS[identity.reason]}</td>
-                      <td>{new Date(identity.endedAt).toLocaleString()}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </DataTable>
-          </TableViewport>
-        </div>
-      ) : null}
+      <div>
+        <p className="cu-section-title">Ended links</p>
+        <TableViewport className="cu-table-wrap">
+          <DataTable className="eft-table cu-table">
+            <thead>
+              <tr>
+                <th>Medium</th>
+                <th>Reason</th>
+                <th>Ended</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <TableStateRow colSpan={3} kind="loading" message="Loading ended links…" />
+              ) : loadFailed && endedIdentities.length === 0 ? (
+                <TableStateRow colSpan={3} kind="error" message="Could not load ended links." />
+              ) : endedIdentities.length === 0 ? (
+                <TableStateRow colSpan={3} message="No ended links." />
+              ) : (
+                endedIdentities.map(identity => (
+                  <tr key={identity.id}>
+                    <td>{identity.medium}</td>
+                    <td>{END_REASON_LABELS[identity.reason]}</td>
+                    <td>{new Date(identity.endedAt).toLocaleString()}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </DataTable>
+        </TableViewport>
+      </div>
+
       {confirmDialog}
     </div>
   )

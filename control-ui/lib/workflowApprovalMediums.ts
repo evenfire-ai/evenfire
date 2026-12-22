@@ -7,10 +7,23 @@ export type WorkflowApprovalMediumAccount = {
   providerUserId: string
   providerWorkspaceId: string | null
   providerChannelId: string | null
+  /** The name stored with the account, when it has one. */
+  displayName: string | null
   isPreferred?: boolean
 }
 
-/** An active Slack or Teams identity of the user that has no active approval DM of its key. */
+/**
+ * The name shown for an account: its own, or the member's when it has none. A blank name counts as
+ * none, and so does an answer without the field.
+ */
+export function approvalMediumAccountName(
+  account: WorkflowApprovalMediumAccount,
+  memberName: string
+): string {
+  return account.displayName?.trim() || memberName
+}
+
+/** An active Slack or Teams identity of the user; its key has no active account with a conversation. */
 export type ExternalChannelIdentityWithoutConversation = {
   id: string
   medium: 'slack' | 'teams'
@@ -42,7 +55,7 @@ export type AdminUserWorkflowApprovalMediumList = {
 }
 
 /**
- * Reads the user's approval DMs, identities without a conversation and ended links. The list
+ * Reads the user's accounts with a conversation, identities without a conversation and ended links. The list
  * answer always carries the three arrays; an answer that lacks one of them is refused instead of
  * read as empty.
  */
@@ -57,7 +70,7 @@ export async function getAdminUserWorkflowApprovalMediums(
     !Array.isArray(response?.identities) ||
     !Array.isArray(response?.endedIdentities)
   ) {
-    throw new Error('Approval DM list answer is incomplete')
+    throw new Error('Linked accounts answer is incomplete')
   }
   return {
     items: response.items,
