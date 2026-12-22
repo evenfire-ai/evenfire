@@ -328,7 +328,7 @@ describeRealPostgres('Teams email link recheck (real PostgreSQL)', () => {
   async function endEvents(identityId: string) {
     const { rows } = await pool.query(
       `SELECT source_event_id, event_kind, action, outcome, operator_sub, target_type, target_ref,
-              payload_metadata
+              target_user_id, payload_metadata
          FROM administrative_events WHERE target_ref = $1`,
       [`external_channel_identity:${identityId}`]
     )
@@ -789,6 +789,7 @@ describeRealPostgres('Teams email link recheck (real PostgreSQL)', () => {
               operator_sub: null,
               target_type: 'external_channel_identity',
               target_ref: `external_channel_identity:${linked.identityId}`,
+              target_user_id: linked.userId,
               payload_metadata: { reason_code: reason, resource_class: 'teams' },
             },
           ]
