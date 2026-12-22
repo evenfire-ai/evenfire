@@ -998,8 +998,8 @@ export async function clearPreferredAccounts(db: DbClient, accountIds: string[])
 
 /**
  * After a CommunicationChannel is deleted, its active account rows are
- * disabled, preferences pointing at them cleared and its unmatched rows
- * deleted, in one transaction. Identities stay: this function neither reads
+ * disabled, preferences pointing at them cleared, and its unmatched rows and
+ * lookup pauses deleted, in one transaction. Identities stay: this function neither reads
  * nor locks one.
  */
 export async function disableCommunicationChannelAccounts(ref: string): Promise<number> {
@@ -1015,6 +1015,10 @@ export async function disableCommunicationChannelAccounts(ref: string): Promise<
     await clearPreferredAccounts(db, ids)
     await db.query(
       `DELETE FROM external_channel_unmatched_senders WHERE communication_channel_ref = $1`,
+      [ref]
+    )
+    await db.query(
+      `DELETE FROM external_channel_lookup_pauses WHERE communication_channel_ref = $1`,
       [ref]
     )
     return ids.length
