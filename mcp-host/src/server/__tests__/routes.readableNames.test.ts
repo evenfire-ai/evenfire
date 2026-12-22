@@ -1,6 +1,6 @@
 /**
- * `senderName`, `readableContent` and `channelContext.messages[].authorName` on
- * POST /v1/runtime/messages: accepted only from channel-reader on a Slack
+ * `senderName`, `readableContent`, `channelContext.messages[].authorName` and the
+ * two `mentions` lists on POST /v1/runtime/messages: accepted only from channel-reader on a Slack
  * message with `providerIdentity`, with the names channel-reader builds, and
  * absent from the body of a channel-reader that does not send them.
  */
@@ -13,7 +13,7 @@ import {
   renderChannelContextBlock,
 } from '../../agent/channelContext'
 import { handleMessageRoute } from '../routes'
-import type { IncomingMessage, MessageResponse, RuntimeCallerKind } from '../types'
+import type { ChannelMention, IncomingMessage, MessageResponse, RuntimeCallerKind } from '../types'
 import {
   SLACK_CONTEXT_HOST_REF,
   slackChannelContext,
@@ -72,6 +72,19 @@ function harness() {
   return { messageHandler, send }
 }
 
+const MENTION_KINDS = ['person', 'bot', 'self', 'channel', 'user_group', 'unknown'] as const
+
+function mentionsOf(count: number): ChannelMention[] {
+  return Array.from({ length: count }, (_unused, index) => {
+    const kind = MENTION_KINDS[index % MENTION_KINDS.length]
+    return { kind, text: `${kind === 'channel' ? '#' : '@'}name ${index}` }
+  })
+}
+
+function withContextMentions(mentions: unknown): Record<string, unknown> {
+  return namedSlackMessageBody({ channelContext: { ...slackChannelContext(), mentions } })
+}
+
 describe('POST /v1/runtime/messages: names built by channel-reader are accepted', () => {
   it('the named body reaches the task with every field unchanged', async () => {
     const { messageHandler, send } = harness()
@@ -82,7 +95,9 @@ describe('POST /v1/runtime/messages: names built by channel-reader are accepted'
     expect(received.senderName).toBe(RECORDED_NAMED_DELIVERY.senderName)
     expect(received.content).toBe(RECORDED_NAMED_DELIVERY.content)
     expect(received.readableContent).toBe(RECORDED_NAMED_DELIVERY.readableContent)
+    expect(received.mentions).toEqual(RECORDED_NAMED_DELIVERY.mentions)
     expect(received.channelContext).toEqual(namedSlackChannelContext())
+    expect(received.channelContext?.mentions).toHaveLength(4)
   })
 
   it('both bodies are the ones channel-reader records on the wire', async () => {
@@ -132,6 +147,21 @@ describe('POST /v1/runtime/messages: names built by channel-reader are accepted'
     expect((await send(namedSlackMessageBody({ senderName: '💻'.repeat(80) }))).status).toBe(200)
     expect(messageHandler).toHaveBeenCalledTimes(1)
   })
+
+  it('mentions of every kind, 50 in each list, and an empty list', async () => {
+    const { messageHandler, send } = harness()
+    const full = mentionsOf(50)
+    expect(new Set(full.map(entry => entry.kind)).size).toBe(6)
+    full[0].text = `@${'💻'.repeat(80)}`
+    for (const mentions of [full, []]) {
+      const body = withContextMentions(mentions)
+      expect((await send({ ...body, mentions })).status).toBe(200)
+      const received = messageHandler.mock.lastCall![0]
+      expect(received.mentions).toEqual(mentions)
+      expect(received.channelContext?.mentions).toEqual(mentions)
+    }
+    expect(messageHandler).toHaveBeenCalledTimes(2)
+  })
 })
 
 function withAuthorName(authorName: unknown): Record<string, unknown> {
@@ -151,6 +181,22 @@ const only =
 const senderNameShape = 'senderName must have 1 to 80 characters'
 const authorNameShape = 'channelContext message authorName must have 1 to 80 characters'
 const readableShape = 'readableContent must be a non-blank string beside a non-blank content'
+const onlyMentions =
+  'mentions is accepted only from channel-reader on a Slack message with providerIdentity'
+const mentionsShape = 'mentions must be at most 50 mentions of a known kind'
+
+const brokenMentions: Array<[string, unknown]> = [
+  ['that is null', null],
+  ['that is not an array', { kind: 'person', text: '@Ana' }],
+  ['of 51 entries', mentionsOf(51)],
+  ['with an entry that is not an object', ['@Ana']],
+  ['with a kind outside the set', [{ kind: 'evenfire_agent', text: '@Ana' }]],
+  ['with a text that is not a string', [{ kind: 'person', text: 7 }]],
+  ['with a text without a name', [{ kind: 'person', text: '@' }]],
+  ['with a name of 81 code points', [{ kind: 'person', text: `@${'💻'.repeat(81)}` }]],
+  // The entry before the broken one is good: every entry is checked.
+  ['whose last entry is broken', [...mentionsOf(2), { kind: 'person', text: '' }]],
+]
 
 function plainBody(overrides: Record<string, unknown>): Record<string, unknown> {
   return { ...slackMessageBody(), ...overrides }
@@ -244,6 +290,43 @@ const refusals: Array<[string, Record<string, unknown>, RuntimeCallerKind, strin
     'channel-reader',
     readableShape,
   ],
+  [
+    'mentions from rpc-proxy',
+    plainBody({ channelType: 'rpc', providerIdentity: undefined, mentions: mentionsOf(1) }),
+    'rpc-proxy',
+    'mentions is not allowed on rpc channel',
+  ],
+  [
+    'mentions from the approval reader',
+    plainBody({ mentions: mentionsOf(1) }),
+    'workflow-approval-request-reader',
+    onlyMentions,
+  ],
+  [
+    'mentions without providerIdentity',
+    plainBody({ mentions: mentionsOf(1), providerIdentity: undefined }),
+    'channel-reader',
+    onlyMentions,
+  ],
+  [
+    'mentions on a Teams message',
+    plainBody({
+      mentions: mentionsOf(1),
+      channelType: 'teams',
+      providerIdentity: { medium: 'teams', providerUserId: 'U0SENDER' },
+    }),
+    'channel-reader',
+    onlyMentions,
+  ],
+  ...brokenMentions.flatMap(([defect, mentions]): typeof refusals => [
+    [`a mentions list ${defect}`, plainBody({ mentions }), 'channel-reader', mentionsShape],
+    [
+      `a channelContext.mentions list ${defect}`,
+      withContextMentions(mentions),
+      'channel-reader',
+      `channelContext.${mentionsShape}`,
+    ],
+  ]),
 ]
 
 describe('POST /v1/runtime/messages: refusals', () => {
@@ -270,6 +353,7 @@ describe('POST /v1/runtime/messages: old producer body', () => {
       const received = messageHandler.mock.calls[0][0]
       expect(received).not.toHaveProperty('senderName')
       expect(received).not.toHaveProperty('readableContent')
+      expect(received).not.toHaveProperty('mentions')
     }
   )
 
@@ -279,7 +363,8 @@ describe('POST /v1/runtime/messages: old producer body', () => {
     expect((await send(body)).status).toBe(200)
     const block = renderChannelContextBlock(
       messageHandler.mock.calls[0][0].channelContext!,
-      1_000_000
+      1_000_000,
+      []
     )
     expect(block).toContain(CHANNEL_CONTEXT_FRAMING_SENTENCE)
     expect(block).toContain('[1765000010.000300] external_bot U0EXTBOT001: "Build 42 passed."')

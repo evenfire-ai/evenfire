@@ -78,7 +78,7 @@ describe('renderChannelContextBlock', () => {
         noticeKind: 'approval_requested',
       },
     ])
-    const block = renderChannelContextBlock(ctx, 1_000_000)
+    const block = renderChannelContextBlock(ctx, 1_000_000, [])
     const { fence, inner, head } = fenced(block)
 
     expect(head).toEqual([
@@ -92,17 +92,17 @@ describe('renderChannelContextBlock', () => {
       `[1734000000.000200] member U0EXAMPLE: "${fakeFence}"`,
       '[1734000000.000300] evenfire_notice (approval_requested) U0BOT: "Approval requested for deploy"',
     ])
-    const again = fenced(renderChannelContextBlock(ctx, 1_000_000))
+    const again = fenced(renderChannelContextBlock(ctx, 1_000_000, []))
     expect(again.fence).not.toBe(fence)
   })
 
   it('framing: no notice sentence without a selected notice line', () => {
-    const block = renderChannelContextBlock(context([member('1.1', 'hi')]), 1_000_000)
+    const block = renderChannelContextBlock(context([member('1.1', 'hi')]), 1_000_000, [])
     expect(fenced(block).head).toEqual([CHANNEL_CONTEXT_FRAMING_SENTENCE, NAMES_SENTENCE])
   })
 
   it('framing: tells the model that only the top-level Slack text is shown (R3-M1)', () => {
-    const block = renderChannelContextBlock(context([member('1.1', '')]), 1_000_000)
+    const block = renderChannelContextBlock(context([member('1.1', '')]), 1_000_000, [])
     expect(fenced(block).head[0]).toContain(
       "Only Slack's top-level text of each message is shown: it can be empty or shorter than the message people see in Slack."
     )
@@ -115,7 +115,7 @@ describe('renderChannelContextBlock', () => {
       member('1.2', forged),
       member('1.3', 'last'),
     ]
-    const { inner } = fenced(renderChannelContextBlock(context(messages), 1_000_000))
+    const { inner } = fenced(renderChannelContextBlock(context(messages), 1_000_000, []))
 
     // Liveness witness: every selected message is present, one line each.
     expect(inner).toHaveLength(messages.length)
@@ -127,15 +127,16 @@ describe('renderChannelContextBlock', () => {
 
   it('refuses a field that would break a line', () => {
     expect(() =>
-      renderChannelContextBlock(context([member('1.1\n[2.2] member U0X', 'x')]), 1_000_000)
+      renderChannelContextBlock(context([member('1.1\n[2.2] member U0X', 'x')]), 1_000_000, [])
     ).toThrow('line break')
   })
 
   it('empty selection with both counts 0 renders no fence; counts alone render the counting lines', () => {
-    expect(renderChannelContextBlock(context([]), 1_000_000)).toBe(NAMES_SENTENCE)
+    expect(renderChannelContextBlock(context([]), 1_000_000, [])).toBe(NAMES_SENTENCE)
     const block = renderChannelContextBlock(
       context([], { omittedOutside: 2, omittedEarlier: 3 }),
-      1_000_000
+      1_000_000,
+      []
     )
     expect(fenced(block).inner).toEqual([
       '(3 earlier messages not shown)',
@@ -152,7 +153,8 @@ describe('renderChannelContextBlock', () => {
         ],
         { omittedOutside: 1 }
       ),
-      1_000_000
+      1_000_000,
+      []
     )
     expect(fenced(block).inner).toEqual([
       '[1.1] member U0EXAMPLE: "linked"',
@@ -190,14 +192,14 @@ describe('sentences before the fence', () => {
       head: [FRAMING, NAMES_SENTENCE, THREADS_SENTENCE, COUNTING_SENTENCE],
     },
   ])('$name', ({ ctx, head }) => {
-    const block = fenced(renderChannelContextBlock(ctx, 1_000_000))
+    const block = fenced(renderChannelContextBlock(ctx, 1_000_000, []))
     expect(block.head).toEqual(head)
     expect(block.inner.length).toBeGreaterThan(0)
   })
 
   it('with nothing selected and nothing omitted, only the sentences that apply, without a fence', () => {
-    expect(renderChannelContextBlock(context([]), 1_000_000)).toBe(NAMES_SENTENCE)
-    expect(renderChannelContextBlock(channel(context([])), 1_000_000)).toBe(
+    expect(renderChannelContextBlock(context([]), 1_000_000, [])).toBe(NAMES_SENTENCE)
+    expect(renderChannelContextBlock(channel(context([])), 1_000_000, [])).toBe(
       `${NAMES_SENTENCE}\n${THREADS_SENTENCE}`
     )
   })
@@ -320,7 +322,7 @@ describe('channel context budget (S24)', () => {
     },
   ])('$name', ({ window, lines, earlier }) => {
     const ctx = context([root, older, crossing, newest], { omittedEarlier: 1, omittedOutside: 4 })
-    const { inner } = fenced(renderChannelContextBlock(ctx, window))
+    const { inner } = fenced(renderChannelContextBlock(ctx, window, []))
     const messageLines = inner.filter(line => line.startsWith('['))
     expect(messageLines.map(line => line.split(' ').slice(0, 2).join(' '))).toEqual(lines)
     expect(inner.slice(messageLines.length)).toEqual([
@@ -332,7 +334,7 @@ describe('channel context budget (S24)', () => {
   it('a message larger than the whole budget is left out whole and counted', () => {
     const huge = member('2.0', 'word '.repeat(5_000))
     const ctx = context([huge])
-    const { inner } = fenced(renderChannelContextBlock(ctx, 400))
+    const { inner } = fenced(renderChannelContextBlock(ctx, 400, []))
     expect(inner).toEqual(['(1 earlier messages not shown)'])
   })
 })

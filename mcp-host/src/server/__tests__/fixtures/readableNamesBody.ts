@@ -1,6 +1,7 @@
 /**
  * The body channel-reader sends for a Slack mention in a thread, with the names
- * of the sender, the authors and the people and channels the texts mention.
+ * of the sender, the authors and the people and channels the texts mention, and
+ * what each mention is.
  */
 import type { ChannelContext } from '../../types'
 import { slackMessageBody } from './channelContextBody'
@@ -16,6 +17,11 @@ export const RECORDED_NAMED_DELIVERY = {
   senderName: 'Ana',
   content: '<@U0THISBOT01> ask <@U0OUTSIDE01> about <#C0CONTEXT>',
   readableContent: '@Evenfire ask @Gus about #deploys',
+  mentions: [
+    { kind: 'self', text: '@Evenfire' },
+    { kind: 'person', text: '@Gus' },
+    { kind: 'channel', text: '#deploys' },
+  ],
   channelContext: {
     kind: 'slack.context.v1',
     scope: 'thread',
@@ -52,6 +58,12 @@ export const RECORDED_NAMED_DELIVERY = {
     ],
     omittedOutside: 1,
     omittedEarlier: 0,
+    mentions: [
+      { kind: 'person', text: '@Bo' },
+      { kind: 'channel', text: '#general' },
+      { kind: 'user_group', text: '@ops' },
+      { kind: 'unknown', text: '@unnamed account' },
+    ],
   },
 } as const
 
@@ -62,7 +74,7 @@ export function namedSlackChannelContext(): ChannelContext {
 export function namedSlackMessageBody(
   overrides: Record<string, unknown> = {}
 ): Record<string, unknown> {
-  const { sender, senderName, content, readableContent } = RECORDED_NAMED_DELIVERY
+  const { sender, senderName, content, readableContent, mentions } = RECORDED_NAMED_DELIVERY
   const body = slackMessageBody({ channelContext: namedSlackChannelContext() })
   return {
     ...body,
@@ -71,6 +83,7 @@ export function namedSlackMessageBody(
     senderName,
     content,
     readableContent,
+    mentions: structuredClone(mentions),
     ...overrides,
   }
 }

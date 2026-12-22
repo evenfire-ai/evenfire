@@ -130,6 +130,21 @@ export interface ChannelContextMessage {
 }
 
 /**
+ * What a mention in a channel message is, as the provider reports it. `self` is
+ * the account this Host answers as.
+ */
+export type ChannelMentionKind = 'person' | 'bot' | 'self' | 'channel' | 'user_group' | 'unknown'
+
+/**
+ * One mention channel-reader replaced: `text` is what the model reads in its
+ * place, such as `@Ana` or `#general`. Other people choose it: quote it.
+ */
+export interface ChannelMention {
+  kind: ChannelMentionKind
+  text: string
+}
+
+/**
  * The Slack conversation a mention was sent in, read by channel-reader before
  * the hand-off. Only included senders' text is present; excluded senders are
  * counted in `omittedOutside`. The Host renders it as model-only input.
@@ -142,6 +157,8 @@ export interface ChannelContext {
   omittedOutside: number
   /** Included messages left out at the character stop or the read bound. */
   omittedEarlier: number
+  /** What the mentions in the texts of `messages` are. */
+  mentions?: ChannelMention[]
 }
 
 export interface IncomingMessage {
@@ -152,6 +169,11 @@ export interface IncomingMessage {
    * under the same condition as `channelContext`.
    */
   readableContent?: string
+  /**
+   * What the mentions in `readableContent` are, for the model only: no check
+   * reads it. Accepted under the same condition as `channelContext`.
+   */
+  mentions?: ChannelMention[]
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
   channelId: string
   sender: string

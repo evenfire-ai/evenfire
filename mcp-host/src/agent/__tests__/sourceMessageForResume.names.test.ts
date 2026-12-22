@@ -4,17 +4,19 @@ import { sourceMessageForResume } from '../sourceMessageForResume'
 import { slackMessage } from './channelTurnHarness'
 
 describe('sourceMessageForResume names', () => {
-  it('keeps the sender name and the readable text beside the originals', () => {
+  it('keeps the sender name, the readable text and its mentions beside the originals', () => {
     const message = slackMessage({
       content: 'tell <@U0MEMBER002>',
       readableContent: 'tell @Bruno Díaz',
       senderName: 'Ana López',
+      mentions: [{ kind: 'person', text: '@Bruno Díaz' }],
     })
     expect(sourceMessageForResume(message)).toMatchObject({
       content: 'tell <@U0MEMBER002>',
       readableContent: 'tell @Bruno Díaz',
       sender: message.sender,
       senderName: 'Ana López',
+      mentions: [{ kind: 'person', text: '@Bruno Díaz' }],
     })
   })
 
@@ -23,5 +25,6 @@ describe('sourceMessageForResume names', () => {
     expect(kept).toMatchObject({ content: 'list the files' })
     expect(kept).not.toHaveProperty('senderName')
     expect(kept).not.toHaveProperty('readableContent')
+    expect(kept).not.toHaveProperty('mentions')
   })
 })

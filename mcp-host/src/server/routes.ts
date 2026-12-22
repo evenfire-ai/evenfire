@@ -26,7 +26,9 @@ import {
 import { serializeSessionKey } from '../session/types'
 import { parseChannelAttachmentMetaHeader } from './channelAttachmentIngest'
 import {
+  CHANNEL_MENTIONS_MAX,
   CHANNEL_NAME_MAX_CODE_POINTS,
+  isChannelMentions,
   isChannelName,
   validateChannelContext,
 } from './channelContextValidation'
@@ -555,6 +557,10 @@ export async function handleMessageRoute(
         badRequest(res, 'senderName and readableContent are not allowed on rpc channel')
         return
       }
+      if (message.mentions !== undefined) {
+        badRequest(res, 'mentions is not allowed on rpc channel')
+        return
+      }
       const caller = getRuntimeCallerContext(req)
       if (caller?.caller === 'rpc-proxy' && caller.userId) {
         const metadata =
@@ -727,6 +733,22 @@ export async function handleMessageRoute(
             !message.content.trim())
         ) {
           badRequest(res, 'readableContent must be a non-blank string beside a non-blank content')
+          return
+        }
+      }
+      if (message.mentions !== undefined) {
+        if (!fromSlackReader) {
+          badRequest(
+            res,
+            'mentions is accepted only from channel-reader on a Slack message with providerIdentity'
+          )
+          return
+        }
+        if (!isChannelMentions(message.mentions)) {
+          badRequest(
+            res,
+            `mentions must be at most ${CHANNEL_MENTIONS_MAX} mentions of a known kind`
+          )
           return
         }
       }

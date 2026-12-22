@@ -110,7 +110,7 @@ describe('validateChannelContext: notice kinds', () => {
     )
     expect(validation.ok).toBe(true)
     if (!validation.ok) return
-    const block = renderChannelContextBlock(validation.value, 1_000_000)
+    const block = renderChannelContextBlock(validation.value, 1_000_000, [])
     expect(block).toContain(`evenfire_notice (${kind}) `)
   })
 

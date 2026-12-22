@@ -212,6 +212,7 @@ export type ResumeSourceMessage = Pick<
   HostIncomingMessage,
   | 'content'
   | 'readableContent'
+  | 'mentions'
   | 'channelType'
   | 'channelId'
   | 'sender'

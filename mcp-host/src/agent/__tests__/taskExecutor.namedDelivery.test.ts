@@ -1,7 +1,8 @@
 /**
  * The whole path of one Slack mention with names: the body channel-reader
  * records on the wire goes through the real message route and a real turn, and
- * the request the model receives holds names, not Slack codes.
+ * the request the model receives holds names, not Slack codes, and says what
+ * each mention is.
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
@@ -16,6 +17,7 @@ import {
 import { makeHandlers } from '../../server/__tests__/testHelpers'
 import { handleMessageRoute } from '../../server/routes'
 import type { IncomingMessage, MessageResponse } from '../../server/types'
+import { MENTIONED_SENTENCE, MENTION_KINDS_SENTENCE } from '../channelContext'
 import { channelTask, requestText, runTurn } from './channelTurnHarness'
 
 const { channelContext, sender, senderName, content, readableContent } = RECORDED_NAMED_DELIVERY
@@ -62,6 +64,19 @@ describe('a named Slack delivery, from the wire to the model', () => {
     for (const message of channelContext.messages) {
       expect(text).toContain(`[${message.ts}] ${message.author} "${message.authorName}": `)
     }
+
+    const lines = text.split('\n')
+    const list = lines.indexOf(MENTION_KINDS_SENTENCE)
+    expect(lines[list - 1]).toBe(MENTIONED_SENTENCE)
+    expect(lines.slice(list + 1, list + 8)).toEqual([
+      '"@Evenfire": you',
+      '"@Gus": person',
+      '"#deploys": channel',
+      '"@Bo": person',
+      '"#general": channel',
+      '"@ops": user group',
+      '"@unnamed account": unknown',
+    ])
 
     // The permalink a person pasted keeps its channel id: it shows that the
     // searches below read the text the model gets.

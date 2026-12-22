@@ -116,7 +116,7 @@ async function checkedTexts(
 }
 
 function withoutNames(message: IncomingMessage): IncomingMessage {
-  const { senderName: _name, readableContent: _readable, ...rest } = message
+  const { senderName: _name, readableContent: _readable, mentions: _mentions, ...rest } = message
   return rest
 }
 
@@ -134,7 +134,10 @@ function image(filename: string): Attachment {
 }
 
 const cases: Array<{ name: string; message: IncomingMessage }> = [
-  { name: 'a mention and a sender', message: slackMessage(NAMES) },
+  {
+    name: 'a mention and a sender',
+    message: slackMessage({ ...NAMES, mentions: [{ kind: 'person', text: `@${HOSTILE}` }] }),
+  },
   { name: 'only a sender name', message: slackMessage({ senderName: HOSTILE }) },
   {
     name: 'only a readable text',
@@ -182,6 +185,11 @@ describe.each([true, false])('checked texts with prompt cache %s', promptCache =
       expect(named.first[0].startsWith('<turn-context>\ndate: ')).toBe(promptCache)
       // The model, unlike the checks, read the names.
       expect(requestText(named.run.requests[0])).not.toBe(requestText(base.run.requests[0]))
+      // A list of mentions reaches the model and none of the checked texts.
+      const read = requestText(named.run.requests[0]).split('\n')
+      for (const { text } of message.mentions ?? []) {
+        expect(read).toContain(`${quotePromptValue(text)}: person`)
+      }
     })
 
     it('a prompt the loop injected is read as it is', async () => {

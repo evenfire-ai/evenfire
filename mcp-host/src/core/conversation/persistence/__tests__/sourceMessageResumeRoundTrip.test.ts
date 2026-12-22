@@ -175,7 +175,7 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
     expect(file).not.toHaveProperty('dataBase64')
   })
 
-  it('names: keeps senderName and readableContent, and a row without them gives none', async () => {
+  it('names: keeps senderName, readableContent and mentions, and a row without them gives none', async () => {
     handle = makeSqliteStore()
     const manager = new ConversationManager(handle.store)
     const statements = prepareStatements(handle.worker.db)
@@ -188,7 +188,11 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
       messageId: '1765000015.000400',
       hostRef: 'ns/host-a',
     } as const
-    const names = { senderName: 'Ana "A." López', readableContent: 'tell @Bruno Díaz' }
+    const names: Partial<IncomingMessage> = {
+      senderName: 'Ana "A." López',
+      readableContent: 'tell @Bruno Díaz',
+      mentions: [{ kind: 'person', text: '@Bruno Díaz' }],
+    }
 
     async function resumed(sessionKey: string, incoming: IncomingMessage) {
       const conv = await manager.getOrCreate(sessionKey, { channelType: 'slack' })
@@ -216,7 +220,7 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
       ...base,
       ...names,
     })
-    // The row an older Host wrote has neither key.
+    // The row an older Host wrote has none of the keys.
     expect(await resumed('user-b:slack:C0CONTEXT:default', { ...base })).toEqual(base)
   })
 

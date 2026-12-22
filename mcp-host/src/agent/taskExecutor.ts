@@ -219,7 +219,7 @@ import {
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
-import { NAMES_SENTENCE, renderChannelContextBlock } from './channelContext'
+import { namesText, renderChannelContextBlock } from './channelContext'
 import type { CronScheduler } from './cronScheduler'
 import {
   referencedFilesForTurnContext,
@@ -1166,7 +1166,7 @@ export class TaskExecutor {
       // Warm resume: the task still holds the message it received, so the
       // resumed loop projects a freshly rendered block. A cold resume (task
       // rebuilt from the durable row) has no channelContext and gets only the
-      // sentence about names.
+      // text about names and the mentions of the member's own message.
       this.assignModelOnlyChannelContext(loopConfig)
       const suspendedCall = {
         id: approval.tool_call_id,
@@ -1735,15 +1735,16 @@ export class TaskExecutor {
   /**
    * Sets `loopConfig.modelOnlyContext` on a Slack turn: the channel context the
    * task holds in memory, budgeted against the smallest window the task can be
-   * served with, or only the sentence about names when the message carries no
-   * channel context (a direct message, a scheduled turn, a cold resume). Other
-   * channels get nothing.
+   * served with, or only the text about names and the mentions of the member's
+   * own message when it carries no channel context (a direct message, a
+   * scheduled turn, a cold resume). Other channels get nothing.
    */
   private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
     const source = this.task.sourceMessage
     if (source?.channelType !== 'slack') return
+    const ownMentions = source.mentions ?? []
     if (!source.channelContext) {
-      loopConfig.modelOnlyContext = NAMES_SENTENCE
+      loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
       return
     }
     loopConfig.modelOnlyContext = renderChannelContextBlock(
@@ -1754,7 +1755,8 @@ export class TaskExecutor {
         this.deps.failover?.policy.fallbacks ?? [],
         this.deps.failover?.contextWindowForPair,
         appConfig.contextMaxTokens
-      )
+      ),
+      ownMentions
     )
   }
 
