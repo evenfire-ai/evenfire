@@ -1,5 +1,5 @@
-import type { AgentLifecycleType } from '@lib/agentLifecycle'
 import type { ReactNode } from 'react'
+import type { AgentLifecycleType } from '@lib/agentLifecycle'
 import type { HostGuardrailsSectionProps } from '../HostGuardrailsSection/types'
 
 export type AdvancedSubTab = 'hooks' | 'env' | 'lifecycle'

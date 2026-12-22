@@ -690,16 +690,18 @@ export function HostWizard({
     [step, validationState, selectedMembershipIncomplete]
   )
 
+  const directoryFetchRequest = useRef(0)
   const directoryRequest = useRef(0)
   const loadDirectory = useCallback(async () => {
-    const request = ++directoryRequest.current
+    const fetchRequest = ++directoryFetchRequest.current
     setDirectoryLoading(true)
     setDirectoryLoadError('')
     setError('')
     try {
       const [usersData, teamsData] = await Promise.all([getAdminUsers(''), getAdminTeams()])
       const directoryTeams = Array.isArray(teamsData.items) ? teamsData.items : []
-      if (!mountedRef.current || request !== directoryRequest.current) return
+      if (!mountedRef.current || fetchRequest !== directoryFetchRequest.current) return
+      const request = ++directoryRequest.current
       setUsers(Array.isArray(usersData.items) ? usersData.items : [])
       setTeams(directoryTeams)
       const ids = new Set(directoryTeams.map(team => team.id))
@@ -722,7 +724,7 @@ export function HostWizard({
         })
       )
     } catch (e) {
-      if (!mountedRef.current || request !== directoryRequest.current) return
+      if (!mountedRef.current || fetchRequest !== directoryFetchRequest.current) return
       const message =
         e instanceof Error
           ? `Failed to load users/teams: ${e.message}. You may not be able to grant access from this wizard — retry or check your session.`
@@ -730,7 +732,8 @@ export function HostWizard({
       setDirectoryLoadError(message)
       setError(message)
     } finally {
-      if (mountedRef.current && request === directoryRequest.current) setDirectoryLoading(false)
+      if (mountedRef.current && fetchRequest === directoryFetchRequest.current)
+        setDirectoryLoading(false)
     }
   }, [])
 

@@ -629,7 +629,8 @@ export default function HostDetailsPage() {
         const ref = overview.contextRef
         const matched = ref
           ? ((contextsList || []).find(item => item.metadata?.name === ref) as
-              ContextResource | undefined)
+              | ContextResource
+              | undefined)
           : undefined
         setAgentContext(matched ?? null)
         const servers = normalizeConnectorNames(matched?.spec?.mcpServers)

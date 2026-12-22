@@ -7601,11 +7601,16 @@ td.cu-registry-description {
   cursor: default;
 }
 
-.cu-selection-dropdown__option:not([aria-disabled='true']):hover,
+.cu-selection-dropdown__option:hover,
 .cu-selection-dropdown__option:focus-visible {
   color: var(--cu-text);
   background: rgba(var(--cu-accent-rgb), 0.16);
   outline: none;
+}
+
+.cu-selection-dropdown__option[aria-disabled='true']:hover {
+  color: inherit;
+  background: transparent;
 }
 
 .cu-selection-dropdown__option[data-selected='true'] {
@@ -7692,7 +7697,7 @@ td.cu-registry-description {
 /* Keep inherited team labels together in the trailing column of each row. */
 .cu-selection-dropdown__option-row--badges {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  grid-template-columns: minmax(0, 1fr) fit-content(22rem);
   align-items: center;
   gap: var(--cu-space-2);
   padding-right: var(--cu-space-2);
