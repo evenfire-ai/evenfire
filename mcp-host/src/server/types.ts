@@ -117,6 +117,8 @@ export interface ChannelContextMessage {
   ts: string
   author: ChannelContextAuthor
   authorId: string
+  /** The name channel-reader shows for `authorId`. Other people choose it: quote it. */
+  authorName?: string
   text: string
   /**
    * The notice kind channel-reader read from an Evenfire notice marker; it
@@ -144,9 +146,21 @@ export interface ChannelContext {
 
 export interface IncomingMessage {
   content: string
+  /**
+   * `content` with Slack mentions replaced by names, for people and the model to
+   * read. Commands, access checks and workflow targets read `content`. Accepted
+   * under the same condition as `channelContext`.
+   */
+  readableContent?: string
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
   channelId: string
   sender: string
+  /**
+   * The name channel-reader shows for `sender`, which stays the identity. The
+   * person chooses it: quote it. Accepted under the same condition as
+   * `channelContext`.
+   */
+  senderName?: string
   timestamp: string
   messageId: string
   hostRef: string

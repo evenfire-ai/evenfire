@@ -30,6 +30,9 @@ const NOTICE_KINDS: ReadonlySet<ChannelContextNoticeKind> = new Set<ChannelConte
   'plugin_notification',
 ])
 
+/** Code points of a name channel-reader sends (`senderName`, `authorName`). */
+export const CHANNEL_NAME_MAX_CODE_POINTS = 80
+
 /** Characters that end a line of the rendered block (X8 renders one line per message). */
 export const CHANNEL_CONTEXT_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
 
@@ -55,10 +58,24 @@ function isCount(value: unknown): value is number {
 }
 
 /**
+ * A name of 1 to {@link CHANNEL_NAME_MAX_CODE_POINTS} code points. Its characters
+ * are not checked: every place that shows a name quotes it.
+ */
+export function isChannelName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    // A code point has at most two units, so a longer string needs no count.
+    value.length <= 2 * CHANNEL_NAME_MAX_CODE_POINTS &&
+    [...value].length <= CHANNEL_NAME_MAX_CODE_POINTS
+  )
+}
+
+/**
  * Checks the shape of `IncomingMessage.channelContext` (the `slack.context.v1`
  * body channel-reader builds): kind, scope, author enum, field types, each
  * `ts` and `authorId` in Slack's id form (so neither can forge a line of the
- * rendered block), at most one `root` and only on thread scope (the renderer
+ * rendered block), the length of each `authorName`, at most one `root` and only on thread scope (the renderer
  * shows one root), at most {@link CHANNEL_CONTEXT_MAX_MESSAGES} messages and
  * {@link CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes of text. Pure: it imports
  * no configuration and no logger, so it can run on any built body.
@@ -113,6 +130,12 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
     }
     if (!SLACK_MESSAGE_TS.test(entry.ts) || !SLACK_USER_ID.test(entry.authorId)) {
       return { ok: false, reason: 'channelContext message ts and authorId must be Slack ids' }
+    }
+    if (entry.authorName !== undefined && !isChannelName(entry.authorName)) {
+      return {
+        ok: false,
+        reason: `channelContext message authorName must have 1 to ${CHANNEL_NAME_MAX_CODE_POINTS} characters`,
+      }
     }
     if (!AUTHORS.has(entry.author as ChannelContextAuthor)) {
       return { ok: false, reason: 'channelContext message author is not a known author' }
