@@ -478,8 +478,10 @@ TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
     latest 20 completions. A change in file mix can move it in either direction.
 
   Wait for `T1_STATUS=PASS` after cleanup and a zero process exit, even at
-  100%. `T1_DURATION_SECONDS` includes GFS restoration. The T2 evidence also
-  records `orchestratorDuration` through the child process exit.
+  100%. `make minikube-t2` prints separate durations for `pre-gate-sync`
+  and T1. The T1 `duration` matches `T1_DURATION_SECONDS` and includes GFS
+  restoration. `orchestratorDuration` also includes the child process exit
+  and result validation. The T2 evidence records the same values.
 * **T2** — the final exact-head preflight inside `make minikube-t2` (or
   `make minikube-t2-runtime`): the marker matches this worktree/`HEAD`, the
   image manifest is current, PostgreSQL and required namespaces/Services are

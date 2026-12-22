@@ -587,8 +587,9 @@ if ! grep -Fxq 'result printed before exit 0' "$tmp/t1-evidence-stub-invoked" ||
   echo 'FAIL: the stubbed T1 child did not run or did not print T1_EVIDENCE=' >&2
   exit 1
 fi
-python3 - "$(cat "$tmp/t1-evidence-record-path")" "$ops6_child_evidence" <<'PY'
+python3 - "$(cat "$tmp/t1-evidence-record-path")" "$ops6_child_evidence" "$tmp/t1-evidence-run.out" <<'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -598,6 +599,12 @@ last = record["phases"][-1]
 assert last["name"] == "T1" and last["status"] == "PASS", last
 assert last["detail"].endswith(expected_suffix), last["detail"]
 assert record["phase"] == "T1" and record["detail"] == last["detail"], record
+timing = re.search(r"duration=1s; orchestratorDuration=\d+s", last["detail"])
+assert timing, last["detail"]
+lines = Path(sys.argv[3]).read_text().splitlines()
+summary = [line for line in lines if line.startswith("[minikube-t2] T1 PASS ")]
+assert summary == ["[minikube-t2] T1 PASS " + timing[0].replace(";", "")], summary
+assert lines.index(summary[0]) > lines.index("T1 progress before exit 0")
 PY
 
 T2_LOCK_ROOT="$tmp/locks" MINIKUBE_PROFILE=clerum-test-contract T2_CONTEXT=clerum-test-contract \

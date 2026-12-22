@@ -15,6 +15,7 @@ fail() {
 EVIDENCE_LOG=''
 t2_evidence_write() {
   EVIDENCE_LOG+="$1=$2;"
+  EVIDENCE_DETAIL="$3"
 }
 
 WORK="$(mktemp -d)"
@@ -88,7 +89,11 @@ for plan_state in targeted-sync full-reconcile full-bootstrap; do
   # full-bootstrap starts with bootstrap pending; pre-gate-sync clears it.
   [[ "$plan_state" != full-bootstrap ]] || T2_BOOTSTRAP_REQUIRED=true
   FAKE_MARKER="$(marker_json "$SOURCE_FP" "$T2_WORKTREE_ID")"
-  run_pre_gate >/dev/null
+  run_pre_gate >"$WORK/sync.log"
+  [[ "$EVIDENCE_DETAIL" =~ ^duration=[0-9]+s[[:space:]] ]] ||
+    fail "a $plan_state plan did not record its sync duration"
+  grep -Fxq "[minikube-t2] pre-gate-sync PASS ${EVIDENCE_DETAIL%% *}" "$WORK/sync.log" ||
+    fail "a $plan_state plan did not print the recorded sync duration"
   [[ "$T2_PRE_GATE_SYNC_RAN" == true && "$(cat "$CALLS")" == "$SYNC_CALL" ]] ||
     fail "a ${plan_state} plan did not record its sync: flag=${T2_PRE_GATE_SYNC_RAN} calls=$(cat "$CALLS")"
   [[ "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
@@ -103,8 +108,11 @@ done
 reset_pre_gate_case
 T2_PLAN_STATE=targeted-sync
 FAKE_MARKER="$(marker_json 0000000000000000000000000000000000000000 "$T2_WORKTREE_ID")"
-if run_pre_gate >/dev/null 2>&1; then
+if run_pre_gate >"$WORK/mismatch.log" 2>&1; then
   fail 'a sync whose marker carries a foreign fingerprint was accepted'
+fi
+if grep -Fq 'pre-gate-sync PASS' "$WORK/mismatch.log"; then
+  fail 'a sync announced success before verifying the marker'
 fi
 [[ "$(cat "$CALLS")" == "$SYNC_CALL" && "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
   fail "the foreign-fingerprint case did not sync and re-read: calls=$(cat "$CALLS") kc=$(cat "$KC_CALLS")"

@@ -264,9 +264,9 @@ run_targeted_sync() {
 }
 
 run_pre_gate() {
-  local phase_started_seconds="$SECONDS"
+  local phase_started_seconds="$SECONDS" duration
   if [ "$T2_PLAN_STATE" = already-synced ]; then
-    printf '[minikube-t2] skipping pre-gate-sync; marker already matches HEAD\n'
+    printf '[minikube-t2] skipping pre-gate-sync; marker already matches HEAD duration=0s\n'
     t2_evidence_write pre-gate-sync SKIPPED 'marker already matches HEAD; duration=0s'
     return 0
   fi
@@ -296,8 +296,10 @@ run_pre_gate() {
   # describe the current source fails here instead of at NP-08.
   T2_BOOTSTRAP_REQUIRED=false
   t2_marker_check || return 1
+  duration=$((SECONDS - phase_started_seconds))
   t2_evidence_write pre-gate-sync PASS \
-    "duration=$((SECONDS - phase_started_seconds))s setupHandoffExpected=$setup_handoff_expected"
+    "duration=${duration}s setupHandoffExpected=$setup_handoff_expected" || return 1
+  printf '[minikube-t2] pre-gate-sync PASS duration=%ss\n' "$duration"
 }
 
 run_t1() {
@@ -308,7 +310,7 @@ run_t1() {
     return 0
   fi
   printf '[minikube-t2] T1: Real PostgreSQL suites\n'
-  # Only file progress goes directly to the caller. Keep the verdict and
+  # Only phase and file progress go directly to the caller. Keep the verdict and
   # cleanup diagnostics on a regular file so an interrupt cannot kill a
   # downstream reader and leave the restoring child writing to a closed pipe.
   if T2_SKIP_LOCK=true T2_LOCK_TOKEN="$T2_LOCK_TOKEN" CONTROL_API_REAL_PG_CONTEXT="$T2_CONTEXT" MINIKUBE_PROFILE="$T2_PROFILE" \
@@ -337,7 +339,9 @@ run_t1() {
     fi
     T2_T1_STATUS=PASS
     T2_T1_COUNTS="$(awk -F= '/^T1_TESTS=|^T1_PASSED_TESTS=|^T1_PENDING_TESTS=|^T1_EXPECTED_FILES=|^T1_REPORTED_FILES=/{printf "%s%s", (n++ ? "," : ""), $0}' "$T2_T1_OUTPUT")"
-    t2_evidence_write T1 PASS "Real PostgreSQL suites executed with exact file identity and no skips; $T2_T1_COUNTS; duration=${t1_duration}s; orchestratorDuration=$((SECONDS - phase_started_seconds))s; t1Evidence=${t1_evidence}"
+    local orchestrator_duration=$((SECONDS - phase_started_seconds))
+    t2_evidence_write T1 PASS "Real PostgreSQL suites executed with exact file identity and no skips; $T2_T1_COUNTS; duration=${t1_duration}s; orchestratorDuration=${orchestrator_duration}s; t1Evidence=${t1_evidence}" || return 1
+    printf '[minikube-t2] T1 PASS duration=%ss orchestratorDuration=%ss\n' "$t1_duration" "$orchestrator_duration"
   else
     cat "$T2_T1_OUTPUT" >&2 || true
     T2_T1_STATUS=FAIL
