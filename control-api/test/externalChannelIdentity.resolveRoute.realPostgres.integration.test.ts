@@ -989,7 +989,7 @@ describeRealPostgres(
         { user_id: MEMBER_U, origin: 'email', disabled_reason: 'retire', active: false },
         { user_id: MEMBER_V, origin: 'code', disabled_reason: null, active: true },
       ])
-      record('new user created with the address of a deleted user', answer)
+      record('new user with the address of a deleted user who links with a code', answer)
     })
 
     it('answers 404 without a lookup for a key its owner unlinked after the user who linked it next is deleted', async () => {
