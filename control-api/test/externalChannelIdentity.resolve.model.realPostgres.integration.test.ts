@@ -1575,7 +1575,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       fc.asyncProperty(scenarioArb, fc.scheduler(), async (scenario, scheduler) => {
         await runScenario(scenario, () => schedulerReleaser(scheduler))
       }),
-      { numRuns: SCENARIO_RUNS, seed, endOnFailure: true }
+      { numRuns: SCENARIO_RUNS, seed }
     )
     console.log(`[model coverage] ${JSON.stringify(Object.fromEntries([...coverage].sort()))}`)
     const exercised = [
