@@ -462,19 +462,26 @@ and deactivated accounts are never linked by email. In a workspace that another
 company administers, its Owners and Admins can do so without being
 administrators of your Evenfire.
 
-A link persists until it is removed. Evenfire does not check the email again,
-so a link stays when the Slack email changes later. The person removes their
+Evenfire checks a link made by email again, at most once a day, when the person
+sends a message or decides an approval. The link ends when Slack reports another
+email than the person's Evenfire email, or reports the account as a guest, a bot
+or deactivated. It stays when Slack does not give a clear answer, for example
+while a request to Slack fails or the scope is missing. A link confirmed with a
+code is not checked.
+
+A link also ends when someone removes it. The person removes their
 own Slack link in the Profile UI, page **Social channels**, with **Delete
 connection**. An administrator removes it in the Control UI, under **Users &
 Teams**, on the user's page, tab **Approval DMs**, with **Revoke**. Either removal ends
 the link for every conversation of that Slack workspace. Retiring the user
-ends their links as well. Email linking does not link a removed Slack account
-again; the person can link it again with a code.
+ends their links as well. Email linking does not link a Slack account again
+after its link ended in any of these ways; the person can link it again with a
+code.
 
 Deleting a communication channel does not end a link. The link's conversations
 on that channel are removed, and the person's next message through another
 communication channel of the same Slack workspace that they can access resolves
-to the same Evenfire user without a new email lookup. A link with no
+to the same Evenfire user. A link with no
 conversation is listed apart. The person sees it in the Profile UI, page
 **Social channels**, tab **Slack**, under **Linked identities without a
 conversation**, and removes it with **Remove**. An administrator sees it in the
