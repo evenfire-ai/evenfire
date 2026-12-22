@@ -22,9 +22,10 @@ const gatewayMock = {
   listResource: vi.fn(),
 }
 
-// A create that carries slack-bot-token runs the one-app-per-channel check,
-// which asks Slack's auth.test for that token: answer it locally. A spec PUT
-// that keeps the stored credentials ref runs no such check.
+// A create that carries slack-bot-token for a spec that uses Slack, and a spec
+// PUT that turns Slack on, run the one-app-per-channel check, which asks
+// Slack's auth.test for the stored or sent token: answer it locally. A spec PUT
+// that keeps its ref without making Slack start using a token runs no such check.
 let fakeSlack: FakeSlackAuthTest
 let previousSlackApiRoot: string
 
@@ -187,8 +188,7 @@ describe('admin communicationchannels — provider transition validation (#312)'
         'slack-signing-secret': 'c2ln',
       },
     })
-    // Slack would answer the stored token, so a check that ran would show up
-    // in the request log below instead of failing the PUT.
+    // The one-app check runs with the stored token and finds no other channel.
     fakeSlack.identity('xoxb-1', 'T0FIXTURE1', 'U0BOTA00001')
 
     const res = await request(makeApp())
@@ -200,8 +200,8 @@ describe('admin communicationchannels — provider transition validation (#312)'
     // so the keys can only have come from the preserved ref being read.
     expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
     expect(gatewayMock.updateResource).toHaveBeenCalled()
-    // A spec PUT that keeps its ref runs no one-app check: the stored token is not sent to Slack.
-    expect(fakeSlack.requests).toEqual([])
+    // The enabling spec PUT is checked with the stored token.
+    expect(fakeSlack.requests.map(entry => entry.token)).toEqual(['xoxb-1'])
   })
 
   it('POST declaring Slack with both keys in the credentials envelope → 201', async () => {
