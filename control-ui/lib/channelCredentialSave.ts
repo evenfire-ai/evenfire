@@ -18,8 +18,8 @@ export function credentialStateIsDirty(state: SecretEditState | undefined): bool
  * when the channel's Secret already holds that key. The second case is a
  * channel whose provider the edit page does not count (a stale Slack label with
  * stored Slack keys and no Slack settings): the credentials API checks the key
- * allowlist, the characters of a Slack bot token and, on every write of a Slack
- * bot token, the one-app rule, whether or not the channel is a Slack channel.
+ * allowlist, the characters of a Slack bot token and, for a channel that uses
+ * Slack, the one-app rule.
  * Replacing or clearing a key the channel already holds is valid, and refusing
  * it left the operator no way to change a stored token from the page.
  * A key that is not stored, for a provider the channel does not configure,
