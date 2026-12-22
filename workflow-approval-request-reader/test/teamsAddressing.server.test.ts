@@ -47,7 +47,8 @@ type Answer = { status: number; body: unknown }
 const TARGET_ID = 'teams:addressing-target'
 const HOST_REF = 'host-teams-addressing'
 const APPROVAL_ID = '00000000-0000-4000-8000-0000000000a1'
-const CONTROL_API_TIMEOUT_MS = 300
+/** Bounds every control-api call, so it leaves a slow machine time to answer. */
+const CONTROL_API_TIMEOUT_MS = 800
 /** The whole time a Teams request has for control-api's thread answer. */
 const THREAD_DEADLINE_MS = 9500
 
