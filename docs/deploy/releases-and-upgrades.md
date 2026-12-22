@@ -1703,8 +1703,9 @@ Roll out in this order:
 
 1. The CRDs (see [General order](#general-order)). With the earlier
    CommunicationChannel CRD, the new control-api refuses a save that sets
-   `spec.access.mode` with `409 communication_channel_crd_outdated`, undoes it
-   and gives the agent to nobody.
+   `spec.access.mode` to `workspace` with
+   `409 communication_channel_crd_outdated`, undoes it and gives the agent to
+   nobody. A save that uses a list works.
 2. control-api.
 3. Control UI. Until it is rolled out, the earlier Control UI keeps creating
    channels with a list. If you give an agent to several people at once there,
