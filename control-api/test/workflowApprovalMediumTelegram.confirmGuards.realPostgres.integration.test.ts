@@ -665,7 +665,7 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       { state: 'live', caller: 'hostBA', mode: 'owned', expectedReads: 1, expectedStatus: 200 },
     ]
     it.each(ownershipRows)(
-      'a row on a named channel answers as no row unless the caller owns the channel',
+      'hides a $state row unless $caller owns the named channel ($mode)',
       async row => {
         const challenge = await createChallenge('tg-a')
         if (row.state === 'consumed') {
@@ -959,7 +959,7 @@ describeRealPostgres('Telegram code confirm guards (real PostgreSQL)', () => {
       { caller: 'recipe', state: 'expired' },
     ]
     it.each(notIssuerRows)(
-      'a confirm by a Host that did not issue the code finds no code',
+      '$caller cannot confirm a $state code issued by another Host',
       async row => {
         const warn = spyOnTelegramWarn()
         const challenge = await createChallenge('tg-a')

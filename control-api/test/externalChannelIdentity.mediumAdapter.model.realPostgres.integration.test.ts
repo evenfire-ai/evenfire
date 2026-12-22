@@ -36,6 +36,7 @@ import {
 } from '../src/services/workflowApprovalMediumPreferenceService.js'
 import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { resetChannelIdentityModel } from './helpers/resetChannelIdentityModel.js'
 import {
   type TeamsBotConnectorFake,
   createTeamsBotConnectorFake,
@@ -710,15 +711,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   }
 
   async function setupRun(initial: Initial): Promise<void> {
-    await pool.query(
-      `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                external_channel_lookup_pauses, workflow_approval_medium_accounts,
-                workflow_approval_medium_challenges,
-                user_notification_preferences, notification_deliveries,
-                workflow_approval_trigger_intents, workflow_approval_requests,
-                team_members, teams, user_agents, desktop_user_retirement_operations,
-                users CASCADE`
-    )
+    await resetChannelIdentityModel(pool)
     userIds = PEOPLE.map(() => randomUUID())
     // The service keeps an `auth.test` answer per token for a minute.
     slackToken = `xoxb-fixture-${randomUUID()}`
