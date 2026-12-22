@@ -75,6 +75,8 @@ it('a message is forwarded at 3,000 ms with the names it has, and no call starts
   expect(forwarded[0]!.readableContent!.startsWith('@unnamed account @unnamed account (2) ')).toBe(
     true
   )
+  // The calls in flight and the ones never made leave the kinds unknown.
+  expect(forwarded[0]!.mentions!.map(entry => entry.kind)).toEqual(MENTIONED.map(() => 'unknown'))
   expect(nameWarnings(warn as never)).toEqual([
     {
       level: 'warn',
@@ -110,6 +112,9 @@ it('a message is forwarded at 3,000 ms with the names it has, and no call starts
     MENTIONED.slice(0, 7)
       .map(id => `@Name of ${id}`)
       .join(' ')
+  )
+  expect(forwarded[1]!.mentions).toEqual(
+    MENTIONED.slice(0, 7).map(id => ({ kind: 'person', text: `@Name of ${id}` }))
   )
 })
 

@@ -19,6 +19,8 @@ export const READ_CLIENT = 3
 export const NAME_CLIENT = 4
 export const CLIENTS_PER_CONNECTION = 5
 
+const DEFAULT_SELF_USER_ID = 'U_BOT'
+
 /** What the Slack stub answers, and every call it got. Reset it before each test. */
 export const slackWorkspace = {
   built: 0,
@@ -31,7 +33,10 @@ export const slackWorkspace = {
   }) as (id: string) => Promise<unknown>,
   /** The messages of the thread or channel, oldest first. */
   messages: [] as Record<string, unknown>[],
+  /** The `user_id` of the next `auth.test` answer: the account the adapter posts as. */
+  selfUserId: DEFAULT_SELF_USER_ID,
   reset(): void {
+    this.selfUserId = DEFAULT_SELF_USER_ID
     this.built = 0
     this.calls = []
     this.messages = []
@@ -97,7 +102,12 @@ export function namesWebClient() {
   const page = async () => ({ ok: true, messages: [...slackWorkspace.messages] })
   return {
     auth: {
-      test: async () => ({ ok: true, user: 'bot', user_id: 'U_BOT', team_id: WORKSPACE_ID }),
+      test: async () => ({
+        ok: true,
+        user: 'bot',
+        user_id: slackWorkspace.selfUserId,
+        team_id: WORKSPACE_ID,
+      }),
     },
     conversations: {
       history: async () => ({ ok: true, messages: [...slackWorkspace.messages].reverse() }),

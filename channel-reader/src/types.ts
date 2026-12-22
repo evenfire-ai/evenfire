@@ -6,7 +6,12 @@ import type {
   SlackContextRawMessage,
   SlackContextUserAccount,
 } from './slackContextRead'
-import type { SlackNameFacts, SlackNameRequest, SlackUserLookupBudget } from './slackNames'
+import type {
+  SlackMention,
+  SlackNameFacts,
+  SlackNameRequest,
+  SlackUserLookupBudget,
+} from './slackNames'
 
 /**
  * Telegram channel configuration.
@@ -350,12 +355,14 @@ export interface Message {
   /** The Slack context read's body, sent to mcp-host as `channelContext`. */
   channelContext?: SlackChannelContextV1
   /**
-   * Slack only: the sender's label and, when it differs from `content`, that
-   * text with its mentions replaced by names. Sent to mcp-host beside `sender`
-   * and `content`, which stay as Slack sent them.
+   * Slack only: the sender's label; when it differs from `content`, that text
+   * with its mentions replaced by names; and what each mention shown by name
+   * is, when there is one. Sent to mcp-host beside `sender` and `content`,
+   * which stay as Slack sent them.
    */
   senderName?: string
   readableContent?: string
+  mentions?: SlackMention[]
   /**
    * Telegram only: the forum topic the message was sent in, which is its
    * `message_thread_id` when `is_topic_message` is true. Absent for every
@@ -590,8 +597,9 @@ export interface ChannelAdapter {
   ): Promise<Map<string, SlackContextUserAccount | null>>
 
   /**
-   * Slack only: the names of people and channels, for one delivery. Never
-   * rejects and returns within its deadline; an id without an answer has no key.
+   * Slack only: the names of people and channels, for one delivery, what each
+   * account is, and the adapter's own user id. Never rejects and returns within
+   * its deadline; an id without an answer has no key.
    */
   lookUpNames?(request: SlackNameRequest, budget: SlackUserLookupBudget): Promise<SlackNameFacts>
 

@@ -3110,8 +3110,9 @@ export class ChannelReader {
         }
 
         // Every other Slack message is named here, right before the forward.
-        // mcp-host takes the names only beside a provider identity, which every
-        // hand-off carries; only a hand-built message can lack it.
+        // mcp-host takes the names and what each mention is only beside a provider
+        // identity, which every hand-off carries; only a hand-built message can
+        // lack it.
         if (msg.channelType === 'slack' && msg.providerIdentity) {
           slackNames ??= await nameSlackDelivery(
             {
@@ -3124,10 +3125,12 @@ export class ChannelReader {
             newSlackUserLookupBudget()
           )
           const readableContent = slackNames.replaceMentions(runtimeMsg.content)
+          const mentions = slackNames.mentionsIn([runtimeMsg.content])
           runtimeMsg = {
             ...runtimeMsg,
             senderName: slackNames.labelOf(msg.sender),
             ...(readableContent !== runtimeMsg.content ? { readableContent } : {}),
+            ...(mentions.length > 0 ? { mentions } : {}),
           }
         }
 
