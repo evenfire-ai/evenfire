@@ -368,7 +368,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     }>
   }
 
-  /** What the rows remember of the last lookup, with the messages counted. */
+  /** What the rows remember of the last lookup, with the count no message changes. */
   async function remembered() {
     const { rows } = await pool.query(
       `SELECT attempt_count, outcome, matched_user_id
@@ -564,7 +564,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
     expect(gatewayReads.getSecret).toBe(1)
     expect(await unmatched()).toEqual([
-      { communication_channel_ref: 'channels/slack-a', attempt_count: 2 },
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
     ])
 
     // A users.info answer without a team is recorded the same way.
@@ -574,8 +574,8 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-b')).resolves.toEqual(notFound)
     expect(slack.usersInfoCalls).toBe(2)
     expect(await unmatched()).toEqual([
-      { communication_channel_ref: 'channels/slack-a', attempt_count: 2 },
-      { communication_channel_ref: 'channels/slack-b', attempt_count: 2 },
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
+      { communication_channel_ref: 'channels/slack-b', attempt_count: 1 },
     ])
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
@@ -599,7 +599,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
     expect(slack.authCalls).toBe(1)
     expect(await remembered()).toEqual([
-      { attempt_count: 2, outcome: 'provider_only', matched_user_id: null },
+      { attempt_count: 1, outcome: 'provider_only', matched_user_id: null },
     ])
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
@@ -623,7 +623,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     expect(slack.usersInfoCalls).toBe(1)
     expect(await remembered()).toEqual([
-      { attempt_count: 2, outcome: 'provider_only', matched_user_id: null },
+      { attempt_count: 1, outcome: 'provider_only', matched_user_id: null },
     ])
   })
 
@@ -743,7 +743,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       `SELECT attempt_count, looked_up_at > now() - interval '1 hour' AS fresh
          FROM external_channel_unmatched_senders`
     )
-    expect(refreshed.rows).toEqual([{ attempt_count: 2, fresh: true }])
+    expect(refreshed.rows).toEqual([{ attempt_count: 1, fresh: true }])
 
     // A code link of the key removes its unmatched rows.
     expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
@@ -921,7 +921,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     expect(slack.usersInfoCalls).toBe(1)
-    expect((await unmatched())[0]?.attempt_count).toBe(2)
+    expect((await unmatched())[0]?.attempt_count).toBe(1)
     expect(await identities()).toEqual([])
 
     const late = await insertUser('late@example.test')
@@ -976,7 +976,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
     expect(slack.authCalls).toBe(1)
     expect(await remembered()).toEqual([
-      { attempt_count: 2, outcome: 'no_user_match', matched_user_id: null },
+      { attempt_count: 1, outcome: 'no_user_match', matched_user_id: null },
     ])
   })
 
@@ -990,14 +990,14 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
     expect(slack.usersInfoCalls).toBe(1)
     expect(await remembered()).toEqual([
-      { attempt_count: 2, outcome: 'match_denied', matched_user_id: ana },
+      { attempt_count: 1, outcome: 'match_denied', matched_user_id: ana },
     ])
 
     await insertUser('someone-else@example.test')
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     expect(slack.usersInfoCalls).toBe(2)
     expect(await remembered()).toEqual([
-      { attempt_count: 3, outcome: 'no_user_match', matched_user_id: null },
+      { attempt_count: 1, outcome: 'no_user_match', matched_user_id: null },
     ])
     expect(await identities()).toEqual([])
   })
@@ -1044,7 +1044,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        attempt_count: 3,
+        attempt_count: 1,
       },
     ])
   })
@@ -1101,7 +1101,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.authCalls).toBe(1)
     expect(gatewayReads.getSecret).toBe(1)
     expect(await remembered()).toEqual([
-      { attempt_count: 3, outcome: 'match_denied', matched_user_id: ana },
+      { attempt_count: 1, outcome: 'match_denied', matched_user_id: ana },
     ])
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
@@ -1163,7 +1163,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
 
     expect(slack.usersInfoCalls).toBe(3)
     expect(await remembered()).toEqual([
-      { attempt_count: 3, outcome: 'match_denied', matched_user_id: ana },
+      { attempt_count: 1, outcome: 'match_denied', matched_user_id: ana },
     ])
     expect(await lookedUpAt()).toEqual(before)
     expect(await identities()).toEqual([])
@@ -1183,13 +1183,13 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     expect(slack.usersInfoCalls).toBe(1)
     expect(await remembered()).toEqual([
-      { attempt_count: 5, outcome: 'no_user_match', matched_user_id: null },
+      { attempt_count: 4, outcome: 'no_user_match', matched_user_id: null },
     ])
 
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     expect(slack.usersInfoCalls).toBe(1)
     expect(await remembered()).toEqual([
-      { attempt_count: 6, outcome: 'no_user_match', matched_user_id: null },
+      { attempt_count: 4, outcome: 'no_user_match', matched_user_id: null },
     ])
   })
 
@@ -1426,7 +1426,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect((await accounts()).every(row => !row.active)).toBe(true)
   })
 
-  it('a retired identity does not block the email match; a user_unlink one does', async () => {
+  it('a key ended with any reason answers 404 without a lookup; a key with no ended identity links', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
@@ -1439,21 +1439,24 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       [ana, WORKSPACE, SENDER]
     )
 
-    // Control: a user_unlink row blocks the key, with no lookup.
-    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
-    expect(slack.authCalls).toBe(0)
-    expect(slack.usersInfoCalls).toBe(0)
+    for (const reason of ['user_unlink', 'admin_removal', 'retire', 'email_revalidation']) {
+      await pool.query(
+        `UPDATE external_channel_identities SET disabled_reason = $2 WHERE id = $1`,
+        [seeded.rows[0]!.id, reason]
+      )
+      await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+      expect(slack.authCalls).toBe(0)
+      expect(slack.usersInfoCalls).toBe(0)
+      expect(await identities()).toEqual([
+        { user_id: ana, origin: 'code', disabled_reason: reason, active: false },
+      ])
+    }
 
-    // The same row disabled by a retire is not an unlink: the lookup runs and
-    // the email link writes a new identity.
-    await pool.query(
-      `UPDATE external_channel_identities SET disabled_reason = 'retire' WHERE id = $1`,
-      [seeded.rows[0]!.id]
-    )
+    // Control: the same sender with no ended identity is looked up and linked.
+    await pool.query(`DELETE FROM external_channel_identities WHERE id = $1`, [seeded.rows[0]!.id])
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
     expect(slack.usersInfoCalls).toBe(1)
     expect(await identities()).toEqual([
-      { user_id: ana, origin: 'code', disabled_reason: 'retire', active: false },
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
     ])
   })

@@ -59,7 +59,8 @@ import './realPostgres.requirement.ts'
 // fast-check scheduler decides which parked command goes next. After every
 // round, with no command in flight, the database is compared with a trivial
 // reference model: which person holds each provider account, which accounts
-// were blocked by an unlink or a removal, and the rows each person sees.
+// were blocked by an unlink, a removal or a retirement, and the rows each
+// person sees.
 // A command does not park inside a transaction; a separate two-client
 // property holds an email link inside its transaction while another client
 // links and ends the same key.
@@ -1254,13 +1255,13 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           WHERE eci.disabled_at IS NULL AND (u.id IS NULL OR u.lifecycle_state <> 'active')`,
       ],
       [
-        'active email identity of an unlinked or removed key',
+        'active email identity of a key that was unlinked, removed or retired',
         `SELECT a.id FROM external_channel_identities a
            JOIN external_channel_identities d
              ON d.medium = a.medium AND d.provider_scope_id = a.provider_scope_id
             AND lower(d.provider_account_id) = lower(a.provider_account_id)
           WHERE a.disabled_at IS NULL AND a.origin = 'email'
-            AND d.disabled_reason IN ('user_unlink', 'admin_removal')`,
+            AND d.disabled_reason IN ('user_unlink', 'admin_removal', 'retire')`,
       ],
       [
         'preference on a projected row',
@@ -1542,11 +1543,13 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       }
     }
 
-    // The blocked accounts: an unlink, a removal or a delete that ended the
-    // identity blocks the account until a code confirm links it again. While
-    // blocked, no identity of the account is active.
+    // The blocked accounts: an unlink, a removal, a delete that ended the
+    // identity or the retirement of its holder blocks the account until a code
+    // confirm links it again. While blocked, no identity of the account is active.
     for (const acct of ACCOUNTS) {
-      const blockedNow = round.ops.some((op, index) => {
+      const holderBefore = holderStart.get(acct)
+      const holderRetired = holderBefore !== undefined && envEnd.retired.has(personOf(holderBefore))
+      const endedByCommand = round.ops.some((op, index) => {
         const result = opResults[index]!
         if (op.kind === 'deleteIdentity') {
           return result.kind === 'deleteIdentity' && result.removed && result.acct === acct
@@ -1568,6 +1571,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           result.removed
         )
       })
+      const blockedNow = endedByCommand || holderRetired
       const confirmedNow = round.ops.some(
         (op, index) =>
           op.kind === 'confirm' &&
