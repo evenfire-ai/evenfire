@@ -141,6 +141,7 @@ import { startMcpInitializationInBackground } from './mcpBackgroundInit'
 import {
   IncomingMessageHandler,
   PendingTaskEntry,
+  projectHelperCardTaskResultApproval,
   projectTaskResultApproval,
 } from './messageHandler'
 import {
@@ -189,6 +190,7 @@ import {
   ChannelAttachmentIngestTracker,
   createChannelAttachmentIngestHandler,
 } from './server/channelAttachmentIngest'
+import { readerChannelRefused } from './server/readerChannel'
 import { createSessionRouteHandlers } from './server/sessionRouteHandlers'
 import { pendingApprovalsForStatus } from './server/statusProjection'
 import { projectContextBreakdown } from './server/wireProjections'
@@ -2371,11 +2373,38 @@ function applySessionTitle(
 }
 
 /**
+ * The session views' title redactor. It also redacts a helper card's display
+ * name and input preview wherever a client reads the card: the session views,
+ * a task-result poll and a synchronous message's response.
+ */
+const redactTitle = createSessionTitleRedactor(operatorSecretEntries)
+
+/**
+ * A helper sub-agent's open card of this task as a client reads it, or
+ * undefined when none is open. Built on each read from the broker and never
+ * stored; once the card is decided, expires or is withdrawn, the broker no
+ * longer returns it.
+ */
+function helperCardApproval(
+  taskId: string,
+  redact: (text: string) => string
+): MessageResponse['approval'] {
+  const helperCard = agent?.openHelperCardForTask(taskId)
+  if (!helperCard) return undefined
+  return projectHelperCardTaskResultApproval(taskId, helperCard.card, helperCard.userId, redact)
+}
+
+/** Test seam: the synchronous message timeout. Undefined keeps the handler's default. */
+let syncMessageTimeoutMs: number | undefined
+
+/**
  * Handle incoming message from channel-reader.
  *
  * Two-phase response for approval flow:
  * - Phase 1: If a tool needs approval, resolve immediately with status "waiting_approval"
  *   and the notification text. Channel-reader sends the notification to the user.
+ *   A helper sub-agent's card that is the turn's first card resolves it the same
+ *   way, as a task-result poll shows that card.
  * - Phase 2: After approval/denial, the final response is stored in pendingTaskResults
  *   for channel-reader to poll via GET /task/:id/result.
  */
@@ -2393,6 +2422,15 @@ function dispatchIncomingMessage(
     sanitizeAttachments,
     sessionProcessor: sessionProcessor ?? undefined,
     taskLifecycle: taskLifecycle!,
+    ...(syncMessageTimeoutMs !== undefined ? { timeoutMs: syncMessageTimeoutMs } : {}),
+    ...(agent
+      ? {
+          helperCards: {
+            events: agent.getCoreEvents(),
+            approval: taskId => helperCardApproval(taskId, redactTitle),
+          },
+        }
+      : {}),
   })
 
   if (options?.async) {
@@ -2635,6 +2673,23 @@ function runtimeCallerCanReadTask(
 ): boolean {
   if (!caller) return false
 
+  // A reader caller reads only tasks of its own channel, so it names a
+  // non-empty channel type other than rpc. A Desktop task has channel type
+  // rpc and is read through rpc-proxy.
+  if (caller.caller !== 'rpc-proxy' && readerChannelRefused(caller.channelType)) {
+    logger.warn(
+      {
+        event: 'runtime_reader_channel_refused',
+        route,
+        taskId,
+        caller: caller.caller,
+        callerChannelType: caller.channelType ?? null,
+      },
+      'Host runtime event'
+    )
+    return false
+  }
+
   const pending = pendingTaskResults.get(taskId)
   if (pending) {
     const matches = sourceMatchesRuntimeCaller(pending.source, caller)
@@ -2656,11 +2711,21 @@ function runtimeCallerCanReadTask(
 }
 
 /**
- * Handle task result polling from channel-reader (after approval flow).
+ * Handle task result polling: channel-reader after an approval flow, and an
+ * rpc-proxy client (the Desktop or an API client) for its own `rpc` task.
+ *
+ * The stored entry answers first: the parent's own card (`waiting_approval`)
+ * or the final result. While the parent runs, a helper sub-agent's open card
+ * has no stored entry; the poll then shows that card as `waiting_approval`,
+ * built at read time from the broker, so a client that reads no progress
+ * stream still gets the request id to decide. The read check runs first, so
+ * only a caller that may read the task sees its card. `redact` is the
+ * session views' title redactor, which also redacts a helper card there.
  */
 async function handleTaskResult(
   taskId: string,
-  caller?: RuntimeCallerContext
+  caller: RuntimeCallerContext | undefined,
+  redact: (text: string) => string
 ): Promise<MessageResponse | null> {
   if (!runtimeCallerCanReadTask(taskId, caller, 'task_result')) return null
 
@@ -2826,6 +2891,17 @@ async function handleTaskResult(
     return {
       success: false,
       status: 'cancelled',
+    }
+  }
+
+  // A helper's open card: projected on each read, never stored.
+  const helperCard = helperCardApproval(taskId, redact)
+  if (helperCard) {
+    return {
+      success: true,
+      status: 'waiting_approval',
+      approval: helperCard,
+      model: currentHost?.spec.model?.name || 'unknown',
     }
   }
 
@@ -3309,13 +3385,13 @@ async function startRPCServer(): Promise<void> {
   const toolErrorSafety = new BasicSafety(() => configStore?.listSecretEntries() ?? [])
   const redactToolError = (toolName: string, rawError: string): string =>
     sanitizeError(toolErrorSafety.sanitizeOutput(toolName, rawError).content)
-  const redactTitle = createSessionTitleRedactor(operatorSecretEntries)
 
   const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
     getConversationManager: () => agent!.getConversationManager(),
     redactToolError,
     redactTitle,
     approvalSnapshot: () => agent!.approvalSnapshot(),
+    openHelperCard: sessionKey => agent!.openHelperCardForSession(sessionKey),
     sessionModel: selections => {
       const pair = taskModelPair(selections)
       // No Host model means no task can run; 'unknown' reads as "no classifier".
@@ -3504,7 +3580,7 @@ async function startRPCServer(): Promise<void> {
     telegramWorkflowApprovalVerification: handleTelegramWorkflowApprovalVerification,
   })
   rpcServer.onProviderWorkflowResultRequest(handleProviderWorkflowResultRequest)
-  rpcServer.onTaskResult(handleTaskResult)
+  rpcServer.onTaskResult((taskId, caller) => handleTaskResult(taskId, caller, redactTitle))
   rpcServer.onCronResults(getCronResults)
   rpcServer.onCronResultAck(acknowledgeCronResult)
   rpcServer.onSessionsList(handleSessionsList)
@@ -4490,6 +4566,10 @@ export const mainRpcTestSeams = {
   },
   failoverEngine(): FailoverEngine | null {
     return failoverEngine
+  },
+  /** Undefined restores the handler's default timeout. */
+  setSyncMessageTimeoutMs(ms: number | undefined): void {
+    syncMessageTimeoutMs = ms
   },
   async startRPCServer(): Promise<RPCServer> {
     await startRPCServer()

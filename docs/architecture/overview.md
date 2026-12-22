@@ -1706,7 +1706,7 @@ In a Telegram group or supergroup the prompt shows the commands with the bot use
 
 All three calls carry the `x-clerum-edge-*` caller headers (`x-clerum-edge-caller: channel-reader`, `x-clerum-edge-host-ref: <host>`).
 
-**CLI fallback**: Direct `POST /v1/runtime/approvals/approve` and `POST /v1/runtime/approvals/deny` to mcp-host still works for scripts and admin UIs, provided the caller supplies the same `x-clerum-edge-*` headers.
+**CLI fallback**: Direct `POST /v1/runtime/approvals/approve` and `POST /v1/runtime/approvals/deny` to mcp-host still work for scripts and admin UIs. The caller sends the same `x-clerum-edge-*` headers, with the channel type, channel id and sender of the chat the approval belongs to, and names that channel type and channel id in the body, as in the request bodies above. A caller other than rpc-proxy that names no channel type, or names `rpc`, gets 403 `Runtime edge channel required`: Desktop approvals are decided only through rpc-proxy.
 
 ### Per-tool approval
 

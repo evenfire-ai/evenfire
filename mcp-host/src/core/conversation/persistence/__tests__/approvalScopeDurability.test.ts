@@ -94,7 +94,9 @@ describe('approval scope across a restart', () => {
   }
 
   function suspendedCard(result: ReturnType<ApprovalController['beforeTool']>): PendingApproval {
-    if (typeof result !== 'object') throw new Error('expected a suspension')
+    if (typeof result !== 'object' || result.type !== 'suspend') {
+      throw new Error('expected a suspension')
+    }
     return result.approval
   }
 

@@ -951,7 +951,7 @@ confirmed, and no app acts on a command meant for another one.
 
 When a tool needs approval the session is suspended, and every later message in
 that same conversation queues behind it
-(`mcp-host/src/session/sessionProcessor.ts:196-204`). The reported symptom is
+(`mcp-host/src/session/sessionProcessor.ts:270-275`). The reported symptom is
 "the agent stopped responding", which sends people hunting for a connection
 fault that is not there. `channel-reader` logs the giveaway:
 `Queue: 3 pending, 1 processing`.
