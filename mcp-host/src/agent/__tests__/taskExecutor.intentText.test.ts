@@ -41,7 +41,11 @@ vi.mock('../../core/orchestration/toolUseLoopSingleTool', async importOriginal =
 vi.mock('../../core/orchestration/toolUseLoopIntentRecovery', async importOriginal => {
   const real =
     await importOriginal<typeof import('../../core/orchestration/toolUseLoopIntentRecovery')>()
-  return { ...real, isWorkflowListIntent: vi.fn(real.isWorkflowListIntent) }
+  return {
+    ...real,
+    isWorkflowListIntent: vi.fn(real.isWorkflowListIntent),
+    shouldRecoverWorkflowTriggerTextResponse: vi.fn(real.shouldRecoverWorkflowTriggerTextResponse),
+  }
 })
 
 const saved = {
@@ -220,7 +224,13 @@ describe('a name that reads like a workflow request', () => {
   it('forces no workflow_trigger', async () => {
     expect(shouldRecoverWorkflowTriggerTextResponse(NAMES.readableContent, REPLY)).toBe(true)
     expect(shouldRecoverWorkflowTriggerTextResponse(NAMES.content, REPLY)).toBe(false)
+    vi.mocked(shouldRecoverWorkflowTriggerTextResponse).mockClear()
     const run = await runTurn(channelTask(slackMessage(NAMES)), () => ({ content: REPLY }))
+    // Witness: the loop asked the check, about the member's own text.
+    expect(shouldRecoverWorkflowTriggerTextResponse).toHaveBeenCalledWith(
+      expect.stringContaining(NAMES.content),
+      REPLY
+    )
     expect(run.requests).toHaveLength(1)
     expect(lastUserMessage(run.requests[0]).content).toContain(NAMES.readableContent)
   })
