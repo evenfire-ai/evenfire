@@ -164,7 +164,7 @@ export function UserApprovalMediumsPanel({
   }
 
   return (
-    <div className="cu-form-stack">
+    <div className="cu-form-stack cu-form-stack--wide">
       <div>
         <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
           Accounts with a conversation
