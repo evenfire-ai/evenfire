@@ -246,7 +246,8 @@ if want_case S57; then
     exit 1
   fi
   mkdir "$WORK/lane-context-wait"
-  cp "$ROOT/scripts/e2e/e2e-lib.sh" "$WORK/lane-context-wait/"
+  cp "$ROOT/scripts/e2e/e2e-lib.sh" "$ROOT/scripts/e2e/load-dotenv.sh" \
+    "$ROOT/scripts/e2e/admin-credentials.sh" "$WORK/lane-context-wait/"
   cp -R "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/lane-context-wait/fake-slack-provider"
   LANE_CONTEXT_WAIT="$WORK/lane-context-wait/e2e-slack-bot-identity.sh"
   awk -v short="$CONTEXT_WAIT_SHORT" \
@@ -1466,8 +1467,8 @@ for shell in $shells; do
     check 'S53a every scenario green' has "$CASE/out.txt" 'scenarios: 11 passed, 0 failed'
     check 'S53a every users.info lookup expected' has "$CASE/out.txt" \
       'CHECK PASS: every users.info (POST) lookup is expected (58 ids)'
-    check "S53a witness: the fake provider's log is read by the context wait and after the settle" \
-      count_is 2 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
+    check "S53a witness: the fake provider's log is read by the context wait, after the settle and by the 4 access checks" \
+      count_is 6 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
     check 'S53a EMAIL LINK OK' has "$CASE/out.txt" \
       'EMAIL LINK OK: Slack account U00000001 of T00000001 is linked to admin@evenfire.local by email'
     check 'S53a LANE_EXIT=0' has "$CASE/out.txt" 'LANE_EXIT=0'
