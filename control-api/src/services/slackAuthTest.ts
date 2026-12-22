@@ -270,12 +270,12 @@ export function createSlackBotUserIdCache(options: {
   }
 }
 
-const SLACK_AUTH_TEST_CACHE_TTL_MS = 60_000
+const SLACK_EMAIL_LOOKUP_AUTH_TTL_MS = 60_000
 
 /**
  * `slackAuthTest` for the sender email lookup, which needs the team and the
  * scopes on every lookup: each successful answer is kept in memory for
- * SLACK_AUTH_TEST_CACHE_TTL_MS, so a scope granted to the same token is seen
+ * SLACK_EMAIL_LOOKUP_AUTH_TTL_MS, so a scope granted to the same token is seen
  * after at most that time. As in `createSlackBotUserIdCache`, the key is the
  * sha256 of the token, a failed read and a thrown network error are never
  * kept, and two requests that miss together each call Slack. At most
@@ -299,7 +299,7 @@ export function createSlackAuthTestCache(
       if (old.expiresAt > now && entries.size < SLACK_BOT_USER_ID_MAX_ENTRIES) break
       entries.delete(oldKey)
     }
-    entries.set(key, { answer, expiresAt: now + SLACK_AUTH_TEST_CACHE_TTL_MS })
+    entries.set(key, { answer, expiresAt: now + SLACK_EMAIL_LOOKUP_AUTH_TTL_MS })
     return answer
   }
 }
