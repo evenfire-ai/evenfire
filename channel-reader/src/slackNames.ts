@@ -253,7 +253,10 @@ export class SlackDeliveryNames {
     return this.facts.userKinds.get(userId) ?? 'unknown'
   }
 
-  /** What one mention token is shown as, and its kind; null when that text has no name. */
+  /**
+   * What one mention token is shown as, and its kind. An account always has a
+   * kind; a channel or a user group has none when it is shown without a name.
+   */
   private shown(
     userId: string | undefined,
     channelId: string | undefined,

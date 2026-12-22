@@ -736,8 +736,8 @@ export class SlackAdapter implements ChannelAdapter {
    * error codes, and the first unanswered error's name, code, message (secrets
    * redacted, cut to 300 characters) and cause code (logCaughtError). Answers
    * (`null` included) are kept for this connection for
-   * SLACK_CONTEXT_USER_ACCOUNT_TTL_MS, and the person's name for lookUpNames; a
-   * failed or unanswered call is never kept.
+   * SLACK_CONTEXT_USER_ACCOUNT_TTL_MS, and the account's name and kind for
+   * lookUpNames; a failed or unanswered call is never kept.
    */
   async readUserAccounts(
     userIds: readonly string[],
