@@ -267,7 +267,11 @@ spec:
 the bot, it looks you up in the conversation. If you are a member of the
 channel's tenant (not a guest account) and the email of your Teams account
 matches the email of your Evenfire profile, the bot recognizes you on your
-first message and no code is needed.
+first message and no code is needed. Evenfire checks such a link again, at most
+once a day, when you send a message or decide an approval. The link ends when
+Teams reports another email or a guest account, and you can then link the account
+again only with a code. It stays when Teams does not give a clear answer. A link
+confirmed with a code is not checked.
 
 **Otherwise, link the account with a code before trying to chat.** Until the
 account is linked, the agent will not act on your messages.
