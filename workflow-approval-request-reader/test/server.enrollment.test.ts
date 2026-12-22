@@ -260,6 +260,70 @@ describe('workflow approval request reader enrollment callbacks', () => {
     expect(submitMcpHostDecision).not.toHaveBeenCalled()
   })
 
+  it('enrolls an edited app_mention verify command with the edit event id', async () => {
+    vi.mocked(verifySlackTargetSignature).mockResolvedValueOnce({
+      ok: true,
+      hostRef: 'sandbox-recipes/figure-d-recipe',
+      communicationChannelRef: 'channels/slack-app',
+      providerWorkspaceId: 'T123',
+      channelName: 'slack-app',
+      channelNamespace: 'channels',
+      botUserId: 'UBOT888',
+      threadState: 'none',
+    })
+    const body = JSON.stringify({
+      type: 'event_callback',
+      team_id: 'T123',
+      event_id: 'Ev123',
+      event: {
+        type: 'app_mention',
+        user: 'U123',
+        channel: 'C123',
+        text: '<@UBOT888> verify 123456',
+        ts: '1710000000.000001',
+        edited: { ts: '2.2' },
+      },
+    })
+    const timestamp = `${Math.floor(Date.now() / 1000)}`
+
+    const response = await postWebhook(
+      baseConfig,
+      'slack',
+      body,
+      {
+        'x-slack-request-timestamp': timestamp,
+        'x-slack-signature': 'v0=signature',
+      },
+      SLACK_TARGET_ID
+    )
+
+    expect(response.status).toBe(200)
+    await vi.waitFor(() => {
+      expect(handoffSlackEnrollmentToChannelReader).toHaveBeenCalledWith(
+        expect.any(Object),
+        {
+          targetId: SLACK_TARGET_ID,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef: 'channels/slack-app',
+          providerWorkspaceId: 'T123',
+          replyInThreads: false,
+        },
+        expect.objectContaining({
+          medium: 'slack',
+          nonce: '123456',
+          providerUserId: 'U123',
+          providerWorkspaceId: 'T123',
+          providerChannelId: 'C123',
+          providerEventId: 'slack:T123:C123:1710000000.000001:edited:2.2',
+        }),
+        '1710000000.000001',
+        null,
+        expect.any(Number)
+      )
+    })
+    expect(handoffSlackMessageToChannelReader).not.toHaveBeenCalled()
+  })
+
   it.each([
     {
       kind: 'enrollment',

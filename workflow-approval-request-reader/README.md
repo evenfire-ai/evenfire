@@ -120,6 +120,12 @@ any other click as a message; `outcome`
 `SLACK_ACK_BUDGET_MS - waitMs` (hand-off) is the time already spent before it.
 Neither record carries a token, a signature, a body or a Slack user or channel id.
 
+## Slack message edits
+
+An edited message is a new event: its id is `<ts>:edited:<edited.ts>`, the same
+for the `message` and `app_mention` copies of one edit, and the agent runs again
+for it. An edit whose text did not change, or without `edited`, is dropped.
+
 ## Configuration
 
 | Variable                                                     | Explanation                                                                                                                                                               | Default                             |
@@ -210,6 +216,8 @@ Deploy channel-reader to every Host first, then this reader.
 [Upgrade order in Connect Slack](../docs/how-to/connect-slack.md#upgrade-order)
 gives the full order and what each mix of versions does.
 
+An edit, in DMs too, runs the agent again ([Slack message edits](#slack-message-edits)); a Slack channel stored with `replyOnlyWhenMentioned: false` now answers only a mention, a DM, or a reply in a thread it follows alone ([Connect Slack](../docs/how-to/connect-slack.md#upgrading-from-before-slack-threads)).
+
 This reader sends `opensThread` with every verify-signature request for a
 message or mention from a person, and refuses an answer without a known
 `threadState` with `502 slack_thread_state_missing`. A control-api from before
@@ -219,3 +227,28 @@ back on its own) those messages, `verify` codes included, do not reach the
 agent; `url_verification` challenges, button clicks and other events keep
 working. Deploy control-api first, and to roll the release back, roll back this
 reader before control-api.
+
+Before rolling the reader back to a version from before the release that adds
+Slack threads, set `replyOnlyWhenMentioned: true` on every Slack and Teams
+channel whose stored value is not `true`. That reader answers every message of
+a channel whose stored value is not `true`; channels created since the release
+store no value, and Control UI no longer shows the option. List the values:
+
+```bash
+kubectl -n <namespace> get communicationchannels -o custom-columns=NAME:.metadata.name,SLACK:.spec.slackSettings.replyOnlyWhenMentioned,TEAMS:.spec.teamsSettings.replyOnlyWhenMentioned
+```
+
+Set it on each Slack channel whose `SLACK` value is not `true`, and on each
+Teams channel whose `TEAMS` value is not `true`:
+
+```bash
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"slackSettings":{"replyOnlyWhenMentioned":true}}}'
+kubectl -n <namespace> patch communicationchannel <name> --type merge -p '{"spec":{"teamsSettings":{"replyOnlyWhenMentioned":true}}}'
+```
+
+Apply each patch only to a channel that already has that provider:
+`slackSettings.replyOnlyWhenMentioned` alone makes a channel a Slack channel
+for control-api (`hasSlackProviderEnabled` in
+`workflowApprovalMediumSlackVerificationService.ts`),
+and `teamsSettings.replyOnlyWhenMentioned` alone makes it a Teams channel
+(`workflowApprovalMediumTeamsVerificationService.ts`).
