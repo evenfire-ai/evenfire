@@ -23,7 +23,7 @@ export function approvalMediumAccountName(
   return account.displayName?.trim() || memberName
 }
 
-/** An active Slack or Teams identity of the user whose key has no account with a conversation. */
+/** An active Slack or Teams identity of the user; its key has no active account with a conversation. */
 export type ExternalChannelIdentityWithoutConversation = {
   id: string
   medium: 'slack' | 'teams'
