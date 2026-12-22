@@ -15,7 +15,6 @@ import { type MemberTransaction, signInOidcMember } from '../src/services/auth/o
 import {
   createAdminUser,
   createSilentInvitationForTeams,
-  googleLoginData,
   grantAgentAdditively,
   provisionMemberFromAdmin,
 } from '../src/services/directory/index.js'
@@ -287,15 +286,6 @@ const SITES: Site[] = [
     operator: () => operatorSub,
   },
   invitationAcceptance,
-  {
-    name: 'Google sign-in',
-    run: async (gateway, email) => {
-      const result = await googleLoginData({ gateway, email, name: 'New Member' })
-      if ('error' in result) throw new Error(`login refused: ${result.error}`)
-      return result.user.id
-    },
-    operator: userId => userId,
-  },
   adminCreation,
 ]
 

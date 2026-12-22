@@ -198,7 +198,6 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
       }
       const policy = await resolveEffectiveUserAccessPolicy()
       const login = await googleLoginData({
-        gateway,
         email: google.email,
         name: google.name,
         picture: google.picture,

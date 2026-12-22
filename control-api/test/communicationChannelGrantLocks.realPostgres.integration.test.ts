@@ -787,7 +787,7 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
       ])
 
       const email = `${person}@example.test`
-      const signedIn = await finish(start(googleLoginData({ gateway, email, name: 'signed in' })))
+      const signedIn = await finish(start(googleLoginData({ email, name: 'signed in' })))
       expect(signedIn).toMatchObject({ isNewUser: false, user: { id: person, name: 'signed in' } })
       const session = { userId: person!, email, authenticationMethods: ['google'] }
       await finish(start(createUserSession(session)))

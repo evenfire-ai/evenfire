@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { googleLoginData } from '../src/services/directory/login.js'
-import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const bcryptMock = vi.hoisted(() => ({ compare: vi.fn(), hash: vi.fn(async () => 'h') }))
 vi.mock('bcryptjs', () => ({ default: bcryptMock }))
@@ -51,7 +50,6 @@ describe('directory Google login without team memberships', () => {
       .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // findPendingInvitationMembership → none
 
     const result = await googleLoginData({
-      gateway: fakeChannelGateway({ channels: [] }),
       email: 'a@b.com',
       name: 'Ada',
     })
@@ -90,7 +88,6 @@ describe('directory Google login without team memberships', () => {
 
     await expect(
       googleLoginData({
-        gateway: fakeChannelGateway({ channels: [] }),
         email: 'retired@b.com',
         name: 'New name',
       })

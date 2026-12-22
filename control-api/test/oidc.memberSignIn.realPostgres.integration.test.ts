@@ -795,7 +795,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     // no accepted invitation to heal from and the role stays admin. That login
     // never heals a linked account is proven by the "does not restore the
     // teams of an account that OIDC sign-in re-created" tests.
-    const google = await googleLoginData({ gateway: fakeChannelGateway({ channels: [] }), email })
+    const google = await googleLoginData({ email })
 
     expect(google).toMatchObject({
       isNewUser: false,
@@ -1892,7 +1892,6 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-google')
 
       const google = await googleLoginData({
-        gateway: fakeChannelGateway({ channels: [] }),
         email: orphan.email,
       })
 
@@ -1944,7 +1943,6 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
 
       const google = await googleLoginData({
-        gateway: fakeChannelGateway({ channels: [] }),
         email: byGoogle.email,
       })
 
