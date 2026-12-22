@@ -1682,8 +1682,10 @@ and Telegram channels changes who gets an agent:
     `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a Google OAuth client whose
     audience is "Internal", so that only people of your organization can sign in
     with it.
-  - With `CONTROL_API_OIDC_ACCOUNT_CREATION=any_issuer_account`, everyone your
-    identity provider signs in gets an account.
+  - Your OIDC provider creates an account on a first sign-in: Entra ID always,
+    for people of your tenant; another provider when
+    `CONTROL_API_OIDC_ACCOUNT_CREATION` is `enabled`, for people who have the
+    required claim, or `any_issuer_account`, for everyone it signs in.
 
   If you do not want this for an agent, set all its channels to "Only selected
   members and teams".

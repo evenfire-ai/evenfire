@@ -253,8 +253,10 @@ account, so check who can create one:
   that the Google OAuth client of `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a
   client whose audience is "Internal", so that only people of your organization
   can sign in with it.
-- Your OIDC provider, for everyone it signs in, when
-  `CONTROL_API_OIDC_ACCOUNT_CREATION=any_issuer_account`.
+- Your OIDC provider, on a first sign-in. Entra ID always creates accounts for
+  people of your tenant. Another provider does so when
+  `CONTROL_API_OIDC_ACCOUNT_CREATION` is `enabled`, for people who have the
+  required claim, or `any_issuer_account`, for everyone it signs in.
 
 The new account gets the agents of all the channels that are open at that moment,
 and later the agent of every channel that you open. This also applies to a person
