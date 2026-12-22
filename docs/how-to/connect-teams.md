@@ -310,7 +310,16 @@ message in the same place instead:
 It gives no reason and no profile link, and it is posted at most once per
 conversation per day, however many people it applies to. When Teams does not say
 whether the private notice was delivered (a timeout or a server error), the bot
-posts nothing in public.
+posts nothing in public, and you get no second notice in that conversation for a
+day.
+
+When the bot cannot check your access at that moment, it says so:
+
+> Messages and button clicks sent here are not reaching the assistant right now. Wait a minute, then try again. If this keeps happening, contact your administrator.
+
+In a channel or a group chat only you see it, at most once a minute; in a 1:1
+chat it is a normal message. If Teams refuses to deliver it in private, the bot
+posts the same text in public, at most once a minute per conversation.
 
 ### Links without a conversation
 
