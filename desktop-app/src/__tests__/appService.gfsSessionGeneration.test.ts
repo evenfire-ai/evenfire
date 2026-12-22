@@ -32,7 +32,7 @@ describe('AppService GFS Move session generation', () => {
       role: 'member',
     }
     service.authClient = {
-      googleLogin: vi
+      passwordLogin: vi
         .fn()
         .mockResolvedValueOnce({ token: 'synthetic-session-a', me: userA })
         .mockResolvedValueOnce({ token: 'synthetic-session-b', me: userB }),
@@ -43,7 +43,7 @@ describe('AppService GFS Move session generation', () => {
       onSandboxUiSessionInvalidated?: () => void
       bindCurrentChatStore(userId: string): Promise<void>
     }
-    await service.googleLogin('google-token-a')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const outgoingGeneration = main.getSessionGeneration()
     const invalidated: Array<{ generation: number; outgoingUserId: string | null }> = []
     main.onSandboxUiSessionInvalidated = () => {
@@ -69,10 +69,12 @@ describe('AppService GFS Move session generation', () => {
     }
 
     let replacementPublished = false
-    const replacement = service.googleLogin('google-token-b').then(result => {
-      replacementPublished = true
-      return result
-    })
+    const replacement = service
+      .passwordLogin('user-b@example.test', 'synthetic-password')
+      .then(result => {
+        replacementPublished = true
+        return result
+      })
     try {
       await bindingStarted
       expect(invalidated).toEqual([
@@ -104,7 +106,7 @@ describe('AppService GFS Move session generation', () => {
       role: 'member',
     }
     service.authClient = {
-      googleLogin: vi
+      passwordLogin: vi
         .fn()
         .mockResolvedValueOnce({ token: 'synthetic-session-a', me })
         .mockResolvedValueOnce({ token: 'synthetic-session-b', me }),
@@ -124,9 +126,9 @@ describe('AppService GFS Move session generation', () => {
     const moveResource = vi.fn().mockResolvedValue({ resourceId: 'source-a', version: 9 })
     main.gfsClient = { moveResource }
 
-    await service.googleLogin('google-token-a')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const oldGeneration = main.getSessionGeneration()
-    await service.googleLogin('google-token-b')
+    await service.passwordLogin('user-b@example.test', 'synthetic-password')
 
     expect(main.getSessionGeneration()).toBeGreaterThan(oldGeneration)
     await expect(
@@ -149,12 +151,12 @@ describe('AppService GFS Move session generation', () => {
         role: 'member',
       }
       service.authClient = {
-        googleLogin: vi
+        passwordLogin: vi
           .fn()
           .mockResolvedValueOnce({ token: 'synthetic-session-a', me })
           .mockResolvedValueOnce({ token: 'synthetic-session-b', me }),
       } as never
-      await service.googleLogin('google-token-a')
+      await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
       let markRequestStarted!: () => void
       let releaseResponse!: () => void
@@ -213,7 +215,7 @@ describe('AppService GFS Move session generation', () => {
           8
         )
         await requestStarted
-        await service.googleLogin('google-token-b')
+        await service.passwordLogin('user-b@example.test', 'synthetic-password')
         expect(main.getSessionGeneration()).toBeGreaterThan(oldGeneration)
         releaseResponse()
 

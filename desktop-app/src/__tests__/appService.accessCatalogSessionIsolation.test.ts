@@ -23,7 +23,7 @@ type App = {
   sessionGeneration: number
   accessCatalog: Catalog | null
   rpcTokenManager: unknown
-  googleLogin(token: string): Promise<unknown>
+  passwordLogin(email: string, password: string): Promise<unknown>
   listPendingWorkflowApprovals(limit?: number): Promise<unknown[]>
   listWorkflows(): Promise<unknown>
   switchTeam(teamId: string): Promise<unknown>
@@ -75,7 +75,7 @@ async function setup(
     }
   }
   app.authClient = {
-    googleLogin: vi
+    passwordLogin: vi
       .fn()
       .mockResolvedValue(
         testLoginResult('synthetic-session-a', options.homeWithoutTeam ? home : meA)
@@ -120,7 +120,7 @@ async function setup(
       return { teamId: teamOf(token), agentNames: [`${teamOf(token)}-agent`], agents: [] }
     }),
   }
-  await app.googleLogin('synthetic-google-token')
+  await app.passwordLogin('user-a@example.test', 'synthetic-password')
   // Holds the next catalog build inside its team-agents request.
   const holdNextBuild = () => {
     const hold = { gate: deferred<void>(), started: deferred<void>() }
@@ -429,9 +429,9 @@ describe('access catalog: the session is replaced during a build', () => {
     expect(await settlesWithin(app.logout())).toBe(true)
     const otherUser = testSessionMe({ id: 'user-b', email: 'user-b@example.test', name: 'User B' })
     Object.assign(app.authClient as object, {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-b', otherUser)),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-b', otherUser)),
     })
-    await app.googleLogin('synthetic-google-token-b')
+    await app.passwordLogin('user-b@example.test', 'synthetic-password')
     expect(app.me?.id).toBe('user-b') // witness: the other user is signed in
     gate.resolve()
     expect(await pending).toEqual({ rejected: expect.stringContaining('stale_auth_epoch') })
@@ -465,11 +465,11 @@ describe('access catalog: the session is replaced during a build', () => {
     const generation = app.sessionGeneration
     expect(await settlesWithin(app.logout())).toBe(true)
     Object.assign(app.authClient as object, {
-      googleLogin: vi
+      passwordLogin: vi
         .fn()
         .mockResolvedValue(testLoginResult('synthetic-session-a2', testSessionMe())),
     })
-    await app.googleLogin('synthetic-google-token-a2')
+    await app.passwordLogin('user-a@example.test', 'synthetic-password')
     expect({ id: app.me?.id, team: app.me?.teamId, token: app.sessionToken }).toEqual({
       id: testSessionMe().id,
       team: 'team-a',

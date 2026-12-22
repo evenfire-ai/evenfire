@@ -271,14 +271,15 @@ type UploadScopeTestService = {
   startDesktopGfsUpload: ReturnType<typeof vi.fn>
   authClient: {
     passwordLogin: ReturnType<typeof vi.fn>
-    googleLogin: ReturnType<typeof vi.fn>
   }
   tokenStore: {
     clearSessionToken: ReturnType<typeof vi.fn>
     setSessionToken: ReturnType<typeof vi.fn>
   }
-  completePasswordLogin: (email: string, password: string) => ReturnType<AppService['googleLogin']>
-  googleLogin: AppService['googleLogin']
+  completePasswordLogin: (
+    email: string,
+    password: string
+  ) => ReturnType<AppService['passwordLogin']>
   listGfsUploadSessions: AppService['listGfsUploadSessions']
   getGfsUploadSnapshot: AppService['getGfsUploadSnapshot']
   pauseGfsUpload: AppService['pauseGfsUpload']
@@ -316,7 +317,6 @@ function authenticatedUploadService(statePath: string): UploadScopeTestService {
   service.desktopGfsUploadStatePath = async () => statePath
   service.authClient = {
     passwordLogin: vi.fn(),
-    googleLogin: vi.fn(),
   }
   service.tokenStore = {
     clearSessionToken: vi.fn().mockResolvedValue(undefined),
@@ -887,82 +887,69 @@ describe('AppService GFS upload security scope', () => {
     }
   })
 
-  it.each(['password', 'google'] as const)(
-    'aborts and awaits A uploads before %s login installs B credentials',
-    async loginKind => {
-      const root = await mkdtemp(join(tmpdir(), `evenfire-gfs-${loginKind}-login-fence-`))
-      try {
-        const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
-        const scope = scopedUploadRecord('92929292-9292-4292-8292-929292929292').scope
-        const nextMe = {
-          id: 'user-b',
-          email: 'b@example.test',
-          name: null,
-          picture: null,
-          teamId: 'team-b',
-          teamName: 'Team B',
-          role: null,
-        }
-        service.authClient.passwordLogin.mockResolvedValue({ token: 'token-b', me: nextMe })
-        service.authClient.googleLogin.mockResolvedValue({ token: 'token-b', me: nextMe })
+  it('aborts and awaits A uploads before password login installs B credentials', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'evenfire-gfs-password-login-fence-'))
+    try {
+      const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
+      const scope = scopedUploadRecord('92929292-9292-4292-8292-929292929292').scope
+      const nextMe = {
+        id: 'user-b',
+        email: 'b@example.test',
+        name: null,
+        picture: null,
+        teamId: 'team-b',
+        teamName: 'Team B',
+        role: null,
+      }
+      service.authClient.passwordLogin.mockResolvedValue({ token: 'token-b', me: nextMe })
 
-        let releaseAbort!: () => void
-        const abortReleased = new Promise<void>(resolve => {
-          releaseAbort = resolve
-        })
-        let sawAbort = false
-        const pending = service.runScopedLegacyGfsUpload(
-          scope,
-          (_token, signal) =>
-            new Promise((_resolve, reject) => {
-              signal.addEventListener('abort', () => {
-                sawAbort = true
-                void abortReleased.then(() => reject(signal.reason))
-              })
+      let releaseAbort!: () => void
+      const abortReleased = new Promise<void>(resolve => {
+        releaseAbort = resolve
+      })
+      let sawAbort = false
+      const pending = service.runScopedLegacyGfsUpload(
+        scope,
+        (_token, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              sawAbort = true
+              void abortReleased.then(() => reject(signal.reason))
             })
-        )
-        const pendingOutcome = pending.then(
-          () => 'resolved',
-          error => String(error instanceof Error ? error.message : error)
-        )
-        let loginSettled = false
-        const login = (
-          loginKind === 'password'
-            ? service.completePasswordLogin(
-                'b@example.test',
-                'password',
-                service.getSessionGeneration()
-              )
-            : service.googleLogin('google-id-token')
-        ).then(result => {
+          })
+      )
+      const pendingOutcome = pending.then(
+        () => 'resolved',
+        error => String(error instanceof Error ? error.message : error)
+      )
+      let loginSettled = false
+      const login = service
+        .completePasswordLogin('b@example.test', 'password', service.getSessionGeneration())
+        .then(result => {
           loginSettled = true
           return result
         })
 
-        await vi.waitFor(() => expect(sawAbort).toBe(true))
-        expect(loginSettled).toBe(false)
-        expect(service.sessionToken).toBe('token-a')
-        expect(service.tokenStore.setSessionToken).not.toHaveBeenCalled()
-        releaseAbort()
+      await vi.waitFor(() => expect(sawAbort).toBe(true))
+      expect(loginSettled).toBe(false)
+      expect(service.sessionToken).toBe('token-a')
+      expect(service.tokenStore.setSessionToken).not.toHaveBeenCalled()
+      releaseAbort()
 
-        await expect(pendingOutcome).resolves.toContain('authentication fence')
-        await expect(login).resolves.toMatchObject({
-          authenticated: true,
-          me: nextMe,
-          sessionGeneration: expect.any(Number),
-        })
-        expect(service.sessionToken).toBe('token-b')
-        expect(service.me).toEqual(nextMe)
-        expect(service.gfsDispatchBlocked).toBe(false)
-        expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith(
-          'token-b',
-          getActiveEnvKey()
-        )
-      } finally {
-        await rm(root, { recursive: true, force: true })
-      }
+      await expect(pendingOutcome).resolves.toContain('authentication fence')
+      await expect(login).resolves.toMatchObject({
+        authenticated: true,
+        me: nextMe,
+        sessionGeneration: expect.any(Number),
+      })
+      expect(service.sessionToken).toBe('token-b')
+      expect(service.me).toEqual(nextMe)
+      expect(service.gfsDispatchBlocked).toBe(false)
+      expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith('token-b', getActiveEnvKey())
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
-  )
+  })
 })
 
 describe('legacy GFS descriptor safety', () => {

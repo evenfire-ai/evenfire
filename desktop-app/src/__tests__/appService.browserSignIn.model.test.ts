@@ -48,7 +48,6 @@ const METHODS_PATH = '/api/v1/auth/methods'
 const REDEEM_PATH = '/api/v1/oidc/desktop-sign-in/redeem'
 const REDEEM_SIGNED_IN = 'POST /api/v1/oidc/desktop-sign-in/redeem signed-in'
 const PASSWORD_LOGIN_ROUTE = 'POST /api/v1/auth/password-login'
-const GOOGLE_LOGIN_ROUTE = 'POST /api/v1/auth/google'
 const HUB_SETUP_ROUTE = 'POST /api/v1/invitations-flow/desktop-setup/complete'
 const HUB_SETUP_PATH = '/api/v1/invitations-flow/desktop-setup/complete'
 const SIXTEEN_MINUTES_MS = 16 * 60 * 1000
@@ -187,7 +186,7 @@ type FirstBumpEvent = Readonly<{
  * G2-6: every first bump reachable while an attempt waits (state model §6), one per event, keyed
  * on its function (line numbers at this head): restore's commit (`restoreSavedSessionOnce`),
  * an environment change (`applyRuntimeEnvironmentChange`), a re-select of the active profile
- * (`selectRuntimeConfigWithGeneration`, same boundary), Google login, desktop setup and password
+ * (`selectRuntimeConfigWithGeneration`, same boundary), desktop setup and password
  * login (op 1 of each, with a failing answer so no later bump in the same op runs), logout, and
  * start's own bump.
  */
@@ -207,14 +206,6 @@ const EIGHT_FIRST_BUMPS: ReadonlyArray<FirstBumpEvent> = [
     label: 're-select of A (selectRuntimeConfigWithGeneration, same boundary)',
     run: harness => harness.service.selectRuntimeConfig(harness.envs.A.optionId),
     settles: 'resolves',
-  },
-  {
-    label: 'Google login, refused (googleLogin op 1)',
-    prepare: harness => {
-      harness.routes[GOOGLE_LOGIN_ROUTE] = unauthorized
-    },
-    run: harness => harness.service.googleLogin('fake-google-id-token'),
-    settles: /^401 Unauthorized/,
   },
   {
     label: 'password login, refused (passwordLogin op 1)',
@@ -547,8 +538,8 @@ describe('acknowledging an overdue attempt (D12)', () => {
 //   quiescence is vacuous with the fake store; the quit-drain scenarios check it.
 
 type Env = 'A' | 'B' | 'C'
-/** Whose session: the kept token's user, a password or Google login's, or the redeem's. */
-type Who = 'kept' | 'password' | 'google' | 'browser'
+/** Whose session: the kept token's user, a password login's, or the redeem's. */
+type Who = 'kept' | 'password' | 'browser'
 type OwnerHold = 'restoreTokenRead' | 'restoreChatBind' | 'installChatBind' | 'installTokenWrite'
 type Gap = 'Γ2' | 'Γ3' | 'Γ4' | 'Γ5' | 'Γ6' | 'Γ8'
 type WitnessEvent =
@@ -608,7 +599,7 @@ type Model = {
   stored: Who | null
   /** The restore's 5 s retry gate (`getSessionState`): the environment and wall time of its last try. */
   gate: { env: Env | null; atMs: number } | null
-  /** Logins in flight that count (D11): password, Google, and a redeem. */
+  /** Logins in flight that count (D11): password and a redeem. */
   count: number
   bumps: number
   lastId: number
@@ -682,7 +673,6 @@ const DEADLINE = BROWSER_SIGN_IN_DEADLINE_MS
 const RESTORE_RETRY_GATE_MS = 5_000
 const REDEEM_ROUTE = 'POST /api/v1/oidc/desktop-sign-in/redeem'
 const REFUSED_PASSWORD_EMAIL = 'refused-user-b@example.test'
-const REFUSED_GOOGLE_TOKEN = 'fake-google-id-token-refused'
 const NO_SNAPSHOT: BrowserSignInSnapshot = { attemptId: null, phase: 'idle' }
 
 /** The model's coverage witness (M3h): every pair below must be visited. */
@@ -890,7 +880,6 @@ function whoOfUser(userId: string | null): Who | null {
   if (userId === null) return null
   if (userId === harnessDriverUsers.restore.id) return 'kept'
   if (userId === harnessDriverUsers.password.id) return 'password'
-  if (userId === harnessDriverUsers.google.id) return 'google'
   if (userId === redeemUserId()) return 'browser'
   throw new Error(`model: no user known by the id ${userId}`)
 }
@@ -908,7 +897,6 @@ function whoOfToken(token: string | undefined, session: Who | null): Who | null 
   if (token === undefined) return null
   if (token === recordedSessionToken()) return 'browser'
   if (token.startsWith('fake-password-session-token-')) return 'password'
-  if (token.startsWith('fake-google-session-token-')) return 'google'
   if (token.startsWith('fake-switch-session-token-')) return session
   return 'kept'
 }
@@ -1600,7 +1588,6 @@ function deliverLaunchLinkCommand(randomState: string, code: string) {
 
 type BumpKind =
   | { kind: 'password'; ok: boolean }
-  | { kind: 'google'; ok: boolean }
   | { kind: 'logout'; viaLink: boolean }
   | { kind: 'select'; target: Env }
   | { kind: 'handoff'; target: Env }
@@ -1618,7 +1605,6 @@ type BumpKind =
 function bumpLabel(event: BumpKind): string {
   switch (event.kind) {
     case 'password':
-    case 'google':
       return `Bump(${event.kind}, ${event.ok ? 'ok' : 'refused'})`
     case 'logout':
       return `Bump(logout${event.viaLink ? ', evenfire://logout' : ''})`
@@ -1662,9 +1648,6 @@ function bumpAllowed(event: BumpKind, m: Readonly<Model>): boolean {
       return m.env !== null
     case 'deleteActive':
       return m.env !== null && m.profiles.length >= 2
-    case 'google':
-      // With no environment configured, Google login would go to the built-in default endpoint.
-      return m.env !== null
     case 'switchTeam':
       return m.session !== null
     default:
@@ -1740,11 +1723,6 @@ function issueBump(real: Real, event: BumpKind, m: Readonly<Model>): Tracked<unk
           'fake-password'
         )
       )
-    case 'google':
-      return startTracking(
-        real,
-        service.googleLogin(event.ok ? 'fake-google-id-token' : REFUSED_GOOGLE_TOKEN)
-      )
     case 'logout':
       if (event.viaLink) {
         // E20: `evenfire://logout` reaches the same `AppService.logout()` (`main.ts:120-123`).
@@ -1816,11 +1794,10 @@ function bumpCommand(event: BumpKind) {
       await drain(real, m)
       let expected: Expected = SESSION_RESOLVES
       switch (event.kind) {
-        case 'password':
-        case 'google': {
+        case 'password': {
           bump(m)
           if (m.env === null) {
-            // Password login's op 1 bumps, then finds no environment (Google is not issued here).
+            // Password login's op 1 bumps, then finds no environment.
             expected = { settles: 'rejects', code: /^desktop_setup_required$/ }
           } else if (event.ok) {
             signIn(m, event.kind)
@@ -1828,7 +1805,7 @@ function bumpCommand(event: BumpKind) {
           } else {
             expected = {
               settles: 'rejects',
-              code: event.kind === 'password' ? /httpStatus=401$/ : /^401 Unauthorized/,
+              code: /httpStatus=401$/,
             }
           }
           break
@@ -2534,7 +2511,6 @@ const ENV_ARB = fc.constantFrom<Env>('A', 'B', 'C')
 function commandArbitrary(): fc.Arbitrary<fc.AsyncCommand<Model, Real>> {
   const bumpKinds: fc.Arbitrary<BumpKind> = fc.oneof(
     fc.boolean().map(ok => ({ kind: 'password' as const, ok })),
-    fc.boolean().map(ok => ({ kind: 'google' as const, ok })),
     fc.boolean().map(viaLink => ({ kind: 'logout' as const, viaLink })),
     ENV_ARB.map(target => ({ kind: 'select' as const, target })),
     ENV_ARB.map(target => ({ kind: 'handoff' as const, target })),
@@ -2729,16 +2705,11 @@ async function runModel(
     vi.setSystemTime(harness.clock.now())
     const runtimeConfig = await import('../config.js')
     const answerPassword = harness.routes[PASSWORD_LOGIN_ROUTE]
-    const answerGoogle = harness.routes[GOOGLE_LOGIN_ROUTE]
-    if (!answerPassword || !answerGoogle) throw new Error('model: the harness has no login routes')
+    if (!answerPassword) throw new Error('model: the harness has no password login route')
     harness.routes[PASSWORD_LOGIN_ROUTE] = request =>
       (request.body as { email?: string }).email === REFUSED_PASSWORD_EMAIL
         ? unauthorized()
         : answerPassword(request)
-    harness.routes[GOOGLE_LOGIN_ROUTE] = request =>
-      (request.body as { idToken?: string }).idToken === REFUSED_GOOGLE_TOKEN
-        ? unauthorized()
-        : answerGoogle(request)
     harness.routes[HUB_SETUP_ROUTE] = setupNotFound
     const real: Real = {
       harness,

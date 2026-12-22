@@ -114,7 +114,6 @@ declare global {
           expectedSessionGeneration?: number
         ) => Promise<DesktopRuntimeConfigState>
         deleteRuntimeConfig: (optionId: string) => Promise<DesktopRuntimeConfigState>
-        googleLogin: (idToken: string) => Promise<SessionState>
         passwordLogin: (email: string, password: string) => Promise<PasswordLoginResult>
         getLoginMethods: () => Promise<LoginMethodsAnswer>
         startBrowserSignIn: () => Promise<BrowserSignInStartResult>

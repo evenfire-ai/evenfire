@@ -278,10 +278,10 @@ export type BrowserSignInHarnessOptions = Readonly<{
  * Answers outside the feature contract (G-5). Their bodies reuse the existing suites':
  * `authTestFixtures.ts` (`testSessionMe`, `testTeamSwitchResult`), the users of
  * `appService.setupRestoreRace.test.ts`, and the bare 401 of
- * `appService.devEdgeCompatibility.test.ts`. The password and Google login answers are
- * `LoginResult`, `{ token, me }` (`src/types.ts:82-85`), which `AuthClient.passwordLogin` and
- * `AuthClient.googleLogin` return as they are. The `/health` answer is `{ status: 'ok' }`, as
- * `appService.discoveryLifecycle.test.ts:309` serves it. Each driver has its own user, so the
+ * `appService.devEdgeCompatibility.test.ts`. The password login answer is a
+ * `LoginResult`, `{ token, me }` (`src/types.ts:82-85`), which `AuthClient.passwordLogin` returns
+ * as it is. The `/health` answer is `{ status: 'ok' }`, as
+ * `appService.discoveryLifecycle.test.ts` serves it. Each driver has its own user, so the
  * chat-store binder can tell the call sites apart by the user id it binds (N-5).
  */
 export const harnessDriverUsers = Object.freeze({
@@ -293,13 +293,6 @@ export const harnessDriverUsers = Object.freeze({
     name: 'User B',
     teamId: 'team-b',
     teamName: 'Team B',
-  }),
-  google: testSessionMe({
-    id: 'user-c',
-    email: 'user-c@example.test',
-    name: 'User C',
-    teamId: 'team-c',
-    teamName: 'Team C',
   }),
 })
 
@@ -475,7 +468,6 @@ export async function createBrowserSignInHarness(
     harnessDriverUsers.restore.id,
     redeemUserId,
     harnessDriverUsers.password.id,
-    harnessDriverUsers.google.id,
   ]
   if (new Set(binderUserIds).size !== binderUserIds.length) {
     throw new Error(`the binder's user ids are not distinct: ${binderUserIds.join(', ')}`)
@@ -511,7 +503,7 @@ export async function createBrowserSignInHarness(
   const keychainCalls: SeqRecord<KeychainCall>[] = []
   const sessionsByToken = new Map<string, SessionMe>()
   const switchTokens = new Set<string>()
-  const issued = { password: 0, google: 0, switch: 0 }
+  const issued = { password: 0, switch: 0 }
 
   const consoleSpies = CONSOLE_LEVELS.map(level => {
     const original = console[level].bind(console)
@@ -614,8 +606,6 @@ export async function createBrowserSignInHarness(
       edgeResponse(readEdgeRecord('POST /api/v1/oidc/desktop-sign-in/redeem signed-in')),
     'POST /api/v1/auth/password-login': () =>
       json(200, { token: issueToken('password'), me: harnessDriverUsers.password }),
-    'POST /api/v1/auth/google': () =>
-      json(200, { token: issueToken('google'), me: harnessDriverUsers.google }),
     'GET /api/v1/me': request => {
       const me = sessionsByToken.get(bearerToken(request))
       return me ? json(200, me) : json(401, { error: 'Unauthorized' })
