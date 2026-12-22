@@ -1,11 +1,6 @@
 import { controlApiRequest } from '../controlApiClient.js'
 import { TeamRole } from '../types.js'
 
-export type GoogleLoginInput = {
-  idToken: string
-  sessionContract?: 'v2'
-}
-
 type LoginResult = {
   token: string
   me: {
@@ -17,28 +12,16 @@ type LoginResult = {
     teamName: string | null
     role: TeamRole
   }
-  isNewUser: boolean
-}
-
-export async function loginWithGoogle(google: GoogleLoginInput): Promise<LoginResult> {
-  const payload = await controlApiRequest<LoginResult>('POST', '/external/auth/google-login', {
-    body: google,
-  })
-  return payload
 }
 
 export async function loginWithPassword(
   email: string,
   password: string,
   sessionContract?: 'v2'
-): Promise<Omit<LoginResult, 'isNewUser'>> {
-  const payload = await controlApiRequest<Omit<LoginResult, 'isNewUser'>>(
-    'POST',
-    '/external/auth/password-login',
-    {
-      body: { email, password, ...(sessionContract ? { sessionContract } : {}) },
-    }
-  )
+): Promise<LoginResult> {
+  const payload = await controlApiRequest<LoginResult>('POST', '/external/auth/password-login', {
+    body: { email, password, ...(sessionContract ? { sessionContract } : {}) },
+  })
   return payload
 }
 
