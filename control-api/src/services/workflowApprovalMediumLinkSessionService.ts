@@ -338,11 +338,12 @@ async function confirmMediumLinkSessionInTransaction(
 /**
  * The key's identity for a code confirm, before the account write; the caller
  * holds the key lock. Another user's active identity refuses the confirm; this
- * user's is kept; this user's `user_unlink` row is re-activated with
- * `origin = 'code'`; otherwise a new `origin = 'code'` identity is inserted.
- * `written` tells the caller that a row changed: a refused account write then
- * rolls the confirm back, and an accepted one is followed by the delete of the
- * key's unmatched rows in every channel.
+ * user's email link becomes a code link in place, and a code link is kept; this
+ * user's `user_unlink` row is re-activated with `origin = 'code'`; otherwise a
+ * new `origin = 'code'` identity is inserted. `written` tells the caller that a
+ * row changed: a refused account write then rolls the confirm back, and an
+ * accepted one is followed by the delete of the key's unmatched rows in every
+ * channel.
  */
 async function writeCodeIdentity(
   db: DbClient,
@@ -354,7 +355,13 @@ async function writeCodeIdentity(
   const active = rows.find(candidate => candidate.disabledAt === null)
   if (active) {
     if (active.userId !== userId) return { ok: false, error: 'medium_identity_already_bound' }
-    return { ok: true, written: false }
+    const confirmed = await db.query(
+      `UPDATE external_channel_identities
+          SET origin = 'code'
+        WHERE id = $1 AND origin = 'email'`,
+      [active.id]
+    )
+    return { ok: true, written: confirmed.rowCount === 1 }
   }
   const unlinked = rows.find(
     candidate => candidate.userId === userId && candidate.disabledReason === 'user_unlink'
