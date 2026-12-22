@@ -45,6 +45,10 @@ const describeRealPostgres = adminUrl ? describe : describe.skip
 const ACTIVE_WORKSPACE = 'T0ACTIVE1'
 const ENDED_WORKSPACE = 'T0ENDED1'
 const ENDED_TENANT = '7d0c1f52-0000-4000-8000-00000000e0ed'
+const ENDED_OBJECT_IDS = [
+  '7d0c1f52-0000-4000-8000-00000000acc1',
+  '7d0c1f52-0000-4000-8000-00000000acc2',
+] as const
 
 type DisableReason = 'user_unlink' | 'admin_removal' | 'retire' | 'email_revalidation'
 
@@ -142,14 +146,14 @@ describeRealPostgres('Ended External channel links of a member (real PostgreSQL)
       userId: ana,
       medium: 'teams',
       scope: ENDED_TENANT,
-      account: '7d0c1f52-0000-4000-8000-00000000acc1',
+      account: ENDED_OBJECT_IDS[0],
       ended: { reason: 'email_revalidation', at: '2026-12-04T10:00:00.123Z' },
     })
     const retired = await insertIdentity({
       userId: ana,
       medium: 'teams',
       scope: ENDED_TENANT,
-      account: '7d0c1f52-0000-4000-8000-00000000acc2',
+      account: ENDED_OBJECT_IDS[1],
       ended: { reason: 'retire', at: '2026-12-01T10:00:00.000Z' },
     })
     const removed = await insertIdentity({
@@ -201,7 +205,14 @@ describeRealPostgres('Ended External channel links of a member (real PostgreSQL)
         { id: retired, medium: 'teams', reason: 'retire', endedAt: '2026-12-01T10:00:00.000Z' },
       ],
     })
-    for (const absent of [ENDED_WORKSPACE, ENDED_TENANT, 'U0ENDED', 'acc1', 'example.test', bobs]) {
+    for (const absent of [
+      ENDED_WORKSPACE,
+      ENDED_TENANT,
+      'U0ENDED',
+      ...ENDED_OBJECT_IDS,
+      'example.test',
+      bobs,
+    ]) {
       expect(page.text).not.toContain(absent)
     }
 
