@@ -41,7 +41,7 @@ const TEAMS_MENTION_RULE_CLAUSES = [
   'In a channel or a group chat, mention the bot.',
   'In a group chat, quoting one of its messages also works.',
   'In a channel thread the bot follows alone, a reply that names no other bot is answered without a mention.',
-  'A reply there that names another bot is not answered, and the thread becomes shared: each reply then needs a mention.',
+  'A reply there that names another bot is answered only if it also mentions this bot, and the thread becomes shared: each reply then needs a mention.',
   "Typed approval commands need the bot's name in every channel and group chat; the approval buttons do not.",
   'A one-to-one chat needs no mention.',
   'Quotes and replies without a mention reach the bot only when the Teams app has the permissions ChatMessage.Read.Chat and ChannelMessage.Read.Group.',
