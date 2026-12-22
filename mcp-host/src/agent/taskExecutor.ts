@@ -752,7 +752,9 @@ export class TaskExecutor {
       const hasAttachmentIngestErrors = (msg?.attachmentIngestErrors?.length ?? 0) > 0
       const rawUserInput = msg?.content || this.task.conversationHistory[0]?.content || ''
       // What people and the model read: the stored turn and the session title.
-      // Decisions about the text read `rawUserInput`, which holds ids, not names.
+      // Decisions about the text read `rawUserInput`, the text before
+      // channel-reader put names in it. It can still hold a name Slack sent,
+      // such as the author of a forwarded message.
       const shownUserInput = msg?.readableContent ?? rawUserInput
 
       if (isExternalChannelMsg && (msg.providerIdentity || hasChannelAttachmentIds)) {

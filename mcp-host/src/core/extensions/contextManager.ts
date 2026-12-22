@@ -201,9 +201,10 @@ function withSystemPrompt(
 
 /**
  * The text a pressure count adds to the messages: the system prompt and the
- * loop's model-only text (the channel context block, which the reasoning call
- * carries on a projected copy of a user message). Neither is part of
- * `messages`; both share the request cap, so both are counted.
+ * loop's model-only text (the channel context block or, on a Slack turn without
+ * one, the sentences that still apply, such as the one about names; the
+ * reasoning call carries it on a projected copy of a user message). Neither is
+ * part of `messages`; both share the request cap, so both are counted.
  */
 function countedRequestText(options: ContextManageOptions | undefined): string | undefined {
   const parts = [options?.systemPrompt, options?.modelOnlyText].filter(

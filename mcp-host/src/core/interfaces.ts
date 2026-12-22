@@ -317,8 +317,9 @@ export interface ContextManageOptions {
 
   /**
    * Model-only text the loop projects onto the next request (the Slack channel
-   * context block). Like `systemPrompt` it is not part of `messages` yet
-   * shares the request cap, so pressure counts it the same way.
+   * context block or, on a Slack turn without one, the sentences that still
+   * apply, such as the one about names). Like `systemPrompt` it is not part of
+   * `messages` yet shares the request cap, so pressure counts it the same way.
    */
   modelOnlyText?: string
 }
