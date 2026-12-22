@@ -10,7 +10,9 @@
  * - approval resume warm and cold: one case per suspension kind (approval gate,
  *   guardrail ask, connect_required). Warm resumes the same executor, whose
  *   task still holds `channelContext`; cold rebuilds the task from the
- *   persisted approval the way `AgentStateMachine.bootstrap` does.
+ *   persisted approval the way `AgentStateMachine.bootstrap` does. A resume
+ *   without a channel context (cold, or warm on a direct message) carries only
+ *   the sentence about names.
  * - approved call without saved context: the branch of `resumeAfterApproval`
  *   that re-runs the agent loop when the approval has no context snapshot.
  */
@@ -27,7 +29,7 @@ import type { SingleTurnProvider } from '../../llm/types'
 import { MessageQueue } from '../../queue'
 import type { Task } from '../../queue/types'
 import type { ChannelContext } from '../../server/types'
-import { CHANNEL_CONTEXT_FRAMING_SENTENCE } from '../channelContext'
+import { CHANNEL_CONTEXT_FRAMING_SENTENCE, NAMES_SENTENCE } from '../channelContext'
 import { CronScheduler } from '../cronScheduler'
 import { TaskExecutor, type TaskExecutorDeps } from '../taskExecutor'
 
@@ -111,11 +113,20 @@ function blocksIn(messages: ChatMessage[]): string[] {
   return fences
 }
 
+/** How often the sentence about names is in the messages one reasoning call received. */
+function namesSentencesIn(messages: ChatMessage[]): number {
+  return messages.map(messageText).join('\n').split(NAMES_SENTENCE).length - 1
+}
+
 function serialized(value: unknown): string {
   return JSON.stringify(value) ?? ''
 }
 
-async function startSuspended(kind: SuspensionKind) {
+/** `context` is null for a message that never had one, such as a direct message. */
+async function startSuspended(
+  kind: SuspensionKind,
+  context: ChannelContext | null = channelContext()
+) {
   const manager = new ConversationManager()
   const lifecycle = new TaskLifecycle()
   const scheduler = new CronScheduler(new MessageQueue(), {
@@ -143,7 +154,7 @@ async function startSuspended(kind: SuspensionKind) {
         providerWorkspaceId: 'slack-workspace-1',
         providerChannelId: 'slack-channel',
       },
-      channelContext: channelContext(),
+      ...(context ? { channelContext: context } : {}),
     },
     conversationHistory: [{ role: 'user', content: 'list the files', timestamp: new Date() }],
     responseCallback: vi.fn(async () => undefined),
@@ -402,7 +413,32 @@ describe('Slack channel context in TaskExecutor', () => {
         expect(blocksIn(messages)).toHaveLength(0)
         expect(serialized(messages)).not.toContain(CHANNEL_CONTEXT_FRAMING_SENTENCE)
         expect(serialized(messages)).not.toContain(CONTEXT_MARKER)
+        expect(namesSentencesIn(messages)).toBe(1)
         // The resumed call still carries the user's request.
+        expect(serialized(messages)).toContain('list the files')
+      }
+    })
+
+    it.each(kinds)('warm, a direct message: only the sentence about names: %s', async kind => {
+      const run = await startSuspended(kind, null)
+      expect(run.task.sourceMessage?.channelContext).toBeUndefined()
+      expect(namesSentencesIn(run.seen[0])).toBe(1)
+      // The resume replays a saved snapshot, which does not hold the sentence.
+      expect(run.pending.context_snapshot?.length).toBeGreaterThan(0)
+      expect(serialized(run.pending.context_snapshot)).toContain('list the files')
+      expect(serialized(run.pending.context_snapshot)).not.toContain(NAMES_SENTENCE)
+      const seenBeforeResume = run.seen.length
+
+      await run.executor.resumeAfterApproval(false, 'slack-user-1', resumeShell(kind))
+
+      expect(run.executor.executorState).toBe('completed')
+      expect(run.deps.onFail).not.toHaveBeenCalled()
+      const resumed = run.seen.slice(seenBeforeResume)
+      // Witness: the resumed loop called reasoning.
+      expect(resumed.length).toBeGreaterThanOrEqual(1)
+      for (const messages of resumed) {
+        expect(namesSentencesIn(messages)).toBe(1)
+        expect(blocksIn(messages)).toHaveLength(0)
         expect(serialized(messages)).toContain('list the files')
       }
     })
