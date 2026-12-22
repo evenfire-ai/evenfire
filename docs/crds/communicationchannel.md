@@ -11,8 +11,8 @@
 CommunicationChannel defines one or more communication channel groups (Telegram,
 Email, Slack, Microsoft Teams) and who can talk to the agent there: `spec.access` for
 Telegram, Slack and Teams, and the address list of each group for Email. The channel-reader service
-watches these CRDs, polls each configured channel for new messages from
-authorized senders, and forwards them to the mcp-host.
+watches these CRDs, receives the new messages of each configured channel, and
+forwards to the mcp-host those whose sender may talk to the agent.
 Telegram personal approval accounts are verified separately from Profile UI.
 
 ## Spec Fields

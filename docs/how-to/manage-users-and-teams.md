@@ -284,7 +284,7 @@ cancel a pending invitation on the Members tab.
 many there are. When a team has the agent, the number includes people who have it
 only through the team. To give the agent to all of them, restrict the channel and
 save, then change it back to "Everyone in Evenfire" and save. This also gives it
-back to people you removed. Two cases need it:
+back to people you removed. Four cases need it:
 
 - You deleted the agent, left its channel open, and created the agent again.
   Members who joined in between do not have it. If you select people while you
@@ -292,6 +292,10 @@ back to people you removed. Two cases need it:
 - You opened the channel with `kubectl`, by setting `spec.access.mode` to
   `workspace`. That gives the agent to nobody. People who already have the agent
   can talk to it in the channel, and members who join later get it.
+- The save that opened the channel ended in an error or its answer was lost. The
+  channel can then be open although nobody received the agent. Saving it again
+  does not give the agent, because the channel is already open.
+- The member's account was created while the channel was being opened.
 
 Keep channels in the `channels` namespace, where the Control UI creates them. An
 open channel that you create with `kubectl` in another namespace admits the
