@@ -60,8 +60,7 @@ function answer(status: number, statusText: string, body: Record<string, unknown
 const SLACK_APP_SHARED_TEXT =
   'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
   'Each External channel needs its own Slack app. Enter the bot token of another Slack app in this ' +
-  "channel's credentials and save again. If a channel named here does not use Slack, clear its " +
-  'Slack bot token first: on its Edit page, choose Slack as the provider, clear the token and save.'
+  "channel's credentials and save again, or replace the bot token of the channel named here."
 const slackAppShared = () =>
   answer(409, 'Conflict', {
     code: 'slack_app_shared',
@@ -2982,6 +2981,82 @@ describe('EditCommunicationChannelPage combined save order', () => {
   it.each(VARIANTS)('case 17: the crd_outdated 409 after the write, %s', async variant => {
     const { server, firstBody } = await unknownSpecOutcome(variant, crdOutdated)
     await expectUnknownOutcome(server, variant, firstBody, `409 Conflict - ${CRD_OUTDATED_TEXT}`)
+  })
+
+  it('case 18: the 503 Slack app check after a stored token, and after a failed one', async () => {
+    const server = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT spec', error: slackAppCheckUnavailable() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(saveMessage()).not.toContain('may not')
+    expect(navigation.push).not.toHaveBeenCalled()
+
+    cleanup()
+    vi.clearAllMocks()
+    const failed = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    failed.faults.push(
+      { request: 'PUT key slack-bot-token', error: new Error('write failed') },
+      { request: 'PUT spec', error: slackAppCheckUnavailable() }
+    )
+    await save(failed)
+
+    expect(requests(failed, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
+    expect(saveMessage()).toBe(
+      `Channel settings were not saved: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT} ` +
+        'Slack Bot User OAuth Token save failed: write failed.'
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('a refused Slack app check after a stored token says the credential was saved', async () => {
+    const shared = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    shared.faults.push({ request: 'PUT spec', error: slackAppShared() })
+    await save(shared)
+
+    expect(requests(shared, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: ${SHARED_ERROR}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+
+    cleanup()
+    vi.clearAllMocks()
+    const rejected = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    rejected.faults.push({ request: 'PUT spec', error: slackBotTokenRejected() })
+    await save(rejected)
+
+    expect(requests(rejected, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: 400 Bad Request - ${SLACK_BOT_REJECTED_TEXT}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('a 503 of the spec PUT without the Slack app check code is an unknown outcome that offers Retry Save', async () => {
+    const plain503 = () => answer(503, 'Service Unavailable', { error: 'Service Unavailable' })
+    const { server, firstBody } = await unknownSpecOutcome('stored replacement', plain503)
+    await expectUnknownOutcome(
+      server,
+      'stored replacement',
+      firstBody,
+      '503 Service Unavailable - Service Unavailable.'
+    )
   })
 
   it('case 19: after a refused spec the stored key list is read again, and a failed read shows in the panel', async () => {
