@@ -7,9 +7,9 @@ export type ReleaseManifest = {
 }
 
 export const releaseManifest: ReleaseManifest = {
-  releaseId: 'v0.13.0',
-  externalRestApiVersion: '0.1.221',
-  rpcProxyVersion: '0.1.185',
-  desktopVersion: '0.13.0',
+  releaseId: 'v0.14.0',
+  externalRestApiVersion: '0.1.222',
+  rpcProxyVersion: '0.1.186',
+  desktopVersion: '0.14.0',
   minimumDesktopVersion: '0.1.252',
 }

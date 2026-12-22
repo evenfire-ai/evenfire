@@ -6,6 +6,7 @@ describe('wireWorkflowApprovalRuntimeRoutes', () => {
   it('registers provider approval and notification routes for workflow runtime mcp-hosts', () => {
     const server = {
       onProviderMessageAuthorization: vi.fn(),
+      onSlackContextSenders: vi.fn(),
       onProviderWorkflowApprovalDecision: vi.fn(),
       onProviderWorkflowApprovalResolve: vi.fn(),
       onWorkflowApprovalNotificationClaim: vi.fn(),
@@ -15,6 +16,7 @@ describe('wireWorkflowApprovalRuntimeRoutes', () => {
     }
     const handlers = {
       providerMessageAuthorization: vi.fn(),
+      slackContextSenders: vi.fn(),
       providerWorkflowApprovalDecision: vi.fn(),
       providerWorkflowApprovalResolve: vi.fn(),
       workflowApprovalNotificationClaim: vi.fn(),
@@ -28,6 +30,7 @@ describe('wireWorkflowApprovalRuntimeRoutes', () => {
     expect(server.onProviderMessageAuthorization).toHaveBeenCalledWith(
       handlers.providerMessageAuthorization
     )
+    expect(server.onSlackContextSenders).toHaveBeenCalledWith(handlers.slackContextSenders)
     expect(server.onProviderWorkflowApprovalDecision).toHaveBeenCalledWith(
       handlers.providerWorkflowApprovalDecision
     )

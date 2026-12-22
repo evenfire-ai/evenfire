@@ -126,6 +126,9 @@ function fakeAdapter(channelType: FakeAdapter['channelType']): FakeAdapter {
       state.pendingMessages.delete(channelId)
       return messages
     }),
+    // The Slack context read (PR11) of a mention finds an empty conversation.
+    readHistory: vi.fn(async () => []),
+    readThread: vi.fn(async () => undefined),
     sendMessage: vi.fn(async () => 'fixture-sent-message'),
     editMessage: vi.fn(async () => undefined),
   }

@@ -1,4 +1,9 @@
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import { config } from '../src/config.js'
+import type { K8sGateway } from '../src/k8s.js'
+import * as slackAuthTestModule from '../src/services/slackAuthTest.js'
+import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSlackAuthTest.js'
 
 // Boots the real main.ts with every collaborator it starts replaced by a
 // stub, to see where the shared-workspace startup report is wired.
@@ -128,5 +133,145 @@ describe('control-api startup wiring of the shared-workspace report', () => {
     // The report never settles, and boot still reached the enrollment after it.
     expect(order).toEqual(['server.start', 'slack-shared-workspace-check', 'boot-enrollment'])
     expect(exit).not.toHaveBeenCalled()
+  })
+})
+
+// The wiring test above replaces the report module; the report itself runs
+// here from the real module, against a CommunicationChannel and Secret stub
+// and a local Slack auth.test fake.
+describe('startup report of a channel without credentialsSecretRef', () => {
+  const WORKSPACE = 'T0FIXTURE1'
+  const BOT_USER = 'U0FIXTUREBOT'
+  let fake: FakeSlackAuthTest
+  let previousSlackApiRoot: string
+
+  beforeAll(async () => {
+    fake = await startFakeSlackAuthTest()
+    previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = fake.baseUrl
+  })
+
+  afterAll(async () => {
+    config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+    await fake.close()
+  })
+
+  function stubCluster(
+    channels: Array<{ name: string; spec: Record<string, unknown> }>,
+    secrets: Record<string, string | null>
+  ) {
+    const gateway = {
+      listResource: vi.fn(async () =>
+        channels.map(channel => ({
+          metadata: { name: channel.name, namespace: 'channels' },
+          spec: channel.spec,
+        }))
+      ),
+      getSecret: vi.fn(async (name: string) => {
+        const token = secrets[name]
+        if (token === undefined) throw Object.assign(new Error('not found'), { statusCode: 404 })
+        return {
+          data: token === null ? {} : { 'slack-bot-token': Buffer.from(token).toString('base64') },
+        }
+      }),
+    }
+    return gateway
+  }
+
+  const slackChannelSpec = (secret?: string) => ({
+    hostRef: 'agent-a',
+    ...(secret ? { credentialsSecretRef: { name: secret } } : {}),
+    slackSettings: { botHandle: 'Fixture Bot', replyInThreads: true },
+  })
+
+  it('channel without credentialsSecretRef: reads cc-<name>-credentials and reports the channel by its workspace and bot user', async () => {
+    fake.reset()
+    const actual = await vi.importActual<
+      typeof import('../src/services/slackSharedWorkspaceCheck.js')
+    >('../src/services/slackSharedWorkspaceCheck.js')
+    const token = `xoxb-fixture-startup-${randomUUID()}`
+    fake.identity(token, WORKSPACE, BOT_USER)
+    // Two channels of one Slack app: the one without a Secret name is paired
+    // with the named one only when its default Secret was read.
+    const gateway = stubCluster(
+      [
+        { name: 'no-ref', spec: slackChannelSpec() },
+        { name: 'named', spec: slackChannelSpec('named-credentials') },
+      ],
+      { 'cc-no-ref-credentials': token, 'named-credentials': token }
+    )
+    const error = vi.spyOn(actual.slackSharedWorkspaceLogger, 'error')
+    const info = vi.spyOn(actual.slackSharedWorkspaceLogger, 'info')
+    try {
+      await actual.runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+      // Witness: the default Secret was read.
+      expect(gateway.getSecret).toHaveBeenCalledWith('cc-no-ref-credentials', 'channels')
+      expect(error.mock.calls.map(call => call[0])).toEqual([
+        {
+          event: 'slack_shared_app',
+          channels: ['channels/no-ref', 'channels/named'],
+          workspaces: [WORKSPACE],
+        },
+      ])
+      expect(info.mock.calls.map(call => call[0])).toEqual([
+        {
+          event: 'slack_shared_workspace_startup_check',
+          slackChannels: 2,
+          unreadableChannels: 0,
+          sharedAppPairs: 1,
+          workspaceMismatches: 0,
+        },
+      ])
+      // The startup report and the classification read share one producer:
+      // the same channel gives the same identity through the helper.
+      const [noRef] = actual.slackChannelsOf(await gateway.listResource())
+      await expect(
+        actual.readSlackChannelBotIdentity(
+          gateway as unknown as K8sGateway,
+          noRef!,
+          slackAuthTestModule.slackAuthTest
+        )
+      ).resolves.toEqual({ channelRef: 'channels/no-ref', teamId: WORKSPACE, userId: BOT_USER })
+    } finally {
+      error.mockRestore()
+      info.mockRestore()
+    }
+  })
+
+  it('channel without credentialsSecretRef and no default Secret token: slack_bot_token_missing, as at the base', async () => {
+    fake.reset()
+    const actual = await vi.importActual<
+      typeof import('../src/services/slackSharedWorkspaceCheck.js')
+    >('../src/services/slackSharedWorkspaceCheck.js')
+    const gateway = stubCluster(
+      [
+        { name: 'no-ref', spec: slackChannelSpec() },
+        { name: 'no-token', spec: slackChannelSpec() },
+      ],
+      { 'cc-no-token-credentials': null }
+    )
+    const error = vi.spyOn(actual.slackSharedWorkspaceLogger, 'error')
+    try {
+      await actual.runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+      expect(gateway.getSecret).toHaveBeenCalledWith('cc-no-ref-credentials', 'channels')
+      expect(gateway.getSecret).toHaveBeenCalledWith('cc-no-token-credentials', 'channels')
+      expect(error.mock.calls.map(call => call[0])).toEqual([
+        {
+          event: 'slack_shared_workspace_startup_auth_test_failed',
+          channel: 'channels/no-ref',
+          providerError: 'slack_bot_token_missing',
+        },
+        {
+          event: 'slack_shared_workspace_startup_auth_test_failed',
+          channel: 'channels/no-token',
+          providerError: 'slack_bot_token_missing',
+        },
+      ])
+      expect(fake.requests).toEqual([])
+    } finally {
+      error.mockRestore()
+    }
   })
 })

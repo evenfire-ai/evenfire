@@ -51,6 +51,8 @@ vi.mock('../src/services/directory/index.js', () => ({
 }))
 
 const TEST_ADMIN_SUB = '11111111-1111-4111-8111-111111111111'
+// User ids in the path are UUIDs: the admin users router refuses any other value.
+const USER_1 = '66666666-6666-4666-8666-666666666601'
 const gatewayStub = { listResource: vi.fn(async () => []) }
 
 function createApp() {
@@ -78,19 +80,23 @@ describe('routes/admin agent grants', () => {
     gatewayStub.listResource.mockImplementation(async plural =>
       plural === 'hosts' ? [{ metadata: { name: 'agent-live' } }] : []
     )
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-live', 'agent-old'] })
+    svc.getUserAgents.mockResolvedValue({
+      userId: USER_1,
+      agentNames: ['agent-live', 'agent-old'],
+    })
     svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['agent-live', 'agent-old'] })
     const app = createApp()
 
     await request(app)
-      .get('/admin/users/u1/agents')
+      .get(`/admin/users/${USER_1}/agents`)
       .expect(200)
       .expect({
-        userId: 'u1',
+        userId: USER_1,
         agentNames: ['agent-live'],
         deletedAgentNames: ['agent-old'],
         deletedHistoryLimit: MAX_DELETED_ACCESS_HISTORY,
       })
+    expect(svc.getUserAgents).toHaveBeenCalledWith(USER_1)
     await request(app)
       .get('/admin/teams/t1/agents')
       .expect(200)
@@ -101,7 +107,7 @@ describe('routes/admin agent grants', () => {
         deletedHistoryLimit: MAX_DELETED_ACCESS_HISTORY,
       })
     await request(app)
-      .put('/admin/users/u1/agents')
+      .put(`/admin/users/${USER_1}/agents`)
       .send({ agentNames: ['agent-live'] })
       .expect(428, { error: 'agent_grant_precondition_required' })
     await request(app)
@@ -125,11 +131,11 @@ describe('routes/admin agent grants', () => {
     }
     const app = createApp()
 
-    await request(app).put('/admin/users/u1/agents').send(body).expect(200)
+    await request(app).put(`/admin/users/${USER_1}/agents`).send(body).expect(200)
     await request(app).put('/admin/teams/t1/agents').send(body).expect(200)
 
     expect(svc.setUserAgents).toHaveBeenCalledWith(
-      'u1',
+      USER_1,
       ['agent-live', 'agent-old'],
       TEST_ADMIN_SUB,
       body.expectedCurrentAgentNames
@@ -161,7 +167,7 @@ describe('routes/admin agent grants', () => {
     const app = createApp()
 
     await request(app)
-      .put('/admin/users/u1/agents')
+      .put(`/admin/users/${USER_1}/agents`)
       .send(body)
       .expect(412, { error: 'precondition_failed' })
     await request(app)
@@ -180,7 +186,7 @@ describe('routes/admin agent grants', () => {
     const stale = ['agent-live', 'agent-deleted']
 
     for (const [path, getCurrent, replace, identity] of [
-      ['/admin/users/u1/agents', svc.getUserAgents, svc.setUserAgents, 'userId'],
+      [`/admin/users/${USER_1}/agents`, svc.getUserAgents, svc.setUserAgents, 'userId'],
       ['/admin/teams/t1/agents', svc.getTeamAgents, svc.setTeamAgents, 'teamId'],
     ]) {
       let current = stale
@@ -220,7 +226,7 @@ describe('routes/admin agent grants', () => {
     const app = createApp()
 
     await request(app)
-      .put('/admin/users/u1/agents')
+      .put(`/admin/users/${USER_1}/agents`)
       .send({ agentNames: ['agent-live'], expectedCurrentAgentNames: ['agent-live', ...retained] })
       .expect(409, {
         error: 'deleted_agent_history_limit_exceeded',
@@ -240,7 +246,7 @@ describe('routes/admin agent grants', () => {
     const app = createApp()
 
     await request(app)
-      .get('/admin/users/u1/contexts')
+      .get(`/admin/users/${USER_1}/contexts`)
       .expect(503, { error: 'context_reconciliation_unavailable' })
     await request(app)
       .get('/admin/teams/t1/agents')

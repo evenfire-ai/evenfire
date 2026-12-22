@@ -34,6 +34,7 @@ const SLACK_MENTION_RULE_CLAUSES = [
 const BASE_DRAFT: ProviderDraft = {
   slackBotHandle: 'Support Bot',
   slackReplyInThreads: false,
+  slackReadableExternalBots: [],
   teamsAppName: '',
   teamsAppId: '',
   teamsTenantId: '',

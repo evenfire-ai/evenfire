@@ -30,16 +30,27 @@ export type CommunicationChannelOwnerReadOutcome =
   /** The trimmed `spec.hostRef`. */
   | { kind: 'owner'; owner: string }
 
+/**
+ * Whether a CommunicationChannel ref is exactly `namespace/name` without
+ * whitespace in either half.
+ */
+export function isCommunicationChannelRefWellFormed(communicationChannelRef: string): boolean {
+  const parts = communicationChannelRef.split('/')
+  // A half with whitespace names no CommunicationChannel: the gateway would trim
+  // the namespace and read another object than the string names.
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return false
+  return !/\s/.test(parts[0]) && !/\s/.test(parts[1])
+}
+
 /** Reads the owner Host of the CommunicationChannel `ns/name`. Every read error other than a 404 propagates. */
 export async function readCommunicationChannelOwner(params: {
   gateway: K8sGateway
   communicationChannelRef: string
 }): Promise<CommunicationChannelOwnerReadOutcome> {
-  const parts = params.communicationChannelRef.split('/')
-  // A half with whitespace names no CommunicationChannel: the gateway would trim
-  // the namespace and read another object than the string names.
-  if (parts.length !== 2 || !parts[0] || !parts[1] || /\s/.test(parts[0]) || /\s/.test(parts[1]))
+  if (!isCommunicationChannelRefWellFormed(params.communicationChannelRef)) {
     return { kind: 'malformed' }
+  }
+  const parts = params.communicationChannelRef.split('/')
   const channel = await readCommunicationChannelOrNull<{ spec?: { hostRef?: unknown } }>({
     gateway: params.gateway,
     channelName: parts[1],
