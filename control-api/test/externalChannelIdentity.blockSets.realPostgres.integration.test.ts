@@ -147,6 +147,8 @@ const SENDER = {
   },
 }
 
+const OTHER_CONVERSATION = { slack: 'D0OTHER', teams: '19:other-fixture@thread.tacv2' }
+
 const ANA = 'ana@example.test'
 const BEA = 'bea@example.test'
 const NOT_FOUND = { status: 404, body: { error: 'medium_account_not_found' } }
@@ -294,7 +296,11 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
   }
 
   /** Issues a code to the user and confirms it as the sender. */
-  async function confirmCode(medium: Medium, userId: string) {
+  async function confirmCode(
+    medium: Medium,
+    userId: string,
+    conversationId: string = SENDER[medium].conversationId
+  ) {
     const sender = SENDER[medium]
     const session = await createMediumLinkSession({
       userId,
@@ -308,7 +314,7 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
       providerUserId: sender.providerUserId,
       providerWorkspaceId: SCOPE_ID[medium],
       ...(medium === 'teams' ? { providerDirectoryUserId: sender.accountId } : {}),
-      providerChannelId: sender.conversationId,
+      providerChannelId: conversationId,
       providerChannelType: medium === 'slack' ? 'im' : 'channel',
       communicationChannelRef: CHANNEL_REF[medium],
     })
@@ -772,7 +778,8 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
         expect(await confirmCode(medium, ana)).toMatchObject({ status: 200, consumed: true })
         expect(await identities()).toEqual(linked)
 
-        expect(await confirmCode(medium, bea)).toEqual({
+        // In a conversation with no account row, only the identity refuses the code.
+        expect(await confirmCode(medium, bea, OTHER_CONVERSATION[medium])).toEqual({
           status: 409,
           body: { ok: false, error: 'medium_identity_already_bound' },
           consumed: false,
