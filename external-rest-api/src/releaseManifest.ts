@@ -11,5 +11,5 @@ export const releaseManifest: ReleaseManifest = {
   externalRestApiVersion: '0.1.222',
   rpcProxyVersion: '0.1.186',
   desktopVersion: '0.14.0',
-  minimumDesktopVersion: '0.1.252',
+  minimumDesktopVersion: '0.14.0',
 }
