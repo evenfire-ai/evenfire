@@ -85,14 +85,25 @@ describe('POST /v1/runtime/messages: names built by channel-reader are accepted'
     expect(received.channelContext).toEqual(namedSlackChannelContext())
   })
 
-  it('the named body is the one channel-reader records on the wire', async () => {
+  it('both bodies are the ones channel-reader records on the wire', async () => {
     const producer = (await import(
       path.join(
         __dirname,
         '../../../../channel-reader/src/__tests__/fixtures/channelContextBody.ts'
       )
-    )) as { RECORDED_NAMED_DELIVERY: unknown }
+    )) as {
+      RECORDED_NAMED_DELIVERY: unknown
+      RECORDED_CHANNEL_CONTEXT: { messages: Array<Record<string, unknown>> }
+    }
     expect(producer.RECORDED_NAMED_DELIVERY).toEqual(RECORDED_NAMED_DELIVERY)
+
+    // The body without names is the producer's other recording, less the names.
+    const { messages, ...context } = producer.RECORDED_CHANNEL_CONTEXT
+    expect(messages.every(message => typeof message.authorName === 'string')).toBe(true)
+    expect(slackChannelContext()).toEqual({
+      ...context,
+      messages: messages.map(({ authorName: _name, ...message }) => message),
+    })
   })
 
   it('the shared table holds names', () => {
