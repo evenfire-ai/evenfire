@@ -14,8 +14,8 @@ import { config } from '../config.js'
  * email lookup of the External channel sender resolve, the admin
  * `slack-email-permission` route, and the Slack link-session issuance, which
  * reads the workspace of a channel that has none configured. The email lookup
- * and the admin route call it directly, never through the cache, and are the
- * only readers of `scopes`.
+ * calls it through `createSlackAuthTestCache`, the admin route directly; the
+ * two are the only readers of `scopes`.
  */
 
 const SLACK_AUTH_TEST_TIMEOUT_MS = 3000
@@ -169,7 +169,8 @@ function grantedScopes(headers: Headers): string[] | null {
  * One `auth.test` call for a bot token. No retry and no cache here: the
  * startup check calls it once per channel, the verify-signature route calls it
  * through `createSlackBotUserIdCache`, the Slack context sender classification
- * through the cache of `slackContextSenders.ts`, and the sender resolve, the
+ * through the cache of `slackContextSenders.ts`, the sender resolve through
+ * `createSlackAuthTestCache`, and the
  * permission route and the link-session issuance for a channel without a
  * configured workspace call it once per request. Errors as `callSlack`.
  */
@@ -266,6 +267,40 @@ export function createSlackBotUserIdCache(options: {
       entries.set(key, { userId: result.userId, expiresAt: now + options.ttlMs })
       return { ok: true, userId: result.userId }
     },
+  }
+}
+
+const SLACK_AUTH_TEST_CACHE_TTL_MS = 60_000
+
+/**
+ * `slackAuthTest` for the sender email lookup, which needs the team and the
+ * scopes on every lookup: each successful answer is kept in memory for
+ * SLACK_AUTH_TEST_CACHE_TTL_MS, so a scope granted to the same token is seen
+ * after at most that time. As in `createSlackBotUserIdCache`, the key is the
+ * sha256 of the token, a failed read and a thrown network error are never
+ * kept, and two requests that miss together each call Slack. At most
+ * SLACK_BOT_USER_ID_MAX_ENTRIES are kept; the oldest is dropped first.
+ */
+export function createSlackAuthTestCache(
+  authTest: typeof slackAuthTest = slackAuthTest
+): typeof slackAuthTest {
+  // Insertion order is expiry order: every entry gets the same ttl and a key
+  // is deleted before it is set again.
+  const entries = new Map<string, { answer: SlackAuthTestResult; expiresAt: number }>()
+  return async (botToken, options) => {
+    const key = createHash('sha256').update(botToken).digest('hex')
+    const hit = entries.get(key)
+    if (hit && hit.expiresAt > Date.now()) return hit.answer
+    const answer = await authTest(botToken, options)
+    if (!answer.ok) return answer
+    const now = Date.now()
+    entries.delete(key)
+    for (const [oldKey, old] of entries) {
+      if (old.expiresAt > now && entries.size < SLACK_BOT_USER_ID_MAX_ENTRIES) break
+      entries.delete(oldKey)
+    }
+    entries.set(key, { answer, expiresAt: now + SLACK_AUTH_TEST_CACHE_TTL_MS })
+    return answer
   }
 }
 
