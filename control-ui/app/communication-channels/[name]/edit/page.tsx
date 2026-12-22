@@ -609,12 +609,28 @@ export default function EditCommunicationChannelPage() {
     let knownAccess: StoredChannelAccess | null = null
     let answer: ChannelSaveAnswer | undefined
     let accessWarning = ''
-    const failedLabels: string[] = []
+    const failedCredentials: { label: string; kind: 'replace' | 'clear'; text: string }[] = []
     const successful: CredentialKey[] = []
     const replacements = plan.operations.filter(operation => operation.kind === 'replace')
     let clears: CredentialOperation[] = plan.operations.filter(
       operation => operation.kind === 'clear'
     )
+
+    /**
+     * `head` followed by one sentence per failed credential write of this
+     * submit, in send order, one space apart: the label, what failed, and the
+     * error text. Only `head` when no write failed.
+     */
+    function withCredentialFailures(head: string): string {
+      const failures = failedCredentials
+        .map(
+          failure =>
+            `${failure.label} ${failure.kind === 'replace' ? 'save failed' : 'clear failed'}: ${asSentence(failure.text)}`
+        )
+        .join(' ')
+      if (!failures) return head
+      return head ? `${head} ${failures}` : failures
+    }
 
     async function readStoredChannel() {
       const storedItem = extractChannel(await apiGet(channelPath), name)
@@ -639,10 +655,15 @@ export default function EditCommunicationChannelPage() {
         }
         successful.push(operation.key)
         credentialsSaved = true
-      } catch {
-        // Not dropped: the label is named in this submit's message, and the
-        // field stays dirty so the next Save sends it again.
-        failedLabels.push(operation.label)
+      } catch (error) {
+        // Not dropped: the failure is named in this submit's message with the
+        // error's own text, and the field stays dirty so the next Save sends
+        // it again.
+        failedCredentials.push({
+          label: operation.label,
+          kind: operation.kind,
+          text: saveErrorText(error),
+        })
       }
     }
 
@@ -675,11 +696,10 @@ export default function EditCommunicationChannelPage() {
         }
       }
 
-      // Replacements go before the spec: the server checks a spec against the
-      // stored Secret (the one-Slack-app check, the keys of a newly enabled
-      // provider), so a key the spec depends on must be stored first. A failed
-      // replacement does not stop the spec; the server refuses the spec when it
-      // depended on that key.
+      // Replacements go before the spec: the server checks a spec that enables
+      // a provider against the keys the stored Secret holds, so a key the spec
+      // depends on must be stored first. A failed replacement does not stop the
+      // spec; the server refuses the spec when it depended on that key.
       for (const operation of replacements) await sendCredentialOperation(operation)
       if (successful.length) cleanSavedCredentials()
 
@@ -718,30 +738,34 @@ export default function EditCommunicationChannelPage() {
         )
         const errorText = nextStepText ?? saveErrorText(specError)
         const errorSentence = asSentence(errorText)
-        const labels = failedLabels.join(', ')
-        const retry = (advice: string) => (nextStepText ? '' : ` ${advice}`)
         if (specOutcome === 'refused') {
+          // The server answered before it wrote the channel, so this message
+          // carries no Retry sentence: a refusal such as the 400 for a missing
+          // required credential needs a change to the draft or the credentials
+          // first. A 409 `resource_changed` can pass on a resend; the draft
+          // stays dirty and Save stays enabled.
           setSaveError(
-            failedLabels.length
-              ? `Some credential changes failed: ${labels}, and channel settings were not saved: ${errorSentence}${retry('Retry Save to apply the remaining changes.')}`
-              : credentialsSaved
-                ? `Credential changes were saved, but channel settings were not: ${errorSentence}${retry('Retry Save to apply the channel settings.')}`
+            credentialsSaved
+              ? withCredentialFailures(
+                  `Credential changes were saved, but channel settings were not: ${errorSentence}`
+                )
+              : failedCredentials.length
+                ? withCredentialFailures(`Channel settings were not saved: ${errorSentence}`)
                 : errorText
           )
         } else {
           setSaveError(
-            failedLabels.length
-              ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${errorSentence}${retry('Retry Save to apply the remaining changes.')}`
-              : credentialsSaved
-                ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}${retry('Retry Save to send the channel settings again.')}`
+            withCredentialFailures(
+              credentialsSaved
+                ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}${nextStepText ? '' : ' Retry Save to send the channel settings again.'}`
                 : (nextStepText ??
-                  `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`)
+                    `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`)
+            )
           )
         }
         return
       }
 
-      const settingsPrefix = specOutcome === 'accepted' ? 'Channel settings were saved, but ' : ''
       if (specOutcome === 'accepted') {
         // The channel is read back after the accepted spec, which may have
         // removed a provider: each clear of this submit is checked against the
@@ -763,7 +787,9 @@ export default function EditCommunicationChannelPage() {
           setDraft(stored.storedDraft)
           setSavedDraft(stored.storedDraft)
           setSaveError(
-            `${accessWarning}${settingsPrefix}credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
+            withCredentialFailures(
+              `${accessWarning}Channel settings were saved, but credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
+            )
           )
           return
         }
@@ -790,9 +816,11 @@ export default function EditCommunicationChannelPage() {
       setSavedDraft(refreshedDraft)
       setSaveRefreshPending(false)
 
-      if (failedLabels.length) {
+      if (failedCredentials.length) {
         setSaveError(
-          `${accessWarning}${settingsPrefix}some credential changes failed: ${failedLabels.join(', ')}. Retry Save to apply the remaining changes.`
+          withCredentialFailures(
+            specOutcome === 'accepted' ? `${accessWarning}Channel settings were saved, but` : ''
+          )
         )
         return
       }
@@ -813,21 +841,28 @@ export default function EditCommunicationChannelPage() {
       // A read of the stored channel or of the key list failed: before any
       // write, after the accepted spec, or in the final refresh. Not dropped:
       // the error is named in the message.
-      const settingsPrefix = specOutcome === 'accepted' ? 'Channel settings were saved, but ' : ''
-      if (failedLabels.length) {
-        const refreshError = error instanceof Error ? error.message : 'refresh failed'
-        setSaveError(
-          `${accessWarning}${settingsPrefix}credential changes failed for: ${failedLabels.join(', ')}. The authoritative refresh also failed: ${refreshError}. Retry Save to apply remaining changes and refresh.`
-        )
-      } else if (specOutcome === 'accepted') {
+      if (specOutcome === 'accepted') {
         setSaveRefreshPending(true)
         setSaveError(
-          `${accessWarning}Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.`
+          withCredentialFailures(
+            `${accessWarning}Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.`
+          )
         )
       } else if (credentialsSaved) {
         setSaveRefreshPending(true)
         setSaveError(
-          'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+          withCredentialFailures(
+            'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+          )
+        )
+      } else if (failedCredentials.length) {
+        // Every write of this submit failed, so the read that threw is the
+        // final refresh: it is named as such, then what the writes did.
+        // `saveRefreshPending` keeps the value an earlier write left.
+        setSaveError(
+          withCredentialFailures(
+            `The authoritative refresh failed: ${asSentence(saveErrorText(error))}`
+          )
         )
       } else {
         // Nothing was written by this submit. `saveRefreshPending` keeps the

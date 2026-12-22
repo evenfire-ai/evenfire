@@ -73,8 +73,14 @@ export function fakeSlackChannelCluster() {
   const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 
   const gateway = {
-    listResource: vi.fn(async (plural: string, _namespace?: string) =>
-      plural === 'communicationchannels' ? [...channels.values()].map(clone) : []
+    // Like the real gateway: '*' (its default) lists every namespace, any
+    // other value lists that namespace only.
+    listResource: vi.fn(async (plural: string, namespace = '*') =>
+      plural === 'communicationchannels'
+        ? [...channels.values()]
+            .filter(channel => namespace === '*' || channel.metadata.namespace === namespace)
+            .map(clone)
+        : []
     ),
     getResource: vi.fn(async (plural: string, name: string, namespace = 'channels') => {
       const channel = plural === 'communicationchannels' ? channels.get(key(namespace, name)) : null
@@ -110,6 +116,20 @@ export function fakeSlackChannelCluster() {
         const current = channels.get(key(namespace, name))
         if (!current) throw notFound(`communicationchannels/${name}`)
         current.spec = clone(body.spec)
+        current.metadata.resourceVersion = String((revision += 1))
+        return clone(current)
+      }
+    ),
+    mutateResource: vi.fn(
+      async (
+        _plural: string,
+        name: string,
+        mutate: (current: StoredChannel) => { spec: Record<string, unknown> },
+        namespace = 'channels'
+      ) => {
+        const current = channels.get(key(namespace, name))
+        if (!current) throw notFound(`communicationchannels/${name}`)
+        current.spec = clone(mutate(clone(current)).spec)
         current.metadata.resourceVersion = String((revision += 1))
         return clone(current)
       }

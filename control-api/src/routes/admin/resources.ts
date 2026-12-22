@@ -51,8 +51,9 @@ import {
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
-  type SlackAppPerChannelVerdict,
+  checkAttachedSlackApp,
   checkSlackAppPerChannel,
+  isSlackChannel,
 } from '../../services/slackSharedWorkspaceCheck.js'
 import {
   ClerumResourceType,
@@ -61,6 +62,7 @@ import {
 } from '../../types.js'
 import {
   registerCommunicationChannelCredentialsRoutes,
+  sendSlackAppCheckRefusal,
   validateCommunicationChannelCredentials,
 } from './communicationChannelCredentials.js'
 import {
@@ -115,15 +117,22 @@ function recordValue(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-const HOST_SPEC_REQUIRED_ISSUES = [{ field: 'spec', message: 'spec is required' }]
+const SPEC_REQUIRED_ISSUES = [{ field: 'spec', message: 'spec is required' }]
 
 /**
- * A Host write must carry a `spec` object. Every Host guard below is gated on
- * `body.spec`, so a spec-less body would otherwise skip all of them (field
- * validation, model allowlist, secretRef, approval rules).
+ * A Host or CommunicationChannel write must carry a `spec` object (`spec: {}`
+ * is one). Every Host guard below is gated on `body.spec`, so a body without a
+ * spec object would otherwise skip all of them (field validation, model
+ * allowlist, secretRef, approval rules). The CommunicationChannel spec guards
+ * are gated on it too, and a channel PUT with no `spec` would replace the
+ * stored spec, `credentialsSecretRef` included, by nothing: the channel's
+ * credentials Secret would stay behind with no channel that references it,
+ * outside the one-Slack-app check. Contexts and McpServers are not covered.
  */
-function hostBodyLacksSpec(plural: string, body: { spec?: unknown } | undefined): boolean {
-  return plural === 'hosts' && recordValue(body?.spec) === null
+function bodyLacksRequiredSpec(plural: string, body: { spec?: unknown } | undefined): boolean {
+  return (
+    (plural === 'hosts' || plural === 'communicationchannels') && recordValue(body?.spec) === null
+  )
 }
 
 function resourcePreconditionsFromResource(resource: unknown): ResourcePreconditions | undefined {
@@ -176,48 +185,6 @@ function sendPrunedProviderSettingError(res: Response, field: string): void {
       `CommunicationChannel ${field} was not persisted by Kubernetes. ` +
       'Apply the latest clerum-crds before creating or updating this provider.',
   })
-}
-
-/**
- * Answers a save that the one-Slack-app-per-channel check refuses, before
- * anything is written. Returns false when the check lets the save go on.
- */
-function sendSlackAppCheckRefusal(
-  res: Response,
-  namespace: string,
-  verdict: SlackAppPerChannelVerdict
-): boolean {
-  if (verdict.kind === 'notChecked' || verdict.kind === 'unique') return false
-  if (verdict.kind === 'shared') {
-    const names = verdict.conflictingChannels
-      .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
-      .map(name => `"${name}"`)
-      .join(', ')
-    res.status(409).json({
-      code: 'slack_app_shared',
-      error:
-        `This channel's bot token belongs to the same Slack app as the External channel ${names}. ` +
-        'Each External channel needs its own Slack app. Update the bot token of one of these ' +
-        "channels through its credentials (a credentials update is not refused for this), then save the channel's settings again.",
-      conflictingChannels: verdict.conflictingChannels,
-    })
-    return true
-  }
-  if (verdict.kind === 'ownTokenRejected') {
-    res.status(400).json({
-      code: 'slack_bot_token_rejected',
-      error: `Slack rejected this channel's bot token: ${verdict.providerError}.`,
-      providerError: verdict.providerError,
-    })
-    return true
-  }
-  res.status(503).json({
-    code: 'slack_app_check_unavailable',
-    error:
-      'Slack did not answer while this save checked that no other External channel uses the ' +
-      'same Slack app. This request saved nothing. Try again.',
-  })
-  return true
 }
 
 async function rollbackCommunicationChannelCreate(
@@ -887,16 +854,15 @@ export function createAdminResourcesRouter(
         res.status(400).json({ error: transitionError })
         return
       }
-      // One Slack app per External channel, on the state this PUT leaves: the
-      // resulting spec and the token of the Secret its (preserved) ref names. A
-      // PUT that ends a sharing passes; one that keeps it is refused until the
-      // credentials route gives one of the channels another app's token.
-      const slackAppVerdict = await checkSlackAppPerChannel(
+      // Only a PUT whose result has Slack on with a Secret reference the
+      // stored channel did not have with Slack on can call Slack.
+      const attachedVerdict = await checkAttachedSlackApp(
         gateway,
-        { namespace: ns, name, spec: nextSpec },
-        { source: 'storedSecret' }
+        { namespace: ns, name },
+        nextSpec,
+        snapshot.spec ?? null
       )
-      if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+      if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
     }
 
     const prepared = await prepareGrantOrRefuse(gateway, req, res, access.grant)
@@ -1005,8 +971,8 @@ export function createAdminResourcesRouter(
         return
       }
 
-      if (hostBodyLacksSpec(plural, body)) {
-        res.status(422).json({ errors: HOST_SPEC_REQUIRED_ISSUES })
+      if (bodyLacksRequiredSpec(plural, body)) {
+        res.status(422).json({ errors: SPEC_REQUIRED_ISSUES })
         return
       }
 
@@ -1081,6 +1047,18 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
+        // A create without credentials can turn Slack on over a Secret left
+        // from an earlier channel: its bot token is checked like a sent one.
+        const createdName = body.metadata?.name
+        if (createdName && !body.credentials) {
+          const attachedVerdict = await checkAttachedSlackApp(
+            gateway,
+            { namespace: ns, name: createdName },
+            body.spec,
+            null
+          )
+          if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
+        }
       }
 
       if (plural === 'communicationchannels' && body.credentials) {
@@ -1101,14 +1079,18 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: 'metadata.name is required' })
           return
         }
-        // One Slack app per External channel, before anything is written: a
-        // refused create leaves no Secret behind.
-        const slackAppVerdict = await checkSlackAppPerChannel(
-          gateway,
-          { namespace: ns, name: ccName, spec: body.spec ?? {} },
-          { source: 'request', value: credentialValidation.values['slack-bot-token'] ?? null }
-        )
-        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        // One Slack app per External channel, checked when the created spec has
+        // Slack on, before anything is written: a refused create leaves no
+        // Secret behind.
+        const botToken = credentialValidation.values['slack-bot-token']
+        if (botToken !== undefined && isSlackChannel(body.spec)) {
+          const slackAppVerdict = await checkSlackAppPerChannel(
+            gateway,
+            { namespace: ns, name: ccName },
+            botToken
+          )
+          if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        }
         const prepared = await prepareGrantOrRefuse(gateway, req, res, channelGrant)
         if (!prepared) return
         const secretName = ccCredentialsSecretName(ccName)
@@ -1360,8 +1342,8 @@ export function createAdminResourcesRouter(
         spec: Record<string, unknown>
         accessChange?: unknown
       }
-      if (hostBodyLacksSpec(plural, body)) {
-        res.status(422).json({ errors: HOST_SPEC_REQUIRED_ISSUES })
+      if (bodyLacksRequiredSpec(plural, body)) {
+        res.status(422).json({ errors: SPEC_REQUIRED_ISSUES })
         return
       }
       if (plural === 'communicationchannels' && body.spec) {
@@ -1661,8 +1643,12 @@ export function createAdminResourcesRouter(
       // so reconcileChannelReaderRevision short-circuits cleanly with zero
       // CCs — no transient "patch with sha256 of empty data" annotation
       // roll. Tradeoff: if Secret delete fails after CC delete, an orphan
-      // Secret survives. That's harmless (Secrets without referencing CCs
-      // do nothing) and easier to clean up than an orphan CC.
+      // Secret survives. It does nothing while no CC references it, but once
+      // a channel of the same name exists again, a spec PUT, or the create
+      // when it names the Secret in `spec.credentialsSecretRef`, attaches it;
+      // the one-Slack-app check runs when that save has Slack on
+      // (`checkAttachedSlackApp`).
+      // It is still easier to clean up than an orphan CC.
       // A ref that names another Secret is not cleaned up: that Secret is not
       // this channel's, so it is neither read nor deleted.
       let ccSecretRefName: string | undefined

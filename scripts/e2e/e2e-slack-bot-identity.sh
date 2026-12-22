@@ -55,11 +55,17 @@
 # While control-api points at the fake, each Slack call it makes through that
 # setting goes there with the bot token of the Slack channel the call is for,
 # which can be a channel bound to any Host. Those calls are:
-#   - the shared-workspace check at every control-api start (auth.test for each
-#     Slack channel whose bot token it reads, when some Slack channel does not
-#     reply only when mentioned);
+#   - the startup report at every control-api start (auth.test for each Slack
+#     channel);
+#   - the one-app check of a save that makes a channel with Slack on start
+#     using a bot token: a create or a credentials PUT that sends a Slack bot
+#     token to such a channel, and a create or a settings save that turns
+#     Slack on over a stored credentials Secret (auth.test for that token and
+#     for the stored token of each other Slack channel of the namespace); no
+#     other save runs it;
 #   - the approval reader's verify-signature route (auth.test, for a request
-#     that needs the bot's user id and finds none cached);
+#     that needs the bot's user id and finds none cached, and users.info for the
+#     ids named in a thread the bot follows alone);
 #   - the sender email lookup (auth.test, then users.info);
 #   - the admin slack-email-permission route (auth.test);
 #   - the approval reader's send-message and update-message routes of a Slack
