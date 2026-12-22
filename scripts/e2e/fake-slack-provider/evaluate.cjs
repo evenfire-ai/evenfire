@@ -20,8 +20,9 @@
 //     hand-off delivery, each to the CommunicationChannel of the app that
 //     received it, each answered 2xx with `success: true`; expectContext, from
 //     the `[lane-witness]` lines of slack-api-redirect.mjs), that no Slack
-//     mention token is left in the texts it forwarded, the names it forwarded
-//     and the channels whose name it asked for (expectNames), the Slack reads
+//     mention token is left in the texts it forwarded, the names it forwarded,
+//     what it says each mention is and the channels whose name it asked for
+//     (expectNames), the Slack reads
 //     and account checks the fake served (expectSlackCalls), the failure
 //     reply as the only post in the scenario's channel (expectReadFailure), and
 //     that no context_read_failed reply was sent in the channel of a scenario
@@ -192,6 +193,12 @@ function contextFailures(results, scenario, witness, fakeRecords) {
       if (!sameJson(saw, expected)) {
         failures.push(
           `forward of ${forward.target}: expected names ${JSON.stringify(expected)}, saw ${JSON.stringify(saw)}`
+        )
+      }
+      const { mentions } = scenario.expectNames
+      if (mentions && !sameJson(forward.mentions, mentions)) {
+        failures.push(
+          `forward of ${forward.target}: expected mentions ${JSON.stringify(mentions)}, saw ${JSON.stringify(forward.mentions)}`
         )
       }
     }

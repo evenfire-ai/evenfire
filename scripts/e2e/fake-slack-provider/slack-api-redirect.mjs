@@ -76,7 +76,9 @@ function mentionTokens(texts) {
   return texts.reduce((count, text) => count + (String(text ?? '').match(MENTION_TOKEN_RE) ?? []).length, 0)
 }
 
-// The names come from the fixture. Of the texts only the number of mention
+// The names come from the fixture, those in `mentions` too: what channel-reader
+// says each mention of the member's own text and of the read is (a list it did
+// not send is logged as an empty one). Of the texts only the number of mention
 // tokens left in what the model reads is logged.
 function runtimeMessageWitness(request, answer) {
   const identity = request.providerIdentity ?? {}
@@ -90,6 +92,7 @@ function runtimeMessageWitness(request, answer) {
     success: answer.success ?? null,
     senderName: request.senderName ?? null,
     authorNames: messages.map(message => message.authorName ?? null),
+    mentions: { own: request.mentions ?? [], read: context?.mentions ?? [] },
     mentionTokens: mentionTokens([
       request.readableContent ?? request.content,
       ...messages.map(message => message.text),

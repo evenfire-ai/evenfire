@@ -87,6 +87,7 @@ function greenRunEvidence(fixture, results, apps) {
         success: true,
         senderName: names ? names.sender : null,
         authorNames: names ? names.authors : authors.map(() => null),
+        mentions: names ? names.mentions : { own: [], read: [] },
         mentionTokens: 0,
         context: scenario.expectContext,
       })

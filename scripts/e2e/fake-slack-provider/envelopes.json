@@ -1361,7 +1361,14 @@
       "expectNames": {
         "sender": "Lane Person",
         "authors": ["Lane Person", "Full Member", "Status Bot", "fake_bot_a", "fake_bot_b"],
-        "channels": ["C0CTX0002"]
+        "channels": ["C0CTX0002"],
+        "mentions": {
+          "own": [],
+          "read": [
+            { "kind": "bot", "text": "@Status Bot" },
+            { "kind": "channel", "text": "#lane-thread" }
+          ]
+        }
       },
       "expectProviderEvents": 1,
       "expectAcceptDuplicates": 1,
@@ -1584,7 +1591,8 @@
       "expectNames": {
         "sender": "Lane Person",
         "authors": ["Thread Owner", "Lane Person"],
-        "channels": []
+        "channels": [],
+        "mentions": { "own": [], "read": [] }
       },
       "expectProviderEvents": 1,
       "expectAcceptDuplicates": 1,

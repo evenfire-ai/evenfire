@@ -1202,6 +1202,8 @@ test('the preload logs one lane witness line per mcp-host context call and passe
     senderName: 'Lane Person',
     // A channel by name, one token left behind, and a link, which is no token.
     readableContent: 'private #lane-thread <!subteam^S0GROUP001> <https://example.com|private>',
+    // The read has no list, which is logged as an empty one.
+    mentions: [{ kind: 'channel', text: '#lane-thread' }],
   }
   const { out } = await runWithPreloadRaw(
     fake.origin,
@@ -1245,6 +1247,7 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       success: true,
       senderName: 'Lane Person',
       authorNames: ['Thread Owner', null],
+      mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
       mentionTokens: 2,
       context: {
         scope: 'thread',
@@ -1264,6 +1267,7 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       success: null,
       senderName: 'Lane Person',
       authorNames: ['Thread Owner', null],
+      mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
       mentionTokens: 2,
       context: {
         scope: 'thread',
@@ -1438,13 +1442,20 @@ const editForward = (scenario, change) =>
     }),
   }))
 
-test('a forward with a wrong name, without names or with a mention token left is red', async () => {
+test('a forward with a wrong name, a wrong mention kind, without names or with a mention token left is red', async () => {
   const names = fixtureScenario(M1).expectNames
   const expected = JSON.stringify([names.sender, ...names.authors])
   const swapped = ['Full Member', 'Lane Person', ...names.authors.slice(2)]
+  const mentions = JSON.stringify(names.mentions)
+  const [bot, channel] = names.mentions.read
+  assert.deepEqual([bot.kind, channel.kind], ['bot', 'channel'])
+  const wrongKind = { own: [], read: [{ ...bot, kind: 'person' }, channel] }
   for (const [change, line] of [
     [{ authorNames: swapped }, `expected names ${expected}, saw ${JSON.stringify([names.sender, ...swapped])}`],
     [{ senderName: null }, `expected names ${expected}, saw ${JSON.stringify([null, ...names.authors])}`],
+    [{ mentions: wrongKind }, `expected mentions ${mentions}, saw ${JSON.stringify(wrongKind)}`],
+    [{ mentions: { own: [], read: [] } }, `expected mentions ${mentions}, saw {"own":[],"read":[]}`],
+    [{ mentions: undefined }, `expected mentions ${mentions}, saw undefined`],
     [{ mentionTokens: 1 }, 'expected no mention token in the texts, saw 1'],
     [{ mentionTokens: undefined }, 'expected no mention token in the texts, saw undefined'],
   ]) {
