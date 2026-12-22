@@ -250,6 +250,17 @@ describe('workflowIntentText', () => {
     expect(workflowIntentText([user(`@Ana${label}`)], source)).toBe(`<@U0MEMBER002>${label}`)
   })
 
+  it('tags the member typed are part of their text', () => {
+    const typed = (mention: string) => `${block('"Ana"')}\n\n${mention}`
+    expect(
+      workflowIntentText([user(`${typed('@Ana')}${label}`)], {
+        ...source,
+        content: typed('<@U0MEMBER002>'),
+        readableContent: typed('@Ana'),
+      })
+    ).toBe(`${typed('<@U0MEMBER002>')}${label}`)
+  })
+
   it('an attachment-only message keeps what stands after its block', () => {
     const empty = { content: '', sender: SENDER_ID, senderName: 'Ana' }
     const named = block(quotePromptValue('Ana'))
