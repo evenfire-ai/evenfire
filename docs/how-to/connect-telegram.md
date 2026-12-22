@@ -72,7 +72,9 @@ Under "Who can talk to this agent", keep "Everyone in Evenfire", or choose "Only
 selected members and teams" and review the list. It starts with everyone who has
 the agent: remove those who should not use the channel, and add others. Both
 options give the agent to people: the first to every active Evenfire member and to members who join later,
-the second to the people and teams you add. To undo it, see
+the second to the people and teams you add. Members who join later include anyone
+that a team Leader or Inviter invites, without an operator's approval. To limit
+or undo this, see
 [Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels).
 The list is stored in `spec.access.users` and `spec.access.teams`, which are
 distinct from the legacy per-entry `telegram[].userIds` pre-filter.

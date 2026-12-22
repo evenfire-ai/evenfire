@@ -52,6 +52,15 @@ These roles govern what a member can do **for their own teams** from the
 - An `admin` can delete another member's account only if they are `admin` on
   **every** team that member belongs to.
 
+An `admin` or `inviter` can invite any email address, and no operator approves
+the invitation. When the person accepts, the new account also gets the agents of
+the channels that are open to everyone: see
+[Agent access through external channels](#agent-access-through-external-channels).
+
+An operator is not the only one who gives these roles. Any signed-in member can
+create a team through the API (`POST /api/v1/team` of external-rest-api) and is
+the `admin` of that team.
+
 Control admins are not limited by team roles. Every change you make in the
 Control UI goes through the control-admin API, whatever team role the target
 holds.
@@ -232,6 +241,31 @@ Evenfire" gives the agent to every active member again, including people you
 removed earlier. Creating another open channel for the agent does the same, and
 so does moving an open channel to that agent. Saving a channel that is already
 open, without changing its agent, gives the agent to nobody.
+
+**Who can bring in a new member.** An open channel gives its agent to every new
+account, so check who can create one:
+
+- An operator, in the Control UI.
+- A member who is Leader or Inviter of a team. They can invite any email address
+  and no operator approves it. Any signed-in member can create a team through
+  the API and is its Leader.
+- Google sign-in. The first sign-in creates an account for any verified address
+  that the Google OAuth client of `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a
+  client whose audience is "Internal", so that only people of your organization
+  can sign in with it.
+- Your OIDC provider, for everyone it signs in, when
+  `CONTROL_API_OIDC_ACCOUNT_CREATION=any_issuer_account`.
+
+The new account gets the agents of all the channels that are open at that moment,
+and later the agent of every channel that you open. This also applies to a person
+whose agent you revoked and who joins again with another address.
+
+If you do not want this for an agent, set all its channels to "Only selected
+members and teams". New accounts then get neither the agent nor a place in the
+list from those channels. People who already have the agent keep it until you
+revoke it on the agent's **Access** tab. Giving fewer people the Leader or
+Inviter role does not prevent it, because a member can create a team. You can
+cancel a pending invitation on the Members tab.
 
 **People who join later:**
 
