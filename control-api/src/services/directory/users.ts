@@ -457,7 +457,7 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
        FROM workflow_approval_medium_accounts
       WHERE user_id = $1::uuid AND disabled_at IS NULL
       ORDER BY id
-      FOR UPDATE`,
+      FOR NO KEY UPDATE`,
     [userId]
   )
   // The user's active identities go first, with every row of their keys

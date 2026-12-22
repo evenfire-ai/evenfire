@@ -1106,6 +1106,65 @@ describeRealPostgres(
         })
       })
 
+      describe('a preference that points at an account can be saved while the account is disabled', () => {
+        it.each([
+          { writer: 'an admin removal', answer: 'true', reaches: 'preference' },
+          { writer: 'an unlink', answer: 'true', reaches: 'preference' },
+          { writer: 'a channel deletion', answer: '1', reaches: 'preference' },
+          { writer: 'a retire', answer: 'retired', reaches: 'challenge' },
+        ])(
+          "$writer leaves the account row open to a preference's key share",
+          async ({ writer, answer, reaches }) => {
+            const scene = await seedScene(medium, { identity: 'code', account: 'active' })
+            const accountId = required(scene.accountId, 'account row')
+            await pool.query(
+              `INSERT INTO user_notification_preferences(user_id, preferred_account_id)
+               VALUES ($1, $2)`,
+              [scene.memberId, accountId]
+            )
+
+            // The row the writer reaches after it locked the account rows. The
+            // scene's code is the member's open challenge.
+            const holder = await openTransaction()
+            const started: Array<Promise<string>> = []
+            try {
+              const held = await holder.client.query(
+                reaches === 'preference'
+                  ? `SELECT 1 FROM user_notification_preferences WHERE user_id = $1 FOR UPDATE`
+                  : `SELECT 1 FROM workflow_approval_medium_challenges
+                      WHERE user_id = $1 AND consumed_at IS NULL FOR UPDATE`,
+                [scene.memberId]
+              )
+              expect(held.rowCount).toBe(1)
+              started.push(start(writer, scene))
+              const waiting = await nextWait([], 'the writer to wait')
+              expect(waiting).toMatchObject({ locktype: 'transactionid', blockers: [holder.pid] })
+
+              // The lock a foreign key takes on the account when a preference names it.
+              const shared = await pool.query(
+                `SELECT 1 FROM workflow_approval_medium_accounts WHERE id = $1 FOR KEY SHARE NOWAIT`,
+                [accountId]
+              )
+              expect(shared.rowCount).toBe(1)
+              // The writer does hold the row.
+              await expect(
+                pool.query(
+                  `SELECT 1 FROM workflow_approval_medium_accounts WHERE id = $1 FOR UPDATE NOWAIT`,
+                  [accountId]
+                )
+              ).rejects.toMatchObject({ code: '55P03' })
+
+              await holder.commit()
+              expect(await Promise.all(started)).toEqual([answer])
+            } finally {
+              await holder.rollback()
+              await Promise.all(started)
+            }
+            expect(await accountsAtRest(medium)).toEqual(['member a disabled'])
+          }
+        )
+      })
+
       describe('a channel deletion and a key-wide disable lock the rows in one order', () => {
         const LOW_ID = '00000000-0000-4000-8000-000000000001'
         const HIGH_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff'

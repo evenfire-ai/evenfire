@@ -388,7 +388,7 @@ export async function disableIdentityKeyOfAccount(
       WHERE medium = $1 AND provider_workspace_id = $2 AND ${adapter.accountRowKey.column} = $3
         AND disabled_at IS NULL
       ORDER BY id
-      FOR UPDATE`,
+      FOR NO KEY UPDATE`,
     [adapter.medium, key.providerScopeId, key.providerAccountId]
   )
   const stillActive = (active.rows as Array<{ id: string; userId: string }>).some(
