@@ -234,6 +234,64 @@ function channelAliasForRef(ref: string): string {
   return createHash('sha256').update(ref).digest('hex').slice(0, CHANNEL_ALIAS_LEN)
 }
 
+// The CommunicationChannel ref stored in the approval request's provider
+// binding, when that binding has the given medium.
+async function readRequestBindingChannelRef(
+  db: DbClient,
+  approvalRequestId: string,
+  medium: ExternalChannelMediumAdapter['medium']
+): Promise<string | null> {
+  const binding = await db.query(
+    `SELECT payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' AS "ref"
+       FROM workflow_approval_requests
+      WHERE id::text = $1
+        AND payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = $2`,
+    [approvalRequestId, medium]
+  )
+  return (binding.rows[0] as { ref?: string | null } | undefined)?.ref?.trim() || null
+}
+
+// The CommunicationChannel ref a provider decision arrived through, for a caller
+// that needs the channel before the decision is matched. Sources, in order: the
+// direct ref of the decision, with no read; for an alias, the request's binding
+// ref when the alias is its hash; else the sender's active account rows in the
+// decision's conversation, the scan findVerifiedOperationalMediumAccount runs.
+// Null when none of them names a channel.
+//
+// The result authorizes nothing: the caller still matches the sender with
+// matchButtonDecisionIdentity or findVerifiedOperationalMediumAccount.
+export async function deriveDecisionChannelRef(params: {
+  db: DbClient
+  approvalRequestId: string
+  providerUserId: string
+  providerWorkspaceId: string | null
+  providerChannelId: string | null
+  channelAlias: string | null
+  directChannelRef: string | null
+  adapter: ExternalChannelMediumAdapter
+}): Promise<string | null> {
+  const directRef = params.directChannelRef?.trim() || null
+  if (directRef) return directRef
+  const alias = params.channelAlias?.trim().toLowerCase() || null
+  if (!alias) return null
+  const bindingRef = await readRequestBindingChannelRef(
+    params.db,
+    params.approvalRequestId,
+    params.adapter.medium
+  )
+  if (bindingRef && alias === channelAliasForRef(bindingRef)) return bindingRef
+  return resolveChannelRefByAlias(
+    params.db,
+    normalizeMediumIdentity({
+      medium: params.adapter.medium,
+      providerUserId: params.providerUserId,
+      providerWorkspaceId: params.providerWorkspaceId,
+      providerChannelId: params.providerChannelId,
+    }),
+    alias
+  )
+}
+
 // A button decision whose request binding carries its CommunicationChannel ref
 // matches the clicker through an active external channel identity in the
 // click's scope, not through a per-conversation account row. One predicate for
@@ -257,14 +315,11 @@ export async function matchButtonDecisionIdentity(params: {
   allowedHostRefs: readonly string[] | null
   adapter: ExternalChannelMediumAdapter
 }): Promise<ButtonDecisionMatch> {
-  const binding = await params.db.query(
-    `SELECT payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' AS "ref"
-       FROM workflow_approval_requests
-      WHERE id::text = $1
-        AND payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = $2`,
-    [params.approvalRequestId, params.adapter.medium]
+  const bindingRef = await readRequestBindingChannelRef(
+    params.db,
+    params.approvalRequestId,
+    params.adapter.medium
   )
-  const bindingRef = (binding.rows[0] as { ref?: string | null } | undefined)?.ref?.trim() || null
   if (!bindingRef) {
     return params.adapter.claimsReflessBindingsByRow
       ? { status: 'not_applicable' }

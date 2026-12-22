@@ -470,6 +470,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     const providerEventId =
       input.providerEventId ?? `slack:${input.s.workspaceId}:${input.s.channelId}:evt-${suffix()}`
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: input.approvalRequestId,
       mediumIdentity: {
         medium: 'slack',
@@ -1115,6 +1116,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     const cluster = fakeSlackChannelCluster()
     const telegramDecision = (providerEventId: string) =>
       recordProviderApprovalDecision({
+        serviceUrl: null,
         approvalRequestId,
         mediumIdentity: {
           medium: 'telegram',
