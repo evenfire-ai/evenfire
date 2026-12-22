@@ -460,7 +460,9 @@ async function slackThreadParticipation(input: {
 
   let state: ThreadState
   try {
-    if (opensThread && addressesBot) await insertThreadParticipation(pool, key)
+    if (opensThread && addressesBot) {
+      await insertThreadParticipation(pool, key, { shared: false })
+    }
     state = await readThreadState(pool, key)
   } catch (err) {
     log.error(
