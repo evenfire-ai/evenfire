@@ -126,7 +126,15 @@ export function slackPersonName(user: unknown): string | null {
 const MENTION_TOKEN =
   /<(?:@([UW][A-Z0-9]{1,29})|#([CDG][A-Z0-9]{1,29})|!subteam\^S[A-Z0-9]{1,29})(?:\|([^<>]*))?>/g
 
-/** The distinct people and channels the texts mention, in the order they appear. */
+/** The label of a channel token as it is shown, or null when it has none to show. */
+function channelTokenLabel(tokenLabel: string | undefined): string | null {
+  return tokenLabel ? normalizeSlackName(tokenLabel) : null
+}
+
+/**
+ * The distinct people the texts mention, and the channels they mention at least
+ * once without a label to show, in the order they appear.
+ */
 export function slackMentionedIds(texts: Iterable<string>): {
   userIds: string[]
   channelIds: string[]
@@ -134,9 +142,9 @@ export function slackMentionedIds(texts: Iterable<string>): {
   const userIds = new Set<string>()
   const channelIds = new Set<string>()
   for (const text of texts) {
-    for (const [, userId, channelId] of text.matchAll(MENTION_TOKEN)) {
+    for (const [, userId, channelId, tokenLabel] of text.matchAll(MENTION_TOKEN)) {
       if (userId) userIds.add(userId)
-      if (channelId) channelIds.add(channelId)
+      if (channelId && !channelTokenLabel(tokenLabel)) channelIds.add(channelId)
     }
   }
   return { userIds: [...userIds], channelIds: [...channelIds] }
@@ -194,7 +202,7 @@ export class SlackDeliveryNames {
   }
 
   private channelText(channelId: string, tokenLabel: string | undefined): string {
-    const label = tokenLabel ? normalizeSlackName(tokenLabel) : null
+    const label = channelTokenLabel(tokenLabel)
     if (label) return `#${label}`
     const fact = this.facts.channels.get(channelId)
     if (!fact) return 'a channel'

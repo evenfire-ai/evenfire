@@ -9,6 +9,7 @@ import { SlackAdapter } from '../channels/slack'
 import {
   type SlackChannelNameFact,
   SlackDeliveryNames,
+  nameSlackDelivery,
   newSlackUserLookupBudget,
   slackMentionedIds,
 } from '../slackNames'
@@ -158,6 +159,15 @@ describe('Slack mention tokens', () => {
     })
   })
 
+  it('asks for a channel only when one of its tokens has no label to show', () => {
+    expect(
+      slackMentionedIds([
+        '<#C0PRIVATE01|board-only> <#C0NONAME001|\u200b> <#C0PUBLIC001|general>',
+        '<#C0HIDDEN001|> <#C0PUBLIC001>',
+      ]).channelIds
+    ).toEqual(['C0NONAME001', 'C0HIDDEN001', 'C0PUBLIC001'])
+  })
+
   it('scans 10,000 unclosed openings in linear time', () => {
     const text = `${'<@U1|'.repeat(10_000)}<@U0PERSON002>`
     const startedAt = performance.now()
@@ -212,6 +222,22 @@ describe('what conversations.info says about a mentioned channel', () => {
       expect(names.replaceMentions('<#C0PUBLIC001>')).toBe('a private channel')
     }
     expect(slack.asked).toEqual(['C0PUBLIC001'])
+  })
+
+  it('labelled channels take no call from a channel without a label', async () => {
+    slack.asked.length = 0
+    slack.channel = { id: 'C0PUBLIC001', name: 'general', ...PUBLIC_FLAGS }
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+    const rooms = Array.from({ length: 10 }, (_, n) => n)
+    const text = `${rooms.map(n => `<#C0LABEL00${n}|room-${n}>`).join(' ')} <#C0PUBLIC001>`
+    const names = await nameSlackDelivery(
+      { senderId: 'USLACKBOT', authorIds: [], texts: [text], readChannelId: null },
+      adapter.lookUpNames.bind(adapter),
+      newSlackUserLookupBudget()
+    )
+    expect(slack.asked).toEqual(['C0PUBLIC001'])
+    expect(names.replaceMentions(text)).toBe(`${rooms.map(n => `#room-${n}`).join(' ')} #general`)
   })
 
   it('a name kept from its own read stays private elsewhere, and shows for 24 h after it turns private', async () => {
