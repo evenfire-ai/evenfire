@@ -75,6 +75,7 @@ const everyone = (agentName: string, contextRef: string | null) => ({
   contextRef,
   subjects: { kind: 'every_active_user' },
   operatorSub: cluster.adminSub,
+  detailRef: null,
 })
 const writes = () => cluster.calls.filter(call => /^(create|replace|delete)/.test(call))
 
@@ -443,6 +444,7 @@ describe('access kept or replaced whole', () => {
         contextRef: null,
         subjects: { kind: 'listed', userIds: [U1], teamIds: [T2] },
         operatorSub: cluster.adminSub,
+        detailRef: null,
       },
     ])
     expect(res.body).not.toHaveProperty('grantedEveryone')

@@ -137,12 +137,31 @@ describeRealPostgres('grantAgentAdditively on real PostgreSQL', () => {
     return result.rows.map(row => `${row.target_ref} ${row.subject}`)
   }
 
+  /** The events of this test's agent and Context whose payload has the key `detail_ref`. */
+  async function eventsWithDetail(): Promise<string[]> {
+    const result = await testPool.query<{ target_ref: string }>(
+      `SELECT target_ref
+         FROM administrative_events
+        WHERE target_ref = ANY($1) AND payload_metadata ? 'detail_ref'`,
+      [[`agent:${agentName}`, `context:${contextRef}`]]
+    )
+    return result.rows.map(row => row.target_ref)
+  }
+
   const agentEvent = (subject: string) => `agent:${agentName} ${subject}`
   const contextEvent = (subject: string) => `context:${contextRef} ${subject}`
 
   function grant(subjects: AgentGrantSubjects, context: string | null = contextRef) {
     return withTransaction(
-      db => grantAgentAdditively({ db, agentName, contextRef: context, subjects, operatorSub }),
+      db =>
+        grantAgentAdditively({
+          db,
+          agentName,
+          contextRef: context,
+          subjects,
+          operatorSub,
+          detailRef: null,
+        }),
       testPool
     )
   }
@@ -193,6 +212,8 @@ describeRealPostgres('grantAgentAdditively on real PostgreSQL', () => {
       contextEvent(`team:${t1}`),
       contextEvent(`team:${t2}`),
     ])
+    // The caller gave no detail, so no event has the field.
+    expect(await eventsWithDetail()).toEqual([])
   })
 
   it('gives the missing Context to a user and a team that already hold the agent, and leaves their agent rows as they were', async () => {
@@ -284,7 +305,14 @@ describeRealPostgres('grantAgentAdditively on real PostgreSQL', () => {
 
     await expect(
       withTransaction(async db => {
-        granted = await grantAgentAdditively({ db, agentName, contextRef, subjects, operatorSub })
+        granted = await grantAgentAdditively({
+          db,
+          agentName,
+          contextRef,
+          subjects,
+          operatorSub,
+          detailRef: null,
+        })
         throw new Error('the caller gives up')
       }, testPool)
     ).rejects.toThrow('the caller gives up')
@@ -343,6 +371,7 @@ describeRealPostgres('grantAgentAdditively on real PostgreSQL', () => {
             contextRef,
             subjects,
             operatorSub,
+            detailRef: null,
           })
           await client.query('COMMIT')
           return granted

@@ -161,6 +161,7 @@ export function createAdminAgentsRouter(gateway: K8sGateway): Router {
           contextRef: host.spec?.contextRef?.trim() || null,
           subjects: { kind: 'listed', ...subjects },
           operatorSub: (req as UiAuthedRequest).adminAuth!.sub,
+          detailRef: null,
         })
       )
       res.status(200).json({ agentName, ...subjects })

@@ -252,10 +252,14 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     return result.rows[0]?.id
   }
 
-  /** The agent and Context grant events of a user, with the operator each names. */
+  /** The agent and Context grant events of a user, with the operator and the detail each names. */
   async function grantEvents(userId: string) {
-    const result = await holder.pool.query<{ target_ref: string; operator_sub: string }>(
-      `SELECT target_ref, operator_sub
+    const result = await holder.pool.query<{
+      target_ref: string
+      operator_sub: string
+      detail_ref: string | null
+    }>(
+      `SELECT target_ref, operator_sub, payload_metadata->>'detail_ref' AS detail_ref
          FROM administrative_events
         WHERE target_user_id = $1 AND action = 'permission_grant'
           AND (target_ref LIKE 'agent:%' OR target_ref LIKE 'context:%')
@@ -292,10 +296,23 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
       expect(await agentsOf(userId)).toEqual([agent, second])
       expect(await contextsOf(userId)).toEqual([`${agent}-context`])
       const operator = site.operator(userId)
+      // The gateway names channels by index. Two open channels name `agent`: the first one counts.
       expect(await grantEvents(userId)).toEqual([
-        { target_ref: `agent:${agent}`, operator_sub: operator },
-        { target_ref: `agent:${second}`, operator_sub: operator },
-        { target_ref: `context:${agent}-context`, operator_sub: operator },
+        {
+          target_ref: `agent:${agent}`,
+          operator_sub: operator,
+          detail_ref: 'open_channel:channel-1',
+        },
+        {
+          target_ref: `agent:${second}`,
+          operator_sub: operator,
+          detail_ref: 'open_channel:channel-0',
+        },
+        {
+          target_ref: `context:${agent}-context`,
+          operator_sub: operator,
+          detail_ref: 'open_channel:channel-1',
+        },
       ])
       expect(gateway.listResource).toHaveBeenCalledTimes(1)
       // One Host read per distinct agent of the open channels.
@@ -485,6 +502,7 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
           contextRef: null,
           subjects: { kind: 'every_active_user' },
           operatorSub,
+          detailRef: null,
         })
       )
       // The list was answered before the channel was stored as open.

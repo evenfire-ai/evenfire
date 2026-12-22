@@ -57,6 +57,9 @@ async function listActiveUserIds(db: DbClient): Promise<string[]> {
  *
  * `db` is the caller's open transaction. This function takes no table lock and
  * does not check the listed ids: an id that does not exist fails the insert.
+ *
+ * `detailRef` goes on every event of the call and says what caused the grant
+ * when the operator alone does not. With `null` the events carry no such field.
  */
 export async function grantAgentAdditively(params: {
   db: DbClient
@@ -64,8 +67,9 @@ export async function grantAgentAdditively(params: {
   contextRef: string | null
   subjects: AgentGrantSubjects
   operatorSub: string
+  detailRef: string | null
 }): Promise<{ usersGranted: number; teamsGranted: number }> {
-  const { db, agentName, contextRef, subjects, operatorSub } = params
+  const { db, agentName, contextRef, subjects, operatorSub, detailRef } = params
   const { userIds, teamIds } =
     subjects.kind === 'listed' ? subjects : { userIds: await listActiveUserIds(db), teamIds: [] }
 
@@ -79,6 +83,9 @@ export async function grantAgentAdditively(params: {
     )
   }
 
-  await appendControlApiPermissionEventsInTransaction(db, { operatorSub, changes })
+  await appendControlApiPermissionEventsInTransaction(db, {
+    operatorSub,
+    changes: detailRef === null ? changes : changes.map(change => ({ ...change, detailRef })),
+  })
   return { usersGranted: userAgents.length, teamsGranted: teamAgents.length }
 }

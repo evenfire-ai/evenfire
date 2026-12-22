@@ -129,7 +129,8 @@ export async function writeCommunicationChannel(params: {
     return await withTransaction(async db => {
       // The transaction waits for Kubernetes, so its idle time is bounded.
       await boundCarrierTransactionIdleTimeout(db)
-      const { usersGranted } = await grantAgentAdditively({ db, ...grant })
+      // The operator who saves the channel is the operator of the events.
+      const { usersGranted } = await grantAgentAdditively({ db, ...grant, detailRef: null })
       const channel = await writeAndCheck({
         beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
       })

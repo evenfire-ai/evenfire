@@ -10,16 +10,24 @@ import { grantAgentAdditively } from './agentGrantAdditive.js'
 /** The two gateway reads that the creation of a user needs. */
 export type NewUserChannelGrantsGateway = Pick<K8sGateway, 'listResource' | 'getResource'>
 
-function agentsOfOpenChannels(channels: readonly unknown[]): string[] {
-  const agentNames = new Set<string>()
+type OpenChannelAgent = { agentName: string; channelName: string }
+
+/** The agents of the open channels, each with the first channel of the list that names it. */
+function agentsOfOpenChannels(channels: readonly unknown[]): OpenChannelAgent[] {
+  const channelNames = new Map<string, string>()
   for (const channel of channels) {
-    const spec = (channel as { spec?: { hostRef?: unknown } }).spec
+    const { metadata, spec } = channel as {
+      metadata: { name: string }
+      spec?: { hostRef?: unknown }
+    }
     if (readCommunicationChannelAccessMode(spec) !== 'workspace') continue
     const agentName = String(spec?.hostRef ?? '').trim()
     // The access check admits nobody on a channel without an agent.
-    if (agentName) agentNames.add(agentName)
+    if (agentName && !channelNames.has(agentName)) channelNames.set(agentName, metadata.name)
   }
-  return [...agentNames].sort()
+  return [...channelNames.keys()]
+    .sort()
+    .map(agentName => ({ agentName, channelName: channelNames.get(agentName)! }))
 }
 
 /**
@@ -34,6 +42,9 @@ function agentsOfOpenChannels(channels: readonly unknown[]): string[] {
  * back and the person can repeat the request. The channels namespace is named
  * because a list of every namespace skips the ones that fail. All the reads
  * share one time limit, because the transaction holds a pool connection.
+ *
+ * The grant events name the open channel, because their operator can be the new
+ * user, who did not choose the agent.
  */
 export async function grantWorkspaceChannelAgentsToNewUser(params: {
   db: DbClient
@@ -49,8 +60,8 @@ export async function grantWorkspaceChannelAgentsToNewUser(params: {
     signal
   )
 
-  const grants: Array<{ agentName: string; contextRef: string | null }> = []
-  for (const agentName of agentsOfOpenChannels(channels)) {
+  const grants: Array<OpenChannelAgent & { contextRef: string | null }> = []
+  for (const { agentName, channelName } of agentsOfOpenChannels(channels)) {
     let host: { spec?: { contextRef?: unknown } }
     try {
       host = (await gateway.getResource(
@@ -72,16 +83,21 @@ export async function grantWorkspaceChannelAgentsToNewUser(params: {
       )
       continue
     }
-    grants.push({ agentName, contextRef: String(host.spec?.contextRef ?? '').trim() || null })
+    grants.push({
+      agentName,
+      channelName,
+      contextRef: String(host.spec?.contextRef ?? '').trim() || null,
+    })
   }
 
-  for (const { agentName, contextRef } of grants) {
+  for (const { agentName, channelName, contextRef } of grants) {
     await grantAgentAdditively({
       db,
       agentName,
       contextRef,
       subjects: { kind: 'listed', userIds: [userId], teamIds: [] },
       operatorSub,
+      detailRef: `open_channel:${channelName}`,
     })
   }
 }
