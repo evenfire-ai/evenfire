@@ -2,8 +2,8 @@ import { IconHardDrive } from '@components/icons'
 import { CONTROL_ROUTES } from '@constants/routes'
 import {
   IconAdministrativeTrace,
-  IconBroadcast,
   IconCable,
+  IconChat,
   IconFolder,
   IconInfrastructureTrace,
   IconKey,
@@ -79,7 +79,7 @@ export const SIDEBAR_TABS: Record<SidebarTab, SidebarItem> = {
   'communication-channels': {
     label: 'External Channels',
     href: CONTROL_ROUTES.externalChannels.root,
-    icon: <IconBroadcast />,
+    icon: <IconChat />,
   },
   'llm-models': {
     label: 'LLM Models',
@@ -133,18 +133,11 @@ export const SIDEBAR_TABS: Record<SidebarTab, SidebarItem> = {
   settings: { label: 'Settings', href: CONTROL_ROUTES.settings.ui, icon: <IconSettings /> },
 }
 
-export const SIDEBAR_TAB_ORDER: SidebarTab[] = [
-  'profile-admin',
-  'hosts',
-  'registry-catalog',
-  'mcp-servers',
-  'workflow-recipes',
-  'guardrails',
-  'directories',
-  'communication-channels',
-  'llm-models',
-  'llm-secrets',
-  'cost',
-  'traces',
-  'settings',
+export const SIDEBAR_TAB_GROUPS: SidebarTab[][] = [
+  ['profile-admin', 'hosts', 'communication-channels', 'directories'],
+  ['registry-catalog', 'mcp-servers', 'workflow-recipes', 'guardrails'],
+  ['llm-models', 'llm-secrets', 'cost', 'traces', 'settings'],
 ]
+
+export const SIDEBAR_TAB_ORDER = SIDEBAR_TAB_GROUPS.flat()
+export const SIDEBAR_SECTION_STARTS = new Set(SIDEBAR_TAB_GROUPS.slice(1).map(group => group[0]))
