@@ -257,6 +257,7 @@ async function decideFromTelegramDm() {
     disabledAt: null,
   })
   return recordProviderApprovalDecision({
+    serviceUrl: null,
     approvalRequestId: APPROVAL_ID,
     mediumIdentity: {
       medium: 'telegram',

@@ -25,6 +25,9 @@ export type ProviderApprovalDecisionInput = {
   approvalRequestId: string
   mediumIdentity: OperationalMediumIdentityInput
   providerEventId: string
+  // Service address of the Teams activity the decision came from, as the route
+  // parsed it. Null for the other media and for a reader that does not send it.
+  serviceUrl: string | null
   decision: 'approve' | 'deny'
   caller: McpHostControlClaims
   gateway?: K8sGateway
