@@ -83,8 +83,8 @@ export function grantEveryoneText({
   const lack = agentHasTeams ? 'not have the agent personally' : `not have the agent ${agent}`
   const receives =
     membersWithoutAgent === 0
-      ? `Every active member already has the agent ${agent}. Members who join later will get it too.`
-      : `${membersWithoutAgent} ${membersWithoutAgent === 1 ? 'member who does' : 'members who do'} ${lack} will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.`
+      ? `Every active member already has the agent ${agent}. Members who join later will get it too. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
+      : `${membersWithoutAgent} ${membersWithoutAgent === 1 ? 'member who does' : 'members who do'} ${lack} will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
   return previousAgent
     ? `${receives} Members keep the access they have to ${previousAgent}.`
     : receives

@@ -1260,31 +1260,31 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       'some members',
       2,
       [],
-      '2 members who do not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+      '2 members who do not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.',
     ],
     [
       'one member',
       1,
       [],
-      '1 member who does not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+      '1 member who does not have the agent agent-a will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.',
     ],
     [
       'one member, an agent with teams',
       1,
       [{ id: 'team-a', name: 'Team A' }],
-      '1 member who does not have the agent personally will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+      '1 member who does not have the agent personally will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.',
     ],
     [
       'an agent with teams',
       2,
       [{ id: 'team-a', name: 'Team A' }],
-      '2 members who do not have the agent personally will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.',
+      '2 members who do not have the agent personally will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.',
     ],
     [
       'nobody left',
       0,
       [],
-      'Every active member already has the agent agent-a. Members who join later will get it too.',
+      'Every active member already has the agent agent-a. Members who join later will get it too. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.',
     ],
   ])('says who will get the agent: %s', async (_label, count, teams, text) => {
     vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: count })
