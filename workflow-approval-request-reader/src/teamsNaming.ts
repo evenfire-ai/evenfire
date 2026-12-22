@@ -112,23 +112,23 @@ function rewriteTeamsText(payload: unknown, replacement: MentionReplacement): st
   const text = (typeof rawText === 'string' ? rawText : '').replace(QUOTED_MESSAGE_RE, ' ')
 
   const taken: Array<{ start: number; end: number; content: string }> = []
-  const nextFree = (tag: string, from: number): number => {
-    let start = text.indexOf(tag, from)
-    while (start !== -1) {
-      const end = start + tag.length
-      const overlap = taken.find(range => start < range.end && end > range.start)
-      if (!overlap) return start
-      start = text.indexOf(tag, overlap.end)
-    }
-    return -1
-  }
+  const mentions = teamsMentions(payload)
+  // A character no tag contains, so a blanked occurrence is never found again.
+  const tags = mentions.map(mention => mention.tag).join('')
+  let blank = 0
+  while (tags.includes(String.fromCharCode(blank))) blank += 1
+  let free = text
   let cursor = 0
-  for (const mention of teamsMentions(payload)) {
+  for (const mention of mentions) {
     if (!mention.tag) continue
-    let start = nextFree(mention.tag, cursor)
-    if (start === -1) start = nextFree(mention.tag, 0)
+    let start = free.indexOf(mention.tag, cursor)
+    if (start === -1) start = free.indexOf(mention.tag)
     if (start === -1) continue
     cursor = start + mention.tag.length
+    free =
+      free.slice(0, start) +
+      String.fromCharCode(blank).repeat(mention.tag.length) +
+      free.slice(cursor)
     taken.push({ start, end: cursor, content: replacement.mention(mention) })
   }
   taken.sort((a, b) => a.start - b.start)

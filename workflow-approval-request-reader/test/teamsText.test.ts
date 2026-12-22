@@ -1,5 +1,5 @@
 // The text a Teams message gives the agent, and who it names, read from its entities.
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   normalizeTeamsDecision,
   normalizeTeamsEnrollment,
@@ -93,6 +93,16 @@ describe('mentions by entity', () => {
       clean: '@Ana hello',
       without: 'hello',
     },
+    {
+      name: 'a tag made of a control character is not found inside a tag already replaced',
+      text: `${ANA} hello`,
+      entities: [
+        teamsPersonMention(),
+        { type: 'mention', mentioned: { id: TEAMS_ACTIVITY.personId }, text: '\u0000' },
+      ],
+      clean: '@Ana hello',
+      without: 'hello',
+    },
   ])('$name', ({ text, entities, clean, without }) => {
     const activity = teamsChannelPost({ text, entities })
     expect(teamsCleanText(activity)).toBe(clean)
@@ -135,6 +145,58 @@ describe('mentions by entity', () => {
       },
     ])('$name', ({ text, entities, clean }) => {
       expect(teamsCleanText(teamsChannelPost({ text, entities }))).toBe(clean)
+    })
+  })
+
+  // The searches are counted, not timed, so the load of the machine does not matter.
+  describe('many mentions out of text order', () => {
+    const TAGS = 1600
+    const half = TAGS / 2
+    const quarter = TAGS / 4
+    const at = (name: string): string => `<at>${name}</at> `
+    const person = (name: string) => teamsMention(`29:${name}`, name)
+    const words = (word: string, count: number): string[] => Array(count).fill(word)
+
+    /** The text, and how many times `String.prototype.indexOf` ran to produce it. */
+    function cleanTextAndSearches(
+      text: string,
+      entities: unknown[]
+    ): { clean: string; searches: number } {
+      const activity = teamsChannelPost({ text, entities })
+      const spy = vi.spyOn(String.prototype, 'indexOf')
+      try {
+        const clean = teamsCleanText(activity)
+        return { clean, searches: spy.mock.calls.length }
+      } finally {
+        spy.mockRestore()
+      }
+    }
+
+    it('tags grouped in the text, entities in turn', () => {
+      const { clean, searches } = cleanTextAndSearches(
+        at('A').repeat(half) + at('B').repeat(half),
+        Array.from({ length: TAGS }, (_, i) => person(i % 2 ? 'B' : 'A'))
+      )
+      expect(clean).toBe([...words('@A', half), ...words('@B', half)].join(' '))
+      expect(searches).toBeLessThan(8 * TAGS)
+    })
+
+    it('a free tag behind the cursor, taken ones ahead', () => {
+      // One Y, then every T of the second run, then Y and T in turn: each of those T is
+      // found only from the start of the text, past the first run that is taken by then.
+      const { clean, searches } = cleanTextAndSearches(
+        at('T').repeat(quarter) + at('Y').repeat(quarter) + at('T').repeat(half),
+        [
+          person('Y'),
+          ...Array.from({ length: half }, () => person('T')),
+          ...Array.from({ length: quarter - 1 }, () => [person('Y'), person('T')]).flat(),
+          person('T'),
+        ]
+      )
+      expect(clean).toBe(
+        [...words('@T', quarter), ...words('@Y', quarter), ...words('@T', half)].join(' ')
+      )
+      expect(searches).toBeLessThan(8 * TAGS)
     })
   })
 
