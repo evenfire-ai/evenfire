@@ -572,6 +572,15 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
     return rows[0] as { active: number; disabled: number }
   }
 
+  async function endedEvents(identityId: string): Promise<number> {
+    const { rowCount } = await pool.query(
+      `SELECT 1 FROM administrative_events
+        WHERE action = 'external_channel_link_ended' AND target_ref = $1`,
+      [`external_channel_identity:${identityId}`]
+    )
+    return rowCount ?? 0
+  }
+
   async function pauseRows() {
     const { rows } = await pool.query(
       `SELECT communication_channel_ref AS ref, medium, cause
@@ -820,6 +829,42 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
         expect(await pauseRows()).toEqual(
           kept.pause ? [{ ref: REF.slack, medium: 'slack', cause: kept.pause }] : []
         )
+      })
+    })
+
+    // With no channel in the request, only the person's account rows name it.
+    describe('a due email link is checked when the request names no channel', () => {
+      it('and the click is decided when Slack answers the same address', async () => {
+        const { userId, identityId } = await linkedMember('slack')
+        const approvalRequestId = await createApproval(userId, 'slack', null)
+
+        const decision = await decide(
+          approvalRequestId,
+          slackDecisionIdentity(aliasTarget('slack'))
+        )
+
+        expectCallsBeforeDecision(['users.info'])
+        expectDecided(decision)
+        expect(await linkState(identityId)).toEqual({ reason: null, stamped: true })
+        expect(await accountRows(userId)).toEqual({ active: 1, disabled: 0 })
+        expect(await endedEvents(identityId)).toBe(0)
+      })
+
+      it('and the click is refused when Slack answers another address', async () => {
+        const { userId, identityId } = await linkedMember('slack')
+        const approvalRequestId = await createApproval(userId, 'slack', null)
+        providerAnswersEmail('slack', 'someone-else@example.test')
+
+        const decision = await decide(
+          approvalRequestId,
+          slackDecisionIdentity(aliasTarget('slack'))
+        )
+
+        expectCallsBeforeDecision(['users.info'])
+        expectRefused(decision)
+        expect(await linkState(identityId)).toMatchObject({ reason: 'email_revalidation' })
+        expect(await accountRows(userId)).toEqual({ active: 0, disabled: 1 })
+        expect(await endedEvents(identityId)).toBe(1)
       })
     })
 
