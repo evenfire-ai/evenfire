@@ -543,7 +543,6 @@ cp "$T1_LOCAL_PREFLIGHT" "$ops6_project/scripts/e2e/real-postgres-local-prefligh
 cat >"$ops6_project/scripts/e2e/minikube-real-postgres.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'invoked\n' >"$OPS6_STUB_MARKER"
 [ "${1:-}" = --progress-fd3 ]
 # A reader in the child's process group can die on interrupt before the
 # cleanup trap has finished writing its diagnostics.
@@ -558,6 +557,7 @@ done
 printf 'T1_STATUS=PASS\nT1_TESTS=3\nT1_PASSED_TESTS=3\nT1_PENDING_TESTS=0\n'
 printf 'T1_EXPECTED_FILES=2\nT1_REPORTED_FILES=2\nT1_DURATION_SECONDS=1\n'
 printf 'T1_EVIDENCE=%s\n' "$OPS6_CHILD_EVIDENCE"
+printf 'result printed before exit %s\n' "${OPS6_EXIT:-0}" >"$OPS6_STUB_MARKER"
 exit "${OPS6_EXIT:-0}"
 EOF
 ops6_child_evidence="$ops6_project/child-evidence/evidence.json"
@@ -572,6 +572,10 @@ if ! T2_PROJECT_DIR="$ops6_project" T2_EVIDENCE_ROOT="$tmp/t1-evidence-records" 
       echo "FAIL: a failed T1 child was hidden by output capture" >&2
       exit 1
     fi
+    # Reject an early fixture failure before the successful child can mask it.
+    grep -Fxq "result printed before exit 7" "$OPS6_STUB_MARKER"
+    grep -Fxq "T1_STATUS=PASS" "$OPS6_RUN_OUT"
+    grep -Fxq "T1_EVIDENCE=$OPS6_CHILD_EVIDENCE" "$OPS6_RUN_OUT"
     run_t1
     printf "%s\n" "$T2_EVIDENCE_FILE" >"$2"
   ' bash "$T2" "$tmp/t1-evidence-record-path" >"$tmp/t1-evidence-run.out" 2>&1; then
@@ -579,7 +583,7 @@ if ! T2_PROJECT_DIR="$ops6_project" T2_EVIDENCE_ROOT="$tmp/t1-evidence-records" 
   echo 'FAIL: run_t1 did not accept the stubbed passing T1 result' >&2
   exit 1
 fi
-if [ ! -f "$tmp/t1-evidence-stub-invoked" ] || ! grep -Fxq "T1_EVIDENCE=$ops6_child_evidence" "$tmp/t1-evidence-run.out"; then
+if ! grep -Fxq 'result printed before exit 0' "$tmp/t1-evidence-stub-invoked" || ! grep -Fxq "T1_EVIDENCE=$ops6_child_evidence" "$tmp/t1-evidence-run.out"; then
   echo 'FAIL: the stubbed T1 child did not run or did not print T1_EVIDENCE=' >&2
   exit 1
 fi
