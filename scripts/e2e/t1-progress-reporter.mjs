@@ -14,6 +14,8 @@ export default class T1ProgressReporter {
 
   // Queued precedes imports, so slow collection also gets a heartbeat.
   onTestModuleQueued(module) {
+    // A worker can exit without reporting the end of the previous file.
+    clearInterval(this.#timer)
     this.#index++
     this.#started = performance.now()
     this.#emit('start', module)

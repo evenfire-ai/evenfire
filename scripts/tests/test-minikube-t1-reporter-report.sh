@@ -312,6 +312,7 @@ PY
     # The npm stub runs in a checked pipeline. Require clean hook completion
     # before creating the intentional failure report below.
     if ! node --input-type=module - "$progress_reporter" <<'JS'
+import assert from 'node:assert/strict'
 import { mock } from 'node:test'
 import { pathToFileURL } from 'node:url'
 const { default: Reporter } = await import(pathToFileURL(process.argv[2]))
@@ -325,6 +326,19 @@ mock.timers.tick(30_000)
 reporter.onTestModuleEnd(file)
 mock.timers.tick(30_000)
 reporter.onTestRunEnd()
+
+// A worker can exit between queue and end. Only its successor may report.
+const interrupted = new Reporter()
+const output = mock.method(process.stdout, 'write', () => true)
+interrupted.onTestModuleQueued({ relativeModuleId: 'interrupted.test.ts' })
+interrupted.onTestModuleQueued(file)
+mock.timers.tick(30_000)
+interrupted.onTestModuleEnd(file)
+interrupted.onTestRunEnd()
+mock.timers.tick(30_000)
+const heartbeats = output.mock.calls.map(call => call.arguments[0]).filter(line => line.includes(' running '))
+assert.equal(heartbeats.length, 1)
+assert.match(heartbeats[0], / running 2 \d+ early\.realPostgres\.test\.ts/)
 JS
     then
       return 1
