@@ -793,7 +793,9 @@ export async function selectIdentitiesOfKeyForUpdate(
  * disable of the key waits until this transaction ends, with the account row
  * the caller writes next, if any. If this call inserted it, a disable sees it
  * only once this transaction commits.
- * `inserted` is true when this call created the row.
+ * `inserted` is true when this call created the row. An email link is stamped as
+ * checked now, because the lookup that matched it has just run; a code link is
+ * never checked and keeps no time.
  */
 export async function insertIdentity(
   db: DbClient,
@@ -804,8 +806,8 @@ export async function insertIdentity(
 ): Promise<{ holder: string | null; inserted: boolean }> {
   const insert = await db.query(
     `INSERT INTO external_channel_identities
-       (user_id, medium, provider_scope_id, provider_account_id, origin)
-     VALUES ($1, $2, $3, $4, $5)
+       (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+     VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END)
      ON CONFLICT DO NOTHING`,
     [userId, adapter.medium, key.providerScopeId, key.providerAccountId, origin]
   )
