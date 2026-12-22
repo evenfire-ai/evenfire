@@ -15,7 +15,10 @@ import {
   normalizeTeamsMessage,
 } from '../src/decisionHandler.js'
 
+import { TEAMS_ACTIVITY, teamsMention } from './fixtures/teamsActivities.js'
+
 vi.mock('../src/controlApiClient.js', () => ({
+  recordTeamsThreadParticipation: vi.fn(),
   resolveTeamsTarget: vi.fn(),
   resolveCommunicationChannelRef: vi.fn(),
   sendSlackTargetMessage: vi.fn().mockResolvedValue({ ok: true }),
@@ -163,6 +166,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     const controlApi = await import('../src/controlApiClient.js')
     verifySlackTargetSignature = vi.mocked(controlApi.verifySlackTargetSignature)
     resolveTeamsTarget = vi.mocked(controlApi.resolveTeamsTarget)
+    vi.mocked(controlApi.recordTeamsThreadParticipation).mockResolvedValue({
+      ok: true,
+      threadState: 'none',
+    })
     sendSlackTargetMessage = vi.mocked(controlApi.sendSlackTargetMessage)
     sendTeamsTargetMessage = vi.mocked(controlApi.sendTeamsTargetMessage)
     sendSlackTargetMessage.mockResolvedValue({ ok: true })
@@ -1081,6 +1088,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         providerChannelType: 'personal',
         providerEventId: 'teams:tenant-1:a:personal-chat-1:teams-s13-act-1',
         providerMessageId: 'teams-s13-act-1',
+        mentionedTargetBot: false,
         serviceUrl: 'https://smba.trafficmanager.net/amer/',
         attachments: [
           {
@@ -1236,6 +1244,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           type: 'message',
           id: 'teams-s16-act-1',
           text: '<at>evenfire</at> please review this channel file',
+          recipient: { id: TEAMS_ACTIVITY.botId },
+          entities: [teamsMention(TEAMS_ACTIVITY.botId, 'evenfire')],
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1307,6 +1317,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           id: '1001',
           // Outside a personal chat the reader acts only on a message that mentions the bot.
           text: '<at>evenfire</at> root post',
+          recipient: { id: TEAMS_ACTIVITY.botId },
+          entities: [teamsMention(TEAMS_ACTIVITY.botId, 'evenfire')],
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1332,6 +1344,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           id: '1003',
           replyToId: '1002',
           text: '<at>evenfire</at> summarize it',
+          recipient: { id: TEAMS_ACTIVITY.botId },
+          entities: [teamsMention(TEAMS_ACTIVITY.botId, 'evenfire')],
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
@@ -1382,6 +1396,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       ...(replyToId ? { replyToId } : {}),
       // Outside a personal chat the reader acts only on a message that mentions the bot.
       text: `<at>evenfire</at> ${text}`,
+      recipient: { id: TEAMS_ACTIVITY.botId },
+      entities: [teamsMention(TEAMS_ACTIVITY.botId, 'evenfire')],
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
       from: { id: 'teams-user-1' },
       conversation: { id: conversationId, conversationType: 'channel', tenantId: 'tenant-1' },
@@ -1426,6 +1442,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       ])
 
       const common = {
+        mentionedTargetBot: true,
         kind: 'teams.message',
         providerUserId: 'teams-user-1',
         providerWorkspaceId: 'tenant-1',
@@ -1583,11 +1600,17 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         false,
         2500
       )
-      const teamsTextRes = await handoffTeamsMessageToChannelReader(cfg, teamsTarget, teamsTextCmd)
+      const teamsTextRes = await handoffTeamsMessageToChannelReader(
+        cfg,
+        teamsTarget,
+        teamsTextCmd,
+        false
+      )
       const teamsAttachRes = await handoffTeamsMessageToChannelReader(
         cfg,
         teamsTarget,
-        teamsAttachCmd
+        teamsAttachCmd,
+        false
       )
 
       // Legacy text-only succeeds 200; v1 attachment handoffs fail closed 400 (no silent downgrade)
@@ -2010,6 +2033,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
           id: 'teams-br17-act-400',
           replyToId: 'teams-br17-reply-to',
           text: '<at>evenfire</at> please check',
+          recipient: { id: TEAMS_ACTIVITY.botId },
+          entities: [teamsMention(TEAMS_ACTIVITY.botId, 'evenfire')],
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {

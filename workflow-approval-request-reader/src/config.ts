@@ -18,6 +18,11 @@ export const SLACK_HANDOFF_RESERVE_MS = 1000
  * reader acknowledges a retryable hand-off failure instead of asking for another retry.
  */
 export const SLACK_LAST_RETRY_NUM = 3
+/**
+ * How long after the arrival of a Teams request the reader may still wait for the thread
+ * state. Microsoft documents that an unanswered activity times out within 10 to 15 seconds.
+ */
+export const TEAMS_THREAD_STATE_DEADLINE_MS = 9500
 
 export type ReaderConfig = {
   port: number

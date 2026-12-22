@@ -29,6 +29,7 @@ import {
   slackBotPostEvent,
   slackHumanEvent,
 } from './fixtures/slackCapture.js'
+import { teamsMention } from './fixtures/teamsActivities.js'
 import {
   type FakeChannelReader,
   type FakeControlApi,
@@ -121,6 +122,9 @@ const TEAMS_TARGETS: FakeTeamsTarget[] = [
     appId: 'teams-app-model-two',
   },
 ]
+/** The id Microsoft gives the bot of an app. */
+const teamsBotId = (target: FakeTeamsTarget): string => `28:${target.appId}`
+
 const TEAMS_CONVERSATION_ID = '19:model-channel@thread.tacv2'
 /** The Teams targets a delivery can name: the two targets and an alias of the first. */
 const TEAMS_DELIVERY_TARGETS: FakeTeamsTarget[] = [...TEAMS_TARGETS, aliasOf(TEAMS_TARGETS[0]!)]
@@ -431,6 +435,12 @@ class DeliverTeamsActivity implements fc.AsyncCommand<Model, Real> {
           type: 'message',
           id: activityId,
           text: '<at>one</at> <at>two</at> status please',
+          // Teams sends each mentioned bot its own copy, with that bot as the recipient.
+          recipient: { id: teamsBotId(target) },
+          entities: [
+            teamsMention(teamsBotId(TEAMS_TARGETS[0]!), 'one'),
+            teamsMention(teamsBotId(TEAMS_TARGETS[1]!), 'two'),
+          ],
           serviceUrl: 'https://smba.trafficmanager.net/amer/',
           from: { id: 'teams-user-1' },
           conversation: {
