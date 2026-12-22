@@ -120,12 +120,12 @@ new one:
 `spec` is the whole spec of the channel, shortened here. An update replaces the
 stored spec with it.
 
-| Field         | `PUT` | `POST` | Description |
-| ------------- | ----- | ------ | ----------- |
-| `base`        | yes   | no     | The stored access as the client read it: `hostRef`, `mode`, `users` and `teams`. Required with `access`. Send `members` as the mode of a channel without one. The order of the ids does not matter. |
-| `access`      | yes   | no     | The new access, which replaces the stored one whole. `users` and `teams` are required with mode `members` and refused with mode `workspace`. |
-| `grantUsers`  | yes   | yes    | Ids of the users who also get the agent. Each one must be in the new list, so the mode must be `members`. |
-| `grantTeams`  | yes   | yes    | The same for teams. |
+| Field        | `PUT` | `POST` | Description                                                                                                                                                                                         |
+| ------------ | ----- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `base`       | yes   | no     | The stored access as the client read it: `hostRef`, `mode`, `users` and `teams`. Required with `access`. Send `members` as the mode of a channel without one. The order of the ids does not matter. |
+| `access`     | yes   | no     | The new access, which replaces the stored one whole. `users` and `teams` are required with mode `members` and refused with mode `workspace`.                                                        |
+| `grantUsers` | yes   | yes    | Ids of the users who also get the agent. Each one must be in the new list, so the mode must be `members`. A `PUT` with these ids also needs `base` and `access`.                                    |
+| `grantTeams` | yes   | yes    | The same for teams.                                                                                                                                                                                 |
 
 - A `PUT` with `accessChange.access` takes the agent from `spec.hostRef` and
   ignores `spec.access`.
@@ -142,21 +142,21 @@ it to nobody.
 
 A successful save answers with the stored channel and these fields:
 
-| Field                  | When it is present |
-| ---------------------- | ------------------ |
-| `accessChangeApplied`  | `true` when the request had `accessChange`. When it is missing from the answer to such a request, control-api is an earlier version and did not process the change. |
-| `grantedEveryone`      | The save gave the agent to every active member. `agent` is the agent and `users` is how many members got it with this save. |
+| Field                 | When it is present                                                                                                                                                  |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accessChangeApplied` | `true` when the request had `accessChange`. When it is missing from the answer to such a request, control-api is an earlier version and did not process the change. |
+| `grantedEveryone`     | The save gave the agent to every active member. `agent` is the agent and `users` is how many members got it with this save.                                         |
 
 With these answers the save is refused and gives the agent to nobody:
 
-| Status and value | Meaning |
-| ---------------- | ------- |
-| 409, `reason: access_base_changed` | The stored agent, mode or list is not the one in `base`. Read the channel again. |
-| 409, `reason: access_change_required` | A `PUT` without `accessChange` would open the channel or move an open channel to another agent. Send `accessChange` with `base` and `access`. |
-| 409, `reason: resource_changed` | The channel changed while it was being saved. Read it again. |
+| Status and value                                | Meaning                                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 409, `reason: access_base_changed`              | The stored agent, mode or list is not the one in `base`. Read the channel again.                                                                                                                                                                                                           |
+| 409, `reason: access_change_required`           | A `PUT` without `accessChange` would open the channel or move an open channel to another agent. Send `accessChange` with `base` and `access`.                                                                                                                                              |
+| 409, `reason: resource_changed`                 | The channel changed while it was being saved. Read it again.                                                                                                                                                                                                                               |
 | 409, `code: communication_channel_crd_outdated` | The CRD of the cluster does not have a field of the request, so Kubernetes dropped it and control-api undid the write. For the access, this happens only with mode `workspace`: a channel without a mode works as `members`, so a dropped `members` loses nothing. Apply the current CRDs. |
-| 422, `error: access_subject_not_found` | A user in `grantUsers` is not an active member, or a team in `grantTeams` does not exist. `userIds` and `teamIds` list them. |
-| 422, `errors` | The request breaks a rule of this section, or the agent to give does not exist. Each entry has `field` and `message`. |
+| 422, `error: access_subject_not_found`          | A user in `grantUsers` is not an active member, or a team in `grantTeams` does not exist. `userIds` and `teamIds` list them.                                                                                                                                                               |
+| 422, `errors`                                   | The request breaks a rule of this section, or the agent to give does not exist. Each entry has `field` and `message`.                                                                                                                                                                      |
 
 ### Telegram
 
