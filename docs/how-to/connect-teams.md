@@ -424,11 +424,11 @@ messages meant for others.
 2. Raise the manifest `version` and publish or upload the new version the same
    way you installed the app. An installed app keeps the manifest it was
    installed with, so the permissions need a new app version.
-3. **In each team and in each group chat, someone there accepts the update.** An
-   administrator cannot accept it for them. Microsoft lets a team owner or
-   member accept for a team and a chat member accept for a chat, unless a policy
-   of your organization restricts it. Until someone accepts, that team or chat
-   keeps working as before: only messages that mention the bot arrive.
+3. **In each team and in each group chat, someone there accepts the update.**
+   Microsoft lets a team owner or member accept for a team and a chat member
+   accept for a chat, unless a policy of your organization restricts it. Until
+   someone accepts, that team or chat keeps working as before: only messages
+   that mention the bot arrive.
 
 After that, `webhook-proxy` receives every message of those teams and chats, and
 its limits count them all. For busy teams, read
