@@ -4,7 +4,11 @@ import type { Server } from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import { config } from '../../src/config.js'
-import { slackAuthTest, slackUsersInfoEmail } from '../../src/services/slackAuthTest.js'
+import {
+  slackAuthTest,
+  slackBotTokenHeaders,
+  slackUsersInfoEmail,
+} from '../../src/services/slackAuthTest.js'
 
 // control-api's Slack client against the fake Slack provider of the bot
 // identity lane, over HTTP. The fake answers any HTTP method, so the request
@@ -145,5 +149,47 @@ describe('the Slack client against the fake Slack provider', () => {
     }
     await expect(slackAuthTest(unknownToken)).resolves.toEqual(refused)
     await expect(slackUsersInfoEmail(unknownToken, HUMAN)).resolves.toEqual(refused)
+  })
+
+  it('a token the header layer refuses answers invalid_token_format and no request is sent', async () => {
+    const { root, token } = await startProvider(fixture)
+    const refusedToken = `${['xoxb', 'fixture', 'header-refused-marker'].join('-')}\n${'more'}`
+
+    await expect(slackAuthTest(refusedToken)).resolves.toEqual({
+      ok: false,
+      providerError: 'invalid_token_format',
+      httpStatus: null,
+      retryAfterSeconds: null,
+    })
+    // Negative: no request was sent for the refused token.
+    expect(recordedCalls()).toEqual([])
+    expect(JSON.stringify(recordedCalls())).not.toContain('header-refused-marker')
+
+    // Witness: a well-formed token reaches the provider in the same test.
+    await expect(slackAuthTest(token)).resolves.toMatchObject({ ok: true })
+    expect(recordedCalls()).toEqual([`POST ${root}/auth.test`])
+  })
+
+  it('slackBotTokenHeaders refuses what the header layer refuses and nothing else', () => {
+    const refusedToken = `${['xoxb', 'fixture', 'inner-line-break'].join('-')}\n${'more'}`
+    expect(slackBotTokenHeaders(refusedToken)).toEqual({
+      ok: false,
+      providerError: 'invalid_token_format',
+    })
+
+    const cleanToken = ['xoxb', 'fixture', 'clean-value'].join('-')
+    const clean = slackBotTokenHeaders(cleanToken)
+    expect(clean.ok).toBe(true)
+    if (!clean.ok) return
+    expect(clean.headers.get('Content-Type')).toBe('application/json')
+    expect(clean.headers.get('Authorization')).toBe(`Bearer ${cleanToken}`)
+
+    // A final line break is HTTP whitespace the header layer strips: the token
+    // is accepted and the bearer header carries it without the line break.
+    const finalLineBreakToken = `${['xoxb', 'fixture', 'final-line-break'].join('-')}\n`
+    const accepted = slackBotTokenHeaders(finalLineBreakToken)
+    expect(accepted.ok).toBe(true)
+    if (!accepted.ok) return
+    expect(accepted.headers.get('Authorization')).toBe(`Bearer ${finalLineBreakToken.trimEnd()}`)
   })
 })
