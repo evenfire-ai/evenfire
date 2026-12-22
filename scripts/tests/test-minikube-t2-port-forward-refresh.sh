@@ -15,6 +15,7 @@ fail() {
 EVIDENCE_LOG=''
 t2_evidence_write() {
   EVIDENCE_LOG+="$1=$2;"
+  EVIDENCE_DETAIL="$3"
 }
 
 WORK="$(mktemp -d)"
@@ -68,7 +69,7 @@ reset_pre_gate_case() {
   T2_MARKER_MATCHES_HEAD=false
   T2_BOOTSTRAP_REQUIRED=false
 }
-make() { printf 'make %s\n' "$*" >>"$CALLS"; }
+make() { printf 'make %s\n' "$*" >>"$CALLS"; return "${SYNC_EXIT:-0}"; }
 SYNC_CALL='make minikube-pre-gate-sync GATE=minikube-t2 ARGS=--skip-port-forwards'
 
 # already-synced: no sync and no marker re-read.
@@ -88,7 +89,11 @@ for plan_state in targeted-sync full-reconcile full-bootstrap; do
   # full-bootstrap starts with bootstrap pending; pre-gate-sync clears it.
   [[ "$plan_state" != full-bootstrap ]] || T2_BOOTSTRAP_REQUIRED=true
   FAKE_MARKER="$(marker_json "$SOURCE_FP" "$T2_WORKTREE_ID")"
-  run_pre_gate >/dev/null
+  run_pre_gate >"$WORK/sync.log"
+  [[ "$EVIDENCE_DETAIL" =~ ^duration=[0-9]+s[[:space:]] ]] ||
+    fail "a $plan_state plan did not record its sync duration"
+  grep -Fxq "[minikube-t2] pre-gate-sync PASS ${EVIDENCE_DETAIL%% *}" "$WORK/sync.log" ||
+    fail "a $plan_state plan did not print the recorded sync duration"
   [[ "$T2_PRE_GATE_SYNC_RAN" == true && "$(cat "$CALLS")" == "$SYNC_CALL" ]] ||
     fail "a ${plan_state} plan did not record its sync: flag=${T2_PRE_GATE_SYNC_RAN} calls=$(cat "$CALLS")"
   [[ "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
@@ -98,17 +103,42 @@ for plan_state in targeted-sync full-reconcile full-bootstrap; do
     fail "a ${plan_state} plan left fingerprint='${T2_CLUSTER_FINGERPRINT}' matches=${T2_MARKER_MATCHES_HEAD} bootstrap=${T2_BOOTSTRAP_REQUIRED} evidence=${EVIDENCE_LOG}"
 done
 
+# The planner treats a missing marker as a request to bootstrap. A completed
+# sync must have written one, even when make itself returned zero.
+reset_pre_gate_case
+T2_PLAN_STATE=full-bootstrap
+T2_BOOTSTRAP_REQUIRED=true
+FAKE_MARKER=''
+if run_pre_gate >"$WORK/missing.log" 2>&1; then
+  fail 'a bootstrap without a marker was reported as a successful sync'
+fi
+[[ "$T2_ERROR_CODE" == HEAD_MARKER_MISMATCH && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' &&
+  "$EVIDENCE_DETAIL" =~ ^duration=[0-9]+s[[:space:]] && "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
+  fail 'missing marker did not fail the sync with a recorded duration'
+grep -Fxq "[minikube-t2] pre-gate-sync FAIL ${EVIDENCE_DETAIL%% *}" "$WORK/missing.log" ||
+  fail 'missing marker did not print the failed sync duration'
+
+reset_pre_gate_case
+T2_PLAN_STATE=targeted-sync
+sync_exit=0
+SYNC_EXIT=23 run_pre_gate >"$WORK/failed.log" 2>&1 || sync_exit=$?
+[[ "$sync_exit" == 23 && ! -s "$KC_CALLS" && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' ]] ||
+  fail 'a failing sync lost its exit code or read a stale marker'
+
 # A stamped marker that does not describe the current source fails the sync
 # before its PASS evidence is written.
 reset_pre_gate_case
 T2_PLAN_STATE=targeted-sync
 FAKE_MARKER="$(marker_json 0000000000000000000000000000000000000000 "$T2_WORKTREE_ID")"
-if run_pre_gate >/dev/null 2>&1; then
+if run_pre_gate >"$WORK/mismatch.log" 2>&1; then
   fail 'a sync whose marker carries a foreign fingerprint was accepted'
+fi
+if grep -Fq 'pre-gate-sync PASS' "$WORK/mismatch.log"; then
+  fail 'a sync announced success before verifying the marker'
 fi
 [[ "$(cat "$CALLS")" == "$SYNC_CALL" && "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
   fail "the foreign-fingerprint case did not sync and re-read: calls=$(cat "$CALLS") kc=$(cat "$KC_CALLS")"
-[[ "$T2_ERROR_CODE" == HEAD_MARKER_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == '' ]] ||
+[[ "$T2_ERROR_CODE" == HEAD_MARKER_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' ]] ||
   fail "a foreign fingerprint returned ${T2_ERROR_CODE:-<empty>} fingerprint='${T2_CLUSTER_FINGERPRINT}' evidence=${EVIDENCE_LOG}"
 
 # A marker stamped by another worktree keeps its ownership code: the re-read
@@ -121,7 +151,7 @@ if run_pre_gate >/dev/null 2>&1; then
 fi
 [[ "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
   fail "the ownership case did not re-read the marker: kc=$(cat "$KC_CALLS")"
-[[ "$T2_ERROR_CODE" == PROFILE_OWNERSHIP_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == '' ]] ||
+[[ "$T2_ERROR_CODE" == PROFILE_OWNERSHIP_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' ]] ||
   fail "a foreign-owned marker returned ${T2_ERROR_CODE:-<empty>} fingerprint='${T2_CLUSTER_FINGERPRINT}' evidence=${EVIDENCE_LOG}"
 unset -f make t2_kc
 T2_PROJECT_DIR="$SAVED_PROJECT_DIR"
@@ -148,16 +178,36 @@ test "$MINIKUBE_PROFILE" = "$T2_CONTEXT"
 test "$CONTROL_API_REAL_PG_CONTEXT" = "$T2_CONTEXT"
 printf '%064x\n' 42 >&3
 STUB_T0
-  : >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh"
-  : >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh"
-  t2_marker_check() { return 0; }
+  cat >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh" <<'STUB_CONTRACT'
+echo '[minikube-t1] running simulated suite'
+exit "${T0_FIXTURE_CONTRACT_EXIT:-0}"
+STUB_CONTRACT
+  cat >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh" <<'STUB_HANDOFF'
+echo '[pre-gate-sync] simulated setup' >&2
+STUB_HANDOFF
+  t2_marker_check() { T2_MARKER_MATCHES_HEAD=true; }
   make() {
     [[ "$MINIKUBE_PROFILE" == "$T2_CONTEXT" && "$CONTROL_API_REAL_PG_CONTEXT" == "$T2_CONTEXT" ]] ||
       fail 'pre-gate did not receive the resolved context'
     [[ "$T2_MCP_UNIT_INPUTS" == "$(printf '%064x' 42)" ]] ||
       fail 'pre-gate did not receive the passing T0 receipt'
   }
-  run_t0
+  run_t0 >"$WORK/t0.log" 2>&1
+  grep -Fxq '[minikube-t0] contract | [minikube-t1] running simulated suite' "$WORK/t0.log" ||
+    fail 'T0 printed a fixture as a live T1 suite'
+  grep -Fxq '[minikube-t0] contract | [pre-gate-sync] simulated setup' "$WORK/t0.log" ||
+    fail 'T0 did not label the setup fixture on stderr'
+  if grep -Eq '^\[(minikube-t1|pre-gate-sync)\]' "$WORK/t0.log"; then
+    fail 'a T0 fixture duplicated a real phase marker'
+  fi
+  contract_status=0
+  (T0_FIXTURE_CONTRACT_EXIT=17 run_t0) >"$WORK/failed-contract.log" 2>&1 || contract_status=$?
+  [[ "$contract_status" == 17 ]] || fail "expected contract exit 17, got $contract_status"
+  grep -Fxq '[minikube-t0] contract | [minikube-t1] running simulated suite' "$WORK/failed-contract.log" ||
+    fail 'the failing fixture did not run'
+  if grep -Fq 'simulated setup' "$WORK/failed-contract.log"; then
+    fail 'T0 continued after a failed contract'
+  fi
   run_pre_gate
 )
 printf '%s\n' 'PASS: T0 receipt and pre-gate use the same resolved context'
