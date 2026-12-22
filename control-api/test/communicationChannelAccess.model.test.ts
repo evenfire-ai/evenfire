@@ -928,7 +928,7 @@ class Reference {
           entry.kind === 'write' && entry.channel === write.channel && entry.request !== request
       )
     if (!event) {
-      // The entry stays without the agent and admits nobody.
+      // The entry stays without its grant.
       this.same('writes of a failed list save', request, writes.length, 1)
       this.witness('a list save left its entry without the grant')
     } else if (request.fault?.point === 'commit and restore') {
