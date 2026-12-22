@@ -667,6 +667,7 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
     }
     providerDelayMs = 0
     testState.beforeStatement = null
+    testState.timeline.length = 0
     stubProviders()
     gatewayFake = createTeamsGatewayFake()
     gatewayFake.setSecret(TEAMS_FIXTURE.namespace, SECRET.teams, teamsFixtureSecretData())
@@ -1103,7 +1104,6 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
         'the lookup of an unlinked sender is not cut',
         async () => {
           const userId = await insertMember(medium)
-          testState.timeline.length = 0
           providerDelayMs = DELAY_MS
 
           expect(await sendMessage(medium)).toEqual({ status: 200, body: { userId } })
