@@ -14,7 +14,13 @@ const TABLE = JSON.parse(
 const REMOVED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}<>]/u
 
 function names(users: Array<[string, string | null]>, order = users.map(([id]) => id)) {
-  return new SlackDeliveryNames(order, { users: new Map(users), channels: new Map() }, null)
+  const facts = {
+    users: new Map(users),
+    userKinds: new Map(),
+    channels: new Map(),
+    selfUserId: null,
+  }
+  return new SlackDeliveryNames(order, facts, null)
 }
 
 function codePoints(text: string): number {

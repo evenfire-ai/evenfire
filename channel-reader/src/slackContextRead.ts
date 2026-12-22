@@ -24,6 +24,7 @@ import {
   SLACK_READABLE_TEXT_MAX_CHARS,
   SLACK_SLACKBOT_USER_ID,
   type SlackDeliveryNames,
+  type SlackMention,
   type SlackNameLookup,
   type SlackUserLookupBudget,
   nameSlackDelivery,
@@ -145,6 +146,11 @@ export interface SlackChannelContextV1 {
   omittedOutside: number
   /** Included messages left out by the character stop, and thread replies older than the window. */
   omittedEarlier: number
+  /**
+   * What the mentions in the texts of `messages` are: the root's first, then
+   * from the newest message to the oldest. Absent when none is shown by name.
+   */
+  mentions?: SlackMention[]
 }
 
 /**
@@ -556,7 +562,8 @@ function bodyMessage(
  * replaced. The root, when included, is kept first and its text counted; then,
  * newest first, an included message is kept while the kept text stays within
  * SLACK_CONTEXT_MAX_TEXT_CHARS. The first included message that does not fit
- * and every older included message go to `omittedEarlier`.
+ * and every older included message go to `omittedEarlier`. `mentions` says what
+ * the mentions of the kept messages are.
  */
 export function buildSlackChannelContext(
   scope: 'thread' | 'channel',
@@ -566,29 +573,37 @@ export function buildSlackChannelContext(
   const { root, newestFirst, omittedOutside } = included
   let omittedEarlier = included.omittedEarlier
   let keptChars = 0
+  /** The kept texts as Slack sent them, in the order they are kept. */
+  const originals: string[] = []
   let rootEntry: SlackChannelContextMessageV1 | null = null
   if (root) {
-    rootEntry = bodyMessage(root, names.replaceMentions(textOf(root.message)), names, true)
+    const original = textOf(root.message)
+    rootEntry = bodyMessage(root, names.replaceMentions(original), names, true)
     keptChars += rootEntry.text.length
+    originals.push(original)
   }
 
   const keptNewestFirst: SlackChannelContextMessageV1[] = []
   for (const [index, entry] of newestFirst.entries()) {
-    const text = names.replaceMentions(textOf(entry.message))
+    const original = textOf(entry.message)
+    const text = names.replaceMentions(original)
     if (keptChars + text.length > SLACK_CONTEXT_MAX_TEXT_CHARS) {
       omittedEarlier += newestFirst.length - index
       break
     }
     keptChars += text.length
+    originals.push(original)
     keptNewestFirst.push(bodyMessage(entry, text, names, false))
   }
 
+  const mentions = names.mentionsIn(originals)
   return {
     kind: SLACK_CONTEXT_KIND,
     scope,
     messages: [...(rootEntry ? [rootEntry] : []), ...keptNewestFirst.reverse()],
     omittedOutside,
     omittedEarlier,
+    ...(mentions.length > 0 ? { mentions } : {}),
   }
 }
 

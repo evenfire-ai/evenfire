@@ -118,6 +118,11 @@ describe('a failed name lookup', () => {
         ' '
       )
     )
+    // Nobody answered about the mentioned accounts, so none is called a person.
+    expect(message.mentions).toEqual([
+      ...labels.slice(3).map(label => ({ kind: 'unknown', text: `@${label}` })),
+      ...CHANNELS.map(id => ({ kind: 'channel', text: `#name-of-${id}` })),
+    ])
     expect(message.channelContext).toEqual({
       kind: 'slack.context.v1',
       scope: 'thread',
@@ -147,6 +152,7 @@ describe('a failed name lookup', () => {
       ],
       omittedOutside: 0,
       omittedEarlier: 0,
+      mentions: [{ kind: 'person', text: `@Name of ${UNLINKED_ID}` }],
     })
     // No failure notice: a failed read would send one.
     expect(reply).not.toHaveBeenCalled()
@@ -203,6 +209,9 @@ describe('a failed name lookup', () => {
       for (const _delivery of [1, 2]) {
         const message = (await deliver({ content }))!
         expect(message.readableContent).toBe(expected.join(' '))
+        expect(message.mentions).toEqual(
+          expected.map((text, index) => ({ kind: index === 0 ? 'unknown' : 'person', text }))
+        )
       }
 
       expect(slackWorkspace.asked('users.info').filter(id => id === hidden)).toHaveLength(1)

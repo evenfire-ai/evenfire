@@ -32,6 +32,10 @@ export function buildUnnamedSlackContext(
   return buildSlackChannelContext(
     scope,
     slackContextIncluded(window, answer, workspaceMembers),
-    new SlackDeliveryNames([], { users: new Map(), channels: new Map() }, null)
+    new SlackDeliveryNames(
+      [],
+      { users: new Map(), userKinds: new Map(), channels: new Map(), selfUserId: null },
+      null
+    )
   )
 }

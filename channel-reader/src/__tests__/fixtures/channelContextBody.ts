@@ -57,12 +57,20 @@ export const RECORDED_CHANNEL_CONTEXT = {
   omittedEarlier: 0,
 } as const
 
-/** Produced by `slackNames.producerBody.test.ts`: the name fields of one mention in a thread. */
+/**
+ * Produced by `slackNames.producerBody.test.ts`: the name fields of one mention
+ * in a thread, and what each mention is.
+ */
 export const RECORDED_NAMED_DELIVERY = {
   sender: 'U0MEMBER003',
   senderName: 'Ana',
   content: '<@U0THISBOT01> ask <@U0OUTSIDE01> about <#C0CONTEXT>',
   readableContent: '@Evenfire ask @Gus about #deploys',
+  mentions: [
+    { kind: 'self', text: '@Evenfire' },
+    { kind: 'person', text: '@Gus' },
+    { kind: 'channel', text: '#deploys' },
+  ],
   channelContext: {
     kind: 'slack.context.v1',
     scope: 'thread',
@@ -99,5 +107,11 @@ export const RECORDED_NAMED_DELIVERY = {
     ],
     omittedOutside: 1,
     omittedEarlier: 0,
+    mentions: [
+      { kind: 'person', text: '@Bo' },
+      { kind: 'channel', text: '#general' },
+      { kind: 'user_group', text: '@ops' },
+      { kind: 'unknown', text: '@unnamed account' },
+    ],
   },
 } as const

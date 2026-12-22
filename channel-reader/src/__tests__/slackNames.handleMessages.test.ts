@@ -1,6 +1,7 @@
 /**
- * What ChannelReader forwards for a Slack message: the sender's label and the
- * text with names beside the unchanged `sender` and `content`.
+ * What ChannelReader forwards for a Slack message: the sender's label, the text
+ * with names and what each mention is, beside the unchanged `sender` and
+ * `content`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { namesReader } from './fixtures/slackNamesReader'
@@ -54,6 +55,10 @@ describe('the names of a forwarded Slack message', () => {
       expect(message.readableContent).toBe(
         'ask @Bo in #name-of-C0PUBLIC001, not &lt;@U0PERSON002&gt;'
       )
+      expect(message.mentions).toEqual([
+        { kind: 'person', text: '@Bo' },
+        { kind: 'channel', text: '#name-of-C0PUBLIC001' },
+      ])
       expect(message).not.toHaveProperty('channelContext')
       expect(slackWorkspace.asked('users.info')).toEqual([SENDER_ID, 'U0PERSON002'])
       expect(contextSenders).not.toHaveBeenCalled()
@@ -66,6 +71,7 @@ describe('the names of a forwarded Slack message', () => {
     expect(message.senderName).toBe('Ana López')
     expect(message.content).toBe('hello, U0PERSON002')
     expect(message).not.toHaveProperty('readableContent')
+    expect(message).not.toHaveProperty('mentions')
   })
 
   it('a channel message that does not mention the bot has names and no context', async () => {
@@ -77,6 +83,7 @@ describe('the names of a forwarded Slack message', () => {
     }))!
     expect(message.senderName).toBe('Ana López')
     expect(message.readableContent).toBe('see a private channel')
+    expect(message).not.toHaveProperty('mentions')
     expect(message).not.toHaveProperty('channelContext')
   })
 

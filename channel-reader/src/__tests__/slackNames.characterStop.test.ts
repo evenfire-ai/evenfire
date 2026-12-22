@@ -1,6 +1,7 @@
 /**
  * The character stop of a context read counts the text as it is sent, with its
- * mentions replaced, and a text that grows past the limit is cut.
+ * mentions replaced, and a text that grows past the limit is cut. The mentions
+ * of a message it leaves out are not listed.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SLACK_CONTEXT_MAX_TEXT_CHARS } from '../slackContextRead'
@@ -60,6 +61,25 @@ describe('the character stop', () => {
     expect(context.messages[1]!.text === `newest ${`@${LONG_NAME}`.repeat(1000)}`).toBe(true)
     expect(context.omittedEarlier).toBe(2)
     expect(textBytes(context.messages)).toBeLessThan(HOST_MAX_TEXT_BYTES)
+  })
+
+  it('lists the mentions of the kept messages: the root, then newest first', async () => {
+    mentionedAs(LONG_NAME)
+    slackWorkspace.messages = [
+      { ts: ROOT_TS, user: MEMBER_IDS[0], text: '<@U0PERSON001>' },
+      { ts: ts(1), user: MEMBER_IDS[1], text: `<@U0PERSON004> ${TOKEN.repeat(2000)}` },
+      { ts: ts(2), user: MEMBER_IDS[1], text: '<@U0PERSON003> <@U0PERSON002>' },
+      { ts: ts(3), user: MEMBER_IDS[1], text: '<@U0PERSON002> <@U0PERSON001>' },
+    ]
+    const { deliver } = await namesReader()
+
+    const context = (await deliver())!.channelContext!
+
+    expect(context.messages.map(message => message.ts)).toEqual([ROOT_TS, ts(2), ts(3)])
+    expect(context.omittedEarlier).toBe(1)
+    expect(context.mentions).toEqual(
+      [1, 2, 3].map(number => ({ kind: 'person', text: `@Name U0PERSON00${number}` }))
+    )
   })
 
   it('texts that fit only after replacement are all kept', async () => {

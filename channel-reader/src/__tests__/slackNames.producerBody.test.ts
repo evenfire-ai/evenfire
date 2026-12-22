@@ -1,6 +1,7 @@
 /**
- * The name fields of one mention in a thread, as the real SlackAdapter, context
- * read, ChannelReader and RPCClient put them on the wire to mcp-host.
+ * The name fields of one mention in a thread and what each mention is, as the
+ * real SlackAdapter, context read, ChannelReader and RPCClient put them on the
+ * wire to mcp-host.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { RPCClient } from '../rpcClient'
@@ -86,6 +87,7 @@ it('a thread read carries every author by name', async () => {
       text: `outsider text with <@${ALLOWLISTED_BOT_ID}>`,
     },
   ]
+  slackWorkspace.selfUserId = THIS_BOT_ID
   const { deliver, contextSenders } = await namesReader()
 
   const message = await deliver({
@@ -119,12 +121,17 @@ it('a thread read carries every author by name', async () => {
   expect(fetchMock).toHaveBeenCalledTimes(1)
   const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
   expect(url).toBe('http://mcp-host.test/v1/runtime/messages')
-  const { sender, senderName, content, readableContent, channelContext } = JSON.parse(
+  const { sender, senderName, content, readableContent, mentions, channelContext } = JSON.parse(
     String(init.body)
   ) as Record<string, unknown>
-  expect({ sender, senderName, content, readableContent, channelContext }).toStrictEqual(
-    RECORDED_NAMED_DELIVERY
-  )
+  expect({
+    sender,
+    senderName,
+    content,
+    readableContent,
+    mentions,
+    channelContext,
+  }).toStrictEqual(RECORDED_NAMED_DELIVERY)
   const shown = JSON.stringify([
     senderName,
     readableContent,

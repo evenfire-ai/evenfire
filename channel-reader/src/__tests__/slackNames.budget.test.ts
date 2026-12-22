@@ -89,6 +89,12 @@ describe('the calls of one delivery', () => {
     // The sender, the root's author, then the mentions in their order. The
     // people the account checks answered are not asked again.
     expect(nameCalls()).toEqual([SENDER_ID, MEMBER_IDS[1], ...mentioned.slice(0, 28)])
+    // An account that was not asked about is not called a person.
+    expect(message.mentions!.map(entry => entry.kind)).toEqual([
+      ...Array.from({ length: 28 }, () => 'person'),
+      ...Array.from({ length: 22 }, () => 'unknown'),
+    ])
+    expect(message.mentions![28]!.text).toBe('@unnamed account')
     expect(message.channelContext!.messages.every(m => m.authorName.startsWith('Name of '))).toBe(
       true
     )
@@ -206,6 +212,24 @@ describe('the names a connection keeps', () => {
     expect(await shown()).toBe('New name')
     expect(checks()).toHaveLength(2)
     expect(nameCalls()).not.toContain('U0UNLINKED1')
+  })
+
+  it('a later account check replaces the kept kind of an account with its name', async () => {
+    const id = 'U0UNLINKED1'
+    threadOf([id])
+    let answer = user(id, 'Status', { is_bot: undefined })
+    slackWorkspace.usersInfo = async asked => (asked === id ? answer : user(asked))
+    const { deliver } = await namesReader()
+    const mentions = async () => (await deliver({ ...PLAIN, content: mention([id]) }))!.mentions
+    expect(await mentions()).toEqual([{ kind: 'unknown', text: '@Status' }])
+    answer = user(id, 'Status app', { is_bot: true })
+    expect(await mentions()).toEqual([{ kind: 'unknown', text: '@Status' }])
+
+    await deliver()
+    expect(checks()).toEqual([id])
+
+    expect(await mentions()).toEqual([{ kind: 'bot', text: '@Status app' }])
+    expect(nameCalls().filter(asked => asked === id)).toHaveLength(1)
   })
 
   it('the oldest of 5,001 names leaves, and is asked again', async () => {

@@ -17,8 +17,11 @@
  *   failed;
  * - the included messages are those of a plain filter on the account answers;
  * - labels are unique, of 1 to 80 code points, without removed characters;
- * - a lookup gives only names told on the connection it started on, and none
- *   when the adapter had no connection;
+ * - a lookup gives only names and account kinds told on the connection it
+ *   started on, and none when the adapter had no connection;
+ * - the adapter's own user id of a lookup is the one `auth.test` gave on that
+ *   connection, or null;
+ * - a forwarded message lists 1 to 50 mentions, each one shown in its text;
  * - calls per delivery, calls in flight and time stay within their limits.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -93,6 +96,11 @@ const DEADLINE_MS = 3_000
 const ANSWERS = ['name', 'no name', 'user_not_found', '429', '5xx', 'bad shape'] as const
 type Answer = (typeof ANSWERS)[number]
 
+/** The account the adapter posts as: another one on each connection. */
+const selfUserIdOn = (connection: number) => `U0SELF${connection}`
+/** One mentioned account is a bot on every other connection. It wrote no message. */
+const isBotOn = (connection: number, id: string) => id === MENTIONED_ID && connection % 2 === 1
+
 type Delivery = { conversation: number; read: boolean; eventId: string; accepted: boolean }
 type Lookup = {
   kind: 'accounts' | 'names'
@@ -140,7 +148,12 @@ class Real {
       const fails = this.authFails
       await this.scheduler.schedule(Promise.resolve(), 'auth.test')
       if (fails) throw new Error('invalid_auth')
-      return { ok: true, user: 'bot', team_id: this.workspaceOfConnection[connection] }
+      return {
+        ok: true,
+        user: 'bot',
+        user_id: selfUserIdOn(connection),
+        team_id: this.workspaceOfConnection[connection],
+      }
     }
     if (method === 'conversations.replies') {
       await this.scheduler.schedule(Promise.resolve(), method)
@@ -196,7 +209,7 @@ class Real {
                 id,
                 team_id: this.workspaceOfConnection[connection],
                 deleted: false,
-                is_bot: false,
+                is_bot: isBotOn(connection, id),
                 is_restricted: id === GUEST_ID,
                 is_ultra_restricted: false,
                 profile: { display_name: name },
@@ -292,6 +305,21 @@ class Real {
       if (!connected) {
         this.count('lookup without a connection')
         if (known.length > 0) this.violations.push('a name without a connection')
+        if (facts.userKinds.size > 0) this.violations.push('a kind without a connection')
+      }
+      for (const [id, kind] of facts.userKinds) {
+        this.count(`${kind} told`)
+        if (!facts.users.has(id) || kind !== (isBotOn(connection, id) ? 'bot' : 'person')) {
+          this.violations.push(`a lookup on connection ${connection} gave ${id} the kind ${kind}`)
+        }
+      }
+      if (facts.selfUserId !== null) {
+        this.count('own user id known')
+        if (facts.selfUserId !== selfUserIdOn(connection)) {
+          this.violations.push(
+            `a lookup on connection ${connection} gave the own id ${facts.selfUserId}`
+          )
+        }
       }
       for (const name of known) {
         if (name === null) continue
@@ -508,6 +536,14 @@ async function checkAtRest(real: Real): Promise<void> {
     if (!message.content.startsWith(`${tag} <@`)) real.violations.push(`${tag}: content changed`)
     const mentions = message.readableContent!.slice(tag.length + 1)
     if (/<[@#]/.test(mentions)) real.violations.push(`${tag}: a code is shown`)
+    const listed = message.mentions ?? []
+    if (
+      listed.length < 1 ||
+      listed.length > 50 ||
+      !listed.every(entry => mentions.includes(entry.text))
+    ) {
+      real.violations.push(`${tag}: lists ${JSON.stringify(listed)}`)
+    }
     const labels = new Map([[message.sender, message.senderName!]])
     if (!delivery.read) {
       checkLabels(real, tag, labels)
@@ -555,6 +591,7 @@ async function checkAtRest(real: Real): Promise<void> {
     )
     real.count('lookup at rest without a connection')
     expect([facts.users.size, facts.channels.size]).toEqual([0, 0])
+    expect([facts.userKinds.size, facts.selfUserId]).toEqual([0, null])
   }
 }
 
@@ -616,6 +653,9 @@ it('names hold their rules for every order of events and answers', async () => {
     'read forwarded',
     'read ended with a notice',
     'name shown',
+    'person told',
+    'bot told',
+    'own user id known',
     'late answer',
     'answer of an old connection',
     'reconnect during a name lookup',
