@@ -305,9 +305,9 @@ it, or when you open a channel after they joined.
 - No member account can be created while Kubernetes does not answer, because
   control-api reads the open channels to know which agents to give, even when no
   channel is open. Accepting an invitation or a first sign-in then fails, and no
-  member account is created. Try again when the cluster answers. The only
-  exception is a [guest without an invitation](#new-accounts-that-do-not-get-the-agent),
-  because control-api does not read the channels for that account.
+  member account is created. Try again when the cluster answers. control-api does
+  not read the channels for the account of the first-run setup, or for a
+  [guest without an invitation](#new-accounts-that-do-not-get-the-agent).
 
 #### Members without the agent of an open channel
 

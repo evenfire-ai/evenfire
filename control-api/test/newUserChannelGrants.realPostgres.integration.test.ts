@@ -986,7 +986,7 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     expect(await agentsOf((await userIdOf(email))!)).toEqual([])
   })
 
-  it('an accepted invitation whose user was deleted creates the user again, with the agents', async () => {
+  it('an accepted invitation whose user was deleted creates the user again, without agents', async () => {
     const invitation = await invite(email)
     const token = String(invitation.token)
     const first = await acceptByLink(oneOpenChannel(), email, token)
@@ -999,8 +999,8 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     expect(response.body).toMatchObject({ accepted: true, replay: true })
     const userId = (await userIdOf(email))!
     expect(userId).not.toBe(first.body.userId)
-    expect(gateway.listResource).toHaveBeenCalledTimes(1)
-    expect(await agentsOf(userId)).toEqual([agent])
+    expect(gateway.listResource).not.toHaveBeenCalled()
+    expect(await agentsOf(userId)).toEqual([])
   })
 
   describe('OIDC sign-in where the configuration creates the accounts of guests', () => {

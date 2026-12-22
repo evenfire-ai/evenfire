@@ -931,9 +931,11 @@ async function acceptInvitationInTransaction(
   // ensureInvitationUser locks the user before the profile insert (users ->
   // profiles, the order Google login uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
+  // Someone already used an accepted invitation. If that user was deleted since,
+  // the user created here gets no agents: nobody invited the person again.
   const ensured = await ensureInvitationUser(
     db,
-    openChannelAgents,
+    candidate.status === 'accepted' ? [] : openChannelAgents,
     candidate.email,
     candidate.invitee_name
   )
