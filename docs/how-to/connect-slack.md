@@ -172,7 +172,10 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    Both options give the agent to people: the first to every active Evenfire
    member and to members who join later, the second to the people and teams you
    add. Members who join later include anyone that a team Leader or Inviter
-   invites, without an operator's approval. To limit or undo this, see
+   invites, without an operator's approval. Some new accounts do not get the
+   agent: see
+   [New accounts that do not get the agent](manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+   To limit or undo this, see
    [Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels).
 
 The Request URLs the manifest carries encode the channel **name**, so the channel

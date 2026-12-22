@@ -24,7 +24,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.hostRef`                 | string   | yes      | Reference to the Host this channel configuration belongs to. The channel-reader uses this to filter which channels it processes.                                                                                                                                       |
 | `spec.credentialsSecretRef`    | object   | no       | Reference (`{ name }`) to a Secret in the `channels` namespace holding provider credentials for this channel — keyed by type: `telegram-bot-token`, `slack-bot-token`, `slack-signing-secret`, `teams-app-password`, `email-username`, `email-password`. Must name the channel's own Secret, `cc-<ccname>-credentials`, which is auto-created when credentials are set via the Control UI. See [Credentials Secret name](#credentials-secret-name). |
 | `spec.access`                  | object   | no       | Who can talk to the agent in the Slack, Teams and Telegram conversations of this channel. In every mode the person must have the agent named by `hostRef`, directly or through a team. Being listed here does not give the agent. |
-| `spec.access.mode`             | string   | no       | `workspace` or `members`. `workspace` admits every person who has the agent and does not read `users` and `teams`. `members` admits only the people who have the agent and are listed in `users`, or belong to a team listed in `teams`. A channel without a mode works as `members`. An update through control-api that sends neither a mode nor `accessChange` keeps the stored mode, so a list sent that way does not restrict an open channel: send `mode: members`. control-api refuses `workspace` on a channel that has `spec.email`, because email admits senders by its own list. |
+| `spec.access.mode`             | string   | no       | `workspace` or `members`. `workspace` admits every person who has the agent and does not read `users` and `teams`. `members` admits only the people who have the agent and are listed in `users`, or belong to a team listed in `teams`. A channel without a mode works as `members`. An update through control-api that sends neither a mode nor `accessChange` keeps the stored mode, so a list sent that way does not restrict an open channel: send `mode: members`. See [Change the access through control-api](#change-the-access-through-control-api). control-api refuses `workspace` on a channel that has `spec.email`, because email admits senders by its own list. |
 | `spec.access.users`            | string[] | no       | Ids of the Evenfire users admitted in `members` mode. |
 | `spec.access.teams`            | string[] | no       | Ids of the Evenfire teams admitted in `members` mode. |
 
@@ -96,6 +96,67 @@ A channel with a dot in its name cannot be repaired: the CRD accepts no dot in
 `kubectl`, which leaves the Secret it names in place, and create it again under a
 name without a dot. The Slack and Teams webhook URLs contain the channel name, so
 copy the new URL into the provider's settings.
+
+#### Change the access through control-api
+
+The body of `POST /api/v1/admin/communication-channels` and
+`PUT /api/v1/admin/communication-channels/<name>` accepts `accessChange` next to
+`spec`. It is part of the request only and is not stored in the channel.
+
+An update that changes the access sends the access that the operator saw and the
+new one:
+
+```json
+{
+  "spec": { "hostRef": "chatllm" },
+  "accessChange": {
+    "base": { "hostRef": "chatllm", "mode": "members", "users": ["<user id>"], "teams": [] },
+    "access": { "mode": "members", "users": ["<user id>", "<new user id>"], "teams": [] },
+    "grantUsers": ["<new user id>"]
+  }
+}
+```
+
+`spec` is the whole spec of the channel, shortened here. An update replaces the
+stored spec with it.
+
+| Field        | `PUT` | `POST` | Description                                                                                                                                                                                         |
+| ------------ | ----- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `base`       | yes   | no     | The stored access as the client read it: `hostRef`, `mode`, `users` and `teams`. Required with `access`. Send `members` as the mode of a channel without one. The order of the ids does not matter. |
+| `access`     | yes   | no     | The new access, which replaces the stored one whole. `users` and `teams` are required with mode `members` and refused with mode `workspace`.                                                        |
+| `grantUsers` | yes   | yes    | Ids of the users who also get the agent. Each one must be in the new list, so the mode must be `members`. A `PUT` with these ids also needs `base` and `access`.                                    |
+| `grantTeams` | yes   | yes    | The same for teams.                                                                                                                                                                                 |
+
+- A `PUT` with `accessChange.access` takes the agent from `spec.hostRef` and
+  ignores `spec.access`.
+- A `PUT` with `accessChange` but without `access`, for example
+  `"accessChange": {}`, keeps the stored agent and access, whatever `spec` says.
+- A `PUT` without `accessChange` takes the agent and the list from `spec`. It can
+  replace a list or restrict an open channel. It cannot open a channel or move an
+  open channel to another agent.
+- A `POST` takes the mode and the list from `spec.access`.
+
+A save that opens a channel, or moves an open channel to another agent, gives the
+agent to every active member. A save that keeps an open channel on its agent gives
+it to nobody.
+
+A successful save answers with the stored channel and these fields:
+
+| Field                 | When it is present                                                                                                                                                  |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `accessChangeApplied` | `true` when the request had `accessChange`. When it is missing from the answer to such a request, control-api is an earlier version and did not process the change. |
+| `grantedEveryone`     | The save gave the agent to every active member. `agent` is the agent and `users` is how many members got it with this save.                                         |
+
+With these answers the save is refused and gives the agent to nobody:
+
+| Status and value                                | Meaning                                                                                                                                                                                                                                                                                    |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 409, `reason: access_base_changed`              | The stored agent, mode or list is not the one in `base`. Read the channel again.                                                                                                                                                                                                           |
+| 409, `reason: access_change_required`           | A `PUT` without `accessChange` would open the channel or move an open channel to another agent. Send `accessChange` with `base` and `access`.                                                                                                                                              |
+| 409, `reason: resource_changed`                 | The channel changed while it was being saved. Read it again.                                                                                                                                                                                                                               |
+| 409, `code: communication_channel_crd_outdated` | The CRD of the cluster does not have a field of the request, so Kubernetes dropped it and control-api undid the write. For the access, this happens only with mode `workspace`: a channel without a mode works as `members`, so a dropped `members` loses nothing. Apply the current CRDs. |
+| 422, `error: access_subject_not_found`          | A user in `grantUsers` is not an active member, or a team in `grantTeams` does not exist. `userIds` and `teamIds` list them.                                                                                                                                                               |
+| 422, `errors`                                   | The request breaks a rule of this section, or the agent to give does not exist. Each entry has `field` and `message`.                                                                                                                                                                      |
 
 ### Telegram
 
