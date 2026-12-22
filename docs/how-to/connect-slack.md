@@ -1207,6 +1207,11 @@ without `edited`, is dropped. A Slack channel stored with
 `replyOnlyWhenMentioned: false` ("All messages") now answers only a mention, a
 DM, or a reply in a thread it follows alone.
 
+The same reader serves Teams. Once a team or a chat has accepted the Teams
+permissions to receive all messages, do not roll the reader back to a version
+from before Teams thread follow-ups; see
+[Rolling back in Connect Teams](connect-teams.md#rolling-back).
+
 Before rolling the reader back to a version from before the release that adds
 Slack threads, set `replyOnlyWhenMentioned: true` on every Slack and Teams
 channel whose stored value is not `true`. That reader answers every message of
