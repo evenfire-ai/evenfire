@@ -222,7 +222,19 @@ describe('workflow.run.completed notification delivery', () => {
       '<@U123> Workflow due-diligence finished with status Failed.',
       undefined,
       undefined,
-      { runId: 'delivery-2' }
+      {
+        slackBlocks: [
+          {
+            type: 'section',
+            block_id: 'evenfire_notice:workflow_run_completed',
+            text: {
+              type: 'mrkdwn',
+              text: '<@U123> Workflow due-diligence finished with status Failed.',
+            },
+          },
+        ],
+        runId: 'delivery-2',
+      }
     )
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith('delivery-2', {
       medium: 'slack',

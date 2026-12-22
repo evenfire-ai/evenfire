@@ -327,8 +327,13 @@ export class ConversationManager {
     const appliedAutoTitle = conversation.title == null ? autoTitle : undefined
     if (appliedAutoTitle !== undefined) conversation.title = appliedAutoTitle
 
+    // Number after the last turn, not by count: stored histories can skip a
+    // number, and a cold-loaded idle session's store counter resumes at the
+    // highest stored number + 1. For stored turns {1, 2, 4} a count gives 4,
+    // which the previous turn already holds, while the store writes the new
+    // turn at 5.
     const turn: Turn = {
-      number: conversation.turns.length + 1,
+      number: (conversation.turns.at(-1)?.number ?? 0) + 1,
       user_input: userInput,
       tool_calls: [],
       started_at: new Date(),
@@ -762,6 +767,16 @@ export class ConversationManager {
     if (requestId) {
       await this.store.persistApprovalResolved(conversation, requestId, 'deny')
     }
+  }
+
+  /**
+   * Saves the denial list alone, for a denied helper card. The turn that owns
+   * the helper is still running, so unlike `deny` this keeps the active task
+   * id, the trace context and the pending approval. Rejects when the write
+   * fails.
+   */
+  async persistDenials(conversation: Conversation): Promise<void> {
+    await this.store.persistDeniedTools(conversation)
   }
 
   /**

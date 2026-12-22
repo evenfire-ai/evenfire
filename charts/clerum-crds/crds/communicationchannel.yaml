@@ -256,6 +256,18 @@ spec:
                         message and follow-up messages in that thread continue there.
                         Otherwise they are posted at the top level, except that a message sent
                         inside a thread is answered in that thread.
+                    readableExternalBots:
+                      type: array
+                      maxItems: 50
+                      x-kubernetes-list-type: set
+                      description: >
+                        Slack bot user IDs (U... or W..., the member ID of the bot's profile) whose
+                        posts the app may read as context when it is mentioned in a thread or a
+                        channel. Posts from any other bot that is not an Evenfire bot are left out.
+                        A listed bot is only read: its posts never trigger the app.
+                      items:
+                        type: string
+                        pattern: '^[UW][A-Z0-9]{2,31}$'
                 teams:
                   type: array
                   description: >

@@ -1030,7 +1030,7 @@ describe('Slack message handoff intake', () => {
     expect(sent()[0]!.messageId).toBe(handoff.providerMessageTs)
   })
 
-  it('handling a file message makes no conversations call', async () => {
+  it('handling a file mention reads the channel once, on the context-read client only', async () => {
     const { messageWithFilesStrippedMention: handoff } = contractVectors()
     const { fetchMock, urls } = serveSlackFiles(handoff.attachments ?? [])
     expect(urls).toHaveLength(2)
@@ -1042,12 +1042,16 @@ describe('Slack message handoff intake', () => {
     // Witness: both files were downloaded and the message was forwarded.
     expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
-    // The adapter has its shared Slack client, the files.info client (R2-L1) and
-    // the thread status client, and the shared one never read the conversation.
-    expect(slackState.instances).toHaveLength(3)
-    const client = slackState.instances[0]!
-    expect(client.conversations.history).not.toHaveBeenCalled()
-    expect(client.conversations.replies).not.toHaveBeenCalled()
+    // The adapter has its shared Slack client, the files.info client (R2-L1),
+    // the thread status client and the context-read client (PR11 X2). The
+    // top-level mention reads its channel on the context-read client; the
+    // shared one never reads the conversation.
+    expect(slackState.instances).toHaveLength(4)
+    const [shared, , , contextRead] = slackState.instances
+    expect(contextRead!.conversations.history).toHaveBeenCalledTimes(1)
+    expect(contextRead!.conversations.replies).not.toHaveBeenCalled()
+    expect(shared!.conversations.history).not.toHaveBeenCalled()
+    expect(shared!.conversations.replies).not.toHaveBeenCalled()
   })
 
   it('an untagged handoff from a WARR without the field runs as a message', async () => {
@@ -1511,8 +1515,19 @@ describe('R2-L1 · Slack files.info runs on a bounded client', () => {
           rejectRateLimitedCalls: true,
         },
       ],
+      // The fourth client reads a mention's thread or channel (PR11 X2), with
+      // the files.info options.
+      [
+        SLACK_TOKEN,
+        {
+          attachOriginalToWebAPIRequestError: false,
+          timeout: 15000,
+          retryConfig: { retries: 0 },
+          rejectRateLimitedCalls: true,
+        },
+      ],
     ])
-    expect(slackState.instances).toHaveLength(3)
+    expect(slackState.instances).toHaveLength(4)
     const [shared, fileInfo] = slackState.instances as [
       (typeof slackState.instances)[number],
       (typeof slackState.instances)[number],
