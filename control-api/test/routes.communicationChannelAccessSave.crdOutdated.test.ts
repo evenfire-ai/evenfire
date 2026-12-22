@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import request from 'supertest'
+import { adminResourcesLogger } from '../src/routes/admin/resources.js'
 import { channelSaveCluster, kubernetesError } from './helpers/channelSaveCluster.js'
 
 /**
@@ -36,6 +37,7 @@ vi.mock('../src/services/directory/index.js', async importOriginal => ({
 }))
 
 const USER = randomUUID()
+const OTHER_USER = randomUUID()
 const LIST = { users: [USER], teams: [] }
 const STORED = { hostRef: 'agent-a', access: LIST }
 const SECRET = 'cc-support-credentials'
@@ -86,20 +88,68 @@ describe('a CRD without spec.access.mode', () => {
     expect(cluster.spec('support')).toEqual(STORED)
   })
 
-  it('PUT: refuses a list save with a grant in the same way', async () => {
+  it('PUT: stores a list save and commits its grant, because a list is what a missing mode means', async () => {
     cluster.addChannel('support', STORED)
-    expectOutdated(
-      await put({
-        base: { hostRef: 'agent-a', mode: 'members', ...LIST },
-        access: { mode: 'members', ...LIST },
-        grantUsers: [USER],
-      })
-    )
-    expect(state.steps).toContain('grant')
-    expect(state.steps).toContain('ROLLBACK')
-    expect(state.steps).not.toContain('COMMIT')
+    const list = { users: [USER, OTHER_USER], teams: [] }
+    const res = await put({
+      base: { hostRef: 'agent-a', mode: 'members', ...LIST },
+      access: { mode: 'members', ...list },
+      grantUsers: [OTHER_USER],
+    })
+    expect(res.status).toBe(200)
+    expect(fromTransaction()).toEqual([
+      'BEGIN',
+      'grant',
+      'get support',
+      'replace support',
+      'COMMIT',
+    ])
+    expect(cluster.spec('support')).toEqual({ hostRef: 'agent-a', access: list })
+  })
+
+  it('POST: stores a list channel', async () => {
+    const res = await post({}, { mode: 'members', ...LIST })
+    expect(res.status).toBe(201)
     expect(cluster.spec('support')).toEqual(STORED)
   })
+
+  it.each([
+    { was: 'members', lost: [] },
+    { was: 'workspace', lost: ['spec.access.mode'] },
+  ])(
+    'the rollback of a channel stored as $was reports only a mode that it lost',
+    async ({ was, lost }) => {
+      const stored = { hostRef: 'agent-a', access: { mode: was, ...LIST } }
+      cluster = channelSaveCluster()
+      cluster.addHost('agent-a')
+      cluster.addHost('agent-b')
+      cluster.addChannel('support', stored)
+      cluster.useCrdWithoutAccessMode()
+      const warn = vi.spyOn(adminResourcesLogger, 'warn')
+      try {
+        const res = await request(cluster.app())
+          .put('/admin/communication-channels/support')
+          .send({
+            spec: { hostRef: 'agent-b' },
+            accessChange: {
+              base: { hostRef: 'agent-a', mode: was, ...LIST },
+              access: { mode: 'workspace' },
+            },
+          })
+        expectOutdated(res)
+        // The rollback ran: the first agent is back.
+        expect(cluster.spec('support')).toEqual({ hostRef: 'agent-a', access: LIST })
+        const fieldsOf = (text: string) =>
+          warn.mock.calls
+            .filter(([, message]) => message === text)
+            .map(([context]) => (context as unknown as { field: string }).field)
+        expect(fieldsOf('CommunicationChannel field was pruned')).toEqual(['spec.access.mode'])
+        expect(fieldsOf('CommunicationChannel rollback did not restore field')).toEqual(lost)
+      } finally {
+        warn.mockRestore()
+      }
+    }
+  )
 
   it('PUT: when the rollback fails, a list channel stays and nobody is granted', async () => {
     cluster.addChannel('support', STORED)

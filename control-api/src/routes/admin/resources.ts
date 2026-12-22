@@ -23,6 +23,7 @@ import { uninstallMcpServer } from '../../oauth/mcpServerUninstall.js'
 import { deleteSharedGrantsForContextExcept } from '../../oauth/store.js'
 import { rootLogger } from '../../observability/logger.js'
 import { contextAllowlist } from '../../services/access/mcpInvocable.js'
+import { readCommunicationChannelAccessMode } from '../../services/communicationChannelAccess.js'
 import {
   type CommunicationChannelAccessResolution,
   type CommunicationChannelGrant,
@@ -170,6 +171,15 @@ function droppedCommunicationChannelField(
 
     for (const field of fields) {
       if (requestedSettings[field] === undefined) continue
+      // A missing mode means `members`, so a dropped `members` loses nothing.
+      if (
+        settingsKey === 'access' &&
+        field === 'mode' &&
+        readCommunicationChannelAccessMode(requestedSpec) ===
+          readCommunicationChannelAccessMode(persistedSpec)
+      ) {
+        continue
+      }
       if (persistedSettings?.[field] === undefined) return `spec.${settingsKey}.${field}`
     }
   }
@@ -262,13 +272,24 @@ function acceptedAccess(
   res: Response,
   resolution: CommunicationChannelAccessResolution
 ): { spec: Record<string, unknown>; grant: CommunicationChannelGrant | null } | null {
-  if (resolution.kind === 'resolved') return resolution
-  if (resolution.kind === 'invalid') {
-    res.status(422).json({ errors: resolution.errors })
-  } else {
-    res.status(409).json({ error: 'conflict', reason: 'access_base_changed' })
+  switch (resolution.kind) {
+    case 'resolved':
+      return resolution
+    case 'invalid':
+      res.status(422).json({ errors: resolution.errors })
+      return null
+    case 'base_changed':
+      res.status(409).json({ error: 'conflict', reason: 'access_base_changed' })
+      return null
+    case 'access_change_required':
+      res.status(409).json({
+        error: 'conflict',
+        reason: 'access_change_required',
+        message:
+          'This save would give the agent to every active member. Reload the page and save again.',
+      })
+      return null
   }
-  return null
 }
 
 /**

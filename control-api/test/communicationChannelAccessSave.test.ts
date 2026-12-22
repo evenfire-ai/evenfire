@@ -86,6 +86,22 @@ function expectNothingWritten(stored?: Spec): void {
   expect(cluster.spec('support')).toEqual(stored)
 }
 
+/** The answer to a save that would grant everyone and does not say what access it saw. */
+function expectAccessChangeRequired(
+  res: { status: number; body: Record<string, unknown> },
+  stored: Spec
+): void {
+  expect(res.status).toBe(409)
+  expect(res.body).toEqual({
+    error: 'conflict',
+    reason: 'access_change_required',
+    message:
+      'This save would give the agent to every active member. Reload the page and save again.',
+  })
+  expect(cluster.calls).toContain('get support')
+  expectNothingWritten(stored)
+}
+
 describe('event table', () => {
   type Row = {
     title: string
@@ -181,13 +197,19 @@ describe('event table', () => {
       expect(res.body.accessChangeApplied).toBe(true)
     })
 
-    it('from a client that does not send accessChange', async () => {
-      const res = await expectation({
-        spec: {
-          hostRef: next.hostRef,
-          access: { mode: next.mode, users: [U2], teams: [] },
-        },
+    const body = {
+      spec: { hostRef: next.hostRef, access: { mode: next.mode, users: [U2], teams: [] } },
+    }
+    if (granted) {
+      it('is refused from a client that does not send accessChange', async () => {
+        cluster.addChannel('support', stored)
+        expectAccessChangeRequired(await put(body), stored)
       })
+      return
+    }
+
+    it('from a client that does not send accessChange', async () => {
+      const res = await expectation(body)
       expect(res.body).not.toHaveProperty('accessChangeApplied')
       expect((cluster.spec('support')!.access as Access).users).toEqual([U2])
     })
@@ -215,12 +237,45 @@ describe('event table', () => {
     expect(res.status).toBe(200)
     expect(cluster.spec('support')!.access).toEqual({ mode: 'workspace', users: [U2], teams: [] })
     expect(database.transactions).toBe(0)
+  })
 
-    // Without an access block at all, and on another agent: still open, so an event there.
-    const moved = await put({ spec: { hostRef: 'agent-b' } })
-    expect(moved.status).toBe(200)
-    expect(cluster.spec('support')!.access).toEqual({ mode: 'workspace' })
-    expect(database.grants).toEqual([everyone('agent-b', null)])
+  it.each([
+    ['moves an open channel to another agent', OPEN_A, { hostRef: 'agent-b' }],
+    [
+      'opens a list channel',
+      channel('agent-a', { mode: 'members', users: [U1], teams: [] }),
+      { hostRef: 'agent-a', access: { mode: 'workspace' } },
+    ],
+  ])(
+    'refuses a save without accessChange that %s, and accepts it with one',
+    async (_title, stored, spec) => {
+      cluster.addChannel('support', stored)
+      expectAccessChangeRequired(await put({ spec }), stored)
+
+      const res = await put({
+        spec,
+        accessChange: {
+          base: baseOf('agent-a', stored.access as Access),
+          access: { mode: 'workspace' },
+        },
+      })
+      expect(res.status).toBe(200)
+      expect(cluster.spec('support')).toMatchObject({
+        hostRef: spec.hostRef,
+        access: { mode: 'workspace' },
+      })
+      expect(database.grants).toEqual([
+        everyone(spec.hostRef, spec.hostRef === 'agent-a' ? 'context-a' : null),
+      ])
+    }
+  )
+
+  it.each([
+    ['has no agent', {}],
+    ['is invalid in another field', { hostRef: 'agent-b', telegram: 'not-a-list' }],
+  ])('asks for accessChange before it checks a spec that %s', async (_title, spec) => {
+    cluster.addChannel('support', OPEN_A)
+    expectAccessChangeRequired(await put({ spec }), OPEN_A)
   })
 
   it('does not add a mode to a channel that has none', async () => {

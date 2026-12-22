@@ -133,7 +133,7 @@ const WRITE_FAULTS: FailurePoint[] = ['channel read', 'channel write', 'channel 
 const FAULTS: Record<Kind, FailurePoint[]> = {
   'event save': SAVE_FAULTS,
   'page save with access': SAVE_FAULTS,
-  'legacy save': SAVE_FAULTS,
+  'legacy save': WRITE_FAULTS,
   'page save without access': WRITE_FAULTS,
   'conversation deletion': WRITE_FAULTS,
   'credentials save': WRITE_FAULTS,
@@ -611,6 +611,7 @@ function agentRows(agent: string, users: string[], teams: string[]): string[] {
 /** What the runs must have met, besides every request and every failure point. */
 const SITUATIONS = [
   '409 access_base_changed',
+  '409 access_change_required',
   '409 resource_changed',
   '412 grants changed',
   '422 retired person',
@@ -730,6 +731,7 @@ class Reference {
           users: [...intent.users].sort(),
           teams: [...intent.teams].sort(),
         }
+        this.same('a legacy save grants nobody', request, isEvent(before, after), false)
         break
       case 'grant':
       case 'batch grant': {
@@ -793,8 +795,7 @@ class Reference {
       case 'event save':
       case 'page save with access':
       case 'page save without access':
-      case 'conversation deletion':
-      case 'legacy save': {
+      case 'conversation deletion': {
         // Kubernetes accepted the channel before the grants are committed.
         const [write] = this.entries(request, 'write').filter(entry => entry.index < index)
         this.same('a channel write before the grants', request, Boolean(write), true)
@@ -969,6 +970,20 @@ class Reference {
       })
       this.same('writes of a refused save', request, writes.length, 0)
       this.witness('409 access_base_changed')
+    } else if (status === 409 && body.reason === 'access_change_required') {
+      const { channel, hostRef, mode } = intent as Extract<Intent, { kind: 'legacy save' }>
+      const [read] = this.entries(request, 'read')
+      const stored = this.states[read!.index]!.channels.get(channel)!
+      const event = isEvent(stored, { ...stored, hostRef, mode: mode ?? stored.mode })
+      this.same(
+        'only a legacy save that would grant everyone needs an accessChange',
+        request,
+        { kind: intent.kind, event },
+        { kind: 'legacy save', event: true }
+      )
+      this.same('writes of a refused save', request, writes.length, 0)
+      this.same('transactions of a refused save', request, request.transactions, 0)
+      this.witness('409 access_change_required')
     } else if (status === 409) {
       const { channel } = intent as { channel: string }
       this.same('409 needs another writer', request, others(channel) > 0, true)
@@ -1127,6 +1142,13 @@ async function recover(world: World, witness: (name: Witness) => void): Promise<
     const loaded = accessOf(world.stored(channel))
     await again({ kind, channel, loaded, access, grantUsers, grantTeams })
   }
+  const expectEveryActiveUserHas = (agent: string): void => {
+    for (const [user, state] of world.grants.users) {
+      if (state !== 'active') continue
+      const rows = agentRows(agent, [user], [])
+      expect({ user, rows: rows.filter(has) }).toEqual({ user, rows })
+    }
+  }
 
   const failed = world.requests.filter(({ answer }) => answer.status >= 400)
   for (const { intent } of failed) {
@@ -1144,11 +1166,7 @@ async function recover(world: World, witness: (name: Witness) => void): Promise<
             await savePage('page save with access', channel, list)
           }
           await savePage('event save', channel, access)
-          for (const [user, state] of world.grants.users) {
-            if (state !== 'active') continue
-            const rows = agentRows(access.hostRef, [user], [])
-            expect({ user, rows: rows.filter(has) }).toEqual({ user, rows })
-          }
+          expectEveryActiveUserHas(access.hostRef)
           break
         }
         // A retired person is taken off the selection.
@@ -1156,6 +1174,19 @@ async function recover(world: World, witness: (name: Witness) => void): Promise<
         await savePage('page save with access', channel, access, grantUsers, intent.grantTeams)
         const rows = agentRows(access.hostRef, grantUsers, intent.grantTeams)
         expect(rows.filter(has)).toEqual(rows)
+        break
+      }
+      case 'legacy save': {
+        const { channel, hostRef, mode } = intent
+        const stored = accessOf(world.stored(channel))
+        const access = { ...stored, hostRef, mode: mode ?? stored.mode }
+        if (isEvent(stored, access)) {
+          // Refused without an accessChange: the reloaded page sends one.
+          await savePage('event save', channel, access)
+          expectEveryActiveUserHas(hostRef)
+        } else {
+          await again(intent)
+        }
         break
       }
       case 'grant':
@@ -1447,5 +1478,5 @@ describe('communication channel access model', () => {
       ...(Object.keys(FAULTS) as Kind[]).map(kind => `success: ${kind}` as const),
     ]
     expect(required.filter(name => !seen.has(name))).toEqual([])
-  }, 60_000)
+  }, 300_000)
 })

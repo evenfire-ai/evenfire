@@ -21,6 +21,8 @@ export type CommunicationChannelAccessResolution =
   | { kind: 'invalid'; errors: CommunicationChannelAccessIssue[] }
   /** The stored access is not the one the page loaded. */
   | { kind: 'base_changed' }
+  /** The save would grant everyone and does not carry the access the page loaded. */
+  | { kind: 'access_change_required' }
 
 type ListedSubjects = { userIds: string[]; teamIds: string[] }
 
@@ -171,7 +173,11 @@ export function resolveCommunicationChannelUpdate(params: {
 }): CommunicationChannelAccessResolution {
   const { stored, requested, accessChange } = params
   if (accessChange === undefined) {
-    return resolved(stored, keepStoredMode(stored, requested), null)
+    const spec = keepStoredMode(stored, requested)
+    // Without a base, nothing shows that the operator saw the access that this
+    // save would turn into a grant to every active user.
+    if (grantToEveryone(stored, spec) !== null) return { kind: 'access_change_required' }
+    return resolved(stored, spec, null)
   }
 
   const reader = new AccessChangeReader()
