@@ -44,7 +44,7 @@ export function teamsServiceBase(serviceUrl: string): string | null {
   return base
 }
 
-/** The Authorization header of one Bot Connector request. */
+/** The Authorization header of one request to Bot Connector or Microsoft Graph. */
 export function teamsBotConnectorHeaders(accessToken: string): Headers {
   const headers = new Headers()
   // The split literals avoid false-positive secret-scanner alerts in generated
