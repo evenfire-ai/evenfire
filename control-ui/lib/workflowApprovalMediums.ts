@@ -19,14 +19,32 @@ export type ExternalChannelIdentityWithoutConversation = {
   createdAt: string
 }
 
+export type ExternalChannelLinkEndReason =
+  | 'user_unlink'
+  | 'admin_removal'
+  | 'retire'
+  | 'email_revalidation'
+
+/** A Slack or Teams identity of the user that no longer links the user to the medium. */
+export type EndedExternalChannelIdentity = {
+  id: string
+  medium: 'slack' | 'teams'
+  reason: ExternalChannelLinkEndReason
+  /** ISO 8601 timestamp of the end of the link. */
+  endedAt: string
+}
+
 export type AdminUserWorkflowApprovalMediumList = {
   items: WorkflowApprovalMediumAccount[]
   identities: ExternalChannelIdentityWithoutConversation[]
+  /** Newest first; the server bounds the list. */
+  endedIdentities: EndedExternalChannelIdentity[]
 }
 
 /**
- * Reads the user's approval DMs and identities without a conversation. The list answer always
- * carries both arrays; an answer that lacks one of them is refused instead of read as empty.
+ * Reads the user's approval DMs, identities without a conversation and ended links. The list
+ * answer always carries the three arrays; an answer that lacks one of them is refused instead of
+ * read as empty.
  */
 export async function getAdminUserWorkflowApprovalMediums(
   userId: string
@@ -34,10 +52,18 @@ export async function getAdminUserWorkflowApprovalMediums(
   const response = (await apiGet(
     `/api/v1/admin/users/${encodeURIComponent(userId)}/workflow-approval-mediums`
   )) as Partial<AdminUserWorkflowApprovalMediumList> | undefined
-  if (!Array.isArray(response?.items) || !Array.isArray(response?.identities)) {
+  if (
+    !Array.isArray(response?.items) ||
+    !Array.isArray(response?.identities) ||
+    !Array.isArray(response?.endedIdentities)
+  ) {
     throw new Error('Approval DM list answer is incomplete')
   }
-  return { items: response.items, identities: response.identities }
+  return {
+    items: response.items,
+    identities: response.identities,
+    endedIdentities: response.endedIdentities,
+  }
 }
 
 export async function preferAdminUserWorkflowApprovalMedium(userId: string, accountId: string) {

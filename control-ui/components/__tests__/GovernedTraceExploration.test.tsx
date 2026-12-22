@@ -201,6 +201,44 @@ describe('GovernedEventExplorer', () => {
     )
   })
 
+  it.each([
+    {
+      filter: 'Filter Change / approval',
+      option: 'External channel link ended',
+      query: 'action=external_channel_link_ended',
+    },
+    {
+      filter: 'Filter Target',
+      option: 'External channel identity',
+      query: 'targetType=external_channel_identity',
+    },
+  ])('writes the $option filter to the URL', async ({ filter, option, query }) => {
+    mockGetEvents.mockResolvedValue({
+      events: [ADMIN_EVENT],
+      nextCursor: null,
+      capturedHighWatermark: '40',
+    })
+
+    render(
+      <GovernedEventExplorer
+        family="administrative"
+        subtitle="Administrative changes"
+        title="Administrative"
+      />
+    )
+
+    await screen.findByText('Permission grant')
+    fireEvent.click(screen.getByRole('button', { name: filter }))
+    fireEvent.click(await screen.findByRole('checkbox', { name: option }))
+
+    await waitFor(() =>
+      expect(navigation.replace).toHaveBeenCalledWith(
+        `/traces/administrative?window=24h&${query}`,
+        { scroll: false }
+      )
+    )
+  })
+
   it('renders a clickable infrastructure workload and sends scope filters to the server', async () => {
     navigation.pathname = '/traces/infrastructure'
     navigation.searchParams = new URLSearchParams({

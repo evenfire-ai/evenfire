@@ -3,7 +3,9 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { DataTable, RowActionMenu, TableStateRow, TableViewport } from '@clerum/frontend-components'
 import {
+  type EndedExternalChannelIdentity,
   type ExternalChannelIdentityWithoutConversation,
+  type ExternalChannelLinkEndReason,
   type WorkflowApprovalMediumAccount,
   getAdminUserWorkflowApprovalMediums,
   preferAdminUserWorkflowApprovalMedium,
@@ -13,6 +15,13 @@ import {
 import { useConfirmDialog } from './ConfirmDialog'
 import { useToast } from './Toast'
 import { UserApprovalMediumsTable } from './UserApprovalMediumsTable'
+
+const END_REASON_LABELS: Record<ExternalChannelLinkEndReason, string> = {
+  user_unlink: 'Unlinked by the user',
+  admin_removal: 'Removed by an administrator',
+  retire: 'Member retired',
+  email_revalidation: 'Ended by the email recheck',
+}
 
 type Props = {
   userId: string
@@ -33,6 +42,7 @@ export function UserApprovalMediumsPanel({
   const { confirm, confirmDialog } = useConfirmDialog()
   const [items, setItems] = useState<WorkflowApprovalMediumAccount[]>([])
   const [identities, setIdentities] = useState<ExternalChannelIdentityWithoutConversation[]>([])
+  const [endedIdentities, setEndedIdentities] = useState<EndedExternalChannelIdentity[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -50,6 +60,7 @@ export function UserApprovalMediumsPanel({
       const media = await getAdminUserWorkflowApprovalMediums(userId)
       setItems(media.items)
       setIdentities(media.identities)
+      setEndedIdentities(media.endedIdentities)
       setLoadFailed(false)
       return true
     } catch (e) {
@@ -229,6 +240,36 @@ export function UserApprovalMediumsPanel({
           </DataTable>
         </TableViewport>
       </div>
+
+      {endedIdentities.length > 0 ? (
+        <div>
+          <p className="cu-section-title">Ended links</p>
+          <TableViewport className="cu-table-wrap">
+            <DataTable className="eft-table cu-table">
+              <thead>
+                <tr>
+                  <th>Medium</th>
+                  <th>Reason</th>
+                  <th>Ended</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading ? (
+                  <TableStateRow colSpan={3} kind="loading" message="Loading ended links…" />
+                ) : (
+                  endedIdentities.map(identity => (
+                    <tr key={identity.id}>
+                      <td>{identity.medium}</td>
+                      <td>{END_REASON_LABELS[identity.reason]}</td>
+                      <td>{new Date(identity.endedAt).toLocaleString()}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </DataTable>
+          </TableViewport>
+        </div>
+      ) : null}
       {confirmDialog}
     </div>
   )
