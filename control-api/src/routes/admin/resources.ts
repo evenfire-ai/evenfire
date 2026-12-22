@@ -262,13 +262,24 @@ function acceptedAccess(
   res: Response,
   resolution: CommunicationChannelAccessResolution
 ): { spec: Record<string, unknown>; grant: CommunicationChannelGrant | null } | null {
-  if (resolution.kind === 'resolved') return resolution
-  if (resolution.kind === 'invalid') {
-    res.status(422).json({ errors: resolution.errors })
-  } else {
-    res.status(409).json({ error: 'conflict', reason: 'access_base_changed' })
+  switch (resolution.kind) {
+    case 'resolved':
+      return resolution
+    case 'invalid':
+      res.status(422).json({ errors: resolution.errors })
+      return null
+    case 'base_changed':
+      res.status(409).json({ error: 'conflict', reason: 'access_base_changed' })
+      return null
+    case 'access_change_required':
+      res.status(409).json({
+        error: 'conflict',
+        reason: 'access_change_required',
+        message:
+          'This save would give the agent to every active member. Reload the page and save again.',
+      })
+      return null
   }
-  return null
 }
 
 /**
