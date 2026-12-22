@@ -1014,6 +1014,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
       }) => {
         const providerEventId = `teams:${tenant}:${conversation}:evt-${suffix()}`
         const result = await recordProviderApprovalDecision({
+          serviceUrl: null,
           approvalRequestId: input.approvalRequestId,
           mediumIdentity: input.mediumIdentity as never,
           providerEventId,

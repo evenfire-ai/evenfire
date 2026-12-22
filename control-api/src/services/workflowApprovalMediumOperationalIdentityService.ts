@@ -59,10 +59,7 @@ export function normalizeTelegramProviderChannelType(
 // provider-signed action payload, so a plain equality check suffices.
 async function resolveChannelRefByAlias(
   db: DbClient,
-  identity: Pick<
-    ReturnType<typeof normalizeMediumIdentity>,
-    'medium' | 'providerUserId' | 'providerWorkspaceId' | 'providerChannelId'
-  >,
+  identity: ReturnType<typeof normalizeMediumIdentity>,
   alias: string
 ): Promise<string | null> {
   const result = await db.query(
@@ -257,18 +254,18 @@ async function readRequestBindingChannelRef(
 // The CommunicationChannel ref a provider decision arrived through, for a caller
 // that needs the channel before the decision is matched. Sources, in order: the
 // direct ref of the decision, with no read; for an alias, the request's binding
-// ref when the alias is its hash; else the sender's active account rows. Null
-// when none of them names a channel. The provider ids are the normalized ones.
+// ref when the alias is its hash; else the sender's active account rows in the
+// decision's conversation, the scan findVerifiedOperationalMediumAccount runs.
+// Null when none of them names a channel.
 //
-// The result authorizes nothing: the account-row scan is not limited to the
-// decision's conversation, so the caller still matches the sender with
+// The result authorizes nothing: the caller still matches the sender with
 // matchButtonDecisionIdentity or findVerifiedOperationalMediumAccount.
 export async function deriveDecisionChannelRef(params: {
   db: DbClient
   approvalRequestId: string
   providerUserId: string
   providerWorkspaceId: string | null
-  providerDirectoryUserId: string | null
+  providerChannelId: string | null
   channelAlias: string | null
   directChannelRef: string | null
   adapter: ExternalChannelMediumAdapter
@@ -285,12 +282,12 @@ export async function deriveDecisionChannelRef(params: {
   if (bindingRef && alias === channelAliasForRef(bindingRef)) return bindingRef
   return resolveChannelRefByAlias(
     params.db,
-    {
+    normalizeMediumIdentity({
       medium: params.adapter.medium,
       providerUserId: params.providerUserId,
       providerWorkspaceId: params.providerWorkspaceId,
-      providerChannelId: null,
-    },
+      providerChannelId: params.providerChannelId,
+    }),
     alias
   )
 }
