@@ -379,6 +379,8 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('rejects verified Slack users from the wrong workspace before approval consumption', async () => {
     dbMock.query
+      // The read of the clicker's email link: there is none to check.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [{ id: 'event-1' }], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
     vi.mocked(mediumIdentityService.findVerifiedOperationalMediumAccount).mockResolvedValueOnce(
@@ -755,6 +757,8 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('does not treat team membership as a trigger grant', async () => {
     dbMock.query
+      // The read of the clicker's email link: there is none to check.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [{ id: 'event-1' }], rowCount: 1 })
       .mockResolvedValueOnce({
         rows: [
