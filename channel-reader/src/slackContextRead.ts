@@ -20,7 +20,12 @@
  * answers cached, asks about it.
  */
 import { slackErrorCode } from './channels/slackDelivery'
-import { SLACK_READABLE_TEXT_MAX_CHARS, SLACK_SLACKBOT_USER_ID } from './slackNames'
+import {
+  SLACK_READABLE_TEXT_MAX_CHARS,
+  SLACK_SLACKBOT_USER_ID,
+  type SlackUserLookupBudget,
+  newSlackUserLookupBudget,
+} from './slackNames'
 import type { ProviderTargetIdentity } from './types'
 
 export const SLACK_CONTEXT_KIND = 'slack.context.v1' as const
@@ -406,7 +411,7 @@ export function isFullWorkspaceMember(
  * and only these, are looked up with `users.info`. Order: the thread root's
  * sender first, then the window's senders newest first, by the newest message
  * each has in the window; each id once. The lookup asks at most
- * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders in this order
+ * SLACK_USER_LOOKUP_MAX_PER_DELIVERY uncached senders in this order
  * (C-UI1) and stops at a failure, so the senders the cap leaves out are the
  * oldest repliers, whose messages the character stop drops first, never the
  * root's sender, whose message a thread read keeps outside N. A call Slack does
@@ -595,12 +600,13 @@ export interface SlackContextReadSources {
    * `users.info` for the senders the classification left unclassified, given
    * in slackContextUnresolvedSenders order (the thread root's sender first,
    * then newest first): a key per id answered, `null` when Slack does not show the
-   * user. An id with no key (past the adapter's per-read cap, C-UI1, a call
+   * user. An id with no key (past the delivery's budget, C-UI1, a call
    * Slack did not answer, or not asked after such a call) is not checked on
    * this read and is excluded. Rejects when a lookup fails in any other way.
    */
   userAccounts?: (
-    userIds: readonly string[]
+    userIds: readonly string[],
+    budget: SlackUserLookupBudget
   ) => Promise<ReadonlyMap<string, SlackContextUserAccount | null>>
 }
 
@@ -646,6 +652,7 @@ export async function readSlackContext(
   input: SlackContextReadInput,
   sources: SlackContextReadSources
 ): Promise<SlackContextReadResult> {
+  const budget = newSlackUserLookupBudget()
   try {
     const window = await readWindow(input, sources)
     const senderIds = slackContextCandidates(window)
@@ -680,9 +687,9 @@ export async function readSlackContext(
           throw new SlackContextReadError('slack_unavailable', 'the adapter cannot look up users')
         }
         // A rejection propagates to the catch below, which names its reason.
-        const accounts = await sources.userAccounts(unresolved)
+        const accounts = await sources.userAccounts(unresolved, budget)
         // A key missing from the answer reads as null: the sender is excluded.
-        // That is a sender past the lookup's per-read cap (C-UI1), one whose
+        // That is a sender past the delivery's lookup budget (C-UI1), one whose
         // call Slack did not answer, or one not asked after such a call: it is
         // counted in omittedOutside on this read.
         workspaceMembers = new Set(

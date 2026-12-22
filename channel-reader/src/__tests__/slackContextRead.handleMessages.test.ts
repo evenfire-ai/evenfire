@@ -173,7 +173,7 @@ async function slackReader(
   })
   await reader.initializeAdapters(channelCredentials([SLACK_CC]))
   awaitQueuedHandoffs(reader)
-  expect(slackState.instances).toHaveLength(4)
+  expect(slackState.instances).toHaveLength(5)
   const [shared, , , readClient] = slackState.instances as StubClient[]
   const sendReply = vi.spyOn(reader, 'sendReply')
   const sent = () =>
@@ -805,7 +805,7 @@ describe('Slack context read in handleMessages (X4)', () => {
     )
 
     expect(page).toHaveBeenCalledTimes(1)
-    expect(slackState.instances).toHaveLength(during === 'rebuild' ? 8 : 4)
+    expect(slackState.instances).toHaveLength(during === 'rebuild' ? 10 : 5)
     expect(rpc.contextSenders).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
     expect(sendReply).toHaveBeenCalledTimes(1)

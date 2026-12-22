@@ -18,6 +18,7 @@ import path from 'node:path'
 import { SlackAdapter } from '../channels/slack'
 import { slackErrorCode } from '../channels/slackDelivery'
 import { isFullWorkspaceMember } from '../slackContextRead'
+import { newSlackUserLookupBudget } from '../slackNames'
 
 /** The server's Web API root, set once it listens; every WebClient is rooted there. */
 const fakeSlack = vi.hoisted(() => ({ apiUrl: null as string | null }))
@@ -197,7 +198,7 @@ describe("S19 the real WebClient's users.info errors are classified as the list 
     const adapter = await connectedAdapter()
     const before = requests.get(id) ?? 0
 
-    const accounts = await adapter.readUserAccounts([id])
+    const accounts = await adapter.readUserAccounts([id], newSlackUserLookupBudget())
 
     expect(accounts.has(id)).toBe(false)
     // Witness: the server saw exactly one users.info request for the row.
@@ -212,7 +213,7 @@ describe("S19 the real WebClient's users.info errors are classified as the list 
     const adapter = await connectedAdapter()
     const before = requests.get(id) ?? 0
 
-    const error = await adapter.readUserAccounts([id]).then(
+    const error = await adapter.readUserAccounts([id], newSlackUserLookupBudget()).then(
       () => null,
       (rejected: unknown) => rejected
     )
@@ -226,7 +227,7 @@ describe("S19 the real WebClient's users.info errors are classified as the list 
   it('user_not_found: Slack answered, the id has the key null', async () => {
     const adapter = await connectedAdapter()
     const before = requests.get('U0NOTFOUND') ?? 0
-    const accounts = await adapter.readUserAccounts(['U0NOTFOUND'])
+    const accounts = await adapter.readUserAccounts(['U0NOTFOUND'], newSlackUserLookupBudget())
     expect(accounts.has('U0NOTFOUND')).toBe(true)
     expect(accounts.get('U0NOTFOUND')).toBeNull()
     expect((requests.get('U0NOTFOUND') ?? 0) - before).toBe(1)
@@ -246,7 +247,7 @@ describe('the account kinds contract through the real WebClient (R2-L8)', () => 
       const adapter = await connectedAdapter()
       const before = requests.get(row.user.id) ?? 0
 
-      const accounts = await adapter.readUserAccounts([row.user.id])
+      const accounts = await adapter.readUserAccounts([row.user.id], newSlackUserLookupBudget())
 
       // Witness: the server answered one users.info call and an account was parsed.
       expect((requests.get(row.user.id) ?? 0) - before).toBe(1)

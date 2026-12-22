@@ -28,6 +28,7 @@ import {
   slackContextReadFailureReason,
   slackContextReadKind,
 } from '../slackContextRead'
+import { newSlackUserLookupBudget } from '../slackNames'
 import {
   ALLOWLISTED_BOT_ID,
   MEMBER_IDS,
@@ -207,7 +208,7 @@ async function readOk(
 async function connectedAdapter() {
   const adapter = new SlackAdapter()
   await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
-  expect(slackState.instances).toHaveLength(4)
+  expect(slackState.instances).toHaveLength(5)
   return { adapter, readClient: slackState.instances[3]! }
 }
 
@@ -1368,7 +1369,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
         'U0NOTFOUND',
         'U0HIDDEN',
       ]
-      const accounts = await adapter.readUserAccounts(ids)
+      const accounts = await adapter.readUserAccounts(ids, newSlackUserLookupBudget())
 
       expect(Object.fromEntries(accounts)).toEqual({
         U0FULL: fullMember(),
@@ -1398,25 +1399,28 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
           U0FULL: usersInfoBody('U0FULL'),
           U0NOTFOUND: 'user_not_found',
         })
-        await adapter.readUserAccounts(['U0FULL', 'U0NOTFOUND'])
+        await adapter.readUserAccounts(['U0FULL', 'U0NOTFOUND'], newSlackUserLookupBudget())
         expect(readClient.users.info).toHaveBeenCalledTimes(2)
 
         vi.setSystemTime(Date.now() + SLACK_CONTEXT_USER_ACCOUNT_TTL_MS - 1)
-        const kept = await adapter.readUserAccounts(['U0FULL', 'U0NOTFOUND', 'U0FULL'])
+        const kept = await adapter.readUserAccounts(
+          ['U0FULL', 'U0NOTFOUND', 'U0FULL'],
+          newSlackUserLookupBudget()
+        )
         expect(Object.fromEntries(kept)).toEqual({ U0FULL: fullMember(), U0NOTFOUND: null })
         // One call per id: the second read was served from the cache.
         expect(readClient.users.info).toHaveBeenCalledTimes(2)
 
         vi.setSystemTime(Date.now() + 1)
-        await adapter.readUserAccounts(['U0FULL'])
+        await adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
         expect(readClient.users.info).toHaveBeenCalledTimes(3)
 
         // resetConnectionState (disconnect, then connect) empties the cache.
         await adapter.disconnect()
         await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
-        const nextReadClient = slackState.instances[7]!
+        const nextReadClient = slackState.instances[8]!
         serveUsers(nextReadClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
-        await adapter.readUserAccounts(['U0FULL'])
+        await adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
         expect(nextReadClient.users.info).toHaveBeenCalledTimes(1)
       } finally {
         vi.useRealTimers()
@@ -1426,11 +1430,11 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
     it('an unanswered id is not kept: the next call asks Slack again (S9)', async () => {
       const { adapter, readClient } = await connectedAdapter()
       readClient.users.info.mockRejectedValueOnce(platformError('ratelimited'))
-      const first = await adapter.readUserAccounts(['U0FULL'])
+      const first = await adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
       expect(first.has('U0FULL')).toBe(false)
       expect(readClient.users.info).toHaveBeenCalledWith({ user: 'U0FULL' })
       serveUsers(readClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
-      const accounts = await adapter.readUserAccounts(['U0FULL'])
+      const accounts = await adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
       expect(accounts.get('U0FULL')).toEqual(fullMember())
       expect(readClient.users.info).toHaveBeenCalledTimes(2)
     })
@@ -1447,7 +1451,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
         inFlight -= 1
         return usersInfoBody(args.user)
       })
-      const accounts = await adapter.readUserAccounts(ids)
+      const accounts = await adapter.readUserAccounts(ids, newSlackUserLookupBudget())
       expect(accounts.size).toBe(20)
       expect(readClient.users.info).toHaveBeenCalledTimes(20)
       expect(mostInFlight).toBe(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY)
@@ -1463,7 +1467,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
         settled += 1
         return usersInfoBody(args.user)
       })
-      const accounts = await adapter.readUserAccounts(ids)
+      const accounts = await adapter.readUserAccounts(ids, newSlackUserLookupBudget())
       const calls = readClient.users.info.mock.calls.length
       expect(calls).toBeGreaterThan(1)
       expect(calls).toBeLessThanOrEqual(SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY)
@@ -1479,7 +1483,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
       // Only the answers were kept: the next read asks exactly the other ids.
       readClient.users.info.mockClear()
       serveUsers(readClient.users.info, Object.fromEntries(ids.map(id => [id, usersInfoBody(id)])))
-      await adapter.readUserAccounts(ids)
+      await adapter.readUserAccounts(ids, newSlackUserLookupBudget())
       expect(readClient.users.info.mock.calls.map(([args]) => args.user)).toEqual([
         ids[0],
         ...ids.slice(calls),
@@ -1493,7 +1497,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
         ...Object.fromEntries(ids.map(id => [id, usersInfoBody(id)])),
         [ids[0]!]: 'user_not_found',
       })
-      const accounts = await adapter.readUserAccounts(ids)
+      const accounts = await adapter.readUserAccounts(ids, newSlackUserLookupBudget())
       expect(readClient.users.info).toHaveBeenCalledTimes(20)
       expect(accounts.size).toBe(20)
       expect(accounts.get(ids[0]!)).toBeNull()
@@ -1509,7 +1513,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
             answer = () => resolve(usersInfoBody('U0FULL'))
           })
       )
-      const lookup = adapter.readUserAccounts(['U0FULL'])
+      const lookup = adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
       await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
       expect(answer).not.toBeNull()
       answer!()
@@ -1519,9 +1523,9 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
       })
       expect(readClient.users.info).toHaveBeenCalledTimes(1)
       // Nothing was kept: the new connection asks Slack.
-      const nextReadClient = slackState.instances[7]!
+      const nextReadClient = slackState.instances[8]!
       serveUsers(nextReadClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
-      await adapter.readUserAccounts(['U0FULL'])
+      await adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
       expect(nextReadClient.users.info).toHaveBeenCalledTimes(1)
     })
   })
@@ -1549,7 +1553,7 @@ describe('slackContextRead users.info cap per read (C-UI1)', () => {
     const ids = crowdIds(60)
     serveUsers(readClient.users.info, fullMemberBodies(ids))
 
-    const accounts = await adapter.readUserAccounts(ids)
+    const accounts = await adapter.readUserAccounts(ids, newSlackUserLookupBudget())
 
     // Witness: the lookups ran (50 calls, not 0), in the order given.
     expect(readClient.users.info).toHaveBeenCalledTimes(LOOKUP_CAP)
@@ -1566,12 +1570,15 @@ describe('slackContextRead users.info cap per read (C-UI1)', () => {
     const cached = crowdIds(30, 'U0KEPT')
     const uncached = crowdIds(60)
     serveUsers(readClient.users.info, fullMemberBodies([...cached, ...uncached]))
-    await adapter.readUserAccounts(cached)
+    await adapter.readUserAccounts(cached, newSlackUserLookupBudget())
     expect(readClient.users.info).toHaveBeenCalledTimes(30)
     readClient.users.info.mockClear()
 
     // The cached ids come first: a cap that counted them would ask only 20.
-    const accounts = await adapter.readUserAccounts([...cached, ...uncached])
+    const accounts = await adapter.readUserAccounts(
+      [...cached, ...uncached],
+      newSlackUserLookupBudget()
+    )
 
     expect(readClient.users.info).toHaveBeenCalledTimes(LOOKUP_CAP)
     expect(readClient.users.info.mock.calls.map(([args]) => args.user)).toEqual(
@@ -2040,7 +2047,10 @@ describe('slackContextRead users.info without an answer (D-R2-1)', () => {
         return call.promise
       })
       const missingScope = platformError('missing_scope')
-      const lookup = adapter.readUserAccounts(['U0LIMITED01', 'U0NOSCOPE01'])
+      const lookup = adapter.readUserAccounts(
+        ['U0LIMITED01', 'U0NOSCOPE01'],
+        newSlackUserLookupBudget()
+      )
       const outcome = lookup.then(
         () => 'resolved',
         error => error
@@ -2067,7 +2077,7 @@ describe('slackContextRead users.info without an answer (D-R2-1)', () => {
     const { adapter, readClient } = await connectedAdapter()
     const call = deferred<object>()
     readClient.users.info.mockImplementation(() => call.promise)
-    const lookup = adapter.readUserAccounts(['U0FULL'])
+    const lookup = adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
     await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
     call.reject(rateLimitedError())
     await expect(lookup).rejects.toMatchObject({
@@ -2077,9 +2087,9 @@ describe('slackContextRead users.info without an answer (D-R2-1)', () => {
     expect(readClient.users.info).toHaveBeenCalledTimes(1)
     expect(unansweredWarnLines(warn)).toEqual([])
     // Nothing was kept: the new connection asks Slack.
-    const nextReadClient = slackState.instances[7]!
+    const nextReadClient = slackState.instances[8]!
     serveUsers(nextReadClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
-    const accounts = await adapter.readUserAccounts(['U0FULL'])
+    const accounts = await adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
     expect(nextReadClient.users.info).toHaveBeenCalledTimes(1)
     expect(accounts.get('U0FULL')).toEqual(fullMember())
   })
@@ -2094,7 +2104,7 @@ describe('slackContextRead users.info without an answer (D-R2-1)', () => {
       return usersInfoBody(args.user)
     })
 
-    const accounts = await adapter.readUserAccounts(ids)
+    const accounts = await adapter.readUserAccounts(ids, newSlackUserLookupBudget())
 
     const asked = readClient.users.info.mock.calls.map(([args]) => args.user)
     expect(asked.length).toBeGreaterThan(1)
@@ -2159,7 +2169,7 @@ describe('slackContextRead users.info without an answer (D-R2-1)', () => {
     // A read with only answers writes no such line.
     warn.mockClear()
     serveUsers(readClient.users.info, { U0FULL: usersInfoBody('U0FULL') })
-    const accounts = await adapter.readUserAccounts(['U0FULL'])
+    const accounts = await adapter.readUserAccounts(['U0FULL'], newSlackUserLookupBudget())
     // Witness: the lookup ran and answered.
     expect(accounts.get('U0FULL')).toEqual(fullMember())
     expect(readClient.users.info).toHaveBeenCalledWith({ user: 'U0FULL' })

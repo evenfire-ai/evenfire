@@ -3,7 +3,7 @@
  */
 import { WebClient } from '@slack/web-api'
 import { config } from '../config'
-import { logCaughtError } from '../safeLog'
+import { caughtErrorSummary, logCaughtError } from '../safeLog'
 import {
   SLACK_CONTEXT_HISTORY_MAX_PAGES,
   SLACK_CONTEXT_HISTORY_PAGE_LIMIT,
@@ -14,6 +14,14 @@ import {
   type SlackContextUserAccount,
   slackContextReadFailureReason,
 } from '../slackContextRead'
+import {
+  type SlackChannelNameFact,
+  type SlackNameFacts,
+  type SlackNameRequest,
+  type SlackUserLookupBudget,
+  normalizeSlackName,
+  slackPersonName,
+} from '../slackNames'
 import {
   AdapterCredentials,
   Attachment,
@@ -55,18 +63,28 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   rejectRateLimitedCalls: true,
 }
 
-/** Most `users.info` calls one context read keeps in flight. */
+/** Most calls of one method (`users.info`, `conversations.info`) one delivery keeps in flight. */
 export const SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY = 8
+/** Most `conversations.info` calls one delivery makes for channel names. */
+const SLACK_CHANNEL_LOOKUP_MAX_PER_DELIVERY = 10
+/** The longest one delivery waits for names. */
+const SLACK_NAME_LOOKUP_DEADLINE_MS = 3_000
 /**
- * Most `users.info` calls one context read makes (C-UI1). Slack limits
- * `users.info` (Tier 4, "100+ per minute") per method, workspace and app, so
- * the budget is shared with control-api's own `users.info` callers; at 50 one
- * read, or two at once, stays inside it. Cached answers do not count. A sender
- * past the cap is not checked on this read and is excluded, as is a sender
- * whose call got no answer or that was not asked after a call ended without
- * an answer; a later read, once earlier answers are cached, can include it.
+ * Options of the client that asks for names. A message can go on without them,
+ * so a call is tried once, gives up after 3 s and is not held by a rate limit.
  */
-export const SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ = 50
+const SLACK_NAME_CLIENT_OPTIONS = {
+  ...SLACK_WEB_CLIENT_OPTIONS,
+  timeout: SLACK_NAME_LOOKUP_DEADLINE_MS,
+  retryConfig: { retries: 0 },
+  rejectRateLimitedCalls: true,
+}
+/** Most names kept per connection, people and channels together. */
+const SLACK_NAME_CACHE_MAX = 5000
+/** How long a name is kept: the longest time a renamed person or channel shows the old one. */
+const SLACK_NAME_TTL_MS = 24 * 60 * 60_000
+/** How long an answer without a name is kept. */
+const SLACK_NO_NAME_TTL_MS = 10 * 60_000
 /**
  * How long a `users.info` answer of a context read is kept: the longest time a
  * demoted or deactivated member stays included, or a promoted guest stays
@@ -375,6 +393,57 @@ function slackContextUserAccount(user: unknown): SlackContextUserAccount {
   }
 }
 
+/**
+ * One `users.info` call for a name: the person's name, or null when Slack does
+ * not show the person or gives no usable name. Every other failure is thrown.
+ */
+async function askPersonName(client: WebClient, userId: string): Promise<string | null> {
+  let user: unknown
+  try {
+    user = (await client.users.info({ user: userId })).user
+  } catch (error) {
+    if (SLACK_USER_NOT_SHOWN_ERRORS.has(slackErrorCode(error))) return null
+    throw error
+  }
+  if (!user || typeof user !== 'object' || Array.isArray(user)) {
+    throw Object.assign(new Error('users.info answer has no user object'), {
+      code: 'users_info_shape_invalid',
+    })
+  }
+  return slackPersonName(user)
+}
+
+/**
+ * One `conversations.info` call for a name. A channel counts as public only when
+ * Slack says so: `is_private` is `false`, and `is_group`, `is_im` and `is_mpim`
+ * are absent or `false`. A channel Slack does not find is a private one without
+ * a name. Every other failure is thrown.
+ */
+async function askChannelName(client: WebClient, channelId: string): Promise<SlackChannelNameFact> {
+  let channel: unknown
+  try {
+    channel = (await client.conversations.info({ channel: channelId })).channel
+  } catch (error) {
+    if (slackErrorCode(error) === 'channel_not_found') return { name: null, isPrivate: true }
+    throw error
+  }
+  if (!channel || typeof channel !== 'object' || Array.isArray(channel)) {
+    throw Object.assign(new Error('conversations.info answer has no channel object'), {
+      code: 'conversations_info_shape_invalid',
+    })
+  }
+  const record = channel as Record<string, unknown>
+  const isPublic =
+    record.is_private === false &&
+    ['is_group', 'is_im', 'is_mpim'].every(
+      flag => record[flag] === undefined || record[flag] === false
+    )
+  return {
+    name: typeof record.name === 'string' ? normalizeSlackName(record.name) : null,
+    isPrivate: !isPublic,
+  }
+}
+
 function slackConversationName(channel: Record<string, unknown>): string | null {
   const name = typeof channel.name === 'string' ? channel.name.trim() : ''
   return name || null
@@ -396,6 +465,8 @@ export class SlackAdapter implements ChannelAdapter {
    * and a stalled one gives up, instead of holding the conversation queue.
    */
   private readClient: WebClient | null = null
+  /** Bounded client for names (lookUpNames) only; set and cleared with `client`. */
+  private nameClient: WebClient | null = null
   private botToken: string | null = null
   private teamId: string | null = null
   private userCache: Map<string, string> = new Map()
@@ -404,6 +475,11 @@ export class SlackAdapter implements ChannelAdapter {
     string,
     { account: SlackContextUserAccount | null; expiresAt: number }
   > = new Map()
+  /**
+   * Names of people and channels by id, `null` = Slack gave none; per connection.
+   * `isPrivate` has a meaning for channels only.
+   */
+  private names: Map<string, SlackChannelNameFact & { expiresAt: number }> = new Map()
   private channelIdByNameCache: Map<string, string> = new Map()
 
   private resetConnectionState(): void {
@@ -411,10 +487,12 @@ export class SlackAdapter implements ChannelAdapter {
     this.fileInfoClient = null
     this.statusClient = null
     this.readClient = null
+    this.nameClient = null
     this.botToken = null
     this.teamId = null
     this.userCache.clear()
     this.contextUserAccounts.clear()
+    this.names.clear()
     this.channelIdByNameCache.clear()
   }
 
@@ -429,6 +507,23 @@ export class SlackAdapter implements ChannelAdapter {
       account,
       expiresAt: Date.now() + SLACK_CONTEXT_USER_ACCOUNT_TTL_MS,
     })
+  }
+
+  private keptName(id: string): SlackChannelNameFact | null {
+    const kept = this.names.get(id)
+    return kept && kept.expiresAt > Date.now() ? kept : null
+  }
+
+  /** Keep the name of a person or channel; the oldest entry leaves a full cache. */
+  private keepName(id: string, fact: SlackChannelNameFact): void {
+    if (this.names.has(id)) {
+      this.names.delete(id)
+    } else if (this.names.size >= SLACK_NAME_CACHE_MAX) {
+      const firstKey = this.names.keys().next().value
+      if (firstKey) this.names.delete(firstKey)
+    }
+    const ttl = fact.name === null ? SLACK_NO_NAME_TTL_MS : SLACK_NAME_TTL_MS
+    this.names.set(id, { ...fact, expiresAt: Date.now() + ttl })
   }
 
   private cacheChannelName(name: string | undefined, id: string | undefined): void {
@@ -466,6 +561,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.fileInfoClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
     this.statusClient = new WebClient(token, SLACK_STATUS_CLIENT_OPTIONS)
     this.readClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
+    this.nameClient = new WebClient(token, SLACK_NAME_CLIENT_OPTIONS)
     this.botToken = token
 
     try {
@@ -478,6 +574,8 @@ export class SlackAdapter implements ChannelAdapter {
       this.fileInfoClient = null
       this.statusClient = null
       this.readClient = null
+      this.nameClient = null
+      this.names.clear()
       this.botToken = null
       this.teamId = null
     }
@@ -604,24 +702,26 @@ export class SlackAdapter implements ChannelAdapter {
    * `users.info` for the senders a context read left unclassified, on the
    * bounded read client, at most SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY calls
    * in flight. Every id with a kept answer gets it; of the others, only the
-   * first SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ, in the order given, are
-   * asked (C-UI1), and an id past the cap gets no key in the answer. An asked
-   * id gets the account flags, or `null` when Slack answers `user_not_found` /
-   * `user_not_visible`. A call Slack did not answer (isUsersInfoUnanswered,
-   * D-R2-1) gives its id no key, as the cap does. Any failure, answered or not,
-   * stops new calls (the ids not asked get no key) and waits for the calls in
-   * flight. After all of them end: when a call failed in any other way, the
-   * read rejects with the first such failure to settle, whatever unanswered
-   * calls settled before it; otherwise it resolves. A read with at least one
-   * unanswered call logs one warn line, `slack_context_user_lookup_unanswered`,
-   * with the counts, the error codes, and the first unanswered error's name,
-   * code, message (secrets redacted, cut to 300 characters) and cause code
-   * (logCaughtError). Answers (`null` included) are kept for
-   * this connection for SLACK_CONTEXT_USER_ACCOUNT_TTL_MS; a failed or
-   * unanswered call is never kept.
+   * first `budget.remaining`, in the order given, are asked (C-UI1), each call
+   * takes one from the budget, and an id past it gets no key in the answer. An
+   * asked id gets the account flags, or `null` when Slack answers
+   * `user_not_found` / `user_not_visible`. A call Slack did not answer
+   * (isUsersInfoUnanswered, D-R2-1) gives its id no key, as the budget does.
+   * Any failure, answered or not, sets `budget.stopped`, which stops new calls
+   * (the ids not asked get no key), and waits for the calls in flight. After
+   * all of them end: when a call failed in any other way, the read rejects with
+   * the first such failure to settle, whatever unanswered calls settled before
+   * it; otherwise it resolves. A read with at least one unanswered call logs one
+   * warn line, `slack_context_user_lookup_unanswered`, with the counts, the
+   * error codes, and the first unanswered error's name, code, message (secrets
+   * redacted, cut to 300 characters) and cause code (logCaughtError). Answers
+   * (`null` included) are kept for this connection for
+   * SLACK_CONTEXT_USER_ACCOUNT_TTL_MS, and the person's name for lookUpNames; a
+   * failed or unanswered call is never kept.
    */
   async readUserAccounts(
-    userIds: readonly string[]
+    userIds: readonly string[],
+    budget: SlackUserLookupBudget
   ): Promise<Map<string, SlackContextUserAccount | null>> {
     const accounts = new Map<string, SlackContextUserAccount | null>()
     const now = Date.now()
@@ -631,29 +731,29 @@ export class SlackAdapter implements ChannelAdapter {
       if (kept && kept.expiresAt > now) accounts.set(userId, kept.account)
       else uncached.push(userId)
     }
-    const misses = uncached.slice(0, SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ)
+    const misses = uncached.slice(0, budget.remaining)
     // Failures in the order they settle: the read rejects with the first
     // read-failing one, also when an unanswered one settled before it.
     const state: {
       next: number
-      stopped: boolean
       unanswered: unknown[]
       readFailing: unknown[]
-    } = { next: 0, stopped: false, unanswered: [], readFailing: [] }
+    } = { next: 0, unanswered: [], readFailing: [] }
     const worker = async (): Promise<void> => {
-      while (!state.stopped && state.next < misses.length) {
+      while (!budget.stopped && state.next < misses.length) {
         const userId = misses[state.next]!
         state.next += 1
+        budget.remaining -= 1
         try {
           const lookup = await this.lookUpContextUser(userId)
           if (lookup.answered) {
             accounts.set(userId, lookup.account)
           } else {
-            state.stopped = true
+            budget.stopped = true
             state.unanswered.push(lookup.error)
           }
         } catch (error) {
-          state.stopped = true
+          budget.stopped = true
           state.readFailing.push(error)
         }
       }
@@ -689,6 +789,7 @@ export class SlackAdapter implements ChannelAdapter {
         // Slack's verdict on the user, not a failed call: the sender is excluded.
         this.assertReadClientCurrent(client)
         this.cacheContextUserAccount(userId, null)
+        this.keepName(userId, { name: null, isPrivate: false })
         return { answered: true, account: null }
       }
       if (!isUsersInfoUnanswered(error)) throw error
@@ -699,7 +800,126 @@ export class SlackAdapter implements ChannelAdapter {
     this.assertReadClientCurrent(client)
     const account = slackContextUserAccount(user)
     this.cacheContextUserAccount(userId, account)
+    this.keepName(userId, { name: slackPersonName(user), isPrivate: false })
     return { answered: true, account }
+  }
+
+  /**
+   * The names of people and channels, for one delivery. It never rejects: an id
+   * without an answer has no key. Kept names are served first; then the other
+   * ids are asked in the order given, `users.info` while the budget lasts and at
+   * most SLACK_CHANNEL_LOOKUP_MAX_PER_DELIVERY `conversations.info`, at most
+   * SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY calls in flight per method. A failure
+   * that is not Slack's answer about the id stops new calls of its method.
+   *
+   * SLACK_NAME_LOOKUP_DEADLINE_MS after the start it returns what it has and
+   * starts no more calls. A call still in flight may end later: its answer is
+   * kept for the next delivery, never added to the facts already returned.
+   * Every answer is used and kept only while the client that made the call is
+   * the current one. A lookup that leaves an id without an answer logs one warn
+   * line, `slack_name_lookup_incomplete`, with counts and error codes only.
+   */
+  async lookUpNames(
+    request: SlackNameRequest,
+    budget: SlackUserLookupBudget
+  ): Promise<SlackNameFacts> {
+    const users = new Map<string, string | null>()
+    const channels = new Map<string, SlackChannelNameFact>()
+    const client = this.nameClient
+    const uncachedUsers: string[] = []
+    const uncachedChannels: string[] = []
+    for (const userId of new Set(request.userIds)) {
+      const kept = client && this.keptName(userId)
+      if (kept) users.set(userId, kept.name)
+      else uncachedUsers.push(userId)
+    }
+    for (const channelId of new Set(request.channelIds)) {
+      const kept = client && this.keptName(channelId)
+      if (kept) channels.set(channelId, { name: kept.name, isPrivate: kept.isPrivate })
+      else uncachedChannels.push(channelId)
+    }
+
+    const counts = { asked: 0, answered: 0 }
+    const errorCodes = new Set<string>()
+    let closed = false
+    let channelCallsLeft = SLACK_CHANNEL_LOOKUP_MAX_PER_DELIVERY
+    let channelsStopped = false
+    const mayCall = (): boolean => !closed && client !== null && this.nameClient === client
+
+    const askUsers = async (): Promise<void> => {
+      while (mayCall() && !budget.stopped && budget.remaining > 0 && uncachedUsers.length > 0) {
+        const userId = uncachedUsers.shift()!
+        budget.remaining -= 1
+        counts.asked += 1
+        try {
+          const name = await askPersonName(client!, userId)
+          if (this.nameClient !== client) continue
+          this.keepName(userId, { name, isPrivate: false })
+          if (closed) continue
+          counts.answered += 1
+          users.set(userId, name)
+        } catch (error) {
+          budget.stopped = true
+          errorCodes.add(caughtErrorSummary(error).code)
+        }
+      }
+    }
+    const askChannels = async (): Promise<void> => {
+      while (mayCall() && !channelsStopped && channelCallsLeft > 0 && uncachedChannels.length > 0) {
+        const channelId = uncachedChannels.shift()!
+        channelCallsLeft -= 1
+        counts.asked += 1
+        try {
+          const fact = await askChannelName(client!, channelId)
+          if (this.nameClient !== client) continue
+          this.keepName(channelId, fact)
+          if (closed) continue
+          counts.answered += 1
+          channels.set(channelId, fact)
+        } catch (error) {
+          channelsStopped = true
+          errorCodes.add(caughtErrorSummary(error).code)
+        }
+      }
+    }
+
+    // The workers handle every failure themselves, so one that outlives the
+    // deadline leaves no unhandled rejection.
+    const workers = Array.from({ length: SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY }, () => [
+      askUsers(),
+      askChannels(),
+    ]).flat()
+    let timer: NodeJS.Timeout | undefined
+    let deadline = false
+    await Promise.race([
+      Promise.all(workers),
+      new Promise<void>(resolve => {
+        timer = setTimeout(() => {
+          deadline = true
+          closed = true
+          resolve()
+        }, SLACK_NAME_LOOKUP_DEADLINE_MS)
+      }),
+    ])
+    clearTimeout(timer)
+    closed = true
+
+    const unanswered = counts.asked - counts.answered
+    const notAsked = uncachedUsers.length + uncachedChannels.length
+    if (unanswered > 0 || notAsked > 0) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          msg: 'slack_name_lookup_incomplete',
+          asked: counts.asked,
+          unanswered,
+          notAsked,
+          deadline,
+          errorCodes: [...errorCodes].sort().join(','),
+        })
+      )
+    }
+    return { users, channels }
   }
 
   private async resolveChannelId(channelId: string): Promise<string | null> {

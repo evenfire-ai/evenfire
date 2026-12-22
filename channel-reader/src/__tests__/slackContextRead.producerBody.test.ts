@@ -192,7 +192,7 @@ describe('channelContext producer round trip (S23)', () => {
     // outsider is a guest (excluded), the unlinked full member is kept.
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
-    expect(slackState.instances).toHaveLength(4)
+    expect(slackState.instances).toHaveLength(5)
     const readClient = slackState.instances[3]!
     readClient.users.info.mockImplementation(async (args: { user: string }) => {
       if (args.user === NON_MEMBER_ID) return usersInfoBody(NON_MEMBER_ID, { is_restricted: true })

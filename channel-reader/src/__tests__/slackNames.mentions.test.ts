@@ -2,10 +2,37 @@
  * Slack's mention tokens in a text: which ones are found, and the text each one
  * is replaced with.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { type SlackChannelNameFact, SlackDeliveryNames, slackMentionedIds } from '../slackNames'
+import { SlackAdapter } from '../channels/slack'
+import {
+  type SlackChannelNameFact,
+  SlackDeliveryNames,
+  newSlackUserLookupBudget,
+  slackMentionedIds,
+} from '../slackNames'
+
+const slack = vi.hoisted(() => ({ channel: undefined as unknown, asked: [] as string[] }))
+
+vi.mock('@slack/web-api', () => ({
+  WebClient: vi.fn().mockImplementation(function () {
+    return {
+      auth: { test: async () => ({ ok: true, user: 'bot', team_id: 'T0WORKSPACE' }) },
+      conversations: {
+        info: async ({ channel }: { channel: string }) => {
+          slack.asked.push(channel)
+          if (slack.channel instanceof Error) throw slack.channel
+          return { ok: true, channel: slack.channel }
+        },
+      },
+    }
+  }),
+}))
+
+vi.hoisted(() => {
+  process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
+})
 
 const USERS = new Map<string, string | null>([
   ['U0PERSON001', 'Ana López'],
@@ -137,6 +164,75 @@ describe('Slack mention tokens', () => {
     const readable = replace(text)
     expect(performance.now() - startedAt).toBeLessThan(200)
     expect(readable.endsWith('<@U1|@Bo')).toBe(true)
+  })
+})
+
+describe('what conversations.info says about a mentioned channel', () => {
+  const PUBLIC_FLAGS = { is_private: false, is_group: false, is_im: false, is_mpim: false }
+
+  it.each([
+    ['every flag false', PUBLIC_FLAGS, '#general'],
+    ['only is_private, false', { is_private: false }, '#general'],
+    ['is_private true', { ...PUBLIC_FLAGS, is_private: true }, 'a private channel'],
+    ['is_private missing', { is_group: false }, 'a private channel'],
+    ['is_private null', { is_private: null }, 'a private channel'],
+    ['is_private a string', { is_private: 'false' }, 'a private channel'],
+    ['is_group true', { ...PUBLIC_FLAGS, is_group: true }, 'a private channel'],
+    ['is_im true', { ...PUBLIC_FLAGS, is_im: true }, 'a private channel'],
+    ['is_mpim true', { ...PUBLIC_FLAGS, is_mpim: true }, 'a private channel'],
+    ['is_group not a boolean', { ...PUBLIC_FLAGS, is_group: 0 }, 'a private channel'],
+  ])('%s', async (_name, flags, expected) => {
+    slack.asked.length = 0
+    slack.channel = { id: 'C0PUBLIC001', name: 'general', ...flags }
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+    const facts = await adapter.lookUpNames(
+      { userIds: [], channelIds: ['C0PUBLIC001'] },
+      newSlackUserLookupBudget()
+    )
+    expect(slack.asked).toEqual(['C0PUBLIC001'])
+    const names = new SlackDeliveryNames([], facts, null)
+    expect(names.replaceMentions('see <#C0PUBLIC001>')).toBe(`see ${expected}`)
+  })
+
+  it('a channel Slack does not find is a private one, and its answer is kept', async () => {
+    slack.asked.length = 0
+    slack.channel = Object.assign(new Error('An API error occurred: channel_not_found'), {
+      code: 'slack_webapi_platform_error',
+      data: { ok: false, error: 'channel_not_found' },
+    })
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+    for (let read = 0; read < 2; read += 1) {
+      const facts = await adapter.lookUpNames(
+        { userIds: [], channelIds: ['C0PUBLIC001'] },
+        newSlackUserLookupBudget()
+      )
+      const names = new SlackDeliveryNames([], facts, null)
+      expect(names.replaceMentions('<#C0PUBLIC001>')).toBe('a private channel')
+    }
+    expect(slack.asked).toEqual(['C0PUBLIC001'])
+  })
+
+  it('a name kept from its own read stays private elsewhere, and shows for 24 h after it turns private', async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+    const shown = async (channelId: string, readChannelId: string | null) => {
+      const facts = await adapter.lookUpNames(
+        { userIds: [], channelIds: [channelId] },
+        newSlackUserLookupBudget()
+      )
+      return new SlackDeliveryNames([], facts, readChannelId).replaceMentions(`<#${channelId}>`)
+    }
+    slack.asked.length = 0
+    slack.channel = { name: 'board-only', ...PUBLIC_FLAGS, is_private: true }
+    expect(await shown('C0PRIVATE01', 'C0PRIVATE01')).toBe('#board-only')
+    expect(await shown('C0PRIVATE01', 'C0PUBLIC001')).toBe('a private channel')
+    slack.channel = { name: 'general', ...PUBLIC_FLAGS }
+    expect(await shown('C0PUBLIC001', null)).toBe('#general')
+    slack.channel = { name: 'general', ...PUBLIC_FLAGS, is_private: true }
+    expect(await shown('C0PUBLIC001', null)).toBe('#general')
+    expect(slack.asked).toEqual(['C0PRIVATE01', 'C0PUBLIC001'])
   })
 })
 

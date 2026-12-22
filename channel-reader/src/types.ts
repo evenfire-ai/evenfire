@@ -6,6 +6,7 @@ import type {
   SlackContextRawMessage,
   SlackContextUserAccount,
 } from './slackContextRead'
+import type { SlackNameFacts, SlackNameRequest, SlackUserLookupBudget } from './slackNames'
 
 /**
  * Telegram channel configuration.
@@ -568,16 +569,24 @@ export interface ChannelAdapter {
   /**
    * Slack only: `users.info` for the senders a context read left
    * unclassified. Cached answers are given for every id; at most
-   * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ other ids, the first in the order
-   * given, are asked, and an id past that cap has no key (C-UI1). An answer is
+   * `budget.remaining` other ids, the first in the order given, are asked, and
+   * an id past that has no key (C-UI1). Each call takes one from the budget, and
+   * a failed or unanswered one sets `budget.stopped`. An answer is
    * `null` when Slack does not show the user. An id whose call Slack did not
    * answer (a rate limit, a timeout or network error, an HTTP 5xx), or that was
    * not asked after a failed call, has no key either. Rejects when a lookup
    * fails in any other way.
    */
   readUserAccounts?(
-    userIds: readonly string[]
+    userIds: readonly string[],
+    budget: SlackUserLookupBudget
   ): Promise<Map<string, SlackContextUserAccount | null>>
+
+  /**
+   * Slack only: the names of people and channels, for one delivery. Never
+   * rejects and returns within its deadline; an id without an answer has no key.
+   */
+  lookUpNames?(request: SlackNameRequest, budget: SlackUserLookupBudget): Promise<SlackNameFacts>
 
   /**
    * Whether the adapter can send: a synchronous read of its own connection
