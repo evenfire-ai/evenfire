@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
-import type { MessageResponse } from '../rpcClient'
+import type { ProgressStreamOptions } from '../progressClient'
+import type { MessageResponse, ShellCardDescriptor } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import {
   adapterTestChannel,
@@ -14,8 +15,31 @@ vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
+/** What the progress stream of an accepted task reports: a suspension, or its end. */
+const suspension = vi.hoisted((): { value: { shellCard?: ShellCardDescriptor } | null } => ({
+  value: null,
+}))
+vi.mock('../progressClient', () => ({
+  createProgressStream: (options: ProgressStreamOptions) => {
+    const suspended = suspension.value
+    void Promise.resolve().then(() =>
+      suspended
+        ? options.onSuspended({
+            taskId: options.taskId,
+            requestId: 'approval-fixture',
+            displayName: 'Shell',
+            ...suspended,
+          })
+        : options.onTerminal({ taskId: options.taskId, status: 'completed' })
+    )
+    return { close: () => undefined, steps: [] }
+  },
+}))
+
 const MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
+const BUTTONS_SENTENCE = 'Use the approval buttons to continue or cancel.'
+const SHELL_SENTENCE = '/approve allows this command once.'
 const WORKFLOW_APPROVAL_REQUEST_ID = '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50'
 const CHANNEL_ID = '19:channel-fixture@thread.tacv2'
 const ROOT_ID = '1764500000001'
@@ -33,6 +57,7 @@ const waitingApproval: MessageResponse = {
 }
 
 beforeEach(() => {
+  suspension.value = null
   vi.spyOn(console, 'log').mockImplementation(() => undefined)
   vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 })
@@ -122,6 +147,7 @@ async function harness() {
     authorizeProviderMessage: vi.fn(async () => ({ authorized: true })),
   }
   const posts: Array<{ content: string; options?: SendMessageOptions }> = []
+  const edits: Array<{ content: string; options?: SendMessageOptions }> = []
   const adapter: ChannelAdapter = {
     channelType: 'teams',
     connect: vi.fn(async () => undefined),
@@ -132,7 +158,9 @@ async function harness() {
       posts.push({ content, options })
       return `sent-${posts.length}`
     },
-    editMessage: async () => undefined,
+    editMessage: async (_channelId, _messageId, content, options) => {
+      edits.push({ content, options })
+    },
   }
   const channel = adapterTestChannel('teams', 'teams-a')
   const reader = new ChannelReader({
@@ -150,6 +178,7 @@ async function harness() {
   return {
     rpc,
     posts,
+    edits,
     deliver,
     /** The texts the agent received. */
     agentTexts: () =>
@@ -331,4 +360,68 @@ describe('tool approval values in a Teams conversation', () => {
       expect(h.rpc.sendApproval).toHaveBeenCalledTimes(1)
     }
   )
+})
+
+describe('prompts', () => {
+  const SHELL_CARD: ShellCardDescriptor = {
+    channelCommandOffered: true,
+    desktopCommandOffered: false,
+  }
+
+  /** The prompt of a task whose progress stream suspends; `hostText` null means it cannot be read. */
+  async function promptFor(
+    conversation: Conversation,
+    hostText: string | null,
+    shellCard?: ShellCardDescriptor
+  ) {
+    const h = await harness()
+    suspension.value = shellCard ? { shellCard } : {}
+    h.rpc.sendMessage.mockResolvedValueOnce({
+      success: true,
+      status: 'pending',
+      taskId: 'task-fixture',
+    })
+    h.rpc.getTaskResult.mockImplementation(async () => {
+      if (hostText === null) return { success: true, status: 'pending' }
+      return {
+        success: true,
+        status: 'waiting_approval',
+        approval: {
+          taskId: 'task-fixture',
+          requestId: 'approval-fixture',
+          userId: 'user-fixture',
+          notification: hostText,
+          ...(shellCard ? { shellCard } : {}),
+        },
+      }
+    })
+    await h.deliver(typed(conversation, 'run the tool', true))
+    await vi.waitFor(() => expect(h.edits.length).toBeGreaterThan(0))
+    return h.edits[0]!
+  }
+
+  it.each(SHARED)('the fallback prompt names the buttons (%s)', async conversation => {
+    const prompt = await promptFor(conversation, null)
+    expect(prompt.content).toBe(`Tool \`Shell\` requires approval. ${BUTTONS_SENTENCE}`)
+    expect(prompt.options?.teamsActions?.length).toBeGreaterThan(0)
+  })
+
+  it('the fallback prompt of a personal chat names the reply', async () => {
+    const prompt = await promptFor('personal', null)
+    expect(prompt.content).toBe(
+      'Tool `Shell` requires approval. Reply approve or deny to this message.'
+    )
+  })
+
+  it.each(SHARED)('a shell card adds no typed command (%s)', async conversation => {
+    const hostText = `The agent wants to run Shell. ${BUTTONS_SENTENCE}`
+    const prompt = await promptFor(conversation, hostText, SHELL_CARD)
+    expect(prompt.content).toBe(hostText)
+    expect(prompt.options?.teamsActions?.map(action => action.title)).toContain('Allow once')
+  })
+
+  it('a shell card in a personal chat names the one-time command', async () => {
+    const prompt = await promptFor('personal', 'The agent wants to run Shell.', SHELL_CARD)
+    expect(prompt.content).toBe(`The agent wants to run Shell. ${SHELL_SENTENCE}`)
+  })
 })

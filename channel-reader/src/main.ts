@@ -11,7 +11,7 @@ import {
   telegramChatsToDrop,
 } from './adapterPlan'
 import {
-  TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
+  APPROVAL_BUTTONS_ONLY_SENTENCE,
   type ToolApprovalDecision,
   parseApprovalTextCommand,
   telegramGroupApprovalCommandNotice,
@@ -641,20 +641,24 @@ function readShellCard(value: unknown): ShellCardDescriptor | undefined {
  * In a Telegram group or supergroup several of our bots can share the chat and
  * a typed command decides only when it names the receiving bot, so a prompt
  * there teaches `/approve@<username>`; when the bot's username is not known it
+ * teaches the buttons only. A Teams channel, group chat or meeting chat also
  * teaches the buttons only. Everywhere else prompts keep their bare commands.
  * mcp-host writes one prompt per task for the bot that started it, so a prompt
  * another bot of the same group posts is rewritten for the receiving bot
  * (approvalPromptText).
  */
 type PromptCommandAddressing =
-  | { kind: 'not-telegram-group' }
+  | { kind: 'bare-commands' }
+  | { kind: 'buttons-only' }
   | { kind: 'telegram-group'; username: string; commands: { approve: string; deny: string } }
   | { kind: 'telegram-group-without-username' }
 
 function promptCommandAddressing(msg: Message): PromptCommandAddressing {
+  // Without an identity the message comes from no chat, for example a scheduled task.
+  if (msg.providerIdentity && isTeamsSharedConversation(msg)) return { kind: 'buttons-only' }
   const chatType = msg.providerIdentity?.providerChannelType
   if (msg.channelType !== 'telegram' || (chatType !== 'group' && chatType !== 'supergroup')) {
-    return { kind: 'not-telegram-group' }
+    return { kind: 'bare-commands' }
   }
   const username = msg.providerIdentity?.providerTarget?.providerBotUsername?.trim()
   return username
@@ -666,8 +670,8 @@ function promptCommandAddressing(msg: Message): PromptCommandAddressing {
  * The prompt text of a shell card: the notification with the sentence that
  * teaches the one-time command appended once. In a Telegram group the sentence
  * names the receiving bot (`/approve@<u> allows this command once.`); when the
- * bot's username is not known nothing is appended and the buttons remain.
- * `msg` is the message the prompt answers.
+ * bot's username is not known, or in a Teams shared conversation, nothing is
+ * appended and the buttons remain. `msg` is the message the prompt answers.
  */
 function withShellCardNotice(
   notification: string,
@@ -676,7 +680,9 @@ function withShellCardNotice(
 ): string {
   if (!shellCard) return notification
   const addressing = promptCommandAddressing(msg)
-  if (addressing.kind === 'telegram-group-without-username') return notification
+  if (addressing.kind === 'telegram-group-without-username' || addressing.kind === 'buttons-only') {
+    return notification
+  }
   const sentence =
     addressing.kind === 'telegram-group'
       ? `${addressing.commands.approve} allows this command once.`
@@ -699,7 +705,7 @@ function approvalPromptText(
 ): string {
   const addressing = promptCommandAddressing(msg)
   const addressed =
-    addressing.kind === 'not-telegram-group'
+    addressing.kind === 'bare-commands' || addressing.kind === 'buttons-only'
       ? notification
       : telegramGroupPromptForReceivingBot(
           notification,
@@ -4284,8 +4290,9 @@ export class ChannelReader {
             `Tool \`${suspended.displayName}\` requires approval. ` +
             (addressing.kind === 'telegram-group'
               ? telegramGroupToolApprovalSentence(addressing.username)
-              : addressing.kind === 'telegram-group-without-username'
-                ? TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE
+              : addressing.kind === 'telegram-group-without-username' ||
+                  addressing.kind === 'buttons-only'
+                ? APPROVAL_BUTTONS_ONLY_SENTENCE
                 : msg.channelType === 'slack'
                   ? `Reply \\approve or \\deny to this message.`
                   : msg.channelType === 'teams'
