@@ -28,6 +28,7 @@ import {
 } from './channels/slackDelivery'
 import { statusTextForSteps } from './channels/slackStatusText'
 import { escapeSlackText, runErrorText } from './channels/slackText'
+import { TeamsActivityError, rootTeamsConversationId } from './channels/teams'
 import { config } from './config'
 import {
   CredentialsResolver,
@@ -292,7 +293,7 @@ const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
  * Sent on Slack and Teams when mcp-host answers `missing_channel_grant`, which it
  * does for every `communication_channel_access_denied` of control-api: a known
  * person without access to this conversation, or a Host or channel that does not
- * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_TELEGRAM instead: there
+ * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_PUBLIC instead: there
  * control-api can deny access after it found a linked account, so this text
  * could tell a group that the sender's account is linked.
  */
@@ -370,8 +371,10 @@ export function profileSocialChannelUrl(baseUrl: string, channelType: ChannelTyp
 }
 // Telegram deliberately gets no Profile UI link and no product name: unlike Teams
 // and Slack, anyone who discovers the bot handle can message it, so a reply must
-// not confirm what the bot belongs to.
-const UNRESOLVED_NOTICE_COPY_TELEGRAM =
+// not confirm what the bot belongs to. A Teams shared conversation gets the same
+// text when Teams refuses the private notice: everybody there reads it, so it
+// names no link and no reason.
+const UNRESOLVED_NOTICE_COPY_PUBLIC =
   "I can't accept messages from this account. If you think that is wrong, contact your administrator."
 /**
  * Ceiling on live notice records, so a misconfiguration cannot turn the bot
@@ -419,6 +422,30 @@ function isSlackDirectMessageChannel(channelId: string): boolean {
  */
 function isTeamsSharedConversation(msg: Message): boolean {
   return msg.channelType === 'teams' && msg.providerIdentity?.providerChannelType !== 'personal'
+}
+/**
+ * What happened to a notice to the sender of a message.
+ * - `attempted`: the call returned, which does not prove that the provider took
+ *   the notice: Telegram returns without sending when it has no bot.
+ * - `send_failed`: the notice was not sent; a later message may try again.
+ * - `refused`: Teams refused to post the private notice.
+ * - `unknown`: Teams may have posted the private notice.
+ */
+type SenderNoticeOutcome =
+  | 'attempted'
+  | 'no_adapter'
+  | 'unsupported'
+  | 'send_failed'
+  | 'refused'
+  | 'unknown'
+/** The outcome of a private Teams notice whose send threw `error`. */
+function privateTeamsNoticeOutcome(error: unknown): 'send_failed' | 'refused' | 'unknown' {
+  // Raised before the request to post it: no token, or no service URL.
+  if (!(error instanceof TeamsActivityError)) return 'send_failed'
+  const { status } = error
+  if (status === 429) return 'send_failed'
+  if (status !== null && status >= 400 && status < 500 && status !== 408) return 'refused'
+  return 'unknown'
 }
 /**
  * Text typed in a Teams shared conversation that does not name the receiving bot.
@@ -3260,7 +3287,8 @@ export class ChannelReader {
     if (msg.channelType !== 'telegram' && !workspaceId) return null
 
     // The SEND targets msg.channelId, which is what replyChannelId hands every
-    // other outbound Slack call; only the limiter identity is provider-scoped.
+    // other outbound Slack call (teamsNoticeConversationId adds the thread in a
+    // Teams channel); only the limiter identity is provider-scoped.
     const conversationId = identity?.providerChannelId?.trim() || channelId
     return {
       scope: workspaceId ?? UNRESOLVED_NOTICE_NO_WORKSPACE_KEY,
@@ -3271,23 +3299,37 @@ export class ChannelReader {
   }
 
   /**
+   * Where a notice in a Teams shared conversation is posted: the thread of `msg`
+   * in a channel, or the chat itself.
+   */
+  private teamsNoticeConversationId(msg: Message): string {
+    return msg.providerIdentity?.providerChannelType === 'channel' && msg.threadId
+      ? `${rootTeamsConversationId(msg.channelId)};messageid=${msg.threadId}`
+      : msg.channelId
+  }
+
+  /**
    * Make one attempt to send a notice to the sender of `msg`, and contain its
-   * failure. `send_failed` means the adapter call threw, as the Slack one does
-   * when Slack refuses the notice or there is no client. `attempted` means the
-   * call returned, not that the provider took the notice: Telegram returns
-   * without sending when it has no bot.
+   * failure. Slack and Teams shared conversations show it to the sender alone. A
+   * send that throws is `send_failed`, as the Slack one does when Slack refuses
+   * the notice or there is no client; for a private Teams notice see
+   * privateTeamsNoticeOutcome.
    */
   private async deliverSenderNotice(
     msg: Message,
     target: { userId: string; channelId: string },
     content: string,
     noticeName: string
-  ): Promise<'attempted' | 'no_adapter' | 'unsupported' | 'send_failed'> {
+  ): Promise<SenderNoticeOutcome> {
     const { userId, channelId } = target
     const adapter = this.adapterForMessage(msg)
     if (!adapter) return 'no_adapter'
+    const teamsShared = isTeamsSharedConversation(msg)
     try {
-      if (msg.channelType === 'teams') {
+      if (teamsShared) {
+        if (!adapter.sendEphemeral) return 'unsupported'
+        await adapter.sendEphemeral(this.teamsNoticeConversationId(msg), userId, content)
+      } else if (msg.channelType === 'teams') {
         await adapter.sendMessage(
           channelId,
           content,
@@ -3311,8 +3353,70 @@ export class ChannelReader {
       // handleMessages, so an adapter that throws would abort the rest of the
       // batch over a notice that is best-effort by design.
       logCaughtError('warn', 'sender_notice_failed', error, { noticeName, userId, channelId })
-      return 'send_failed'
+      return teamsShared ? privateTeamsNoticeOutcome(error) : 'send_failed'
     }
+  }
+
+  /**
+   * The limiter key of the public text a Teams shared conversation gets when Teams
+   * refuses a private notice: one per app, tenant and channel or chat.
+   */
+  private publicNoticeKey(msg: Message, target: { scope: string; conversationId: string }): string {
+    return ['public', this.adapterKeyForMessage(msg), target.scope, target.conversationId].join(':')
+  }
+
+  /**
+   * Post `content` where everybody in the Teams shared conversation of `msg` reads
+   * it, after Teams refused the private notice. The caller has already recorded
+   * the attempt, which stays recorded when the post fails.
+   */
+  private async postPublicTeamsNotice(
+    msg: Message,
+    content: string,
+    noticeName: string
+  ): Promise<void> {
+    const conversationId = this.teamsNoticeConversationId(msg)
+    try {
+      const adapter = this.adapterForMessage(msg)
+      if (!adapter) throw new Error('CommunicationChannel has no adapter of its own')
+      await adapter.sendMessage(conversationId, content)
+    } catch (error) {
+      // Contained for the same reason as in deliverSenderNotice.
+      logCaughtError('warn', 'public_sender_notice_failed', error, { noticeName, conversationId })
+    }
+  }
+
+  /**
+   * Record an unresolved-sender notice attempt under `key`, unless a live record
+   * holds it back or UNRESOLVED_NOTICE_GLOBAL_CAP live records exist. Returns
+   * whether the caller may send.
+   */
+  private claimUnresolvedNotice(key: string): boolean {
+    const now = Date.now()
+    const prior = this.unresolvedNoticesSent.get(key)
+    if (prior && prior.expiresAt > now) return false
+    let liveNotices = 0
+    for (const notice of this.unresolvedNoticesSent.values()) {
+      if (notice.expiresAt > now) liveNotices += 1
+    }
+    if (liveNotices >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
+      // Log only on the transition into the capped state, not on every blocked
+      // send: at the cap, every inbound message from every unresolved sender
+      // across every provider would otherwise emit its own warning, which is
+      // loudest in exactly the misconfiguration this cap exists to contain.
+      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' sweep
+      // drains the map back under the cap, so a later trip logs again.
+      if (!this.unresolvedNoticeCapLogged) {
+        this.unresolvedNoticeCapLogged = true
+        console.warn(
+          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
+            `suppressing further notices until a record expires.`
+        )
+      }
+      return false
+    }
+    this.unresolvedNoticesSent.set(key, { expiresAt: now + UNRESOLVED_NOTICE_TTL_MS })
+    return true
   }
 
   /**
@@ -3320,7 +3424,9 @@ export class ChannelReader {
    * them: at most once per UNRESOLVED_NOTICE_TTL_MS for each cause, app, user and
    * conversation, and never past UNRESOLVED_NOTICE_GLOBAL_CAP live records in
    * total. A notice that could not be sent is tried again on the sender's next
-   * message once UNRESOLVED_NOTICE_RETRY_MS have passed.
+   * message once UNRESOLVED_NOTICE_RETRY_MS have passed. When Teams refuses the
+   * private notice, the conversation gets one neutral public text instead, at most
+   * once per UNRESOLVED_NOTICE_TTL_MS and counted towards the same cap.
    */
   private async sendUnresolvedSenderNotice(
     msg: Message,
@@ -3353,40 +3459,17 @@ export class ChannelReader {
     // adapter key is in it because each app in a conversation has its own grants
     // and answers for itself.
     const key = [cause, adapterKey, target.scope, target.userId, target.conversationId].join(':')
-    const now = Date.now()
-    const prior = this.unresolvedNoticesSent.get(key)
-    if (prior && prior.expiresAt > now) return
-    let liveNotices = 0
-    for (const notice of this.unresolvedNoticesSent.values()) {
-      if (notice.expiresAt > now) liveNotices += 1
-    }
-    if (liveNotices >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
-      // Log only on the transition into the capped state, not on every blocked
-      // send: at the cap, every inbound message from every unresolved sender
-      // across every provider would otherwise emit its own warning, which is
-      // loudest in exactly the misconfiguration this cap exists to contain.
-      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' sweep
-      // drains the map back under the cap, so a later trip logs again.
-      if (!this.unresolvedNoticeCapLogged) {
-        this.unresolvedNoticeCapLogged = true
-        console.warn(
-          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
-            `suppressing further notices until a record expires.`
-        )
-      }
-      return
-    }
     // Recorded before the send, so a second message that arrives while the notice
     // is being sent gets none. A turn with no adapter is not an attempt: it
     // returned above without a record, and the notice goes out once the
     // CommunicationChannel has its adapter again.
-    this.unresolvedNoticesSent.set(key, { expiresAt: now + UNRESOLVED_NOTICE_TTL_MS })
+    if (!this.claimUnresolvedNotice(key)) return
 
     let content: string
     if (msg.channelType === 'telegram') {
       // Both causes: on Telegram control-api can report a missing grant after it
       // found a linked account, and a group reads the notice.
-      content = UNRESOLVED_NOTICE_COPY_TELEGRAM
+      content = UNRESOLVED_NOTICE_COPY_PUBLIC
     } else if (cause === 'missing_channel_grant') {
       content = MISSING_CHANNEL_GRANT_NOTICE_COPY
     } else {
@@ -3403,38 +3486,22 @@ export class ChannelReader {
       // conversation the provider keeps rejecting must not produce one outbound
       // call per inbound message.
       this.unresolvedNoticesSent.set(key, { expiresAt: Date.now() + UNRESOLVED_NOTICE_RETRY_MS })
+    } else if (
+      outcome === 'refused' &&
+      this.claimUnresolvedNotice(this.publicNoticeKey(msg, target))
+    ) {
+      await this.postPublicTeamsNotice(msg, UNRESOLVED_NOTICE_COPY_PUBLIC, 'unresolved-sender')
     }
   }
 
   /**
-   * Try to tell a Slack, Teams or Telegram sender that their message was not
-   * processed because its authorization could not be decided: at most one notice
-   * per key per AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS, and never past
-   * AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP live records. Returns what
-   * happened to the notice, for the caller's log line.
+   * Record an authorization-unavailable notice attempt under `key`, or say why the
+   * caller must not send. Recorded whatever the send returns: a conversation the
+   * provider keeps rejecting must not get one outbound call per inbound message.
    */
-  private async sendAuthorizationUnavailableNotice(
-    msg: Message
-  ): Promise<
-    | 'attempted'
-    | 'suppressed_recent'
-    | 'suppressed_cap'
-    | 'no_adapter'
-    | 'unsupported'
-    | 'send_failed'
-  > {
-    const target = this.senderNoticeTarget(msg)
-    if (!target) return 'unsupported'
-    // Slack sends the notice to the sender alone (ephemeral), so it is limited per
-    // sender. Teams and Telegram post it where others can read it, so it is limited
-    // per Teams channel or chat and per Telegram chat. All threads of a Teams channel
-    // share that limit, and the notice goes to the thread of the first message: a
-    // sender in another thread gets none within the minute. All topics of a Telegram
-    // forum share it too, and the notice is posted outside the sender's topic.
-    const key =
-      msg.channelType === 'slack'
-        ? `${target.scope}:${target.userId}:${target.conversationId}`
-        : `${target.scope}:${target.conversationId}`
+  private claimAuthorizationUnavailableNotice(
+    key: string
+  ): 'claimed' | 'suppressed_recent' | 'suppressed_cap' {
     const now = Date.now()
     const prior = this.authorizationUnavailableNoticesSent.get(key)
     if (prior && now - prior.seenAt <= AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
@@ -3446,15 +3513,52 @@ export class ChannelReader {
     ) {
       return 'suppressed_cap'
     }
-    // Recorded on attempt, whatever the send returns: a conversation the provider
-    // keeps rejecting must not get one outbound call per inbound message.
     this.authorizationUnavailableNoticesSent.set(key, { seenAt: now })
-    return this.deliverSenderNotice(
+    return 'claimed'
+  }
+
+  /**
+   * Try to tell a Slack, Teams or Telegram sender that their message was not
+   * processed because its authorization could not be decided: at most one notice
+   * per key per AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS, and never past
+   * AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP live records. When Teams refuses
+   * the private notice, the conversation gets the same text in public under a key
+   * of its own. Returns what happened to the sender's notice, for the caller's log
+   * line.
+   */
+  private async sendAuthorizationUnavailableNotice(
+    msg: Message
+  ): Promise<SenderNoticeOutcome | 'suppressed_recent' | 'suppressed_cap'> {
+    const target = this.senderNoticeTarget(msg)
+    if (!target) return 'unsupported'
+    // Slack and Teams shared conversations show the notice to the sender alone, so
+    // it is limited per sender. A Teams personal chat holds one sender, and Telegram
+    // posts the notice where others can read it, so those are limited per chat. All
+    // topics of a Telegram forum share that limit, and the notice is posted outside
+    // the sender's topic.
+    const key =
+      msg.channelType === 'slack' || isTeamsSharedConversation(msg)
+        ? `${target.scope}:${target.userId}:${target.conversationId}`
+        : `${target.scope}:${target.conversationId}`
+    const claim = this.claimAuthorizationUnavailableNotice(key)
+    if (claim !== 'claimed') return claim
+    const outcome = await this.deliverSenderNotice(
       msg,
       target,
       AUTHORIZATION_UNAVAILABLE_NOTICE,
       'authorization-unavailable'
     )
+    if (
+      outcome === 'refused' &&
+      this.claimAuthorizationUnavailableNotice(this.publicNoticeKey(msg, target)) === 'claimed'
+    ) {
+      await this.postPublicTeamsNotice(
+        msg,
+        AUTHORIZATION_UNAVAILABLE_NOTICE,
+        'authorization-unavailable'
+      )
+    }
+    return outcome
   }
 
   private pendingApprovalChannelScope(msg: Message): string {

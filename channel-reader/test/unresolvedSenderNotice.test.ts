@@ -408,60 +408,68 @@ describe('unresolved sender notice', () => {
 })
 
 describe('unresolved sender notice on Teams', () => {
-  it('threads the notice under the conversation ROOT, not the activity that triggered it', async () => {
-    const { buildMessage, deliverBatch, sendMessage } = buildReader({
+  it('posts the notice in the thread of the conversation ROOT, not of the activity that triggered it', async () => {
+    const { buildMessage, deliverBatch, sendEphemeral, sendMessage } = buildReader({
       medium: 'teams',
       profileUiUrl: 'https://profile.test',
     })
 
     // Root and leaf deliberately differ. A Teams channel message carries the
-    // root activity id as threadId (providerReplyToMessageId) and the activity
-    // that just arrived as messageId; a truthiness assertion passes for either,
-    // which is why the previous version of this test could not fail.
+    // root activity id as threadId and the activity that just arrived as
+    // messageId; a truthiness assertion passes for either.
+    const message = buildMessage('C1', 'U1')
     await deliverBatch([
-      { ...buildMessage('C1', 'U1'), messageId: 'leaf-activity', threadId: 'root-activity' },
+      {
+        ...message,
+        messageId: 'leaf-activity',
+        threadId: 'root-activity',
+        providerIdentity: { ...message.providerIdentity!, providerChannelType: 'channel' },
+      },
     ])
 
-    expect(sendMessage).toHaveBeenCalledTimes(1)
-    const [channelId, content, replyToMessageId] = sendMessage.mock.calls[0]
-    expect(channelId).toBe('C1')
+    expect(sendEphemeral).toHaveBeenCalledTimes(1)
+    const [conversationId, userId, content] = sendEphemeral.mock.calls[0]
+    expect(conversationId).toBe('C1;messageid=root-activity')
+    expect(userId).toBe('U1')
     expect(content).toContain('https://profile.test')
-    // Threading is the whole mitigation for Teams having no ephemeral concept:
-    // a reply against the leaf does not attach to the conversation, and a
-    // top-level post announces the notice to the entire channel.
-    expect(replyToMessageId).toBe('root-activity')
+    expect(sendMessage).not.toHaveBeenCalled()
   })
 
   it('falls back to the message id in a direct chat, which has no separate root', async () => {
     const { buildMessage, deliverBatch, sendMessage } = buildReader({ medium: 'teams' })
 
-    await deliverBatch([{ ...buildMessage('C1', 'U1'), messageId: 'leaf-activity' }])
+    const message = buildMessage('C1', 'U1')
+    await deliverBatch([
+      {
+        ...message,
+        messageId: 'leaf-activity',
+        providerIdentity: { ...message.providerIdentity!, providerChannelType: 'personal' },
+      },
+    ])
 
     expect(sendMessage).toHaveBeenCalledTimes(1)
     expect(sendMessage.mock.calls[0][2]).toBe('leaf-activity')
   })
 
   it('sends the Teams notice at most once per user per conversation', async () => {
-    const { deliver, sendMessage } = buildReader({ medium: 'teams' })
+    const { deliver, sendEphemeral } = buildReader({ medium: 'teams' })
 
     await deliver()
     await deliver()
 
-    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(sendEphemeral).toHaveBeenCalledTimes(1)
   })
 
-  it('delivers the Teams notice via sendMessage, never sendEphemeral', async () => {
+  it('delivers the notice of a shared conversation via sendEphemeral, never sendMessage', async () => {
     const { deliver, sendEphemeral, sendMessage } = buildReader({ medium: 'teams' })
 
     await deliver()
 
-    // Pinned in both directions: if TeamsAdapter ever grows a sendEphemeral shim
-    // and this code gets routed onto it, the notice becomes invisible to everyone
-    // and the feature silently dies. sendMessage having been called is what makes
-    // this assertion able to fail; sendEphemeral alone cannot, since it is also
-    // uncalled when Teams is dropped at the provider guard entirely.
-    expect(sendEphemeral).not.toHaveBeenCalled()
-    expect(sendMessage).toHaveBeenCalled()
+    // Pinned in both directions: a public post would show the sender's account
+    // state to everybody. sendEphemeral having been called is what makes the
+    // second assertion able to fail.
+    expect(sendEphemeral).toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
   })
 })
 
@@ -535,7 +543,7 @@ describe('unresolved sender notice on Telegram', () => {
 
 describe('unresolved notice global cap', () => {
   it('stops sending notices once the global cap is reached', async () => {
-    const { deliverBatch, sendMessage, buildMessage } = buildReader({ medium: 'teams' })
+    const { deliverBatch, sendEphemeral, buildMessage } = buildReader({ medium: 'teams' })
 
     // Distinct users so the per-conversation dedup never fires and only the
     // global cap can be what stops the sends.
@@ -544,7 +552,7 @@ describe('unresolved notice global cap', () => {
     )
     await deliverBatch(messages)
 
-    expect(sendMessage).toHaveBeenCalledTimes(UNRESOLVED_NOTICE_GLOBAL_CAP)
+    expect(sendEphemeral).toHaveBeenCalledTimes(UNRESOLVED_NOTICE_GLOBAL_CAP)
   })
 
   it('warns exactly once for the transition into the capped state, not once per blocked send', async () => {
@@ -899,12 +907,12 @@ describe('unresolved notice link', () => {
   it('links straight to the Teams tab, not the Profile UI root', async () => {
     // Deep-link to Social channels > Teams > Connect so the recipient lands
     // on the provider that rejected their message.
-    const { deliver, sendMessage } = buildReader({
+    const { deliver, sendEphemeral } = buildReader({
       medium: 'teams',
       profileUiUrl: 'https://profile.example.com',
     })
     await deliver()
-    expect(sendMessage.mock.calls[0][1]).toContain('https://profile.example.com/channels/teams')
+    expect(sendEphemeral.mock.calls[0][2]).toContain('https://profile.example.com/channels/teams')
   })
 
   it('links straight to the Slack tab too', async () => {
@@ -917,30 +925,30 @@ describe('unresolved notice link', () => {
   })
 
   it('does not double the slash when the configured URL has a trailing one', async () => {
-    const { deliver, sendMessage } = buildReader({
+    const { deliver, sendEphemeral } = buildReader({
       medium: 'teams',
       profileUiUrl: 'https://profile.example.com/',
     })
     await deliver()
-    expect(sendMessage.mock.calls[0][1]).toContain('https://profile.example.com/channels/teams')
-    expect(sendMessage.mock.calls[0][1]).not.toContain('.com//channels')
+    expect(sendEphemeral.mock.calls[0][2]).toContain('https://profile.example.com/channels/teams')
+    expect(sendEphemeral.mock.calls[0][2]).not.toContain('.com//channels')
   })
 
   it('pins the Teams copy exactly, the way the Slack copy is pinned', async () => {
     // Without an exact assertion the Teams copy could be replaced wholesale and
     // stay green: the only other Teams assertion checks the URL, which comes
     // from profileSocialChannelUrl rather than from this string.
-    const { deliver, sendMessage } = buildReader({ medium: 'teams', profileUiUrl: undefined })
+    const { deliver, sendEphemeral } = buildReader({ medium: 'teams', profileUiUrl: undefined })
     await deliver()
-    expect(sendMessage.mock.calls[0][1]).toBe(
+    expect(sendEphemeral.mock.calls[0][2]).toBe(
       "I can't accept messages from this Teams account. Teams can recognize an already linked " +
         'organization account automatically; if it is not linked, open the profile UI, go to ' +
         'Social channels > Teams and choose Connect Teams. ' +
         'If you think you should already have access, contact your admin.'
     )
-    expect(sendMessage.mock.calls[0][1]).not.toContain('Connect Microsoft Teams')
-    expect(sendMessage.mock.calls[0][1]).not.toContain('undefined')
-    expect(sendMessage.mock.calls[0][1]).not.toContain('/channels')
+    expect(sendEphemeral.mock.calls[0][2]).not.toContain('Connect Microsoft Teams')
+    expect(sendEphemeral.mock.calls[0][2]).not.toContain('undefined')
+    expect(sendEphemeral.mock.calls[0][2]).not.toContain('/channels')
   })
 
   it('sends the copy unchanged when no profile URL is configured', async () => {
@@ -986,14 +994,14 @@ describe('unresolved sender notice copy', () => {
   })
 
   it('sends the Teams copy once: automatic recognition first, then the Connect Teams button, no email', async () => {
-    const { deliver, sendMessage, authorizeProviderMessage } = buildReader({
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({
       medium: 'teams',
       profileUiUrl: undefined,
     })
     await deliver('C1', 'U1')
     expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
-    expect(sendMessage).toHaveBeenCalledTimes(1)
-    const text = String(sendMessage.mock.calls[0][1])
+    expect(sendEphemeral).toHaveBeenCalledTimes(1)
+    const text = String(sendEphemeral.mock.calls[0][2])
     expect(text).toBe(teamsCopy)
     expect(text).not.toContain('Connect Microsoft Teams')
     expect(text.indexOf('automatically')).toBeGreaterThan(-1)
