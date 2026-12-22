@@ -28,7 +28,11 @@ import {
 } from './channels/slackDelivery'
 import { statusTextForSteps } from './channels/slackStatusText'
 import { escapeSlackText, runErrorText } from './channels/slackText'
-import { TeamsActivityError, rootTeamsConversationId } from './channels/teams'
+import {
+  TeamsActivityError,
+  rootTeamsConversationId,
+  teamsActivityErrorLogFields,
+} from './channels/teams'
 import { config } from './config'
 import {
   CredentialsResolver,
@@ -3352,7 +3356,12 @@ export class ChannelReader {
       // Contain the failure HERE: this runs inside the per-message loop in
       // handleMessages, so an adapter that throws would abort the rest of the
       // batch over a notice that is best-effort by design.
-      logCaughtError('warn', 'sender_notice_failed', error, { noticeName, userId, channelId })
+      logCaughtError('warn', 'sender_notice_failed', error, {
+        noticeName,
+        userId,
+        channelId,
+        ...teamsActivityErrorLogFields(error),
+      })
       return teamsShared ? privateTeamsNoticeOutcome(error) : 'send_failed'
     }
   }
@@ -3382,7 +3391,11 @@ export class ChannelReader {
       await adapter.sendMessage(conversationId, content)
     } catch (error) {
       // Contained for the same reason as in deliverSenderNotice.
-      logCaughtError('warn', 'public_sender_notice_failed', error, { noticeName, conversationId })
+      logCaughtError('warn', 'public_sender_notice_failed', error, {
+        noticeName,
+        conversationId,
+        ...teamsActivityErrorLogFields(error),
+      })
     }
   }
 

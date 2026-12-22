@@ -258,18 +258,33 @@ describe('TeamsAdapter private message', () => {
   })
 
   it.each([
-    [403, JSON.stringify({ error: 'fixture-refused' }), 'fixture-refused'],
-    [500, 'not json', 'teams_activity_failed_500'],
-  ])('a %i answer rejects with its status and message', async (status, body, message) => {
-    const { adapter, posts } = await connectedAdapter(async () => new Response(body, { status }))
-    adapter.rememberConversation(CONVERSATION, 'https://smba.trafficmanager.net/amer/')
+    [403, JSON.stringify({ error: 'fixture-refused' }), 'fixture-refused', null],
+    [500, 'not json', 'teams_activity_failed_500', null],
+    [
+      403,
+      JSON.stringify({ error: { code: 'BotNotInConversationRoster', message: 'fixture text' } }),
+      'teams_activity_failed_403',
+      'BotNotInConversationRoster',
+    ],
+    [
+      403,
+      JSON.stringify({ error: { code: 'has spaces <b>', message: 'fixture text' } }),
+      'teams_activity_failed_403',
+      null,
+    ],
+  ])(
+    'a %i answer %s rejects with its status, message and provider code',
+    async (status, body, message, providerCode) => {
+      const { adapter, posts } = await connectedAdapter(async () => new Response(body, { status }))
+      adapter.rememberConversation(CONVERSATION, 'https://smba.trafficmanager.net/amer/')
 
-    const error = await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'x').catch(e => e)
+      const error = await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'x').catch(e => e)
 
-    expect(error).toBeInstanceOf(TeamsActivityError)
-    expect(error).toMatchObject({ status, message })
-    expect(posts).toHaveLength(1)
-  })
+      expect(error).toBeInstanceOf(TeamsActivityError)
+      expect(error).toMatchObject({ status, message, providerCode })
+      expect(posts).toHaveLength(1)
+    }
+  )
 
   it('a request without an answer rejects with no status and keeps the cause', async () => {
     const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')

@@ -85,15 +85,46 @@ type TeamsActivityResponse = {
  * answered, or null when no answer arrived (a timeout or a network error, kept
  * as `cause`): then Teams may have posted the activity. An error raised before
  * that request, such as a missing token or service URL, is never this class.
+ * `providerCode` is the code of Teams' error answer, or null; its message is
+ * never kept.
  */
 export class TeamsActivityError extends Error {
   readonly status: number | null
+  readonly providerCode: string | null
 
-  constructor(message: string, status: number | null, options?: ErrorOptions) {
+  constructor(
+    message: string,
+    status: number | null,
+    providerCode: string | null,
+    options?: ErrorOptions
+  ) {
     super(message, options)
     this.name = 'TeamsActivityError'
     this.status = status
+    this.providerCode = providerCode
   }
+}
+
+/** Log fields of a failed Teams post: its HTTP status and provider code. None for any other error. */
+export function teamsActivityErrorLogFields(
+  error: unknown
+): Record<string, string | number | null> {
+  return error instanceof TeamsActivityError
+    ? { httpStatus: error.status, providerCode: error.providerCode }
+    : {}
+}
+
+/** Bot Connector's error codes are short identifiers such as `BotNotInConversationRoster`. */
+const TEAMS_PROVIDER_ERROR_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/
+
+/**
+ * The `error.code` of Bot Connector's error answer, `{ error: { code, message } }`, or null
+ * when the answer has no code of that form. The answer's message is never read.
+ */
+function teamsProviderErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' && TEAMS_PROVIDER_ERROR_CODE_RE.test(code) ? code : null
 }
 
 export type TeamsFileConsentContext = {
@@ -445,15 +476,17 @@ export class TeamsAdapter implements ChannelAdapter {
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      throw new TeamsActivityError(message, null, { cause: error })
+      throw new TeamsActivityError(message, null, null, { cause: error })
     }
     const payload = (await response.json().catch(() => ({}))) as TeamsActivityResponse & {
-      error?: string
+      error?: unknown
     }
     if (!response.ok) {
+      const { error } = payload
       throw new TeamsActivityError(
-        payload.error || `teams_activity_failed_${response.status}`,
-        response.status
+        typeof error === 'string' && error ? error : `teams_activity_failed_${response.status}`,
+        response.status,
+        teamsProviderErrorCode(error)
       )
     }
     return payload.id
