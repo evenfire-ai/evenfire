@@ -123,11 +123,12 @@ export const slackChannelMediumAdapter: ExternalChannelMediumAdapter = {
         ref: ctx.communicationChannelRef,
       },
       ctx.providerUserId,
-      scopeId
+      scopeId,
+      null
     )
     switch (outcome.kind) {
       case 'failed':
-        return { kind: 'failed' }
+        return { kind: 'failed', retryAfterSeconds: outcome.retryAfterSeconds }
       case 'permission_missing':
         return { kind: 'permission_missing' }
       case 'workspace_mismatch':

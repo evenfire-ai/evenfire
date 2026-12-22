@@ -2,11 +2,13 @@ import { type DbClient, pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { hostOwnsCommunicationChannel } from './communicationChannelReader.js'
+import { enterLookupGate, settleLookup } from './externalChannelLookupPause.js'
 import type {
   ExternalChannelIdentityKey,
+  ExternalChannelLookupOutcome,
   ExternalChannelMediumAdapter,
 } from './externalChannelMediumAdapters.js'
-import { slackAuthTest, slackUsersInfoEmail } from './slackAuthTest.js'
+import { createSlackAuthTestCache, slackAuthTest, slackUsersInfoEmail } from './slackAuthTest.js'
 import type { ProviderTargetBindingInput } from './workflowApprovalMediumOperationalIdentityService.js'
 import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOperationalIdentityService.js'
 
@@ -26,6 +28,9 @@ const log = rootLogger.child({ module: 'external-channel-identity' })
 
 const SLACK_EMAIL_SCOPE = 'users:read.email'
 const REMEMBERED_LOOKUP_INTERVAL = "interval '1 day'"
+
+/** `auth.test` for the sender email lookup only; the admin permission read asks Slack each time. */
+const slackEmailLookupAuthTest = createSlackAuthTestCache()
 
 export type ExternalChannelDisableReason =
   | 'user_unlink'
@@ -98,18 +103,22 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * 1. An account row of the conversation whose key column holds the adapter's
  *    key value (Slack: sender id; Teams: lower-case directory object id).
  * 2. An active identity of the adapter's key whose user is active; then a key
- *    blocked by a user or admin unlink answers 404, and a receiving channel
- *    whose `spec.hostRef` is not `providerTarget.hostRef` answers 403.
+ *    whose identity ended with a reason that blocks an email link answers 404,
+ *    and a receiving channel whose `spec.hostRef` is not
+ *    `providerTarget.hostRef` answers 403.
  * 3. A sender remembered for the receiving channel and the adapter's medium.
  *    One that could not be matched answers 404 with no lookup. One whose
  *    matched user was denied gets that user's access checked again and, while
  *    it is denied, answers 403 with no lookup. A lookup is remembered for a
  *    day; one that compared emails is forgotten earlier when a user is added
  *    or given another email.
- * 4. The adapter's lookup and match. A refusal that cannot be remembered
- *    answers 404 with nothing stored; a refusal remembered as `provider_only`
- *    answers 404 and is stored. A message workspace other than the bot's,
- *    a missing scope or a failed lookup writes nothing.
+ * 4. The adapter's lookup and match, unless the channel's lookups are paused:
+ *    then the provider is not asked and the answer is the one of the failure
+ *    that paused them. A missing scope or a failed lookup pauses the channel's
+ *    lookups and stores nothing about the sender. A refusal that cannot be
+ *    remembered, such as a message workspace other than the bot's, answers 404
+ *    with nothing stored; a refusal remembered as `provider_only` answers 404
+ *    and is stored.
  * 5. For an email match, the matched user's access check for the receiving
  *    channel (denied: the sender is remembered and the answer is 403; thrown:
  *    nothing written), then one transaction that writes the identity and the
@@ -186,6 +195,10 @@ export async function resolveExternalChannelSender(
     }
   }
 
+  const gate = await enterLookupGate(channel.ref, adapter.medium)
+  if (gate.state === 'paused') {
+    return gate.cause === 'permission_missing' ? PERMISSION_MISSING : LOOKUP_FAILED
+  }
   const lookup = await adapter.lookupSenderEmail({
     gateway: deps.gateway,
     channelNamespace: channel.namespace,
@@ -197,6 +210,12 @@ export async function resolveExternalChannelSender(
     providerDirectoryUserId: input.providerDirectoryUserId,
     providerChannelId: input.providerChannelId,
     serviceUrl: input.serviceUrl,
+  })
+  await settleLookup({
+    ref: channel.ref,
+    medium: adapter.medium,
+    gate,
+    failure: lookupFailure(lookup),
   })
   switch (lookup.kind) {
     case 'failed':
@@ -489,6 +508,20 @@ export async function matchActiveUserByEmail(
   }
 }
 
+/** The part of a lookup outcome that pauses the channel's lookups; null when none does. */
+function lookupFailure(
+  lookup: ExternalChannelLookupOutcome
+): Parameters<typeof settleLookup>[0]['failure'] {
+  switch (lookup.kind) {
+    case 'failed':
+      return { cause: 'failed', retryAfterSeconds: lookup.retryAfterSeconds ?? null }
+    case 'permission_missing':
+      return { cause: 'permission_missing', retryAfterSeconds: null }
+    default:
+      return null
+  }
+}
+
 /** The cause the Slack sender lookup ends with; the caller decides the answer and the write. */
 type SlackLookupOutcome =
   | { kind: 'email'; email: string }
@@ -497,11 +530,12 @@ type SlackLookupOutcome =
   | { kind: 'not_email_linkable' }
   | { kind: 'workspace_mismatch' }
   | { kind: 'permission_missing' }
-  | { kind: 'failed' }
+  /** `retryAfterSeconds`: the wait Slack asked for, when it named one. */
+  | { kind: 'failed'; retryAfterSeconds: number | null }
 
 /**
- * Step 4: the bot token of the receiving channel, `auth.test` for its team and
- * scopes (the team must equal the message's workspace `providerScopeId` before
+ * Step 4: the bot token of the receiving channel, `auth.test` (through a short
+ * cache) for its team and scopes (the team must equal the message's workspace `providerScopeId` before
  * `users.info` is called), then `users.info` for the sender's email. Returns
  * one outcome per cause: `failed` (token unreadable or missing, or a Slack call
  * that failed), `workspace_mismatch` (the message's workspace is not the bot's
@@ -509,14 +543,20 @@ type SlackLookupOutcome =
  * (the sender's team is missing or is not the bot's team),
  * `not_email_linkable` (the sender is a guest, a bot or a deactivated account),
  * `no_email` or `email`. Each failure is logged with its provider error code only.
+ * `signal` ends the Slack calls early, as their own timeouts do.
  */
 export async function lookupSlackSenderEmail(
   gateway: K8sGateway,
   channel: ReceivingChannel,
   providerUserId: string,
-  providerScopeId: string
+  providerScopeId: string,
+  signal: AbortSignal | null
 ): Promise<SlackLookupOutcome> {
-  const failed = (reason: string, err?: unknown): SlackLookupOutcome => {
+  const failed = (
+    reason: string,
+    retryAfterSeconds: number | null,
+    err?: unknown
+  ): SlackLookupOutcome => {
     log.warn(
       {
         communicationChannelRef: channel.ref,
@@ -525,22 +565,22 @@ export async function lookupSlackSenderEmail(
       },
       'slack email lookup failed'
     )
-    return { kind: 'failed' }
+    return { kind: 'failed', retryAfterSeconds }
   }
   let botToken: string | null
   try {
     botToken = await readSlackChannelBotToken(gateway, channel.namespace, channel.name)
   } catch (err) {
-    return failed('bot_token_unreadable', err)
+    return failed('bot_token_unreadable', null, err)
   }
-  if (!botToken) return failed('bot_token_missing')
-  let auth: Awaited<ReturnType<typeof slackAuthTest>>
+  if (!botToken) return failed('bot_token_missing', null)
+  let auth: Awaited<ReturnType<typeof slackEmailLookupAuthTest>>
   try {
-    auth = await slackAuthTest(botToken)
+    auth = await slackEmailLookupAuthTest(botToken, { signal })
   } catch (err) {
-    return failed('auth_test_network_error', err)
+    return failed('auth_test_network_error', null, err)
   }
-  if (!auth.ok) return failed(auth.providerError)
+  if (!auth.ok) return failed(auth.providerError, auth.retryAfterSeconds)
   if (auth.teamId !== providerScopeId) {
     log.warn(
       { communicationChannelRef: channel.ref, workspaceMatch: false },
@@ -553,11 +593,11 @@ export async function lookupSlackSenderEmail(
   }
   let info: Awaited<ReturnType<typeof slackUsersInfoEmail>>
   try {
-    info = await slackUsersInfoEmail(botToken, providerUserId)
+    info = await slackUsersInfoEmail(botToken, providerUserId, { signal })
   } catch (err) {
-    return failed('users_info_network_error', err)
+    return failed('users_info_network_error', null, err)
   }
-  if (!info.ok) return failed(info.providerError)
+  if (!info.ok) return failed(info.providerError, info.retryAfterSeconds)
   if (!info.teamId || info.teamId !== auth.teamId) {
     log.warn(
       { communicationChannelRef: channel.ref, teamMatch: false },
