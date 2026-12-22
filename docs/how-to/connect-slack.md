@@ -816,6 +816,19 @@ model along with the message, as context only.
   is shown with the name Slack sent with the mention, else as `a group`. A
   channel is looked up only when a mention of it came without a name.
 
+  **What each mention is.** Beside the texts, `channel-reader` tells the agent
+  what each mention shown by name is: a person, a bot, the agent's own app, a
+  channel or a user group. It lists the first 50 of the message and the first 50
+  of a conversation read. Person or bot comes from the same `users.info` answers
+  (`is_bot`), and the agent's own app from the `auth.test` call made when the app
+  connects, so no extra call is made. An account whose kind Slack did not give
+  is marked unknown, never a person. The list does not say whether a bot is another
+  Evenfire app. `<!here>`, `<!channel>` and `<!everyone>` stay as Slack sent them
+  and are not listed. In a channel or a thread, a mention of the app at the start
+  of a message is removed from the text the agent gets. When a conversation read
+  goes with that message and any mention is listed, the model is told that the
+  message mentions it.
+
   The names come from `users.info` and `conversations.info`, with scopes the
   manifest already requests. One message asks for at most 50 people, counted
   together with the account checks above, and at most 10 channels, and waits at
@@ -829,7 +842,8 @@ model along with the message, as context only.
   told so on every Slack turn. Access and approvals use the Slack ID, never a
   name. Workflow checks read the original text, without the names
   `channel-reader` puts in. That text can still hold a name Slack sent in it,
-  such as the author of a forwarded message.
+  such as the author of a forwarded message. What a mention is serves the model
+  only: no check reads it.
 
 - **Threads are read only from inside.** A top-level mention does not read the
   replies inside the channel's threads. The model is told so, and to ask to be
@@ -1157,14 +1171,13 @@ The release that adds names (see **Names instead of Slack IDs** in the same
 section) deploys `mcp-host` before `channel-reader`. An older `mcp-host` ignores
 the names a new `channel-reader` sends for the sender and the authors. It does
 show the names already placed in the texts of the conversation read, beside
-author IDs, and does not tell the model that a name proves nothing. Updating
-`mcp-host` first avoids this. The release needs no reinstall of the Slack app
-either.
+author IDs, and does not tell the model that a name proves nothing. It also
+ignores the lists that say what each mention is. Updating `mcp-host` first
+avoids this. The release needs no reinstall of the Slack app either.
 
-Any later release that adds an author kind or a notice kind to
-`slack.context.v1` deploys `mcp-host` before `channel-reader`: an `mcp-host`
-that does not know the kind refuses the whole message with 400, and the turn
-does not run.
+Any later release that adds an author kind, a notice kind or a mention kind
+deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
+kind refuses the whole message with 400, and the turn does not run.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third
