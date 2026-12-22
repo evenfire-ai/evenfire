@@ -10,7 +10,6 @@ import {
   ensureOidcConnection,
   resolveOidcAccount,
 } from '../src/services/auth/oidcAccountResolution.js'
-import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import {
   OIDC_MEMBER_SIGN_IN_FAKE_PUBLIC_IP,
   type OidcMemberSignInFakeProvider,
@@ -100,7 +99,6 @@ describeRealPostgres('OIDC account resolution on real PostgreSQL', () => {
     return withTransaction(
       db =>
         resolveOidcAccount(db, {
-          gateway: fakeChannelGateway({ channels: [] }),
           proof,
           provider: fake.provider,
           policy: policyOf(fake),
@@ -997,7 +995,6 @@ describeRealPostgres('OIDC account resolution on real PostgreSQL', () => {
       withTransaction(
         db =>
           resolveOidcAccount(db, {
-            gateway: fakeChannelGateway({ channels: [] }),
             proof: foreignProof,
             provider: defaultFake.provider,
             policy: policyOf(defaultFake),
@@ -1036,7 +1033,6 @@ describeRealPostgres('OIDC account resolution on real PostgreSQL', () => {
       try {
         await first.query('BEGIN')
         const firstResult = await resolveOidcAccount(first as unknown as DbTransactionClient, {
-          gateway: fakeChannelGateway({ channels: [] }),
           proof: firstProof,
           provider: fake.provider,
           policy: policyOf(fake),

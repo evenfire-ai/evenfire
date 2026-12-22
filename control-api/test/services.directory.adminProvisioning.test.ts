@@ -292,25 +292,29 @@ describe('provisionMemberFromAdmin', () => {
   })
 
   it('creates a password-seeded member without creating a team when no teams are selected', async () => {
-    dbMocks.txQuery
-      .mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'admin-1',
-            username: 'ada',
-            email: 'ada@example.com',
-            password_hash: 'HASH',
-          },
-        ],
-        rowCount: 1,
-      }) // SELECT control admin
-      .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // SELECT member by email → none
-      .mockResolvedValueOnce({
-        rows: [{ id: 'user-1', email: 'ada@example.com', name: 'ada' }],
-        rowCount: 1,
-      }) // INSERT users
-      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // INSERT profiles
-      .mockResolvedValueOnce({ rows: [{ lifecycle_version: '1' }], rowCount: 1 }) // UPDATE users password
+    // The first transaction stops at the grant and rolls back; the second one runs after the
+    // open channels are read.
+    for (let run = 1; run <= 2; run += 1) {
+      dbMocks.txQuery
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              id: 'admin-1',
+              username: 'ada',
+              email: 'ada@example.com',
+              password_hash: 'HASH',
+            },
+          ],
+          rowCount: 1,
+        }) // SELECT control admin
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // SELECT member by email → none
+        .mockResolvedValueOnce({
+          rows: [{ id: 'user-1', email: 'ada@example.com', name: 'ada' }],
+          rowCount: 1,
+        }) // INSERT users
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // INSERT profiles
+    }
+    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ lifecycle_version: '1' }], rowCount: 1 }) // UPDATE users password
 
     const mod = await import('../src/services/directory/adminProvisioning.js')
     const result = await mod.provisionMemberFromAdmin({

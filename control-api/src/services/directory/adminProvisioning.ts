@@ -9,7 +9,8 @@ import {
 import type { InvitationTeamAssignment } from './membership.js'
 import {
   type NewUserChannelGrantsGateway,
-  grantWorkspaceChannelAgentsToNewUser,
+  grantOpenChannelAgentsToNewUser,
+  withOpenChannelAgents,
 } from './newUserChannelGrants.js'
 import { type TeamRole, normalizeTeamRoleInput } from './types.js'
 
@@ -227,148 +228,150 @@ export async function provisionMemberFromAdmin(input: {
     if (teamId) assignments.set(teamId, role)
   }
 
-  return withTransaction(async db => {
-    const adminResult = await db.query(
-      `SELECT id, username, email, password_hash
-         FROM control_admin_users
-        WHERE id = $1
-          AND status = 'active'
-        LIMIT 1`,
-      [input.adminId]
-    )
-    const admin = adminResult.rows[0] as
-      | { id: string; username: string; email: string | null; password_hash: string }
-      | undefined
-    if (!admin) return { error: 'admin_not_found' as const }
-    if (!admin.email) return { error: 'admin_email_required' as const }
-
-    const existing = await db.query(
-      `SELECT id, email, name
-         FROM users
-        WHERE lower(email) = lower($1)
-        LIMIT 1
-        FOR NO KEY UPDATE`,
-      [admin.email]
-    )
-    let created = false
-    let user = existing.rows[0] as { id: string; email: string; name: string | null } | undefined
-    if (!user) {
-      const inserted = await db.query(
-        `INSERT INTO users(email, name)
-         VALUES($1, $2)
-         RETURNING id, email, name`,
-        [admin.email.trim().toLowerCase(), admin.username]
+  return withOpenChannelAgents(input.gateway, openChannelAgents =>
+    withTransaction(async db => {
+      const adminResult = await db.query(
+        `SELECT id, username, email, password_hash
+           FROM control_admin_users
+          WHERE id = $1
+            AND status = 'active'
+          LIMIT 1`,
+        [input.adminId]
       )
-      user = inserted.rows[0] as { id: string; email: string; name: string | null }
-      created = true
-    }
+      const admin = adminResult.rows[0] as
+        | { id: string; username: string; email: string | null; password_hash: string }
+        | undefined
+      if (!admin) return { error: 'admin_not_found' as const }
+      if (!admin.email) return { error: 'admin_email_required' as const }
 
-    const changes: ControlApiPermissionChange[] = created
-      ? [
-          {
-            action: 'grant' as const,
-            resourceClass: 'platform_user_access',
-            resourceRef: `platform_user:${user.id}`,
-            subject: { kind: 'user' as const, id: user.id },
-            status: 'account_created',
-          },
-        ]
-      : []
-
-    await db.query(
-      `INSERT INTO profiles(user_id, display_name)
-       VALUES($1, $2)
-       ON CONFLICT (user_id) DO UPDATE
-          SET display_name = COALESCE(profiles.display_name, EXCLUDED.display_name),
-              updated_at = NOW()`,
-      [user.id, user.name || admin.username]
-    )
-    if (created) {
-      await grantWorkspaceChannelAgentsToNewUser({
-        db,
-        gateway: input.gateway,
-        userId: user.id,
-        operatorSub: input.operatorSub,
-      })
-    }
-
-    if (input.seedPassword) {
-      const lifecycleVersion = await setProvisionedUserPassword(
-        db,
-        user.id,
-        admin.password_hash,
-        !created
+      const existing = await db.query(
+        `SELECT id, email, name
+           FROM users
+          WHERE lower(email) = lower($1)
+          LIMIT 1
+          FOR NO KEY UPDATE`,
+        [admin.email]
       )
-      if (!created) {
-        await revokeAllUserSessions(user.id, 'password_changed', db, undefined, lifecycleVersion)
+      let created = false
+      let user = existing.rows[0] as { id: string; email: string; name: string | null } | undefined
+      if (!user) {
+        const inserted = await db.query(
+          `INSERT INTO users(email, name)
+           VALUES($1, $2)
+           RETURNING id, email, name`,
+          [admin.email.trim().toLowerCase(), admin.username]
+        )
+        user = inserted.rows[0] as { id: string; email: string; name: string | null }
+        created = true
       }
-    }
 
-    if (assignments.size > 0) {
-      const teamIds = Array.from(assignments.keys())
-      const previousMemberships = await db.query(
-        `SELECT team_id::text AS team_id, role, status
-           FROM team_members
-          WHERE user_id = $1
-            AND team_id = ANY($2::uuid[])
-          FOR UPDATE`,
-        [user.id, teamIds]
-      )
-      const previousByTeamId = new Map(
-        (
-          previousMemberships.rows as Array<{
-            team_id: string
-            role: TeamRole
-            status: string
-          }>
-        ).map(row => [row.team_id, row])
-      )
+      const changes: ControlApiPermissionChange[] = created
+        ? [
+            {
+              action: 'grant' as const,
+              resourceClass: 'platform_user_access',
+              resourceRef: `platform_user:${user.id}`,
+              subject: { kind: 'user' as const, id: user.id },
+              status: 'account_created',
+            },
+          ]
+        : []
 
       await db.query(
-        `INSERT INTO team_members(team_id, user_id, role, status)
-         SELECT item.team_id::uuid, $2::uuid, item.role, 'active'
-           FROM jsonb_to_recordset($1::jsonb) AS item(team_id text, role text)
-         ON CONFLICT (team_id, user_id)
-         DO UPDATE SET role = EXCLUDED.role, status = 'active', updated_at = NOW()`,
-        [
-          JSON.stringify(
-            Array.from(assignments.entries()).map(([team_id, role]) => ({ team_id, role }))
-          ),
-          user.id,
-        ]
+        `INSERT INTO profiles(user_id, display_name)
+         VALUES($1, $2)
+         ON CONFLICT (user_id) DO UPDATE
+            SET display_name = COALESCE(profiles.display_name, EXCLUDED.display_name),
+                updated_at = NOW()`,
+        [user.id, user.name || admin.username]
       )
+      if (created) {
+        await grantOpenChannelAgentsToNewUser({
+          db,
+          userId: user.id,
+          operatorSub: input.operatorSub,
+          openChannelAgents,
+        })
+      }
 
-      for (const [teamId, role] of assignments) {
-        const previous = previousByTeamId.get(teamId)
-        if (previous?.status === 'active' && previous.role !== role) {
-          changes.push({
-            action: 'revoke',
-            resourceClass: 'team_membership',
-            resourceRef: `team_membership:${teamId}:role:${previous.role}`,
-            subject: { kind: 'user', id: user.id },
-            teamId,
-            status: 'role_replaced',
-          })
-        }
-        if (!previous || previous.status !== 'active' || previous.role !== role) {
-          changes.push({
-            action: 'grant',
-            resourceClass: 'team_membership',
-            resourceRef: `team_membership:${teamId}:role:${role}`,
-            subject: { kind: 'user', id: user.id },
-            teamId,
-            status: previous?.status === 'active' ? 'role_assigned' : 'membership_activated',
-          })
+      if (input.seedPassword) {
+        const lifecycleVersion = await setProvisionedUserPassword(
+          db,
+          user.id,
+          admin.password_hash,
+          !created
+        )
+        if (!created) {
+          await revokeAllUserSessions(user.id, 'password_changed', db, undefined, lifecycleVersion)
         }
       }
-    }
 
-    await appendControlApiPermissionEventsInTransaction(db, {
-      operatorSub: input.operatorSub,
-      operatorKind: 'control_admin',
-      changes,
+      if (assignments.size > 0) {
+        const teamIds = Array.from(assignments.keys())
+        const previousMemberships = await db.query(
+          `SELECT team_id::text AS team_id, role, status
+             FROM team_members
+            WHERE user_id = $1
+              AND team_id = ANY($2::uuid[])
+            FOR UPDATE`,
+          [user.id, teamIds]
+        )
+        const previousByTeamId = new Map(
+          (
+            previousMemberships.rows as Array<{
+              team_id: string
+              role: TeamRole
+              status: string
+            }>
+          ).map(row => [row.team_id, row])
+        )
+
+        await db.query(
+          `INSERT INTO team_members(team_id, user_id, role, status)
+           SELECT item.team_id::uuid, $2::uuid, item.role, 'active'
+             FROM jsonb_to_recordset($1::jsonb) AS item(team_id text, role text)
+           ON CONFLICT (team_id, user_id)
+           DO UPDATE SET role = EXCLUDED.role, status = 'active', updated_at = NOW()`,
+          [
+            JSON.stringify(
+              Array.from(assignments.entries()).map(([team_id, role]) => ({ team_id, role }))
+            ),
+            user.id,
+          ]
+        )
+
+        for (const [teamId, role] of assignments) {
+          const previous = previousByTeamId.get(teamId)
+          if (previous?.status === 'active' && previous.role !== role) {
+            changes.push({
+              action: 'revoke',
+              resourceClass: 'team_membership',
+              resourceRef: `team_membership:${teamId}:role:${previous.role}`,
+              subject: { kind: 'user', id: user.id },
+              teamId,
+              status: 'role_replaced',
+            })
+          }
+          if (!previous || previous.status !== 'active' || previous.role !== role) {
+            changes.push({
+              action: 'grant',
+              resourceClass: 'team_membership',
+              resourceRef: `team_membership:${teamId}:role:${role}`,
+              subject: { kind: 'user', id: user.id },
+              teamId,
+              status: previous?.status === 'active' ? 'role_assigned' : 'membership_activated',
+            })
+          }
+        }
+      }
+
+      await appendControlApiPermissionEventsInTransaction(db, {
+        operatorSub: input.operatorSub,
+        operatorKind: 'control_admin',
+        changes,
+      })
+
+      return { created, user }
     })
-
-    return { created, user }
-  })
+  )
 }

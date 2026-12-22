@@ -8,10 +8,11 @@ import type { PinnedFetchOptions } from '../src/http/pinnedFetch.js'
 import { rootLogger } from '../src/observability/logger.js'
 import { createAdminAuthRouter } from '../src/routes/admin/auth.js'
 import { HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS } from '../src/routes/admin/hostSpecValidation.js'
+import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
+import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { createControlAdminInvitation } from '../src/services/adminAuthService.js'
-import { signInOidcMember } from '../src/services/auth/oidcMemberSignIn.js'
+import { type MemberTransaction, signInOidcMember } from '../src/services/auth/oidcMemberSignIn.js'
 import {
-  acceptInvitationForEmail,
   createAdminUser,
   createSilentInvitationForTeams,
   googleLoginData,
@@ -32,6 +33,7 @@ import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
 const network = vi.hoisted(() => ({ lookup: vi.fn(), transport: vi.fn() }))
 const registration = vi.hoisted(() => ({ validateControlAdminInvitationToken: vi.fn() }))
+const passwordWork = vi.hoisted(() => ({ held: 0, taken: 0 }))
 
 vi.mock('node:dns/promises', () => ({ lookup: () => network.lookup() }))
 
@@ -70,6 +72,53 @@ vi.mock('../src/services/controlAdminInvitationRegistrationService.js', async im
   validateControlAdminInvitationToken: registration.validateControlAdminInvitationToken,
 }))
 
+// The flow token is the stored invitation token here; the registration service that maps one to
+// the other is not part of these tests.
+vi.mock('../src/services/invitationFlowRegistrationService.js', async importOriginal => ({
+  ...(await importOriginal<
+    typeof import('../src/services/invitationFlowRegistrationService.js')
+  >()),
+  validateInvitationFlowToken: async (token: string, email: string) => ({
+    email,
+    invitationUuid: token,
+  }),
+}))
+
+vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/access/userAccessRuntimePolicy.js')>()),
+  resolveEffectiveUserAccessPolicy: async (): Promise<EffectiveUserAccessPolicy> => ({
+    policyVersion: '1',
+    policyRevision: 'new-user-channel-grants-test',
+    acceptV1: false,
+    issueV1: false,
+    acceptV2: true,
+    issueV2: true,
+    renewV2: true,
+    switchCompatibility: false,
+    minimumClientVersion: null,
+    enforceMinimumClient: false,
+  }),
+}))
+
+// Counts the password work slots, so a test can see whether one is held during the reads.
+vi.mock('../src/services/auth/passwordWorkOwnership.js', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('../src/services/auth/passwordWorkOwnership.js')>()
+  return {
+    ...actual,
+    withPasswordWorkLease: (work: Parameters<typeof actual.withPasswordWorkLease>[0]) =>
+      actual.withPasswordWorkLease(async lease => {
+        passwordWork.held += 1
+        passwordWork.taken += 1
+        try {
+          return await work(lease)
+        } finally {
+          passwordWork.held -= 1
+        }
+      }),
+  }
+})
+
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
@@ -85,18 +134,22 @@ async function signInWithOidc(
   gateway: Gateway,
   fake: OidcMemberSignInFakeProvider,
   email: string,
-  invitationId?: string
+  invitationId?: string,
+  deps: { transaction?: MemberTransaction } = {}
 ) {
   const proof = await fake.signIn({ sub: `subject-${email}`, email, email_verified: true })
-  return signInOidcMember({
-    gateway,
-    proof: invitationId
-      ? { ...proof, signInContext: { kind: 'invitation', invitationId, invitedEmail: email } }
-      : proof,
-    provider: fake.provider,
-    policy: fake.provider.memberSignIn!,
-    completion: { kind: 'desktop_code', codeChallenge: DESKTOP_CODE_CHALLENGE },
-  })
+  return signInOidcMember(
+    {
+      gateway,
+      proof: invitationId
+        ? { ...proof, signInContext: { kind: 'invitation', invitationId, invitedEmail: email } }
+        : proof,
+      provider: fake.provider,
+      policy: fake.provider.memberSignIn!,
+      completion: { kind: 'desktop_code', codeChallenge: DESKTOP_CODE_CHALLENGE },
+    },
+    deps
+  )
 }
 
 function invite(email: string) {
@@ -105,9 +158,77 @@ function invite(email: string) {
 
 async function acceptNewInvitation(gateway: Gateway, email: string): Promise<string> {
   const invitation = await invite(email)
-  const accepted = await acceptInvitationForEmail(gateway, email, String(invitation.token))
-  if ('error' in accepted) throw new Error(`acceptance refused: ${accepted.error}`)
-  return accepted.data.userId
+  const accepted = await acceptByLink(gateway, email, String(invitation.token))
+  if (accepted.status !== 200) throw new Error(accepted.body.message ?? accepted.body.error)
+  return accepted.body.userId
+}
+
+function appWith(router: express.Router): express.Express {
+  const app = express()
+  app.use(express.json())
+  app.use(router)
+  app.use(
+    (error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(500).json({ message: error.message })
+    }
+  )
+  return app
+}
+
+function acceptByLink(gateway: Gateway, email: string, token: string) {
+  return request(appWith(createExternalInvitationsRouter(gateway)))
+    .post('/external/invitations/accept')
+    .send({ email, token, sessionContract: 'v2' })
+}
+
+/** An administrator who hands over to `email`, and the pending Desktop invitation of that address. */
+async function handOverTo(email: string) {
+  const inviterEmail = `inviter-${email}`
+  const inviter = await holder.pool.query<{ id: string }>(
+    `INSERT INTO control_admin_users (username, email, password_hash, role, status, session_version)
+     VALUES ($1, $2, 'fake-password-hash', 'admin', 'active', 1) RETURNING id`,
+    [inviterEmail.split('@')[0], inviterEmail]
+  )
+  await holder.pool.query(`INSERT INTO users (email, name) VALUES ($1, 'Inviter')`, [inviterEmail])
+  const adminInvitation = await createControlAdminInvitation(email, inviter.rows[0]!.id, {
+    replaceInviter: true,
+  })
+  if (!('id' in adminInvitation)) throw new Error('the administrator invitation was not created')
+  const desktopInvitation = await createSilentInvitationForTeams({
+    inviteeName: 'Invited Member',
+    email,
+    purpose: 'admin_desktop_access',
+  })
+  registration.validateControlAdminInvitationToken.mockResolvedValue({
+    email,
+    invitationUuid: adminInvitation.id,
+  })
+  return {
+    desktopInvitationId: String(desktopInvitation.id),
+    /** What the completion writes, read back. */
+    state: async () => {
+      const result = await holder.pool.query(
+        `SELECT (SELECT status FROM control_admin_users WHERE id = $1) AS "inviterAdmin",
+                (SELECT lifecycle_state FROM users WHERE email = $2) AS "inviterUser",
+                (SELECT status FROM control_admin_invitations WHERE id = $3) AS "adminInvitation",
+                (SELECT status FROM invitations WHERE id = $4) AS "desktopInvitation"`,
+        [inviter.rows[0]!.id, inviterEmail, adminInvitation.id, desktopInvitation.id]
+      )
+      return result.rows[0]
+    },
+  }
+}
+
+function completeHandOver(gateway: Gateway, email: string) {
+  return request(appWith(createAdminAuthRouter(gateway)))
+    .post('/admin/auth/control-admin-invitations/complete')
+    .send({
+      token: 'fake-control-admin-flow-token',
+      email,
+      username: `new-${email.split('@')[0]}`,
+      password: 'fake-admin-password',
+      useSameMemberPassword: true,
+    })
 }
 
 type Site = {
@@ -189,6 +310,9 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     url.pathname = `/${database}`
     adminPool = new Pool({ connectionString: adminUrl })
     await adminPool.query(`CREATE DATABASE "${database}"`)
+    // A request that reads inside its transaction blocks the other requests of these tests. The
+    // limit turns that into an error instead of a wait that never ends.
+    await adminPool.query(`ALTER DATABASE "${database}" SET lock_timeout = '10s'`)
     holder.pool = new Pool({ connectionString: url.toString() })
     await initDb({ connect: () => holder.pool.connect() })
     creatingProvider = createOidcMemberSignInFakeProvider({
@@ -211,7 +335,10 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     }
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    // The hand-over route admits few requests a minute from one address.
+    await holder.pool.query(`DELETE FROM rate_limit_buckets`)
+    registration.validateControlAdminInvitationToken.mockReset()
     const suffix = randomBytes(4).toString('hex')
     email = `person-${suffix}@example.test`
     agent = `agent-${suffix}`
@@ -454,7 +581,6 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
       expect.objectContaining({
         event: 'new_user_channel_grant_skipped',
         agentName: missing,
-        userId,
       }),
     ])
   })
@@ -493,8 +619,8 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     const gateway = fakeChannelGateway({ channels: [{ hostRef: agent, mode: 'members' }] })
     const listStored = gateway.listResource.getMockImplementation()!
     gateway.listResource.mockImplementation(async (...args) => {
-      // The user's row is inserted and not committed. The opening of the
-      // channel grants every user it can see, and commits.
+      // No row of the new user exists yet. The opening of the channel grants
+      // every user it can see, and commits.
       await withTransaction(db =>
         grantAgentAdditively({
           db,
@@ -517,7 +643,7 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     expect(await agentsOf(userId)).toEqual([])
   })
 
-  it('rolls the grants back when OIDC sign-in finds its invitation withdrawn', async () => {
+  it('OIDC sign-in is refused, and creates nothing, when its invitation is withdrawn during the reads', async () => {
     const invitation = await invite(email)
     const gateway = oneOpenChannel()
     const readHost = gateway.getResource.getMockImplementation()!
@@ -553,56 +679,338 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     expect(await agentsOf((await userIdOf(email))!)).toEqual([agent])
   })
 
-  it('keeps the administrator and leaves the member invitation pending when the reads fail', async () => {
-    const inviter = await holder.pool.query<{ id: string }>(
-      `INSERT INTO control_admin_users (username, email, password_hash, role, status, session_version)
-       VALUES ($1, $1, 'fake-password-hash', 'admin', 'active', 1) RETURNING id`,
-      [`inviter-${email}`]
+  it('OIDC sign-in rolls the new user back when its invitation is withdrawn after the insert', async () => {
+    const invitation = await invite(email)
+    const gateway = oneOpenChannel()
+    const inserted: number[] = []
+    // The invitation is withdrawn between the insert of the user and the lock on the invitation.
+    const transaction: MemberTransaction = work =>
+      withTransaction(db =>
+        work({
+          ...db,
+          query: async (...args: Parameters<typeof db.query>) => {
+            const result = await db.query(...args)
+            if (/INSERT INTO users/.test(String(args[0]))) {
+              inserted.push(result.rowCount ?? 0)
+              await holder.pool.query(`UPDATE invitations SET status = 'revoked' WHERE id = $1`, [
+                invitation.id,
+              ])
+            }
+            return result
+          },
+        } as typeof db)
+      )
+
+    const result = await signInWithOidc(
+      gateway,
+      invitationOnlyProvider,
+      email,
+      String(invitation.id),
+      { transaction }
     )
-    const adminInvitation = await createControlAdminInvitation(email, inviter.rows[0]!.id)
-    if ('error' in adminInvitation) throw new Error(adminInvitation.error)
-    const memberInvitation = await createSilentInvitationForTeams({
-      inviteeName: 'Invited Member',
-      email,
-      purpose: 'admin_desktop_access',
+
+    expect(result).toEqual({ status: 'refused', reason: 'no_account' })
+    expect(inserted).toEqual([1])
+    expect(await userIdOf(email)).toBeUndefined()
+    expect(gateway.listResource).not.toHaveBeenCalled()
+  })
+
+  it('commits nothing of a hand-over when the channels cannot be listed, and the repeated request completes', async () => {
+    const handOver = await handOverTo(email)
+    const before = await handOver.state()
+    const failing = oneOpenChannel()
+    failing.listResource.mockRejectedValue(new Error('channel list unavailable'))
+
+    const refused = await completeHandOver(failing, email)
+
+    expect(refused.status).toBe(500)
+    expect(refused.body).toEqual({ message: 'channel list unavailable' })
+    expect(failing.listResource).toHaveBeenCalledTimes(1)
+    expect(before).toEqual({
+      inviterAdmin: 'active',
+      inviterUser: 'active',
+      adminInvitation: 'pending',
+      desktopInvitation: 'pending',
     })
-    registration.validateControlAdminInvitationToken.mockResolvedValue({
-      email,
-      invitationUuid: adminInvitation.id,
+    expect(await handOver.state()).toEqual(before)
+    expect(await userIdOf(email)).toBeUndefined()
+
+    const answering = oneOpenChannel()
+    const completed = await completeHandOver(answering, email)
+
+    expect(completed.status).toBe(200)
+    expect(completed.body).toMatchObject({ completed: true, desktopAccessCompleted: true })
+    expect(await handOver.state()).toEqual({
+      inviterAdmin: 'disabled',
+      inviterUser: 'retired',
+      adminInvitation: 'accepted',
+      desktopInvitation: 'accepted',
     })
+    expect(answering.listResource).toHaveBeenCalledTimes(1)
+    expect(await agentsOf((await userIdOf(email))!)).toEqual([agent])
+  })
+
+  it('reads no channel for a hand-over whose token is refused', async () => {
+    const handOver = await handOverTo(email)
+    registration.validateControlAdminInvitationToken.mockRejectedValue(new Error('token refused'))
+    const gateway = oneOpenChannel()
+
+    const response = await completeHandOver(gateway, email)
+
+    expect(response.status).toBe(500)
+    expect(response.body).toEqual({ message: 'token refused' })
+    expect(registration.validateControlAdminInvitationToken).toHaveBeenCalledTimes(1)
+    expect(await handOver.state()).toMatchObject({ desktopInvitation: 'pending' })
+    expect(gateway.listResource).not.toHaveBeenCalled()
+  })
+
+  it('completes a hand-over whose Desktop invitation another request accepts during the reads', async () => {
+    const handOver = await handOverTo(email)
+    const { token } = (
+      await holder.pool.query<{ token: string }>(`SELECT token FROM invitations WHERE id = $1`, [
+        handOver.desktopInvitationId,
+      ])
+    ).rows[0]!
+    const gateway = duringTheReads(oneOpenChannel(), async () => {
+      const accepted = await acceptByLink(fakeChannelGateway({ channels: [] }), email, token)
+      expect(accepted.status).toBe(200)
+    })
+
+    const response = await completeHandOver(gateway, email)
+
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({
+      completed: true,
+      desktopAccessCompleted: false,
+      desktopAccessReason: 'desktop_invitation_already_accepted',
+    })
+    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(await agentsOf((await userIdOf(email))!)).toEqual([])
+  })
+
+  const handOver: Site = {
+    name: 'administrator hand-over',
+    run: async (gateway, address) => {
+      await handOverTo(address)
+      const response = await completeHandOver(gateway, address)
+      if (response.status !== 200) throw new Error(response.body.message ?? response.body.error)
+      return (await userIdOf(address))!
+    },
+    operator: userId => userId,
+  }
+
+  it.each([...SITES, handOver])(
+    '$name holds no transaction and no password work slot during the reads',
+    async site => {
+      const gateway = oneOpenChannel()
+      const during: Array<{ read: string; transactions: unknown[]; passwordWork: number }> = []
+      const observe = async (read: string) => {
+        const open = await adminPool.query(
+          `SELECT state, query FROM pg_stat_activity
+            WHERE datname = $1 AND xact_start IS NOT NULL`,
+          [database]
+        )
+        during.push({ read, transactions: open.rows, passwordWork: passwordWork.held })
+      }
+      const listStored = gateway.listResource.getMockImplementation()!
+      const readHost = gateway.getResource.getMockImplementation()!
+      gateway.listResource.mockImplementation(async (...args) => {
+        await observe('channels')
+        return listStored(...args)
+      })
+      gateway.getResource.mockImplementation(async (...args) => {
+        await observe('host')
+        return readHost(...args)
+      })
+      const slotsBefore = passwordWork.taken
+
+      const userId = await site.run(gateway, email)
+
+      expect(during).toEqual([
+        { read: 'channels', transactions: [], passwordWork: 0 },
+        { read: 'host', transactions: [], passwordWork: 0 },
+      ])
+      expect(await agentsOf(userId)).toEqual([agent])
+      expect(passwordWork.taken - slotsBefore).toBe(site === handOver ? 1 : 0)
+    }
+  )
+
+  it('an accepted invitation gives the new user one session, after one read of the channels', async () => {
+    const gateway = oneOpenChannel()
+
+    const userId = await acceptNewInvitation(gateway, email)
+
+    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(await agentsOf(userId)).toEqual([agent])
+    const sessions = await holder.pool.query(
+      `SELECT 1 FROM external_user_sessions WHERE user_id = $1`,
+      [userId]
+    )
+    expect(sessions.rowCount).toBe(1)
+  })
+
+  it('refuses without a read what it refused before the user is inserted', async () => {
     const gateway = oneOpenChannel()
     gateway.listResource.mockRejectedValue(new Error('channel list unavailable'))
-    const app = express()
-    app.use(express.json())
-    app.use(createAdminAuthRouter(gateway))
-    app.use(
-      (error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-        res.status(500).json({ message: error.message })
+    const existing = await userIdOfNew(`existing-${email}`)
+    const withoutEmail = await holder.pool.query<{ id: string }>(
+      `INSERT INTO control_admin_users (username, password_hash, role, status, session_version)
+       VALUES ($1, 'fake-password-hash', 'admin', 'active', 1) RETURNING id`,
+      [`no-email-${agent}`]
+    )
+    const provision = (adminId: string) =>
+      provisionMemberFromAdmin({
+        gateway,
+        adminId,
+        operatorSub,
+        teamAssignments: [],
+        seedPassword: false,
+      })
+    const expired = await invite(email)
+    await holder.pool.query(
+      `UPDATE invitations SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`,
+      [expired.id]
+    )
+    const withdrawn = await invite(`withdrawn-${email}`)
+    await holder.pool.query(`UPDATE invitations SET status = 'revoked' WHERE id = $1`, [
+      withdrawn.id,
+    ])
+
+    await expect(adminCreation.run(gateway, `existing-${email}`)).rejects.toMatchObject({
+      code: '23505',
+    })
+    expect(await provision(randomUUID())).toEqual({ error: 'admin_not_found' })
+    expect(await provision(withoutEmail.rows[0]!.id)).toEqual({ error: 'admin_email_required' })
+    expect((await acceptByLink(gateway, email, String(expired.token))).status).toBe(410)
+    const refused = await acceptByLink(gateway, `withdrawn-${email}`, String(withdrawn.token))
+    expect(refused.status).toBe(400)
+    expect(refused.body).toEqual({ error: 'not_pending' })
+
+    expect(gateway.listResource).not.toHaveBeenCalled()
+    expect(await userIdOf(`existing-${email}`)).toBe(existing)
+    expect(await userIdOf(email)).toBeUndefined()
+    expect(await userIdOf(`withdrawn-${email}`)).toBeUndefined()
+
+    // The same gateway fails a request that does insert a user.
+    await expect(adminCreation.run(gateway, email)).rejects.toThrow('channel list unavailable')
+  })
+
+  /** Runs `event` once, while the channels are being listed: between the two runs of the request. */
+  function duringTheReads(gateway: Gateway, event: () => Promise<unknown>): Gateway {
+    const listStored = gateway.listResource.getMockImplementation()!
+    gateway.listResource.mockImplementationOnce(async (...args) => {
+      await event()
+      return listStored(...args)
+    })
+    return gateway
+  }
+
+  async function userIdOfNew(address: string): Promise<string> {
+    const inserted = await holder.pool.query<{ id: string }>(
+      `INSERT INTO users (email, name) VALUES ($1, 'Other Request') RETURNING id`,
+      [address]
+    )
+    return inserted.rows[0]!.id
+  }
+
+  describe('another request creates the user during the reads', () => {
+    it.each([...SITES.filter(site => site !== adminCreation), handOver])(
+      '$name finds that user and grants nothing',
+      async site => {
+        let other: string | undefined
+        const gateway = duringTheReads(oneOpenChannel(), async () => {
+          other = await userIdOfNew(email)
+        })
+
+        const userId = await site.run(gateway, email)
+
+        expect(userId).toBe(other)
+        expect(gateway.listResource).toHaveBeenCalledTimes(1)
+        expect(await agentsOf(userId)).toEqual([])
       }
     )
 
-    const response = await request(app)
-      .post('/admin/auth/control-admin-invitations/complete')
-      .send({
-        token: 'fake-control-admin-flow-token',
-        email,
-        username: `new-${agent}`,
-        password: 'fake-admin-password',
-        useSameMemberPassword: true,
+    it('admin user creation answers the duplicate address', async () => {
+      let other: string | undefined
+      const gateway = duringTheReads(oneOpenChannel(), async () => {
+        other = await userIdOfNew(email)
       })
 
-    expect(response.status).toBe(500)
-    expect(response.body).toEqual({ message: 'channel list unavailable' })
-    expect(gateway.listResource).toHaveBeenCalledTimes(1)
-    const admin = await holder.pool.query(
-      `SELECT status FROM control_admin_users WHERE lower(email) = lower($1)`,
-      [email]
+      await expect(adminCreation.run(gateway, email)).rejects.toMatchObject({ code: '23505' })
+
+      expect(gateway.listResource).toHaveBeenCalledTimes(1)
+      expect(await userIdOf(email)).toBe(other)
+      expect(await agentsOf(other!)).toEqual([])
+    })
+  })
+
+  it('refuses an acceptance whose invitation is withdrawn during the reads', async () => {
+    const invitation = await invite(email)
+    const gateway = duringTheReads(oneOpenChannel(), () =>
+      holder.pool.query(`UPDATE invitations SET status = 'revoked' WHERE id = $1`, [invitation.id])
     )
-    expect(admin.rows).toEqual([{ status: 'active' }])
-    const pending = await holder.pool.query(`SELECT status FROM invitations WHERE id = $1`, [
-      memberInvitation.id,
-    ])
-    expect(pending.rows).toEqual([{ status: 'pending' }])
+
+    const response = await acceptByLink(gateway, email, String(invitation.token))
+
+    expect(response.status).toBe(400)
+    expect(response.body).toEqual({ error: 'not_pending' })
+    expect(gateway.listResource).toHaveBeenCalledTimes(1)
     expect(await userIdOf(email)).toBeUndefined()
+  })
+
+  it('answers a replay, with no session, when another request accepts the invitation during the reads', async () => {
+    const invitation = await invite(email)
+    const token = String(invitation.token)
+    const gateway = duringTheReads(oneOpenChannel(), async () => {
+      const first = await acceptByLink(fakeChannelGateway({ channels: [] }), email, token)
+      expect(first.body.token).toEqual(expect.any(String))
+    })
+
+    const response = await acceptByLink(gateway, email, token)
+
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({ accepted: true, replay: true })
+    expect(response.body).not.toHaveProperty('token')
+    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(await agentsOf((await userIdOf(email))!)).toEqual([])
+  })
+
+  it('an accepted invitation whose user was deleted creates the user again, with the agents', async () => {
+    const invitation = await invite(email)
+    const token = String(invitation.token)
+    const first = await acceptByLink(oneOpenChannel(), email, token)
+    expect(first.status).toBe(200)
+    await holder.pool.query(`DELETE FROM users WHERE id = $1`, [first.body.userId])
+    const gateway = oneOpenChannel()
+
+    const response = await acceptByLink(gateway, email, token)
+
+    expect(response.body).toMatchObject({ accepted: true, replay: true })
+    const userId = (await userIdOf(email))!
+    expect(userId).not.toBe(first.body.userId)
+    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(await agentsOf(userId)).toEqual([agent])
+  })
+
+  it('OIDC sign-in runs again after a unique-key conflict, with the agents it already read', async () => {
+    const gateway = oneOpenChannel()
+    let runs = 0
+    // The first run of each pair, without and with the agents, loses to a parallel sign-in.
+    const transaction: MemberTransaction = work => {
+      runs += 1
+      if (runs === 1 || runs === 3) {
+        return Promise.reject(Object.assign(new Error('duplicate key'), { code: '23505' }))
+      }
+      return withTransaction(work)
+    }
+
+    const result = await signInWithOidc(gateway, creatingProvider, email, undefined, {
+      transaction,
+    })
+
+    expect(result).toMatchObject({ status: 'desktop_code_issued', created: { account: true } })
+    expect(runs).toBe(4)
+    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(await agentsOf((await userIdOf(email))!)).toEqual([agent])
   })
 })

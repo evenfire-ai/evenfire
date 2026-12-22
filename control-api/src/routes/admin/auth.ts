@@ -44,6 +44,7 @@ import {
   type MemberPasswordWorkLease,
   withMemberPasswordWorkLease,
 } from '../../services/directory/membership.js'
+import { readOpenChannelAgents } from '../../services/directory/newUserChannelGrants.js'
 import { setupInitialAdminWithDesktopWorkspace } from '../../services/initialAdminSetupService.js'
 import { memberRegistrationErrorResponse } from '../../services/memberRegistrationErrors.js'
 import { signAdminToken } from '../../utils/auth/adminAuthToken.js'
@@ -493,6 +494,10 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
 
         const validation = await validateControlAdminInvitationToken(token, email)
         const passwordHash = await bcrypt.hash(password, 12)
+        // Read before the first commit below, so a failed read leaves nothing
+        // half done, and before a password work slot is taken. It follows the
+        // token validation: a refused token reads nothing.
+        const openChannelAgents = desktopAccess ? await readOpenChannelAgents(gateway) : []
         const completeInvitation = async (passwordWorkLease?: MemberPasswordWorkLease) => {
           const result = await completeControlAdminInvitation({
             email: validation.email,
@@ -508,7 +513,7 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           }
 
           const acceptedDesktopAccess = desktopAccess
-            ? await acceptInvitationById(gateway, validation.email, desktopAccess.id)
+            ? await acceptInvitationById(openChannelAgents, validation.email, desktopAccess.id)
             : null
           if (acceptedDesktopAccess && 'error' in acceptedDesktopAccess) {
             // The control-admin invitation is already committed. A failed desktop
@@ -531,7 +536,6 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           const desktopAccessReplayed = acceptedDesktopAccess?.data?.replay === true
           if (acceptedDesktopAccess?.data?.userId && desktopAccess && !desktopAccessReplayed) {
             const passwordResult = await setInvitationPasswordForUser(
-              gateway,
               acceptedDesktopAccess.data.userId,
               validation.email,
               desktopAccess.id,

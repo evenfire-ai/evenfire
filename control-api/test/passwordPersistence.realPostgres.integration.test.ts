@@ -877,7 +877,6 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
     holder.pool = singleConnectionPool
     try {
       const result = await setInvitationPasswordForUser(
-        fakeChannelGateway({ channels: [] }),
         userId,
         email,
         invitation.id,
@@ -993,12 +992,7 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
       teamAssignments: [],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationForEmail(
-      fakeChannelGateway({ channels: [] }),
-      email,
-      invitation.token,
-      invitation.id
-    )
+    const accepted = await acceptInvitationForEmail([], email, invitation.token, invitation.id)
     expect(accepted).toMatchObject({ data: { accepted: true, userId } })
 
     const lease = await acquirePasswordWork()
@@ -1007,7 +1001,6 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
     try {
       await expect(
         setInvitationPasswordForUser(
-          fakeChannelGateway({ channels: [] }),
           userId,
           email,
           invitation.id,
@@ -1032,12 +1025,7 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
       teamAssignments: [],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationForEmail(
-      fakeChannelGateway({ channels: [] }),
-      email,
-      invitation.token,
-      invitation.id
-    )
+    const accepted = await acceptInvitationForEmail([], email, invitation.token, invitation.id)
     expect(accepted).toMatchObject({ data: { accepted: true, userId } })
     const before = (
       await holder.pool.query('SELECT password_auth_generation FROM users WHERE id = $1', [userId])
@@ -1045,7 +1033,6 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
 
     const result = await withMemberPasswordWorkLease(lease =>
       setInvitationPasswordForUser(
-        fakeChannelGateway({ channels: [] }),
         userId,
         email,
         invitation.id,
@@ -1074,9 +1061,7 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
       email,
     })
 
-    await expect(
-      acceptInvitationForEmail(fakeChannelGateway({ channels: [] }), email, '', invitation.id)
-    ).resolves.toEqual({
+    await expect(acceptInvitationForEmail([], email, '', invitation.id)).resolves.toEqual({
       error: 'not_pending',
     })
     expect(

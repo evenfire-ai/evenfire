@@ -752,7 +752,6 @@ describe('invitation/password producer response mappings', () => {
       /r6-|example\.invalid|producer|sql|stack|password_hash|token/i
     )
     expect(directory.setInvitationPasswordForUser).toHaveBeenCalledWith(
-      gateway,
       'r6-user',
       'r6-member@example.invalid',
       scenario.invitationId,

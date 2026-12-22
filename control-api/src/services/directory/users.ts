@@ -15,7 +15,8 @@ import {
 } from '../gfsDesktopOperatorLinkService.js'
 import {
   type NewUserChannelGrantsGateway,
-  grantWorkspaceChannelAgentsToNewUser,
+  grantOpenChannelAgentsToNewUser,
+  withOpenChannelAgents,
 } from './newUserChannelGrants.js'
 import { normalizeChannels } from './types.js'
 
@@ -246,31 +247,38 @@ export async function createAdminUser(input: {
   const normalizedEmail = email.trim().toLowerCase()
   if (!normalizedEmail) throw new Error('email is required')
 
-  return withTransaction(async db => {
-    const userResult = await db.query(
-      `INSERT INTO users(email, name)
-       VALUES ($1, $2)
-       RETURNING id, email, name, picture`,
-      [normalizedEmail, name.trim() || null]
-    )
-    const user = userResult.rows[0] as {
-      id: string
-      email: string
-      name: string | null
-      picture: string | null
-    }
+  return withOpenChannelAgents(gateway, openChannelAgents =>
+    withTransaction(async db => {
+      const userResult = await db.query(
+        `INSERT INTO users(email, name)
+         VALUES ($1, $2)
+         RETURNING id, email, name, picture`,
+        [normalizedEmail, name.trim() || null]
+      )
+      const user = userResult.rows[0] as {
+        id: string
+        email: string
+        name: string | null
+        picture: string | null
+      }
 
-    await db.query(
-      `INSERT INTO profiles(user_id, display_name)
-       VALUES($1, $2)
-       ON CONFLICT (user_id) DO NOTHING`,
-      [user.id, name.trim() || null]
-    )
+      await db.query(
+        `INSERT INTO profiles(user_id, display_name)
+         VALUES($1, $2)
+         ON CONFLICT (user_id) DO NOTHING`,
+        [user.id, name.trim() || null]
+      )
 
-    await grantWorkspaceChannelAgentsToNewUser({ db, gateway, userId: user.id, operatorSub })
+      await grantOpenChannelAgentsToNewUser({
+        db,
+        userId: user.id,
+        operatorSub,
+        openChannelAgents,
+      })
 
-    return user
-  })
+      return user
+    })
+  )
 }
 
 /**

@@ -23,7 +23,7 @@ import {
   normalizeInvitationTeamAssignments,
 } from './invitationStore.js'
 import { hasOidcLink } from './login.js'
-import type { NewUserChannelGrantsGateway } from './newUserChannelGrants.js'
+import type { OpenChannelAgents, OpenChannelAgentsInput } from './newUserChannelGrants.js'
 import type { InviteRole, TeamRole } from './types.js'
 import {
   normalizeChannels,
@@ -912,7 +912,7 @@ const ACCEPTANCE_USER_SAVEPOINT = 'invitation_acceptance_user'
  */
 async function acceptInvitationInTransaction(
   db: Pick<DbClient, 'query'>,
-  gateway: NewUserChannelGrantsGateway,
+  openChannelAgents: OpenChannelAgentsInput,
   email: string,
   lookup: InvitationAcceptanceLookup
 ) {
@@ -931,7 +931,12 @@ async function acceptInvitationInTransaction(
   // ensureInvitationUser locks the user before the profile insert (users ->
   // profiles, the order Google login uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
-  const ensured = await ensureInvitationUser(db, gateway, candidate.email, candidate.invitee_name)
+  const ensured = await ensureInvitationUser(
+    db,
+    openChannelAgents,
+    candidate.email,
+    candidate.invitee_name
+  )
   const locked = await db.query(
     `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [ensured.id]
@@ -974,12 +979,12 @@ async function acceptInvitationInTransaction(
 
 export async function acceptInvitationForEmailInTransaction(
   db: Pick<DbClient, 'query'>,
-  gateway: NewUserChannelGrantsGateway,
+  openChannelAgents: OpenChannelAgentsInput,
   email: string,
   token: string,
   invitationId = ''
 ) {
-  return acceptInvitationInTransaction(db, gateway, email, {
+  return acceptInvitationInTransaction(db, openChannelAgents, email, {
     by: 'token_or_id',
     token,
     invitationId,
@@ -987,23 +992,23 @@ export async function acceptInvitationForEmailInTransaction(
 }
 
 export async function acceptInvitationForEmail(
-  gateway: NewUserChannelGrantsGateway,
+  openChannelAgents: OpenChannelAgentsInput,
   email: string,
   token: string,
   invitationId = ''
 ) {
   return withTransaction(db =>
-    acceptInvitationForEmailInTransaction(db, gateway, email, token, invitationId)
+    acceptInvitationForEmailInTransaction(db, openChannelAgents, email, token, invitationId)
   )
 }
 
 export async function acceptInvitationById(
-  gateway: NewUserChannelGrantsGateway,
+  openChannelAgents: OpenChannelAgents,
   email: string,
   invitationId: string
 ) {
   return withTransaction(db =>
-    acceptInvitationInTransaction(db, gateway, email, { by: 'id', invitationId })
+    acceptInvitationInTransaction(db, openChannelAgents, email, { by: 'id', invitationId })
   )
 }
 

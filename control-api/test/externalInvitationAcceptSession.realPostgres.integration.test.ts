@@ -218,13 +218,7 @@ describeRealPostgres('external invitation acceptance session issuance on real Po
     expect(await activeSessionCount(userId)).toBe(1)
 
     await expect(
-      setInvitationPasswordForUser(
-        fakeChannelGateway({ channels: [] }),
-        userId,
-        invitation.email,
-        invitation.id,
-        password
-      )
+      setInvitationPasswordForUser(userId, invitation.email, invitation.id, password)
     ).resolves.toMatchObject({ data: { passwordUpdated: true } })
     const stored = await holder.pool.query<{ password_hash: string | null }>(
       `SELECT password_hash FROM users WHERE id = $1`,

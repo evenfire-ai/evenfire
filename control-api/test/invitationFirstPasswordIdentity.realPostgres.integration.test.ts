@@ -111,11 +111,7 @@ describeRealPostgres('invitation first-password identity on real PostgreSQL', ()
       teamAssignments: [{ teamId, role: 'member' }],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationById(
-      fakeChannelGateway({ channels: [] }),
-      email,
-      invitation.id
-    )
+    const accepted = await acceptInvitationById([], email, invitation.id)
     if ('error' in accepted) throw new Error(accepted.error)
     return { invitationId: invitation.id, userId: accepted.data.userId }
   }

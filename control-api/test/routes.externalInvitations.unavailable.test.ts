@@ -213,7 +213,7 @@ describe('external invitation routes when the hub is unavailable', () => {
       expect(database.query).not.toHaveBeenCalled()
       expect(directory.acceptInvitationForEmailInTransaction).toHaveBeenCalledWith(
         expect.anything(),
-        gateway,
+        'not_read',
         'a@b.c',
         'database-capability'
       )

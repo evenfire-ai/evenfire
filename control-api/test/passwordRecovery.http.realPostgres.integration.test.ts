@@ -135,12 +135,7 @@ realPg('R2-M1/R2-M2 public password authority contract on PostgreSQL 16', () => 
       teamAssignments: [],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationForEmail(
-      fakeChannelGateway({ channels: [] }),
-      email,
-      invitation.token,
-      invitation.id
-    )
+    const accepted = await acceptInvitationForEmail([], email, invitation.token, invitation.id)
     expect(accepted).not.toHaveProperty('error')
     if (!('data' in accepted) || !accepted.data) throw new Error('invitation acceptance failed')
     const user = await db.pool.query('SELECT lifecycle_version FROM users WHERE id = $1', [

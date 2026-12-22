@@ -24,7 +24,6 @@ import {
   verifyExternalSessionToken,
 } from '../src/utils/auth/externalSessionAuthToken.js'
 import { verifyUserSessionV2Token } from '../src/utils/auth/userSessionV2Token.js'
-import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -187,7 +186,6 @@ describeRealPostgres('legacy replacement exchange serialization on real PostgreS
       newPassword,
       run: () =>
         setInvitationPasswordForUser(
-          fakeChannelGateway({ channels: [] }),
           source.userId,
           source.email,
           invitation.rows[0]!.id,
