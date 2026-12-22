@@ -232,7 +232,7 @@ describe('D34 migration execution policy', () => {
       '0155_workflow_run_failure_reason',
       '0156_workflow_authorization_pause',
     ])
-    expect(RUNNER_MIGRATION_VERSIONS.slice(-14)).toEqual([
+    expect(RUNNER_MIGRATION_VERSIONS.slice(-15)).toEqual([
       '0157_governed_trace_retention_indexed',
       '0158_governed_trace_retention_hardening',
       '0159_oidc_member_links',
@@ -247,6 +247,7 @@ describe('D34 migration execution policy', () => {
       '0168_session_catalog',
       '0169_workflow_approval_link_code_limits',
       '0170_workflow_approval_medium_directory_user_id',
+      '0171_external_channel_link_revalidation',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -592,10 +593,10 @@ describe('D34 PR1 migration runner', () => {
 
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
-    // 0153-0154, 0157 to 0170_workflow_approval_medium_directory_user_id); a
+    // 0153-0154, 0157 to 0171_external_channel_link_revalidation); a
     // version with it commits its schema, each validation and its receipt
     // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
-    const transactions = 30 + 6 + 3 + 3 + 4
+    const transactions = 31 + 6 + 3 + 3 + 4
     expect(queries.filter(({ sql }) => sql === 'BEGIN')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'COMMIT')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'ROLLBACK')).toHaveLength(0)
@@ -878,7 +879,7 @@ describe('D34 PR1 migration runner', () => {
     }
   })
 
-  it('registers lock retries only on the migrations that take a lock on users, team_members, user_notification_preferences or notification_deliveries', async () => {
+  it('registers lock retries only on the migrations that take a lock on a table that requests or polls use', async () => {
     const { CONTROL_API_MIGRATIONS } = await import('../src/db.js')
     const withRetries = CONTROL_API_MIGRATIONS.filter(
       migration => (migration as { lockRetries?: number }).lockRetries !== undefined
@@ -909,6 +910,9 @@ describe('D34 PR1 migration runner', () => {
       // workflow_approval_medium_accounts and user_notification_preferences,
       // which the channel claim poll reads.
       ['0170_workflow_approval_medium_directory_user_id', 2],
+      // 0171's CHECK constraints need exclusive locks on external_channel_identities,
+      // which every External channel message reads, and on administrative_events.
+      ['0171_external_channel_link_revalidation', 2],
     ])
   })
 
@@ -1215,6 +1219,7 @@ describe('PR1 earlier-head guard', () => {
       '0168_session_catalog',
       '0169_workflow_approval_link_code_limits',
       '0170_workflow_approval_medium_directory_user_id',
+      '0171_external_channel_link_revalidation',
     ])
   })
 })

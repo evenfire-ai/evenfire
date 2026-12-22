@@ -78,12 +78,13 @@ describe('db.initDb', () => {
     // 0165_external_channel_remembered_senders,
     // 0166_workflow_approval_link_code_unique,
     // 0167_communication_channel_thread_participation, 0168_session_catalog,
-    // 0169_workflow_approval_link_code_limits and
-    // 0170_workflow_approval_medium_directory_user_id use one each.
+    // 0169_workflow_approval_link_code_limits,
+    // 0170_workflow_approval_medium_directory_user_id and
+    // 0171_external_channel_link_revalidation use one each.
     const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
-    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 32)
+    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 33)
     expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(
-      2 + PR1_MIGRATION_VERSIONS.length + 32
+      2 + PR1_MIGRATION_VERSIONS.length + 33
     )
     expect(sqls.filter(sql => /^ALTER TABLE \w+ VALIDATE CONSTRAINT \w+$/.test(sql))).toHaveLength(
       8
