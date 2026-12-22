@@ -11474,9 +11474,7 @@ td.cu-registry-description {
   content: '';
   position: absolute;
   inset-inline: 0;
-  top: calc(-1 * var(--cu-space-0));
-  grid-column: 1 / -1;
-  grid-row: 1 / -1;
+  top: calc(-1 * var(--cu-space-05));
   border-top: 1px solid var(--cu-border-subtle);
   pointer-events: none;
 }
@@ -15588,7 +15586,7 @@ button.cu-gfs-tree__button:focus-visible,
 
 .cu-settings-menu__popover .cu-sidebar__item {
   width: 100%;
-  font-size: var(--cu-font-size-md);
+  font-size: var(--cu-font-size-sm);
 }
 
 .cu-settings-menu__logout,
