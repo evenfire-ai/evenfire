@@ -253,10 +253,10 @@ account, so check who can create one:
   that the Google OAuth client of `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a
   client whose audience is "Internal", so that only people of your organization
   can sign in with it.
-- Your OIDC provider, on a first sign-in. Entra ID always creates accounts for
-  people of your tenant. Another provider does so when
-  `CONTROL_API_OIDC_ACCOUNT_CREATION` is `enabled`, for people who have the
-  required claim, or `any_issuer_account`, for everyone it signs in.
+- Your OIDC provider, on a first sign-in, when its settings let it create
+  accounts. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
+  [control-api README](../../control-api/README.md). Entra ID creates them
+  without that setting.
 
 The new account gets the agents of all the channels that are open at that moment,
 and later the agent of every channel that you open. This also applies to a person
@@ -264,8 +264,9 @@ whose agent you revoked and who joins again with another address.
 
 If you do not want this for an agent, set all its channels to "Only selected
 members and teams". New accounts then get neither the agent nor a place in the
-list from those channels. People who already have the agent keep it until you
-revoke it on the agent's **Access** tab. Giving fewer people the Leader or
+list from those channels. A person who is invited to a team that has the agent
+still gets it through the team. People who already have the agent keep it until
+you revoke it on the agent's **Access** tab. Giving fewer people the Leader or
 Inviter role does not prevent it, because a member can create a team. You can
 cancel a pending invitation on the Members tab.
 
@@ -286,7 +287,7 @@ cancel a pending invitation on the Members tab.
 many there are. When a team has the agent, the number includes people who have it
 only through the team. To give the agent to all of them, restrict the channel and
 save, then change it back to "Everyone in Evenfire" and save. This also gives it
-back to people you removed. Four cases need it:
+back to people you removed. Do it when:
 
 - You deleted the agent, left its channel open, and created the agent again.
   Members who joined in between do not have it. If you select people while you
@@ -297,7 +298,8 @@ back to people you removed. Four cases need it:
 - The save that opened the channel ended in an error or its answer was lost. The
   channel can then be open although nobody received the agent. Saving it again
   does not give the agent, because the channel is already open.
-- The member's account was created while the channel was being opened.
+- The member's account was created while the channel was being opened, or while an
+  earlier control-api was running after a rollback.
 
 Keep channels in the `channels` namespace, where the Control UI creates them. An
 open channel that you create with `kubectl` in another namespace admits the

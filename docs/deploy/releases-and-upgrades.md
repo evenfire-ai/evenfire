@@ -1682,13 +1682,14 @@ and Telegram channels changes who gets an agent:
     `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a Google OAuth client whose
     audience is "Internal", so that only people of your organization can sign in
     with it.
-  - Your OIDC provider creates an account on a first sign-in: Entra ID always,
-    for people of your tenant; another provider when
-    `CONTROL_API_OIDC_ACCOUNT_CREATION` is `enabled`, for people who have the
-    required claim, or `any_issuer_account`, for everyone it signs in.
+  - Your OIDC provider creates accounts on a first sign-in when its settings let
+    it. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
+    [control-api README](../../control-api/README.md). Entra ID creates them
+    without that setting.
 
   If you do not want this for an agent, set all its channels to "Only selected
-  members and teams".
+  members and teams". A person who is invited to a team that has the agent still
+  gets it through the team.
 
 [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)
 describes the setting. People link their Slack, Teams or Telegram account as
