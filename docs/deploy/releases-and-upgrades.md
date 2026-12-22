@@ -456,6 +456,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                                                                                                                                                                    |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.                                                                                                                     |
 | [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then mcp-host and channel-reader close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled. |
+| [Email link recheck](#email-link-recheck)                                                | You upgrade to the release that checks email links of Slack and Teams accounts again (migration `0171_external_channel_link_revalidation`). Roll control-api before control-ui, and roll both back together. A person whose email in Slack or Teams no longer matches their Evenfire email loses the link at their next message or approval decision.                                                                                                                       |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                       |
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                  |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply.                                                                                      |
@@ -1238,7 +1239,7 @@ After the deploy:
 ### Teams directory ids
 
 This section covers the upgrade from v0.14.0 to the release that links Teams
-senders by their Microsoft Entra object id. Against v0.14.0 it adds two
+senders by their Microsoft Entra object id. Against v0.14.0 that change adds two
 migrations, `0169_workflow_approval_link_code_limits` and
 `0170_workflow_approval_medium_directory_user_id`; the migrations from
 `0163_external_channel_identities` to `0168_session_catalog` shipped in
@@ -1442,6 +1443,69 @@ activity has no `serviceUrl`, or whose body does not parse, now gets HTTP 401
 including the service hosts of other Microsoft clouds, or with `http`,
 credentials or a port, gets HTTP 401 `teams_service_url_not_allowed`. The
 reader logs neither refusal. This applies from step 1 of the order above.
+
+### Email link recheck
+
+This section covers the upgrade to the release that checks an email link again
+after it was made. An email link is a Slack or Teams account that control-api
+linked to an Evenfire user because both have the same email. Until this release
+such a link stayed when the email changed later.
+
+Roll the images in this order:
+
+1. control-api. A migration Job applies
+   `0171_external_channel_link_revalidation` before the new image rolls out.
+
+   The migration adds the nullable column `email_checked_at` and the end reason
+   `email_revalidation` to `external_channel_identities`, one action and one
+   target type to `administrative_events`, the table
+   `external_channel_lookup_pauses`, and a default of 1 to `attempt_count` in
+   `external_channel_unmatched_senders`. It then marks an active email link as
+   a code link when the person also confirmed that account with a code, and
+   logs how many links it marked (`codeLinks`). A second run changes nothing.
+
+   It replaces CHECK constraints, so reads and writes of
+   `external_channel_identities` and `administrative_events` wait while it
+   checks the rows of each table and until it commits. Each lock wait is limited
+   to 10 seconds and each statement to 15 seconds. The migration runs again after
+   a lock wait that runs out, with the same limits as migration 0170 in
+   [Teams directory ids](#teams-directory-ids). A rollback does not reverse it:
+   there is no down migration.
+
+2. control-ui. The user page tab **Approval DMs** needs a list that only the new
+   control-api returns, and shows an error instead of the approval list with an
+   older one. Roll control-ui after control-api, and roll both back together.
+
+workflow-approval-request-reader can roll before or after them. Until it runs
+this release, an approval button in Teams does not check the link, because the
+decision carries no service URL. The link is kept, and the person's next Teams
+message checks it.
+
+From the control-api rollout:
+
+- control-api checks an email link at the person's next message or approval
+  decision, and again at most once a day while they use it. No link has a check
+  time after the migration, so the first use of each one is checked.
+- The link ends when Slack or Teams reports an email that is not the person's
+  Evenfire email, or reports the account as a guest. For Slack it also ends for
+  a bot or a deactivated account. That message or decision is refused as one
+  from an unlinked account. The account is not linked by email again; the
+  person links it with a code from Profile.
+- The link is kept when the provider cannot be asked or does not answer with
+  an email, for example without the `users:read.email` scope. After a failed
+  lookup, control-api sends no email lookup through that communication channel
+  for 60 seconds, or for the time the provider asks for, up to 10 minutes.
+- A code link is never checked.
+- An account whose link ended because its user was retired is no longer linked
+  by email to another user. It can be linked with a code.
+
+While the previous control-api image serves the migrated schema, from the end of
+the migration Job until the rollout replaces its pod and after a rollback, it
+checks no link, and it can link by email an account whose link ended through a
+check or a retirement. Links that ended stay ended. A link it creates has no
+check time, and an email link that the person confirms with a code through it
+stays an email link, so this release checks both at their next use. The tests
+run that image's statements on the migrated schema; none starts the image.
 
 ### Approval mode in Telegram, Slack and Teams
 
