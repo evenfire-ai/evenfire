@@ -327,8 +327,13 @@ export class ConversationManager {
     const appliedAutoTitle = conversation.title == null ? autoTitle : undefined
     if (appliedAutoTitle !== undefined) conversation.title = appliedAutoTitle
 
+    // Number after the last turn, not by count: stored histories can skip a
+    // number, and a cold-loaded idle session's store counter resumes at the
+    // highest stored number + 1. For stored turns {1, 2, 4} a count gives 4,
+    // which the previous turn already holds, while the store writes the new
+    // turn at 5.
     const turn: Turn = {
-      number: conversation.turns.length + 1,
+      number: (conversation.turns.at(-1)?.number ?? 0) + 1,
       user_input: userInput,
       tool_calls: [],
       started_at: new Date(),
