@@ -1671,12 +1671,24 @@ and Telegram channels changes who gets an agent:
 - **No user can be created while Kubernetes does not answer.** Accepting an
   invitation, a first sign-in or an API call that creates a user then fails. Try
   again when the cluster answers.
-- **Check who can create an account before you open a channel.** Every new
-  account receives the agents of the open channels, whatever way it was created.
-  If `CONTROL_API_GOOGLE_CLIENT_ID` is set, use a Google OAuth client whose
-  audience is "Internal", so that only people of your organization can sign in
-  with it. With `CONTROL_API_OIDC_ACCOUNT_CREATION=any_issuer_account`, everyone
-  your identity provider signs in gets an account, and with it those agents.
+- **Check who can create an account before you open a channel.** Every account
+  created after the first-run setup receives the agents of the open channels, and
+  later the agent of every channel that you open. Not only operators can bring in
+  an account:
+  - A member who is Leader or Inviter of a team can invite any email address, and
+    no operator approves it. Any signed-in member can create a team through the
+    API and is its Leader.
+  - Google sign-in creates an account for any verified address that the client of
+    `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a Google OAuth client whose
+    audience is "Internal", so that only people of your organization can sign in
+    with it.
+  - Your OIDC provider creates an account on a first sign-in: Entra ID always,
+    for people of your tenant; another provider when
+    `CONTROL_API_OIDC_ACCOUNT_CREATION` is `enabled`, for people who have the
+    required claim, or `any_issuer_account`, for everyone it signs in.
+
+  If you do not want this for an agent, set all its channels to "Only selected
+  members and teams".
 
 [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)
 describes the setting. People link their Slack, Teams or Telegram account as
@@ -1711,5 +1723,9 @@ Rolling back only one of the two has more effects:
   channel's list but reports that the server did not process the access change,
   and people added there may not have the agent. Giving access on the agent's
   **Access** tab fails.
-- **Only Control UI.** The earlier channel page can change the agent of an open
-  channel. Every active member then gets the new agent, with no confirmation.
+- **Only Control UI.** The earlier channel page does not know the setting. Saving
+  a list there on an open channel leaves the channel open: everyone who has the
+  agent can still talk to it, whatever the list says. To restrict the channel, set
+  `spec.access.mode` to `members` with `kubectl`. The earlier page can also change
+  the agent of an open channel. Every active member then gets the new agent, with
+  no confirmation.

@@ -11,8 +11,8 @@
 CommunicationChannel defines one or more communication channel groups (Telegram,
 Email, Slack, Microsoft Teams) and who can talk to the agent there: `spec.access` for
 Telegram, Slack and Teams, and the address list of each group for Email. The channel-reader service
-watches these CRDs, polls each configured channel for new messages from
-authorized senders, and forwards them to the mcp-host.
+watches these CRDs, receives the new messages of each configured channel, and
+forwards to the mcp-host those whose sender may talk to the agent.
 Telegram personal approval accounts are verified separately from Profile UI.
 
 ## Spec Fields
@@ -24,7 +24,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.hostRef`                 | string   | yes      | Reference to the Host this channel configuration belongs to. The channel-reader uses this to filter which channels it processes.                                                                                                                                       |
 | `spec.credentialsSecretRef`    | object   | no       | Reference (`{ name }`) to a Secret in the `channels` namespace holding provider credentials for this channel — keyed by type: `telegram-bot-token`, `slack-bot-token`, `slack-signing-secret`, `teams-app-password`, `email-username`, `email-password`. Must name the channel's own Secret, `cc-<ccname>-credentials`, which is auto-created when credentials are set via the Control UI. See [Credentials Secret name](#credentials-secret-name). |
 | `spec.access`                  | object   | no       | Who can talk to the agent in the Slack, Teams and Telegram conversations of this channel. In every mode the person must have the agent named by `hostRef`, directly or through a team. Being listed here does not give the agent. |
-| `spec.access.mode`             | string   | no       | `workspace` or `members`. `workspace` admits every person who has the agent and does not read `users` and `teams`. `members` admits only the people who have the agent and are listed in `users`, or belong to a team listed in `teams`. A channel without a mode works as `members`. control-api refuses `workspace` on a channel that has `spec.email`, because email admits senders by its own list. |
+| `spec.access.mode`             | string   | no       | `workspace` or `members`. `workspace` admits every person who has the agent and does not read `users` and `teams`. `members` admits only the people who have the agent and are listed in `users`, or belong to a team listed in `teams`. A channel without a mode works as `members`. An update through control-api that sends neither a mode nor `accessChange` keeps the stored mode, so a list sent that way does not restrict an open channel: send `mode: members`. control-api refuses `workspace` on a channel that has `spec.email`, because email admits senders by its own list. |
 | `spec.access.users`            | string[] | no       | Ids of the Evenfire users admitted in `members` mode. |
 | `spec.access.teams`            | string[] | no       | Ids of the Evenfire teams admitted in `members` mode. |
 

@@ -154,6 +154,12 @@ port-forwards; set them in your overlay:
 | `CONTROL_API_GOOGLE_CLIENT_ID` (placeholder in base)                                                                                  | `control-api-config` |
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
 
+Set `CONTROL_API_GOOGLE_CLIENT_ID` to a Google OAuth client whose audience is
+"Internal". The first Google sign-in creates a member account for any verified
+address that the client admits, and that account gets the agents of the channels
+that are open to everyone. See
+[Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
+
 host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
 `control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
 create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /

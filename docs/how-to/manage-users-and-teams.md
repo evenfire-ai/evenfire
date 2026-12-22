@@ -52,6 +52,15 @@ These roles govern what a member can do **for their own teams** from the
 - An `admin` can delete another member's account only if they are `admin` on
   **every** team that member belongs to.
 
+An `admin` or `inviter` can invite any email address, and no operator approves
+the invitation. When the person accepts, the new account also gets the agents of
+the channels that are open to everyone: see
+[Agent access through external channels](#agent-access-through-external-channels).
+
+An operator is not the only one who gives these roles. Any signed-in member can
+create a team through the API (`POST /api/v1/team` of external-rest-api) and is
+the `admin` of that team.
+
 Control admins are not limited by team roles. Every change you make in the
 Control UI goes through the control-admin API, whatever team role the target
 holds.
@@ -233,6 +242,33 @@ removed earlier. Creating another open channel for the agent does the same, and
 so does moving an open channel to that agent. Saving a channel that is already
 open, without changing its agent, gives the agent to nobody.
 
+**Who can bring in a new member.** An open channel gives its agent to every new
+account, so check who can create one:
+
+- An operator, in the Control UI.
+- A member who is Leader or Inviter of a team. They can invite any email address
+  and no operator approves it. Any signed-in member can create a team through
+  the API and is its Leader.
+- Google sign-in. The first sign-in creates an account for any verified address
+  that the Google OAuth client of `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a
+  client whose audience is "Internal", so that only people of your organization
+  can sign in with it.
+- Your OIDC provider, on a first sign-in. Entra ID always creates accounts for
+  people of your tenant. Another provider does so when
+  `CONTROL_API_OIDC_ACCOUNT_CREATION` is `enabled`, for people who have the
+  required claim, or `any_issuer_account`, for everyone it signs in.
+
+The new account gets the agents of all the channels that are open at that moment,
+and later the agent of every channel that you open. This also applies to a person
+whose agent you revoked and who joins again with another address.
+
+If you do not want this for an agent, set all its channels to "Only selected
+members and teams". New accounts then get neither the agent nor a place in the
+list from those channels. People who already have the agent keep it until you
+revoke it on the agent's **Access** tab. Giving fewer people the Leader or
+Inviter role does not prevent it, because a member can create a team. You can
+cancel a pending invitation on the Members tab.
+
 **People who join later:**
 
 - A person who has not accepted their invitation has no account and cannot talk
@@ -250,7 +286,7 @@ open, without changing its agent, gives the agent to nobody.
 many there are. When a team has the agent, the number includes people who have it
 only through the team. To give the agent to all of them, restrict the channel and
 save, then change it back to "Everyone in Evenfire" and save. This also gives it
-back to people you removed. Two cases need it:
+back to people you removed. Four cases need it:
 
 - You deleted the agent, left its channel open, and created the agent again.
   Members who joined in between do not have it. If you select people while you
@@ -258,6 +294,10 @@ back to people you removed. Two cases need it:
 - You opened the channel with `kubectl`, by setting `spec.access.mode` to
   `workspace`. That gives the agent to nobody. People who already have the agent
   can talk to it in the channel, and members who join later get it.
+- The save that opened the channel ended in an error or its answer was lost. The
+  channel can then be open although nobody received the agent. Saving it again
+  does not give the agent, because the channel is already open.
+- The member's account was created while the channel was being opened.
 
 Keep channels in the `channels` namespace, where the Control UI creates them. An
 open channel that you create with `kubectl` in another namespace admits the
