@@ -707,11 +707,9 @@ async function teamsThreadParticipation(input: {
   return state
 }
 
-export function createInternalWorkflowApprovalReaderRouter(
-  gateway: K8sGateway,
-  teamsThreadAuthorReader: TeamsThreadAuthorReader = createTeamsThreadAuthorReader()
-): Router {
+export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
   const router = Router()
+  const teamsThreadAuthorReader = createTeamsThreadAuthorReader()
   const slackBotUserIds = createSlackBotUserIdCache({
     ttlMs: SLACK_BOT_USER_ID_TTL_MS,
     maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
