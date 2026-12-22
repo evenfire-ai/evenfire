@@ -109,8 +109,9 @@ async function readCappedText(response: Response): Promise<string | null> {
     if (done) break
     total += value.byteLength
     if (total > GRAPH_MESSAGE_MAX_BYTES) {
-      // The answer is already refused; a failed cancel changes nothing.
-      await reader.cancel().catch(() => undefined)
+      // The answer is already refused, so the cancel is not awaited (it can stay
+      // pending past the deadline) and its failure changes nothing.
+      void reader.cancel().catch(() => undefined)
       return null
     }
     chunks.push(value)
@@ -232,8 +233,9 @@ export function createTeamsThreadAuthorReader(): TeamsThreadAuthorReader {
         )
         if (!response.ok) {
           // Only the status is used. Cancelling the unread body frees the
-          // connection; a failed cancel does not change the answer.
-          await response.body?.cancel().catch(() => undefined)
+          // connection. It is not awaited, because it can stay pending past the
+          // deadline, and its failure does not change the answer.
+          void response.body?.cancel().catch(() => undefined)
           if (response.status === 404) return notThisBot()
           if (response.status === 403) {
             log.warn(
