@@ -2079,6 +2079,78 @@ describe('turn counter after a cold load', () => {
     }
   })
 
+  it('a denied open turn in a cold-loaded session with a stored gap keeps the next turn apart', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      for (const input of ['first', 'second']) {
+        await manager.startTurn(first, input, `task-${input}`)
+        await manager.completeTurn(first, `${input} reply`)
+      }
+      await manager.startTurn(first, 'fourth', 'task-fourth')
+      await suspend(manager, first)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      skipTurnNumber(handle, first.id, 3)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.AwaitingApproval)
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4])
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'next', 'task-next')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['user', 'fourth', 4])
+      expect(rows.at(-1)).toEqual(['user', 'next', 5])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4, 5])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a pending approval the boot loader drops in a session with a stored gap keeps the next turn apart', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY, { channelType: 'rpc' })
+      for (const input of ['first', 'second']) {
+        await manager.startTurn(first, input, `task-${input}`)
+        await manager.completeTurn(first, `${input} reply`)
+      }
+      await manager.startTurn(first, 'fourth', 'task-fourth')
+      await suspend(manager, first)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      skipTurnNumber(handle, first.id, 3)
+      // The approval's TTL has passed by the time the pod boots.
+      handle.worker.db.prepare('UPDATE pending_approvals SET expires_at = 1').run()
+      dropFromRam(handle)
+
+      const expired: string[] = []
+      const loader = new SqliteColdStartLoader(handle.store, {
+        onExpired: entry => {
+          expired.push(entry.request_id)
+        },
+      })
+      const kept = await loader.loadPendingApprovals(Date.now())
+      // Positive: the loader reached the drop path rather than keeping the approval.
+      expect(expired).toEqual(['req-open'])
+      expect(kept).toEqual([])
+
+      const conv = handle.store.get(SESSION_KEY)!
+      expect(conv.state).toBe(ConversationState.Idle)
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4])
+      await manager.startTurn(conv, 'next', 'task-next')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['user', 'fourth', 4])
+      expect(rows.at(-1)).toEqual(['user', 'next', 5])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4, 5])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
   it('a pending approval the boot loader drops leaves the next turn at the following number', async () => {
     const handle = await freshStore()
     try {
