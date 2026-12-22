@@ -309,7 +309,9 @@ PY
     printf 'T1-PROGRESS start 1 0 unselected.realPostgres.test.ts\n'
     printf 'T1-PROGRESS start 1 0 early.realPostgres.test.ts %s\n' "$RUN_PASSWORD"
     # Exercise the actual Vitest hooks without a database or a 30-second wait.
-    node --input-type=module - "$progress_reporter" <<'JS'
+    # The npm stub runs in a checked pipeline. Require clean hook completion
+    # before creating the intentional failure report below.
+    if ! node --input-type=module - "$progress_reporter" <<'JS'
 import { mock } from 'node:test'
 import { pathToFileURL } from 'node:url'
 const { default: Reporter } = await import(pathToFileURL(process.argv[2]))
@@ -324,6 +326,9 @@ reporter.onTestModuleEnd(file)
 mock.timers.tick(30_000)
 reporter.onTestRunEnd()
 JS
+    then
+      return 1
+    fi
     # Do not let the child write its JSON until progress is visible to the caller.
     deadline=$((SECONDS + 5))
     until grep -Fq 'file=1/1 running early.realPostgres.test.ts elapsed=30s' "$RUN_OUT"; do
