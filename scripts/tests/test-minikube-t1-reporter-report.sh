@@ -281,11 +281,12 @@ PY
   #    stand-in npm that writes a failing reporter, exactly as Vitest would, and
   #    the FAILED FILE line, the pre-test message and the counters must reach
   #    stderr, sanitized. run_suite runs under set -e, as in production.
-  run_project="$TEST_DIR/run-project"
+  # A redacted substring in the checkout path must not alter file identity.
+  run_password='RunPlain9Secret'
+  run_project="$TEST_DIR/run-project-$run_password"
   run_file="$run_project/control-api/early.realPostgres.test.ts"
   mkdir -p "$run_project/control-api"
   printf 'fixture\n' >"$run_file"
-  run_password='RunPlain9Secret'
   run_bearer='FixtureRunBearer8'
   npm_marker="$TEST_DIR/npm-ran"
   PROJECT_DIR="$run_project"
@@ -466,7 +467,7 @@ PY
   grep -Fq "$run_bearer" "$projection" && fail 'the bearer token reached the T1 evidence projection'
   grep -Fq 'REAL_PG_SUITE_FAILED' "$run_err" || fail 'run_suite did not fail on the failing reporter'
   [ "$run_status" -ne 0 ] || fail 'run_suite returned success on a failing reporter'
-  grep -Fq "FAILED FILE: $run_file" "$run_err" \
+  grep -Fq "FAILED FILE: early.realPostgres.test.ts" "$run_err" \
     || fail 'run_suite did not print the FAILED FILE line of the failing suite'
   grep -Fq 'beforeAll failed: connect ECONNREFUSED' "$run_err" \
     || fail 'run_suite did not print the pre-test failure message'

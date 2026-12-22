@@ -273,6 +273,7 @@ PY
 
 sanitize_file() {
   local file="$1"
+  local -x T1_REPORT_PACKAGE_ROOT="${2:-}"
   [ -f "$file" ] || return 0
   T1_REDACT_PASSWORD="${T1_REDACT_PASSWORD:-${PG_PASSWORD:-}}" python3 - "$file" <<'PY'
 from pathlib import Path
@@ -283,6 +284,17 @@ import re
 import sys
 path = Path(sys.argv[1])
 text = path.read_text(errors="replace")
+if os.environ.get("T1_REPORT_PACKAGE_ROOT") and text:
+    # Vitest reports absolute paths. Drop only the exact package prefix before
+    # redaction, which could otherwise change the checkout directory. Keep
+    # subdirectories and foreign paths for the physical file check below.
+    root = Path(os.environ["T1_REPORT_PACKAGE_ROOT"]).resolve()
+    report = json.loads(text)
+    for item in report.get("testResults") or []:
+        name = item.get("name") if isinstance(item, dict) else None
+        if isinstance(name, str) and Path(name).is_relative_to(root):
+            item["name"] = Path(name).relative_to(root).as_posix()
+    text = json.dumps(report, ensure_ascii=False)
 password = os.environ.get("T1_REDACT_PASSWORD", "")
 if password:
     # Every spelling the password can take in a log or in the Vitest JSON
@@ -582,8 +594,12 @@ run_suite() {
         "${vitest_filters[@]}" --reporter=json --reporter="$SCRIPT_DIR/t1-progress-reporter.mjs" --outputFile="$json_file"
   ) 3>&- 2>&1 | stream_t1_progress "$log_file" "$package" "$lane" "${vitest_filters[@]}" \
     >&"$T1_PROGRESS_FD" || suite_status=$?
-  sanitize_file "$log_file"
-  sanitize_file "$json_file"
+  sanitize_file "$log_file" || return 1
+  if ! sanitize_file "$json_file" "$PROJECT_DIR/$package"; then
+    T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
+    die_t1 REAL_PG_REPORT_INCOMPLETE "could not sanitize the Vitest report for $package ($lane)"
+    return 1
+  fi
   [ -s "$json_file" ] || {
     cat "$log_file" >&2 || true
     T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
@@ -616,8 +632,8 @@ if len(reported) != len(set(reported)):
     print("reporter contains duplicate physical file names", file=sys.stderr)
     sys.exit(2)
 if set(reported) != set(expected):
-    missing = sorted(str(path) for path in set(expected) - set(reported))
-    unexpected = sorted(str(path) for path in set(reported) - set(expected))
+    missing = len(set(expected) - set(reported))
+    unexpected = len(set(reported) - set(expected))
     print(f"reporter physical file mismatch missing={missing} unexpected={unexpected}", file=sys.stderr)
     sys.exit(2)
 total_suites = int(result.get("numTotalTestSuites") or 0)
@@ -635,9 +651,9 @@ print(total_suites, passed_suites, failed_suites, passed_tests, failed_tests,
 PY
   )"; then
     cat "$log_file" >&2 || true
-    cat "$json_file" >&2 || true
     T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
     die_t1 REAL_PG_REPORT_INCOMPLETE "Real PostgreSQL reporter did not prove the exact file set for $package ($lane)"
+    return 1
   fi
   read -r total_suites passed_suites failed_suites passed_tests failed_tests \
     pending_files pending_tests total_tests success expected_files reported_files <<< "$stats"
