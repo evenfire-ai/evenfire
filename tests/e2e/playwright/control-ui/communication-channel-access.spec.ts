@@ -181,7 +181,7 @@ test.describe('Control UI — external channel access', () => {
       await create.click()
       const confirmation = page.getByRole('alertdialog', { name: `Give ${AGENT} to everyone?` })
       await expect(confirmation).toContainText(
-        `${memberCount} members who do not have the agent ${AGENT} will get it now, and members who join later will get it too.`
+        `${memberCount} members who do not have the agent ${AGENT} will get it now, and members who join later will get it too, except guests who sign in without an invitation.`
       )
       const { body } = await acceptedWrite(
         page,

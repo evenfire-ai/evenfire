@@ -17,7 +17,7 @@ export const NEW_CHANNEL_EVERYONE_HINT: Record<CommunicationChannelProvider, str
 }
 
 export function newChannelEveryoneNotice(agent: string): string {
-  return `Creating this channel gives the agent ${agent} to every active Evenfire member and to members who join later. They get the same access as a person you add on the agent's page: the agent in Desktop, its MCP tools and its files, and they can disconnect a shared connector of this agent for everyone. Members you removed from this agent earlier get it back. To keep a person out afterwards, remove them on the agent's page, unless they also have it through a team. Deleting or restricting this channel later does not remove the access given here.`
+  return `Creating this channel gives the agent ${agent} to every active Evenfire member and to members who join later, except guests who sign in without an invitation. They get the same access as a person you add on the agent's page: the agent in Desktop, its MCP tools and its files, and they can disconnect a shared connector of this agent for everyone. Members you removed from this agent earlier get it back. To keep a person out afterwards, remove them on the agent's page, unless they also have it through a team. Deleting or restricting this channel later does not remove the access given here.`
 }
 
 export const OPEN_CHANNEL_CONNECTORS_NOTICE =
@@ -86,8 +86,8 @@ export function grantEveryoneText({
   const lack = agentHasTeams ? 'not have the agent personally' : `not have the agent ${agent}`
   const receives =
     membersWithoutAgent === 0
-      ? `Every active member already has the agent ${agent}. Members who join later will get it too. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
-      : `${membersWithoutAgent} ${membersWithoutAgent === 1 ? 'member who does' : 'members who do'} ${lack} will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
+      ? `Every active member already has the agent ${agent}. Members who join later will get it too, except guests who sign in without an invitation. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
+      : `${membersWithoutAgent} ${membersWithoutAgent === 1 ? 'member who does' : 'members who do'} ${lack} will get it now, and members who join later will get it too, except guests who sign in without an invitation. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
   return previousAgent
     ? `${receives} Members keep the access they have to ${previousAgent}.`
     : receives
