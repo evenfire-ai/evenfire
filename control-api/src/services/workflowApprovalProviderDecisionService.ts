@@ -219,9 +219,9 @@ function providerDecisionCallerKey(caller: McpHostControlClaims): string {
 /**
  * Checks the clicker's email link with the provider again when it is due, before
  * the decision transaction opens. The channel is the one the decision is matched
- * with, and it is read only for a due link. A decision whose channel is unknown,
- * missing or owned by a Host the caller does not name is left to the match, which
- * decides it as before.
+ * with, and it is read only for a due link. A decision that names no channel or
+ * another channel than the bound one, or whose channel is missing or owned by a
+ * Host the caller does not name, is left to the match, which decides it as before.
  */
 async function recheckDecisionEmailLink(params: {
   input: ProviderApprovalDecisionInput

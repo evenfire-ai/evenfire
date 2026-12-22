@@ -45,7 +45,7 @@ const administrativeEvents = new AdministrativeEventService({
   },
 })
 
-/** The CommunicationChannel that received the message or the decision. */
+/** The CommunicationChannel that received the message, or that the decision is matched with. */
 type ReceivingChannel = { hostRef: string; namespace: string; name: string; ref: string }
 
 /**

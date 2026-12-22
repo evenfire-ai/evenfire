@@ -516,7 +516,7 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
    * The identity object of a decision typed in Teams: the reader's message
    * hand-off, as the channel reader copies it, through its command parser.
    */
-  function teamsTypedReplyIdentity(): Record<string, unknown> {
+  function teamsTypedReplyIdentity(ref: string = REF.teams): Record<string, unknown> {
     const handoff = normalizeTeamsMessage(
       teamsSyntheticActivity({
         activityId: `activity-${suffix()}`,
@@ -541,7 +541,7 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
         providerChannelType: handoff.providerChannelType ?? null,
         providerEventId: handoff.providerEventId,
         serviceUrl: handoff.serviceUrl,
-        providerTarget: directTarget('teams'),
+        providerTarget: directTarget('teams', ref),
       },
     } as Parameters<typeof parseWorkflowApprovalDecisionCommand>[0])
     if (!command) throw new Error('the channel reader parsed no decision')
@@ -1045,9 +1045,10 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
       target: () => aliasTarget('teams', OTHER_REF.teams),
     },
     {
-      what: 'a Teams decision with the ref of another channel than the bound one',
+      what: 'a Teams reply typed in another channel than the bound one',
       medium: 'teams' as const,
       boundRef: REF.teams,
+      typedIn: OTHER_REF.teams,
       target: () => directTarget('teams', OTHER_REF.teams),
     },
     {
@@ -1057,12 +1058,13 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
       target: () => aliasTarget('teams'),
     },
     {
-      what: 'a Teams decision with a ref on a request that names no channel',
+      what: 'a Teams reply typed for a request that names no channel',
       medium: 'teams' as const,
       boundRef: null,
+      typedIn: REF.teams,
       target: () => directTarget('teams'),
     },
-  ])('$what is refused with no lookup', async ({ medium, boundRef, target }) => {
+  ])('$what is refused with no lookup', async ({ medium, boundRef, typedIn, target }) => {
     const { userId, identityId } = await linkedMember(medium)
     await joinOtherChannel(medium, userId)
     providerAnswersEmail(medium, 'someone-else@example.test')
@@ -1072,7 +1074,10 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
         ? slackDecisionIdentity(providerTarget)
         : { ...(await teamsButtonIdentity(approvalRequestId)), providerTarget }
     const approvalRequestId = await createApproval(userId, medium, boundRef)
-    const identity = await clickOf(approvalRequestId, target())
+    const identity = typedIn
+      ? teamsTypedReplyIdentity(typedIn)
+      : await clickOf(approvalRequestId, target())
+    expect(identity.providerTarget).toMatchObject(target())
     gatewayFake.resetCounts()
 
     const refused = await decide(approvalRequestId, identity)
@@ -1098,6 +1103,24 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
     expectRefused(ending)
     expect(await linkState(identityId)).toMatchObject({ reason: 'email_revalidation' })
     expect(await endedEvents(identityId)).toBe(1)
+  })
+
+  it('a Teams decision that names the bound channel and the ref of another is checked on the bound one', async () => {
+    const { userId, identityId } = await linkedMember('teams')
+    await joinOtherChannel('teams', userId)
+    const approvalRequestId = await createApproval(userId, 'teams')
+    const providerTarget = { ...directTarget('teams', OTHER_REF.teams), ...aliasTarget('teams') }
+    const identity = { ...(await teamsButtonIdentity(approvalRequestId)), providerTarget }
+    gatewayFake.resetCounts()
+
+    const decision = await decide(approvalRequestId, identity)
+
+    expectCallsBeforeDecision(BOTH_CALLS.teams)
+    const channelName = (ref: string) => ref.split('/')[1]!
+    expect(gatewayFake.resourceReads(channelName(REF.teams))).toBeGreaterThan(0)
+    expect(gatewayFake.resourceReads(channelName(OTHER_REF.teams))).toBe(0)
+    expectDecided(decision)
+    expect(await linkState(identityId)).toEqual({ reason: null, stamped: true })
   })
 
   it('an identity ended between the recheck and the match is refused', async () => {
