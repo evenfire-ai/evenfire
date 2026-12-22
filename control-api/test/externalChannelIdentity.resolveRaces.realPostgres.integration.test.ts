@@ -1475,4 +1475,43 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     ])
     expect(slack.usersInfoCalls).toBe(0)
   })
+
+  it('two first messages log one link created line', async () => {
+    const ana = await insertUser('ana@example.test')
+    const ref = addChannel('slack-first-messages', [ana])
+    slack.email = 'ana@example.test'
+
+    const logs = captureIdentityLogs()
+    let raced: Awaited<ReturnType<typeof race>>
+    try {
+      raced = await race(
+        [() => resolve('slack-first-messages'), () => resolve('slack-first-messages')],
+        'external_channel_identities'
+      )
+    } finally {
+      logs.restore()
+    }
+
+    expect(raced.results).toEqual([resolved(ana), resolved(ana)])
+    // Both looked the sender up and reached the link: one waited at its insert,
+    // the other for the key lock.
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(new Set(raced.waiters).size).toBe(2)
+    expect(raced.keyWaiters).toHaveLength(1)
+    expect(logs.lines).toEqual([
+      [
+        'info',
+        {
+          communicationChannelRef: ref,
+          userId: ana,
+          providerScopeId: WORKSPACE,
+          providerAccountId: SENDER,
+        },
+        'slack email link created',
+      ],
+    ])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+  })
 })
