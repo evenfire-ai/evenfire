@@ -91,8 +91,16 @@ describe('UserDetailsPage Approval DM refresh action', () => {
   })
 
   it('wires the header refresh button to the active panel and its loading state', async () => {
-    let finishFirstLoad!: (value: { items: never[]; identities: never[] }) => void
-    let finishRefresh!: (value: { items: never[]; identities: never[] }) => void
+    let finishFirstLoad!: (value: {
+      items: never[]
+      identities: never[]
+      endedIdentities: never[]
+    }) => void
+    let finishRefresh!: (value: {
+      items: never[]
+      identities: never[]
+      endedIdentities: never[]
+    }) => void
     mocks.getApprovalMediums
       .mockImplementationOnce(() => new Promise(resolve => (finishFirstLoad = resolve)))
       .mockImplementationOnce(() => new Promise(resolve => (finishRefresh = resolve)))
@@ -101,13 +109,13 @@ describe('UserDetailsPage Approval DM refresh action', () => {
 
     const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
     expect(refresh).toBeDisabled()
-    finishFirstLoad({ items: [], identities: [] })
+    finishFirstLoad({ items: [], identities: [], endedIdentities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     fireEvent.click(refresh)
     expect(mocks.getApprovalMediums).toHaveBeenCalledTimes(2)
     await waitFor(() => expect(refresh).toBeDisabled())
-    finishRefresh({ items: [], identities: [] })
+    finishRefresh({ items: [], identities: [], endedIdentities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     expect(api.getAdminUserContext).toHaveBeenCalledWith('user-1')
@@ -115,7 +123,7 @@ describe('UserDetailsPage Approval DM refresh action', () => {
   })
 
   it('clears and re-registers the header refresh action when switching tabs', async () => {
-    mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [] })
+    mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [], endedIdentities: [] })
     render(<UserDetailsPage />)
 
     const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })

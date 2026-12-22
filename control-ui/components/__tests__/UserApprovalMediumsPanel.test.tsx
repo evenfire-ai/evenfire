@@ -1,7 +1,10 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import type { ExternalChannelIdentityWithoutConversation } from '../../lib/workflowApprovalMediums'
+import type {
+  EndedExternalChannelIdentity,
+  ExternalChannelIdentityWithoutConversation,
+} from '../../lib/workflowApprovalMediums'
 import { UserApprovalMediumsPanel } from '../UserApprovalMediumsPanel'
 
 const mocks = vi.hoisted(() => ({
@@ -97,6 +100,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     mocks.apiGet.mockResolvedValue({
       items: [],
       identities: [slackIdentity, otherWorkspaceIdentity],
+      endedIdentities: [],
     })
 
     renderPanel()
@@ -115,8 +119,12 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
 
   it('lists a Teams identity with its tenant and removes it through the identity delete', async () => {
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, teamsIdentity] })
-      .mockResolvedValueOnce({ items: [], identities: [slackIdentity] })
+      .mockResolvedValueOnce({
+        items: [],
+        identities: [slackIdentity, teamsIdentity],
+        endedIdentities: [],
+      })
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity], endedIdentities: [] })
     mocks.apiSend.mockResolvedValue(undefined)
     mocks.confirm.mockResolvedValue(true)
 
@@ -152,8 +160,16 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
 
   it('removes an identity through the identity delete of the user in the path and reloads', async () => {
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, otherWorkspaceIdentity] })
-      .mockResolvedValueOnce({ items: [], identities: [otherWorkspaceIdentity] })
+      .mockResolvedValueOnce({
+        items: [],
+        identities: [slackIdentity, otherWorkspaceIdentity],
+        endedIdentities: [],
+      })
+      .mockResolvedValueOnce({
+        items: [],
+        identities: [otherWorkspaceIdentity],
+        endedIdentities: [],
+      })
     mocks.apiSend.mockResolvedValue(undefined)
     mocks.confirm.mockResolvedValue(true)
 
@@ -180,8 +196,16 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
   it('disables the identity actions while the delete is in flight', async () => {
     let finishDelete!: () => void
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, otherWorkspaceIdentity] })
-      .mockResolvedValueOnce({ items: [], identities: [otherWorkspaceIdentity] })
+      .mockResolvedValueOnce({
+        items: [],
+        identities: [slackIdentity, otherWorkspaceIdentity],
+        endedIdentities: [],
+      })
+      .mockResolvedValueOnce({
+        items: [],
+        identities: [otherWorkspaceIdentity],
+        endedIdentities: [],
+      })
     mocks.apiSend.mockImplementationOnce(
       () => new Promise<void>(resolve => (finishDelete = () => resolve()))
     )
@@ -210,7 +234,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
   })
 
   it('sends no delete when the confirmation is declined', async () => {
-    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity] })
+    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity], endedIdentities: [] })
     mocks.confirm.mockResolvedValue(false)
 
     renderPanel()
@@ -223,7 +247,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
   })
 
   it('shows the error of a failed delete that is not a 404 or 409 and keeps the identity listed', async () => {
-    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity] })
+    mocks.apiGet.mockResolvedValue({ items: [], identities: [slackIdentity], endedIdentities: [] })
     mocks.apiSend.mockRejectedValue(
       Object.assign(new Error('500 Internal Server Error - Identity removal failed'), {
         status: 500,
@@ -248,8 +272,16 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     [409, '409 Conflict - identity_has_account'],
   ])('reloads the list and shows the error when the delete answers %i', async (status, message) => {
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [], identities: [slackIdentity, otherWorkspaceIdentity] })
-      .mockResolvedValueOnce({ items: [], identities: [otherWorkspaceIdentity] })
+      .mockResolvedValueOnce({
+        items: [],
+        identities: [slackIdentity, otherWorkspaceIdentity],
+        endedIdentities: [],
+      })
+      .mockResolvedValueOnce({
+        items: [],
+        identities: [otherWorkspaceIdentity],
+        endedIdentities: [],
+      })
     mocks.apiSend.mockRejectedValue(Object.assign(new Error(message), { status }))
     mocks.confirm.mockResolvedValue(true)
 
@@ -272,7 +304,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
   it('keeps the reload error when the reload after a 409 delete fails', async () => {
     const removeMessage = '409 Conflict - identity_has_account'
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [], identities: [slackIdentity] })
+      .mockResolvedValueOnce({ items: [], identities: [slackIdentity], endedIdentities: [] })
       .mockRejectedValueOnce(new Error('Approval DM list reload failed'))
     mocks.apiSend.mockRejectedValue(Object.assign(new Error(removeMessage), { status: 409 }))
     mocks.confirm.mockResolvedValue(true)
@@ -291,7 +323,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
   })
 
   it('keeps the identities table mounted with an empty row when the list has none', async () => {
-    mocks.apiGet.mockResolvedValue({ items: [], identities: [] })
+    mocks.apiGet.mockResolvedValue({ items: [], identities: [], endedIdentities: [] })
 
     renderPanel()
 
@@ -322,11 +354,129 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     ).toBeInTheDocument()
     expect(loadingTable.getAllByRole('row')).toHaveLength(2)
 
-    finishList({ items: [], identities: [slackIdentity] })
+    finishList({ items: [], identities: [slackIdentity], endedIdentities: [] })
 
     expect(await screen.findByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
     expect(within(identitiesTable()).queryByRole('status')).not.toBeInTheDocument()
     expect(within(rowOf(slackIdentity.providerWorkspaceId)).getByText('slack')).toBeInTheDocument()
+  })
+})
+
+describe('UserApprovalMediumsPanel ended links', () => {
+  // The field set of an ended identity in the control-api answer: no workspace, account or email.
+  const endedLinks: { identity: EndedExternalChannelIdentity; label: string }[] = [
+    {
+      identity: {
+        id: '00000000-0000-4000-8000-000000000021',
+        medium: 'slack',
+        reason: 'email_revalidation',
+        endedAt: '2026-06-07T10:00:00.000Z',
+      },
+      label: 'Ended by the email recheck',
+    },
+    {
+      identity: {
+        id: '00000000-0000-4000-8000-000000000022',
+        medium: 'teams',
+        reason: 'retire',
+        endedAt: '2026-05-06T10:00:00.000Z',
+      },
+      label: 'Member retired',
+    },
+    {
+      identity: {
+        id: '00000000-0000-4000-8000-000000000023',
+        medium: 'slack',
+        reason: 'admin_removal',
+        endedAt: '2026-04-05T10:00:00.000Z',
+      },
+      label: 'Removed by an administrator',
+    },
+    {
+      identity: {
+        id: '00000000-0000-4000-8000-000000000024',
+        medium: 'teams',
+        reason: 'user_unlink',
+        endedAt: '2026-03-04T10:00:00.000Z',
+      },
+      label: 'Unlinked by the user',
+    },
+  ]
+  const answer = {
+    items: [],
+    identities: [slackIdentity],
+    endedIdentities: endedLinks.map(link => link.identity),
+  }
+
+  /** The ended links table: the one whose header names the reason column. */
+  function endedLinksTable(): HTMLElement {
+    const table = screen.getByRole('columnheader', { name: 'Reason' }).closest('table')
+    if (!table) throw new Error('no ended links table')
+    return table
+  }
+
+  function expectEndedLinks() {
+    const rows = within(endedLinksTable()).getAllByRole('row').slice(1)
+    expect(rows.map(row => Array.from(row.children, cell => cell.textContent))).toEqual(
+      endedLinks.map(({ identity, label }) => [
+        identity.medium,
+        label,
+        new Date(identity.endedAt).toLocaleString(),
+      ])
+    )
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+  })
+
+  it('shows ended links with their reason', async () => {
+    mocks.apiGet.mockResolvedValue(answer)
+
+    renderPanel()
+
+    expect(await screen.findByText('Ended links')).toBeInTheDocument()
+    expectEndedLinks()
+    expect(within(endedLinksTable()).queryByRole('button')).not.toBeInTheDocument()
+    expect(within(rowOf(slackIdentity.providerWorkspaceId)).getByText('slack')).toBeInTheDocument()
+    expect(
+      within(approvalDmsTable()).getByText('No verified approval DMs yet.')
+    ).toBeInTheDocument()
+  })
+
+  it('shows no ended links section for an empty list', async () => {
+    mocks.apiGet.mockResolvedValue({ ...answer, endedIdentities: [] })
+
+    renderPanel()
+
+    expect(await screen.findByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
+    expect(
+      within(approvalDmsTable()).getByText('No verified approval DMs yet.')
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Ended links')).not.toBeInTheDocument()
+    expect(screen.queryByRole('columnheader', { name: 'Reason' })).not.toBeInTheDocument()
+  })
+
+  it('shows a loading row while the ended links reload and keeps them when the reload fails', async () => {
+    let failReload!: (error: Error) => void
+    mocks.apiGet
+      .mockResolvedValueOnce(answer)
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (failReload = reject)))
+    mocks.apiSend.mockResolvedValue(undefined)
+    mocks.confirm.mockResolvedValue(true)
+
+    renderPanel()
+    await chooseRemove(slackIdentity)
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
+    const reloading = within(endedLinksTable())
+    expect(reloading.getByRole('status', { name: 'Loading ended links…' })).toBeInTheDocument()
+    expect(reloading.getAllByRole('row')).toHaveLength(2)
+
+    failReload(new Error('list read failed'))
+
+    expect(await screen.findByText(/The list below is out of date: list read failed/)).toBeVisible()
+    expectEndedLinks()
   })
 })
 
@@ -336,8 +486,9 @@ describe('UserApprovalMediumsPanel list answer', () => {
   })
 
   it.each([
-    ['without identities', { items: [] }],
-    ['without approval DMs', { identities: [] }],
+    ['without identities', { items: [], endedIdentities: [] }],
+    ['without approval DMs', { identities: [], endedIdentities: [] }],
+    ['without ended links', { items: [], identities: [] }],
     ['with an empty body', undefined],
   ])('shows the list error for an answer %s', async (_label, answer) => {
     mocks.apiGet.mockResolvedValue(answer)
@@ -381,7 +532,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [account], identities: [slackIdentity] })
+      .mockResolvedValueOnce({ items: [account], identities: [slackIdentity], endedIdentities: [] })
       .mockRejectedValueOnce(new Error('list read failed'))
     mocks.apiSend.mockResolvedValue(undefined)
     mocks.confirm.mockResolvedValue(true)
