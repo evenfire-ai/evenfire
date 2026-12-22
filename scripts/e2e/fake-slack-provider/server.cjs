@@ -13,7 +13,9 @@
 // reply or `other`). `conversations.history` and `conversations.replies`
 // answer channel-reader's context read of a mention from `context` in
 // envelopes.json, and users.info also answers its lookups of the senders mcp-host
-// did not classify (logged with the user id and the HTTP method). Any other
+// did not classify and of the names it shows (logged with the user id and the
+// HTTP method). `conversations.info` answers channel-reader's lookup of the name
+// of a channel a text mentions; every channel it knows is public. Any other
 // method is an unknown_method answer.
 //
 // `node server.cjs replay <runEpochSeconds>` is run inside the pod with

@@ -812,7 +812,9 @@ model along with the message, as context only.
   `unnamed person`; when two of them share a name in one message, the second is
   shown with ` (2)`. A private channel other than the one being read is shown as
   `a private channel` unless Slack sent its name with the mention, and a channel
-  whose name Slack did not give as `a channel`.
+  whose name Slack did not give as `a channel`. A user group is not looked up: it
+  is shown with the name Slack sent with the mention, else as `a group`. A
+  channel is looked up only when a mention of it came without a name.
 
   The names come from `users.info` and `conversations.info`, with scopes the
   manifest already requests. One message asks for at most 50 people, counted
@@ -824,8 +826,10 @@ model along with the message, as context only.
   their name can be shown with the old one until then.
 
   A name is not an identity: anyone can choose any display name. The model is
-  told so on every Slack turn. Access, approvals and workflow checks use the
-  Slack ID and the original text, never a name.
+  told so on every Slack turn. Access and approvals use the Slack ID, never a
+  name. Workflow checks read the original text, without the names
+  `channel-reader` puts in. That text can still hold a name Slack sent in it,
+  such as the author of a forwarded message.
 
 - **Threads are read only from inside.** A top-level mention does not read the
   replies inside the channel's threads. The model is told so, and to ask to be
@@ -1151,8 +1155,11 @@ app.
 
 The release that adds names (see **Names instead of Slack IDs** in the same
 section) deploys `mcp-host` before `channel-reader`. An older `mcp-host` ignores
-the names a new `channel-reader` sends for the sender and the authors. It needs
-no reinstall of the Slack app either.
+the names a new `channel-reader` sends for the sender and the authors. It does
+show the names already placed in the texts of the conversation read, beside
+author IDs, and does not tell the model that a name proves nothing. Updating
+`mcp-host` first avoids this. The release needs no reinstall of the Slack app
+either.
 
 Any later release that adds an author kind or a notice kind to
 `slack.context.v1` deploys `mcp-host` before `channel-reader`: an `mcp-host`
