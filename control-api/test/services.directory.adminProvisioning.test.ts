@@ -384,7 +384,7 @@ describe('provisionMemberFromAdmin', () => {
       seedPassword: true,
     })
 
-    // Users before profiles, the order Google login uses: the existing user is
+    // Users before profiles, the order an invitation acceptance uses: the existing user is
     // locked before the profile upsert, which precedes the password write.
     const statements = dbMocks.txQuery.mock.calls.map(([sql]) => String(sql))
     const userRead = statements.findIndex(

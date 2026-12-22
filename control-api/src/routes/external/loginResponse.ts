@@ -19,7 +19,6 @@ export type ExternalLoginResponseBody = {
 /**
  * The `{ token, sessionContract, me }` body of a member sign-in, shared by
  * password login and Desktop sign-in redeem so both answer the same shape.
- * Google login keeps its own body, which also carries `isNewUser`.
  */
 export function externalLoginResponseBody(
   issued: Readonly<{ token: string; contract: ExternalSessionContract }>,

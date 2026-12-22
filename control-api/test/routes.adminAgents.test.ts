@@ -37,7 +37,6 @@ const svc = vi.hoisted(() => ({
   getTeamContexts: vi.fn(),
   getUserAgents: vi.fn(),
   getUserContexts: vi.fn(),
-  googleLoginData: vi.fn(),
   listAllTeams: vi.fn(),
   listMembers: vi.fn(),
   listPendingInvitations: vi.fn(),

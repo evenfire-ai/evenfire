@@ -18,8 +18,8 @@ import { GFS_AUTHZ_CHANGED_CHANNEL, GFS_WATCH_SESSION_CHANNEL } from './notifySc
  * One migration per table, each in its own transaction. CREATE TRIGGER waits
  * behind every open writer of its table; in a single transaction each lock
  * already taken would be held through the next waits, and a writer that
- * touches users and then team_members (the Google login) would deadlock
- * against it and be the one aborted.
+ * touches users and then team_members (an invitation acceptance that creates
+ * its user) would deadlock against it and be the one aborted.
  *
  * Constraints a later edit must keep:
  * - A grant or share subject id is TEXT and the routes bound only `user` and

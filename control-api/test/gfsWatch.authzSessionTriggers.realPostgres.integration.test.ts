@@ -740,21 +740,28 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
     })
   })
 
-  it('lets a slow login that writes users and then team_members finish while the migrations wait on users', async () => {
+  it('lets a slow invitation acceptance that writes users and then team_members finish while the migrations wait on users', async () => {
     const { CONTROL_API_MIGRATIONS } = dbMod
     const { applyPendingPr1Migrations } = await import('../src/migrations/migrationRunner.js')
-    const { googleLoginData } = await import('../src/services/directory/login.js')
     // It loads config.ts, which must not run before beforeAll sets the environment.
-    const email = `watch-login-${randomUUID()}@example.invalid`
-    await pool.query('INSERT INTO users (email) VALUES ($1)', [email])
+    const { acceptInvitationForEmail } = await import('../src/services/directory/membership.js')
+    const email = `watch-acceptance-${randomUUID()}@example.invalid`
+    const token = `watch-token-${randomUUID()}`
+    const teamId = randomUUID()
+    await pool.query(`INSERT INTO teams(id, name) VALUES ($1, 'watch acceptance')`, [teamId])
+    await pool.query(
+      `INSERT INTO invitations(email, team_id, role, token, status, purpose, expires_at)
+       VALUES ($1, $2, 'member', $3, 'pending', 'member_invitation', NOW() + INTERVAL '1 hour')`,
+      [email, teamId, token]
+    )
     // Every migration after the resource trigger, so a single-transaction
     // version of them is exercised the same way.
     await pool.query(
       `DELETE FROM schema_migrations WHERE version > '0141_gfs_resource_changed_notify'`
     )
 
-    // Hold the real login between its UPDATE users and its INSERT INTO
-    // team_members, the window in which it holds users and still needs
+    // Hold the real acceptance between its INSERT INTO users and its INSERT
+    // INTO team_members, the window in which it holds users and still needs
     // team_members.
     let reachedGate!: () => void
     const reached = new Promise<void>(resolve => {
@@ -782,10 +789,7 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
 
     const migrator = await pool.connect()
     try {
-      const login = googleLoginData({
-        email,
-        name: 'slow login',
-      }).then(
+      const acceptance = acceptInvitationForEmail([], email, token).then(
         result => ({ ok: true as const, result }),
         (error: unknown) => ({ ok: false as const, error })
       )
@@ -810,7 +814,7 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
         (error: unknown) => ({ ok: false as const, error })
       )
 
-      // The migration run is now blocked on users behind the login.
+      // The migration run is now blocked on users behind the acceptance.
       const deadline = Date.now() + 8_000
       for (;;) {
         const waiting = await pool.query(
@@ -823,20 +827,27 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
         await new Promise(resolve => setTimeout(resolve, 20))
       }
       // A deadlock is resolved by aborting the backend whose deadlock_timeout
-      // check finds the cycle. A login slower than that timeout arrives after
-      // the migration's own check has passed, so the login is the one checked
-      // and aborted when the two do form a cycle.
+      // check finds the cycle. An acceptance slower than that timeout arrives
+      // after the migration's own check has passed, so the acceptance is the one
+      // checked and aborted when the two do form a cycle.
       const timeout = await pool.query<{ ms: string }>(
         `SELECT setting AS ms FROM pg_settings WHERE name = 'deadlock_timeout'`
       )
       await new Promise(resolve => setTimeout(resolve, Number(timeout.rows[0]!.ms) + 500))
       openGate()
 
-      const loginOutcome = await login
+      const outcome = await acceptance
       expect(
-        loginOutcome.ok ? null : (loginOutcome.error as { code?: string }).code,
-        'login transaction'
+        outcome.ok ? null : (outcome.error as { code?: string }).code,
+        'acceptance transaction'
       ).toBeNull()
+      // Witness: the acceptance created the user and its membership.
+      const members = await pool.query(
+        `SELECT 1 FROM team_members tm JOIN users u ON u.id = tm.user_id
+          WHERE u.email = $1 AND tm.team_id = $2 AND tm.status = 'active'`,
+        [email, teamId]
+      )
+      expect(members.rowCount).toBe(1)
       expect(await migrations).toEqual({ ok: true })
     } finally {
       corePool.off('acquire', onAcquire)

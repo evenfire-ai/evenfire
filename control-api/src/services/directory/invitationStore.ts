@@ -179,13 +179,13 @@ export async function lockInvitationUserForPasswordSetup(
  *
  * The existing user is read `FOR NO KEY UPDATE`; a user this call inserts is
  * already held by the inserting transaction. The profile insert therefore runs
- * with the user lock held, in the same users -> profiles order as Google login
- * (`login.ts`). The reverse order deadlocks: login holds the user row lock and
- * its `INSERT INTO profiles ... ON CONFLICT (user_id)` waits on this
- * transaction's uncommitted `profiles(user_id)` key, while this transaction
- * waits on the user row lock that login holds. The profile insert's foreign-key
- * KEY SHARE lock on the user is not the conflict: it does not conflict with
- * the NO KEY UPDATE lock that login's `UPDATE users` takes.
+ * with the user lock held, in the same users -> profiles order as
+ * `provisionMemberFromAdmin`. The reverse order deadlocks: provisioning holds
+ * the user row lock and its `INSERT INTO profiles ... ON CONFLICT (user_id)`
+ * waits on this transaction's uncommitted `profiles(user_id)` key, while this
+ * transaction waits on the user row lock that provisioning holds. The profile
+ * insert's foreign-key KEY SHARE lock on the user is not the conflict: it does
+ * not conflict with the NO KEY UPDATE lock that provisioning takes.
  *
  * A user this call inserts also gets the agents of the channels open to
  * everyone, so a caller that rolls the insert back rolls those grants back too.
