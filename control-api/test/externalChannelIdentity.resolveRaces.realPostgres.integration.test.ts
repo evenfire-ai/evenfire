@@ -97,7 +97,6 @@ const NS = 'channels'
 const SENDER = 'U0SENDER1'
 const CONV = 'D0CONV1'
 const CONV2 = 'D0CONV2'
-const BOT_TOKEN = 'xoxb-fixture-token'
 // Every hold ends well inside the 3 s Slack fetch timeout (slackAuthTest.ts).
 const WAIT_TIMEOUT_MS = 2000
 
@@ -116,6 +115,7 @@ type SlackFake = {
   usersInfoStatus: number
   email: string | null
   senderTeamId: string | null
+  botToken: string
   authCalls: number
   usersInfoCalls: number
 }
@@ -159,6 +159,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     usersInfoStatus: 200,
     email: null,
     senderTeamId: WORKSPACE,
+    botToken: '',
     authCalls: 0,
     usersInfoCalls: 0,
   }
@@ -183,7 +184,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       }
     },
     async getSecret() {
-      return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
+      return { data: { 'slack-bot-token': Buffer.from(slack.botToken).toString('base64') } }
     },
     async listResource() {
       return []
@@ -288,7 +289,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
   beforeEach(async () => {
     await pool.query(
       `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, user_agents, users CASCADE`
     )
     Object.assign(slack, {
@@ -298,6 +300,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       usersInfoStatus: 200,
       email: null,
       senderTeamId: WORKSPACE,
+      // The service keeps an `auth.test` answer per token for a minute.
+      botToken: `xoxb-fixture-${randomUUID()}`,
       authCalls: 0,
       usersInfoCalls: 0,
     })

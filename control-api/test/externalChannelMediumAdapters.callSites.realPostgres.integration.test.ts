@@ -506,7 +506,8 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
   beforeEach(async () => {
     await pool.query(
       `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, notification_deliveries, user_agents,
                 team_agents, team_members, teams, user_workflow_triggers,
                 workflow_approval_provider_events, workflow_approval_trigger_intents,
@@ -522,7 +523,11 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
     gatewayFake = createTeamsGatewayFake()
     recordedGateway = createRecordedGateway(gatewayFake)
     gatewayFake.setSecret(NS, TEAMS_FIXTURE.teamsSecretName, teamsFixtureSecretData())
-    gatewayFake.setSecret(NS, TEAMS_FIXTURE.slackSecretName, slackFixtureSecretData())
+    gatewayFake.setSecret(
+      NS,
+      TEAMS_FIXTURE.slackSecretName,
+      slackFixtureSecretData(`xoxb-fixture-${randomUUID()}`)
+    )
     gatewayFake.setChannel(teamsFixtureChannel({ accessUsers: [] }))
     gatewayFake.setChannel(slackFixtureChannel({ accessUsers: [] }))
     app = buildApp()

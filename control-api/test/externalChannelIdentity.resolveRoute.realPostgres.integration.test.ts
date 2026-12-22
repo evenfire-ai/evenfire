@@ -82,7 +82,6 @@ const LIMITED_HOST = 'host-limited'
 const NS = 'channels'
 const SENDER = 'U0SENDER1'
 const CONV = 'D0CONV1'
-const BOT_TOKEN = 'xoxb-fixture-token'
 const SCOPE = 'workflow:approval:resolve'
 const MEMBER_U = '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01'
 const MEMBER_V = '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d02'
@@ -97,6 +96,7 @@ type SlackFake = {
   scopes: string | null
   usersInfoStatus: number
   email: string | null
+  botToken: string
   authCalls: number
   usersInfoCalls: number
 }
@@ -154,6 +154,7 @@ describeRealPostgres(
       scopes: 'users:read,users:read.email',
       usersInfoStatus: 200,
       email: null,
+      botToken: '',
       authCalls: 0,
       usersInfoCalls: 0,
     }
@@ -183,7 +184,7 @@ describeRealPostgres(
         }
       },
       async getSecret() {
-        return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
+        return { data: { 'slack-bot-token': Buffer.from(slack.botToken).toString('base64') } }
       },
       async listResource() {
         return []
@@ -288,7 +289,8 @@ describeRealPostgres(
     beforeEach(async () => {
       await pool.query(
         `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, user_agents, users CASCADE`
       )
       Object.assign(slack, {
@@ -296,6 +298,8 @@ describeRealPostgres(
         scopes: 'users:read,users:read.email',
         usersInfoStatus: 200,
         email: MEMBER_U_EMAIL,
+        // The service keeps an `auth.test` answer per token for a minute.
+        botToken: `xoxb-fixture-${randomUUID()}`,
         authCalls: 0,
         usersInfoCalls: 0,
       })
