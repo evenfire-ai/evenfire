@@ -2,13 +2,14 @@
  * Slack's mention tokens in a text: which ones are found, and the text each one
  * is replaced with.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { SlackAdapter } from '../channels/slack'
 import {
   type SlackChannelNameFact,
   SlackDeliveryNames,
+  nameSlackDelivery,
   newSlackUserLookupBudget,
   slackMentionedIds,
 } from '../slackNames'
@@ -158,6 +159,15 @@ describe('Slack mention tokens', () => {
     })
   })
 
+  it('asks for a channel only when one of its tokens has no label to show', () => {
+    expect(
+      slackMentionedIds([
+        '<#C0PRIVATE01|board-only> <#C0NONAME001|\u200b> <#C0PUBLIC001|general>',
+        '<#C0HIDDEN001|> <#C0PUBLIC001>',
+      ]).channelIds
+    ).toEqual(['C0NONAME001', 'C0HIDDEN001', 'C0PUBLIC001'])
+  })
+
   it('scans 10,000 unclosed openings in linear time', () => {
     const text = `${'<@U1|'.repeat(10_000)}<@U0PERSON002>`
     const startedAt = performance.now()
@@ -169,6 +179,10 @@ describe('Slack mention tokens', () => {
 
 describe('what conversations.info says about a mentioned channel', () => {
   const PUBLIC_FLAGS = { is_private: false, is_group: false, is_im: false, is_mpim: false }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
 
   it.each([
     ['every flag false', PUBLIC_FLAGS, '#general'],
@@ -214,7 +228,26 @@ describe('what conversations.info says about a mentioned channel', () => {
     expect(slack.asked).toEqual(['C0PUBLIC001'])
   })
 
+  it('labelled channels take no call from a channel without a label', async () => {
+    slack.asked.length = 0
+    slack.channel = { id: 'C0PUBLIC001', name: 'general', ...PUBLIC_FLAGS }
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
+    const rooms = Array.from({ length: 10 }, (_, n) => n)
+    const text = `${rooms.map(n => `<#C0LABEL00${n}|room-${n}>`).join(' ')} <#C0PUBLIC001>`
+    const names = await nameSlackDelivery(
+      { senderId: 'USLACKBOT', authorIds: [], texts: [text], readChannelId: null },
+      adapter.lookUpNames.bind(adapter),
+      newSlackUserLookupBudget()
+    )
+    expect(slack.asked).toEqual(['C0PUBLIC001'])
+    expect(names.replaceMentions(text)).toBe(`${rooms.map(n => `#room-${n}`).join(' ')} #general`)
+  })
+
   it('a name kept from its own read stays private elsewhere, and shows for 24 h after it turns private', async () => {
+    const start = 1_700_000_000_000
+    const ttl = 24 * 60 * 60_000
+    vi.useFakeTimers({ toFake: ['Date'], now: start })
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
     const shown = async (channelId: string, readChannelId: string | null) => {
@@ -233,6 +266,12 @@ describe('what conversations.info says about a mentioned channel', () => {
     slack.channel = { name: 'general', ...PUBLIC_FLAGS, is_private: true }
     expect(await shown('C0PUBLIC001', null)).toBe('#general')
     expect(slack.asked).toEqual(['C0PRIVATE01', 'C0PUBLIC001'])
+    vi.setSystemTime(start + ttl - 1)
+    expect(await shown('C0PUBLIC001', null)).toBe('#general')
+    expect(slack.asked).toEqual(['C0PRIVATE01', 'C0PUBLIC001'])
+    vi.setSystemTime(start + ttl)
+    expect(await shown('C0PUBLIC001', null)).toBe('a private channel')
+    expect(slack.asked).toEqual(['C0PRIVATE01', 'C0PUBLIC001', 'C0PUBLIC001'])
   })
 })
 

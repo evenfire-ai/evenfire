@@ -68,9 +68,9 @@ import {
 } from './slackContextRead'
 import {
   type SlackDeliveryNames,
+  type SlackNameLookup,
   nameSlackDelivery,
   newSlackUserLookupBudget,
-  noSlackNames,
 } from './slackNames'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
@@ -3043,7 +3043,12 @@ export class ChannelReader {
           continue
         }
 
-        const lookUpSlackNames = adapter?.lookUpNames?.bind(adapter) ?? noSlackNames
+        // Called for Slack messages only. The Slack adapter always has the method:
+        // without it the message fails here, before any turn runs without names.
+        const lookUpSlackNames: SlackNameLookup = async (request, budget) => {
+          if (!adapter.lookUpNames) throw new Error('the Slack adapter cannot look up names')
+          return adapter.lookUpNames(request, budget)
+        }
         let slackNames: SlackDeliveryNames | null = null
 
         // Slack context read (PR11): a mention outside a 1:1 DM reads its thread

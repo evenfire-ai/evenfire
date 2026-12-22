@@ -66,7 +66,7 @@ export interface SlackNameRequest {
   channelIds: readonly string[]
 }
 
-/** Never rejects: an id it got no answer about has no key. */
+/** Does not reject for an id it got no answer about: that id has no key. */
 export type SlackNameLookup = (
   request: SlackNameRequest,
   budget: SlackUserLookupBudget
@@ -126,7 +126,15 @@ export function slackPersonName(user: unknown): string | null {
 const MENTION_TOKEN =
   /<(?:@([UW][A-Z0-9]{1,29})|#([CDG][A-Z0-9]{1,29})|!subteam\^S[A-Z0-9]{1,29})(?:\|([^<>]*))?>/g
 
-/** The distinct people and channels the texts mention, in the order they appear. */
+/** The label of a channel token as it is shown, or null when it has none to show. */
+function channelTokenLabel(tokenLabel: string | undefined): string | null {
+  return tokenLabel ? normalizeSlackName(tokenLabel) : null
+}
+
+/**
+ * The distinct people the texts mention, and the channels they mention at least
+ * once without a label to show, in the order they appear.
+ */
 export function slackMentionedIds(texts: Iterable<string>): {
   userIds: string[]
   channelIds: string[]
@@ -134,9 +142,9 @@ export function slackMentionedIds(texts: Iterable<string>): {
   const userIds = new Set<string>()
   const channelIds = new Set<string>()
   for (const text of texts) {
-    for (const [, userId, channelId] of text.matchAll(MENTION_TOKEN)) {
+    for (const [, userId, channelId, tokenLabel] of text.matchAll(MENTION_TOKEN)) {
       if (userId) userIds.add(userId)
-      if (channelId) channelIds.add(channelId)
+      if (channelId && !channelTokenLabel(tokenLabel)) channelIds.add(channelId)
     }
   }
   return { userIds: [...userIds], channelIds: [...channelIds] }
@@ -159,8 +167,9 @@ export class SlackDeliveryNames {
 
   /**
    * `userIds` get their labels in the order given. `readChannelId` is the channel
-   * a context read is reading, or null when the delivery reads none: the name of
-   * a private channel is shown only in a read of that channel.
+   * a context read is reading, or null when the delivery reads none: the name
+   * Slack gives for a private channel is shown only in a read of that channel.
+   * A label inside the mention token is shown anywhere: Slack put it there.
    */
   constructor(
     userIds: Iterable<string>,
@@ -194,7 +203,7 @@ export class SlackDeliveryNames {
   }
 
   private channelText(channelId: string, tokenLabel: string | undefined): string {
-    const label = tokenLabel ? normalizeSlackName(tokenLabel) : null
+    const label = channelTokenLabel(tokenLabel)
     if (label) return `#${label}`
     const fact = this.facts.channels.get(channelId)
     if (!fact) return 'a channel'
@@ -228,9 +237,6 @@ export class SlackDeliveryNames {
       : readable
   }
 }
-
-/** A lookup that knows no name, for an adapter that has none: every id stays unnamed. */
-export const noSlackNames: SlackNameLookup = async () => ({ users: new Map(), channels: new Map() })
 
 export interface SlackDeliveryNamesInput {
   /** The sender of the delivery. */
