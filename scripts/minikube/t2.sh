@@ -308,8 +308,11 @@ run_t1() {
     return 0
   fi
   printf '[minikube-t2] T1: Real PostgreSQL suites\n'
+  # Only file progress goes directly to the caller. Keep the verdict and
+  # cleanup diagnostics on a regular file so an interrupt cannot kill a
+  # downstream reader and leave the restoring child writing to a closed pipe.
   if T2_SKIP_LOCK=true T2_LOCK_TOKEN="$T2_LOCK_TOKEN" CONTROL_API_REAL_PG_CONTEXT="$T2_CONTEXT" MINIKUBE_PROFILE="$T2_PROFILE" \
-    bash "$T2_PROJECT_DIR/scripts/e2e/minikube-real-postgres.sh" >"$T2_T1_OUTPUT" 2>&1; then
+    bash "$T2_PROJECT_DIR/scripts/e2e/minikube-real-postgres.sh" --progress-fd3 3>&1 >"$T2_T1_OUTPUT" 2>&1; then
     cat "$T2_T1_OUTPUT"
     local t1_status t1_tests t1_passed t1_pending t1_expected_files t1_reported_files t1_duration t1_evidence
     t1_status="$(awk -F= '$1 == "T1_STATUS" { value=$2 } END { print value }' "$T2_T1_OUTPUT")"

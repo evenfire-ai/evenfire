@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# T1 must keep the Vitest JSON reporter parseable after redaction and must print
-# the file-level message of a suite that failed before any test ran. Only the
-# T1 function definitions are sourced; nothing here touches a cluster or Docker.
+# Check live progress, JSON redaction, early failures and the cleanup verdict.
+# Only T1 definitions are sourced. Nothing touches a cluster or Docker.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -295,16 +294,42 @@ PY
   RUN_FILE="$run_file" RUN_DSN_SCHEME="$dsn_scheme" RUN_BEARER="$run_bearer" NPM_MARKER="$npm_marker"
   RUN_PASSWORD="$run_password"
   export RUN_FILE RUN_DSN_SCHEME RUN_BEARER NPM_MARKER RUN_PASSWORD
+  export RUN_OUT="$TEST_DIR/run-suite.out"
   npm() {
-    local output_file=''
+    local output_file='' progress_reporter='' deadline
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --outputFile=*) output_file="${1#--outputFile=}" ;;
+        --reporter=*/t1-progress-reporter.mjs) progress_reporter="${1#--reporter=}" ;;
       esac
       shift
     done
     printf 'npm stand-in ran\n' >"$NPM_MARKER"
     printf 'vitest log: connect refused for %s\n' "$RUN_PASSWORD"
+    printf 'T1-PROGRESS start 1 0 unselected.realPostgres.test.ts\n'
+    printf 'T1-PROGRESS start 1 0 early.realPostgres.test.ts %s\n' "$RUN_PASSWORD"
+    # Exercise the actual Vitest hooks without a database or a 30-second wait.
+    node --input-type=module - "$progress_reporter" <<'JS'
+import { mock } from 'node:test'
+import { pathToFileURL } from 'node:url'
+const { default: Reporter } = await import(pathToFileURL(process.argv[2]))
+const reporter = new Reporter()
+const file = { relativeModuleId: 'early.realPostgres.test.ts', state: () => 'failed' }
+mock.timers.enable({ apis: ['setInterval'] })
+mock.method(performance, 'now', () => 0)
+reporter.onTestModuleQueued(file)
+performance.now.mock.mockImplementation(() => 30_000)
+mock.timers.tick(30_000)
+reporter.onTestModuleEnd(file)
+mock.timers.tick(30_000)
+reporter.onTestRunEnd()
+JS
+    # Do not let the child write its JSON until progress is visible to the caller.
+    deadline=$((SECONDS + 5))
+    until grep -Fq 'file=1/1 running early.realPostgres.test.ts elapsed=30s' "$RUN_OUT"; do
+      [ "$SECONDS" -lt "$deadline" ] || return 1
+      sleep 0.05
+    done
     python3 - "$output_file" <<'PY'
 import json
 import os
@@ -347,6 +372,7 @@ PY
     trap - EXIT INT TERM
     PROJECT_DIR="$RUN_PROJECT"
     T1_TMP_DIR="$RUN_TMP"
+    T1_PROGRESS_FD=3
     T1_REDACT_PASSWORD="$RUN_PASSWORD"
     # Production T1 always calls t2_evidence_init before any suite runs.
     T2_EVIDENCE_DIR="$RUN_EVIDENCE"
@@ -354,9 +380,15 @@ PY
     # real-selector contract in password-recovery-suite-contract.test.mjs.
     list_real_pg_files() { printf "%s\n" "$RUN_FILE"; }
     run_suite control-api isolated "$1"
-  ' bash "$dsn_scheme://isolated" >"$TEST_DIR/run-suite.out" 2>"$run_err"
+  ' bash "$dsn_scheme://isolated" 3>"$RUN_OUT" >"$TEST_DIR/result.out" 2>"$run_err"
   run_status=$?
   [ -s "$npm_marker" ] || fail 'the npm stand-in never ran (liveness witness missing)'
+  grep -Fq 'file=1/1 start early.realPostgres.test.ts elapsed=0s' "$RUN_OUT" || fail 'missing file start'
+  [ "$(grep -Fc 'file=1/1 running ' "$RUN_OUT")" -eq 1 ] || fail 'missing or stale progress heartbeat'
+  grep -Fq 'file=1/1 failed early.realPostgres.test.ts elapsed=30s' "$RUN_OUT" || fail 'missing file result'
+  grep -Fq "$run_password" "$RUN_OUT" && fail 'raw test output reached live progress'
+  grep -Fq 'unselected.realPostgres.test.ts' "$RUN_OUT" && fail 'an unselected file reached live progress'
+  grep -Fq 'file=1/1' "$TEST_DIR/result.out" && fail 'file progress was replayed with the final verdict'
   # The failing lane keeps its durable projection, and the projection carries
   # no secret from the reporter's free-text message.
   projection="$RUN_EVIDENCE/logs/t1-control-api-isolated.results.json"
@@ -388,7 +420,27 @@ PY
   grep -Fq "$run_password" "$run_err" && fail 'the password reached the run_suite failure output'
   grep -Fq "$run_bearer" "$run_err" && fail 'the bearer token reached the run_suite failure output'
   unset -f npm
+
+  # T1 only announces success after cleanup, including lock release.
+  finish_t1() (
+    local restore_status="$1" release_status="$2"
+    T1_STATUS=PASS
+    T1_TMP_DIR=''
+    stop_control_postgres_forward() { return 0; }
+    stop_isolated_postgres() { return 0; }
+    cleanup_t1_docker_env() { return 0; }
+    restore_gfs_runtime_credentials() { return "$restore_status"; }
+    t2_evidence_write() { :; }
+    t2_lock_release() { return "$release_status"; }
+    cleanup_t1 0
+  )
+  finish_t1 0 0 >"$TEST_DIR/cleanup.out" || fail 'clean T1 did not succeed'
+  grep -Fxq 'T1_STATUS=PASS' "$TEST_DIR/cleanup.out" || fail 'clean T1 did not print success'
+  for restore in 0 1; do
+    finish_t1 "$restore" "$((1 - restore))" >"$TEST_DIR/cleanup.out" && fail 'T1 accepted a failed cleanup'
+    grep -Fq 'T1_STATUS=PASS' "$TEST_DIR/cleanup.out" && fail 'T1 printed success before cleanup'
+  done
   exit 0
 ) || fail 'T1 reporter sanitization or failure dump contract broken'
 
-printf 'PASS: T1 reporter stays valid JSON after redaction and prints pre-test failure reasons\n'
+printf 'PASS: T1 streams file progress, redacts diagnostics and waits for cleanup before success\n'

@@ -48,6 +48,7 @@ T1_EXPECTED_FILES=0
 T1_REPORTED_FILES=0
 T1_STARTED_SECONDS="$SECONDS"
 T1_DURATION_SECONDS=0
+T1_PROGRESS_FD=1
 # Armed just before the Real PostgreSQL suites run. The exit trap must not
 # reconcile cluster credentials for a run that never reached the suites
 # (e.g. a failed precondition, or this file being sourced by a harness test).
@@ -212,6 +213,9 @@ cleanup_t1() {
     t2_evidence_write T1 FAIL "Real PostgreSQL suites passed but cleanup failed; cleanup=FAIL"
   fi
   t2_lock_release "$status" || status=$?
+  if [ "$status" -eq 0 ] && [ "$T1_STATUS" = PASS ]; then
+    print_t1_result
+  fi
   exit "$status"
 }
 trap cleanup_t1 EXIT
@@ -454,6 +458,27 @@ for test_result in result.get("testResults", []):
 PY
 }
 
+# Never stream npm output or assertion text before redaction. Only relay
+# fixed fields for a selected file. Preserve everything else for diagnostics.
+stream_t1_progress() {
+  python3 -u -c '
+import re
+import sys
+
+log_file, package, lane, *files = sys.argv[1:]
+selected = set(files)
+event = re.compile(rb"T1-PROGRESS (start|running|passed|failed|skipped) ([1-9][0-9]{0,5}) ([0-9]{1,9}) ([A-Za-z0-9_./-]+)\n")
+with open(log_file, "wb") as log:
+    for line in sys.stdin.buffer:
+        match = event.fullmatch(line)
+        if match and match[4].decode() in selected and int(match[2]) <= len(files):
+            state, index, seconds, file = (field.decode() for field in match.groups())
+            print(f"[minikube-t1] {package} {lane} file={index}/{len(files)} {state} {file} elapsed={seconds}s")
+        else:
+            log.write(line)
+' "$@"
+}
+
 run_suite() {
   local package="$1" lane="$2" admin_url="$3"
   local expected_files=0 reported_files=0 file log_file json_file stats selection
@@ -491,13 +516,13 @@ run_suite() {
   fi
 
   if [ "$package" = control-api ]; then
-    printf '[minikube-t1] private producer PostgreSQL lanes: NOT_RUN; see docs/testing/password-recovery-private-postgres.md\n'
+    printf '[minikube-t1] private producer PostgreSQL lanes: NOT_RUN; see docs/testing/password-recovery-private-postgres.md\n' >&"$T1_PROGRESS_FD"
     t2_evidence_write private-producer NOT_RUN 'Member Registration producer suites require the separate private PostgreSQL lane'
   fi
   log_file="$T1_TMP_DIR/$(printf '%s' "$package-$lane" | tr / _).log"
   json_file="$T1_TMP_DIR/$(printf '%s' "$package-$lane" | tr / _).json"
   printf '[minikube-t1] running %s %s Real PostgreSQL suites (%s files)\n' \
-    "$package" "$lane" "$expected_files"
+    "$package" "$lane" "$expected_files" >&"$T1_PROGRESS_FD"
   # T1 requires both a complete green JSON reporter and a successful process
   # exit. A reporter can be written before Vitest/npm fails during teardown,
   # worker shutdown, OOM handling, or signal cleanup; accepting that partial
@@ -508,8 +533,9 @@ run_suite() {
     CONTROL_API_REAL_PG_ADMIN_URL="$admin_url" \
     CONTROL_API_REAL_PG_REQUIRED=1 FORCE_COLOR=0 NO_COLOR=1 VITEST_MAX_WORKERS=1 \
       npm test -- --run --no-file-parallelism --maxWorkers=1 \
-        "${vitest_filters[@]}" --reporter=json --outputFile="$json_file"
-  ) >"$log_file" 2>&1 || suite_status=$?
+        "${vitest_filters[@]}" --reporter=json --reporter="$SCRIPT_DIR/t1-progress-reporter.mjs" --outputFile="$json_file"
+  ) 3>&- 2>&1 | stream_t1_progress "$log_file" "$package" "$lane" "${vitest_filters[@]}" \
+    >&"$T1_PROGRESS_FD" || suite_status=$?
   sanitize_file "$log_file"
   sanitize_file "$json_file"
   [ -s "$json_file" ] || {
@@ -605,10 +631,11 @@ PY
   fi
   suite_duration_seconds=$((SECONDS - suite_started_seconds))
   printf '[minikube-t1] PASS %s %s files=%s/%s tests=%s skipped=0 duration=%ss\n' \
-    "$package" "$lane" "$reported_files" "$expected_files" "$passed_tests" "$suite_duration_seconds"
+    "$package" "$lane" "$reported_files" "$expected_files" "$passed_tests" "$suite_duration_seconds" >&"$T1_PROGRESS_FD"
 }
 
 main() {
+  if [ "${1:-}" = --progress-fd3 ]; then T1_PROGRESS_FD=3; fi
   require_t1_commands
   t2_require_commands
   t2_repo_metadata
@@ -723,15 +750,17 @@ print("postgresql://" + quote(user.decode(), safe="") + ":" + quote(password.dec
       'isolated T1 Docker runtime cleanup failed'
   fi
   T1_STATUS=PASS
-  # PASS evidence is finalized by cleanup_t1 only after the profile restore and
-  # lock release path has completed successfully.
+}
+
+# Live output must not announce T1 success before profile restore and lock release.
+print_t1_result() {
   printf 'T1_STATUS=%s\n' "$T1_STATUS"
   printf 'T1_TESTS=%s\n' "$T1_TOTAL_TESTS"
   printf 'T1_PASSED_TESTS=%s\n' "$T1_PASSED_TESTS"
   printf 'T1_PENDING_TESTS=%s\n' "$T1_PENDING_TESTS"
   printf 'T1_EXPECTED_FILES=%s\n' "$T1_EXPECTED_FILES"
   printf 'T1_REPORTED_FILES=%s\n' "$T1_REPORTED_FILES"
-  printf 'T1_DURATION_SECONDS=%s\n' "$((SECONDS - T1_STARTED_SECONDS))"
+  printf 'T1_DURATION_SECONDS=%s\n' "$T1_DURATION_SECONDS"
   printf 'T1_EVIDENCE=%s\n' "$T2_EVIDENCE_FILE"
   printf '[minikube-t1] T1 PASS: Real PostgreSQL executed against the verified local profile\n'
 }
