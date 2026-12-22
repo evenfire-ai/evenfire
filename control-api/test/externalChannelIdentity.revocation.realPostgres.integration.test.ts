@@ -10,7 +10,9 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
+import { EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS } from '../src/services/advisoryLockClasses.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
+import { lockExternalChannelIdentityKey } from '../src/services/externalChannelIdentityKeyLock.js'
 import {
   disableIdentityByIdForUser,
   listActiveIdentitiesWithoutAccount,
@@ -1052,6 +1054,83 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ])
       expect(await accountSnapshot()).toEqual(rowsBefore)
     })
+
+    it.each([
+      ['slack', WORKSPACE, SENDER],
+      ['teams', TEAMS_FIXTURE.tenantId, TEAMS_OBJECT_ID.toLowerCase()],
+    ] as const)(
+      'a %s delete waits for the key lock and writes nothing when the identity ended meanwhile',
+      async (medium, scope, account) => {
+        const ana = await insertUser('ana@example.test')
+        const bob = await insertUser('bob@example.test')
+        const insertIdentityOf = `INSERT INTO external_channel_identities
+             (user_id, medium, provider_scope_id, provider_account_id, origin)
+           VALUES ($1, $2, $3, $4, 'code')
+           RETURNING id`
+        const inserted = await pool.query<{ id: string }>(insertIdentityOf, [
+          ana,
+          medium,
+          scope,
+          account,
+        ])
+        const identityId = inserted.rows[0]!.id
+
+        const writer = await pool.connect()
+        let deleted: Promise<boolean>
+        try {
+          await writer.query('BEGIN')
+          await lockExternalChannelIdentityKey(writer, medium, {
+            providerScopeId: scope,
+            providerAccountId: account,
+          })
+          deleted = disableIdentityByIdForUser({
+            userId: ana,
+            identityId,
+            reason: 'admin_removal',
+          })
+          // Witness: the delete read the identity and stopped at the key lock.
+          await vi.waitFor(
+            async () => {
+              const { rows } = await pool.query<{ waiting: number }>(
+                `SELECT count(*)::int AS waiting
+                   FROM pg_locks
+                  WHERE locktype = 'advisory' AND NOT granted AND classid = $1::bigint::oid
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+                [EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS]
+              )
+              expect(rows[0]!.waiting).toBe(1)
+            },
+            { timeout: 5_000, interval: 20 }
+          )
+          await writer.query(
+            `UPDATE external_channel_identities
+                SET disabled_at = now(), disabled_reason = 'user_unlink'
+              WHERE id = $1`,
+            [identityId]
+          )
+          await writer.query(insertIdentityOf, [bob, medium, scope, account])
+          await writer.query('COMMIT')
+        } catch (error) {
+          await writer.query('ROLLBACK')
+          throw error
+        } finally {
+          writer.release()
+        }
+
+        await expect(deleted).resolves.toBe(false)
+        const rows = await identities()
+        expect(rows).toHaveLength(2)
+        expect(rows.find(row => row.user_id === ana)).toMatchObject({
+          id: identityId,
+          disabled_reason: 'user_unlink',
+          active: false,
+        })
+        expect(rows.find(row => row.user_id === bob)).toMatchObject({
+          disabled_reason: null,
+          active: true,
+        })
+      }
+    )
   })
 
   describe("the person's list and delete by identity through the medium routes", () => {

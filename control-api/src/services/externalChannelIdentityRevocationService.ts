@@ -1,4 +1,6 @@
 import { pool, withTransaction } from '../db.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
+import { selectIdentitiesOfKeyForUpdate } from './externalChannelIdentityService.js'
 import {
   type ExternalChannelAccountRowKey,
   type ExternalChannelMedium,
@@ -128,11 +130,12 @@ export async function listActiveIdentitiesWithoutAccount(
 
 /**
  * Disables one active identity of the user by its id, with the given reason.
- * The identity is locked by id, user and active state first; false when no
- * such identity exists. When the identity's medium has an adapter, an active
- * account row of the same medium whose scope and account-row key column hold
- * the identity's key (one written after the list was read) refuses the delete
- * with `identity_has_account`, before anything is written.
+ * The key is read from the identity without a lock. The key lock and the
+ * identities of the key are taken next, and the identity is checked again:
+ * false when it does not exist, belongs to another user or has ended by then.
+ * An active account row of the same medium whose scope and account-row key
+ * column hold the identity's key (one written after the list was read) refuses
+ * the delete with `identity_has_account`, before anything is written.
  */
 export async function disableIdentityByIdForUser(params: {
   userId: string
@@ -140,30 +143,36 @@ export async function disableIdentityByIdForUser(params: {
   reason: 'user_unlink' | 'admin_removal'
 }): Promise<boolean> {
   return withTransaction(async db => {
-    const locked = await db.query(
-      `SELECT medium, provider_scope_id, provider_account_id
+    const read = await db.query(
+      `SELECT medium,
+              provider_scope_id AS "providerScopeId",
+              provider_account_id AS "providerAccountId"
          FROM external_channel_identities
-        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
-        FOR UPDATE`,
+        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
       [params.identityId, params.userId]
     )
-    if ((locked.rowCount ?? 0) === 0) return false
-    const identity = locked.rows[0] as {
+    if ((read.rowCount ?? 0) === 0) return false
+    const { medium, ...key } = read.rows[0] as {
       medium: string
-      provider_scope_id: string
-      provider_account_id: string
+      providerScopeId: string
+      providerAccountId: string
     }
-    const adapter = externalChannelMediumAdapterFor(identity.medium)
-    if (adapter) {
-      const activeRows = await db.query(
-        `SELECT 1
-           FROM workflow_approval_medium_accounts account
-          WHERE ${activeAccountRowOfKey(adapter, '$1', '$2', '$3')}
-          LIMIT 1`,
-        [adapter.medium, identity.provider_scope_id, identity.provider_account_id]
-      )
-      if ((activeRows.rowCount ?? 0) > 0) throw new Error('identity_has_account')
-    }
+    const adapter = externalChannelMediumAdapterFor(medium)
+    if (!adapter) throw new Error(`unsupported_external_channel_medium: ${medium}`)
+    await lockExternalChannelIdentityKey(db, adapter.medium, key)
+    const identities = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
+    const stillActive = identities.some(
+      row => row.id === params.identityId && row.userId === params.userId && row.disabledAt === null
+    )
+    if (!stillActive) return false
+    const activeRows = await db.query(
+      `SELECT 1
+         FROM workflow_approval_medium_accounts account
+        WHERE ${activeAccountRowOfKey(adapter, '$1', '$2', '$3')}
+        LIMIT 1`,
+      [adapter.medium, key.providerScopeId, key.providerAccountId]
+    )
+    if ((activeRows.rowCount ?? 0) > 0) throw new Error('identity_has_account')
     await db.query(
       `UPDATE external_channel_identities
           SET disabled_at = now(), disabled_reason = $2
