@@ -666,13 +666,14 @@ class EmailLinkKeyUnlinked extends Error {
  * hold the key lock, so only a process of an earlier release can write an
  * identity of the key after that read. For that case `linked` carries
  * `created`, false when an identity of the same user won the insert, and `held`
- * also names another user whose identity won it (no row is written for it
- * here). `refused` means no identity and no
- * account row were created: the user is no longer active or no longer has that
- * email, an ended identity blocks the key, or no active identity could be read after
- * the insert. In that last case the delete of the unmatched rows still commits.
- * When this call created the identity and the key then shows a blocking end that
- * the blocked-key check did not see, everything rolls back, that delete included.
+ * also names another user whose identity won it (no row is written for it here).
+ *
+ * `refused` means no identity and no account row were created: the user is no
+ * longer active or no longer has that email, an ended identity blocks the key,
+ * or no active identity could be read after the insert. In that last case the
+ * delete of the unmatched rows still commits. When this call created the identity
+ * and the key then shows a blocking end that the blocked-key check did not see,
+ * everything rolls back and the unmatched rows stay.
  *
  * The user row is read `FOR SHARE`: a user whose committed email already differs
  * is refused at once, a change still uncommitted on a user who matches is waited
