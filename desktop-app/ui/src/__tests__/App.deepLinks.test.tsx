@@ -993,13 +993,13 @@ describe('App deep-link orchestration', () => {
     }
     const service = main.service
     const transportBoundaries = service as unknown as {
-      authClient: { googleLogin: ReturnType<typeof vi.fn> }
+      authClient: { passwordLogin: ReturnType<typeof vi.fn> }
       gfsClient: GfsClient
       bindCurrentChatStore: () => Promise<void>
       updateDesktopGfsUploadState: () => Promise<void>
       migrateLegacyDesktopGfsUploadScopes: () => Promise<void>
     }
-    transportBoundaries.authClient.googleLogin = vi
+    transportBoundaries.authClient.passwordLogin = vi
       .fn()
       .mockResolvedValueOnce({ token: 'synthetic-session-permission-A', me: userA })
       .mockResolvedValueOnce({ token: 'synthetic-session-permission-B', me: userA })
@@ -5689,13 +5689,13 @@ describe('App deep-link orchestration', () => {
       }
       const service = main.service
       const transports = service as unknown as {
-        authClient: { googleLogin: ReturnType<typeof vi.fn> }
+        authClient: { passwordLogin: ReturnType<typeof vi.fn> }
         gfsClient: GfsClient
         bindCurrentChatStore: () => Promise<void>
         updateDesktopGfsUploadState: () => Promise<void>
         migrateLegacyDesktopGfsUploadScopes: () => Promise<void>
       }
-      transports.authClient.googleLogin = vi
+      transports.authClient.passwordLogin = vi
         .fn()
         .mockResolvedValueOnce({ token: 'synthetic-lag-session-A', me: userA })
         .mockResolvedValueOnce({ token: 'synthetic-lag-session-B', me: userA })
@@ -5761,7 +5761,7 @@ describe('App deep-link orchestration', () => {
         requestJson: request as GfsTransport['requestJson'],
         fetchBytes: async () => new ArrayBuffer(0),
       })
-      await service.googleLogin('lag-google-A')
+      await service.passwordLogin('user-a@example.test', 'synthetic-password')
       const publishedGeneration = service.getSessionGeneration()
       const { getController, view, queryClient } = await mountSessionBackedApp(
         userA,
@@ -5839,7 +5839,7 @@ describe('App deep-link orchestration', () => {
         await settleBridge()
       }
       try {
-        await service.googleLogin('lag-google-B')
+        await service.passwordLogin('user-b@example.test', 'synthetic-password')
         const authoritativeGeneration = service.getSessionGeneration()
         expect(authoritativeGeneration).toBeGreaterThan(publishedGeneration)
         expect(getController().sessionGeneration).toBe(publishedGeneration)
@@ -5874,7 +5874,7 @@ describe('App deep-link orchestration', () => {
 
   it('R6-M4 ignores an outgoing preview refresh 401 after replacement publication', async () => {
     const { userA, service } = installSameIdentityLoginFixture()
-    await service.googleLogin('fixture-google-A')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const uri = 'gfs://main/' + 'c'.repeat(32)
     const fileKey = mainDriveKey('file', 'c'.repeat(32))
     // This suite stubs `fetch`; the watch client behind the events talks to its
@@ -5922,7 +5922,7 @@ describe('App deep-link orchestration', () => {
     })
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
     expect(queryClient.isFetching()).toBe(0)
-    await service.googleLogin('fixture-google-B')
+    await service.passwordLogin('user-b@example.test', 'synthetic-password')
     await act(async () => {
       await getController().loadSession({ preserveNav: true })
     })
@@ -6012,7 +6012,7 @@ describe('App deep-link orchestration', () => {
         requestJson: request as GfsTransport['requestJson'],
         fetchBytes: async () => new ArrayBuffer(0),
       })
-      await service.googleLogin('fixture-google-A')
+      await service.passwordLogin('user-a@example.test', 'synthetic-password')
       const generationN = service.getSessionGeneration()
       const { getController, queryClient, view } = await mountSessionBackedApp(
         userA,
@@ -6040,7 +6040,7 @@ describe('App deep-link orchestration', () => {
       try {
         await waitFor(() => expect(sourceParentTokens).toEqual(['synthetic-session-permission-A']))
         expect(view.getByTestId('gfs-session-access').textContent).toBe('active')
-        const replacement = await service.googleLogin('fixture-google-B')
+        const replacement = await service.passwordLogin('user-b@example.test', 'synthetic-password')
         expect(replacement.me).toBe(userA)
         const generationNext = service.getSessionGeneration()
         expect(generationNext).toBeGreaterThan(generationN)
@@ -8365,7 +8365,7 @@ describe('App deep-link orchestration', () => {
         }
       }) as GfsTransport['requestJson'],
     })
-    await service.googleLogin('fixture-google-A')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const issuedN = service.getSessionGeneration()
     const { getController, queryClient, view } = await mountSessionBackedApp(
       userA,
@@ -8428,7 +8428,7 @@ describe('App deep-link orchestration', () => {
     expect(capturedSnapshot).toBe(issuedN)
     // A later server edit advances the resource after the old Move committed.
     serverVersion = 30
-    await service.googleLogin('fixture-google-B')
+    await service.passwordLogin('user-b@example.test', 'synthetic-password')
     const issuedNext = service.getSessionGeneration()
     expect(issuedNext).toBeGreaterThan(issuedN)
     await act(async () => {

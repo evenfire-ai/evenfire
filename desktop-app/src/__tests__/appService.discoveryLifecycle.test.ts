@@ -71,7 +71,7 @@ async function fixture() {
   const discovery = vi.spyOn(AuthClient.prototype, 'getDesktopEnvironment')
   discovery.mockRejectedValueOnce(new Error('initial discovery unavailable'))
   discovery.mockResolvedValue({ externalRestApiBaseUrl: rest, rpcProxyBaseUrl: rpc, appName: 'A' })
-  vi.spyOn(AuthClient.prototype, 'googleLogin').mockResolvedValue(
+  vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue(
     testLoginResult('synthetic-session-a', testSessionMe())
   )
   vi.spyOn(AuthClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
@@ -82,7 +82,7 @@ async function fixture() {
 describe('RPC discovery lifecycle through native producers', () => {
   it('retires pending A metadata when native setup saves B after a failed team transition', async () => {
     const { service, config, AuthClient, discovery } = await fixture()
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     await service.getDependenciesHealth()
     vi.spyOn(AuthClient.prototype, 'switchTeam').mockResolvedValue({
       token: 'synthetic-team-b',
@@ -108,17 +108,19 @@ describe('RPC discovery lifecycle through native producers', () => {
       (service as unknown as { pendingRuntimeConfigDiscovery: unknown })
         .pendingRuntimeConfigDiscovery
     ).toBeNull()
-    vi.spyOn(AuthClient.prototype, 'googleLogin').mockRejectedValue(
+    vi.spyOn(AuthClient.prototype, 'passwordLogin').mockRejectedValue(
       new Error('fixture B login rejected')
     )
-    await expect(service.googleLogin('synthetic-B-google')).rejects.toThrow('B login rejected')
+    await expect(
+      service.passwordLogin('user-b@example.test', 'synthetic-password')
+    ).rejects.toThrow('B login rejected')
     expect(config.config.externalRestApiBaseUrl).toBe(restB)
     expect(config.config.rpcProxyBaseUrl).toBe('')
   })
 
   it('retires pending discovery when a durable RPC endpoint is configured on the same profile', async () => {
     const { service, config, rest } = await fixture()
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     await service.getDependenciesHealth()
     await service.saveRuntimeConfig({
       externalRestApiBaseUrl: rest,
@@ -136,7 +138,7 @@ describe('RPC discovery lifecycle through native producers', () => {
 
   it('drops discovery for A that settles after native setup has selected B', async () => {
     const { service, config, rest, rpc, discovery } = await fixture()
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const response = pending<{
       externalRestApiBaseUrl: string
       rpcProxyBaseUrl: string
@@ -187,7 +189,7 @@ describe('RPC discovery lifecycle through native producers', () => {
     await service.getDependenciesHealth()
     expect(config.config.rpcProxyBaseUrl).toBe('')
     discovery.mockRejectedValue(new Error('subsequent discovery unavailable'))
-    await service.googleLogin('synthetic-interactive-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-interactive-token')
     const nextKey = config.getActiveEnvKey()
     expect(nextKey).not.toBe(key)
     expect(config.config.rpcProxyBaseUrl).toBe(rpc)
@@ -197,59 +199,52 @@ describe('RPC discovery lifecycle through native producers', () => {
     expect(service.getCachedUserId()).toBe('user-a')
   })
 
-  it.each(['Google', 'password'])(
-    'persists pending discovery only in failed %s login cleanup',
-    async kind => {
-      const { service, config, store, discovery, AuthClient, configPath, rpc } = await fixture()
-      await store.setSessionToken('synthetic-saved-session', config.getActiveEnvKey())
-      const me = pending<ReturnType<typeof testSessionMe>>()
-      const started = pending<void>()
-      vi.spyOn(AuthClient.prototype, 'getMe').mockImplementation(() => {
-        started.resolve()
-        return me.promise
-      })
-      const restore = service.getSessionState()
-      await started.promise
-      await service.getDependenciesHealth()
-      const write = fs.writeFile.bind(fs)
-      let rejected = false
-      vi.spyOn(fs, 'writeFile').mockImplementation(async (file, ...args) => {
-        if (String(file) === configPath && !rejected) {
-          rejected = true
-          throw new Error('fixture prelogin persistence denied')
-        }
-        return write(file, ...args)
-      })
-      discovery.mockRejectedValue(new Error('subsequent discovery unavailable'))
-      const loginResponse = pending<ReturnType<typeof testLoginResult>>()
-      const loginStarted = pending<void>()
-      const dispatchLogin = () => {
-        loginStarted.resolve()
-        return loginResponse.promise
+  it('persists pending discovery only in failed password login cleanup', async () => {
+    const { service, config, store, discovery, AuthClient, configPath, rpc } = await fixture()
+    await store.setSessionToken('synthetic-saved-session', config.getActiveEnvKey())
+    const me = pending<ReturnType<typeof testSessionMe>>()
+    const started = pending<void>()
+    vi.spyOn(AuthClient.prototype, 'getMe').mockImplementation(() => {
+      started.resolve()
+      return me.promise
+    })
+    const restore = service.getSessionState()
+    await started.promise
+    await service.getDependenciesHealth()
+    const write = fs.writeFile.bind(fs)
+    let rejected = false
+    vi.spyOn(fs, 'writeFile').mockImplementation(async (file, ...args) => {
+      if (String(file) === configPath && !rejected) {
+        rejected = true
+        throw new Error('fixture prelogin persistence denied')
       }
-      vi.spyOn(AuthClient.prototype, 'googleLogin').mockImplementation(dispatchLogin)
-      vi.spyOn(AuthClient.prototype, 'passwordLogin').mockImplementation(dispatchLogin)
-      const login =
-        kind === 'Google'
-          ? service.googleLogin('synthetic-google')
-          : service.passwordLogin('user@example.test', 'fixture-password')
-      const result = login.catch(error => error as Error)
-      await loginStarted.promise
-      me.resolve(testSessionMe())
-      await restore
-      expect(config.config.rpcProxyBaseUrl).toBe('')
-      loginResponse.reject(new Error('fixture login rejected'))
-      expect(await result).toMatchObject({ message: 'fixture login rejected' })
-      expect(rejected).toBe(true)
-      expect(config.config.rpcProxyBaseUrl).toBe(rpc)
-      expect(JSON.parse(await fs.readFile(configPath, 'utf8')).rpcProxyBaseUrl).toBe(rpc)
-      expect(service.getCachedUserId()).toBeNull()
+      return write(file, ...args)
+    })
+    discovery.mockRejectedValue(new Error('subsequent discovery unavailable'))
+    const loginResponse = pending<ReturnType<typeof testLoginResult>>()
+    const loginStarted = pending<void>()
+    const dispatchLogin = () => {
+      loginStarted.resolve()
+      return loginResponse.promise
     }
-  )
+    vi.spyOn(AuthClient.prototype, 'passwordLogin').mockImplementation(dispatchLogin)
+    const login = service.passwordLogin('user@example.test', 'fixture-password')
+    const result = login.catch(error => error as Error)
+    await loginStarted.promise
+    me.resolve(testSessionMe())
+    await restore
+    expect(config.config.rpcProxyBaseUrl).toBe('')
+    loginResponse.reject(new Error('fixture login rejected'))
+    expect(await result).toMatchObject({ message: 'fixture login rejected' })
+    expect(rejected).toBe(true)
+    expect(config.config.rpcProxyBaseUrl).toBe(rpc)
+    expect(JSON.parse(await fs.readFile(configPath, 'utf8')).rpcProxyBaseUrl).toBe(rpc)
+    expect(service.getCachedUserId()).toBeNull()
+  })
 
   it('retries discovery persistence after logout ends auth but its config write fails', async () => {
     const { service, config, configPath, store, rest, rpc, discovery, chat } = await fixture()
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     await chat.requireChatStore().createChat('agent-a', 'chat-a')
     const oldKey = config.getActiveEnvKey()
     await service.getDependenciesHealth()
@@ -272,7 +267,7 @@ describe('RPC discovery lifecycle through native producers', () => {
 
   it('recovers discovery after a team switch clears its partially replaced session', async () => {
     const { service, config, store, rpc, AuthClient, discovery } = await fixture()
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const oldKey = config.getActiveEnvKey()
     await service.getDependenciesHealth()
     vi.spyOn(AuthClient.prototype, 'switchTeam').mockResolvedValue({
@@ -294,7 +289,7 @@ describe('RPC discovery lifecycle through native producers', () => {
     'rejects invalid discovered RPC %s and permits a later valid discovery',
     async invalid => {
       const { service, config, rpc, rest, store, discovery, rpcHealth } = await fixture()
-      await service.googleLogin('synthetic-google-token')
+      await service.passwordLogin('user-a@example.test', 'synthetic-password')
       const key = config.getActiveEnvKey()
       discovery.mockResolvedValueOnce({
         externalRestApiBaseUrl: rest,
