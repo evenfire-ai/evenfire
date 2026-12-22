@@ -124,7 +124,8 @@ export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabPr
   async function deleteChannel(name: string) {
     const ok = await confirm({
       title: `Delete external channel "${name}"?`,
-      message: 'Messages from this channel will no longer be routed to this agent.',
+      message:
+        "Messages from this channel will no longer be routed to this agent. Deleting it does not remove anyone's access to the agent.",
       confirmLabel: 'Delete channel',
       tone: 'danger',
     })

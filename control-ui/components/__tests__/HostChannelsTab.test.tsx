@@ -147,6 +147,13 @@ describe('HostChannelsTab', () => {
       )
     })
     expect(confirm).toHaveBeenCalledTimes(1)
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining(
+          "Deleting it does not remove anyone's access to the agent."
+        ),
+      })
+    )
     expect(showToast).toHaveBeenCalledWith('Deleted external channel "support-telegram".', {
       tone: 'success',
     })
