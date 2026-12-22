@@ -248,10 +248,7 @@ function activeIdentity(m: Model, key: Key): ModelIdentity | undefined {
 
 function keyIsBlocked(m: Model, key: Key): boolean {
   const rows = m.identities.filter(row => row.key === key)
-  return (
-    !rows.some(row => row.active) &&
-    rows.some(row => row.reason === 'user_unlink' || row.reason === 'admin_removal')
-  )
+  return !rows.some(row => row.active) && rows.some(row => row.reason !== null)
 }
 
 // The access check reads the channel (its grants) before the gate and the
@@ -363,13 +360,7 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
   }
   const active = activeIdentity(m, key)
   if (active) return yield* finishModel(m, key, bot, active.userId, false, false)
-  if (
-    m.identities.some(
-      row => row.key === key && (row.reason === 'user_unlink' || row.reason === 'admin_removal')
-    )
-  ) {
-    return NOT_FOUND
-  }
+  if (m.identities.some(row => row.key === key && row.reason !== null)) return NOT_FOUND
   // One transaction writes the identity and the projected row of the channel.
   deleteUnmatchedOfKey(m, key)
   m.identities.push({ key, userId: matched.id, origin: 'email', active: true, reason: null })
@@ -1124,13 +1115,13 @@ describeRealPostgres('External channel identity resolve, reference model (real P
           WHERE eci.disabled_at IS NULL AND (u.id IS NULL OR u.lifecycle_state <> 'active')`,
       ],
       [
-        'active email identity of a key that was unlinked',
+        'active email identity of a key that has an ended identity',
         `SELECT a.id FROM external_channel_identities a
            JOIN external_channel_identities d
              ON d.medium = a.medium AND d.provider_scope_id = a.provider_scope_id
             AND d.provider_account_id = a.provider_account_id
           WHERE a.medium = 'slack' AND a.disabled_at IS NULL AND a.origin = 'email'
-            AND d.disabled_reason IN ('user_unlink', 'admin_removal')`,
+            AND d.disabled_reason IN ('user_unlink', 'admin_removal', 'retire')`,
       ],
     ]
     const violations: string[] = []

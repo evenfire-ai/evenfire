@@ -246,7 +246,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     workspace?: string
     objectId?: string
     origin?: 'email' | 'code'
-    disabledReason?: 'user_unlink' | 'admin_removal' | 'retire' | null
+    disabledReason?: 'user_unlink' | 'admin_removal' | 'retire' | 'email_revalidation' | null
   }): Promise<string> {
     const disabled = params.disabledReason ?? null
     const { rows } = await pool.query<{ id: string }>(
@@ -1414,7 +1414,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('blocked, Host and access', () => {
-    it.each(['user_unlink', 'admin_removal'] as const)(
+    it.each(['user_unlink', 'admin_removal', 'retire', 'email_revalidation'] as const)(
       'a key ended with %s answers 404 without a channel or member read and writes nothing',
       async reason => {
         const user = await insertUser(`r31-${reason}@example.test`)

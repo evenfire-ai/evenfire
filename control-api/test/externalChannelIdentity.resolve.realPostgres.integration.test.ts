@@ -1426,7 +1426,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect((await accounts()).every(row => !row.active)).toBe(true)
   })
 
-  it('a retired identity does not block the email match; a user_unlink one does', async () => {
+  it('a key ended with any reason answers 404 without a lookup; a key with no ended identity links', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
@@ -1439,21 +1439,24 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       [ana, WORKSPACE, SENDER]
     )
 
-    // Control: a user_unlink row blocks the key, with no lookup.
-    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
-    expect(slack.authCalls).toBe(0)
-    expect(slack.usersInfoCalls).toBe(0)
+    for (const reason of ['user_unlink', 'admin_removal', 'retire', 'email_revalidation']) {
+      await pool.query(
+        `UPDATE external_channel_identities SET disabled_reason = $2 WHERE id = $1`,
+        [seeded.rows[0]!.id, reason]
+      )
+      await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+      expect(slack.authCalls).toBe(0)
+      expect(slack.usersInfoCalls).toBe(0)
+      expect(await identities()).toEqual([
+        { user_id: ana, origin: 'code', disabled_reason: reason, active: false },
+      ])
+    }
 
-    // The same row disabled by a retire is not an unlink: the lookup runs and
-    // the email link writes a new identity.
-    await pool.query(
-      `UPDATE external_channel_identities SET disabled_reason = 'retire' WHERE id = $1`,
-      [seeded.rows[0]!.id]
-    )
+    // Control: the same sender with no ended identity is looked up and linked.
+    await pool.query(`DELETE FROM external_channel_identities WHERE id = $1`, [seeded.rows[0]!.id])
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
     expect(slack.usersInfoCalls).toBe(1)
     expect(await identities()).toEqual([
-      { user_id: ana, origin: 'code', disabled_reason: 'retire', active: false },
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
     ])
   })

@@ -923,7 +923,7 @@ describeRealPostgres(
       record('code link by another user after the owner unlinked the key', answer)
     })
 
-    it('links the new user created with the address of a deleted user', async () => {
+    it('answers 404 to a new user created with the address of a deleted user until a code links the key', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       await linkMemberUByEmail()
       const actorId = randomUUID()
@@ -945,15 +945,45 @@ describeRealPostgres(
       expect(remaining.rows).toEqual([])
       await insertUser(MEMBER_V, MEMBER_U_EMAIL)
 
+      // The address matches the new user, but the key ended with a retirement:
+      // no lookup runs and nothing is linked by email.
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+      ).resolves.toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+      expect(slack.usersInfoCalls).toBe(1)
+      expect(await identities()).toEqual([
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'retire', active: false },
+      ])
+
+      const session = await createMediumLinkSession({
+        userId: MEMBER_V,
+        medium: 'slack',
+        providerWorkspaceId: WORKSPACE,
+        communicationChannelRef: `${NS}/slack-a`,
+      })
+      await expect(
+        confirmMediumLinkSessionFromReader({
+          nonce: session.nonce,
+          identity: {
+            medium: 'slack',
+            providerUserId: SENDER,
+            providerWorkspaceId: WORKSPACE,
+            providerChannelId: CONV,
+            communicationChannelRef: `${NS}/slack-a`,
+          },
+          adapter: slackChannelMediumAdapter,
+        })
+      ).resolves.toMatchObject({ ok: true })
+
       const answer = await resolveThroughRoute([HOST], {
         providerIdentity: slackIdentity('slack-a'),
       })
 
       expect(answer).toEqual({ status: 200, body: { userId: MEMBER_V } })
-      expect(slack.usersInfoCalls).toBe(2)
+      expect(slack.usersInfoCalls).toBe(1)
       expect(await identities()).toEqual([
         { user_id: MEMBER_U, origin: 'email', disabled_reason: 'retire', active: false },
-        { user_id: MEMBER_V, origin: 'email', disabled_reason: null, active: true },
+        { user_id: MEMBER_V, origin: 'code', disabled_reason: null, active: true },
       ])
       record('new user created with the address of a deleted user', answer)
     })

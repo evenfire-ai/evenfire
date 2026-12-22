@@ -33,6 +33,17 @@ export type ExternalChannelDisableReason =
   | 'retire'
   | 'email_revalidation'
 
+/**
+ * The reasons that stop an email link of a key. A person whose identity ended
+ * with one of them links the key again with a code.
+ */
+const EMAIL_LINK_BLOCKING_REASONS: readonly ExternalChannelDisableReason[] = [
+  'user_unlink',
+  'admin_removal',
+  'retire',
+  'email_revalidation',
+]
+
 export type ResolveExternalChannelSenderInput = {
   providerUserId: string
   providerWorkspaceId: string | null
@@ -345,7 +356,7 @@ async function findActiveIdentityUser(
   return (result.rows[0] as { userId: string } | undefined)?.userId ?? null
 }
 
-/** No active identity of the key, and a user or admin unlink disabled one. */
+/** No active identity of the key, and one ended with a reason that blocks an email link. */
 async function isBlockedKey(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
@@ -353,13 +364,13 @@ async function isBlockedKey(
 ): Promise<boolean> {
   const result = await db.query(
     `SELECT bool_or(disabled_at IS NULL) AS "hasActive",
-            bool_or(disabled_reason IN ('user_unlink', 'admin_removal')) AS "hasUnlink"
+            bool_or(disabled_reason = ANY($4::text[])) AS "hasBlockingEnd"
        FROM external_channel_identities
       WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3`,
-    [adapter.medium, key.providerScopeId, key.providerAccountId]
+    [adapter.medium, key.providerScopeId, key.providerAccountId, EMAIL_LINK_BLOCKING_REASONS]
   )
-  const row = result.rows[0] as { hasActive: boolean | null; hasUnlink: boolean | null }
-  return row.hasActive !== true && row.hasUnlink === true
+  const row = result.rows[0] as { hasActive: boolean | null; hasBlockingEnd: boolean | null }
+  return row.hasActive !== true && row.hasBlockingEnd === true
 }
 
 /** What the last lookup of an unlinked sender found, per receiving channel. */
@@ -630,7 +641,8 @@ type EmailLinkResult =
 
 /**
  * Thrown inside the match transaction to roll it back when the key has an
- * unlink that its blocked-key check did not see.
+ * ended identity that blocks an email link and that its blocked-key check did
+ * not see.
  */
 class EmailLinkKeyUnlinked extends Error {
   constructor() {
@@ -651,10 +663,10 @@ class EmailLinkKeyUnlinked extends Error {
  * active identity the transaction found, or the other user whose identity won
  * the insert (no row is written for it here); `refused` means no identity and no
  * account row were created: the user is no longer active or no longer has that
- * email, an unlink blocked the key, or no active identity could be read after
+ * email, an ended identity blocks the key, or no active identity could be read after
  * the insert. In that last case the delete of the unmatched rows still commits.
- * When this call created the identity and the key then shows an unlink that the
- * blocked-key check did not see, everything rolls back, that delete included.
+ * When this call created the identity and the key then shows a blocking end that
+ * the blocked-key check did not see, everything rolls back, that delete included.
  *
  * The user row is read `FOR SHARE`: a user whose committed email already differs
  * is refused at once, a change still uncommitted on a user who matches is waited
@@ -686,7 +698,8 @@ async function linkIdentityAndAccountByEmail(params: {
       if (active) return { kind: 'held', userId: active.userId }
       if (
         rows.some(
-          row => row.disabledReason === 'user_unlink' || row.disabledReason === 'admin_removal'
+          row =>
+            row.disabledReason !== null && EMAIL_LINK_BLOCKING_REASONS.includes(row.disabledReason)
         )
       ) {
         return { kind: 'refused' }
@@ -696,8 +709,8 @@ async function linkIdentityAndAccountByEmail(params: {
       if (holder === null) return { kind: 'refused' }
       if (holder !== userId) return { kind: 'held', userId: holder }
       // The check above locks only the identities that existed then. One that
-      // was created and unlinked since leaves the key free for this insert.
-      if (inserted && (await keyHasUnlink(db, adapter, key))) throw new EmailLinkKeyUnlinked()
+      // was created and ended since leaves the key free for this insert.
+      if (inserted && (await keyHasBlockingEnd(db, adapter, key))) throw new EmailLinkKeyUnlinked()
       await insertProjectedAccountRow(db, adapter, {
         userId,
         providerUserId: params.providerUserId,
@@ -724,14 +737,14 @@ async function linkIdentityAndAccountByEmail(params: {
     if (!(err instanceof EmailLinkKeyUnlinked)) throw err
     log.warn(
       { communicationChannelRef: params.communicationChannelRef },
-      `${adapter.medium} email link rolled back: the sender was unlinked while it ran`
+      `${adapter.medium} email link rolled back: the sender's link was ended while it ran`
     )
     return { kind: 'refused' }
   }
 }
 
-/** Whether a user or an administrator unlinked an identity of the key. */
-async function keyHasUnlink(
+/** Whether an identity of the key ended with a reason that blocks an email link. */
+async function keyHasBlockingEnd(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
   key: ExternalChannelIdentityKey
@@ -740,9 +753,9 @@ async function keyHasUnlink(
     `SELECT 1
        FROM external_channel_identities
       WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3
-        AND disabled_reason IN ('user_unlink', 'admin_removal')
+        AND disabled_reason = ANY($4::text[])
       LIMIT 1`,
-    [adapter.medium, key.providerScopeId, key.providerAccountId]
+    [adapter.medium, key.providerScopeId, key.providerAccountId, EMAIL_LINK_BLOCKING_REASONS]
   )
   return (result.rowCount ?? 0) > 0
 }
