@@ -947,7 +947,9 @@ export function ChatThread({
                                 : undefined
                           }
                           className={`chat-bubble ${message.role}${message.isError ? ' chat-bubble--error' : ''}${
-                            htmlPreview || hasHtmlArtifactMention || semanticModel.hasMermaidDiagram
+                            htmlPreview ||
+                            hasHtmlArtifactMention ||
+                            semanticModel?.hasMermaidDiagram
                               ? ' chat-bubble--wide'
                               : ''
                           }`}
