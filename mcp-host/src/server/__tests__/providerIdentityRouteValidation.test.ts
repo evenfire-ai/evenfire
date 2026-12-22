@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
+import { submitProviderWorkflowApprovalDecision } from '../../workflow/providerWorkflowApprovalDecisionClient'
 import {
   handleProviderMessageAuthorizationRoute,
   handleProviderWorkflowApprovalDecisionRoute,
@@ -106,6 +107,48 @@ describe('Host provider-identity routes carry and validate providerDirectoryUser
         providerIdentity: expect.objectContaining({ providerDirectoryUserId: OBJECT_ID }),
       })
     )
+  })
+
+  it('a Teams decision reaches control-api with the service address the reader sent', async () => {
+    const providerIdentity = teamsIdentity({
+      providerDirectoryUserId: OBJECT_ID,
+      serviceUrl: SERVICE_URL,
+    })
+    const fetchFake = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response(JSON.stringify({ success: true }), { status: 200 })
+    )
+    type Decision = Parameters<typeof submitProviderWorkflowApprovalDecision>[0]
+    const { captured, res } = makeRes()
+
+    await handleProviderWorkflowApprovalDecisionRoute(
+      req({ approvalRequestId: APPROVAL_ID, decision: 'approve', providerIdentity }),
+      res,
+      makeHandlers({
+        providerWorkflowApprovalDecisionHandler: (decision: Decision) =>
+          submitProviderWorkflowApprovalDecision(
+            decision,
+            {
+              accessToken: 'fixture-access',
+              refreshToken: 'fixture-refresh',
+              baseUrl: 'http://control-api.example.test',
+              hostRef: 'mcp-host/fixture',
+              recipeNamespace: 'mcp-host',
+              recipeName: 'fixture',
+              mcpHostControlToken: 'fixture-control',
+            },
+            fetchFake as unknown as typeof fetch
+          ),
+      }) as never
+    )
+
+    expect(captured.statusCode).toBe(200)
+    expect(fetchFake).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchFake.mock.calls[0]!
+    expect(url).toBe(
+      `http://control-api.example.test/api/v1/workflow-approvals/${APPROVAL_ID}/provider-decision`
+    )
+    expect(JSON.parse(String(init.body))).toEqual({ decision: 'approve', providerIdentity })
   })
 
   it('resolve route refuses a non-GUID object id and passes a GUID through', async () => {
