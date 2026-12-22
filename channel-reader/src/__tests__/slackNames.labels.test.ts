@@ -29,7 +29,7 @@ describe('Slack names and labels', () => {
   it.each(TABLE.names)('shared table: $case', ({ user, name }) => {
     expect(slackPersonName(user)).toBe(name)
     const label = names([[user.id, slackPersonName(user)]]).labelOf(user.id)
-    expect(label).toBe(name ?? 'unnamed person')
+    expect(label).toBe(name ?? 'unnamed account')
     expect(codePoints(label)).toBeGreaterThan(0)
     expect(codePoints(label)).toBeLessThanOrEqual(80)
     expect(label).not.toMatch(REMOVED)
@@ -72,7 +72,7 @@ describe('Slack names and labels', () => {
       ['U0PERSON001', 'Ana (2)'],
       ['U0PERSON002', 'Ana'],
       ['U0PERSON003', 'Ana'],
-      ['U0PERSON004', 'unnamed person'],
+      ['U0PERSON004', 'unnamed account'],
       ['U0PERSON005', null],
       ['U0PERSON006', 'Ana (2)'],
     ])
@@ -80,16 +80,16 @@ describe('Slack names and labels', () => {
       'Ana (2)',
       'Ana',
       'Ana (3)',
-      'unnamed person',
-      'unnamed person (2)',
+      'unnamed account',
+      'unnamed account (2)',
       'Ana (2) (2)',
     ])
   })
 
   it('an id the lookup did not answer gets the unnamed label', () => {
     const labels = names([], ['U0PERSON001', 'U0PERSON002'])
-    expect(labels.labelOf('U0PERSON001')).toBe('unnamed person')
-    expect(labels.labelOf('U0PERSON002')).toBe('unnamed person (2)')
+    expect(labels.labelOf('U0PERSON001')).toBe('unnamed account')
+    expect(labels.labelOf('U0PERSON002')).toBe('unnamed account (2)')
   })
 
   it('a label with its number has at most 80 code points, cut between characters', () => {

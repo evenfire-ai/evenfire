@@ -72,8 +72,8 @@ const REPLACED: Array<[string, string, string]> = [
   ['an enterprise id', '<@W0PERSON003>', '@Cleo'],
   ['the same person twice', '<@U0PERSON002> <@U0PERSON002>', '@Bo @Bo'],
   ['Slackbot', '<@USLACKBOT>', '@Slackbot'],
-  ['a person without a name', '<@U0NONAME001>', '@unnamed person'],
-  ['a person nobody answered about', '<@U0UNKNOWN01>', '@unnamed person'],
+  ['a person without a name', '<@U0NONAME001>', '@unnamed account'],
+  ['a person nobody answered about', '<@U0UNKNOWN01>', '@unnamed account'],
   ['a name shaped like a mention', '<@U0TOKEN0001>', '@@U0PERSON001'],
   ['a labelled channel', '<#C0PRIVATE01|general>', '#general'],
   ['a channel label with invisible characters', '<#C0PRIVATE01|gen\u200beral\n>', '#general'],
@@ -144,7 +144,7 @@ describe('Slack mention tokens', () => {
   it('an id of 30 characters is a token', () => {
     const id = `U${'A'.repeat(29)}`
     expect(slackMentionedIds([`<@${id}>`]).userIds).toEqual([id])
-    expect(replace(`<@${id}>`)).toBe('@unnamed person')
+    expect(replace(`<@${id}>`)).toBe('@unnamed account')
   })
 
   it('finds each id once, in the order of the texts', () => {

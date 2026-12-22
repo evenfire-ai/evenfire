@@ -167,7 +167,7 @@ describe('Slack context read of every notice kind (J-M2a, S5)', () => {
           ts: message.ts,
           author: 'evenfire_notice',
           authorId: THIS_BOT,
-          authorName: 'unnamed person',
+          authorName: 'unnamed account',
           text,
           noticeKind: kind,
         },

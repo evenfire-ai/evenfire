@@ -809,7 +809,7 @@ model along with the message, as context only.
   conversation read it does the same for the authors and the texts of the
   messages it includes; messages left out are not named. A person or app is
   shown with its Slack display name, else its full name, else as
-  `unnamed person`; when two of them share a name in one message, the second is
+  `unnamed account`; when two of them share a name in one message, the second is
   shown with ` (2)`. A private channel other than the one being read is shown as
   `a private channel` unless Slack sent its name with the mention, and a channel
   whose name Slack did not give as `a channel`. A user group is not looked up: it

@@ -69,9 +69,9 @@ describe('the calls of one delivery', () => {
 
     expect(checks()).toEqual([...people].reverse().slice(0, 50))
     expect(nameCalls()).toEqual([])
-    expect(message.senderName).toBe('unnamed person')
+    expect(message.senderName).toBe('unnamed account')
     const [root, ...replies] = message.channelContext!.messages
-    expect(root!.authorName).toBe('unnamed person (2)')
+    expect(root!.authorName).toBe('unnamed account (2)')
     expect(replies.map(reply => reply.authorName)).toEqual(
       people.slice(10).map(id => `Name of ${id}`)
     )
@@ -102,7 +102,7 @@ describe('the calls of one delivery', () => {
       const message = (await deliver())!
       expect(checks()).toHaveLength(50 * read)
       expect(nameCalls()).toEqual([])
-      expect(message.senderName).toBe('unnamed person')
+      expect(message.senderName).toBe('unnamed account')
       vi.setSystemTime(Date.now() + 10 * MINUTE + 1)
     }
   })
@@ -148,7 +148,7 @@ describe('the calls of one delivery', () => {
       return user(id)
     }
     const { deliver } = await namesReader()
-    expect((await deliver(PLAIN))!.senderName).toBe('unnamed person')
+    expect((await deliver(PLAIN))!.senderName).toBe('unnamed account')
     expect(nameCalls()).toEqual([SENDER_ID])
 
     threadOf(['U0UNLINKED1'])
@@ -181,7 +181,7 @@ describe('the names a connection keeps', () => {
   ])('%s is kept for its time and then asked again', async (_name, ttl, displayName) => {
     slackWorkspace.usersInfo = async id => user(id, displayName)
     const { deliver } = await namesReader()
-    const label = displayName ?? 'unnamed person'
+    const label = displayName ?? 'unnamed account'
     expect((await deliver(PLAIN))!.senderName).toBe(label)
     vi.setSystemTime(Date.now() + ttl - 1)
     expect((await deliver(PLAIN))!.senderName).toBe(label)

@@ -358,7 +358,7 @@ describe('Slack notice marker round trip through the context read (Z-L7)', () =>
         ts: message.ts,
         author: 'evenfire_notice',
         authorId: THIS_BOT,
-        authorName: 'unnamed person',
+        authorName: 'unnamed account',
         text: message.text,
         noticeKind,
       },
@@ -376,7 +376,7 @@ describe('Slack notice marker round trip through the context read (Z-L7)', () =>
         ts: message.ts,
         author: 'member',
         authorId: MEMBER,
-        authorName: 'unnamed person',
+        authorName: 'unnamed account',
         text: message.text,
       },
     ])

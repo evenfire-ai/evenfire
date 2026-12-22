@@ -33,7 +33,7 @@ export const RECORDED_NAMED_DELIVERY = {
         author: 'this_bot',
         authorId: 'U0THISBOT01',
         authorName: 'Evenfire',
-        text: 'I asked @unnamed person.',
+        text: 'I asked @unnamed account.',
       },
       {
         ts: '1765000010.000300',

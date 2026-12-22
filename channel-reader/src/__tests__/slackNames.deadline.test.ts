@@ -72,7 +72,7 @@ it('a message is forwarded at 3,000 ms with the names it has, and no call starts
 
   expect(forwarded).toHaveLength(1)
   expect(forwarded[0]!.senderName).toBe('Ana')
-  expect(forwarded[0]!.readableContent!.startsWith('@unnamed person @unnamed person (2) ')).toBe(
+  expect(forwarded[0]!.readableContent!.startsWith('@unnamed account @unnamed account (2) ')).toBe(
     true
   )
   expect(nameWarnings(warn as never)).toEqual([

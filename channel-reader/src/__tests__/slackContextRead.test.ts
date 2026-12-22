@@ -304,7 +304,7 @@ describe('slackContextRead', () => {
           ts: ROOT_TS,
           author: 'member',
           authorId: rootSender,
-          authorName: 'unnamed person',
+          authorName: 'unnamed account',
           text: 'root text',
           root: true,
         })

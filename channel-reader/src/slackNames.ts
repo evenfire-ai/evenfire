@@ -11,7 +11,7 @@
 export const SLACK_NAME_MAX_CODE_POINTS = 80
 
 /** The label of a person or app whose name is not known. */
-export const SLACK_UNNAMED_LABEL = 'unnamed person'
+export const SLACK_UNNAMED_LABEL = 'unnamed account'
 
 /** Most UTF-16 code units a text may grow to when its mentions are replaced. */
 export const SLACK_READABLE_TEXT_MAX_CHARS = 256_000

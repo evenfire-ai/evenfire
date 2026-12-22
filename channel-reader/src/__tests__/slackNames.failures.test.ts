@@ -91,7 +91,7 @@ function failNames(method: 'users' | 'channels', failure: () => unknown): void {
 
 const unnamed = (count: number) =>
   Array.from({ length: count }, (_, index) =>
-    index === 0 ? 'unnamed person' : `unnamed person (${index + 1})`
+    index === 0 ? 'unnamed account' : `unnamed account (${index + 1})`
   )
 
 describe('a failed name lookup', () => {
@@ -197,7 +197,7 @@ describe('a failed name lookup', () => {
         return user(id)
       }
       const { deliver } = await namesReader()
-      const expected = ['@unnamed person', ...MENTIONED.slice(1).map(id => `@Name of ${id}`)]
+      const expected = ['@unnamed account', ...MENTIONED.slice(1).map(id => `@Name of ${id}`)]
       const content = MENTIONED.map(id => `<@${id}>`).join(' ')
 
       for (const _delivery of [1, 2]) {
@@ -225,7 +225,7 @@ describe('a failed name lookup', () => {
     expect(slackWorkspace.asked('users.info', READ_CLIENT)).toEqual([UNLINKED_ID])
     expect(slackWorkspace.asked('users.info', NAME_CLIENT)).toEqual(asked)
     expect(message.senderName).toBe(`Name of ${MEMBER_IDS[0]}`)
-    expect(message.readableContent).toMatch(/^@unnamed person \(\d\) #general$/)
+    expect(message.readableContent).toMatch(/^@unnamed account \(\d\) #general$/)
     expect(message.channelContext!.messages.map(m => m.author)).toEqual(['member', 'this_bot'])
     expect(message.channelContext!.omittedOutside).toBe(1)
   })
