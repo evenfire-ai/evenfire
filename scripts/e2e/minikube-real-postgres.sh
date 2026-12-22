@@ -49,6 +49,8 @@ T1_REPORTED_FILES=0
 T1_STARTED_SECONDS="$SECONDS"
 T1_DURATION_SECONDS=0
 T1_PROGRESS_FD=1
+T1_GFS_SELECTION=""
+T1_PLANNED_FILES=0
 # Armed just before the Real PostgreSQL suites run. The exit trap must not
 # reconcile cluster credentials for a run that never reached the suites
 # (e.g. a failed precondition, or this file being sourced by a harness test).
@@ -271,6 +273,7 @@ PY
 
 sanitize_file() {
   local file="$1"
+  local -x T1_REPORT_PACKAGE_ROOT="${2:-}"
   [ -f "$file" ] || return 0
   T1_REDACT_PASSWORD="${T1_REDACT_PASSWORD:-${PG_PASSWORD:-}}" python3 - "$file" <<'PY'
 from pathlib import Path
@@ -281,6 +284,17 @@ import re
 import sys
 path = Path(sys.argv[1])
 text = path.read_text(errors="replace")
+if os.environ.get("T1_REPORT_PACKAGE_ROOT") and text:
+    # Vitest reports absolute paths. Drop only the exact package prefix before
+    # redaction, which could otherwise change the checkout directory. Keep
+    # subdirectories and foreign paths for the physical file check below.
+    root = Path(os.environ["T1_REPORT_PACKAGE_ROOT"]).resolve()
+    report = json.loads(text)
+    for item in report.get("testResults") or []:
+        name = item.get("name") if isinstance(item, dict) else None
+        if isinstance(name, str) and Path(name).is_relative_to(root):
+            item["name"] = Path(name).relative_to(root).as_posix()
+    text = json.dumps(report, ensure_ascii=False)
 password = os.environ.get("T1_REDACT_PASSWORD", "")
 if password:
     # Every spelling the password can take in a log or in the Vitest JSON
@@ -338,6 +352,18 @@ list_real_pg_files() {
   fi
   find "$PROJECT_DIR/$package" -type f -name '*realPostgres*.test.ts' \
     ! -name 'realPostgres.requirement.ts' -print | sort
+}
+
+# Discover GFS once, so the first progress line includes both packages.
+select_gfs_suites() {
+  if ! T1_GFS_SELECTION="$(list_real_pg_files gfs-controller)"; then
+    die_t1 REAL_PG_REPORT_INCOMPLETE 'could not select GFS Controller suites'
+    return 1
+  fi
+  if [ -z "$T1_GFS_SELECTION" ]; then
+    T1_NEXT_COMMAND='restore the Real PostgreSQL suite files, then re-run T1'
+    die_t1 ZERO_TESTS_EXECUTED 'no Real PostgreSQL suites were found under gfs-controller (shared)'
+  fi
 }
 
 is_isolated_control_api_file() {
@@ -462,21 +488,50 @@ PY
 # fixed fields for a selected file. Preserve everything else for diagnostics.
 stream_t1_progress() {
   python3 -u -c '
+from collections import deque
 import re
+from statistics import median
 import sys
+from time import monotonic
 
-log_file, package, lane, *files = sys.argv[1:]
+offset, before, total = map(int, sys.argv[1:4])
+log_file, package, lane, *files = sys.argv[4:]
 selected = set(files)
-event = re.compile(rb"T1-PROGRESS (start|running|passed|failed|skipped) ([1-9][0-9]{0,5}) ([0-9]{1,9}) ([A-Za-z0-9_./-]+)\n")
+finished = set()
+recent = deque(maxlen=20)
+started = last = monotonic()
+event = re.compile(rb"T1-PROGRESS (start|running|passed|failed|skipped) ([1-9][0-9]{0,5}) ([0-9]{1,9}) ([A-Za-z0-9_./-]+)(?: cached=([0-9]{1,9}))?\n")
+
+def duration(seconds):
+    mins, secs = divmod(int(seconds), 60)
+    return f"{mins}m{secs:02d}s"
+
 with open(log_file, "wb") as log:
     for line in sys.stdin.buffer:
         match = event.fullmatch(line)
-        if match and match[4].decode() in selected and int(match[2]) <= len(files):
-            state, index, seconds, file = (field.decode() for field in match.groups())
-            print(f"[minikube-t1] {package} {lane} file={index}/{len(files)} {state} {file} elapsed={seconds}s")
-        else:
+        if not match or match[4].decode() not in selected or int(match[2]) > len(files):
             log.write(line)
-' "$@"
+            continue
+        state, index, seconds, file = (field.decode() for field in match.groups()[:4])
+        now = monotonic()
+        if file not in finished and state in ("passed", "failed", "skipped"):
+            finished.add(file)
+            recent.append(now - last)
+            last = now
+        done = before + len(finished)
+        left = len(files) - len(finished)
+        eta = "estimating"
+        if not left:
+            eta = "0s"
+        elif match[5] and int(match[5]) > 0:
+            eta = "~" + duration(int(match[5])) + "(cache)"
+        elif len(recent) == recent.maxlen:
+            # A single slow migration can dominate the mean for many minutes.
+            eta = "~" + duration(max(1, round(median(recent) * left))) + "(recent)"
+        print(f"[minikube-t1] {package} {lane} file={index}/{len(files)} {state} {file} elapsed={seconds}s "
+              f"done={done}/{total} ({100 * done // total}%) left={total - done} "
+              f"t1_elapsed={duration(offset + now - started)} package_eta={eta}")
+' "$((SECONDS - T1_STARTED_SECONDS))" "$T1_REPORTED_FILES" "$T1_PLANNED_FILES" "$@"
 }
 
 run_suite() {
@@ -485,7 +540,9 @@ run_suite() {
   local suite_started_seconds="$SECONDS" suite_duration_seconds=0
   local -a files=() vitest_filters=()
 
-  if ! selection="$(list_real_pg_files "$package")"; then
+  if [ "$package" = gfs-controller ]; then
+    selection="$T1_GFS_SELECTION"
+  elif ! selection="$(list_real_pg_files "$package")"; then
     T1_NEXT_COMMAND='restore the exact PostgreSQL suite manifest and its files, then re-run T1'
     die_t1 REAL_PG_REPORT_INCOMPLETE "PostgreSQL suite inventory could not be validated for $package"
     return 1
@@ -516,6 +573,7 @@ run_suite() {
   fi
 
   if [ "$package" = control-api ]; then
+    T1_PLANNED_FILES=$((expected_files + $(awk 'NF { n++ } END { print n+0 }' <<<"$T1_GFS_SELECTION")))
     printf '[minikube-t1] private producer PostgreSQL lanes: NOT_RUN; see docs/testing/password-recovery-private-postgres.md\n' >&"$T1_PROGRESS_FD"
     t2_evidence_write private-producer NOT_RUN 'Member Registration producer suites require the separate private PostgreSQL lane'
   fi
@@ -536,8 +594,12 @@ run_suite() {
         "${vitest_filters[@]}" --reporter=json --reporter="$SCRIPT_DIR/t1-progress-reporter.mjs" --outputFile="$json_file"
   ) 3>&- 2>&1 | stream_t1_progress "$log_file" "$package" "$lane" "${vitest_filters[@]}" \
     >&"$T1_PROGRESS_FD" || suite_status=$?
-  sanitize_file "$log_file"
-  sanitize_file "$json_file"
+  sanitize_file "$log_file" || return 1
+  if ! sanitize_file "$json_file" "$PROJECT_DIR/$package"; then
+    T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
+    die_t1 REAL_PG_REPORT_INCOMPLETE "could not sanitize the Vitest report for $package ($lane)"
+    return 1
+  fi
   [ -s "$json_file" ] || {
     cat "$log_file" >&2 || true
     T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
@@ -570,8 +632,8 @@ if len(reported) != len(set(reported)):
     print("reporter contains duplicate physical file names", file=sys.stderr)
     sys.exit(2)
 if set(reported) != set(expected):
-    missing = sorted(str(path) for path in set(expected) - set(reported))
-    unexpected = sorted(str(path) for path in set(reported) - set(expected))
+    missing = len(set(expected) - set(reported))
+    unexpected = len(set(reported) - set(expected))
     print(f"reporter physical file mismatch missing={missing} unexpected={unexpected}", file=sys.stderr)
     sys.exit(2)
 total_suites = int(result.get("numTotalTestSuites") or 0)
@@ -589,9 +651,9 @@ print(total_suites, passed_suites, failed_suites, passed_tests, failed_tests,
 PY
   )"; then
     cat "$log_file" >&2 || true
-    cat "$json_file" >&2 || true
     T1_NEXT_COMMAND='inspect the Vitest reporter output, then re-run T1'
     die_t1 REAL_PG_REPORT_INCOMPLETE "Real PostgreSQL reporter did not prove the exact file set for $package ($lane)"
+    return 1
   fi
   read -r total_suites passed_suites failed_suites passed_tests failed_tests \
     pending_files pending_tests total_tests success expected_files reported_files <<< "$stats"
@@ -636,6 +698,7 @@ PY
 
 main() {
   if [ "${1:-}" = --progress-fd3 ]; then T1_PROGRESS_FD=3; fi
+  printf '[minikube-t1] phase=preflight checking local inputs and profile\n' >&"$T1_PROGRESS_FD"
   require_t1_commands
   t2_require_commands
   t2_repo_metadata
@@ -733,10 +796,14 @@ user, password, port = sys.stdin.buffer.read().split(b"\0")[:3]
 print("postgresql://" + quote(user.decode(), safe="") + ":" + quote(password.decode(), safe="") + "@127.0.0.1:" + port.decode() + "/postgres", end="")
 ')"
   require_isolated_control_api_files
+  select_gfs_suites
+  printf '[minikube-t1] phase=setup starting isolated PostgreSQL t1_elapsed=%ss\n' "$((SECONDS - T1_STARTED_SECONDS))" >&"$T1_PROGRESS_FD"
   start_isolated_postgres
   T1_GFS_RESTORE_REQUIRED=true
   run_suite control-api isolated "$ISOLATED_DSN"
   run_suite gfs-controller shared "$ADMIN_DSN"
+  printf '[minikube-t1] phase=cleanup done=%s/%s t1_elapsed=%ss\n' \
+    "$T1_REPORTED_FILES" "$T1_PLANNED_FILES" "$((SECONDS - T1_STARTED_SECONDS))" >&"$T1_PROGRESS_FD"
   unset PG_USER PG_PASSWORD PG_DATABASE T1_REDACT_PASSWORD
   unset ADMIN_DSN ISOLATED_DSN
   if ! stop_isolated_postgres; then

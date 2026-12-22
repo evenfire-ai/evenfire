@@ -2,7 +2,9 @@ import type { Pool } from 'pg'
 
 // Each model owns a disposable database. Between runs only a few rows change,
 // but TRUNCATE users CASCADE rewrites even empty dependent tables. Delete the
-// fixtures in one implicit transaction, preserving the suite's admin actor.
+// fixtures in one implicit transaction. The admin lives in control_admin_users.
+// When a model writes another table, include it here unless these deletes
+// already remove its rows through a cascading foreign key.
 // The retirement FK is RESTRICT, so users must go before their operations.
 export async function resetChannelIdentityModel(pool: Pool): Promise<void> {
   await pool.query(`
