@@ -219,6 +219,30 @@ describe('a failed name lookup', () => {
     }
   )
 
+  it.each(['user_not_found', 'user_not_visible'])(
+    '%s on the account check of a read is kept as unknown, never as a person',
+    async error => {
+      slackWorkspace.usersInfo = async id => {
+        if (id === UNLINKED_ID) throw platformError(error)
+        return user(id)
+      }
+      const { deliver } = await namesReader()
+
+      const message = (await deliver({ content: `<@${UNLINKED_ID}> <@${MENTIONED[0]}>` }))!
+
+      // Asked once, by the account check; the names use that answer.
+      expect(slackWorkspace.asked('users.info', READ_CLIENT)).toContain(UNLINKED_ID)
+      expect(slackWorkspace.asked('users.info', NAME_CLIENT)).not.toContain(UNLINKED_ID)
+      expect(message.mentions).toEqual([
+        { kind: 'unknown', text: '@unnamed account' },
+        { kind: 'person', text: `@Name of ${MENTIONED[0]}` },
+      ])
+      expect(message.channelContext!.mentions).toEqual([
+        { kind: 'unknown', text: '@unnamed account' },
+      ])
+    }
+  )
+
   it('an account check Slack did not answer leaves the names to the kept ones', async () => {
     const { deliver } = await namesReader()
     await deliver({ mentionedTargetBot: false, content: 'first' })

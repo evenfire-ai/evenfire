@@ -14,6 +14,7 @@ const CHANNEL_READER_CONTEXT_READ = resolve(
   __dirname,
   '../../../../channel-reader/src/slackContextRead.ts'
 )
+const CHANNEL_READER_NAMES = resolve(__dirname, '../../../../channel-reader/src/slackNames.ts')
 const MCP_HOST_VALIDATION = resolve(__dirname, '../channelContextValidation.ts')
 
 /** The text between `start` and the first `end` after it; throws when either is missing. */
@@ -54,6 +55,13 @@ const READER_AUTHORS = quotedLiterals(
   sourceSection(CHANNEL_READER_CONTEXT_READ, 'export type SlackContextAuthor =', '\n\n'),
   'channel-reader SlackContextAuthor'
 )
+// SlackMentionKind is SlackUserKind and more kinds, so both types are read.
+const READER_MENTION_KINDS = ['SlackUserKind', 'SlackMentionKind'].flatMap(name =>
+  quotedLiterals(
+    sourceSection(CHANNEL_READER_NAMES, `export type ${name} =`, '\n\n'),
+    `channel-reader ${name}`
+  )
+)
 const HOST_NOTICE_KINDS = quotedLiterals(
   sourceSection(MCP_HOST_VALIDATION, 'const NOTICE_KINDS: ReadonlySet', '])'),
   'mcp-host NOTICE_KINDS'
@@ -61,6 +69,10 @@ const HOST_NOTICE_KINDS = quotedLiterals(
 const HOST_AUTHORS = quotedLiterals(
   sourceSection(MCP_HOST_VALIDATION, 'const AUTHORS: ReadonlySet', '])'),
   'mcp-host AUTHORS'
+)
+const HOST_MENTION_KINDS = quotedLiterals(
+  sourceSection(MCP_HOST_VALIDATION, 'const MENTION_KINDS: ReadonlySet', '])'),
+  'mcp-host MENTION_KINDS'
 )
 
 // Every character of CHANNEL_CONTEXT_LINE_BREAK that JSON does not escape.
@@ -92,6 +104,10 @@ describe("mcp-host's closed sets match channel-reader's kinds", () => {
 
   it('AUTHORS holds exactly the author kinds channel-reader emits', () => {
     expect([...HOST_AUTHORS].sort()).toEqual([...READER_AUTHORS].sort())
+  })
+
+  it('MENTION_KINDS holds exactly the mention kinds channel-reader emits', () => {
+    expect([...HOST_MENTION_KINDS].sort()).toEqual([...READER_MENTION_KINDS].sort())
   })
 
   it.each(READER_AUTHORS)('accepts the author kind %s', author => {
