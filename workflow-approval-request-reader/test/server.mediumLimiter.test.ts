@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net'
 import type { ReaderConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import { verifyTeamsAuthorization } from '../src/teamsAuth.js'
+import { TEAMS_ACTIVITY, teamsOwnMention } from './fixtures/teamsActivities.js'
 import {
   type FakeChannelReader,
   type FakeControlApi,
@@ -142,6 +143,8 @@ function teamsMessage(activityId: string): Record<string, unknown> {
     text: `<at>Fixture Bot</at> status of the deploy ${activityId}`,
     serviceUrl: 'https://smba.trafficmanager.net/amer/',
     from: { id: 'teams-user-1' },
+    recipient: { id: TEAMS_ACTIVITY.botId },
+    entities: [teamsOwnMention()],
     conversation: {
       id: '19:limiter-channel@thread.tacv2;messageid=root-post-1',
       conversationType: 'channel',
