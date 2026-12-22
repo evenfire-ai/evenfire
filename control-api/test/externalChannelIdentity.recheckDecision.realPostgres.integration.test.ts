@@ -131,6 +131,11 @@ const SLACK_USER = 'U0DECIDER'
 const SLACK_CONVERSATION = 'C0DECISIONS'
 const MEMBER_EMAIL = 'decider@example.test'
 const REF: Record<Medium, string> = { slack: TEAMS_FIXTURE.slackRef, teams: TEAMS_FIXTURE.teamsRef }
+/** A second channel of the same Host. */
+const OTHER_REF: Record<Medium, string> = {
+  slack: `${TEAMS_FIXTURE.namespace}/slack-other-fixture`,
+  teams: TEAMS_FIXTURE.otherTeamsRef,
+}
 const SECRET: Record<Medium, string> = {
   slack: TEAMS_FIXTURE.slackSecretName,
   teams: TEAMS_FIXTURE.teamsSecretName,
@@ -345,13 +350,13 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
     })
   }
 
-  function directTarget(medium: Medium): Record<string, string> {
-    const [communicationChannelNamespace, communicationChannelName] = REF[medium].split('/')
+  function directTarget(medium: Medium, ref = REF[medium]): Record<string, string> {
+    const [communicationChannelNamespace, communicationChannelName] = ref.split('/')
     return { hostRef: HOST, communicationChannelNamespace, communicationChannelName }
   }
 
-  function aliasTarget(medium: Medium): Record<string, string> {
-    return { communicationChannelAlias: aliasFor(REF[medium]) }
+  function aliasTarget(medium: Medium, ref = REF[medium]): Record<string, string> {
+    return { communicationChannelAlias: aliasFor(ref) }
   }
 
   /** A member who may decide, with access to the channel of the medium. */
@@ -396,6 +401,24 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
     expect(await accountRows(userId)).toEqual({ active: 1, disabled: 0 })
     testState.timeline.length = 0
     return { userId, identityId: rows[0]!.id }
+  }
+
+  /** Gives the member access to the second channel and an active account row in it. */
+  async function joinOtherChannel(medium: Medium, userId: string): Promise<void> {
+    const options = { name: OTHER_REF[medium].split('/')[1]!, accessUsers: [userId] }
+    gatewayFake.setChannel(
+      medium === 'slack' ? slackFixtureChannel(options) : teamsFixtureChannel(options)
+    )
+    await pool.query(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at)
+       SELECT user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+              $2, now()
+         FROM workflow_approval_medium_accounts WHERE user_id = $1`,
+      [userId, OTHER_REF[medium]]
+    )
+    expect(await accountRows(userId)).toEqual({ active: 2, disabled: 0 })
   }
 
   async function deleteAccountRows(userId: string): Promise<void> {
@@ -560,6 +583,14 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
       [identityId]
     )
     return rows[0] as { reason: string | null; stamped: boolean | null }
+  }
+
+  async function checkedAt(identityId: string): Promise<string> {
+    const { rows } = await pool.query<{ at: string }>(
+      `SELECT email_checked_at::text AS at FROM external_channel_identities WHERE id = $1`,
+      [identityId]
+    )
+    return rows[0]!.at
   }
 
   async function accountRows(userId: string) {
@@ -997,6 +1028,76 @@ describeRealPostgres('recheck of an email link on a decision (real PostgreSQL)',
         expectDecided(decision)
       })
     })
+  })
+
+  // The person is linked, has an account row in both channels, and the Host owns both.
+  it.each([
+    {
+      what: 'a Slack click with the alias of another channel than the bound one',
+      medium: 'slack' as const,
+      boundRef: REF.slack,
+      target: () => aliasTarget('slack', OTHER_REF.slack),
+    },
+    {
+      what: 'a Teams click with the alias of another channel than the bound one',
+      medium: 'teams' as const,
+      boundRef: REF.teams,
+      target: () => aliasTarget('teams', OTHER_REF.teams),
+    },
+    {
+      what: 'a Teams decision with the ref of another channel than the bound one',
+      medium: 'teams' as const,
+      boundRef: REF.teams,
+      target: () => directTarget('teams', OTHER_REF.teams),
+    },
+    {
+      what: 'a Teams click on a request that names no channel',
+      medium: 'teams' as const,
+      boundRef: null,
+      target: () => aliasTarget('teams'),
+    },
+    {
+      what: 'a Teams decision with a ref on a request that names no channel',
+      medium: 'teams' as const,
+      boundRef: null,
+      target: () => directTarget('teams'),
+    },
+  ])('$what is refused with no lookup', async ({ medium, boundRef, target }) => {
+    const { userId, identityId } = await linkedMember(medium)
+    await joinOtherChannel(medium, userId)
+    providerAnswersEmail(medium, 'someone-else@example.test')
+    const lastCheck = await checkedAt(identityId)
+    const clickOf = async (approvalRequestId: string, providerTarget: Record<string, string>) =>
+      medium === 'slack'
+        ? slackDecisionIdentity(providerTarget)
+        : { ...(await teamsButtonIdentity(approvalRequestId)), providerTarget }
+    const approvalRequestId = await createApproval(userId, medium, boundRef)
+    const identity = await clickOf(approvalRequestId, target())
+    gatewayFake.resetCounts()
+
+    const refused = await decide(approvalRequestId, identity)
+
+    expectRefused(refused)
+    expect(startedMethods()).toEqual([])
+    expect(gatewayFake.getSecretCalls).toEqual([])
+    expect(await linkState(identityId)).toEqual({ reason: null, stamped: false })
+    expect(await checkedAt(identityId)).toBe(lastCheck)
+    expect(await accountRows(userId)).toEqual({ active: 2, disabled: 0 })
+    expect(await pauseRows()).toEqual([])
+    expect(await endedEvents(identityId)).toBe(0)
+
+    // Control: the same link is due, and a click that names the bound channel ends it.
+    testState.timeline.length = 0
+    const boundRequestId = boundRef ? approvalRequestId : await createApproval(userId, medium)
+    const ending = await decide(boundRequestId, await clickOf(boundRequestId, aliasTarget(medium)))
+
+    expectCallsBeforeDecision(medium === 'slack' ? ['users.info'] : BOTH_CALLS.teams)
+    expect(gatewayFake.getSecretCalls).toEqual([
+      { name: SECRET[medium], namespace: TEAMS_FIXTURE.namespace },
+    ])
+    expectRefused(ending)
+    expect(await linkState(identityId)).toMatchObject({ reason: 'email_revalidation' })
+    expect(await endedEvents(identityId)).toBe(1)
   })
 
   it('an identity ended between the recheck and the match is refused', async () => {

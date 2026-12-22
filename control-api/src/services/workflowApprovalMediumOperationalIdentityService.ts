@@ -251,12 +251,29 @@ async function readRequestBindingChannelRef(
   return (binding.rows[0] as { ref?: string | null } | undefined)?.ref?.trim() || null
 }
 
-// The CommunicationChannel ref a provider decision arrived through, for a caller
-// that needs the channel before the decision is matched. Sources, in order: the
-// direct ref of the decision, with no read; for an alias, the request's binding
-// ref when the alias is its hash; else the sender's active account rows in the
-// decision's conversation, the scan findVerifiedOperationalMediumAccount runs.
-// Null when none of them names a channel.
+// True when the decision names the CommunicationChannel of the request's
+// binding: by the alias of its ref, or by the ref itself when the adapter does
+// not match a direct ref by account row.
+function decisionNamesBindingChannel(
+  adapter: ExternalChannelMediumAdapter,
+  bindingRef: string,
+  alias: string | null,
+  directRef: string | null
+): boolean {
+  const aliasMatches = alias !== null && alias === channelAliasForRef(bindingRef)
+  const directMatches =
+    !adapter.directRefDecisionByRow && directRef !== null && directRef === bindingRef
+  return aliasMatches || directMatches
+}
+
+// The CommunicationChannel ref a provider decision is matched with, for a caller
+// that needs the channel before the match. A direct ref that the adapter matches
+// by account row is returned with no read. Any other decision with an alias or a
+// direct ref takes the ref of the request's binding, when the decision names that
+// channel. A binding without a ref leaves the sender's active account rows in the
+// decision's conversation, the scan findVerifiedOperationalMediumAccount runs,
+// for an adapter that claims refless bindings by row. Null in every other case:
+// the decision names no channel, or the match refuses it.
 //
 // The result authorizes nothing: the caller still matches the sender with
 // matchButtonDecisionIdentity or findVerifiedOperationalMediumAccount.
@@ -271,15 +288,20 @@ export async function deriveDecisionChannelRef(params: {
   adapter: ExternalChannelMediumAdapter
 }): Promise<string | null> {
   const directRef = params.directChannelRef?.trim() || null
-  if (directRef) return directRef
+  if (directRef && params.adapter.directRefDecisionByRow) return directRef
   const alias = params.channelAlias?.trim().toLowerCase() || null
-  if (!alias) return null
+  if (!alias && !directRef) return null
   const bindingRef = await readRequestBindingChannelRef(
     params.db,
     params.approvalRequestId,
     params.adapter.medium
   )
-  if (bindingRef && alias === channelAliasForRef(bindingRef)) return bindingRef
+  if (bindingRef) {
+    return decisionNamesBindingChannel(params.adapter, bindingRef, alias, directRef)
+      ? bindingRef
+      : null
+  }
+  if (!alias || !params.adapter.claimsReflessBindingsByRow) return null
   return resolveChannelRefByAlias(
     params.db,
     normalizeMediumIdentity({
@@ -328,10 +350,7 @@ export async function matchButtonDecisionIdentity(params: {
 
   const alias = params.channelAlias?.trim().toLowerCase() || null
   const directRef = params.directChannelRef?.trim() || null
-  const aliasMatches = alias !== null && alias === channelAliasForRef(bindingRef)
-  const directMatches =
-    !params.adapter.directRefDecisionByRow && directRef !== null && directRef === bindingRef
-  if (!aliasMatches && !directMatches) {
+  if (!decisionNamesBindingChannel(params.adapter, bindingRef, alias, directRef)) {
     return { status: 'refused', reason: 'cross_bot_mismatch' }
   }
   const key = params.adapter.identityKey({
