@@ -765,6 +765,16 @@ export class ConversationManager {
   }
 
   /**
+   * Saves the denial list alone, for a denied helper card. The turn that owns
+   * the helper is still running, so unlike `deny` this keeps the active task
+   * id, the trace context and the pending approval. Rejects when the write
+   * fails.
+   */
+  async persistDenials(conversation: Conversation): Promise<void> {
+    await this.store.persistDeniedTools(conversation)
+  }
+
+  /**
    * Clear pending approval on cancel-during-waiting_approval path (spec §4.4, §5.3).
    * Distinct from deny() — does NOT append assistant/user messages to history and
    * does NOT require the conversation to be in AwaitingApproval state.

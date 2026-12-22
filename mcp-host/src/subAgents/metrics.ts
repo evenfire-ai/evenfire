@@ -37,3 +37,9 @@ export const helperNeedsApprovalTotal = getOrCreateCounter({
   help: 'Calls a helper withheld for the person, by approval mode, surface and reason.',
   labelNames: ['mode', 'surface', 'reason'],
 })
+
+export const helperCardsTotal = getOrCreateCounter({
+  name: 'clerum_mcp_host_helper_cards_total',
+  help: 'Helper approval cards decided or expired, by outcome and the approval mode in force then.',
+  labelNames: ['outcome', 'mode'],
+})

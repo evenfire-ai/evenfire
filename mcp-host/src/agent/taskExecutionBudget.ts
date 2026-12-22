@@ -125,6 +125,33 @@ export class TaskExecutionBudget {
       )
     this.iterationsUsed++
   }
+  /**
+   * Stops the wall clock only. Unlike pause(), it leaves visualInputs open and
+   * returns no snapshot, so a parent task can wait on a person without losing
+   * its read budget. Does nothing when the budget is not active.
+   */
+  pauseClock(): void {
+    if (this.segmentStart === undefined) return
+    this.elapsedActiveMs = this.elapsed()
+    this.segmentStart = undefined
+    clearTimeout(this.timer)
+    this.timer = undefined
+  }
+  /**
+   * Restarts the wall clock after pauseClock(). Never replaces visualInputs.
+   * Does nothing when already active; aborts the controller when no time is left.
+   */
+  resumeClock(controller: AbortController): void {
+    if (this.segmentStart !== undefined) return
+    const remaining = this.durationMs - this.elapsedActiveMs
+    if (remaining <= 0) {
+      controller.abort(this.timeoutError())
+      return
+    }
+    this.segmentStart = this.clock()
+    this.timer = setTimeout(() => controller.abort(this.timeoutError()), remaining)
+    this.timer.unref?.()
+  }
   pause(): TaskExecutionBudgetSnapshot {
     this.elapsedActiveMs = this.elapsed()
     this.segmentStart = undefined

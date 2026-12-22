@@ -23,7 +23,6 @@
  */
 import { randomUUID } from 'node:crypto'
 import { logger } from '../../logger'
-import type { GateCause } from '../approval/gateCause'
 import { grantNames } from '../approval/nativeApprovalCause'
 import { hasActiveDenials, isDenied } from '../conversation/denialPolicy'
 import { LoopController, ToolRegistry } from '../interfaces'
@@ -154,7 +153,7 @@ export class ApprovalController implements LoopController {
     toolName: string,
     params: Record<string, unknown>,
     toolCallId?: string
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause } {
+  ): ReturnType<LoopController['beforeTool']> {
     if (this.honorDenials && isDenied(this.conversation, toolName)) {
       logger.info(
         { event: 'approval_reask_required', toolName },
@@ -183,7 +182,7 @@ export class ApprovalController implements LoopController {
     // snapshot data and persistent approvals cannot authorize another invocation.
     if (this.readLiveApprovalTools().has(toolName)) {
       const decision = this.delegate.beforeTool(toolName, params, toolCallId)
-      return typeof decision === 'object'
+      return typeof decision === 'object' && decision.type === 'suspend'
         ? {
             ...decision,
             cause: 'live',
@@ -226,9 +225,14 @@ export class ApprovalController implements LoopController {
     params: Record<string, unknown>,
     toolCallId: string | undefined,
     reask: 'denied' | 'denials_active'
-  ): 'skip' | { type: 'suspend'; approval: PendingApproval; cause: 'denied' | 'denials_active' } {
+  ):
+    | 'skip'
+    | { type: 'refuse'; content: string }
+    | { type: 'suspend'; approval: PendingApproval; cause: 'denied' | 'denials_active' } {
     const decision = this.delegate.beforeTool(toolName, params, toolCallId)
     if (decision === 'skip') return decision
+    // A refusal is stricter than a re-ask card: it passes through unchanged.
+    if (typeof decision === 'object' && decision.type === 'refuse') return decision
     const approval =
       decision === 'proceed'
         ? this.reapproval(toolName, params, reaskDescription(toolName, reask))

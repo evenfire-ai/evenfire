@@ -3,6 +3,7 @@ import type { PendingApprovalRow } from '../../../../db/worker/protocol'
 import { GFS_TOOL_RESULT_IMAGE_TEXT } from '../../../../visualInput/messageProjection'
 import { ConversationState, type PendingApproval, type TraceContextV1 } from '../../../types'
 import { ConversationManager } from '../../conversation'
+import { recordDenial } from '../../denialPolicy'
 import { CacheOverflowError } from '../pinnedLruMap'
 import { reconstructPendingApproval } from '../reconstruct'
 import { type StoreHandle, makeSqliteStore } from './testHelpers'
@@ -1289,6 +1290,71 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       expect(reloaded?.activeTaskId).toBe('task-reload')
       expect(reloaded?.traceContext).toEqual(traceContext)
       expect(reloaded?.pending_approval?.traceContext).toEqual(traceContext)
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('persistDenials saves only the denial list: task, trace context and pending row stay', async () => {
+    const handle = await freshStore({ cacheSize: 4 })
+    try {
+      const manager = new ConversationManager(handle.store)
+      const conv = await manager.getOrCreate(SESSION_KEY)
+      const traceContext = {
+        version: 1,
+        runId: 'run-denial-only',
+        sessionId: null,
+        origin: 'api',
+        correlationRefs: ['request:req-denial-only'],
+      } satisfies TraceContextV1
+      await manager.startTurn(conv, 'hola', 'task-T', traceContext)
+      await manager.suspendForApproval(conv, {
+        request_id: 'req-P',
+        task_budget: {
+          elapsedActiveMs: 40,
+          iterationsUsed: 2,
+          durationMs: 1000,
+          maxIterations: 10,
+        },
+        tool_name: 'shell_exec',
+        tool_call_id: 'tc-P',
+        parameters: {},
+        description: 'pending row that must survive',
+        context_snapshot: [],
+      })
+      // A helper card is answered while the parent turn keeps running.
+      conv.state = ConversationState.Processing
+      recordDenial(conv, 'helper_tool', 'user-a')
+      await manager.persistDenials(conv)
+
+      // Awaiting the write is the barrier: read the durable rows without draining.
+      const row = handle.worker.db
+        .prepare(
+          'SELECT state, active_task_id, active_trace_context, denied_tools FROM sessions WHERE id = ?'
+        )
+        .get(conv.id) as {
+        state: string
+        active_task_id: string | null
+        active_trace_context: string | null
+        denied_tools: string | null
+      }
+      expect(JSON.parse(row.denied_tools ?? '[]')).toEqual([
+        { tool: 'helper_tool', userId: 'user-a' },
+      ])
+      expect(row.state).toBe('processing')
+      expect(row.active_task_id).toBe('task-T')
+      expect(JSON.parse(row.active_trace_context ?? 'null')).toEqual(traceContext)
+      const pending = handle.worker.db
+        .prepare('SELECT request_id FROM pending_approvals WHERE session_id = ?')
+        .all(conv.id) as Array<{ request_id: string }>
+      expect(pending.map(r => r.request_id)).toEqual(['req-P'])
+
+      // A session rebuilt from the store has the denial.
+      handle.store['cache'].delete(SESSION_KEY)
+      handle.store['ordinals'].clear()
+      handle.store['sessionKeyById'].clear()
+      const reloaded = await handle.store.getOrLoad(SESSION_KEY)
+      expect(reloaded?.denials).toEqual(new Map([['helper_tool', 'user-a']]))
     } finally {
       await handle.shutdown()
     }
