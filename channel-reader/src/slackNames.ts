@@ -167,8 +167,9 @@ export class SlackDeliveryNames {
 
   /**
    * `userIds` get their labels in the order given. `readChannelId` is the channel
-   * a context read is reading, or null when the delivery reads none: the name of
-   * a private channel is shown only in a read of that channel.
+   * a context read is reading, or null when the delivery reads none: the name
+   * Slack gives for a private channel is shown only in a read of that channel.
+   * A label inside the mention token is shown anywhere: Slack put it there.
    */
   constructor(
     userIds: Iterable<string>,
