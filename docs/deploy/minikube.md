@@ -220,16 +220,6 @@ The minikube overlay points `CLERUM_REGISTRY_URL` at the shared
 `https://registry.evenfire.ai`, so setup does not deploy a registry. To browse
 and install from it, [connect your cluster](../how-to/connect-to-registry.md).
 
-If you develop a registry server, set `EVENFIRE_REGISTRY_DIR` to its checkout to
-also deploy it in the cluster:
-
-```bash
-make minikube-setup EVENFIRE_REGISTRY_DIR=/absolute/path/to/registry
-```
-
-This does not change `CLERUM_REGISTRY_URL`; point it at the local registry
-yourself if you want the control plane to use it.
-
 ### After Setup
 
 ```bash

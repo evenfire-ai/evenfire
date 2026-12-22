@@ -315,38 +315,19 @@ assert_branch_scoped_minikube_context_is_supported() {
   fi
 }
 
-# Runs the real Step 7 and Step 9 blocks with stubs. The fixture has registry
-# and member-registration checkouts next to the project: without the opt-in they
-# must be ignored, silently; with it the registry is deployed and seeded.
-assert_local_registry_is_opt_in() {
-  local tmp block unset_out set_out bad_out
-  tmp="$(mktemp -d)"
-  mkdir -p "$tmp/project/scripts/minikube" "$tmp/evenfire-registry" "$tmp/evenfire-member-registration"
-  touch "$tmp/evenfire-registry/Dockerfile" "$tmp/evenfire-member-registration/Dockerfile"
-  printf 'minikube-seed:\n\t@echo SEED_RAN\n' > "$tmp/evenfire-registry/Makefile"
-  printf 'echo "DEPLOY_RAN $EVENFIRE_REGISTRY_DIR"\n' > "$tmp/project/scripts/minikube/deploy-evenfire-registry.sh"
-  printf 'echo MEMBER_DEPLOY_RAN\n' > "$tmp/project/scripts/minikube/deploy-evenfire-member-registration.sh"
-  block="$(sed -n -e '/^# Step 7: /,/^# Step 8: /p' -e '/^# Step 9: /,/^# Step 10: /p' scripts/minikube/full-setup.sh)"
-  cat > "$tmp/run.sh" <<'RUN'
-set -euo pipefail
-step_header() { echo "STEP $1"; }
-log() { echo "LOG $*"; }
-ok() { echo "OK $*"; }
-warn() { echo "WARN $*"; }
-KC=true PROFILE=clerum-fixture TOTAL_STEPS=12
-RUN
-  printf '%s\n' "$block" >> "$tmp/run.sh"
-  unset_out="$(env -u EVENFIRE_REGISTRY_DIR PROJECT_DIR="$tmp/project" bash "$tmp/run.sh" 2>&1)" || unset_out="CRASHED $unset_out"
-  set_out="$(EVENFIRE_REGISTRY_DIR="$tmp/evenfire-registry" PROJECT_DIR="$tmp/project" bash "$tmp/run.sh" 2>&1)" || set_out="CRASHED $set_out"
-  bad_out="$(EVENFIRE_REGISTRY_DIR="$tmp/missing" PROJECT_DIR="$tmp/project" bash "$tmp/run.sh" 2>&1)" || bad_out="CRASHED $bad_out"
-  if [[ "$unset_out" == *"STEP 7"*"STEP 9"* ]] && ! grep -Eq 'WARN|_RAN|CRASHED' <<<"$unset_out" && \
-     [[ "$set_out" == *"DEPLOY_RAN $tmp/evenfire-registry"*"SEED_RAN"* ]] && ! grep -Eq 'WARN|MEMBER|CRASHED' <<<"$set_out" && \
-     [[ "$bad_out" == *"WARN EVENFIRE_REGISTRY_DIR=$tmp/missing is not a registry checkout"*"STEP 9"* ]] && ! grep -Eq '_RAN|CRASHED' <<<"$bad_out"; then
-    pass "local registry is deployed and seeded only when EVENFIRE_REGISTRY_DIR is set"
+# Users of this repository have neither the registry nor the member-registration
+# server, so setup must not deploy them, look for them or offer them.
+assert_setup_uses_only_the_remote_registry() {
+  local hits help
+  hits="$(grep -nEi 'evenfire-registry|EVENFIRE_REGISTRY_DIR|registry-api|minikube-seed-registry|deploy-evenfire-member-registration|EVENFIRE_MEMBER_REGISTRATION_DIR' \
+    scripts/minikube/full-setup.sh Makefile docs/deploy/minikube.md | grep -v 'registry-decoupling\|Prereqs: minikube' || true)"
+  help="$(bash scripts/minikube/full-setup.sh --help 2>&1)"
+  if [[ -z "$hits" && "$help" == *"IMAGE_SOURCE"* && "$help" != *REGISTRY* ]] && \
+     grep -Fqx "  CLERUM_REGISTRY_URL: 'https://registry.evenfire.ai'" deploy/overlays/minikube/configmaps/control-api-config.yaml; then
+    pass "minikube setup uses the remote registry and offers no local one"
   else
-    fail "local registry opt-in broken: unset=[$unset_out] set=[$set_out] bad=[$bad_out]"
+    fail "minikube setup still offers a local registry: $hits"
   fi
-  rm -rf "$tmp"
 }
 
 # The extracted production block invokes these stubs and assigns all_ready.
@@ -1766,7 +1747,7 @@ assert_healthy_profile_skips_recreate
 assert_branch_profile_deploy_dir_is_used
 assert_member_registration_hmac_is_patched
 assert_branch_scoped_minikube_context_is_supported
-assert_local_registry_is_opt_in
+assert_setup_uses_only_the_remote_registry
 assert_gfs_provisioning_follows_migrations_and_core_readiness
 assert_mcp_proxy_bootstrap_wait_is_bounded_and_fail_closed
 assert_full_setup_defaults_to_db_rebuild

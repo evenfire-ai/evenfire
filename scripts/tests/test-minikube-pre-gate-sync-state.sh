@@ -486,7 +486,7 @@ else
 fi
 
 if runtime_contains 'if ! gate_needs_registry; then' &&
-   runtime_contains 'this gate does not require the sibling service' &&
+   [[ "$(grep -Fc 'bash scripts/minikube/deploy-evenfire-registry.sh' "$RUNTIME_SCRIPT")" -eq 2 ]] &&
    contains 'if gate_needs_registry; then' &&
    contains 'rollout_if_present registry registry-api'; then
   pass "pre-gate sync keeps the sibling registry scoped to registry-backed gates"
