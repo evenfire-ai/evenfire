@@ -35,6 +35,9 @@
     "workflow-recipes": [
       "packages/workflow-runtime-core"
     ],
+    "workflow-approval-request-reader": [
+      "channel-reader"
+    ],
     "packages/workflow-sdk": [
       "packages/workflow-runtime-core"
     ]

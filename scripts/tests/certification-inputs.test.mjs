@@ -162,33 +162,39 @@ test('missing cross-service dependency is reported before any cluster mutation',
   assert.equal(existsSync(f.mutation), false)
 })
 
-test('Control API preflights reject missing Workflow Recipes imports before Vitest', t => {
+test('preflights check sibling packages imported by PostgreSQL and pre-gate tests', t => {
   const f = fixture(t)
   ready(f)
   // Use the actual dependency lists with the disposable producers and npm stub.
   const path = 'tests/contracts/certification-inputs.json'
   const actual = JSON.parse(readFileSync(join(sourceRoot, path), 'utf8'))
   const contract = JSON.parse(readFileSync(join(f.root, path), 'utf8'))
+  const reader = 'workflow-approval-request-reader'
   contract.t1Packages = actual.t1Packages
   contract.consumerDependencies['control-api'] = actual.consumerDependencies['control-api']
+  contract.consumerDependencies[reader] = actual.consumerDependencies[reader]
   write(join(f.root, path), JSON.stringify(contract))
-  for (const pkg of ['rpc-proxy', 'workflow-recipes']) {
+  write(join(f.root, contract.preGateScript), `run_if_changed ${reader} "npm test"\n`)
+  for (const pkg of ['rpc-proxy', 'workflow-recipes', reader, 'channel-reader']) {
     write(join(f.root, pkg, 'package.json'), JSON.stringify({ name: pkg }))
   }
   const checks = [
-    ['check', '--scope', 't1'],
-    ['check', '--scope', 'matrix', '--service', 'control-api'],
+    ['workflow-recipes', 't1'],
+    ['workflow-recipes', 'matrix', '--service', 'control-api'],
+    ['channel-reader', 't2', '--base', f.base, '--head', f.head],
+    ['channel-reader', 'matrix', '--service', reader],
   ]
-  for (const args of checks) {
-    const result = f.invoke(...args)
-    assert.equal(result.status, 0, result.stderr)
+  for (const [producer, ...args] of checks) {
+    const installed = f.invoke('check', '--scope', ...args)
+    assert.equal(installed.status, 0, installed.stderr)
+    const marker = join(f.root, producer, '.missing-dependency')
+    write(marker, '')
+    const missing = f.invoke('check', '--scope', ...args)
+    rmSync(marker)
+    assert.notEqual(missing.status, 0, args.join(' '))
+    assert.ok(missing.stderr.includes('incomplete: ' + producer), missing.stderr)
   }
-  write(join(f.root, 'workflow-recipes/.missing-dependency'), '')
-  for (const args of checks) {
-    const result = f.invoke(...args)
-    assert.notEqual(result.status, 0, args.join(' '))
-    assert.match(result.stderr, /incomplete: workflow-recipes/)
-  }
+  assert.equal(existsSync(f.mutation), false)
 })
 
 test('missing producer directory is reported before any cluster mutation', t => {

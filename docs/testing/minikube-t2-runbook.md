@@ -302,10 +302,14 @@ and process-group cleanup on timeout or interrupt.
 Host `npm test` is a separate precondition from cluster Ready. The first
 probe (`[real-pg-preflight] PASS ... packages=2`) checks `control-api` and
 `gfs-controller` for host `vitest` and `pg`. The certification input check
-also verifies `workflow-recipes` dependencies. Two Control API suites import
-the workflow run processor from that package. If its dependencies are
-missing, install them in `workflow-recipes` before starting T1. After planner PASS
-and Ready deployments, `pre-gate-sync` still runs host `npm test` in each
+also verifies dependencies used by tests that import sibling source.
+Two Control API suites import the workflow run processor from `workflow-recipes`.
+The Slack integration in `workflow-approval-request-reader` imports the adapter
+from `channel-reader`, which resolves `@slack/web-api` from its own installation.
+Install dependencies in `workflow-recipes` before T1. For the full T2 command,
+also install dependencies in `channel-reader` before starting T0.
+
+After planner PASS and Ready deployments, `pre-gate-sync` runs host `npm test` in each
 changed package listed in `scripts/minikube/pre-gate-sync.sh` (`run_if_changed`).
 `sh: vitest: command not found` / `minikube-pre-gate-sync` Error 127 is a
 missing host `npm ci` in that directory — not GFS and not a new profile.
