@@ -15,7 +15,7 @@
 #     names) round-trips through the registry's :name route.
 #
 # Prerequisites:
-#   make minikube-setup        # full stack incl. evenfire-registry side-by-side
+#   make minikube-setup EVENFIRE_REGISTRY_DIR=<registry checkout>  # full stack + local registry
 #   # PFs (minikube path; on GKE set REGISTRY_API to the public URL instead):
 #   kubectl --context=clerum-test -n control-plane port-forward svc/control-api 8090:8090 &
 #   kubectl --context=clerum-test -n registry      port-forward svc/registry-api 8085:8085 &

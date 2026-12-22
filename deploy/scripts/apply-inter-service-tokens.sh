@@ -137,10 +137,9 @@ resolve_member_registration_hmac() {
     # tree (it lives in a separate repo and is excluded from the public snapshot).
     # When it is absent, generate a local dev HMAC so `make minikube-setup` continues
     # instead of aborting — member invitation / registration flows stay non-functional
-    # until the sibling is deployed, per docs/deploy/minikube.md ("setup simply prints a
-    # warning and continues"). The value is preserved across re-runs by the existing-Secret
-    # read above. In the monorepo the sibling script is present, so this branch is inert.
-    printf '[inter-service-tokens] WARN: evenfire-member-registration sibling not found; generating a local dev member-registration HMAC (invitation/registration flows will fail until it is deployed)\n' >&2
+    # on minikube, per docs/deploy/minikube.md. The value is preserved across re-runs
+    # by the existing-Secret read above. In the monorepo the sibling script is present, so this branch is inert.
+    printf '[inter-service-tokens] Generated a local dev member-registration HMAC (member invitations are not available on minikube)\n' >&2
     openssl rand -hex 32; return
   fi
 

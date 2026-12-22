@@ -225,6 +225,9 @@ Environment:
   BRANCH_PROFILE_DEPLOY_DIR
                          Optional deploy cache root; when set, kustomize uses
                          <dir>/overlays/minikube instead of PROJECT_DIR/deploy
+  EVENFIRE_REGISTRY_DIR  Optional registry server checkout to also deploy and
+                         seed in the cluster. Unset (default): no local registry;
+                         the cluster uses the one in CLERUM_REGISTRY_URL
   IMAGE_SOURCE           ghcr (default) pulls published ghcr.io/evenfire-ai
                          images; local builds every image from source. Ignored
                          with --skip-build, which acquires nothing and so
@@ -2175,58 +2178,27 @@ if ! validate_mcpserver_secrets; then
 fi
 
 # ======================================================================
-# Step 7: Deploy evenfire-registry side-by-side
+# Step 7: Local registry (opt-in)
 # ======================================================================
-# evenfire-registry (registry-api + postgres + minio) lives in a sibling
-# repo, not this monorepo. The helper resolves the sibling checkout from normal
-# primary repos and worktrees, then applies the consumer NetworkPolicies from
-# this overlay so control-api/workflow-recipes can reach registry-api.
-step_header 7 $TOTAL_STEPS "evenfire-registry side-by-side deploy"
+# The minikube overlay points CLERUM_REGISTRY_URL at the shared remote registry,
+# so a normal setup deploys no registry. Developers of a registry server can set
+# EVENFIRE_REGISTRY_DIR to its checkout to run it in the cluster as well. Only
+# that variable enables this step: neighbouring directories are never probed.
+step_header 7 $TOTAL_STEPS "Local registry (opt-in)"
 
-EVENFIRE_DIR_DEFAULT="$(cd "${PROJECT_DIR}/.." && pwd)/evenfire-registry"
-EVENFIRE_DIR="${EVENFIRE_REGISTRY_DIR:-${EVENFIRE_DIR_DEFAULT}}"
-if [[ -d "${EVENFIRE_DIR}" && -f "${EVENFIRE_DIR}/Dockerfile" ]]; then
-  log "Found evenfire-registry at ${EVENFIRE_DIR} — deploying..."
-  if [ -f "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-registry.sh" ]; then
-    if MINIKUBE_PROFILE="${PROFILE}" EVENFIRE_REGISTRY_DIR="${EVENFIRE_DIR}" \
-         bash "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-registry.sh"; then
-      ok "evenfire-registry deployed"
-    else
-      warn "evenfire-registry deploy failed — registry calls will fail until you fix this."
-      warn "Run manually: make minikube-deploy-evenfire-registry"
-    fi
-  else
-    warn "skip: scripts/minikube/deploy-evenfire-registry.sh not present (sibling repo not included in this distribution)"
-  fi
+LOCAL_REGISTRY_DIR="${EVENFIRE_REGISTRY_DIR:-}"
+LOCAL_REGISTRY_DEPLOYED=false
+if [[ -z "${LOCAL_REGISTRY_DIR}" ]]; then
+  log "EVENFIRE_REGISTRY_DIR is not set; using the registry configured in CLERUM_REGISTRY_URL"
+elif [[ ! -f "${LOCAL_REGISTRY_DIR}/Dockerfile" ]]; then
+  warn "EVENFIRE_REGISTRY_DIR=${LOCAL_REGISTRY_DIR} is not a registry checkout (no Dockerfile); local registry not deployed"
+elif MINIKUBE_PROFILE="${PROFILE}" EVENFIRE_REGISTRY_DIR="${LOCAL_REGISTRY_DIR}" \
+     bash "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-registry.sh"; then
+  LOCAL_REGISTRY_DEPLOYED=true
+  ok "Local registry deployed from ${LOCAL_REGISTRY_DIR}"
 else
-  warn "evenfire-registry deploy failed — registry calls will fail until you fix this."
-  warn "Run manually: MINIKUBE_PROFILE=${PROFILE} make minikube-deploy-evenfire-registry"
-  warn "If auto-discovery fails, pass EVENFIRE_REGISTRY_DIR=/absolute/path/to/evenfire-registry"
-fi
-
-# member-registration-service was extracted to a sibling repo too. Build +
-# apply it the same best-effort way so local control-api invitation flows work.
-# Skipped silently if the repo is not checked out locally.
-MEMBER_DIR_DEFAULT="$(cd "${PROJECT_DIR}/.." && pwd)/evenfire-member-registration"
-MEMBER_DIR="${EVENFIRE_MEMBER_REGISTRATION_DIR:-${MEMBER_DIR_DEFAULT}}"
-if [[ -d "${MEMBER_DIR}" && -f "${MEMBER_DIR}/Dockerfile" ]]; then
-  log "Found evenfire-member-registration at ${MEMBER_DIR} — deploying..."
-  if [ -f "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-member-registration.sh" ]; then
-    if MINIKUBE_PROFILE="${PROFILE}" EVENFIRE_MEMBER_REGISTRATION_DIR="${MEMBER_DIR}" \
-         bash "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-member-registration.sh"; then
-      ok "evenfire-member-registration deployed"
-    else
-      warn "evenfire-member-registration deploy failed — invitation/registration calls will fail until you fix this."
-      warn "Run manually: bash scripts/minikube/deploy-evenfire-member-registration.sh"
-    fi
-  else
-    warn "skip: scripts/minikube/deploy-evenfire-member-registration.sh not present (sibling repo not included in this distribution)"
-  fi
-else
-  warn "evenfire-member-registration not found at ${MEMBER_DIR}"
-  warn "control-api invitation flows will fail any registration call until you clone it:"
-  warn "  cd $(dirname "${MEMBER_DIR}") && git clone <evenfire-member-registration-repo> evenfire-member-registration"
-  warn "Then: bash scripts/minikube/deploy-evenfire-member-registration.sh"
+  warn "Local registry deploy failed; the registry configured in CLERUM_REGISTRY_URL is not affected"
+  warn "Retry: MINIKUBE_PROFILE=${PROFILE} EVENFIRE_REGISTRY_DIR=${LOCAL_REGISTRY_DIR} make minikube-deploy-evenfire-registry"
 fi
 
 # ======================================================================
@@ -2242,9 +2214,8 @@ CORE_DEPLOYS=(
   "mcp-host:chatllm"
   "mcp-server:mcp-proxy"
 )
-# registry-api is deployed by Step 7 (side-by-side); failure there is a
-# warning, not blocking — leave it out of the CORE_DEPLOYS readiness gate
-# so a missing evenfire-registry checkout doesn't fail the whole setup.
+# registry-api exists only when Step 7's local registry is opted in, and a
+# failure there is a warning — keep it out of the CORE_DEPLOYS readiness gate.
 
 all_ready=true
 for entry in "${CORE_DEPLOYS[@]}"; do
@@ -2295,34 +2266,22 @@ else
 fi
 
 # ======================================================================
-# Step 9: Seed Registry Catalog
+# Step 9: Seed local registry catalog (opt-in)
 # ======================================================================
-# Populates the registry database with the curated catalog of
-# MCP servers (local + remote) and workflow recipes. Idempotent — entries
-# that already exist return 409 and are skipped. Required for the registry
-# E2E tests and the control-ui "Registry Catalog" tab to show entries on
-# a fresh deploy.
-# ======================================================================
-step_header 9 $TOTAL_STEPS "Seed Registry Catalog"
+# Runs the registry checkout's own `minikube-seed` target against the registry
+# that Step 7 deployed. The remote registry already has its catalog.
+step_header 9 $TOTAL_STEPS "Seed local registry catalog (opt-in)"
 
-# Registry seed lives in evenfire-registry (sibling repo). If it's checked
-# out and exposes a `seed-minikube` make target, run it. Otherwise skip
-# loudly — control-ui's "Registry Catalog" tab will be empty but everything
-# else still works.
-EVENFIRE_DIR_DEFAULT="$(cd "${PROJECT_DIR}/.." && pwd)/evenfire-registry"
-EVENFIRE_DIR="${EVENFIRE_REGISTRY_DIR:-${EVENFIRE_DIR_DEFAULT}}"
-if [[ ! -d "${EVENFIRE_DIR}" ]]; then
-  warn "evenfire-registry not found at ${EVENFIRE_DIR} — skipping registry seed"
-elif ! $KC get deployment registry-api -n registry &>/dev/null; then
-  warn "registry-api deployment not found in clerum-test — skipping seed"
-elif ! (cd "${EVENFIRE_DIR}" && make -n minikube-seed >/dev/null 2>&1); then
-  warn "evenfire-registry has no 'minikube-seed' target — skipping seed"
+if [[ "${LOCAL_REGISTRY_DEPLOYED}" != true ]]; then
+  log "No local registry was deployed; nothing to seed"
+elif ! (cd "${LOCAL_REGISTRY_DIR}" && make -n minikube-seed >/dev/null 2>&1); then
+  warn "${LOCAL_REGISTRY_DIR} has no 'minikube-seed' target — skipping seed"
 else
-  log "Running evenfire-registry minikube-seed target..."
-  if (cd "${EVENFIRE_DIR}" && make minikube-seed 2>&1 | tail -25); then
-    ok "Registry catalog seeded"
+  log "Running the local registry's minikube-seed target..."
+  if (cd "${LOCAL_REGISTRY_DIR}" && make minikube-seed 2>&1 | tail -25); then
+    ok "Local registry catalog seeded"
   else
-    warn "Registry seed encountered errors — check output above"
+    warn "Local registry seed encountered errors — check output above"
   fi
 fi
 
