@@ -21,8 +21,6 @@ import {
   type SlackContextSendersRequest,
   type SlackContextUserAccount,
   SlackThreadWindow,
-  buildSlackChannelContext,
-  readSlackContext,
   slackChannelWindow,
   slackContextFailureReplyText,
   slackContextReadFailureReason,
@@ -41,6 +39,7 @@ import {
   answerWithWrongFieldType,
   contextSendersAnswer,
 } from './fixtures/contextSendersAnswers'
+import { buildUnnamedSlackContext, readUnnamedSlackContext } from './fixtures/unnamedContextRead'
 
 const slackState = vi.hoisted(() => ({
   instances: [] as Array<{
@@ -108,6 +107,8 @@ function input(overrides: Partial<SlackContextReadInput> = {}): SlackContextRead
     maxMessages: 1000,
     providerTarget: PROVIDER_TARGET,
     providerWorkspaceId: 'T0FIXTURE',
+    senderId: MEMBER_IDS[0],
+    text: 'the mention',
     ...overrides,
   }
 }
@@ -199,7 +200,7 @@ async function readOk(
   readInput: SlackContextReadInput,
   sources: SlackContextReadSources
 ): Promise<SlackChannelContextV1> {
-  const result = await readSlackContext(readInput, sources)
+  const result = await readUnnamedSlackContext(readInput, sources)
   if (!result.ok) throw new Error(`read failed: ${result.reason}`)
   return result.channelContext
 }
@@ -303,6 +304,7 @@ describe('slackContextRead', () => {
           ts: ROOT_TS,
           author: 'member',
           authorId: rootSender,
+          authorName: 'unnamed person',
           text: 'root text',
           root: true,
         })
@@ -613,7 +615,7 @@ describe('slackContextRead', () => {
     })
     const { contextSenders } = classifier()
 
-    const result = await readSlackContext(
+    const result = await readUnnamedSlackContext(
       input({ kind: 'channel', inboundThreadTs: null, messageTs: ts(5000) }),
       { readHistory: adapter.readHistory.bind(adapter), contextSenders }
     )
@@ -844,7 +846,7 @@ describe('slackContextRead', () => {
       [answerWithMissingField, 'answer_shape_invalid'],
     ] as const) {
       const refused = classifier(answerFor)
-      const result = await readSlackContext(input(), {
+      const result = await readUnnamedSlackContext(input(), {
         readThread: threadPages([thread]),
         contextSenders: refused.contextSenders,
       })
@@ -872,7 +874,7 @@ describe('slackContextRead', () => {
         },
       ],
     }
-    const body = buildSlackChannelContext(
+    const body = buildUnnamedSlackContext(
       'channel',
       window,
       contextSendersAnswer([THIS_BOT_ID, OTHER_EVENFIRE_BOT_ID, MEMBER_IDS[0], ALLOWLISTED_BOT_ID]),
@@ -921,11 +923,14 @@ describe('slackContextRead', () => {
     for (const page of cases) {
       readClient.conversations.history.mockResolvedValueOnce(page)
       readClient.conversations.replies.mockResolvedValueOnce(page)
-      const channel = await readSlackContext(input({ kind: 'channel', inboundThreadTs: null }), {
-        readHistory: adapter.readHistory.bind(adapter),
-        contextSenders: classifier().contextSenders,
-      })
-      const thread = await readSlackContext(input(), {
+      const channel = await readUnnamedSlackContext(
+        input({ kind: 'channel', inboundThreadTs: null }),
+        {
+          readHistory: adapter.readHistory.bind(adapter),
+          contextSenders: classifier().contextSenders,
+        }
+      )
+      const thread = await readUnnamedSlackContext(input(), {
         readThread: adapter.readThread.bind(adapter),
         contextSenders: classifier().contextSenders,
       })
@@ -997,7 +1002,7 @@ describe('slackContextRead', () => {
     serveLongThread(readClient.conversations.replies, Infinity)
     const { contextSenders } = classifier()
 
-    const result = await readSlackContext(input({ messageTs: ts(20_000) }), {
+    const result = await readUnnamedSlackContext(input({ messageTs: ts(20_000) }), {
       readThread: adapter.readThread.bind(adapter),
       contextSenders,
     })
@@ -1060,7 +1065,7 @@ describe('slackContextRead', () => {
         })
       )
     const { contextSenders } = classifier()
-    const result = await readSlackContext(input(), {
+    const result = await readUnnamedSlackContext(input(), {
       readThread: adapter.readThread.bind(adapter),
       contextSenders,
     })
@@ -1085,7 +1090,7 @@ describe('slackContextRead', () => {
       msg(index + 1, `U0S${String(index).padStart(6, '0')}`)
     )
     const { requests, contextSenders } = classifier()
-    const result = await readSlackContext(input({ maxMessages: HIGHEST_N }), {
+    const result = await readUnnamedSlackContext(input({ maxMessages: HIGHEST_N }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
       contextSenders,
       userAccounts: notShown(),
@@ -1104,7 +1109,7 @@ describe('slackContextRead', () => {
       msg(index + 1, `U0S${String(index).padStart(6, '0')}`)
     )
     const { requests, contextSenders } = classifier()
-    const result = await readSlackContext(input({ maxMessages }), {
+    const result = await readUnnamedSlackContext(input({ maxMessages }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies]]),
       contextSenders,
     })
@@ -1116,7 +1121,7 @@ describe('slackContextRead', () => {
     expect(contextSenders).not.toHaveBeenCalled()
     // Witness: the same thread with one reply fewer is classified, with the
     // bound's number of ids.
-    const fewer = await readSlackContext(input({ maxMessages }), {
+    const fewer = await readUnnamedSlackContext(input({ maxMessages }), {
       readThread: threadPages([[{ ts: ROOT_TS, user: 'U0ROOTONLY1' }, ...replies.slice(1)]]),
       contextSenders,
       userAccounts: notShown(),
@@ -1233,7 +1238,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
         msg(2, NON_MEMBER_ID, 'outsider says'),
       ],
     }
-    const body = buildSlackChannelContext(
+    const body = buildUnnamedSlackContext(
       'channel',
       window,
       contextSendersAnswer([UNLINKED_FULL_ID, NON_MEMBER_ID]),
@@ -1335,7 +1340,7 @@ describe('slackContextRead unlinked workspace members (X-M12)', () => {
 
   it('T-M12-6: unclassified senders and no userAccounts source refuse the read as slack_unavailable', async () => {
     const { contextSenders } = classifier()
-    const result = await readSlackContext(input(), {
+    const result = await readUnnamedSlackContext(input(), {
       readThread: threadPages([[{ ts: ROOT_TS, user: MEMBER_IDS[0] }, msg(1, UNLINKED_FULL_ID)]]),
       contextSenders,
     })
@@ -1795,7 +1800,7 @@ describe('slackContextRead sender kinds through the real adapter (C-UI1 battery)
       [UNLINKED_FULL_ID]: usersInfoBody(UNLINKED_FULL_ID),
       [GUEST_ID]: { ok: true },
     })
-    const result = await readSlackContext(input(), {
+    const result = await readUnnamedSlackContext(input(), {
       readThread: threadPages([
         [
           { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
@@ -1853,7 +1858,7 @@ describe('slackContextRead sender kinds through the real adapter (C-UI1 battery)
       })
 
       for (const read of [1, 2]) {
-        const result = await readSlackContext(input(), shapeSources(adapter))
+        const result = await readUnnamedSlackContext(input(), shapeSources(adapter))
         expect(result).toMatchObject({
           ok: false,
           reason: 'slack_unavailable',
@@ -1886,7 +1891,7 @@ describe('slackContextRead sender kinds through the real adapter (C-UI1 battery)
     })
 
     for (const read of [1, 2]) {
-      const result = await readSlackContext(input(), shapeSources(adapter))
+      const result = await readUnnamedSlackContext(input(), shapeSources(adapter))
       expect(result).toMatchObject({
         ok: false,
         reason: 'slack_unavailable',
@@ -2017,7 +2022,7 @@ describe('slackContextRead users.info without an answer (D-R2-1)', () => {
         if (args.user === NO_ANSWER_ID) throw error()
         return usersInfoBody(args.user)
       })
-      const result = await readSlackContext(input(), {
+      const result = await readUnnamedSlackContext(input(), {
         readThread: threadPages([
           [
             { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
@@ -2220,7 +2225,7 @@ describe('slackContextRead Slackbot is never looked up (R2-L1)', () => {
 
     const alone = vi.fn(notShown())
     const { contextSenders } = classifier()
-    const onlySlackbot = await readSlackContext(input(), {
+    const onlySlackbot = await readUnnamedSlackContext(input(), {
       readThread: threadPages([
         [
           { ts: ROOT_TS, user: MEMBER_IDS[0], text: 'member root' },
@@ -2280,7 +2285,7 @@ describe('slackContextRead allowlisted bots need a bot post (X-L1 a)', () => {
         { ...msg(3, ALLOWLISTED_BOT_ID, 'empty bot_id'), bot_id: '' },
       ],
     }
-    const body = buildSlackChannelContext(
+    const body = buildUnnamedSlackContext(
       'channel',
       window,
       contextSendersAnswer([ALLOWLISTED_BOT_ID]),
@@ -2320,7 +2325,7 @@ describe('slackContextRead allowlisted bots need a bot post (X-L1 a)', () => {
       evenfireBots: [],
       readableExternalBots: [MEMBER_IDS[0], THIS_BOT_ID, ALLOWLISTED_BOT_ID],
     }
-    const body = buildSlackChannelContext(
+    const body = buildUnnamedSlackContext(
       'thread',
       {
         root: { ts: ROOT_TS, user: ALLOWLISTED_BOT_ID, text: 'allowlisted root' },

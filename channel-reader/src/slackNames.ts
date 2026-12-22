@@ -228,3 +228,38 @@ export class SlackDeliveryNames {
       : readable
   }
 }
+
+/** A lookup that knows no name, for an adapter that has none: every id stays unnamed. */
+export const noSlackNames: SlackNameLookup = async () => ({ users: new Map(), channels: new Map() })
+
+export interface SlackDeliveryNamesInput {
+  /** The sender of the delivery. */
+  senderId: string
+  /** The authors of the included messages, in the order their names are asked. */
+  authorIds: readonly string[]
+  /** The delivery's own text, then the texts of the included messages in that order. */
+  texts: readonly string[]
+  /** See SlackDeliveryNames. */
+  readChannelId: string | null
+}
+
+/**
+ * Look up the names one delivery shows and label its ids. Names are asked for
+ * the sender first, then the authors, then the people the texts mention.
+ */
+export async function nameSlackDelivery(
+  input: SlackDeliveryNamesInput,
+  lookUpNames: SlackNameLookup,
+  budget: SlackUserLookupBudget
+): Promise<SlackDeliveryNames> {
+  const mentioned = slackMentionedIds(input.texts)
+  const userIds = [...new Set([input.senderId, ...input.authorIds, ...mentioned.userIds])]
+  const facts = await lookUpNames(
+    {
+      userIds: userIds.filter(id => id !== SLACK_SLACKBOT_USER_ID),
+      channelIds: mentioned.channelIds,
+    },
+    budget
+  )
+  return new SlackDeliveryNames(userIds, facts, input.readChannelId)
+}

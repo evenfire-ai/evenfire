@@ -23,7 +23,6 @@ import {
   type SlackChannelContextV1,
   type SlackContextReadResult,
   type SlackContextSendersRequest,
-  readSlackContext,
   slackContextFailureReplyText,
   slackContextReadKind,
 } from '../slackContextRead'
@@ -31,6 +30,7 @@ import {
   type ContextSendersDirectory,
   contextSendersAnswer,
 } from './fixtures/contextSendersAnswers'
+import { readUnnamedSlackContext } from './fixtures/unnamedContextRead'
 
 /** The fake's Web API root, set once it listens; every WebClient is rooted there. */
 const fakeSlack = vi.hoisted(() => ({ apiUrl: null as string | null }))
@@ -56,7 +56,14 @@ vi.mock('@slack/web-api', async importOriginal => {
 type AppKey = 'A' | 'B'
 const APP_KEYS: readonly AppKey[] = ['A', 'B']
 
-type SlackEvent = { type: string; channel: string; ts: string; thread_ts?: string }
+type SlackEvent = {
+  type: string
+  channel: string
+  ts: string
+  thread_ts?: string
+  user: string
+  text: string
+}
 type Delivery = { app: AppKey; expect: string; payload: { event: SlackEvent } }
 type ExpectedContext = {
   scope: string
@@ -218,7 +225,7 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
         const adapter = adapters.get(delivery.app)!
         const senderCalls: SlackContextSendersRequest[] = []
         const logStart = fakeLog.length
-        const result = await readSlackContext(
+        const result = await readUnnamedSlackContext(
           {
             kind,
             channelId: event.channel,
@@ -231,6 +238,8 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
               communicationChannelName: apps.apps[delivery.app].name,
             },
             providerWorkspaceId: fixture.workspace.teamId,
+            senderId: event.user,
+            text: event.text,
           },
           {
             readThread: adapter.readThread.bind(adapter),

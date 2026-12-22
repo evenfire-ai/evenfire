@@ -6,13 +6,10 @@ import type {
   PluginWorkloadSdkNotificationDelivery,
   WorkflowRunCompletedNotificationDelivery,
 } from '../notificationDeliveryClient'
-import {
-  type SlackContextRawMessage,
-  type SlackContextSendersAnswer,
-  buildSlackChannelContext,
-} from '../slackContextRead'
+import { type SlackContextRawMessage, type SlackContextSendersAnswer } from '../slackContextRead'
 import type { SlackBlock } from '../types'
 import { formatNotificationDelivery } from '../workflowApprovalNotificationFormatter'
+import { buildUnnamedSlackContext } from './fixtures/unnamedContextRead'
 
 // S26 (X15): every Slack post the notification formatter builds carries one
 // section block whose block_id is `evenfire_notice:<kind>`, so a later context
@@ -350,7 +347,7 @@ describe('Slack notice marker round trip through the context read (Z-L7)', () =>
     // Liveness: the formatter built marked blocks for this post.
     expect(Array.isArray(message.blocks)).toBe(true)
 
-    const context = buildSlackChannelContext(
+    const context = buildUnnamedSlackContext(
       'channel',
       { root: null, messages: [message], omittedEarlier: 0 },
       answer,
@@ -361,20 +358,27 @@ describe('Slack notice marker round trip through the context read (Z-L7)', () =>
         ts: message.ts,
         author: 'evenfire_notice',
         authorId: THIS_BOT,
+        authorName: 'unnamed person',
         text: message.text,
         noticeKind,
       },
     ])
 
     // The same post from a member is read as the member's message, unlabelled.
-    const fromMember = buildSlackChannelContext(
+    const fromMember = buildUnnamedSlackContext(
       'channel',
       { root: null, messages: [postedAs(MEMBER, delivery)], omittedEarlier: 0 },
       answer,
       new Set()
     )
     expect(fromMember.messages).toEqual([
-      { ts: message.ts, author: 'member', authorId: MEMBER, text: message.text },
+      {
+        ts: message.ts,
+        author: 'member',
+        authorId: MEMBER,
+        authorName: 'unnamed person',
+        text: message.text,
+      },
     ])
   })
 })

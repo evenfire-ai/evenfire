@@ -66,6 +66,7 @@ import {
   slackContextFailureReplyText,
   slackContextReadKind,
 } from './slackContextRead'
+import { noSlackNames } from './slackNames'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -3037,6 +3038,8 @@ export class ChannelReader {
           continue
         }
 
+        const lookUpSlackNames = adapter?.lookUpNames?.bind(adapter) ?? noSlackNames
+
         // Slack context read (PR11): a mention outside a 1:1 DM reads its thread
         // or channel before the hand-off. A failed read ends the message here:
         // no turn runs without the context it asked for. The Slack hand-off
@@ -3065,13 +3068,16 @@ export class ChannelReader {
                 maxMessages: config.slackContextMaxMessages,
                 providerTarget: msg.providerIdentity.providerTarget,
                 providerWorkspaceId: msg.providerIdentity.providerWorkspaceId,
+                senderId: msg.sender,
+                text: runtimeMsg.content,
               },
               {
                 readThread: adapter?.readThread?.bind(adapter),
                 readHistory: adapter?.readHistory?.bind(adapter),
                 contextSenders: this.rpcClient.contextSenders?.bind(this.rpcClient),
                 userAccounts: adapter?.readUserAccounts?.bind(adapter),
-              }
+              },
+              lookUpSlackNames
             )
             if (!read.ok) {
               if (providerEventKey) {
