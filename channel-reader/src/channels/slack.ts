@@ -18,9 +18,11 @@ import {
   type SlackChannelNameFact,
   type SlackNameFacts,
   type SlackNameRequest,
+  type SlackUserKind,
   type SlackUserLookupBudget,
   normalizeSlackName,
   slackPersonName,
+  slackUserKind,
 } from '../slackNames'
 import {
   AdapterCredentials,
@@ -393,16 +395,22 @@ function slackContextUserAccount(user: unknown): SlackContextUserAccount {
   }
 }
 
+/** What a `users.info` answer says about an account; null is what it does not say. */
+interface SlackUserFact {
+  name: string | null
+  kind: SlackUserKind | null
+}
+
 /**
- * One `users.info` call for a name: the person's name, or null when Slack does
- * not show the person or gives no usable name. Every other failure is thrown.
+ * One `users.info` call for a name: the account's name and kind, both null when
+ * Slack does not show the account. Every other failure is thrown.
  */
-async function askPersonName(client: WebClient, userId: string): Promise<string | null> {
+async function askPersonName(client: WebClient, userId: string): Promise<SlackUserFact> {
   let user: unknown
   try {
     user = (await client.users.info({ user: userId })).user
   } catch (error) {
-    if (SLACK_USER_NOT_SHOWN_ERRORS.has(slackErrorCode(error))) return null
+    if (SLACK_USER_NOT_SHOWN_ERRORS.has(slackErrorCode(error))) return { name: null, kind: null }
     throw error
   }
   if (!user || typeof user !== 'object' || Array.isArray(user)) {
@@ -410,7 +418,7 @@ async function askPersonName(client: WebClient, userId: string): Promise<string 
       code: 'users_info_shape_invalid',
     })
   }
-  return slackPersonName(user)
+  return { name: slackPersonName(user), kind: slackUserKind(user) }
 }
 
 /**
@@ -469,6 +477,8 @@ export class SlackAdapter implements ChannelAdapter {
   private nameClient: WebClient | null = null
   private botToken: string | null = null
   private teamId: string | null = null
+  /** The user id this connection posts as, from its `auth.test`; null when not known. */
+  private selfUserId: string | null = null
   private userCache: Map<string, string> = new Map()
   /** `users.info` answers of context reads, `null` = not shown; per connection (X-M12). */
   private contextUserAccounts: Map<
@@ -477,9 +487,13 @@ export class SlackAdapter implements ChannelAdapter {
   > = new Map()
   /**
    * Names of people and channels by id, `null` = Slack gave none; per connection.
-   * `isPrivate` has a meaning for channels only.
+   * `isPrivate` has a meaning for channels only, and `kind` for accounts only:
+   * `null` = Slack did not say it.
    */
-  private names: Map<string, SlackChannelNameFact & { expiresAt: number }> = new Map()
+  private names: Map<
+    string,
+    SlackChannelNameFact & { kind: SlackUserKind | null; expiresAt: number }
+  > = new Map()
   private channelIdByNameCache: Map<string, string> = new Map()
 
   private resetConnectionState(): void {
@@ -490,6 +504,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.nameClient = null
     this.botToken = null
     this.teamId = null
+    this.selfUserId = null
     this.userCache.clear()
     this.contextUserAccounts.clear()
     this.names.clear()
@@ -509,13 +524,16 @@ export class SlackAdapter implements ChannelAdapter {
     })
   }
 
-  private keptName(id: string): SlackChannelNameFact | null {
+  private keptName(id: string): (SlackChannelNameFact & { kind: SlackUserKind | null }) | null {
     const kept = this.names.get(id)
     return kept && kept.expiresAt > Date.now() ? kept : null
   }
 
-  /** Keep the name of a person or channel; the oldest entry leaves a full cache. */
-  private keepName(id: string, fact: SlackChannelNameFact): void {
+  /**
+   * Keep the name of a person or channel, and the kind of an account (`null` for
+   * a channel); the oldest entry leaves a full cache.
+   */
+  private keepName(id: string, fact: SlackChannelNameFact, kind: SlackUserKind | null): void {
     if (this.names.has(id)) {
       this.names.delete(id)
     } else if (this.names.size >= SLACK_NAME_CACHE_MAX) {
@@ -523,7 +541,7 @@ export class SlackAdapter implements ChannelAdapter {
       if (firstKey) this.names.delete(firstKey)
     }
     const ttl = fact.name === null ? SLACK_NO_NAME_TTL_MS : SLACK_NAME_TTL_MS
-    this.names.set(id, { ...fact, expiresAt: Date.now() + ttl })
+    this.names.set(id, { ...fact, kind, expiresAt: Date.now() + ttl })
   }
 
   private cacheChannelName(name: string | undefined, id: string | undefined): void {
@@ -567,6 +585,8 @@ export class SlackAdapter implements ChannelAdapter {
     try {
       const response = await this.client.auth.test()
       this.teamId = typeof response.team_id === 'string' ? response.team_id : null
+      this.selfUserId =
+        typeof response.user_id === 'string' && response.user_id ? response.user_id : null
       console.log(`[Slack] Connected as @${response.user}`)
     } catch (error) {
       logCaughtError('error', 'slack_connect_failed', error)
@@ -789,7 +809,7 @@ export class SlackAdapter implements ChannelAdapter {
         // Slack's verdict on the user, not a failed call: the sender is excluded.
         this.assertReadClientCurrent(client)
         this.cacheContextUserAccount(userId, null)
-        this.keepName(userId, { name: null, isPrivate: false })
+        this.keepName(userId, { name: null, isPrivate: false }, null)
         return { answered: true, account: null }
       }
       if (!isUsersInfoUnanswered(error)) throw error
@@ -800,17 +820,19 @@ export class SlackAdapter implements ChannelAdapter {
     this.assertReadClientCurrent(client)
     const account = slackContextUserAccount(user)
     this.cacheContextUserAccount(userId, account)
-    this.keepName(userId, { name: slackPersonName(user), isPrivate: false })
+    this.keepName(userId, { name: slackPersonName(user), isPrivate: false }, slackUserKind(user))
     return { answered: true, account }
   }
 
   /**
-   * The names of people and channels, for one delivery. It never rejects: an id
-   * without an answer has no key. Kept names are served first; then the other
-   * ids are asked in the order given, `users.info` while the budget lasts and at
-   * most SLACK_CHANNEL_LOOKUP_MAX_PER_DELIVERY `conversations.info`, at most
-   * SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY calls in flight per method. A failure
-   * that is not Slack's answer about the id stops new calls of its method.
+   * The names of people and channels, for one delivery, with what the same
+   * answers say each account is and the user id this connection posts as. It
+   * never rejects: an id without an answer has no key. Kept names are served
+   * first; then the other ids are asked in the order given, `users.info` while
+   * the budget lasts and at most SLACK_CHANNEL_LOOKUP_MAX_PER_DELIVERY
+   * `conversations.info`, at most SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY calls in
+   * flight per method. A failure that is not Slack's answer about the id stops
+   * new calls of its method.
    *
    * SLACK_NAME_LOOKUP_DEADLINE_MS after the start it returns what it has and
    * starts no more calls. A call still in flight may end later: its answer is
@@ -824,13 +846,19 @@ export class SlackAdapter implements ChannelAdapter {
     budget: SlackUserLookupBudget
   ): Promise<SlackNameFacts> {
     const users = new Map<string, string | null>()
+    const userKinds = new Map<string, SlackUserKind>()
     const channels = new Map<string, SlackChannelNameFact>()
     const client = this.nameClient
+    const selfUserId = this.selfUserId
     const uncachedUsers: string[] = []
     const uncachedChannels: string[] = []
+    const learn = (userId: string, { name, kind }: SlackUserFact): void => {
+      users.set(userId, name)
+      if (kind) userKinds.set(userId, kind)
+    }
     for (const userId of new Set(request.userIds)) {
       const kept = client && this.keptName(userId)
-      if (kept) users.set(userId, kept.name)
+      if (kept) learn(userId, kept)
       else uncachedUsers.push(userId)
     }
     for (const channelId of new Set(request.channelIds)) {
@@ -852,12 +880,12 @@ export class SlackAdapter implements ChannelAdapter {
         budget.remaining -= 1
         counts.asked += 1
         try {
-          const name = await askPersonName(client!, userId)
+          const fact = await askPersonName(client!, userId)
           if (this.nameClient !== client) continue
-          this.keepName(userId, { name, isPrivate: false })
+          this.keepName(userId, { name: fact.name, isPrivate: false }, fact.kind)
           if (closed) continue
           counts.answered += 1
-          users.set(userId, name)
+          learn(userId, fact)
         } catch (error) {
           budget.stopped = true
           errorCodes.add(caughtErrorSummary(error).code)
@@ -872,7 +900,7 @@ export class SlackAdapter implements ChannelAdapter {
         try {
           const fact = await askChannelName(client!, channelId)
           if (this.nameClient !== client) continue
-          this.keepName(channelId, fact)
+          this.keepName(channelId, fact, null)
           if (closed) continue
           counts.answered += 1
           channels.set(channelId, fact)
@@ -919,7 +947,7 @@ export class SlackAdapter implements ChannelAdapter {
         })
       )
     }
-    return { users, channels }
+    return { users, userKinds, channels, selfUserId }
   }
 
   private async resolveChannelId(channelId: string): Promise<string | null> {

@@ -1,7 +1,8 @@
 /**
  * Readable names for Slack ids: the name taken from a Slack user object, the
- * label each id gets inside one delivery, and the replacement of Slack's mention
- * tokens in a text. A delivery is one Slack message on its way to mcp-host.
+ * label each id gets inside one delivery, the replacement of Slack's mention
+ * tokens in a text, and what each replaced mention is. A delivery is one Slack
+ * message on its way to mcp-host.
  *
  * This module does no I/O of its own: the lookup is passed in by the caller
  * (`SlackAdapter.lookUpNames`).
@@ -19,10 +20,10 @@ const CUT_MARK = ' [cut]'
 
 /**
  * Slackbot's user id. Slack answers `users.info` for it with the workspace's
- * team and `is_bot: false`, so a lookup would make it a `workspace_member`; it
- * is never looked up, and its name is known without a call. A context read
- * excludes and counts its messages, except a post with `bot_id` when
- * `readableExternalBots` lists the id: that one is read as `external_bot`.
+ * team and `is_bot: false`, so a lookup would make it a `workspace_member`. It
+ * is never looked up: its name, and that it is a bot, are known without a call.
+ * A context read excludes and counts its messages, except a post with `bot_id`
+ * when `readableExternalBots` lists the id: that one is read as `external_bot`.
  */
 export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
 const SLACKBOT_NAME = 'Slackbot'
@@ -55,10 +56,34 @@ export interface SlackChannelNameFact {
   isPrivate: boolean
 }
 
+/** What Slack says an account is. */
+export type SlackUserKind = 'person' | 'bot'
+
+export type SlackMentionKind = SlackUserKind | 'self' | 'channel' | 'user_group' | 'unknown'
+
+/**
+ * One replaced mention. `text` is exactly what its token is shown as, with the
+ * `@` or `#`. `self` is the account the adapter posts as; `unknown` is an
+ * account Slack did not say the kind of, which is never called a person.
+ * mcp-host refuses a kind it does not know, so a release that adds one deploys
+ * mcp-host first.
+ */
+export interface SlackMention {
+  kind: SlackMentionKind
+  text: string
+}
+
+/** Most entries of one list of mentions; mcp-host refuses a longer one. */
+export const SLACK_MENTIONS_MAX = 50
+
 /** What a lookup learned, by id. An id with no key is not known. */
 export interface SlackNameFacts {
   users: ReadonlyMap<string, string | null>
+  /** An id with no key is of unknown kind, also when `users` has its name. */
+  userKinds: ReadonlyMap<string, SlackUserKind>
   channels: ReadonlyMap<string, SlackChannelNameFact>
+  /** The user id of the account that made the lookup, or null when it is not known. */
+  selfUserId: string | null
 }
 
 export interface SlackNameRequest {
@@ -115,6 +140,17 @@ export function slackPersonName(user: unknown): string | null {
     if (name) return name
   }
   return null
+}
+
+/**
+ * What a `users.info` `user` object says the account is, or null when its
+ * `is_bot` is not a boolean. An absent flag is null here, while the account
+ * check of a context read takes it as "not a bot".
+ */
+export function slackUserKind(user: unknown): SlackUserKind | null {
+  const isBot = recordOf(user)?.is_bot
+  if (typeof isBot !== 'boolean') return null
+  return isBot ? 'bot' : 'person'
 }
 
 /**
@@ -211,6 +247,28 @@ export class SlackDeliveryNames {
     return fact.isPrivate ? 'a private channel' : 'a channel'
   }
 
+  private kindOf(userId: string): SlackMentionKind {
+    if (userId === this.facts.selfUserId) return 'self'
+    if (userId === SLACK_SLACKBOT_USER_ID) return 'bot'
+    return this.facts.userKinds.get(userId) ?? 'unknown'
+  }
+
+  /** What one mention token is shown as, and its kind; null when that text has no name. */
+  private shown(
+    userId: string | undefined,
+    channelId: string | undefined,
+    tokenLabel: string | undefined
+  ): { text: string; kind: SlackMentionKind | null } {
+    if (userId) return { text: `@${this.labelOf(userId)}`, kind: this.kindOf(userId) }
+    if (channelId) {
+      const text = this.channelText(channelId, tokenLabel)
+      // `#name`, or `a channel` or `a private channel`, which have no name.
+      return { text, kind: text.startsWith('#') ? 'channel' : null }
+    }
+    const group = tokenLabel ? normalizeSlackName(tokenLabel.replace(/^@/, '')) : null
+    return group ? { text: `@${group}`, kind: 'user_group' } : { text: 'a group', kind: null }
+  }
+
   /**
    * `text` with every mention token replaced, in one pass: the text a token is
    * replaced with is not scanned again. Everything else stays as Slack sent it.
@@ -225,16 +283,30 @@ export class SlackDeliveryNames {
         userId: string | undefined,
         channelId: string | undefined,
         tokenLabel: string | undefined
-      ) => {
-        if (userId) return `@${this.labelOf(userId)}`
-        if (channelId) return this.channelText(channelId, tokenLabel)
-        const group = tokenLabel ? normalizeSlackName(tokenLabel.replace(/^@/, '')) : null
-        return group ? `@${group}` : 'a group'
-      }
+      ) => this.shown(userId, channelId, tokenLabel).text
     )
     return readable.length > text.length && readable.length > SLACK_READABLE_TEXT_MAX_CHARS
       ? cutToLimit(readable)
       : readable
+  }
+
+  /**
+   * What each mention of `texts` is, given the texts as Slack sent them: the
+   * mentions `replaceMentions` shows by name, each kind and text once, in the
+   * order they appear, the first SLACK_MENTIONS_MAX.
+   */
+  mentionsIn(texts: Iterable<string>): SlackMention[] {
+    const found = new Map<string, SlackMention>()
+    for (const original of texts) {
+      for (const [, userId, channelId, tokenLabel] of original.matchAll(MENTION_TOKEN)) {
+        const { text, kind } = this.shown(userId, channelId, tokenLabel)
+        const key = `${kind} ${text}`
+        if (kind && !found.has(key) && found.size < SLACK_MENTIONS_MAX) {
+          found.set(key, { kind, text })
+        }
+      }
+    }
+    return [...found.values()]
   }
 }
 
