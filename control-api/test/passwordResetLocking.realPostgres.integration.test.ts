@@ -10,7 +10,6 @@ import {
   setInvitationPasswordForEmail,
 } from '../src/services/directory/membership.js'
 import { createSilentPasswordResetInvitation } from '../src/services/directory/passwordResetInvitations.js'
-import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({
@@ -97,7 +96,7 @@ realPg('R2-M5 password-reset row-lock compatibility on PostgreSQL 16', () => {
       fallbackRole: 'member',
     })
     const accepted = await acceptInvitationForEmail(
-      fakeChannelGateway({ channels: [] }),
+      [],
       email,
       memberInvitation.token,
       memberInvitation.id

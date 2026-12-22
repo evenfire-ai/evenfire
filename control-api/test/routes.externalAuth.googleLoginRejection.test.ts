@@ -139,7 +139,6 @@ describe('POST /external/auth/google-login credential rejections', () => {
     expect(response.status).toBe(401)
     expect(response.body).toEqual({ error: 'Unauthorized' })
     expect(directory.googleLoginData).toHaveBeenCalledWith({
-      gateway,
       email: 'user@example.invalid',
       name: 'User',
       picture: undefined,

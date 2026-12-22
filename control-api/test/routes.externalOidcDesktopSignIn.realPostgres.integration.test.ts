@@ -353,11 +353,7 @@ describeRealPostgres('Desktop sign-in through the routes on real PostgreSQL', ()
   /** Joins a team the way a member does: an invitation, accepted by the directory as the app. */
   async function acceptInvitationAs(member: Member, teamId: string, role: InviteRole) {
     const invitation = await seedInvitation(member.email, teamId, role)
-    const accepted = await acceptInvitationForEmail(
-      fakeChannelGateway({ channels: [] }),
-      member.email,
-      invitation.token
-    )
+    const accepted = await acceptInvitationForEmail([], member.email, invitation.token)
     expect(accepted).toMatchObject({ data: { userId: member.userId } })
   }
 

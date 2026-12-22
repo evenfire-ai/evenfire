@@ -226,21 +226,11 @@ describeRealPostgres('control admin completion desktop password on real PostgreS
     }).then(response => response)
     await validationStarted.promise
 
-    const concurrent = await acceptInvitationById(
-      fakeChannelGateway({ channels: [] }),
-      pair.email,
-      pair.desktopInvitationId
-    )
+    const concurrent = await acceptInvitationById([], pair.email, pair.desktopInvitationId)
     if ('error' in concurrent) throw new Error(concurrent.error)
     const userId = concurrent.data.userId
     await expect(
-      setInvitationPasswordForUser(
-        fakeChannelGateway({ channels: [] }),
-        userId,
-        pair.email,
-        pair.desktopInvitationId,
-        concurrentPassword
-      )
+      setInvitationPasswordForUser(userId, pair.email, pair.desktopInvitationId, concurrentPassword)
     ).resolves.toMatchObject({ data: { passwordUpdated: true } })
 
     const before = await storedUser(pair.email)

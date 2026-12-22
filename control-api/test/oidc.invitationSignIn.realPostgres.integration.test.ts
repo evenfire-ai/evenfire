@@ -962,7 +962,7 @@ describeRealPostgres('OIDC sign-in from an invitation link on real PostgreSQL', 
         // created alice's user and accepted the invitation.
         const byPassword = await acceptInvitationForEmailInTransaction(
           acceptance as unknown as DbClient,
-          fakeChannelGateway({ channels: [] }),
+          [],
           alice,
           invitation.token
         )
@@ -1020,7 +1020,7 @@ describeRealPostgres('OIDC sign-in from an invitation link on real PostgreSQL', 
           await acceptance.query(`SET LOCAL lock_timeout = '5s'`)
           const byPassword = await acceptInvitationForEmailInTransaction(
             acceptance as unknown as DbClient,
-            fakeChannelGateway({ channels: [] }),
+            [],
             alice,
             invitation.token
           )

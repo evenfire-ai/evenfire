@@ -27,6 +27,7 @@ import {
   setInvitationPasswordForEmail,
   setInvitationPasswordForUser,
 } from '../../services/directory/index.js'
+import { withOpenChannelAgents } from '../../services/directory/newUserChannelGrants.js'
 import {
   storeDesktopAuthorizationToken,
   validateInvitationFlowToken,
@@ -222,7 +223,6 @@ export function createExternalInvitationsRouter(gateway: K8sGateway): Router {
         }
 
         const result = await setInvitationPasswordForUser(
-          gateway,
           userId,
           email,
           invitationId,
@@ -350,34 +350,36 @@ export function createExternalInvitationsRouter(gateway: K8sGateway): Router {
         if (selection.status !== 'selected') {
           return res.status(426).json({ error: 'upgrade_required' })
         }
-        const accepted = await withTransaction(async db => {
-          const result = await acceptInvitationForEmailInTransaction(
-            db,
-            gateway,
-            validation.email,
-            validation.invitationUuid
-          )
-          if ('error' in result && result.error) return { error: result.error }
-          // Only the transaction that consumed a pending invitation proves the
-          // capability. A replay must stay a success without minting a session,
-          // because the token may already be public knowledge.
-          if ('replay' in result.data) return { data: result.data, replay: true as const }
-          // The acceptance locked the user row before its membership writes;
-          // issuance reuses that locked row instead of locking it again.
-          const issued = await issueExternalUserSession(
-            {
-              contract: selection.contract,
-              userId: result.data.userId,
-              email: result.data.email,
-              teamId: result.data.teamId,
-              role: result.data.role,
-              authGeneration: Number(result.data.authGeneration),
-              authenticationMethods: ['invitation'],
-            },
-            { db, policy, lockedUser: result.lockedUser }
-          )
-          return { data: result.data, issued }
-        })
+        const accepted = await withOpenChannelAgents(gateway, openChannelAgents =>
+          withTransaction(async db => {
+            const result = await acceptInvitationForEmailInTransaction(
+              db,
+              openChannelAgents,
+              validation.email,
+              validation.invitationUuid
+            )
+            if ('error' in result && result.error) return { error: result.error }
+            // Only the transaction that consumed a pending invitation proves the
+            // capability. A replay must stay a success without minting a session,
+            // because the token may already be public knowledge.
+            if ('replay' in result.data) return { data: result.data, replay: true as const }
+            // The acceptance locked the user row before its membership writes;
+            // issuance reuses that locked row instead of locking it again.
+            const issued = await issueExternalUserSession(
+              {
+                contract: selection.contract,
+                userId: result.data.userId,
+                email: result.data.email,
+                teamId: result.data.teamId,
+                role: result.data.role,
+                authGeneration: Number(result.data.authGeneration),
+                authenticationMethods: ['invitation'],
+              },
+              { db, policy, lockedUser: result.lockedUser }
+            )
+            return { data: result.data, issued }
+          })
+        )
         if ('error' in accepted && accepted.error) {
           if (accepted.error === 'not_found') {
             return res.status(404).json({ error: 'not_found' })

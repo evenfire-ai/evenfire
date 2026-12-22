@@ -432,14 +432,17 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
    * Races two sign-ins: the first finishes its work, then holds its transaction
    * open until the second waits on a lock behind it, and only then commits.
    *
-   * Each sign-in must finish in exactly one transaction attempt. The locks in
-   * account resolution, not the unique-key retry, must decide the race: if
-   * they did not, the second attempt would hit 23505 and the retry would hide it.
+   * Each sign-in must finish in exactly one transaction attempt, or two for a
+   * first one that creates the account: its first transaction rolls back so
+   * that the open channels are read outside it. The locks in account
+   * resolution, not the unique-key retry, must decide the race: if they did
+   * not, a sign-in would hit 23505 and the retry would add an attempt.
    */
   async function raceSignIns(
     fake: OidcMemberSignInFakeProvider,
     firstProof: VerifiedOidcIdentityProof,
-    secondProof: VerifiedOidcIdentityProof
+    secondProof: VerifiedOidcIdentityProof,
+    firstCreatesAccount: boolean
   ): Promise<[OidcMemberSignInResult, OidcMemberSignInResult]> {
     const attempts = { first: 0, second: 0 }
     let second: Promise<PromiseSettledResult<OidcMemberSignInResult>> | undefined
@@ -466,7 +469,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const firstResult = valueOf(first)
     if (!secondOutcome) throw new Error('the second sign-in never started')
     const secondResult = valueOf(secondOutcome)
-    expect(attempts).toEqual({ first: 1, second: 1 })
+    expect(attempts).toEqual({ first: firstCreatesAccount ? 2 : 1, second: 1 })
     return [firstResult, secondResult]
   }
 
@@ -792,7 +795,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     // no accepted invitation to heal from and the role stays admin. That login
     // never heals a linked account is proven by the "does not restore the
     // teams of an account that OIDC sign-in re-created" tests.
-    const google = await googleLoginData({ gateway: fakeChannelGateway({ channels: [] }), email })
+    const google = await googleLoginData({ email })
 
     expect(google).toMatchObject({
       isNewUser: false,
@@ -1161,7 +1164,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       const firstProof = await fake.signIn(claims)
       const secondProof = await fake.signIn(claims)
 
-      const [first, second] = await raceSignIns(fake, firstProof, secondProof)
+      const [first, second] = await raceSignIns(fake, firstProof, secondProof, row === 'row 4')
 
       const firstSignedIn = signedIn(first)
       const secondSignedIn = signedIn(second)
@@ -1194,7 +1197,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const [first, second] = await raceSignIns(
       fake,
       await fake.signIn(claims),
-      await fake.signIn(claims)
+      await fake.signIn(claims),
+      false
     )
     expect(signedIn(first).userId).toBe(userId)
     expect(signedIn(second).userId).toBe(userId)
@@ -1226,7 +1230,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       await waitForLockWaiter()
       const acceptedByLink = await acceptInvitationForEmailInTransaction(
         acceptance as unknown as DbClient,
-        fakeChannelGateway({ channels: [] }),
+        [],
         acceptEmail,
         accepted.token
       )
@@ -1795,11 +1799,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       const email = `${uniqueLabel(label)}@entra.fixture.test`
       const teamId = await seedTeam(`${label}-team`)
       const invitation = await seedInvitation({ email, teamId, role: 'admin' })
-      const accepted = await acceptInvitationForEmail(
-        fakeChannelGateway({ channels: [] }),
-        email,
-        invitation.token
-      )
+      const accepted = await acceptInvitationForEmail([], email, invitation.token)
       if (!('data' in accepted) || !accepted.data) {
         throw new Error(`invitation acceptance failed: ${JSON.stringify(accepted)}`)
       }
@@ -1892,7 +1892,6 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-google')
 
       const google = await googleLoginData({
-        gateway: fakeChannelGateway({ channels: [] }),
         email: orphan.email,
       })
 
@@ -1944,7 +1943,6 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
 
       const google = await googleLoginData({
-        gateway: fakeChannelGateway({ channels: [] }),
         email: byGoogle.email,
       })
 

@@ -1,7 +1,7 @@
 import { type DbClient, pool } from '../../db.js'
 import {
-  type NewUserChannelGrantsGateway,
-  grantWorkspaceChannelAgentsToNewUser,
+  type OpenChannelAgentsInput,
+  grantOpenChannelAgentsToNewUser,
 } from './newUserChannelGrants.js'
 import { type InviteRole, normalizeTeamRoleInput } from './types.js'
 
@@ -192,7 +192,7 @@ export async function lockInvitationUserForPasswordSetup(
  */
 export async function ensureInvitationUser(
   db: Pick<DbClient, 'query'>,
-  gateway: NewUserChannelGrantsGateway,
+  openChannelAgents: OpenChannelAgentsInput,
   email: string,
   inviteeName: string | null
 ): Promise<InvitationUserRow> {
@@ -240,11 +240,11 @@ export async function ensureInvitationUser(
     [user.id, user.name || null]
   )
   if (created) {
-    await grantWorkspaceChannelAgentsToNewUser({
+    await grantOpenChannelAgentsToNewUser({
       db,
-      gateway,
       userId: user.id,
       operatorSub: user.id,
+      openChannelAgents,
     })
   }
 

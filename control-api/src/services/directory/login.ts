@@ -1,9 +1,5 @@
 import { type DbTransactionClient, withTransaction } from '../../db.js'
 import { verifyMemberPassword } from '../auth/passwordCredentialVerification.js'
-import {
-  type NewUserChannelGrantsGateway,
-  grantWorkspaceChannelAgentsToNewUser,
-} from './newUserChannelGrants.js'
 import type { TeamRole } from './types.js'
 
 type MembershipRow = {
@@ -156,12 +152,7 @@ async function currentMemberMembership(
   return (membership.rows[0] as MembershipRow | undefined) || teamlessMemberMembership()
 }
 
-export async function googleLoginData(input: {
-  gateway: NewUserChannelGrantsGateway
-  email: string
-  name?: string
-  picture?: string
-}) {
+export async function googleLoginData(input: { email: string; name?: string; picture?: string }) {
   return withTransaction(async db => {
     const existing = await db.query(
       `SELECT id, email, name, picture, lifecycle_state, lifecycle_version
@@ -208,14 +199,6 @@ export async function googleLoginData(input: {
        ON CONFLICT (user_id) DO NOTHING`,
       [user.id, input.name || null]
     )
-    if (isNewUser) {
-      await grantWorkspaceChannelAgentsToNewUser({
-        db,
-        gateway: input.gateway,
-        userId: user.id,
-        operatorSub: user.id,
-      })
-    }
 
     await healAcceptedInvitationsUnlessOidcLinked(db, user.id, input.email)
 
