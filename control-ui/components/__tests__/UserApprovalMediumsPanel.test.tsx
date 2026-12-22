@@ -72,6 +72,13 @@ function identitiesTable(): HTMLElement {
   return table
 }
 
+/** The ended links table: the one whose header names the reason column. */
+function endedLinksTable(): HTMLElement {
+  const table = screen.getByRole('columnheader', { name: 'Reason' }).closest('table')
+  if (!table) throw new Error('no ended links table')
+  return table
+}
+
 /** The approval DM table: the one whose header names the verified identity column. */
 function approvalDmsTable(): HTMLElement {
   const table = screen.getByRole('columnheader', { name: 'Verified identity' }).closest('table')
@@ -337,6 +344,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     expect(table.getByText('No identities without a conversation.')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
     expect(screen.getByText('No verified approval DMs yet.')).toBeInTheDocument()
+    expect(screen.getByText('No ended links.')).toBeInTheDocument()
   })
 
   it('shows a loading state row in the identities table while the list loads', async () => {
@@ -408,13 +416,6 @@ describe('UserApprovalMediumsPanel ended links', () => {
     endedIdentities: endedLinks.map(link => link.identity),
   }
 
-  /** The ended links table: the one whose header names the reason column. */
-  function endedLinksTable(): HTMLElement {
-    const table = screen.getByRole('columnheader', { name: 'Reason' }).closest('table')
-    if (!table) throw new Error('no ended links table')
-    return table
-  }
-
   function expectEndedLinks() {
     const rows = within(endedLinksTable()).getAllByRole('row').slice(1)
     expect(rows.map(row => Array.from(row.children, cell => cell.textContent))).toEqual(
@@ -444,7 +445,7 @@ describe('UserApprovalMediumsPanel ended links', () => {
     ).toBeInTheDocument()
   })
 
-  it('shows no ended links section for an empty list', async () => {
+  it('shows an empty row when the member has no ended links', async () => {
     mocks.apiGet.mockResolvedValue({ ...answer, endedIdentities: [] })
 
     renderPanel()
@@ -453,8 +454,34 @@ describe('UserApprovalMediumsPanel ended links', () => {
     expect(
       within(approvalDmsTable()).getByText('No verified approval DMs yet.')
     ).toBeInTheDocument()
-    expect(screen.queryByText('Ended links')).not.toBeInTheDocument()
-    expect(screen.queryByRole('columnheader', { name: 'Reason' })).not.toBeInTheDocument()
+    expect(screen.getByText('Ended links')).toBeInTheDocument()
+    const table = within(endedLinksTable())
+    for (const header of ['Medium', 'Reason', 'Ended']) {
+      expect(table.getByRole('columnheader', { name: header })).toBeInTheDocument()
+    }
+    expect(table.getByText('No ended links.')).toBeInTheDocument()
+    expect(table.getAllByRole('row')).toHaveLength(2)
+  })
+
+  it('shows loading and then an error row when the first load of the ended links fails', async () => {
+    let failLoad!: (error: Error) => void
+    mocks.apiGet.mockReturnValueOnce(new Promise((_resolve, reject) => (failLoad = reject)))
+
+    renderPanel()
+
+    const loading = within(endedLinksTable())
+    expect(loading.getByRole('status', { name: 'Loading ended links…' })).toBeInTheDocument()
+    expect(loading.getAllByRole('row')).toHaveLength(2)
+
+    failLoad(new Error('list read failed'))
+
+    expect(await screen.findByText('list read failed')).toBeInTheDocument()
+    const table = within(endedLinksTable())
+    expect(table.getByRole('alert', { name: 'Could not load ended links.' })).toHaveTextContent(
+      'Could not load ended links.'
+    )
+    expect(table.getAllByRole('row')).toHaveLength(2)
+    expect(table.queryByText('No ended links.')).not.toBeInTheDocument()
   })
 
   it('shows a loading row while the ended links reload and keeps them when the reload fails', async () => {
@@ -514,6 +541,11 @@ describe('UserApprovalMediumsPanel list answer', () => {
       approvalDms.getByRole('alert', { name: 'Could not load verified approval DMs.' })
     ).toHaveTextContent('Could not load verified approval DMs.')
     expect(approvalDms.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
+    const endedLinks = within(endedLinksTable())
+    expect(
+      endedLinks.getByRole('alert', { name: 'Could not load ended links.' })
+    ).toHaveTextContent('Could not load ended links.')
+    expect(endedLinks.queryByText('No ended links.')).not.toBeInTheDocument()
   })
 })
 
@@ -527,12 +559,22 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     providerChannelId: 'DFIXTURE01',
     isPreferred: false,
   }
+  const endedLink: EndedExternalChannelIdentity = {
+    id: '00000000-0000-4000-8000-000000000012',
+    medium: 'slack',
+    reason: 'admin_removal',
+    endedAt: '2026-04-05T10:00:00.000Z',
+  }
   const accountActions = `Actions for ${account.medium} approval account`
 
   beforeEach(() => {
     vi.resetAllMocks()
     mocks.apiGet
-      .mockResolvedValueOnce({ items: [account], identities: [slackIdentity], endedIdentities: [] })
+      .mockResolvedValueOnce({
+        items: [account],
+        identities: [slackIdentity],
+        endedIdentities: [endedLink],
+      })
       .mockRejectedValueOnce(new Error('list read failed'))
     mocks.apiSend.mockResolvedValue(undefined)
     mocks.confirm.mockResolvedValue(true)
@@ -606,6 +648,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
       screen.getByText('workspace TFIXTURE01 / user UFIXTURE01 / DM DFIXTURE01')
     ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeInTheDocument()
+    expect(within(endedLinksTable()).getByText('Removed by an administrator')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByText('Could not load verified approval DMs.')).not.toBeInTheDocument()
     expect(
@@ -613,6 +656,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     ).not.toBeInTheDocument()
     expect(screen.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
     expect(screen.queryByText('No identities without a conversation.')).not.toBeInTheDocument()
+    expect(screen.queryByText('No ended links.')).not.toBeInTheDocument()
     expect(mocks.showToast).not.toHaveBeenCalledWith('Approval DM revoked.', { tone: 'success' })
   })
 })

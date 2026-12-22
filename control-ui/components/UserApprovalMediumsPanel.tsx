@@ -241,35 +241,38 @@ export function UserApprovalMediumsPanel({
         </TableViewport>
       </div>
 
-      {endedIdentities.length > 0 ? (
-        <div>
-          <p className="cu-section-title">Ended links</p>
-          <TableViewport className="cu-table-wrap">
-            <DataTable className="eft-table cu-table">
-              <thead>
-                <tr>
-                  <th>Medium</th>
-                  <th>Reason</th>
-                  <th>Ended</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  <TableStateRow colSpan={3} kind="loading" message="Loading ended links…" />
-                ) : (
-                  endedIdentities.map(identity => (
-                    <tr key={identity.id}>
-                      <td>{identity.medium}</td>
-                      <td>{END_REASON_LABELS[identity.reason]}</td>
-                      <td>{new Date(identity.endedAt).toLocaleString()}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </DataTable>
-          </TableViewport>
-        </div>
-      ) : null}
+      <div>
+        <p className="cu-section-title">Ended links</p>
+        <TableViewport className="cu-table-wrap">
+          <DataTable className="eft-table cu-table">
+            <thead>
+              <tr>
+                <th>Medium</th>
+                <th>Reason</th>
+                <th>Ended</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <TableStateRow colSpan={3} kind="loading" message="Loading ended links…" />
+              ) : loadFailed && endedIdentities.length === 0 ? (
+                <TableStateRow colSpan={3} kind="error" message="Could not load ended links." />
+              ) : endedIdentities.length === 0 ? (
+                <TableStateRow colSpan={3} message="No ended links." />
+              ) : (
+                endedIdentities.map(identity => (
+                  <tr key={identity.id}>
+                    <td>{identity.medium}</td>
+                    <td>{END_REASON_LABELS[identity.reason]}</td>
+                    <td>{new Date(identity.endedAt).toLocaleString()}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </DataTable>
+        </TableViewport>
+      </div>
+
       {confirmDialog}
     </div>
   )
