@@ -1315,7 +1315,6 @@ describe('routes/profile', () => {
 
     expect(googleAuthMock.verifyGoogleIdToken).toHaveBeenCalledWith('google-id-token')
     expect(svc.googleLoginData).toHaveBeenCalledWith({
-      gateway,
       email: 'user@example.com',
       name: 'User',
       picture: 'https://example.com/avatar.png',
@@ -1347,7 +1346,6 @@ describe('routes/profile', () => {
       .expect(403, { error: 'membership_not_found' })
 
     expect(svc.googleLoginData).toHaveBeenCalledWith({
-      gateway,
       email: 'retired@example.com',
       name: 'Retired User',
       picture: null,
