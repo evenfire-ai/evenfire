@@ -20,8 +20,7 @@ import {
   slackMessageBody,
 } from './fixtures/channelContextBody'
 import {
-  READABLE_NAMES_CONTENT,
-  READABLE_NAMES_READABLE_CONTENT,
+  RECORDED_NAMED_DELIVERY,
   namedSlackChannelContext,
   namedSlackMessageBody,
 } from './fixtures/readableNamesBody'
@@ -79,10 +78,21 @@ describe('POST /v1/runtime/messages: names built by channel-reader are accepted'
     expect((await send(namedSlackMessageBody())).status).toBe(200)
     expect(messageHandler).toHaveBeenCalledTimes(1)
     const received = messageHandler.mock.calls[0][0]
-    expect(received.senderName).toBe('Dana Levi')
-    expect(received.content).toBe(READABLE_NAMES_CONTENT)
-    expect(received.readableContent).toBe(READABLE_NAMES_READABLE_CONTENT)
+    expect(received.sender).toBe(RECORDED_NAMED_DELIVERY.sender)
+    expect(received.senderName).toBe(RECORDED_NAMED_DELIVERY.senderName)
+    expect(received.content).toBe(RECORDED_NAMED_DELIVERY.content)
+    expect(received.readableContent).toBe(RECORDED_NAMED_DELIVERY.readableContent)
     expect(received.channelContext).toEqual(namedSlackChannelContext())
+  })
+
+  it('the named body is the one channel-reader records on the wire', async () => {
+    const producer = (await import(
+      path.join(
+        __dirname,
+        '../../../../channel-reader/src/__tests__/fixtures/channelContextBody.ts'
+      )
+    )) as { RECORDED_NAMED_DELIVERY: unknown }
+    expect(producer.RECORDED_NAMED_DELIVERY).toEqual(RECORDED_NAMED_DELIVERY)
   })
 
   it('the shared table holds names', () => {

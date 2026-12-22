@@ -3,9 +3,11 @@
  * mcp-host. The tests that produce them compare the wire with these values
  * exactly.
  *
- * mcp-host's `server/__tests__/fixtures/channelContextBody.ts` holds a verbatim
- * copy of RECORDED_CHANNEL_CONTEXT, and mcp-host's route test sends it through
- * its validator. Change both copies together.
+ * mcp-host's `server/__tests__/fixtures/readableNamesBody.ts` holds a verbatim
+ * copy of RECORDED_NAMED_DELIVERY, and mcp-host's tests send it through the
+ * route, the validator and a turn. Its `channelContextBody.ts` holds
+ * RECORDED_CHANNEL_CONTEXT without the names, as a channel-reader that does not
+ * send them does.
  */
 
 /** Produced by `slackContextRead.producerBody.test.ts`. */

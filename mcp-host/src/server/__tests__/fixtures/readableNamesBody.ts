@@ -1,41 +1,76 @@
 /**
- * The body channel-reader sends for a Slack message once it names people:
- * `slackMessageBody` plus `senderName`, `readableContent` and an `authorName`
- * on every message of `channelContext`.
+ * The body channel-reader sends for a Slack mention in a thread, with the names
+ * of the sender, the authors and the people and channels the texts mention.
  */
 import type { ChannelContext } from '../../types'
-import { slackChannelContext, slackMessageBody } from './channelContextBody'
+import { slackMessageBody } from './channelContextBody'
 
-export const READABLE_NAMES_CONTENT = 'what happened with the deploy? <@U0MEMBER002> may know'
-export const READABLE_NAMES_READABLE_CONTENT = 'what happened with the deploy? @Bruno Díaz may know'
-
-const AUTHOR_NAMES: Record<string, string> = {
-  U0MEMBER001: 'Ana López',
-  U0THISBOT01: 'Evenfire',
-  U0EXTBOT001: 'Build Bot',
-  U0FULLMEM01: 'Carla Ruiz',
-  U0MEMBER002: 'Bruno Díaz',
-}
+/**
+ * A verbatim copy of RECORDED_NAMED_DELIVERY in
+ * `channel-reader/src/__tests__/fixtures/channelContextBody.ts`, which
+ * channel-reader's tests compare with what the real adapter, context read and
+ * RPCClient put on the wire. `routes.readableNames.test.ts` compares the copies.
+ */
+export const RECORDED_NAMED_DELIVERY = {
+  sender: 'U0MEMBER003',
+  senderName: 'Ana',
+  content: '<@U0THISBOT01> ask <@U0OUTSIDE01> about <#C0CONTEXT>',
+  readableContent: '@Evenfire ask @Gus about #deploys',
+  channelContext: {
+    kind: 'slack.context.v1',
+    scope: 'thread',
+    messages: [
+      {
+        ts: '1765000000.000100',
+        author: 'member',
+        authorId: 'U0MEMBER001',
+        authorName: 'Ana (2)',
+        text: '@Bo can you check the deploy? See #general and a private channel, cc @ops',
+        root: true,
+      },
+      {
+        ts: '1765000005.000200',
+        author: 'this_bot',
+        authorId: 'U0THISBOT01',
+        authorName: 'Evenfire',
+        text: 'I asked @unnamed person.',
+      },
+      {
+        ts: '1765000010.000300',
+        author: 'member',
+        authorId: 'U0MEMBER002',
+        authorName: 'Bo',
+        text: '',
+      },
+      {
+        ts: '1765000011.000330',
+        author: 'workspace_member',
+        authorId: 'U0FULLMEM01',
+        authorName: 'Ana (3)',
+        text: 'It is here: <https://example.slack.com/archives/C0CONTEXT/p1765000005000200>',
+      },
+    ],
+    omittedOutside: 1,
+    omittedEarlier: 0,
+  },
+} as const
 
 export function namedSlackChannelContext(): ChannelContext {
-  const context = slackChannelContext()
-  return {
-    ...context,
-    messages: context.messages.map(message => ({
-      ...message,
-      authorName: AUTHOR_NAMES[message.authorId],
-    })),
-  }
+  return structuredClone(RECORDED_NAMED_DELIVERY.channelContext) as unknown as ChannelContext
 }
 
 export function namedSlackMessageBody(
   overrides: Record<string, unknown> = {}
 ): Record<string, unknown> {
+  const { sender, senderName, content, readableContent } = RECORDED_NAMED_DELIVERY
+  const body = slackMessageBody({ channelContext: namedSlackChannelContext() })
   return {
-    ...slackMessageBody({ channelContext: namedSlackChannelContext() }),
-    content: READABLE_NAMES_CONTENT,
-    readableContent: READABLE_NAMES_READABLE_CONTENT,
-    senderName: 'Dana Levi',
+    ...body,
+    sender,
+    providerIdentity: { ...(body.providerIdentity as object), providerUserId: sender },
+    senderName,
+    content,
+    readableContent,
     ...overrides,
   }
 }
