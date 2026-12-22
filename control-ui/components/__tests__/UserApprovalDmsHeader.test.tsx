@@ -1,9 +1,11 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import UserTabPage from '../../app/profile-admin/users/[userId]/[tab]/page'
 import UserDetailsPage from '../../app/profile-admin/users/[userId]/page'
 import * as api from '../../lib/api'
 import * as approvalMediums from '../../lib/workflowApprovalMediums'
+import nextConfig from '../../next.config'
 
 const mocks = vi.hoisted(() => ({
   getApprovalMediums: vi.fn(),
@@ -14,7 +16,10 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('next/navigation', () => ({
-  useParams: () => ({ userId: 'user-1', tab: 'approval-dms' }),
+  notFound: () => {
+    throw new Error('not found')
+  },
+  useParams: () => ({ userId: 'user-1', tab: 'linked-accounts' }),
   useRouter: () => ({ push: mocks.routerPush, replace: mocks.routerReplace }),
 }))
 
@@ -84,6 +89,27 @@ vi.mock('../../lib/workflowApprovalMediums', async importOriginal => {
 })
 
 afterEach(cleanup)
+
+describe('linked accounts tab URL', () => {
+  const openTab = (tab: string) => UserTabPage({ params: Promise.resolve({ tab }) })
+
+  it('sends the old tab URL to the tab that the member page serves', async () => {
+    const redirects = await nextConfig.redirects()
+    const old = redirects.filter(
+      (entry: { source: string }) => entry.source === '/users-and-teams/users/:id/approval-dms'
+    )
+
+    expect(old).toEqual([
+      {
+        source: '/users-and-teams/users/:id/approval-dms',
+        destination: '/users-and-teams/users/:id/linked-accounts',
+        permanent: true,
+      },
+    ])
+    await expect(openTab('linked-accounts')).resolves.toBeTruthy()
+    await expect(openTab('approval-dms')).rejects.toThrow('not found')
+  })
+})
 
 describe('UserDetailsPage linked accounts refresh action', () => {
   beforeEach(() => {

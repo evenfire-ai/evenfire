@@ -24,7 +24,8 @@ Both are managed in **Control UI → Users & Teams**.
 
 `/users-and-teams` opens the Members tab. Older `/profile-admin/*` links
 redirect here, and the old `contexts` and `access` tab URLs on member and team
-pages redirect to the **Agents** tab.
+pages redirect to the **Agents** tab. The old `approval-dms` tab URL on member
+pages redirects to the **Linked accounts** tab.
 
 ## Team roles
 
