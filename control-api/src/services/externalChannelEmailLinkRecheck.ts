@@ -50,7 +50,8 @@ type ReceivingChannel = { hostRef: string; namespace: string; name: string; ref:
 
 /**
  * - `not_applicable`: the key has no active email link, or the link is due but
- *   the request names no channel or one that `ownsChannel` refuses.
+ *   the request names no channel, a channel other than the one it is matched
+ *   with, or one that `ownsChannel` refuses.
  * - `fresh`: the link was checked less than a day ago.
  * - `kept`: the link was due and this recheck did not end it.
  * - `ended`: this recheck ended the link.
