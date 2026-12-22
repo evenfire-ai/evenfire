@@ -201,6 +201,19 @@ describe.each([true, false])('checked texts with prompt cache %s', promptCache =
   })
 })
 
+describe('an approval stored without the names', () => {
+  it('a cold resume reads the message with the sender id', async () => {
+    const { run, first, resumed } = await checkedTexts(
+      slackMessage({ content: NAMES.content, readableContent: undefined, senderName: undefined }),
+      'cold'
+    )
+    expect(requestText(run.requests[run.requests.length - 1])).toContain(SENDER_ID)
+    expect(resumed).toEqual(first)
+    expect(resumed[0]).toContain(`sender: ${SENDER_ID}\n`)
+    expect(resumed[0]).toContain(NAMES.content)
+  })
+})
+
 describe('a name that reads like a workflow request', () => {
   const REPLY = 'Hello.'
 
