@@ -45,16 +45,21 @@ export type ExternalChannelDisableReason =
   | 'retire'
   | 'email_revalidation'
 
+/** Whether an identity that ended with the reason stops a new email link of its key. */
+const BLOCKS_EMAIL_LINK = {
+  user_unlink: true,
+  admin_removal: true,
+  retire: true,
+  email_revalidation: true,
+} as const satisfies Record<ExternalChannelDisableReason, boolean>
+
 /**
  * The reasons that stop an email link of a key. A person whose identity ended
  * with one of them links the key again with a code.
  */
-const EMAIL_LINK_BLOCKING_REASONS: readonly ExternalChannelDisableReason[] = [
-  'user_unlink',
-  'admin_removal',
-  'retire',
-  'email_revalidation',
-]
+const EMAIL_LINK_BLOCKING_REASONS: readonly ExternalChannelDisableReason[] = (
+  Object.keys(BLOCKS_EMAIL_LINK) as ExternalChannelDisableReason[]
+).filter(reason => BLOCKS_EMAIL_LINK[reason])
 
 export type ResolveExternalChannelSenderInput = {
   providerUserId: string
