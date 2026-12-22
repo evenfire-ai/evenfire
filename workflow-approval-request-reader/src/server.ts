@@ -328,8 +328,8 @@ function teamsIsWorkflowApprovalAction(payload: unknown): boolean {
 
 /**
  * A Teams activity the reader acts on: an `invoke` (a card button), a message in a
- * personal chat, or a message that mentions the bot. The stored `replyOnlyWhenMentioned`
- * is not read.
+ * personal chat, or a message that carries a mention of anyone (`teamsMessageHasMention`
+ * does not check whose). The stored `replyOnlyWhenMentioned` is not read.
  */
 function teamsCanUseMessage(payload: unknown): boolean {
   const type = asString(asRecord(payload).type)
@@ -437,7 +437,7 @@ const SLACK_OPENS_THREAD_OTHER_ID_LIMIT = 2
  * the bot's; control-api, which knows the bot's id, reads a `false` as `true` when the
  * text mentions another id.
  */
-function slackOpensThread(payload: unknown): boolean {
+export function slackOpensThread(payload: unknown): boolean {
   const { otherIds } = scanSlackMentions(
     slackEventFields(payload).text,
     null,
