@@ -137,8 +137,15 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-/** A reader with the real Teams adapter; the provider's HTTP API is the boundary. */
-async function harness(authorization: Authorization, privateAnswer: Answer = posted) {
+/**
+ * A reader with one real Teams adapter per CommunicationChannel in
+ * `channelNames`; the provider's HTTP API is the boundary.
+ */
+async function harness(
+  authorization: Authorization,
+  privateAnswer: Answer = posted,
+  channelNames: string[] = ['teams-a']
+) {
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   vi.spyOn(console, 'log').mockImplementation(() => undefined)
   const provider = { token: true, private: privateAnswer, public: posted }
@@ -168,8 +175,10 @@ async function harness(authorization: Authorization, privateAnswer: Answer = pos
 
   const authorizeProviderMessage = vi.fn(async () => authorization)
   const agent = vi.fn()
-  const channel = adapterTestChannel('teams', 'teams-a')
-  const adapter = new TeamsAdapter()
+  const channels = channelNames.map(name => adapterTestChannel('teams', name))
+  const adapters = new Map(
+    channels.map(channel => [channelAdapterKey('teams', channel), new TeamsAdapter()])
+  )
   const reader = new ChannelReader({
     rpcClient: {
       healthCheck: vi.fn(async () => true),
@@ -180,15 +189,17 @@ async function harness(authorization: Authorization, privateAnswer: Answer = pos
       authorizeProviderMessage,
     } as unknown as NonNullable<ChannelReaderOptions['rpcClient']>,
     notificationDeliveryClient: null,
-    adapters: new Map([[channelAdapterKey('teams', channel), adapter]]),
-    channels: [channel],
+    adapters,
+    channels,
   })
-  await reader.initializeAdapters(channelCredentials([channel]))
-  await adapter.connect({
-    teamsAppId: 'fixture-teams-app',
-    teamsTenantId: 'tenant-1',
-    teamsAppPassword: 'fixture-teams-app-password',
-  })
+  await reader.initializeAdapters(channelCredentials(channels))
+  for (const adapter of adapters.values()) {
+    await adapter.connect({
+      teamsAppId: 'fixture-teams-app',
+      teamsTenantId: 'tenant-1',
+      teamsAppPassword: 'fixture-teams-app-password',
+    })
+  }
   awaitQueuedHandoffs(reader)
   return {
     provider,
@@ -321,6 +332,47 @@ describe('refused, unknown, not sent', () => {
       await Promise.all(both)
 
       expect(h.publicPosts().map(post => post.text)).toEqual([publicText])
+    })
+
+    it('a public text in one conversation does not hold back another one', async () => {
+      const h = await harness(answer, refused(403))
+      const otherChannel = '19:other-channel-fixture@thread.tacv2'
+      const otherThread = `${otherChannel};messageid=${ROOT_ID}`
+
+      await h.deliver(handoff('channel'))
+      await h.deliver(
+        handoff('channel', '29:user-b', {
+          providerChannelId: otherChannel,
+          providerConversationId: otherThread,
+        })
+      )
+
+      expect(h.publicPosts()).toEqual([
+        { conversationId: THREAD, targeted: false, text: publicText },
+        { conversationId: otherThread, targeted: false, text: publicText },
+      ])
+    })
+
+    it('each app posts its own public text in a conversation they share', async () => {
+      const h = await harness(answer, refused(403), ['teams-a', 'teams-b'])
+
+      await h.deliver(handoff('channel', '29:user-a'))
+      // Another person: the private limit of the authorization notice has no app in it.
+      await h.deliver(
+        handoff('channel', '29:user-b', {
+          providerTarget: {
+            hostRef: 'test-host',
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'teams-b',
+          },
+        })
+      )
+
+      expect(h.privatePosts().map(post => post.recipient)).toEqual(['29:user-a', '29:user-b'])
+      expect(h.publicPosts()).toEqual([
+        { conversationId: THREAD, targeted: false, text: publicText },
+        { conversationId: THREAD, targeted: false, text: publicText },
+      ])
     })
 
     it.each([
