@@ -1,0 +1,230 @@
+/**
+ * Readable names for Slack ids: the name taken from a Slack user object, the
+ * label each id gets inside one delivery, and the replacement of Slack's mention
+ * tokens in a text. A delivery is one Slack message on its way to mcp-host.
+ *
+ * This module does no I/O of its own: the lookup is passed in by the caller
+ * (`SlackAdapter.lookUpNames`).
+ */
+
+/** Longest name or label, in code points. */
+export const SLACK_NAME_MAX_CODE_POINTS = 80
+
+/** The label of a person or app whose name is not known. */
+export const SLACK_UNNAMED_LABEL = 'unnamed person'
+
+/** Most UTF-16 code units a text may grow to when its mentions are replaced. */
+export const SLACK_READABLE_TEXT_MAX_CHARS = 256_000
+const CUT_MARK = ' [cut]'
+
+/**
+ * Slackbot's user id. Slack answers `users.info` for it with the workspace's
+ * team and `is_bot: false`, so a lookup would make it a `workspace_member`; it
+ * is never looked up, and its name is known without a call. A context read
+ * excludes and counts its messages, except a post with `bot_id` when
+ * `readableExternalBots` lists the id: that one is read as `external_bot`.
+ */
+export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
+const SLACKBOT_NAME = 'Slackbot'
+
+/**
+ * Most `users.info` calls one delivery makes, account checks and names
+ * together. Slack limits `users.info` (Tier 4, "100+ per minute") per method,
+ * workspace and app, so the limit is shared with control-api's own `users.info`
+ * callers; at 50 one delivery, or two at once, stays inside it. Cached answers
+ * do not count.
+ */
+export const SLACK_USER_LOOKUP_MAX_PER_DELIVERY = 50
+
+/**
+ * The `users.info` calls one delivery may still make. `stopped` is set by a
+ * call that failed or that Slack did not answer: no new call starts after it.
+ */
+export interface SlackUserLookupBudget {
+  remaining: number
+  stopped: boolean
+}
+
+export function newSlackUserLookupBudget(): SlackUserLookupBudget {
+  return { remaining: SLACK_USER_LOOKUP_MAX_PER_DELIVERY, stopped: false }
+}
+
+/** What Slack says about one channel: `name` is normalized, or null when it has none. */
+export interface SlackChannelNameFact {
+  name: string | null
+  isPrivate: boolean
+}
+
+/** What a lookup learned, by id. An id with no key is not known. */
+export interface SlackNameFacts {
+  users: ReadonlyMap<string, string | null>
+  channels: ReadonlyMap<string, SlackChannelNameFact>
+}
+
+export interface SlackNameRequest {
+  userIds: readonly string[]
+  channelIds: readonly string[]
+}
+
+/** Never rejects: an id it got no answer about has no key. */
+export type SlackNameLookup = (
+  request: SlackNameRequest,
+  budget: SlackUserLookupBudget
+) => Promise<SlackNameFacts>
+
+const LINE_BREAKS_AND_TABS = /[\t\n\v\f\r\u0085\u2028\u2029]/g
+// Control, format, surrogate, line and paragraph separator and invisible
+// characters, and the brackets of Slack's mention tokens and of tags.
+const REMOVED_FROM_NAMES = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}<>]/gu
+
+function firstCodePoints(text: string, count: number): string {
+  // No code point is longer than two units, so the slice bounds the split.
+  return [...text.slice(0, count * 2)].slice(0, count).join('')
+}
+
+/**
+ * A name as it may be shown: one line, no invisible character, no `<` or `>`
+ * (so it can form neither a mention token nor a closing tag), at most
+ * SLACK_NAME_MAX_CODE_POINTS code points. Null when nothing is left.
+ */
+export function normalizeSlackName(raw: string): string | null {
+  const name = raw
+    .replace(LINE_BREAKS_AND_TABS, ' ')
+    .replace(REMOVED_FROM_NAMES, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .normalize('NFC')
+  return firstCodePoints(name, SLACK_NAME_MAX_CODE_POINTS) || null
+}
+
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+/**
+ * The name of a `users.info` `user` object: its display name, else its real
+ * name, or null. The top-level `name` is a handle Slack asks apps not to use.
+ */
+export function slackPersonName(user: unknown): string | null {
+  const record = recordOf(user)
+  const profile = recordOf(record?.profile)
+  for (const raw of [profile?.display_name, profile?.real_name, record?.real_name]) {
+    const name = typeof raw === 'string' ? normalizeSlackName(raw) : null
+    if (name) return name
+  }
+  return null
+}
+
+/**
+ * Slack's mention tokens: a person or app `<@U…>`, a channel `<#C…>` and a user
+ * group `<!subteam^S…>`, each with an optional `|label`. An id has at most 30
+ * characters and a label holds neither `<` nor `>`, so an unclosed opening ends
+ * at the next `<` and a scan is linear in the length of the text.
+ */
+const MENTION_TOKEN =
+  /<(?:@([UW][A-Z0-9]{1,29})|#([CDG][A-Z0-9]{1,29})|!subteam\^S[A-Z0-9]{1,29})(?:\|([^<>]*))?>/g
+
+/** The distinct people and channels the texts mention, in the order they appear. */
+export function slackMentionedIds(texts: Iterable<string>): {
+  userIds: string[]
+  channelIds: string[]
+} {
+  const userIds = new Set<string>()
+  const channelIds = new Set<string>()
+  for (const text of texts) {
+    for (const [, userId, channelId] of text.matchAll(MENTION_TOKEN)) {
+      if (userId) userIds.add(userId)
+      if (channelId) channelIds.add(channelId)
+    }
+  }
+  return { userIds: [...userIds], channelIds: [...channelIds] }
+}
+
+/** Cut a text that grew over the limit, never inside a surrogate pair. */
+function cutToLimit(text: string): string {
+  let end = SLACK_READABLE_TEXT_MAX_CHARS - CUT_MARK.length
+  const lastKept = text.charCodeAt(end - 1)
+  if (lastKept >= 0xd800 && lastKept <= 0xdbff) end -= 1
+  return text.slice(0, end) + CUT_MARK
+}
+
+/** The labels of one delivery: each id has one, and no two ids share one. */
+export class SlackDeliveryNames {
+  private readonly labels = new Map<string, string>()
+  private readonly taken = new Set<string>()
+  /** The last number given per name. Labels are never freed, so the next search starts there. */
+  private readonly lastNumber = new Map<string, number>()
+
+  /**
+   * `userIds` get their labels in the order given. `readChannelId` is the channel
+   * a context read is reading, or null when the delivery reads none: the name of
+   * a private channel is shown only in a read of that channel.
+   */
+  constructor(
+    userIds: Iterable<string>,
+    private readonly facts: SlackNameFacts,
+    private readonly readChannelId: string | null
+  ) {
+    for (const userId of userIds) this.labelOf(userId)
+  }
+
+  /**
+   * The label of a person or app: its name, or the unnamed label, with ` (2)`,
+   * ` (3)`, … when an earlier id of this delivery has it.
+   */
+  labelOf(userId: string): string {
+    const known = this.labels.get(userId)
+    if (known !== undefined) return known
+    const name =
+      (userId === SLACK_SLACKBOT_USER_ID ? SLACKBOT_NAME : this.facts.users.get(userId)) ??
+      SLACK_UNNAMED_LABEL
+    let number = this.lastNumber.get(name) ?? 0
+    let label: string
+    do {
+      number += 1
+      const suffix = number === 1 ? '' : ` (${number})`
+      label = firstCodePoints(name, SLACK_NAME_MAX_CODE_POINTS - suffix.length) + suffix
+    } while (this.taken.has(label))
+    this.lastNumber.set(name, number)
+    this.taken.add(label)
+    this.labels.set(userId, label)
+    return label
+  }
+
+  private channelText(channelId: string, tokenLabel: string | undefined): string {
+    const label = tokenLabel ? normalizeSlackName(tokenLabel) : null
+    if (label) return `#${label}`
+    const fact = this.facts.channels.get(channelId)
+    if (!fact) return 'a channel'
+    if (fact.name && (channelId === this.readChannelId || !fact.isPrivate)) return `#${fact.name}`
+    return fact.isPrivate ? 'a private channel' : 'a channel'
+  }
+
+  /**
+   * `text` with every mention token replaced, in one pass: the text a token is
+   * replaced with is not scanned again. Everything else stays as Slack sent it.
+   * A result longer than the original and than SLACK_READABLE_TEXT_MAX_CHARS is
+   * cut to at most that length and ends with ` [cut]`.
+   */
+  replaceMentions(text: string): string {
+    const readable = text.replace(
+      MENTION_TOKEN,
+      (
+        _token: string,
+        userId: string | undefined,
+        channelId: string | undefined,
+        tokenLabel: string | undefined
+      ) => {
+        if (userId) return `@${this.labelOf(userId)}`
+        if (channelId) return this.channelText(channelId, tokenLabel)
+        const group = tokenLabel ? normalizeSlackName(tokenLabel.replace(/^@/, '')) : null
+        return group ? `@${group}` : 'a group'
+      }
+    )
+    return readable.length > text.length && readable.length > SLACK_READABLE_TEXT_MAX_CHARS
+      ? cutToLimit(readable)
+      : readable
+  }
+}

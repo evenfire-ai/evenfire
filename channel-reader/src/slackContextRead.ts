@@ -20,12 +20,13 @@
  * answers cached, asks about it.
  */
 import { slackErrorCode } from './channels/slackDelivery'
+import { SLACK_READABLE_TEXT_MAX_CHARS, SLACK_SLACKBOT_USER_ID } from './slackNames'
 import type { ProviderTargetIdentity } from './types'
 
 export const SLACK_CONTEXT_KIND = 'slack.context.v1' as const
 
 /** Included text a body may carry, in UTF-16 code units (`String.length`). */
-export const SLACK_CONTEXT_MAX_TEXT_CHARS = 256_000
+export const SLACK_CONTEXT_MAX_TEXT_CHARS = SLACK_READABLE_TEXT_MAX_CHARS
 
 /** Highest N (`CLERUM_SLACK_CONTEXT_MAX_MESSAGES`); config refuses a larger value at startup. */
 export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
@@ -96,15 +97,6 @@ export type SlackNoticeKind = (typeof SLACK_NOTICE_KINDS)[number]
 
 /** The `block_id` prefix Evenfire notices carry (D1). */
 export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
-
-/**
- * Slackbot's user id. Slack answers `users.info` for it with the workspace's
- * team and `is_bot: false`, so a lookup would make it a `workspace_member`; a
- * context read never looks it up. Its messages are excluded and counted, except
- * a post with `bot_id` when `readableExternalBots` lists the id: that one is
- * read as `external_bot`.
- */
-export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
 
 /**
  * `member` is a sender linked to an active Evenfire user; `workspace_member` a
