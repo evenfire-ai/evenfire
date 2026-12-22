@@ -162,6 +162,35 @@ test('missing cross-service dependency is reported before any cluster mutation',
   assert.equal(existsSync(f.mutation), false)
 })
 
+test('Control API preflights reject missing Workflow Recipes imports before Vitest', t => {
+  const f = fixture(t)
+  ready(f)
+  // Use the actual dependency lists with the disposable producers and npm stub.
+  const path = 'tests/contracts/certification-inputs.json'
+  const actual = JSON.parse(readFileSync(join(sourceRoot, path), 'utf8'))
+  const contract = JSON.parse(readFileSync(join(f.root, path), 'utf8'))
+  contract.t1Packages = actual.t1Packages
+  contract.consumerDependencies['control-api'] = actual.consumerDependencies['control-api']
+  write(join(f.root, path), JSON.stringify(contract))
+  for (const pkg of ['rpc-proxy', 'workflow-recipes']) {
+    write(join(f.root, pkg, 'package.json'), JSON.stringify({ name: pkg }))
+  }
+  const checks = [
+    ['check', '--scope', 't1'],
+    ['check', '--scope', 'matrix', '--service', 'control-api'],
+  ]
+  for (const args of checks) {
+    const result = f.invoke(...args)
+    assert.equal(result.status, 0, result.stderr)
+  }
+  write(join(f.root, 'workflow-recipes/.missing-dependency'), '')
+  for (const args of checks) {
+    const result = f.invoke(...args)
+    assert.notEqual(result.status, 0, args.join(' '))
+    assert.match(result.stderr, /incomplete: workflow-recipes/)
+  }
+})
+
 test('missing producer directory is reported before any cluster mutation', t => {
   const f = fixture(t); ready(f)
   delete f.env.TASK106_R61_B1_LATEST_DEV_SOURCE_DIR
