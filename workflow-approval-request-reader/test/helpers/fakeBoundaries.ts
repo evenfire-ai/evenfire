@@ -36,6 +36,8 @@ export type FakeTeamsTarget = {
   /** The stored option control-api still sends; absent means unset. */
   replyOnlyWhenMentioned?: boolean
   appId: string
+  /** The thread state the participation route answers; `none` when absent. */
+  threadState?: FakeThreadState
 }
 
 export type FakeResponse = { status: number; body: unknown }
@@ -83,6 +85,36 @@ function send(res: http.ServerResponse, response: FakeResponse): void {
 const SLACK_VERIFY_RE =
   /^\/api\/v1\/internal\/workflow-approval-reader\/slack-targets\/([^/]+)\/verify-signature$/
 const TEAMS_RESOLVE_RE = /^\/api\/v1\/internal\/workflow-approval-reader\/teams-targets\/([^/]+)\/resolve$/
+const TEAMS_THREAD_RE =
+  /^\/api\/v1\/internal\/workflow-approval-reader\/teams-targets\/([^/]+)\/thread-participation$/
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const TEAMS_THREAD_KEYS = [
+  'channelId',
+  'namesAnotherBot',
+  'namesThisBot',
+  'opensThread',
+  'rootId',
+  'teamGroupId',
+]
+
+/** The body control-api's thread-participation route accepts; anything else is a 400. */
+function isTeamsThreadBody(body: Record<string, unknown>): boolean {
+  return (
+    Object.keys(body).sort().join() === TEAMS_THREAD_KEYS.join() &&
+    typeof body.channelId === 'string' &&
+    body.channelId.length >= 1 &&
+    body.channelId.length <= 256 &&
+    typeof body.rootId === 'string' &&
+    body.rootId.length >= 1 &&
+    body.rootId.length <= 128 &&
+    (body.teamGroupId === null ||
+      (typeof body.teamGroupId === 'string' && GUID_RE.test(body.teamGroupId))) &&
+    typeof body.namesThisBot === 'boolean' &&
+    typeof body.namesAnotherBot === 'boolean' &&
+    typeof body.opensThread === 'boolean'
+  )
+}
+
 const SEND_MESSAGE_RE =
   /^\/api\/v1\/internal\/workflow-approval-reader\/(slack|teams)-targets\/([^/]+)\/send-message$/
 
@@ -133,8 +165,26 @@ export type RecordedSend = {
   body: Record<string, unknown>
 }
 
+/** One thread-participation request as the fake received it. */
+export type RecordedTeamsThread = {
+  targetId: string
+  serviceToken: unknown
+  body: Record<string, unknown>
+}
+
 export type FakeControlApi = {
   baseUrl: string
+  /** The thread-participation requests, in arrival order. */
+  teamsThreadRequests: RecordedTeamsThread[]
+  /** Sets the thread state answered for one Teams target from now on. */
+  setTeamsThreadState(targetId: string, threadState: FakeThreadState): void
+  /**
+   * Replaces the thread-participation answer for one target; `never` holds the request
+   * open without an answer, and `null` restores control-api's answer.
+   */
+  setTeamsThreadResponse(targetId: string, response: FakeResponse | 'never' | null): void
+  /** Holds every thread-participation answer until the returned promise settles. */
+  setTeamsThreadGate(gate: ((targetId: string) => Promise<unknown>) | null): void
   /** Target ids, one per verify-signature request, in arrival order. */
   slackVerifyCalls: string[]
   /** The verify-signature requests, in arrival order. */
@@ -172,7 +222,12 @@ export async function startFakeControlApi(params: {
   const slackTargets = new Map<string, FakeSlackTarget>(
     params.slackTargets.map(target => [target.targetId, { ...target }])
   )
-  const teamsTargets = new Map((params.teamsTargets ?? []).map(target => [target.targetId, target]))
+  const teamsTargets = new Map<string, FakeTeamsTarget>(
+    (params.teamsTargets ?? []).map(target => [target.targetId, { ...target }])
+  )
+  const teamsThreadRequests: RecordedTeamsThread[] = []
+  const teamsThreadOverrides = new Map<string, FakeResponse | 'never'>()
+  let teamsThreadGate: ((targetId: string) => Promise<unknown>) | null = null
   const slackOverrides = new Map<string, FakeResponse>()
   const slackIdentityOverrides = new Map<string, FakeResponse>()
   const teamsOverrides = new Map<string, FakeResponse>()
@@ -252,6 +307,25 @@ export async function startFakeControlApi(params: {
         },
       })
     }
+    const threadMatch = TEAMS_THREAD_RE.exec(path)
+    if (req.method === 'POST' && threadMatch) {
+      const targetId = decodeURIComponent(threadMatch[1])
+      const body = await readJson(req)
+      teamsThreadRequests.push({ targetId, serviceToken: req.headers['x-service-token'], body })
+      if (teamsThreadGate) await teamsThreadGate(targetId)
+      if (!isTeamsThreadBody(body)) {
+        return send(res, { status: 400, body: { error: 'invalid_thread_participation_payload' } })
+      }
+      const override = teamsThreadOverrides.get(targetId)
+      if (override === 'never') return
+      if (override) return send(res, override)
+      const target = teamsTargets.get(targetId)
+      if (!target) return send(res, { status: 404, body: { error: 'teams_target_not_found' } })
+      return send(res, {
+        status: 200,
+        body: { ok: true, threadState: target.threadState ?? 'none' },
+      })
+    }
     const sendMatch = SEND_MESSAGE_RE.exec(path)
     if (req.method === 'POST' && sendMatch) {
       sends.push({
@@ -271,6 +345,19 @@ export async function startFakeControlApi(params: {
     slackVerifyRequests,
     teamsResolveCalls,
     sends,
+    teamsThreadRequests,
+    setTeamsThreadState(targetId, threadState) {
+      const target = teamsTargets.get(targetId)
+      if (!target) throw new Error(`fake control-api has no Teams target ${targetId}`)
+      target.threadState = threadState
+    },
+    setTeamsThreadResponse(targetId, response) {
+      if (response === null) teamsThreadOverrides.delete(targetId)
+      else teamsThreadOverrides.set(targetId, response)
+    },
+    setTeamsThreadGate(next) {
+      teamsThreadGate = next
+    },
     setSlackVerifyResponse(targetId, response) {
       if (response === null) slackOverrides.delete(targetId)
       else slackOverrides.set(targetId, response)

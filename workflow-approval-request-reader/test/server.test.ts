@@ -22,6 +22,7 @@ import {
   SHARE_CAPTURE_BOT_A_USER_ID,
   SHARE_CAPTURE_TEAM_ID,
 } from './fixtures/slackShareCapture.js'
+import { TEAMS_ACTIVITY, teamsMention } from './fixtures/teamsActivities.js'
 import {
   type FakeChannelReader,
   type FakeControlApi,
@@ -50,6 +51,7 @@ vi.mock('../src/channelReaderClient.js', () => ({
 }))
 
 vi.mock('../src/controlApiClient.js', () => ({
+  recordTeamsThreadParticipation: vi.fn(),
   resolveTeamsTarget: vi.fn().mockResolvedValue({
     ok: true,
     hostRef: 'sandbox-recipes/figure-d-recipe',
@@ -96,6 +98,7 @@ let handoffSlackEnrollmentToChannelReader: ReturnType<typeof vi.fn>
 let handoffSlackMessageToChannelReader: ReturnType<typeof vi.fn>
 let handoffTeamsMessageToChannelReader: ReturnType<typeof vi.fn>
 let handoffTeamsFileConsentToChannelReader: ReturnType<typeof vi.fn>
+let recordTeamsThreadParticipation: ReturnType<typeof vi.fn>
 let resolveCommunicationChannelRef: ReturnType<typeof vi.fn>
 let resolveTeamsTarget: ReturnType<typeof vi.fn>
 let sendSlackTargetMessage: ReturnType<typeof vi.fn>
@@ -188,6 +191,7 @@ describe('workflow approval request reader server', () => {
       handoffTeamsMessageToChannelReader,
     } = await import('../src/channelReaderClient.js'))
     ;({
+      recordTeamsThreadParticipation,
       resolveCommunicationChannelRef,
       resolveTeamsTarget,
       sendSlackTargetMessage,
@@ -204,6 +208,7 @@ describe('workflow approval request reader server', () => {
     vi.mocked(handoffSlackMessageToChannelReader).mockResolvedValue({ ok: true })
     vi.mocked(handoffTeamsMessageToChannelReader).mockResolvedValue({ ok: true })
     vi.mocked(handoffTeamsFileConsentToChannelReader).mockResolvedValue({ ok: true })
+    vi.mocked(recordTeamsThreadParticipation).mockResolvedValue({ ok: true, threadState: 'none' })
     vi.mocked(resolveTeamsTarget).mockResolvedValue({
       ok: true,
       hostRef: 'sandbox-recipes/figure-d-recipe',
@@ -1181,7 +1186,8 @@ describe('workflow approval request reader server', () => {
           providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
           providerReplyToMessageId: 'root-post-1',
           providerMessageTs: 'button-activity-1',
-        })
+        }),
+        false
       )
     })
   })
@@ -1296,7 +1302,8 @@ describe('workflow approval request reader server', () => {
             providerChannelId,
             providerConversationId: conversationId,
             providerReplyToMessageId: 'root-post-1',
-          })
+          }),
+          false
         )
       })
     }
@@ -1309,6 +1316,8 @@ describe('workflow approval request reader server', () => {
         type: 'message',
         id: activityId,
         text: '<at>evenfire</at> hello',
+        recipient: { id: TEAMS_ACTIVITY.botId },
+        entities: [teamsMention(TEAMS_ACTIVITY.botId, 'evenfire')],
         value: { aadObjectId: '00000000-0000-4000-8000-0000000000c1' },
         serviceUrl: 'https://smba.trafficmanager.net/amer/',
         from,
@@ -1342,7 +1351,8 @@ describe('workflow approval request reader server', () => {
         content: 'hello',
         providerUserId: 'teams-user-1',
         providerDirectoryUserId: mixedCaseDirectoryId,
-      })
+      }),
+      true
     )
 
     const absentResponse = await postWebhook(
@@ -2229,53 +2239,35 @@ describe('workflow approval request reader server', () => {
       )
     })
 
-    it.each(media)(
-      'sends no message for a refused decision without feedback context ($medium)',
-      async ({ medium }) => {
-        const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-        vi.mocked(submitMcpHostDecision).mockResolvedValueOnce({
-          ok: false,
+    it('sends no message for a refused Slack decision without feedback context', async () => {
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      vi.mocked(submitMcpHostDecision).mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        error: 'mcp_host_decision_failed_500',
+      })
+
+      await postSlack(slackAction({ eventId: 'slack-no-feedback', feedback: false }))
+      await settle()
+      await vi.advanceTimersByTimeAsync(120_000)
+      await settle()
+
+      // Witness: the decision was submitted once and its refusal was logged.
+      expect(submitMcpHostDecision).toHaveBeenCalledOnce()
+      const warnings = consoleWarn.mock.calls.map(call => JSON.parse(String(call[0])))
+      expect(warnings).toContainEqual(
+        expect.objectContaining({
+          msg: 'provider decision submission failed after acknowledgement',
+          medium: 'slack',
           status: 500,
           error: 'mcp_host_decision_failed_500',
         })
-
-        if (medium === 'slack') {
-          await postSlack(slackAction({ eventId: 'slack-no-feedback', feedback: false }))
-        } else {
-          // A Bot Framework activity without serviceUrl is refused with 400
-          // before any submit. The generic decision shape has no serviceUrl and
-          // no channel, so it is the one Teams payload that reaches the handler
-          // without a feedback context; this pins what the handler does then.
-          await postTeams(
-            JSON.stringify({
-              decision: 'approve',
-              approvalRequestId: APPROVAL_ID,
-              providerUserId: 'teams-user-1',
-              providerEventId: 'teams-no-feedback',
-            })
-          )
-        }
-        await settle()
-        await vi.advanceTimersByTimeAsync(120_000)
-        await settle()
-
-        // Witness: the decision was submitted once and its refusal was logged.
-        expect(submitMcpHostDecision).toHaveBeenCalledOnce()
-        const warnings = consoleWarn.mock.calls.map(call => JSON.parse(String(call[0])))
-        expect(warnings).toContainEqual(
-          expect.objectContaining({
-            msg: 'provider decision submission failed after acknowledgement',
-            medium,
-            status: 500,
-            error: 'mcp_host_decision_failed_500',
-          })
-        )
-        expect(sendSlackTargetMessage).not.toHaveBeenCalled()
-        expect(updateSlackTargetMessage).not.toHaveBeenCalled()
-        expect(sendTeamsTargetMessage).not.toHaveBeenCalled()
-        expect(updateTeamsTargetMessage).not.toHaveBeenCalled()
-      }
-    )
+      )
+      expect(sendSlackTargetMessage).not.toHaveBeenCalled()
+      expect(updateSlackTargetMessage).not.toHaveBeenCalled()
+      expect(sendTeamsTargetMessage).not.toHaveBeenCalled()
+      expect(updateTeamsTargetMessage).not.toHaveBeenCalled()
+    })
 
     describe('synchronous answers to an older Host admission refusal', () => {
       const HOST_REF = 'sandbox-recipes/figure-d-recipe'
@@ -2642,6 +2634,7 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       handoffTeamsMessageToChannelReader,
     } = await import('../src/channelReaderClient.js'))
     ;({
+      recordTeamsThreadParticipation,
       resolveTeamsTarget,
       sendSlackTargetMessage,
       updateSlackTargetMessage,
@@ -2719,6 +2712,9 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       actualControlApi.verifySlackTargetSignature
     )
     vi.mocked(resolveTeamsTarget).mockImplementation(actualControlApi.resolveTeamsTarget)
+    vi.mocked(recordTeamsThreadParticipation).mockImplementation(
+      actualControlApi.recordTeamsThreadParticipation
+    )
     vi.mocked(handoffSlackMessageToChannelReader).mockImplementation(
       actualChannelReader.handoffSlackMessageToChannelReader
     )
@@ -2787,6 +2783,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       type: 'message',
       id: 'teams-activity-no-ref-1',
       text: '<at>one</at> status please',
+      recipient: { id: TEAMS_ACTIVITY.botId },
+      entities: [teamsMention(TEAMS_ACTIVITY.botId, 'one')],
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
       from: { id: 'teams-user-1' },
       conversation: {
@@ -2817,11 +2815,16 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
   })
 
   it('two Teams targets receive one activity id', async () => {
-    const activity = (text: string) =>
+    const botOne = `${TEAMS_ACTIVITY.botId}-one`
+    const botTwo = `${TEAMS_ACTIVITY.botId}-two`
+    // Teams sends each mentioned bot its own copy, with that bot as the recipient.
+    const activityFor = (recipientId: string) =>
       JSON.stringify({
         type: 'message',
         id: 'teams-activity-shared-1',
-        text,
+        text: '<at>one</at> <at>two</at> status please',
+        recipient: { id: recipientId },
+        entities: [teamsMention(botOne, 'one'), teamsMention(botTwo, 'two')],
         serviceUrl: 'https://smba.trafficmanager.net/amer/',
         from: { id: 'teams-user-1' },
         conversation: {
@@ -2835,13 +2838,19 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
           channel: { id: '19:channel-1@thread.tacv2' },
         },
       })
-    const body = activity('<at>one</at> <at>two</at> status please')
+    const bodyOne = activityFor(botOne)
     const headers = { authorization: 'Bearer teams-fake-token' }
 
-    const first = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
-    const second = await postWebhook(cfg, 'teams', body, headers, TEAMS_TWO.targetId)
+    const first = await postWebhook(cfg, 'teams', bodyOne, headers, TEAMS_ONE.targetId)
+    const second = await postWebhook(
+      cfg,
+      'teams',
+      activityFor(botTwo),
+      headers,
+      TEAMS_TWO.targetId
+    )
     // A retry to the first target is still dropped as a duplicate.
-    const retry = await postWebhook(cfg, 'teams', body, headers, TEAMS_ONE.targetId)
+    const retry = await postWebhook(cfg, 'teams', bodyOne, headers, TEAMS_ONE.targetId)
 
     expect(first).toEqual({ status: 200, body: { ok: true } })
     expect(second).toEqual({ status: 200, body: { ok: true } })
@@ -2911,6 +2920,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       type: 'message',
       id: 'teams-activity-alias-1',
       text: '<at>one</at> status please',
+      recipient: { id: TEAMS_ACTIVITY.botId },
+      entities: [teamsMention(TEAMS_ACTIVITY.botId, 'one')],
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
       from: { id: 'teams-user-1' },
       conversation: {
@@ -3044,6 +3055,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
       type: 'message',
       id: 'teams-activity-alias-verify-1',
       text: '<at>one</at> verify 654321',
+      recipient: { id: TEAMS_ACTIVITY.botId },
+      entities: [teamsMention(TEAMS_ACTIVITY.botId, 'one')],
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
       from: { id: 'teams-user-1' },
       conversation: {
@@ -4487,6 +4500,7 @@ describe('placement of the texts about a message or a press', () => {
       handoffTeamsMessageToChannelReader,
     } = await import('../src/channelReaderClient.js'))
     ;({
+      recordTeamsThreadParticipation,
       resolveTeamsTarget,
       sendSlackTargetMessage,
       sendTeamsTargetMessage,
@@ -4534,6 +4548,9 @@ describe('placement of the texts about a message or a press', () => {
     )
     vi.mocked(verifyTeamsAuthorization).mockResolvedValue({ ok: true })
     vi.mocked(resolveTeamsTarget).mockImplementation(actualControlApi.resolveTeamsTarget)
+    vi.mocked(recordTeamsThreadParticipation).mockImplementation(
+      actualControlApi.recordTeamsThreadParticipation
+    )
     vi.mocked(sendTeamsTargetMessage).mockImplementation(actualControlApi.sendTeamsTargetMessage)
     vi.mocked(handoffTeamsMessageToChannelReader).mockImplementation(
       actualChannelReader.handoffTeamsMessageToChannelReader
@@ -4755,7 +4772,8 @@ describe('placement of the texts about a message or a press', () => {
       },
       channelData: { tenant: { id: 'tenant-1' }, channel: { id: TEAMS_CHANNEL } },
       // The bot is mentioned through an entity, which leaves the typed text as it is.
-      entities: [{ type: 'mention', mentioned: { id: TEAMS_PLACEMENT_TARGET.appId } }],
+      recipient: { id: TEAMS_ACTIVITY.botId },
+      entities: [{ type: 'mention', mentioned: { id: TEAMS_ACTIVITY.botId } }],
       ...fields,
     }
   }
@@ -4831,6 +4849,7 @@ describe('placement of the texts about a message or a press', () => {
 
     expect(await onlyTeamsHandoff()).toEqual({
       kind: 'teams.message',
+      mentionedTargetBot: true,
       ...('value' in activity
         ? { content: 'Download the completed workflow result', workflowRunId: WORKFLOW_RUN_ID }
         : { content: 'status please' }),

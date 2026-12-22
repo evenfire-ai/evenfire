@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ReaderConfig } from '../src/config.js'
 import {
   canApprove,
+  recordTeamsThreadParticipation,
   resolveCommunicationChannelRef,
   resolveTeamsTarget,
   sendSlackTargetMessage,
@@ -533,6 +534,162 @@ describe('verifySlackTargetSignature thread state', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(sentBody(fetchMock)).toEqual(expect.objectContaining({ botIdentity: 'not_required' }))
     expect(sentBody(fetchMock)).not.toHaveProperty('opensThread')
+  })
+})
+
+describe('recordTeamsThreadParticipation', () => {
+  const question = {
+    targetId: 'teams:fixture/target',
+    channelId: '19:fixture-channel@thread.tacv2',
+    rootId: '1700000000000',
+    teamGroupId: '00000000-0000-4000-8000-0000000000d1',
+    namesThisBot: true,
+    namesAnotherBot: false,
+    opensThread: true,
+    waitMs: 9000,
+  }
+  const { targetId: _targetId, waitMs: _waitMs, ...sentQuestion } = question
+
+  /** The reader's error lines. */
+  function captureErrors(): () => Array<Record<string, unknown>> {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    onTestFinished(() => consoleError.mockRestore())
+    return () => consoleError.mock.calls.map(call => JSON.parse(String(call[0])))
+  }
+
+  it.each(['none', 'sole', 'shared'])(
+    'sends the question and returns the state %s',
+    async threadState => {
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, threadState }),
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      await expect(recordTeamsThreadParticipation(cfg(), question)).resolves.toEqual({
+        ok: true,
+        threadState,
+      })
+      expect(fetchMock).toHaveBeenCalledOnce()
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+      expect(new URL(url).pathname).toBe(
+        '/api/v1/internal/workflow-approval-reader/teams-targets/teams%3Afixture%2Ftarget/thread-participation'
+      )
+      expect(init.method).toBe('POST')
+      expect(init.headers).toEqual({
+        'Content-Type': 'application/json',
+        'x-service-token': 'workflow-approval-reader',
+        Authorization: 'Bearer test-token',
+      })
+      expect(JSON.parse(String(init.body))).toEqual(sentQuestion)
+    }
+  )
+
+  it('sends a missing team group id as null', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, threadState: 'none' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await recordTeamsThreadParticipation(cfg(), { ...question, teamGroupId: null })
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(String(init.body))).toEqual({ ...sentQuestion, teamGroupId: null })
+  })
+
+  it.each([
+    ['a refusal', 403, { error: 'fixture_refusal' }, 'fixture_refusal'],
+    ['a refusal without an error', 500, {}, 'teams_thread_participation_refused'],
+    ['an unknown state', 200, { ok: true, threadState: 'fixture' }, 'teams_thread_state_missing'],
+    ['no state', 200, { ok: true }, 'teams_thread_state_missing'],
+    ['a null body', 200, null, 'teams_thread_state_missing'],
+  ])('%s is a failure with one error log', async (_name, status, body, error) => {
+    const errors = captureErrors()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: status === 200, status, json: async () => body })
+    )
+    await expect(recordTeamsThreadParticipation(cfg(), question)).resolves.toEqual({
+      ok: false,
+      error,
+    })
+    expect(errors()).toEqual([
+      expect.objectContaining({
+        msg: 'control-api teams thread participation failed',
+        targetId: question.targetId,
+        status,
+        error,
+      }),
+    ])
+    // No id of the conversation or the message is logged.
+    expect(JSON.stringify(errors())).not.toContain(question.rootId)
+    expect(JSON.stringify(errors())).not.toContain(question.channelId)
+  })
+
+  it.each([
+    ['what is left of the request', { waitMs: 300, controlApiTimeoutMs: 60_000 }],
+    ['the control-api timeout', { waitMs: 60_000, controlApiTimeoutMs: 300 }],
+  ])('waits at most %s, body read included', async (_name, limits) => {
+    const errors = captureErrors()
+    let headersSent = 0
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"ok":')
+        headersSent += 1
+        // The body never ends.
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = new URL('http://127.0.0.1')
+    baseUrl.port = String((server.address() as AddressInfo).port)
+    try {
+      const outcome = await Promise.race([
+        recordTeamsThreadParticipation(
+          cfg({
+            controlApiBaseUrl: baseUrl.toString(),
+            controlApiTimeoutMs: limits.controlApiTimeoutMs,
+          }),
+          { ...question, waitMs: limits.waitMs }
+        ),
+        new Promise(resolve => setTimeout(() => resolve('still waiting'), 2300)),
+      ])
+      expect(outcome).toEqual({ ok: false, error: 'AbortError' })
+      expect(headersSent).toBe(1)
+      expect(errors()).toHaveLength(1)
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it.each([0, -1])('sends no request when %s ms are left', async waitMs => {
+    const errors = captureErrors()
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, threadState: 'sole' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(recordTeamsThreadParticipation(cfg(), { ...question, waitMs })).resolves.toEqual({
+      ok: false,
+      error: 'teams_thread_state_deadline',
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(errors()).toHaveLength(1)
+    // Liveness witness: one millisecond more and the request is sent.
+    await recordTeamsThreadParticipation(cfg(), { ...question, waitMs: 1 })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('is a failure when control-api is not configured', async () => {
+    const errors = captureErrors()
+    await expect(
+      recordTeamsThreadParticipation(cfg({ controlApiToken: '' }), question)
+    ).resolves.toEqual({ ok: false, error: 'control_api_not_configured' })
+    expect(errors()).toHaveLength(1)
   })
 })
 
