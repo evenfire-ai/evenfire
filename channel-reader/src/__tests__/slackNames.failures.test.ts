@@ -148,7 +148,7 @@ describe('a failed name lookup', () => {
       omittedOutside: 0,
       omittedEarlier: 0,
     })
-    // The person gets the answer of mcp-host and no notice about the read.
+    // No failure notice: a failed read would send one.
     expect(reply).not.toHaveBeenCalled()
     const lines = nameWarnings(warn as never)
     expect(lines).toEqual([

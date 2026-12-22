@@ -79,7 +79,7 @@ const NOTICE_KINDS: ReadonlySet<ChannelContextNoticeKind> = new Set<ChannelConte
   'plugin_notification',
 ])
 
-/** Characters that end a line of the rendered block (X8 renders one line per message). */
+/** Characters that end a line of the rendered block (one line per message). */
 export const CHANNEL_CONTEXT_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
 
 /** A Slack message `ts` (`1765000000.000100`): channel-reader copies it from Slack. */

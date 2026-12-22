@@ -1043,10 +1043,9 @@ describe('Slack message handoff intake', () => {
     expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     // The adapter has its shared Slack client, the files.info client (R2-L1),
-    // the thread status client, the context-read client (PR11 X2) and the client
-    // that asks for names. The
-    // top-level mention reads its channel on the context-read client; the
-    // shared one never reads the conversation.
+    // the thread status client, the context-read client and the client that
+    // asks for names. The top-level mention reads its channel on the
+    // context-read client; the shared one never reads the conversation.
     expect(slackState.instances).toHaveLength(5)
     const [shared, , , contextRead] = slackState.instances
     expect(contextRead!.conversations.history).toHaveBeenCalledTimes(1)

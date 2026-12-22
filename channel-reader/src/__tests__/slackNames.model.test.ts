@@ -10,7 +10,9 @@
  * Observers around `lookUpNames` and `readUserAccounts` run the real methods
  * unchanged inside an AsyncLocalStorage context, so each Slack call is charged
  * to the lookup, and to the delivery's budget, that made it. Every name Slack
- * tells holds the number of the connection it was told on. At rest:
+ * tells holds the number of the connection it was told on. A conversation read
+ * whose connection is replaced during its pages or its account checks fails.
+ * At rest:
  * - each accepted delivery was forwarded once, or got one notice when its read
  *   failed;
  * - the included messages are those of a plain filter on the account answers;
@@ -43,12 +45,11 @@ vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
-type SlackMethod = 'auth.test' | 'users.info' | 'conversations.info'
+type SlackMethod = 'auth.test' | 'conversations.replies' | 'users.info' | 'conversations.info'
 
 const slack = vi.hoisted(() => ({
   built: 0,
   handler: null as null | ((client: number, method: string, id: string) => Promise<unknown>),
-  thread: null as null | ((channel: string) => unknown[]),
 }))
 
 vi.mock('@slack/web-api', () => ({
@@ -61,16 +62,13 @@ vi.mock('@slack/web-api', () => ({
       users: { info: ({ user }: { user: string }) => call('users.info', user) },
       conversations: {
         info: ({ channel }: { channel: string }) => call('conversations.info', channel),
-        replies: async ({ channel }: { channel: string }) => ({
-          ok: true,
-          messages: slack.thread!(channel),
-        }),
+        replies: ({ channel }: { channel: string }) => call('conversations.replies', channel),
       },
     }
   }),
 }))
 
-const RUNS = Number(process.env.SLACK_NAMES_MODEL_RUNS ?? 150)
+const RUNS = Number(process.env.SLACK_NAMES_MODEL_RUNS ?? 400)
 const SEED = process.env.SLACK_NAMES_MODEL_SEED
   ? Number(process.env.SLACK_NAMES_MODEL_SEED)
   : undefined
@@ -144,6 +142,10 @@ class Real {
       if (fails) throw new Error('invalid_auth')
       return { ok: true, user: 'bot', team_id: this.workspaceOfConnection[connection] }
     }
+    if (method === 'conversations.replies') {
+      await this.scheduler.schedule(Promise.resolve(), method)
+      return { ok: true, messages: this.thread(CONVERSATIONS.indexOf(id as never)) }
+    }
     const lookup = this.lookups.getStore()
     if (!lookup) {
       this.violations.push(`${method} outside a lookup`)
@@ -205,6 +207,30 @@ class Real {
     }
   }
 
+  /**
+   * A step of a conversation read must fail when its connection is replaced
+   * meanwhile: with `slack_connection_replaced`, or with the malformed account
+   * answer that settled before the change.
+   */
+  private async readStep<T>(step: string, run: () => Promise<T>): Promise<T> {
+    const connection = this.connection()
+    let failure = 'none'
+    try {
+      return await run()
+    } catch (error) {
+      failure = (error as Error).message
+      throw error
+    } finally {
+      if (connection !== this.connection()) {
+        if (failure === 'slack_connection_replaced')
+          this.count(`connection replaced during ${step}`)
+        else if (failure !== 'users.info answer has no user object') {
+          this.violations.push(`${step} on a replaced connection, failure: ${failure}`)
+        }
+      }
+    }
+  }
+
   /** Runs the real method in the context of one lookup. */
   private observed<T>(
     kind: Lookup['kind'],
@@ -242,12 +268,17 @@ class Real {
     this.adapter = adapter
     const realAccounts = adapter.readUserAccounts.bind(adapter)
     const realNames = adapter.lookUpNames.bind(adapter)
+    const realThread = adapter.readThread.bind(adapter)
     adapter.readUserAccounts = async (ids, budget) => {
-      const accounts = await this.observed('accounts', budget, () => realAccounts(ids, budget))
+      const accounts = await this.readStep('account checks', () =>
+        this.observed('accounts', budget, () => realAccounts(ids, budget))
+      )
       const conversation = UNLINKED.findIndex(people => ids.includes(people[0]))
       this.accounts[conversation]!.push(accounts)
       return accounts
     }
+    adapter.readThread = (channelId, threadTs, onPage) =>
+      this.readStep('page reads', () => realThread(channelId, threadTs, onPage))
     adapter.lookUpNames = async (request, budget) => {
       const connected = adapter.canDeliver()
       const connection = this.connection()
@@ -274,7 +305,6 @@ class Real {
     // Replies are not under test; a send on a dropped connection would retry.
     adapter.sendMessage = async () => 'sent'
     adapter.editMessage = async () => undefined
-    slack.thread = channel => this.thread(CONVERSATIONS.indexOf(channel as never))
     const completed = { success: true, status: 'completed' as const, response: 'ok' }
     this.reader = new ChannelReader({
       rpcClient: {
@@ -539,7 +569,6 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   slack.handler = null
-  slack.thread = null
 })
 
 it('names hold their rules for every order of events and answers', async () => {
@@ -590,6 +619,8 @@ it('names hold their rules for every order of events and answers', async () => {
     'late answer',
     'answer of an old connection',
     'reconnect during a name lookup',
+    'connection replaced during page reads',
+    'connection replaced during account checks',
     'lookup at rest without a connection',
     'budget used up',
   ]) {
