@@ -8,11 +8,9 @@
 - Express.js
 - Internal REST integration with `control-api` (through the profile control funnel)
 - Internal REST integration with `member-registration-service` for outbound email delivery
-- Google ID token verification (`google-auth-library`)
 
 ## Key Endpoints
 
-- `POST /api/v1/auth/google` - login with Google ID token
 - `GET /api/v1/me` - current user + team + profile
 - `GET /api/v1/me/contexts` - contexts authorized for the authenticated user
 - `GET /api/v1/me/agents` - agents authorized for the authenticated user
@@ -46,7 +44,6 @@ Environment variables:
 
 - `EXTERNAL_REST_API_PORT`: HTTP port the service listens on (default `8091`).
 - `EXTERNAL_REST_API_CORS_ORIGIN`: Allowed CORS origin for browser requests (`*` allows all origins).
-- `EXTERNAL_REST_API_GOOGLE_CLIENT_ID`: Google OAuth client ID used to verify incoming Google ID tokens.
 - `EXTERNAL_REST_API_CONTROL_API_BASE_URL`: Base URL for internal calls to `control-api` (typically through the profile control funnel).
 - `EXTERNAL_REST_API_CONTROL_API_SERVICE_TOKEN`: Shared bearer token used when `external-rest-api` authenticates to `control-api`.
 - `EXTERNAL_REST_API_CONTROL_API_SERVICE_NAME`: Service identity sent in `x-service-token` for `control-api` internal auth checks (default `external-rest-api`).
@@ -64,8 +61,7 @@ Session JWT issuance is centralized in `control-api`. `external-rest-api` verifi
 
 `external-rest-api` uses a delegated security model where identity and session authority remain in `control-api`, while `external-rest-api` enforces request-level guards for public endpoints.
 
-- **Edge identity proof (Google)**: `POST /api/v1/auth/google` verifies the Google ID token with `google-auth-library` using `EXTERNAL_REST_API_GOOGLE_CLIENT_ID` as audience.
-- **Session issuance authority**: after Google token verification, `external-rest-api` calls `control-api` internal auth endpoints, and `control-api` mints Clerum session tokens.
+- **Session issuance authority**: `external-rest-api` forwards password and OIDC sign-in to `control-api` internal auth endpoints, and `control-api` checks the identity and mints Clerum session tokens.
 - **Local session verification**: protected routes in `external-rest-api` validate bearer tokens locally using `EXTERNAL_REST_API_JWT_PUBLIC_KEY` (RS256) with issuer and audience checks.
 - **Internal service authentication**: calls from `external-rest-api` to `control-api` include `Authorization: Bearer <service-token>` plus `x-service-token: <service-name>`, and are checked by `control-api` internal middleware.
 - **Delegated email delivery**: invitation email dispatch is forwarded to `member-registration-service`, which owns the actual SMTP integration.
