@@ -70,7 +70,7 @@ function Harness({
   host?: HostResource
 }) {
   const [shown, setShown] = useState(true)
-  const editor = useChannelAccess(shown)
+  const editor = useChannelAccess(shown, '')
   const { setAccess } = editor
   React.useEffect(() => {
     setAccess(current =>

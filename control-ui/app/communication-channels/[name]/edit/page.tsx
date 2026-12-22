@@ -187,7 +187,7 @@ export default function EditCommunicationChannelPage() {
   const [step, setStep] = useState(0)
   // Agent, mode, list and marks, with the loaded copy they are compared with.
   // Only `setAccess(resetChannelAccess(...))` replaces that copy.
-  const channelAccess = useChannelAccess(step === 2)
+  const channelAccess = useChannelAccess(step === 2, '')
   const { access, setAccess } = channelAccess
   const { confirmGrantEveryone, grantEveryoneDialog } = useGrantEveryoneDialog(SAVE_AND_GIVE_ACCESS)
   const formRef = useRef<HTMLFormElement | null>(null)

@@ -1,3 +1,5 @@
+import type { CommunicationChannelProvider } from './communicationChannelProviders'
+
 export type CommunicationChannelChatType = 'private' | 'group' | 'supergroup' | 'channel' | ''
 
 export type CommunicationChannelGroup = {
@@ -234,4 +236,43 @@ export function teamsWebhookUrlForChannelName(name: string, namespace = 'channel
       namespace,
     },
   })
+}
+
+function hasConversationEntries(
+  conversations: NonNullable<CommunicationChannelItem['spec']>['telegram']
+): boolean {
+  return Array.isArray(conversations) && conversations.length > 0
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+export function configuredCommunicationChannelProviders(
+  item: CommunicationChannelItem
+): CommunicationChannelProvider[] {
+  const spec = item.spec || {}
+  const providers: CommunicationChannelProvider[] = []
+  if (
+    hasConversationEntries(spec.telegram) ||
+    hasNonEmptyString(spec.telegramSettings?.botHandle)
+  ) {
+    providers.push('telegram')
+  }
+  if (
+    hasConversationEntries(spec.slack) ||
+    hasNonEmptyString(spec.slackSettings?.botHandle) ||
+    hasNonEmptyString(spec.slackSettings?.workspaceId)
+  ) {
+    providers.push('slack')
+  }
+  if (
+    hasConversationEntries(spec.teams) ||
+    hasNonEmptyString(spec.teamsSettings?.appName) ||
+    hasNonEmptyString(spec.teamsSettings?.appId) ||
+    hasNonEmptyString(spec.teamsSettings?.tenantId)
+  ) {
+    providers.push('teams')
+  }
+  return providers
 }

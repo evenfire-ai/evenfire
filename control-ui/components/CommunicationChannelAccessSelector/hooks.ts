@@ -14,6 +14,7 @@ import {
   NEW_CHANNEL_ACCESS,
   type StoredChannelAccess,
   accessListIsMissing,
+  changeAccessAgent,
   startAccessList,
 } from '@lib/communicationChannelAccess'
 import type { AccessDirectoryEntry, AgentHolders, ChannelAccessEditor } from './types'
@@ -41,10 +42,11 @@ function withNew(current: string[], ids: string[]): string[] {
  * The access fields of a channel page and what the access step loads for them.
  * `shown` says that the access step is on screen: only then are the holders of
  * the selected agent loaded and a missing list started, so a list is always
- * seen before it can be sent.
+ * seen before it can be sent. `initialAgent` is the agent selected when the page
+ * opens, empty when there is none.
  */
-export function useChannelAccess(shown: boolean): ChannelAccessEditor {
-  const [access, setAccess] = useState(NEW_CHANNEL_ACCESS)
+export function useChannelAccess(shown: boolean, initialAgent: string): ChannelAccessEditor {
+  const [access, setAccess] = useState(() => changeAccessAgent(NEW_CHANNEL_ACCESS, initialAgent))
   const [load, setLoad] = useState<{
     agent: string
     loaded: StoredChannelAccess | null

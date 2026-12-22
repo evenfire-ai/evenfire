@@ -1142,6 +1142,27 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     expect(body.spec.slackSettings).toEqual({ botHandle: 'Support Bot', replyInThreads: true })
     expect(Object.keys(body.spec.slackSettings ?? {})).not.toContain('replyOnlyWhenMentioned')
   })
+
+  it('pre-selects the agent from the ?host= query parameter', async () => {
+    mockSearchParams.set('host', 'agent-a')
+
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+
+    await waitFor(() => {
+      expect(screen.queryByText('Loading agents...')).not.toBeInTheDocument()
+    })
+
+    fireEvent.change(screen.getByPlaceholderText(/channel-name/i), {
+      target: { value: 'preselected-channel' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    await screen.findByRole('button', { name: 'Communication channel provider' })
+  })
 })
 
 describe('CreateCommunicationChannelPage — who can talk to the agent', () => {

@@ -16,6 +16,7 @@ export const HOST_TABS = [
   'identity',
   'model',
   'connectors',
+  'channels',
   'access',
   'approvals',
   'advanced',

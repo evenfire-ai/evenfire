@@ -149,6 +149,7 @@ export default function CreateCommunicationChannelPage() {
   const { showToast } = useToast()
   const copyFrom = searchParams.get('copyFrom')?.trim() || ''
   const copyProvider = providerFromParam(searchParams.get('provider'))
+  const initialHost = searchParams.get('host')?.trim() || ''
 
   const [loadingHosts, setLoadingHosts] = useState(true)
   const [hosts, setHosts] = useState<HostResource[]>([])
@@ -160,7 +161,7 @@ export default function CreateCommunicationChannelPage() {
   const [activeProvider, setActiveProvider] = useState<ChannelProvider>(
     () => copyProvider || 'telegram'
   )
-  const channelAccess = useChannelAccess(step === 2)
+  const channelAccess = useChannelAccess(step === 2, initialHost)
   const { access, setAccess } = channelAccess
   const { confirmGrantEveryone, grantEveryoneDialog } =
     useGrantEveryoneDialog(CREATE_AND_GIVE_ACCESS)
