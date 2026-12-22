@@ -1,7 +1,7 @@
 import type { K8sGateway } from '../k8s.js'
 
 /** Timeout of one Bot Connector call (token exchange or operation). */
-export const TEAMS_BOT_CONNECTOR_TIMEOUT_MS = 3000
+const TEAMS_BOT_CONNECTOR_TIMEOUT_MS = 3000
 
 const TEAMS_BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
 const TEAMS_SERVICE_HOST = 'smba.trafficmanager.net'
@@ -42,6 +42,15 @@ export function teamsServiceBase(serviceUrl: string): string | null {
   return base
 }
 
+/**
+ * The abort signal of one Bot Connector call: the call's own timeout, combined
+ * with the caller's signal when the caller has one.
+ */
+export function teamsBotConnectorSignal(callerSignal: AbortSignal | null): AbortSignal {
+  const timeout = AbortSignal.timeout(TEAMS_BOT_CONNECTOR_TIMEOUT_MS)
+  return callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout
+}
+
 /** The Authorization header of one Bot Connector request. */
 export function teamsBotConnectorHeaders(accessToken: string): Headers {
   const headers = new Headers()
@@ -57,13 +66,15 @@ export type TeamsBotAccessTokenResult =
 
 /**
  * Exchanges a Teams channel app's credentials for a Bot Framework access
- * token. A timeout, a refused exchange, a non-2xx answer or a body without an
- * access token returns a typed failure; every other network error propagates.
+ * token. A timeout, an abort of `signal`, a refused exchange, a non-2xx answer or
+ * a body without an access token returns a typed failure; every other network
+ * error propagates.
  */
 export async function fetchTeamsBotAccessToken(params: {
   appId: string
   tenantId: string
   appPassword: string
+  signal: AbortSignal | null
 }): Promise<TeamsBotAccessTokenResult> {
   const body = new URLSearchParams({
     client_id: params.appId,
@@ -81,7 +92,7 @@ export async function fetchTeamsBotAccessToken(params: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body,
-        signal: AbortSignal.timeout(TEAMS_BOT_CONNECTOR_TIMEOUT_MS),
+        signal: teamsBotConnectorSignal(params.signal),
       }
     )
   } catch (err) {
@@ -147,6 +158,7 @@ export async function teamsBotAccessTokenForTarget(
     appId: resolved.appId,
     tenantId: resolved.tenantId,
     appPassword,
+    signal: null,
   })
   if (!token.ok) {
     return {
