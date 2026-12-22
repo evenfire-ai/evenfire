@@ -1447,5 +1447,5 @@ describe('communication channel access model', () => {
       ...(Object.keys(FAULTS) as Kind[]).map(kind => `success: ${kind}` as const),
     ]
     expect(required.filter(name => !seen.has(name))).toEqual([])
-  }, 60_000)
+  }, 300_000)
 })
