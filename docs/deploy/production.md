@@ -156,8 +156,9 @@ port-forwards; set them in your overlay:
 
 Set `CONTROL_API_GOOGLE_CLIENT_ID` to a Google OAuth client whose audience is
 "Internal". The first Google sign-in creates a member account for any verified
-address that the client admits, and that account gets the agents of the channels
-that are open to everyone. See
+address that the client admits. That account does not get the agents of the
+channels that are already open to everyone, but it gets the agent of every channel
+that you open later, and its owner can create a team and invite other people. See
 [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
 
 host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from

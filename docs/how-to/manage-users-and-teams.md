@@ -199,7 +199,8 @@ Channels**, has the setting "Who can talk to this agent":
 
 - "Everyone in Evenfire" is the default for a new channel. When you create the
   channel, or change an existing one to this option and save, every active
-  member gets the agent. Members who join later get it too. The channel uses no
+  member gets the agent. Members who join later get it too, with
+  [two exceptions](#new-accounts-that-do-not-get-the-agent). The channel uses no
   list: whoever has the agent can talk to it there.
 - "Only selected members and teams" gives the channel a list. A person can talk
   to the agent there when they have the agent and the list names them or one of
@@ -256,8 +257,8 @@ removed earlier. Creating another open channel for the agent does the same, and
 so does moving an open channel to that agent. Saving a channel that is already
 open, without changing its agent, gives the agent to nobody.
 
-**Who can bring in a new member.** An open channel gives its agent to every new
-account, so check who can create one:
+**Who can bring in a new member.** An open channel gives its agent to new
+accounts, so check who can create one:
 
 - An operator, in the Control UI.
 - A member who is Leader or Inviter of a team. They can invite any email address
@@ -266,14 +267,18 @@ account, so check who can create one:
 - Google sign-in. The first sign-in creates an account for any verified address
   that the Google OAuth client of `CONTROL_API_GOOGLE_CLIENT_ID` admits. Use a
   client whose audience is "Internal", so that only people of your organization
-  can sign in with it.
+  can sign in with it. With an "External" client, a person outside your
+  organization can create an account. That account does not get the agent when it
+  is created, but its owner can create a team and invite another address, and the
+  account that accepts the invitation does get it.
 - Your OIDC provider, on a first sign-in, when its settings let it create
   accounts. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
   [control-api README](../../control-api/README.md). Entra ID creates them
   without that setting.
 
 The new account gets the agents of all the channels that are open at that moment,
-and later the agent of every channel that you open. This also applies to a person
+unless it is one of the exceptions below. Later it gets the agent of every channel
+that you open, and here there are no exceptions. This also applies to a person
 whose agent you revoked and who joins again with another address.
 
 If you do not want this for an agent, set all its channels to "Only selected
@@ -284,7 +289,22 @@ you revoke it on the agent's **Access** tab. Giving fewer people the Leader or
 Inviter role does not prevent it, because a member can create a team. You can
 cancel a pending invitation on the Members tab.
 
-**People who join later:**
+#### New accounts that do not get the agent
+
+Two kinds of new account do not get the agents of the channels that are already
+open:
+
+- An account created by Google sign-in through `CONTROL_API_GOOGLE_CLIENT_ID`.
+- An account created by your OIDC provider for a guest who comes without an
+  invitation. Guests can sign in only when `CONTROL_API_OIDC_ALLOW_GUESTS` is
+  `true`. A guest whose first sign-in accepts a pending invitation gets the
+  agents.
+
+Accepting an invitation later does not change this, because the account already
+exists. These people can still get an agent from an operator, through a team that
+has it, or when you open a channel after they joined.
+
+#### People who join later
 
 - A person who has not accepted their invitation has no account and cannot talk
   to the agent. When they accept, they get the agents of the channels that are
@@ -292,13 +312,16 @@ cancel a pending invitation on the Members tab.
 - A person who joins after a channel was restricted gets neither the agent nor a
   place in the list from that channel. Add them on the channel's page, or give
   them the agent on the agent's **Access** tab.
-- No member account can be created while Kubernetes does not answer, because
-  control-api reads the open channels to know which agents to give. Accepting an
-  invitation or a first sign-in then fails, and no member account is created. Try
-  again when the cluster answers.
+- While Kubernetes does not answer, an account that would get the agents cannot be
+  created, because control-api reads the open channels to know which agents to
+  give. Accepting an invitation or a first sign-in then fails, and no member
+  account is created. Try again when the cluster answers. The accounts in
+  [New accounts that do not get the agent](#new-accounts-that-do-not-get-the-agent)
+  can be created, because control-api does not read the channels for them.
 
-**Members without the agent of an open channel.** The channel's page shows how
-many there are. When a team has the agent, the number includes people who have it
+#### Members without the agent of an open channel
+
+The channel's page shows how many there are. When a team has the agent, the number includes people who have it
 only through the team. To give the agent to all of them, restrict the channel and
 save, then change it back to "Everyone in Evenfire" and save. This also gives it
 back to people you removed. Do it when:
@@ -308,12 +331,16 @@ back to people you removed. Do it when:
   create it in the Control UI, everyone else loses the agent they had directly.
 - You opened the channel with `kubectl`, by setting `spec.access.mode` to
   `workspace`. That gives the agent to nobody. People who already have the agent
-  can talk to it in the channel, and members who join later get it.
+  can talk to it in the channel, and members who join later get it, with the same
+  [two exceptions](#new-accounts-that-do-not-get-the-agent).
 - The save that opened the channel ended in an error or its answer was lost. The
   channel can then be open although nobody received the agent. Saving it again
   does not give the agent, because the channel is already open.
 - The member's account was created while the channel was being opened, or while an
   earlier control-api was running after a rollback.
+- The member's account is one of the
+  [two exceptions](#new-accounts-that-do-not-get-the-agent), and you want it to
+  have the agent. To give it to one person only, use the agent's **Access** tab.
 
 Keep channels in the `channels` namespace, where the Control UI creates them. An
 open channel that you create with `kubectl` in another namespace admits the

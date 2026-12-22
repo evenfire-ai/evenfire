@@ -1652,7 +1652,8 @@ and Telegram channels changes who gets an agent:
 - **New channels are open.** A Slack, Teams or Telegram channel created in the
   Control UI is set to "Everyone in Evenfire" unless you choose "Only selected
   members and teams". Creating it gives its agent to every active member, and
-  members who join later get it too.
+  members who join later get it too, except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
 - **Existing channels do not change.** They keep their list, and the upgrade
   gives an agent to nobody. A channel that an API client creates without
   `spec.access.mode` also uses a list.
@@ -1669,13 +1670,15 @@ and Telegram channels changes who gets an agent:
   the agent. They get the agents of the open channels when they accept.
 - **People who join after a channel was restricted** get neither the agent nor a
   place in the list from that channel. An operator adds them.
-- **No user can be created while Kubernetes does not answer.** Accepting an
-  invitation, a first sign-in or an API call that creates a user then fails. Try
-  again when the cluster answers.
-- **Check who can create an account before you open a channel.** Every account
-  created after the first-run setup receives the agents of the open channels, and
-  later the agent of every channel that you open. Not only operators can bring in
-  an account:
+- **An account that would get the agents cannot be created while Kubernetes does
+  not answer.** Accepting an invitation, a first sign-in or an API call that
+  creates a user then fails. Try again when the cluster answers.
+- **Check who can create an account before you open a channel.** An account
+  created after the first-run setup receives the agents of the open channels,
+  except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+  Every account later receives the agent of every channel that you open. Not only
+  operators can bring in an account:
   - A member who is Leader or Inviter of a team can invite any email address, and
     no operator approves it. Any signed-in member can create a team through the
     API and is its Leader.
