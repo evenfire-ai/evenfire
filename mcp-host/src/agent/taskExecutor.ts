@@ -250,6 +250,7 @@ import { sourceMessageForResume } from './sourceMessageForResume'
 import { TaskExecutionBudget, TaskLimitError } from './taskExecutionBudget'
 import { TurnTimingRecorder } from './turnTiming'
 import type { AgentConfig, ExecutorFailoverSupport } from './types'
+import { workflowIntentText } from './workflowIntentText'
 
 // The tools that take a referenced folder as `parentResourceId`.
 // clerum__gfs_copy needs gfs.write too, which always registers create_file.
@@ -1274,6 +1275,7 @@ export class TaskExecutor {
         ...(approval.attachments || []),
         ...this.collectAttachments([...(approval.completed_results || []), toolResult]),
       ]
+      loopConfig.workflowIntentText = workflowIntentText(messages, this.task.sourceMessage)
       // A15 U1 — the approved tool ended the turn: no further model call.
       const result: LoopResult = toolResult.stopTurn
         ? turnStopResult(loopConfig, 0, toolResult.stopTurn.message, [])
@@ -1724,6 +1726,7 @@ export class TaskExecutor {
       }
       this.turnTiming.setInputCharsApprox(inputChars)
     }
+    loopConfig.workflowIntentText = workflowIntentText(messages, this.task.sourceMessage)
     return runToolUseLoop(loopConfig, messages)
   }
 

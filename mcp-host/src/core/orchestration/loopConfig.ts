@@ -151,6 +151,14 @@ export interface LoopConfig {
   modelOnlyContext?: string
 
   /**
+   * The text the workflow intent checks read instead of the latest user text.
+   * Set when that text shows names people chose, with the names taken out, so
+   * a name cannot read as a request to run a workflow. Helper loops never
+   * inherit it.
+   */
+  workflowIntentText?: string
+
+  /**
    * T1.5 — Tool-result spillover. When set, `executeSingleTool` calls
    * `spilloverStorage.maybePersist(...)` on every non-error output of a tool
    * that does not declare `spilloverExempt()` (`clerum__spillover_read` and

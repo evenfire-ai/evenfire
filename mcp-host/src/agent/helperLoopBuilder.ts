@@ -138,6 +138,8 @@ export const HELPER_LOOP_CONFIG_DIFFERS: ReadonlySet<keyof LoopConfig> = new Set
   // The parent's Slack channel context block is the member's turn input; a
   // helper's loop never carries it.
   'modelOnlyContext',
+  // Computed from the member's message; a helper's request holds no such message.
+  'workflowIntentText',
 ])
 
 /**
