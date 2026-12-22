@@ -125,18 +125,29 @@ type Gateway = ReturnType<typeof fakeChannelGateway>
 
 const operatorSub = randomUUID()
 const DESKTOP_CODE_CHALLENGE = 'c'.repeat(43)
+const ENTRA_TENANT_ID = '6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f'
+/** The claims of an organization account and of a guest in the same Entra tenant. */
+const ORGANIZATION_CLAIMS = { tid: ENTRA_TENANT_ID, acct: 0, roles: ['Evenfire.Member'] }
+const GUEST_CLAIMS = { ...ORGANIZATION_CLAIMS, acct: 1 }
 
 let creatingProvider: OidcMemberSignInFakeProvider
 let invitationOnlyProvider: OidcMemberSignInFakeProvider
+let guestProvider: OidcMemberSignInFakeProvider
 
 async function signInWithOidc(
   gateway: Gateway,
   fake: OidcMemberSignInFakeProvider,
   email: string,
   invitationId?: string,
-  deps: { transaction?: MemberTransaction } = {}
+  options: { transaction?: MemberTransaction; claims?: Record<string, unknown> } = {}
 ) {
-  const proof = await fake.signIn({ sub: `subject-${email}`, email, email_verified: true })
+  const { claims, ...deps } = options
+  const proof = await fake.signIn({
+    sub: `subject-${email}`,
+    email,
+    email_verified: true,
+    ...claims,
+  })
   return signInOidcMember(
     {
       gateway,
@@ -312,6 +323,16 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
       },
     })
     invitationOnlyProvider = createOidcMemberSignInFakeProvider()
+    guestProvider = createOidcMemberSignInFakeProvider({
+      issuer: `https://login.microsoftonline.com/${ENTRA_TENANT_ID}/v2.0`,
+      memberSignInEnv: {
+        CONTROL_API_OIDC_REGISTRATION_ID: 'fake-guest-registration',
+        CONTROL_API_OIDC_TENANT_ID: ENTRA_TENANT_ID,
+        CONTROL_API_OIDC_REQUIRED_CLAIM_NAME: 'roles',
+        CONTROL_API_OIDC_REQUIRED_CLAIM_VALUE: 'Evenfire.Member',
+        CONTROL_API_OIDC_ALLOW_GUESTS: 'true',
+      },
+    })
   }, 60_000)
 
   afterAll(async () => {
@@ -980,6 +1001,75 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     expect(userId).not.toBe(first.body.userId)
     expect(gateway.listResource).toHaveBeenCalledTimes(1)
     expect(await agentsOf(userId)).toEqual([agent])
+  })
+
+  describe('OIDC sign-in where the configuration creates the accounts of guests', () => {
+    it('gives a guest without an invitation no agent, and reads no channel', async () => {
+      const gateway = oneOpenChannel()
+      gateway.listResource.mockRejectedValue(new Error('channel list unavailable'))
+
+      const result = await signInWithOidc(gateway, guestProvider, email, undefined, {
+        claims: GUEST_CLAIMS,
+      })
+
+      expect(result).toMatchObject({
+        status: 'desktop_code_issued',
+        created: { account: true, link: true },
+        invitationsApplied: 0,
+      })
+      expect(await agentsOf((await userIdOf(email))!)).toEqual([])
+      expect(gateway.listResource).not.toHaveBeenCalled()
+
+      // An organization account of the same provider needs the read, and gets the agent.
+      const member = `member-${email}`
+      const memberOptions = { claims: ORGANIZATION_CLAIMS }
+      await expect(
+        signInWithOidc(gateway, guestProvider, member, undefined, memberOptions)
+      ).rejects.toThrow('channel list unavailable')
+      await signInWithOidc(oneOpenChannel(), guestProvider, member, undefined, memberOptions)
+      expect(await agentsOf((await userIdOf(member))!)).toEqual([agent])
+    })
+
+    it.each(['from the link of the invitation', 'with only the address of the invitation'])(
+      'gives a guest the agents when the sign-in applies an invitation, started %s',
+      async start => {
+        const invitation = await invite(email)
+        const gateway = oneOpenChannel()
+
+        const result = await signInWithOidc(
+          gateway,
+          guestProvider,
+          email,
+          start === 'from the link of the invitation' ? String(invitation.id) : undefined,
+          { claims: GUEST_CLAIMS }
+        )
+
+        expect(result).toMatchObject({
+          status: 'desktop_code_issued',
+          created: { account: true, link: true },
+          invitationsApplied: 1,
+        })
+        expect(await agentsOf((await userIdOf(email))!)).toEqual([agent])
+        expect(gateway.listResource).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('gives a guest no agent when the invitation of the address has expired', async () => {
+      const invitation = await invite(email)
+      await holder.pool.query(
+        `UPDATE invitations SET expires_at = NOW() - INTERVAL '1 hour' WHERE id = $1`,
+        [invitation.id]
+      )
+      const gateway = oneOpenChannel()
+
+      const result = await signInWithOidc(gateway, guestProvider, email, undefined, {
+        claims: GUEST_CLAIMS,
+      })
+
+      expect(result).toMatchObject({ created: { account: true }, invitationsApplied: 0 })
+      expect(await agentsOf((await userIdOf(email))!)).toEqual([])
+      expect(gateway.listResource).not.toHaveBeenCalled()
+    })
   })
 
   it('OIDC sign-in runs again after a unique-key conflict, with the agents it already read', async () => {
