@@ -413,7 +413,11 @@ messages meant for others.
 
    Edit the manifest in the
    [Developer Portal](https://dev.teams.microsoft.com/apps), under Configure >
-   **App package editor**. Microsoft also requires `webApplicationInfo.id` to be
+   **App package editor**. You can also add them there under Configure >
+   **Permissions**: the first one in **Team permissions**, the second one in
+   **Chat/Meeting permissions**
+   ([Microsoft's steps](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/enable-receive-all-chat-messages#update-permissions-by-using-developer-portal)).
+   Microsoft also requires `webApplicationInfo.id` to be
    the app's `CLIENT_ID`; see
    [Declare RSC permission requirements](https://learn.microsoft.com/en-us/microsoftteams/platform/graph-api/rsc/declare-resource-specific-consent-requirements).
 

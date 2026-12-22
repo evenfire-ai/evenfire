@@ -1471,6 +1471,9 @@ Roll the images in this order, and wait for each step to finish before the next:
    [Let the bot receive messages that do not mention it](../how-to/connect-teams.md#let-the-bot-receive-messages-that-do-not-mention-it).
    Check the limits of `webhook-proxy` before this step
    ([Microsoft Teams volume](../../webhook-proxy/README.md#microsoft-teams-volume)).
+   From this step on control-api also calls `graph.microsoft.com`. The
+   NetworkPolicies in `deploy/base` allow it; if you run a perimeter firewall,
+   allow it there too.
 
 **This is not the order of a Slack release.** The
 [upgrade order in Connect Slack](../how-to/connect-slack.md#upgrade-order) puts

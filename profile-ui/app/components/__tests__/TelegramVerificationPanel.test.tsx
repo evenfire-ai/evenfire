@@ -771,7 +771,8 @@ describe('TelegramVerificationPanel mention hint', () => {
   const HINTS = {
     slack:
       'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until another app or bot is mentioned there after that, or one reply mentions more than 50 other users or bots.',
-    teams: 'Mention the Microsoft Teams bot in each channel message so it responds.',
+    teams:
+      'In a channel or a group chat, mention the Microsoft Teams bot so it responds. If the app is allowed to receive all channel messages, it also answers replies without a mention in a thread where it was mentioned, or that started under one of its posts, until another bot is mentioned there after that.',
     telegram: 'When adding the bot to a group, mention it in each message so it responds.',
   } as const
   const BOT_HANDLES = {
