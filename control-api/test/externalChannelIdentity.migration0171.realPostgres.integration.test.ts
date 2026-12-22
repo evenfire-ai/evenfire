@@ -21,6 +21,13 @@ import './realPostgres.requirement.ts'
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
+// The runner sends each validation as one statement of its own.
+const EVENT_VALIDATION = /^ALTER TABLE administrative_events VALIDATE CONSTRAINT (\w+)$/
+const EVENT_CHECKS = [
+  'administrative_events_action_check',
+  'administrative_events_target_type_check',
+] as const
+
 type Queryable = Pick<PoolClient, 'query'>
 type LinkMedium = 'slack' | 'teams'
 
@@ -330,8 +337,13 @@ describeRealPostgres('migration 0171 email link recheck schema (real PostgreSQL)
     return url.toString()
   }
 
-  // initDb through the runner; `statements` receives the text of every statement sent.
-  async function runInitDb(pool: Pool, statements: string[] = []): Promise<void> {
+  // initDb through the runner; `statements` receives the text of every statement
+  // sent, and `beforeStatement` runs before each one is sent.
+  async function runInitDb(
+    pool: Pool,
+    statements: string[] = [],
+    beforeStatement?: (statement: string) => Promise<void>
+  ): Promise<void> {
     await initDb({
       connect: async () => {
         const client = await pool.connect()
@@ -340,9 +352,11 @@ describeRealPostgres('migration 0171 email link recheck schema (real PostgreSQL)
             const value = Reflect.get(target, property, target) as unknown
             if (typeof value !== 'function') return value
             if (property !== 'query') return value.bind(target)
-            return (...args: unknown[]) => {
+            return async (...args: unknown[]) => {
               const [query] = args
-              statements.push(typeof query === 'string' ? query : (query as { text: string }).text)
+              const text = typeof query === 'string' ? query : (query as { text: string }).text
+              statements.push(text)
+              await beforeStatement?.(text)
               return value.apply(target, args)
             }
           },
@@ -803,6 +817,90 @@ describeRealPostgres('migration 0171 email link recheck schema (real PostgreSQL)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
+  }, 180_000)
+
+  it('adds the administrative event CHECKs without a scan and validates them after the schema commit', async () => {
+    const { pool } = await databaseBefore0171('mig0171_validation')
+    expect((await insertEvent(pool, 'service_maintenance', 'service')).rowCount).toBe(1)
+    expect((await insertEvent(pool, 'control_admin_deleted', 'control_admin')).rowCount).toBe(1)
+
+    // Read from another session, which sees only what is committed.
+    const validity = async () =>
+      (
+        await pool.query<{ conname: string; convalidated: boolean }>(
+          `SELECT conname, convalidated FROM pg_constraint
+            WHERE conrelid = 'administrative_events'::regclass AND conname = ANY($1)
+            ORDER BY conname`,
+          [EVENT_CHECKS]
+        )
+      ).rows
+    const beforeValidation: Array<{ validating: string; validity: unknown }> = []
+    const statements: string[] = []
+    await runInitDb(pool, statements, async statement => {
+      const validating = EVENT_VALIDATION.exec(statement)?.[1]
+      if (validating) beforeValidation.push({ validating, validity: await validity() })
+    })
+
+    // 0171 is the only pending version, so these are its two statements.
+    const added = statements.flatMap(statement => [
+      ...statement.matchAll(
+        /ALTER TABLE administrative_events\s+ADD CONSTRAINT (\w+)\s+CHECK \([^;]*\)( NOT VALID)?;/g
+      ),
+    ])
+    expect(added.map(([, constraint, notValid]) => [constraint, notValid])).toEqual(
+      EVENT_CHECKS.map(constraint => [constraint, ' NOT VALID'])
+    )
+
+    // Both constraints are committed unvalidated before the first validation,
+    // and each validation commits on its own.
+    expect(beforeValidation).toEqual([
+      {
+        validating: EVENT_CHECKS[0],
+        validity: EVENT_CHECKS.map(conname => ({ conname, convalidated: false })),
+      },
+      {
+        validating: EVENT_CHECKS[1],
+        validity: EVENT_CHECKS.map((conname, index) => ({ conname, convalidated: index === 0 })),
+      },
+    ])
+    expect(await validity()).toEqual(EVENT_CHECKS.map(conname => ({ conname, convalidated: true })))
+
+    // The one receipt comes after both validations.
+    const order = statements.flatMap(statement => {
+      if (statement.includes('INSERT INTO schema_migrations')) return ['receipt']
+      return EVENT_VALIDATION.exec(statement)?.[1] ?? []
+    })
+    expect(order).toEqual([...EVENT_CHECKS, 'receipt'])
+  }, 180_000)
+
+  it('refuses a new administrative event outside the lists before the CHECKs are validated', async () => {
+    const { pool } = await databaseBefore0171('mig0171_unvalidated')
+    const written: Array<Record<string, unknown>> = []
+    const write = (action: string, targetType: string) =>
+      insertEvent(pool, action, targetType).then(
+        result => ({ rowCount: result.rowCount }),
+        (error: { code?: string; constraint?: string }) => ({
+          code: error.code,
+          constraint: error.constraint,
+        })
+      )
+    await runInitDb(pool, [], async statement => {
+      if (EVENT_VALIDATION.exec(statement)?.[1] !== EVENT_CHECKS[0]) return
+      written.push(
+        await write('external_channel_link_ended', 'external_channel_identity'),
+        await write('not_an_action', 'service'),
+        await write('service_maintenance', 'not_a_target_type')
+      )
+    })
+    expect(written).toEqual([
+      { rowCount: 1 },
+      { code: '23514', constraint: 'administrative_events_action_check' },
+      { code: '23514', constraint: 'administrative_events_target_type_check' },
+    ])
+    const stored = await pool.query('SELECT action, target_type FROM administrative_events')
+    expect(stored.rows).toEqual([
+      { action: 'external_channel_link_ended', target_type: 'external_channel_identity' },
+    ])
   }, 180_000)
 
   it('statements of the previous image still run on the new schema', async () => {

@@ -11,12 +11,13 @@ export const EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION =
  * - `external_channel_identities.email_checked_at`: when the provider last
  *   confirmed the address of an email link. Rows written before this migration,
  *   or by an older image, keep NULL and are due at their next use.
- * - `external_channel_identities.disabled_reason` accepts
- *   `email_revalidation`, and `administrative_events` accepts the action and
- *   target type of the event a link that ends this way appends. Each CHECK is
- *   replaced by one validating ADD CONSTRAINT: the migration transaction keeps
- *   the table lock until it commits, so a separate VALIDATE would only scan the
- *   table a second time.
+ * - `external_channel_identities.disabled_reason` accepts `email_revalidation`
+ *   through one validating ADD CONSTRAINT: the table holds one row per link,
+ *   ended ones included.
+ * - `administrative_events` accepts the action and target type of the event a
+ *   link that ends this way appends. Its two CHECKs are added NOT VALID, with no
+ *   scan under the table lock, and the runner validates them after this
+ *   transaction commits (PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS).
  * - `external_channel_lookup_pauses`: one row per External channel and medium
  *   while its email lookups are paused after a failure. It is a table so that a
  *   pause survives a restart and every control-api replica reads the same one.
@@ -52,7 +53,7 @@ export async function applyExternalChannelLinkRevalidation(
         'delegated_resource_mutation', 'folder_mutation', 'resource_mutation',
         'configuration_mutation', 'service_maintenance', 'control_admin_deleted',
         'external_channel_link_ended'
-      ));
+      )) NOT VALID;
     ALTER TABLE administrative_events
       DROP CONSTRAINT IF EXISTS administrative_events_target_type_check;
     ALTER TABLE administrative_events
@@ -60,7 +61,7 @@ export async function applyExternalChannelLinkRevalidation(
       CHECK (target_type IN (
         'agent', 'host', 'permission', 'delegated_resource', 'folder', 'resource',
         'configuration', 'service', 'control_admin', 'external_channel_identity'
-      ));
+      )) NOT VALID;
 
     CREATE TABLE IF NOT EXISTS external_channel_lookup_pauses (
       communication_channel_ref TEXT NOT NULL,
