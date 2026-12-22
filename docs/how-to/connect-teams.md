@@ -484,8 +484,10 @@ flow when it is not.
 The release that adds [thread follow-ups](#who-is-answered) is deployed in this
 order: control-api, `workflow-approval-request-reader` (the reader), then
 `channel-reader` and `mcp-host`, and last the two app permissions. This is not
-the order of a Slack release, where `channel-reader` goes before the reader. The
-reasons are in
+the order of a Slack release, where `channel-reader` goes before the reader. If
+a team or chat has already accepted the permissions, `channel-reader` and
+`mcp-host` go before the reader here too. The reasons, and how to check that
+every Host has rolled, are in
 [Teams thread follow-ups rollout order](../deploy/releases-and-upgrades.md#teams-thread-follow-ups-rollout-order).
 
 A Teams channel stored with `replyOnlyWhenMentioned: false` ("All messages")
@@ -499,7 +501,9 @@ version from before thread follow-ups. Fix the defect forward.** The permissions
 stay on when the services are rolled back, so the previous version receives
 every message. That version takes a mention of anybody for a mention of the bot
 and removes all mentions from the text, so `@OtherBot /approve` would decide an
-approval of this bot, although the command was meant for the other one.
+approval of this bot, although the command was meant for the other one. Rolling
+back only `channel-reader` is not safe either: the reader of this release hands
+it a bare `/approve`, and the previous `channel-reader` decides it.
 
 While nobody has accepted the permissions, you can roll that release back in the
 reverse order: `channel-reader` and `mcp-host`, then the reader, then

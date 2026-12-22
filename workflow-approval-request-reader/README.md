@@ -250,13 +250,16 @@ first, then this reader.
 gives the full order and what each mix of versions does.
 
 For the release that adds Teams thread replies, the order is control-api, then
-this reader, then channel-reader and mcp-host, and last the Teams app permission
-that delivers unmentioned channel messages. With an older control-api this
+this reader, then channel-reader and mcp-host, and last the Teams app
+permissions that deliver messages without a mention. Where a team or chat has
+already accepted them, channel-reader goes to every Host before this reader:
+this reader hands a typed approval command that names no bot to channel-reader,
+and only the new channel-reader refuses it. With an older control-api this
 reader gets no thread state: a message that names only this bot is still
-handled, and every other message that needs the state gets `502`. With channel-reader
-updated before this reader, every typed approval command in a Teams channel or
-group chat is refused with a notice until this reader is updated; the buttons
-keep working.
+handled, and every other message that needs the state gets `502`. With
+channel-reader updated before this reader, every typed approval command in a
+Teams channel or group chat is refused with a notice until this reader is
+updated; the buttons keep working.
 
 Once a team has accepted the new permission, fix a defect of this release
 forward; do not roll this reader back. The permission stays in the team, so
