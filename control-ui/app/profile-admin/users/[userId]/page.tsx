@@ -70,7 +70,7 @@ const USER_TABS: UserTab[] = [
 
 const USER_TAB_LABELS: Record<UserTab, string> = {
   contact: 'Contact',
-  'approval-dms': 'Approval DMs',
+  'approval-dms': 'Linked accounts',
   'communication-channels': 'Communication Channels',
   teams: 'Teams',
   agents: 'Agents',
@@ -637,7 +637,7 @@ export default function UserDetailsPage() {
       </button>
     ) : activeTab === 'approval-dms' ? (
       <button
-        aria-label="Reload approval DMs"
+        aria-label="Reload linked accounts"
         className="cu-btn cu-btn--icon cu-btn--ghost"
         disabled={approvalDmsRefreshDisabled || !refreshApprovalDms}
         onClick={() => refreshApprovalDms?.()}
@@ -760,7 +760,7 @@ export default function UserDetailsPage() {
       subtitle={
         initialLoading
           ? 'Loading member details...'
-          : 'Channels, approval DMs, connector access, teams, and agents.'
+          : 'Channels, linked accounts, connector access, teams, and agents.'
       }
       tabAriaLabel="Member sections"
       tabs={USER_TABS.map(tab => ({

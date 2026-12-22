@@ -79,10 +79,10 @@ function endedLinksTable(): HTMLElement {
   return table
 }
 
-/** The approval DM table: the one whose header names the verified identity column. */
-function approvalDmsTable(): HTMLElement {
+/** The table of accounts with a conversation: the one whose header names the verified identity column. */
+function accountsTable(): HTMLElement {
   const table = screen.getByRole('columnheader', { name: 'Verified identity' }).closest('table')
-  if (!table) throw new Error('no approval DM table')
+  if (!table) throw new Error('no table of accounts with a conversation')
   return table
 }
 
@@ -312,7 +312,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     const removeMessage = '409 Conflict - identity_has_account'
     mocks.apiGet
       .mockResolvedValueOnce({ items: [], identities: [slackIdentity], endedIdentities: [] })
-      .mockRejectedValueOnce(new Error('Approval DM list reload failed'))
+      .mockRejectedValueOnce(new Error('Linked accounts reload failed'))
     mocks.apiSend.mockRejectedValue(Object.assign(new Error(removeMessage), { status: 409 }))
     mocks.confirm.mockResolvedValue(true)
 
@@ -324,7 +324,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeEnabled()
     )
-    expect(screen.getByText('Approval DM list reload failed')).toBeInTheDocument()
+    expect(screen.getByText('Linked accounts reload failed')).toBeInTheDocument()
     expect(screen.queryByText(removeMessage)).not.toBeInTheDocument()
     expect(mocks.apiSend).toHaveBeenCalledTimes(1)
   })
@@ -343,7 +343,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     }
     expect(table.getByText('No identities without a conversation.')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
-    expect(screen.getByText('No verified approval DMs yet.')).toBeInTheDocument()
+    expect(screen.getByText('No accounts with a conversation.')).toBeInTheDocument()
     expect(screen.getByText('No ended links.')).toBeInTheDocument()
   })
 
@@ -441,7 +441,7 @@ describe('UserApprovalMediumsPanel ended links', () => {
     expect(within(endedLinksTable()).queryByRole('button')).not.toBeInTheDocument()
     expect(within(rowOf(slackIdentity.providerWorkspaceId)).getByText('slack')).toBeInTheDocument()
     expect(
-      within(approvalDmsTable()).getByText('No verified approval DMs yet.')
+      within(accountsTable()).getByText('No accounts with a conversation.')
     ).toBeInTheDocument()
   })
 
@@ -452,7 +452,7 @@ describe('UserApprovalMediumsPanel ended links', () => {
 
     expect(await screen.findByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
     expect(
-      within(approvalDmsTable()).getByText('No verified approval DMs yet.')
+      within(accountsTable()).getByText('No accounts with a conversation.')
     ).toBeInTheDocument()
     expect(screen.getByText('Ended links')).toBeInTheDocument()
     const table = within(endedLinksTable())
@@ -514,7 +514,7 @@ describe('UserApprovalMediumsPanel list answer', () => {
 
   it.each([
     ['without identities', { items: [], endedIdentities: [] }],
-    ['without approval DMs', { identities: [], endedIdentities: [] }],
+    ['without accounts with a conversation', { identities: [], endedIdentities: [] }],
     ['without ended links', { items: [], identities: [] }],
     ['with an empty body', undefined],
   ])('shows the list error for an answer %s', async (_label, answer) => {
@@ -522,7 +522,7 @@ describe('UserApprovalMediumsPanel list answer', () => {
 
     renderPanel()
 
-    const banner = await screen.findByText('Approval DM list answer is incomplete')
+    const banner = await screen.findByText('Linked accounts answer is incomplete')
     expect(mocks.apiGet).toHaveBeenCalledTimes(1)
     expect(mocks.apiGet).toHaveBeenCalledWith(LIST_PATH)
     expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
@@ -536,11 +536,11 @@ describe('UserApprovalMediumsPanel list answer', () => {
     expect(table.queryByText('No identities without a conversation.')).not.toBeInTheDocument()
     expect(table.queryByRole('button', { name: /identity in workspace/ })).not.toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
-    const approvalDms = within(approvalDmsTable())
+    const accounts = within(accountsTable())
     expect(
-      approvalDms.getByRole('alert', { name: 'Could not load verified approval DMs.' })
-    ).toHaveTextContent('Could not load verified approval DMs.')
-    expect(approvalDms.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
+      accounts.getByRole('alert', { name: 'Could not load accounts with a conversation.' })
+    ).toHaveTextContent('Could not load accounts with a conversation.')
+    expect(accounts.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
     const endedLinks = within(endedLinksTable())
     expect(
       endedLinks.getByRole('alert', { name: 'Could not load ended links.' })
@@ -583,8 +583,8 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
   it.each([
     {
       action: 'make preferred',
-      successMessage: 'Preferred approval DM updated.',
-      appliedMessage: 'The preferred approval DM was updated.',
+      successMessage: 'Preferred linked account updated.',
+      appliedMessage: 'The preferred linked account was updated.',
       choose: async () => {
         fireEvent.click(await screen.findByRole('button', { name: accountActions }))
         fireEvent.click(await screen.findByRole('menuitem', { name: 'Make preferred' }))
@@ -592,8 +592,8 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     },
     {
       action: 'revoke',
-      successMessage: 'Approval DM revoked.',
-      appliedMessage: 'The approval DM was revoked.',
+      successMessage: 'Linked account revoked.',
+      appliedMessage: 'The linked account was revoked.',
       choose: async () => {
         fireEvent.click(await screen.findByRole('button', { name: accountActions }))
         fireEvent.click(await screen.findByRole('menuitem', { name: 'Revoke' }))
@@ -627,7 +627,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     const { container } = renderPanel()
 
     expect(
-      await screen.findByText('workspace TFIXTURE01 / user UFIXTURE01 / DM DFIXTURE01')
+      await screen.findByText('workspace TFIXTURE01 / user UFIXTURE01 / conversation DFIXTURE01')
     ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeInTheDocument()
 
@@ -639,24 +639,26 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     const banner = await waitFor(() => {
       const element = container.querySelector('.cu-banner--error')
       expect(element).toHaveTextContent(
-        'The approval DM was revoked. The list below is out of date:'
+        'The linked account was revoked. The list below is out of date:'
       )
       return element
     })
     expect(banner).toHaveTextContent('list read failed')
     expect(
-      screen.getByText('workspace TFIXTURE01 / user UFIXTURE01 / DM DFIXTURE01')
+      screen.getByText('workspace TFIXTURE01 / user UFIXTURE01 / conversation DFIXTURE01')
     ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeInTheDocument()
     expect(within(endedLinksTable()).getByText('Removed by an administrator')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.queryByText('Could not load verified approval DMs.')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Could not load accounts with a conversation.')
+    ).not.toBeInTheDocument()
     expect(
       screen.queryByText('Could not load identities without a conversation.')
     ).not.toBeInTheDocument()
-    expect(screen.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
+    expect(screen.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
     expect(screen.queryByText('No identities without a conversation.')).not.toBeInTheDocument()
     expect(screen.queryByText('No ended links.')).not.toBeInTheDocument()
-    expect(mocks.showToast).not.toHaveBeenCalledWith('Approval DM revoked.', { tone: 'success' })
+    expect(mocks.showToast).not.toHaveBeenCalledWith('Linked account revoked.', { tone: 'success' })
   })
 })

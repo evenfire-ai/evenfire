@@ -8,7 +8,7 @@ function formatAccount(account: WorkflowApprovalMediumAccount): string {
   if (account.medium === 'telegram') {
     return `user ${account.providerUserId} / chat ${account.providerChannelId || '-'}`
   }
-  return `workspace ${account.providerWorkspaceId || '-'} / user ${account.providerUserId} / DM ${
+  return `workspace ${account.providerWorkspaceId || '-'} / user ${account.providerUserId} / conversation ${
     account.providerChannelId || '-'
   }`
 }
@@ -41,15 +41,19 @@ export function UserApprovalMediumsTable({
         </thead>
         <tbody>
           {loading ? (
-            <TableStateRow colSpan={4} kind="loading" message="Loading verified approval DMs…" />
+            <TableStateRow
+              colSpan={4}
+              kind="loading"
+              message="Loading accounts with a conversation…"
+            />
           ) : loadFailed && items.length === 0 ? (
             <TableStateRow
               colSpan={4}
               kind="error"
-              message="Could not load verified approval DMs."
+              message="Could not load accounts with a conversation."
             />
           ) : items.length === 0 ? (
-            <TableStateRow colSpan={4} message="No verified approval DMs yet." />
+            <TableStateRow colSpan={4} message="No accounts with a conversation." />
           ) : (
             items.map(account => (
               <tr key={account.id}>

@@ -65,7 +65,7 @@ export function UserApprovalMediumsPanel({
       return true
     } catch (e) {
       setLoadFailed(true)
-      setError(e instanceof Error ? e.message : 'Failed to load approval DM bindings')
+      setError(e instanceof Error ? e.message : 'Failed to load linked accounts')
       return false
     } finally {
       setLoading(false)
@@ -100,11 +100,11 @@ export function UserApprovalMediumsPanel({
     try {
       await preferAdminUserWorkflowApprovalMedium(userId, accountId)
       await reloadAfterApplied(
-        'Preferred approval DM updated.',
-        'The preferred approval DM was updated.'
+        'Preferred linked account updated.',
+        'The preferred linked account was updated.'
       )
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to update preferred approval DM')
+      setError(e instanceof Error ? e.message : 'Failed to update the preferred linked account')
     } finally {
       setBusy(false)
     }
@@ -113,8 +113,8 @@ export function UserApprovalMediumsPanel({
   async function revoke(accountId: string) {
     const account = items.find(item => item.id === accountId)
     const shouldRevoke = await confirm({
-      title: 'Revoke Approval DM',
-      message: `Revoke ${account?.medium || 'this'} approval DM${account?.providerUserId ? ` for ${account.providerUserId}` : ''}?`,
+      title: 'Revoke Linked Account',
+      message: `Revoke ${account?.medium || 'this'} linked account${account?.providerUserId ? ` for ${account.providerUserId}` : ''}?`,
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -124,9 +124,9 @@ export function UserApprovalMediumsPanel({
     setError('')
     try {
       await revokeAdminUserWorkflowApprovalMedium(userId, accountId)
-      await reloadAfterApplied('Approval DM revoked.', 'The approval DM was revoked.')
+      await reloadAfterApplied('Linked account revoked.', 'The linked account was revoked.')
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to revoke approval DM')
+      setError(e instanceof Error ? e.message : 'Failed to revoke linked account')
     } finally {
       setBusy(false)
     }
@@ -161,10 +161,11 @@ export function UserApprovalMediumsPanel({
     <div className="cu-form-stack">
       <div>
         <p className="cu-section-title" style={{ marginBottom: '0.25rem' }}>
-          Verified approval DMs
+          Accounts with a conversation
         </p>
         <p className="cu-muted" style={{ fontSize: '0.875rem', margin: 0 }}>
-          Telegram and Slack bindings are verified by the user through the approval reader.
+          Telegram, Slack and Teams accounts linked to this member, each with the conversation it
+          was linked in.
         </p>
       </div>
 
@@ -172,8 +173,8 @@ export function UserApprovalMediumsPanel({
 
       {(legacySlackHandles.length > 0 || legacyTelegramIds.length > 0) && (
         <div className="cu-banner cu-banner--warning">
-          Legacy profile Slack handles and Telegram IDs are contact metadata only. Approval DM
-          verification now requires the channel-scoped approval setup for each provider.
+          Legacy profile Slack handles and Telegram IDs are contact metadata only. Linking an
+          account now requires the channel-scoped setup for each provider.
         </div>
       )}
 

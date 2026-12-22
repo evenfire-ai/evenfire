@@ -85,7 +85,7 @@ vi.mock('../../lib/workflowApprovalMediums', async importOriginal => {
 
 afterEach(cleanup)
 
-describe('UserDetailsPage Approval DM refresh action', () => {
+describe('UserDetailsPage linked accounts refresh action', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
@@ -107,7 +107,7 @@ describe('UserDetailsPage Approval DM refresh action', () => {
 
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     expect(refresh).toBeDisabled()
     finishFirstLoad({ items: [], identities: [], endedIdentities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
@@ -126,14 +126,14 @@ describe('UserDetailsPage Approval DM refresh action', () => {
     mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [], endedIdentities: [] })
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     fireEvent.click(screen.getByRole('button', { name: 'Contact' }))
-    expect(screen.queryByRole('button', { name: 'Reload approval DMs' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reload linked accounts' })).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Approval DMs' }))
-    const reloadedRefresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    fireEvent.click(screen.getByRole('button', { name: 'Linked accounts' }))
+    const reloadedRefresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     await waitFor(() => expect(reloadedRefresh).toBeEnabled())
     fireEvent.click(reloadedRefresh)
 

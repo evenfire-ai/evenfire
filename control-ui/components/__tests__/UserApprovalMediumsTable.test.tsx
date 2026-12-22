@@ -33,18 +33,18 @@ describe('UserApprovalMediumsTable state rows', () => {
     const table = within(screen.getByRole('table'))
     expect(table.getByRole('columnheader', { name: 'Verified identity' })).toBeInTheDocument()
     expect(
-      table.getByRole('status', { name: 'Loading verified approval DMs…' })
+      table.getByRole('status', { name: 'Loading accounts with a conversation…' })
     ).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
-    expect(table.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
+    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
   })
 
-  it('shows the empty state row when the user has no verified approval DM', () => {
+  it('shows the empty state row when the user has no account with a conversation', () => {
     renderTable({ items: [], loading: false, loadFailed: false })
 
     const table = within(screen.getByRole('table'))
     expect(table.getByRole('columnheader', { name: 'Verified identity' })).toBeInTheDocument()
-    expect(table.getByText('No verified approval DMs yet.')).toBeInTheDocument()
+    expect(table.getByText('No accounts with a conversation.')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
     expect(table.queryByRole('status')).not.toBeInTheDocument()
   })
@@ -56,7 +56,7 @@ describe('UserApprovalMediumsTable state rows', () => {
     expect(table.getByText('Preferred')).toBeInTheDocument()
     expect(table.getByText('slack')).toBeInTheDocument()
     expect(table.queryByRole('status')).not.toBeInTheDocument()
-    expect(table.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
+    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
   })
 
   it('shows an error state row when the load failed and the list is empty', () => {
@@ -65,10 +65,10 @@ describe('UserApprovalMediumsTable state rows', () => {
     const table = within(screen.getByRole('table'))
     expect(table.getByRole('columnheader', { name: 'Verified identity' })).toBeInTheDocument()
     expect(
-      table.getByRole('alert', { name: 'Could not load verified approval DMs.' })
-    ).toHaveTextContent('Could not load verified approval DMs.')
+      table.getByRole('alert', { name: 'Could not load accounts with a conversation.' })
+    ).toHaveTextContent('Could not load accounts with a conversation.')
     expect(table.getAllByRole('row')).toHaveLength(2)
-    expect(table.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
+    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
     expect(table.queryByRole('status')).not.toBeInTheDocument()
   })
 
@@ -80,7 +80,9 @@ describe('UserApprovalMediumsTable state rows', () => {
     expect(table.getByText('slack')).toBeInTheDocument()
     expect(table.queryByRole('alert')).not.toBeInTheDocument()
     expect(table.queryByRole('status')).not.toBeInTheDocument()
-    expect(table.queryByText('No verified approval DMs yet.')).not.toBeInTheDocument()
-    expect(table.queryByText('Could not load verified approval DMs.')).not.toBeInTheDocument()
+    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
+    expect(
+      table.queryByText('Could not load accounts with a conversation.')
+    ).not.toBeInTheDocument()
   })
 })
