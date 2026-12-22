@@ -7123,8 +7123,10 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     lockRetries: 2,
   },
   {
-    // Its CHECK constraints need exclusive locks on external_channel_identities,
-    // which every External channel message reads, and on administrative_events.
+    // Replacing its CHECK constraints needs exclusive locks on
+    // external_channel_identities, which every External channel message reads,
+    // and on administrative_events. The retries cover the schema transaction,
+    // not the validations that follow it.
     version: EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
     apply: applyExternalChannelLinkRevalidation,
     lockRetries: 2,

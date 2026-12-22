@@ -110,7 +110,11 @@ export type MigrationDescriptor = {
   version: string
   legacyVersions?: readonly string[]
   apply: (db: DbClient) => Promise<void>
-  /** Extra attempts of the whole transaction after it lost a lock wait. */
+  /**
+   * Extra attempts of the schema transaction after it lost a lock wait. The
+   * online work, the constraint validations and the separate receipt of a
+   * version with post-schema work are not retried.
+   */
   lockRetries?: number
 }
 
@@ -158,6 +162,28 @@ export async function runBoundedTransaction(
       }
     }
     throw error
+  }
+}
+
+/** Runs one bounded transaction again, up to `lockRetries` times, after a lost lock wait. */
+async function runTransactionWithLockRetries(
+  db: DbClient,
+  { version, lockRetries: retries = 0 }: MigrationDescriptor,
+  sleep: (ms: number) => Promise<void>,
+  work: () => Promise<void>
+): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await runBoundedTransaction(db, work)
+      return
+    } catch (error) {
+      if (attempt >= retries || !isLockWaitTimeout(error)) throw error
+      log.warn(
+        { err: error, version, attempt: attempt + 1, retries },
+        'Migration lost a lock wait; retrying'
+      )
+      await sleep(LOCK_RETRY_DELAY_MS * (attempt + 1))
+    }
   }
 }
 
@@ -289,7 +315,7 @@ export async function applyPendingPr1Migrations({
     }
 
     if (hasPostSchemaWork(version)) {
-      await runBoundedTransaction(db, async () => migration.apply(db))
+      await runTransactionWithLockRetries(db, migration, sleep, async () => migration.apply(db))
       await preparePr1Migration(db, version, 'after-schema')
       await runBoundedTransaction(db, async () => {
         await recordMigration(db, version)
@@ -299,23 +325,10 @@ export async function applyPendingPr1Migrations({
     }
 
     await preparePr1Migration(db, version)
-    const retries = migration.lockRetries ?? 0
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await runBoundedTransaction(db, async () => {
-          await migration.apply(db)
-          await recordMigration(db, version)
-        })
-        break
-      } catch (error) {
-        if (attempt >= retries || !isLockWaitTimeout(error)) throw error
-        log.warn(
-          { err: error, version, attempt: attempt + 1, retries },
-          'Migration lost a lock wait; retrying'
-        )
-        await sleep(LOCK_RETRY_DELAY_MS * (attempt + 1))
-      }
-    }
+    await runTransactionWithLockRetries(db, migration, sleep, async () => {
+      await migration.apply(db)
+      await recordMigration(db, version)
+    })
     appliedVersions.add(version)
   }
 }
