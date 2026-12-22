@@ -273,6 +273,41 @@ describe('failed read', () => {
     expect(await reader.readTeamsThreadAuthor(query())).toEqual({ ok: true, author: 'this_bot' })
   })
 
+  // The next two tests give each answer as a function: `settle` clones an answer
+  // given as a Response, and a cancel on a clone does not reach the source stream.
+  it.each([
+    [404, { ok: true, author: 'not_this_bot' }],
+    [403, { ok: true, author: 'unreadable' }],
+    [401, { ok: false, error: 'graph_http_401' }],
+    [500, { ok: false, error: 'graph_http_500' }],
+  ])('cancels the unread body of a %i answer', async (status, verdict) => {
+    const cancel = vi.fn()
+    const stream = new ReadableStream({ cancel })
+    nextMessage = () => () => new Response(stream, { status })
+
+    expect(await createTeamsThreadAuthorReader().readTeamsThreadAuthor(query())).toEqual(verdict)
+
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1))
+  })
+
+  it('cancels the rest of a body over 1 MiB', async () => {
+    const cancel = vi.fn()
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024 + 1))
+      },
+      cancel,
+    })
+    nextMessage = () => () => new Response(stream, { status: 200 })
+
+    expect(await createTeamsThreadAuthorReader().readTeamsThreadAuthor(query())).toEqual({
+      ok: false,
+      error: 'graph_invalid_body',
+    })
+
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1))
+  })
+
   it('reads a message of several hundred kilobytes', async () => {
     nextMessage = () => json(200, { ...postedByApp(APP_ID), attachments: 'x'.repeat(700 * 1024) })
     expect(await createTeamsThreadAuthorReader().readTeamsThreadAuthor(query())).toEqual({
