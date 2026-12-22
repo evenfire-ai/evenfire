@@ -1,6 +1,9 @@
 import { pool, withTransaction } from '../db.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
-import { selectIdentitiesOfKeyForUpdate } from './externalChannelIdentityService.js'
+import {
+  type ExternalChannelDisableReason,
+  selectIdentitiesOfKeyForUpdate,
+} from './externalChannelIdentityService.js'
 import {
   type ExternalChannelAccountRowKey,
   type ExternalChannelMedium,
@@ -30,6 +33,16 @@ export type ExternalChannelIdentityWithoutAccount = {
   /** ISO 8601 timestamp of the identity's creation. */
   createdAt: string
 }
+
+export type EndedExternalChannelIdentity = {
+  id: string
+  medium: ExternalChannelMedium
+  reason: ExternalChannelDisableReason
+  /** ISO 8601 timestamp of the identity's end. */
+  endedAt: string
+}
+
+const ENDED_IDENTITIES_LIMIT = 100
 
 /** Every identity medium; the record fails to compile when a medium is added to the union. */
 const IDENTITY_MEDIA = {
@@ -125,6 +138,35 @@ export async function listActiveIdentitiesWithoutAccount(
     medium: row.medium,
     providerWorkspaceId: row.providerWorkspaceId,
     createdAt: row.createdAt.toISOString(),
+  }))
+}
+
+/**
+ * The user's ended identities with the reason and the time of each end, newest
+ * end first, at most `ENDED_IDENTITIES_LIMIT`. An entry carries no workspace,
+ * tenant, provider account or email.
+ */
+export async function listEndedIdentities(userId: string): Promise<EndedExternalChannelIdentity[]> {
+  const result = await pool.query(
+    `SELECT id, medium, disabled_reason AS "reason", disabled_at AS "endedAt"
+       FROM external_channel_identities
+      WHERE user_id = $1 AND disabled_at IS NOT NULL
+      ORDER BY disabled_at DESC, id
+      LIMIT $2`,
+    [userId, ENDED_IDENTITIES_LIMIT]
+  )
+  return (
+    result.rows as Array<{
+      id: string
+      medium: ExternalChannelMedium
+      reason: ExternalChannelDisableReason
+      endedAt: Date
+    }>
+  ).map(row => ({
+    id: row.id,
+    medium: row.medium,
+    reason: row.reason,
+    endedAt: row.endedAt.toISOString(),
   }))
 }
 

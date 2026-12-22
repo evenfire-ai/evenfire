@@ -648,7 +648,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       const after = await request(adminApp())
         .get(`/admin/users/${ana}/workflow-approval-mediums`)
         .expect(200)
-      expect(after.body).toEqual({ items: [], identities: [expected] })
+      expect(after.body).toEqual({ items: [], identities: [expected], endedIdentities: [] })
     })
 
     it("a list holds only the person's own active identities", async () => {
@@ -715,7 +715,11 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
         }
         const after = await everyList(ana)
         expect(after.service).toEqual([slackListed, teamsListed])
-        expect(after.admin).toEqual({ items: [], identities: [slackListed, teamsListed] })
+        expect(after.admin).toEqual({
+          items: [],
+          identities: [slackListed, teamsListed],
+          endedIdentities: [],
+        })
         expect(after.person).toEqual({ items: [], identities: [slackListed, teamsListed] })
       }
     )
