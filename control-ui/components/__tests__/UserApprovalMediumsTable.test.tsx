@@ -11,6 +11,7 @@ const account: WorkflowApprovalMediumAccount = {
   providerUserId: 'UFIXTURE01',
   providerWorkspaceId: 'TFIXTURE01',
   providerChannelId: 'DFIXTURE01',
+  displayName: null,
   isPreferred: true,
 }
 
@@ -18,9 +19,16 @@ function renderTable(props: {
   items: WorkflowApprovalMediumAccount[]
   loading: boolean
   loadFailed: boolean
+  memberName?: string
 }) {
   return render(
-    <UserApprovalMediumsTable {...props} busy={false} onPrefer={vi.fn()} onRevoke={vi.fn()} />
+    <UserApprovalMediumsTable
+      memberName="Ana Diaz"
+      {...props}
+      busy={false}
+      onPrefer={vi.fn()}
+      onRevoke={vi.fn()}
+    />
   )
 }
 
@@ -31,7 +39,7 @@ describe('UserApprovalMediumsTable state rows', () => {
     renderTable({ items: [], loading: true, loadFailed: false })
 
     const table = within(screen.getByRole('table'))
-    expect(table.getByRole('columnheader', { name: 'Verified identity' })).toBeInTheDocument()
+    expect(table.getByRole('columnheader', { name: 'Account' })).toBeInTheDocument()
     expect(
       table.getByRole('status', { name: 'Loading accounts with a conversation…' })
     ).toBeInTheDocument()
@@ -43,7 +51,7 @@ describe('UserApprovalMediumsTable state rows', () => {
     renderTable({ items: [], loading: false, loadFailed: false })
 
     const table = within(screen.getByRole('table'))
-    expect(table.getByRole('columnheader', { name: 'Verified identity' })).toBeInTheDocument()
+    expect(table.getByRole('columnheader', { name: 'Account' })).toBeInTheDocument()
     expect(table.getByText('No accounts with a conversation.')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
     expect(table.queryByRole('status')).not.toBeInTheDocument()
@@ -59,11 +67,38 @@ describe('UserApprovalMediumsTable state rows', () => {
     expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['its own name', 'Ana (work)', 'Ana (work)'],
+    ["the member's name when it has none", null, 'Ana Diaz'],
+    ["the member's name when its own is blank", '   ', 'Ana Diaz'],
+  ])('names the account by %s', (_by, displayName, shown) => {
+    renderTable({
+      items: [{ ...account, displayName }],
+      loading: false,
+      loadFailed: false,
+      memberName: 'Ana Diaz',
+    })
+
+    const table = within(screen.getByRole('table'))
+    const headers = table.getAllByRole('columnheader').map(header => header.textContent)
+    expect(headers.slice(0, 4)).toEqual(['Medium', 'Account', 'Provider account', 'Status'])
+    const row = table.getByText('slack').closest('tr')
+    expect(Array.from(row?.children ?? [], cell => cell.textContent).slice(0, 4)).toEqual([
+      'slack',
+      shown,
+      'workspace TFIXTURE01 / user UFIXTURE01 / conversation DFIXTURE01',
+      'Preferred',
+    ])
+    expect(
+      table.getByRole('button', { name: `Actions for ${shown}, slack account UFIXTURE01` })
+    ).toBeEnabled()
+  })
+
   it('shows an error state row when the load failed and the list is empty', () => {
     renderTable({ items: [], loading: false, loadFailed: true })
 
     const table = within(screen.getByRole('table'))
-    expect(table.getByRole('columnheader', { name: 'Verified identity' })).toBeInTheDocument()
+    expect(table.getByRole('columnheader', { name: 'Account' })).toBeInTheDocument()
     expect(
       table.getByRole('alert', { name: 'Could not load accounts with a conversation.' })
     ).toHaveTextContent('Could not load accounts with a conversation.')

@@ -7,6 +7,7 @@ import {
   type ExternalChannelIdentityWithoutConversation,
   type ExternalChannelLinkEndReason,
   type WorkflowApprovalMediumAccount,
+  approvalMediumAccountName,
   getAdminUserWorkflowApprovalMediums,
   preferAdminUserWorkflowApprovalMedium,
   removeAdminUserExternalChannelIdentity,
@@ -25,6 +26,8 @@ const END_REASON_LABELS: Record<ExternalChannelLinkEndReason, string> = {
 
 type Props = {
   userId: string
+  /** Names the accounts that have no name of their own. */
+  memberName: string
   legacySlackHandles: string[]
   legacyTelegramIds: string[]
   onRefreshDisabledChange?: (disabled: boolean) => void
@@ -33,6 +36,7 @@ type Props = {
 
 export function UserApprovalMediumsPanel({
   userId,
+  memberName,
   legacySlackHandles,
   legacyTelegramIds,
   onRefreshDisabledChange,
@@ -114,7 +118,9 @@ export function UserApprovalMediumsPanel({
     const account = items.find(item => item.id === accountId)
     const shouldRevoke = await confirm({
       title: 'Revoke Linked Account',
-      message: `Revoke ${account?.medium || 'this'} linked account${account?.providerUserId ? ` for ${account.providerUserId}` : ''}?`,
+      message: account
+        ? `Revoke the ${account.medium} linked account of ${approvalMediumAccountName(account, memberName)} (${account.providerUserId})?`
+        : 'Revoke this linked account?',
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -179,6 +185,7 @@ export function UserApprovalMediumsPanel({
       )}
 
       <UserApprovalMediumsTable
+        memberName={memberName}
         items={items}
         loading={loading}
         loadFailed={loadFailed}

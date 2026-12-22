@@ -139,4 +139,31 @@ describe('UserDetailsPage linked accounts refresh action', () => {
 
     await waitFor(() => expect(mocks.getApprovalMediums).toHaveBeenCalledTimes(3))
   })
+
+  it("names an account without a name of its own by the member's name", async () => {
+    mocks.getApprovalMediums.mockResolvedValue({
+      items: [
+        {
+          id: '00000000-0000-4000-8000-000000000031',
+          userId: 'user-1',
+          medium: 'slack',
+          providerUserId: 'UFIXTURE01',
+          providerWorkspaceId: 'TFIXTURE01',
+          providerChannelId: 'DFIXTURE01',
+          displayName: null,
+          isPreferred: false,
+        },
+      ],
+      identities: [],
+      endedIdentities: [],
+    })
+    render(<UserDetailsPage />)
+
+    const providerAccount = await screen.findByText(/user UFIXTURE01/)
+    const row = providerAccount.closest('tr')
+    await waitFor(() => expect(row?.children[1]).toHaveTextContent(/^Ada Lovelace$/))
+    expect(screen.getByRole('columnheader', { name: 'Account' })).toBe(
+      screen.getAllByRole('columnheader')[1]
+    )
+  })
 })

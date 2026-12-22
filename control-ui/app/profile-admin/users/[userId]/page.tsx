@@ -841,6 +841,7 @@ export default function UserDetailsPage() {
           onRefreshDisabledChange={setApprovalDmsRefreshDisabled}
           onRefreshHandlerChange={registerApprovalDmsRefresh}
           userId={userId}
+          memberName={userName || emailDraft || 'Member'}
           legacySlackHandles={slackHandlesDraft}
           legacyTelegramIds={telegramIdsDraft}
         />

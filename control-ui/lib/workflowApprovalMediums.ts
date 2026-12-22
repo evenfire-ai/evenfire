@@ -7,7 +7,20 @@ export type WorkflowApprovalMediumAccount = {
   providerUserId: string
   providerWorkspaceId: string | null
   providerChannelId: string | null
+  /** The name stored with the account, when it has one. */
+  displayName: string | null
   isPreferred?: boolean
+}
+
+/**
+ * The name shown for an account: its own, or the member's when it has none. A blank name counts as
+ * none, and so does an answer without the field.
+ */
+export function approvalMediumAccountName(
+  account: WorkflowApprovalMediumAccount,
+  memberName: string
+): string {
+  return account.displayName?.trim() || memberName
 }
 
 /** An active Slack or Teams identity of the user whose key has no account with a conversation. */

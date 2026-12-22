@@ -28,6 +28,7 @@ vi.mock('../Toast', () => ({
 }))
 
 const USER_ID = 'user-fixture-1'
+const MEMBER_NAME = 'Ana Diaz'
 const LIST_PATH = `/api/v1/admin/users/${USER_ID}/workflow-approval-mediums`
 const SECTION_TITLE = 'Identities without a conversation'
 
@@ -55,7 +56,12 @@ const teamsIdentity: ExternalChannelIdentityWithoutConversation = {
 
 function renderPanel() {
   return render(
-    <UserApprovalMediumsPanel userId={USER_ID} legacySlackHandles={[]} legacyTelegramIds={[]} />
+    <UserApprovalMediumsPanel
+      userId={USER_ID}
+      memberName={MEMBER_NAME}
+      legacySlackHandles={[]}
+      legacyTelegramIds={[]}
+    />
   )
 }
 
@@ -79,9 +85,9 @@ function endedLinksTable(): HTMLElement {
   return table
 }
 
-/** The table of accounts with a conversation: the one whose header names the verified identity column. */
+/** The table of accounts with a conversation: the one whose header names the provider account. */
 function accountsTable(): HTMLElement {
-  const table = screen.getByRole('columnheader', { name: 'Verified identity' }).closest('table')
+  const table = screen.getByRole('columnheader', { name: 'Provider account' }).closest('table')
   if (!table) throw new Error('no table of accounts with a conversation')
   return table
 }
@@ -557,6 +563,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     providerUserId: 'UFIXTURE01',
     providerWorkspaceId: 'TFIXTURE01',
     providerChannelId: 'DFIXTURE01',
+    displayName: null,
     isPreferred: false,
   }
   const endedLink: EndedExternalChannelIdentity = {
@@ -565,7 +572,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     reason: 'admin_removal',
     endedAt: '2026-04-05T10:00:00.000Z',
   }
-  const accountActions = `Actions for ${account.medium} approval account`
+  const accountActions = `Actions for ${MEMBER_NAME}, ${account.medium} account ${account.providerUserId}`
 
   beforeEach(() => {
     vi.resetAllMocks()
@@ -620,6 +627,39 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
       })
       expect(banner).toHaveTextContent(`${appliedMessage} The list below is out of date:`)
       expect(mocks.showToast).not.toHaveBeenCalledWith(successMessage, { tone: 'success' })
+    }
+  )
+
+  it.each([
+    ['its own name', 'Ana (work)', 'Ana (work)'],
+    ["the member's name when it has none", null, MEMBER_NAME],
+  ])(
+    'asks to revoke the account by %s and its provider user id',
+    async (_by, displayName, shown) => {
+      mocks.apiGet.mockReset()
+      mocks.apiGet.mockResolvedValue({
+        items: [{ ...account, displayName }],
+        identities: [],
+        endedIdentities: [],
+      })
+      mocks.confirm.mockResolvedValue(false)
+
+      renderPanel()
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: `Actions for ${shown}, slack account UFIXTURE01`,
+        })
+      )
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Revoke' }))
+
+      await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
+      expect(mocks.confirm).toHaveBeenCalledWith({
+        title: 'Revoke Linked Account',
+        message: `Revoke the slack linked account of ${shown} (UFIXTURE01)?`,
+        confirmLabel: 'Revoke',
+        tone: 'danger',
+      })
+      expect(mocks.apiSend).not.toHaveBeenCalled()
     }
   )
 
