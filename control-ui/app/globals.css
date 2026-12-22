@@ -7609,7 +7609,7 @@ td.cu-registry-description {
 }
 
 .cu-selection-dropdown__option[aria-disabled='true']:hover {
-  color: inherit;
+  color: var(--cu-text-muted);
   background: transparent;
 }
 
