@@ -86,14 +86,24 @@ vi.mock('@contexts/NavigationContext', () => ({
   }),
 }))
 
-vi.mock('@contexts/ChatListContext', () => ({
-  useChatListContext: () => ({
-    sessionStateByChatId: {},
-    activeChatId: chatMock.activeChatId,
-    chatList: chatMock.chatList,
-    latestChatSessions: chatMock.latestChatSessions,
-  }),
-}))
+// `chatList` stands for the selected agent's feed and `latestChatSessions` for
+// `all`; the header reads their union, built by the controller's own producer.
+vi.mock('@contexts/ChatListContext', async () => {
+  const { deriveSessionUnion } = await import('@/__tests__/__fixtures__/vmSessionUnion')
+  return {
+    useChatListContext: () => {
+      const value = {
+        sessionStateByChatId: {},
+        activeChatId: chatMock.activeChatId,
+        selectedAgent: navMock.selectedAgent,
+        chatList: chatMock.chatList,
+        latestChatSessions: chatMock.latestChatSessions,
+      }
+      deriveSessionUnion(value)
+      return value
+    },
+  }
+})
 
 vi.mock('@contexts/McpRuntimeContext', () => ({
   useMcpRuntimeContext: () => ({ hostRuntimeStatus: null }),
@@ -247,7 +257,7 @@ describe('AgentWorkspace chat — conversation header', () => {
     expect(navMock.handleSelectChatAgent).toHaveBeenCalledWith('alpha', { selectLatest: false })
   })
 
-  it('prefers the chat list title when both lists describe the conversation', () => {
+  it('shows the title of the cross-agent list when both lists describe the conversation, as the sidebar does', () => {
     chatMock.chatList = [listedEntry('chat-1', 'From the chat list')]
     chatMock.latestChatSessions = [
       { ...listedEntry('chat-1', 'From the latest sessions'), agentRef: 'alpha' },
@@ -255,7 +265,8 @@ describe('AgentWorkspace chat — conversation header', () => {
 
     renderChat()
 
-    expect(within(breadcrumb()).getByText('From the chat list')).toBeTruthy()
+    expect(within(breadcrumb()).getByText('From the latest sessions')).toBeTruthy()
+    expect(within(breadcrumb()).queryByText('From the chat list')).toBeNull()
   })
 
   it('takes the title from the cross-agent list until the chat list describes the conversation', () => {
@@ -528,7 +539,10 @@ describe('AgentWorkspace chat — conversation header', () => {
       const dialog = await requestDelete()
       const cancel = within(dialog).getByRole('button', { name: 'Cancel' })
       const confirm = within(dialog).getByRole('button', { name: 'Delete' })
-      expect(document.activeElement).toBe(cancel)
+      // The dialog focuses Cancel and installs its Tab trap in one effect,
+      // which can run after the wait for the dialog returns. Waiting for focus
+      // also waits for the trap.
+      await waitFor(() => expect(document.activeElement).toBe(cancel))
       fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true })
       expect(document.activeElement).toBe(confirm)
       fireEvent.keyDown(confirm, { key: 'Tab' })
@@ -613,7 +627,10 @@ describe('AgentWorkspace chat — conversation header', () => {
       expect(overlayReported(true)).toBe(0)
 
       const dialog = await requestDelete()
-      expect(overlayReported(true)).toBe(1)
+      // The report runs in an effect after the dialog renders. The dialog
+      // being on screen does not mean that effect has run yet: on a busy
+      // runner the wait for the dialog can return first.
+      await waitFor(() => expect(overlayReported(true)).toBe(1))
       expect(overlayReported(false)).toBe(0)
 
       fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))

@@ -16,6 +16,8 @@ import {
   setJwksCache,
 } from 'openid-client'
 import type { DbClient } from '../db.js'
+import type { OidcAttemptSignInContext } from './attemptSignInContextStore.js'
+import { isAcceptableEvidenceClaimName } from './claimNames.js'
 import {
   type OidcProviderConfiguration,
   currentOidcConfigurationGeneration,
@@ -133,6 +135,8 @@ export type VerifiedOidcIdentityProof = Readonly<{
   clientId: string
   configurationGeneration: string
   attemptId: string
+  /** What the attempt was started for, read by the claim; null for a plain sign-in. */
+  signInContext: OidcAttemptSignInContext | null
   issuedAt: number
   authenticationTime?: number
   attributes: OidcVerifiedAttributes
@@ -150,22 +154,6 @@ const MAX_VERIFIED_CLAIM_DEPTH = 8
 const MAX_VERIFIED_CLAIM_NODES = 256
 const MAX_VERIFIED_CLAIM_VALUE_BYTES = 4096
 const BASE_VERIFIED_CLAIM_NAMES = ['email', 'email_verified'] as const
-const OIDC_PROTOCOL_CLAIMS = new Set([
-  'iss',
-  'sub',
-  'aud',
-  'exp',
-  'iat',
-  'nbf',
-  'jti',
-  'nonce',
-  'azp',
-  'auth_time',
-  'at_hash',
-  'c_hash',
-  's_hash',
-  'sid',
-])
 
 /** Runtime provenance check for future in-process composition; this is not a token. */
 export function isVerifiedOidcIdentityProof(value: unknown): value is VerifiedOidcIdentityProof {
@@ -257,7 +245,7 @@ export class OidcProtocolEngine {
   async beginIdentityProofAttempt(options: {
     browserBinding: string
     signal?: AbortSignal
-  }): Promise<{ authorizationUrl: string; expiresAt: Date }> {
+  }): Promise<{ authorizationUrl: string; expiresAt: Date; attemptId: string }> {
     return this.operationContext.run({ signal: options.signal }, async () => {
       const trusted = await this.getTrustedConfiguration()
       const now = this.now()
@@ -295,7 +283,11 @@ export class OidcProtocolEngine {
         code_challenge: codeChallenge,
         code_challenge_method: trusted.profile.codeChallengeMethod,
       })
-      return { authorizationUrl: authorizationUrl.href, expiresAt: attempt.expiresAt }
+      return {
+        authorizationUrl: authorizationUrl.href,
+        expiresAt: attempt.expiresAt,
+        attemptId: attempt.id,
+      }
     })
   }
 
@@ -538,6 +530,7 @@ export class OidcProtocolEngine {
       clientId: this.provider.clientId,
       configurationGeneration: this.provider.configurationGeneration,
       attemptId: attempt.id,
+      signInContext: attempt.signInContext,
       issuedAt,
       ...(authenticationTime !== undefined ? { authenticationTime } : {}),
       attributes,
@@ -610,14 +603,7 @@ export class OidcProtocolEngine {
     const selectedNames = [...BASE_VERIFIED_CLAIM_NAMES, ...names]
     if (
       selectedNames.length > MAX_VERIFIED_CLAIMS ||
-      names.some(
-        name =>
-          typeof name !== 'string' ||
-          name.length === 0 ||
-          name.length > MAX_VERIFIED_CLAIM_NAME_LENGTH ||
-          /[\u0000-\u001f\u007f]/.test(name) ||
-          OIDC_PROTOCOL_CLAIMS.has(name)
-      ) ||
+      names.some(name => typeof name !== 'string' || !isAcceptableEvidenceClaimName(name)) ||
       new Set(names).size !== names.length
     ) {
       throw new TypeError('OIDC policy-evidence claim selection is invalid')

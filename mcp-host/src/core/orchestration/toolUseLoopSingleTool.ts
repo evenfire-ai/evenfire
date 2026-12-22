@@ -10,6 +10,7 @@ import type { ExecutionContext, RequestImageUsage } from '../interfaces'
 import { RingBuffer } from '../tools/ringBuffer'
 import type { TokenUsage, ToolCall, ToolResult } from '../types'
 import type { LoopConfig } from './loopConfig'
+import { nonObjectArgumentsRefusal } from './toolArguments'
 import { executeWithTimeout } from './toolExecutionTimeout'
 import { buildOutputPreview, extractInputPreview } from './toolUseLoopPreviews'
 
@@ -25,6 +26,8 @@ export async function executeSingleTool(
     | 'progressReporter'
     | 'toolProgressInterval'
     | 'spilloverStorage'
+    | 'spilloverScope'
+    | 'spilloverKeyPrefix'
     | 'taskId'
     | 'visualInput'
     | 'abortSignal'
@@ -52,7 +55,11 @@ export async function executeSingleTool(
   }
 
   const tool = toolRegistry.get(call.name)
-  let validation = toolOutputProcessor.beforeExecution(call.name, call.arguments)
+  // A frozen approved call, persisted before admission refused non-object
+  // arguments, and a hook rewrite both reach this point: refuse them here too.
+  let validation =
+    nonObjectArgumentsRefusal(call.arguments) ??
+    toolOutputProcessor.beforeExecution(call.name, call.arguments)
   if (validation.is_valid) {
     // The execution boundary also receives transformed parameters and frozen
     // approved calls. Validate the effective values, not only pre-policy input.
@@ -150,7 +157,7 @@ export async function executeSingleTool(
       tool,
       call.arguments,
       executionContext,
-      toolTimeout,
+      tool.executionTimeoutMs?.() ?? toolTimeout,
       config.abortSignal
     )
     logger.debug(
@@ -199,7 +206,8 @@ export async function executeSingleTool(
     // threshold (and is not an error), persist the blob out-of-band and
     // replace `content` with a rich JSON summary. The lateral `spillover_ref`
     // field carries the URI (P0-002 Opción D) so the resume path can resolve
-    // in O(1) without re-parsing the LLM-bound JSON body.
+    // in O(1) without re-parsing the LLM-bound JSON body. A post-result hook
+    // drops it again (below).
     //
     // A tool whose output is already bounded by its own contract declares
     // `spilloverExempt()` (`clerum__spillover_read` reads back a blob that was
@@ -219,10 +227,16 @@ export async function executeSingleTool(
       try {
         const summary = await config.spilloverStorage.maybePersist({
           taskId: config.taskId,
-          toolCallId: call.id,
+          toolCallId: `${config.spilloverKeyPrefix ?? ''}${call.id}`,
           toolName: call.name,
           content: wrappedContent,
           isError: false,
+          ...(config.spilloverScope?.linkedUserId !== undefined
+            ? { linkedUserId: config.spilloverScope.linkedUserId }
+            : {}),
+          ...(config.spilloverScope?.sessionKey !== undefined
+            ? { sessionKey: config.spilloverScope.sessionKey }
+            : {}),
         })
         if (summary) {
           finalContent = JSON.stringify(summary)
@@ -257,7 +271,15 @@ export async function executeSingleTool(
     // Post-result hooks execute once. Measure after them; a preview never
     // repeats a hook, tool execution, progress event or spillover write.
     finalizingResult = true
-    if (transformResult) result = await transformResult(result)
+    if (transformResult) {
+      result = await transformResult(result)
+      // A post-result hook sees `content`, which for a spilled result is the
+      // summary: the stored body never went through it. A resume resolves a
+      // batch result's ref to that body (`resolveApprovedBatch`), so a
+      // result that went through a hook keeps no ref and resumes with the
+      // content the hook returned, as the loop sends it.
+      if (result.spillover_ref !== undefined) result = { ...result, spillover_ref: undefined }
+    }
     if (config.measureToolMessage) {
       result = { ...result, emittedMessageCost: measureContent(result.content) }
     }

@@ -1,5 +1,6 @@
 import {
   ControlApiError,
+  type ControlApiQuery,
   controlApiRequest,
   isControlApiInvalidSession,
 } from '../controlApiClient.js'
@@ -147,8 +148,9 @@ export async function getMe(userId: string, teamId: string, sessionToken: string
     // - a 503 outage is forwarded as is.
     // Everything else, a bare 401 included, reads as "not found" as on dev. A bare
     // 401 is dev control-api's answer for an ended session; this edge's control-api
-    // sends a bare 401 only when it refuses the edge's own service credential, and
-    // no header or body tells the two apart, so neither is answered as an outage.
+    // sends a bare 401 only when it refuses the edge's own service credential. No body
+    // tells the two apart, and this route does not read the refusal's header
+    // (isControlApiServiceCredentialRejection), so neither is answered as an outage.
     if (isControlApiInvalidSession(error)) throw error
     if (error instanceof ControlApiError && error.status === 503) throw error
     return null
@@ -165,6 +167,31 @@ export async function getMyContexts(userId: string, sessionToken: string) {
 
 export async function getMyAgents(userId: string, sessionToken: string) {
   return controlApiRequest<UserAgentsResponse>('GET', `/external/users/${userId}/agents`, {
+    userSessionToken: sessionToken,
+  })
+}
+
+// The session catalog routes relay control-api's answer as is: the item, the
+// cursor and the per-item hide result are the contract package's, validated by
+// control-api, and the desktop parses them with the same package.
+export async function listMySessions(
+  userId: string,
+  query: ControlApiQuery,
+  sessionToken: string
+): Promise<unknown> {
+  return controlApiRequest<unknown>('GET', `/external/users/${userId}/sessions`, {
+    query,
+    userSessionToken: sessionToken,
+  })
+}
+
+export async function hideMySessions(
+  userId: string,
+  items: unknown,
+  sessionToken: string
+): Promise<unknown> {
+  return controlApiRequest<unknown>('POST', `/external/users/${userId}/sessions/hidden`, {
+    body: { items },
     userSessionToken: sessionToken,
   })
 }

@@ -64,6 +64,7 @@ type Config = {
   desktopExternalRestApiBaseUrl: string
   desktopRpcProxyBaseUrl: string
   desktopProfileUiBaseUrl: string
+  allowLoopbackProfileUi: boolean
   desktopAppName: string
   desktopGfsOperatorLinkingEnabled: boolean
   controlUiBaseUrl: string
@@ -258,6 +259,8 @@ type Config = {
   workflowArtifactDownloadMaxBytes: number
   // Per-minute rate limits (PG-backed token buckets).
   approvalRlRequestPerMin: number
+  /** Telegram code confirm attempts one sender may make through one Host per limiter window. */
+  approvalRlTelegramCodeConfirmSenderPerMin: number
   adminSubscriptionReadPerMin: number
   adminSubscriptionWritePerMin: number
   subscriptionOAuthCallbackPerMin: number
@@ -323,7 +326,11 @@ type Config = {
   hostWakeRlPerMin: number
   hostMessageRlPerMin: number
   hostRpcAdmissionRlPerMin: number
+  sessionCatalogIngestRlPerMin: number
+  sessionCatalogRebuildRlPerMin: number
   hostWakeCoalesceWindowMs: number
+  // Session catalog rebuild: absolute deadline counted from registration.
+  sessionCatalogRebuildTimeoutMs: number
   approvalMediumChallengeTtlSec: number
   telegramProviderEventChallengeTtlSec: number
   approvalMediumChallengeMaxAttempts: number
@@ -902,6 +909,11 @@ export const config: Config = {
     process.env.CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL || 'http://127.0.0.1:8094',
   desktopProfileUiBaseUrl:
     process.env.CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL || 'http://127.0.0.1:3001',
+  // Lets share links point at a Profile UI that only the opening machine can
+  // reach (local dev clusters). Only 'true' enables it (surrounding whitespace
+  // ignored, as in HCC and WRC), and any other value degrades to off instead of
+  // failing boot: a typo must cost the links, never the whole control plane.
+  allowLoopbackProfileUi: process.env.CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI?.trim() === 'true',
   desktopAppName: process.env.CONTROL_API_DESKTOP_APP_NAME || 'Evenfire',
   // Narrow, explicit elevation switch. Missing/false is intentionally OFF;
   // this must not inherit registry, password-seeding, or generic deploy mode.
@@ -925,7 +937,7 @@ export const config: Config = {
   adminJwtPrivateKey: jwtSigningMaterial.admin.privatePem,
   adminJwtIssuer: requiredOrDevDefault('CONTROL_API_ADMIN_JWT_ISSUER', 'control-api'),
   adminJwtAudience: requiredOrDevDefault('CONTROL_API_ADMIN_JWT_AUDIENCE', 'control-ui'),
-  adminJwtTtlSeconds: Number(process.env.CONTROL_API_ADMIN_JWT_TTL_SECONDS || 60 * 60),
+  adminJwtTtlSeconds: Number(process.env.CONTROL_API_ADMIN_JWT_TTL_SECONDS || 60 * 60 * 24 * 7),
   // No implicit admin identity substitution; managed mode requires this key.
   registryVoucherPrivateKey: voucherMaterial?.privatePem ?? '',
   registryVoucherKid: process.env.CONTROL_API_REGISTRY_VOUCHER_KID ?? '',
@@ -1221,6 +1233,10 @@ export const config: Config = {
     150
   ),
   approvalRlRequestPerMin: positiveIntegerFromEnv('APPROVAL_RL_REQUEST_PER_MIN', 600),
+  approvalRlTelegramCodeConfirmSenderPerMin: positiveIntegerFromEnv(
+    'APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN',
+    10
+  ),
   approvalRlRefreshPerMin: positiveIntegerFromEnv('APPROVAL_RL_REFRESH_PER_MIN', 100),
   approvalRlExternalPerMin: externalRateLimitConfig.operation,
   approvalRlExternalEdgePerMin: externalRateLimitConfig.session,
@@ -1337,14 +1353,21 @@ export const config: Config = {
   // 1 + floor(48000/15000) = 4 calls per rpc-proxy instance; rpc-proxy runs
   // replicas: 2 (deploy/base/rpc-proxy/rpc-proxy.yaml) with per-instance
   // dedup, so the mechanism alone can emit 8 calls / 48s (10.0/min) per
-  // host. Desktop prewarm adds a burst of up to 3 calls per device.
+  // host. The desktop wakes on demand: up to 3 automatic calls per device
+  // and minute (open, availability, one 45s re-emission) plus user gestures
+  // (up to 3 per Retry click, 1 per explicit pick of a held host). A
+  // not-stateless answer leaves the host idle, so each new opening of its
+  // chats asks again, spaced only by the desktop's 5s fresh floor: up to
+  // 1 + 12 = 13 calls per device and minute.
   // Middleware order in routes/rpc-access/hosts.ts is limiter BEFORE
   // handler, and the hostWakeCoalesceWindowMs coalescer runs INSIDE the
   // handler (it coalesces annotation projections, not calls) — coalesced
   // calls therefore still consume rate-limit budget, so this budget must
   // cover RAW calls (the arithmetic above counts raw calls). 150/min is >=3x
-  // the single-hold mechanism volume and covers one held wake plus prewarm
-  // bursts from a few concurrent devices (4 x 3 = 12) plus a real message.
+  // the single-hold mechanism volume and covers one held wake plus the
+  // worst-case desktop wakes of a few concurrent devices (4 x 13 = 52), one
+  // Retry click (3), one pick of a held host (1) and a real message (1): 67
+  // calls per minute in all.
   // Derivation is regression-guarded by test/config.hostWakeRateLimit.test.ts.
   hostWakeRlPerMin: positiveIntegerFromEnv('CONTROL_API_HOST_WAKE_RL_PER_MIN', 150),
   hostMessageRlPerMin: positiveIntegerFromEnv('CONTROL_API_HOST_MESSAGE_RL_PER_MIN', 60),
@@ -1353,6 +1376,27 @@ export const config: Config = {
     300
   ),
   hostWakeCoalesceWindowMs: Number(process.env.CONTROL_API_HOST_WAKE_COALESCE_WINDOW_MS || 2000),
+  // Per Host, after the JWT. Ingest batches follow the Host's own activity, so
+  // the budget only stops a runaway publisher. Rebuild pages share a separate
+  // budget sized so a first attempt of the largest snapshot the service accepts
+  // (10 000 pages) still fits in the Host's 15 min rebuild hold; the hold counts
+  // from the first start, so a retried attempt of that size may not. The polls
+  // count in this budget too.
+  sessionCatalogIngestRlPerMin: positiveIntegerFromEnv(
+    'CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN',
+    600
+  ),
+  sessionCatalogRebuildRlPerMin: positiveIntegerFromEnv(
+    'CONTROL_API_SESSION_CATALOG_REBUILD_RL_PER_MIN',
+    1200
+  ),
+  // Above the Host's 15 min rebuild hold, so a Host that gives up reports its
+  // own outcome before control-api times the rebuild out; it also covers a cold
+  // wake plus the largest snapshot.
+  sessionCatalogRebuildTimeoutMs: positiveIntegerFromEnv(
+    'SESSION_CATALOG_REBUILD_TIMEOUT_MS',
+    20 * 60 * 1000
+  ),
   approvalMediumChallengeTtlSec: Number(
     process.env.WORKFLOW_APPROVAL_MEDIUM_CHALLENGE_TTL_SEC || 60 * 60
   ),

@@ -344,6 +344,7 @@ describe('ApprovalModePicker state — chat switch (C1)', () => {
 
     rerender(<Harness chatId="chat-2" />)
 
+    expect(committed.some(entry => entry.chatId === 'chat-2')).toBe(true)
     expect(committed.filter(entry => entry.chatId === 'chat-2' && entry.confirmInDom)).toEqual([])
     expect(setApprovalMode).not.toHaveBeenCalled()
   })
@@ -677,7 +678,7 @@ interface Model {
   ceiling: ApprovalMode
   /** Ceiling in the last snapshot Desktop applied for each chat (D1: its limit). */
   limit: Record<ChatKey, ApprovalMode>
-  /** Desktop's Host-wide ceiling (D2), the blank chat's limit. Null: unknown. */
+  /** The Desktop ceiling (D2), the blank chat's limit. Null: unknown. */
   hostCeiling: ApprovalMode | null
   /** Bumps as each request that answers with the ceiling starts: a refresh, a PATCH, a re-read. */
   requestSeq: number

@@ -19,9 +19,9 @@ import {
   type ApprovalConfigSnapshot,
   approvalModeConfigWarnings,
   effectiveApprovalMode,
-  normalizeApprovalMode,
   readChannelCap,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../core/approval/approvalMode'
 import { approverPolicyIsInvalid } from '../core/approval/approverPolicy'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
@@ -43,6 +43,7 @@ import { BasicSafety } from '../core/safety/safety'
 import type { SessionSearchService } from '../core/sessionSearch'
 import type { SpilloverStorage } from '../core/spillover'
 import { createTokenCounter } from '../core/tokenizer'
+import type { WorkflowCallerContext } from '../core/tools/workflowShared'
 import type {
   Attachment,
   Conversation,
@@ -50,6 +51,7 @@ import type {
   PendingApproval,
 } from '../core/types'
 import type { ReapedSession } from '../db/worker/protocol'
+import type { ChannelAttachmentStore } from '../internalTools/channelAttachmentStore'
 import type { GfsDownloadStore } from '../internalTools/gfsDownloadStore'
 import type { TaskLifecycle } from '../lifecycle/taskLifecycle'
 import { isTerminal } from '../lifecycle/types'
@@ -59,18 +61,32 @@ import type { PromptCache } from '../llm/promptCache'
 import { resolveContextWindow } from '../llm/registryCore'
 import { logger } from '../logger'
 import { McpManager } from '../mcp'
-import { ensureReporter } from '../progress/sseProgressReporter'
+import type { PendingTaskEntry } from '../messageHandler'
+import { ensureReporter, progressReporterRegistry } from '../progress/sseProgressReporter'
 import { MessageQueue, Task } from '../queue'
 import type { TaskError } from '../queue/types'
+import type { ResultStore } from '../resultStore'
 import type { RuntimeActionCheckpoint } from '../runtime/actionAuthority'
-import { SessionProcessor, serializeSessionKey } from '../session'
+import type { IncomingMessage } from '../server/types'
+import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
 import { parseSessionKey } from '../session/types'
+import { HelperCapacity } from '../subAgents/capacity'
+import { SUB_AGENTS_DISABLED, type SubAgentsConfig } from '../subAgents/config'
+import { HelperModelGate } from '../subAgents/modelGate'
 import { ApprovalPromptHistoryClient } from '../usage/approvalPromptHistoryClient.js'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
+import {
+  type ChannelReconcileFilter,
+  allowlistProviderIdentity,
+  communicationChannelRefForIdentity,
+  matchesChannelReconcileTarget,
+  workspaceOrTargetKeyForIdentity,
+} from '../workflow/channelIdentity'
 import { resolveCallerRootBinding } from '../workspace/callerRootBinding'
 import type { ScopedWorkspaceProvider } from '../workspace/scopedWorkspace'
 import { APPROVAL_NOTIFICATION_PARAMETER_LIMIT } from './approvalNotificationLimit'
 import { CronScheduler } from './cronScheduler'
+import { HelperApprovalBroker, type SuspendedCardPayload } from './helperApprovalBroker'
 import { TaskExecutor, resolveTaskSessionKey } from './taskExecutor'
 import {
   AgentConfig,
@@ -172,6 +188,58 @@ type ApprovalDecisionBinding = {
   sessionKey?: string
 }
 
+/**
+ * One decidable approval. An ordinary entry is the card of the task `taskId`
+ * waits on. A `helper` entry is a helper's card while the parent task `taskId`
+ * keeps processing; only the helper-approval broker adds or removes one.
+ */
+interface ApprovalMapEntry {
+  taskId: string
+  timerId?: ReturnType<typeof setTimeout>
+  registeredAt: Date
+  expiresAt?: number
+  binding: ApprovalDecisionBinding
+  kind?: 'helper'
+}
+
+/**
+ * The payload of a governed `approval` trace: the status, the tool, and its
+ * replay classification when the approval carries one.
+ */
+function approvalTracePayload(
+  status: 'requested' | 'approved' | 'denied',
+  approval: Pick<PendingApproval, 'tool_name' | 'tool_kind' | 'tool_source_ref'>
+): {
+  status: string
+  tool_name: string
+  tool_kind?: 'internal_tool' | 'mcp_server_tool' | 'workflow'
+  tool_source_ref?: string
+} {
+  return {
+    status,
+    tool_name: approval.tool_name,
+    ...(approval.tool_kind ? { tool_kind: approval.tool_kind } : {}),
+    ...(approval.tool_source_ref ? { tool_source_ref: approval.tool_source_ref } : {}),
+  }
+}
+
+/**
+ * A deny whose call was cancelled but whose record could not be saved: a
+ * terminal outcome, not a retryable failure. Clients key on `code` to stop
+ * offering a retry.
+ */
+function denialNotSavedResult(): {
+  success: false
+  code: 'denial_not_saved'
+  error: string
+} {
+  return {
+    success: false,
+    code: 'denial_not_saved',
+    error: 'The tool call was cancelled, but the denial could not be saved.',
+  }
+}
+
 /** Server-validated (provider, model) pair that a visual send is pinned to. */
 interface VisualSelectionSnapshot {
   provider: string
@@ -213,16 +281,54 @@ export class AgentStateMachine extends EventEmitter {
 
   // Per-task execution (managed via executor map)
   private activeExecutors = new Map<string, TaskExecutor>()
-  private approvalMap = new Map<
-    string,
-    {
-      taskId: string
-      timerId?: ReturnType<typeof setTimeout>
-      registeredAt: Date
-      expiresAt?: number
-      binding: ApprovalDecisionBinding
-    }
-  >()
+  private approvalMap = new Map<string, ApprovalMapEntry>()
+  // Helper cards on Desktop turns. The broker adds and removes their `helper`
+  // entries; the decision handlers read them through `approvalMap`.
+  private readonly helperApprovalBroker = new HelperApprovalBroker({
+    parentBinding: parentTaskId => {
+      const parent = this.activeExecutors.get(parentTaskId)
+      return parent ? this.buildApprovalBinding(parent.sourceTask.sourceMessage) : undefined
+    },
+    openEntry: ({ parentTaskId, requestId, binding, now, expiresAt }) => {
+      this.approvalMap.set(requestId, {
+        kind: 'helper',
+        taskId: parentTaskId,
+        registeredAt: new Date(now),
+        expiresAt,
+        timerId: this.makeApprovalTimeout(requestId, expiresAt, now),
+        binding,
+      })
+    },
+    closeEntry: requestId => {
+      const entry = this.approvalMap.get(requestId)
+      if (entry?.kind !== 'helper') return
+      if (entry.timerId) clearTimeout(entry.timerId)
+      this.approvalMap.delete(requestId)
+    },
+    progressReporter: parentTaskId => progressReporterRegistry.get(parentTaskId),
+    emitCoreEvent: event => this.coreEvents.emit(event),
+    traceApproval: (parentTaskId, approval, status) => {
+      const parent = this.activeExecutors.get(parentTaskId)
+      if (!parent) return
+      this.enqueueTaskTrace(
+        parent.sourceTask,
+        'approval',
+        `task:${parentTaskId}:approval:${approval.request_id}:${status}`,
+        approvalTracePayload(status, approval),
+        approval.request_id
+      )
+    },
+    captureApprovalPrompt: (parentTaskId, approval) => {
+      const parent = this.activeExecutors.get(parentTaskId)
+      if (parent) this.captureApprovalPrompt(parent.sourceTask, approval)
+    },
+    emitDecision: (type, data) => this.emitEvent(type, data),
+    moveSessionToSuspended: parentTaskId => {
+      const sessionKey = this.activeExecutors.get(parentTaskId)?.sessionKey
+      if (!sessionKey || !this.sessionProcessor?.moveRunningToSuspended) return false
+      return this.sessionProcessor.moveRunningToSuspended(sessionKey, parentTaskId)
+    },
+  })
   // T1.1 — sessionKeys with an in-flight operator-triggered compaction.
   // Serializes overlapping `compactSession()` calls for the same session so
   // they don't race on shared `Conversation` state (compactionState, daily
@@ -263,15 +369,31 @@ export class AgentStateMachine extends EventEmitter {
   // Phase 6: Approval. `approvalConfig` is the effective policy (tools,
   // live-set, and the approver policy the channel cap reads).
   // `approvalHostSpec` is the Host spec alone, or the dev env config, and is
-  // what the ceiling and the channel switch read.
+  // what the ceiling and the channel switch read. `approvalHostLoaded` is true
+  // once the Host CR was read, or in dev mode; until then the ceiling is manual.
   private approvalConfig: ApprovalConfig | undefined
+  private subAgentsConfig: SubAgentsConfig = SUB_AGENTS_DISABLED
+  // One per Host process: every executor's helpers share the same running cap and model gate.
+  private readonly helperCapacity = new HelperCapacity()
+  private readonly helperModelGate = new HelperModelGate()
   private approvalHostSpec: ApprovalConfig | undefined
+  private approvalHostLoaded = false
   private guardrailsConfig: GuardrailsConfig | undefined
 
   // Phase 7–8: Workspace memory & personalization
   private workspaceProvider: ScopedWorkspaceProvider | undefined
   private gfsWorkspaceProvider: ScopedWorkspaceProvider | undefined
   private gfsDownloadStore: GfsDownloadStore | undefined
+  // Issue #1640 (X3/X10/X11) — Host-owned channel attachment store, live
+  // caller-context resolver, and pending-task result cache for identity purge.
+  private channelAttachmentStore: ChannelAttachmentStore | undefined
+  private pendingTaskResults: ResultStore<PendingTaskEntry> | undefined
+  private resolveChannelCallerContext:
+    | ((
+        message: IncomingMessage,
+        traceContext?: Task['traceContext']
+      ) => Promise<WorkflowCallerContext | null>)
+    | undefined
 
   // T1.5 — Tool-result spillover store. Undefined when the feature flag is
   // off; populated from main.ts and propagated into each TaskExecutor.
@@ -333,6 +455,7 @@ export class AgentStateMachine extends EventEmitter {
     this.queue = queue
     this.lifecycle = lifecycle
     this.config = { ...DEFAULT_AGENT_CONFIG, ...config }
+    this.resolveChannelCallerContext = config.channelCallerContextResolver
     this.startedAt = new Date()
 
     // Subscribe to TaskLifecycle cancel transitions (spec §4.4)
@@ -479,6 +602,14 @@ export class AgentStateMachine extends EventEmitter {
 
   setGfsDownloadStore(store: GfsDownloadStore | undefined): void {
     this.gfsDownloadStore = store
+  }
+
+  setChannelAttachmentStore(store: ChannelAttachmentStore | undefined): void {
+    this.channelAttachmentStore = store
+  }
+
+  setPendingTaskResults(store: ResultStore<PendingTaskEntry> | undefined): void {
+    this.pendingTaskResults = store
   }
 
   /**
@@ -684,9 +815,14 @@ export class AgentStateMachine extends EventEmitter {
     logger.info({ rules: config?.rules?.length ?? 0 }, 'Guardrails configured')
   }
 
-  setApprovalConfig(config: ApprovalConfig | undefined, hostSpec?: ApprovalConfig): void {
+  setApprovalConfig(
+    config: ApprovalConfig | undefined,
+    hostSpec: ApprovalConfig | undefined,
+    hostLoaded: boolean
+  ): void {
     this.approvalConfig = config
     this.approvalHostSpec = hostSpec
+    this.approvalHostLoaded = hostLoaded
     logger.info({ defaultPolicy: config?.defaultPolicy || 'none' }, 'Approval policy configured')
     for (const warning of approvalModeConfigWarnings(hostSpec)) {
       logger.warn({ event: 'approval_config_invalid', field: warning.field }, warning.message)
@@ -700,8 +836,21 @@ export class AgentStateMachine extends EventEmitter {
     this.sweepEffectiveApprovalModes()
   }
 
+  /** Helper sub-agents switch from the Host CRD. Dev mode (no Host) keeps it off. */
+  setSubAgentsConfig(config: SubAgentsConfig): void {
+    this.subAgentsConfig = config
+  }
+
+  subAgentsSnapshot(): SubAgentsConfig {
+    return this.subAgentsConfig
+  }
+
   approvalSnapshot(): ApprovalConfigSnapshot {
-    return { effective: this.approvalConfig, hostSpec: this.approvalHostSpec }
+    return {
+      effective: this.approvalConfig,
+      hostSpec: this.approvalHostSpec,
+      hostLoaded: this.approvalHostLoaded,
+    }
   }
 
   /**
@@ -713,11 +862,14 @@ export class AgentStateMachine extends EventEmitter {
    */
   private sweepEffectiveApprovalModes(): void {
     const snapshot = this.approvalSnapshot()
-    const ceiling = readModeCeiling(snapshot)
     for (const { conversation } of this.conversationManager.getStore().listByPrefix('')) {
-      const stored = normalizeApprovalMode(conversation.approval_mode)
+      const ceiling = readModeCeiling(snapshot, conversation.channel_type ?? undefined)
+      const requested = requestedApprovalMode(
+        conversation.channel_type ?? undefined,
+        conversation.approval_mode
+      )
       const effective = effectiveApprovalMode(
-        stored,
+        requested,
         ceiling,
         readChannelCap(snapshot, conversation.channel_type ?? undefined, conversation.user_id)
       )
@@ -727,7 +879,7 @@ export class AgentStateMachine extends EventEmitter {
         {
           event: 'L2',
           session: approvalLogId(conversation.id),
-          storedMode: stored,
+          requestedMode: requested,
           previousEffectiveMode: synced.previous,
           effectiveApprovalMode: effective,
         },
@@ -767,9 +919,10 @@ export class AgentStateMachine extends EventEmitter {
     if (binding.userId && binding.userId !== userId) {
       return 'Approval decision does not match the originating user'
     }
-    // CLI approval routes historically carry the user/request ids only. Keep
-    // them valid for the original owner, while channel-aware routes must match
-    // the originating session channel below.
+    // No route decision reaches this branch: rpc-proxy decisions carry channel
+    // type rpc and the Host ref, and the approve and deny routes refuse any
+    // other caller that names no channel type or names rpc. Only a direct
+    // in-process call with no channel is checked on the user id alone.
     if (channelType === undefined && channelId === undefined) {
       return null
     }
@@ -858,11 +1011,25 @@ export class AgentStateMachine extends EventEmitter {
       // The persisted message has no inline file bytes (ResumeSourceMessage).
       // Task carries the wider incoming type; the readers of file attachments
       // check `dataBase64` at runtime (attachmentRead.ts) instead of assuming it.
-      const sourceMessage = entry.source_message as Task['sourceMessage']
+      const sourceMessage = entry.source_message as
+        | (Task['sourceMessage'] & { linkedUserId?: string })
+        | undefined
+      // The persisted `linkedUserId` becomes the server-owned
+      // `admittedLinkedUserId` on the task and its message (X111).
+      const persistedLinkedUserId =
+        typeof sourceMessage?.linkedUserId === 'string' &&
+        sourceMessage.linkedUserId.trim().length > 0
+          ? sourceMessage.linkedUserId.trim()
+          : undefined
+
       const task: Task = {
         id: entry.task_id,
         source: 'channel',
-        sourceMessage,
+        sourceMessage:
+          sourceMessage && persistedLinkedUserId
+            ? { ...sourceMessage, admittedLinkedUserId: persistedLinkedUserId }
+            : sourceMessage,
+        ...(persistedLinkedUserId ? { admittedLinkedUserId: persistedLinkedUserId } : {}),
         traceContext: entry.approval.traceContext ?? null,
         priority: 'normal',
         status: 'waiting_approval',
@@ -900,6 +1067,11 @@ export class AgentStateMachine extends EventEmitter {
    */
   getCoreEvents(): SimpleEventEmitter {
     return this.coreEvents
+  }
+
+  /** The broker that queues and decides helper approval cards on Desktop turns. */
+  getHelperApprovalBroker(): HelperApprovalBroker {
+    return this.helperApprovalBroker
   }
 
   /**
@@ -1053,8 +1225,39 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
+   * The open helper card of the turn running on this session, as the parent's
+   * progress stream last carried it, or undefined when none is open.
+   */
+  openHelperCardForSession(sessionKey: string): SuspendedCardPayload | undefined {
+    for (const [taskId, executor] of this.activeExecutors) {
+      if (executor.sessionKey !== sessionKey) continue
+      const card = this.helperApprovalBroker.openCard(taskId)
+      if (card) return card
+    }
+    return undefined
+  }
+
+  /**
+   * The open helper card of this running task, as its progress stream last
+   * carried it, with the user the parent's own card would name (the turn's
+   * sender), or undefined when none is open. Nothing is stored for it: a
+   * task-result poll, and a synchronous message whose first card it is, read
+   * it here.
+   */
+  openHelperCardForTask(
+    taskId: string
+  ): { card: SuspendedCardPayload; userId: string } | undefined {
+    const executor = this.activeExecutors.get(taskId)
+    if (!executor) return undefined
+    const card = this.helperApprovalBroker.openCard(taskId)
+    if (!card) return undefined
+    return { card, userId: executor.sourceTask.sourceMessage?.sender || 'anonymous' }
+  }
+
+  /**
    * Phase 6: Get pending approvals for the /status endpoint.
-   * Collects from all active executors in waiting_approval state.
+   * Collects from all active executors in waiting_approval state, and every
+   * visible helper card, whose parent keeps processing while the card is open.
    */
   getPendingApprovals(): PendingApprovalInfo[] {
     const approvals: PendingApprovalInfo[] = []
@@ -1075,6 +1278,22 @@ export class AgentStateMachine extends EventEmitter {
           ...pendingApprovalWireFields(approval),
         })
       }
+    }
+    for (const { parentTaskId, approval } of this.helperApprovalBroker.visibleCards()) {
+      const entry = this.approvalMap.get(approval.request_id)
+      if (entry?.kind !== 'helper') continue
+      const msg = this.activeExecutors.get(parentTaskId)?.sourceTask.sourceMessage
+      approvals.push({
+        requestId: approval.request_id,
+        userId: msg?.sender || 'anonymous',
+        toolName: approval.tool_name,
+        parameters: approval.parameters,
+        description: approval.description,
+        since: entry.registeredAt.toISOString(),
+        ...(approval.reason ? { reason: approval.reason } : {}),
+        // A helper card stores no grant and shows no shell grant buttons.
+        alwaysApproveAllowed: false,
+      })
     }
     return approvals
   }
@@ -1105,34 +1324,20 @@ export class AgentStateMachine extends EventEmitter {
       task,
       'approval',
       `task:${taskId}:approval:${requestId}:requested`,
-      {
-        status: 'requested',
-        tool_name: approval.tool_name,
-        ...(approval.tool_kind ? { tool_kind: approval.tool_kind } : {}),
-        ...(approval.tool_source_ref ? { tool_source_ref: approval.tool_source_ref } : {}),
-      },
+      approvalTracePayload('requested', approval),
       requestId
     )
-    const trace = task.traceContext
-    const hostRef = this.usageStaticContext?.host_ref
-    if (trace?.sessionId && hostRef) {
-      void this.approvalPromptHistoryClient?.capture(
-        {
-          approvalRequestId: requestId,
-          runId: trace.runId,
-          hostRef,
-          sessionId: trace.sessionId,
-          origin: trace.origin,
-          prompt: approval.description,
-        },
-        this.secretEntriesProvider?.().map(entry => entry.value) ?? []
-      )
-    }
+    this.captureApprovalPrompt(task, approval)
 
     // Build notification and emit event
     const msg = task.sourceMessage
     const userId = msg?.sender || 'anonymous'
-    const notificationMsg = this.buildApprovalNotification(approval, userId, msg?.channelType)
+    const notificationMsg = this.buildApprovalNotification(
+      approval,
+      userId,
+      msg?.channelType,
+      approvalPromptAddressing(msg)
+    )
     logger.info({ toolName: approval.tool_name }, 'Tool requires approval')
     this.emitEvent('tool:approval_needed', {
       taskId,
@@ -1148,11 +1353,38 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
+   * Captures an approval card's prompt into prompt history under its request
+   * id, for a task whose run has a session and a Host ref. `capture` resolves
+   * with its outcome and never rejects.
+   */
+  private captureApprovalPrompt(task: Task, approval: PendingApproval): void {
+    const trace = task.traceContext
+    const hostRef = this.usageStaticContext?.host_ref
+    if (!trace?.sessionId || !hostRef) return
+    void this.approvalPromptHistoryClient?.capture(
+      {
+        approvalRequestId: approval.request_id,
+        runId: trace.runId,
+        hostRef,
+        sessionId: trace.sessionId,
+        origin: trace.origin,
+        prompt: approval.description,
+      },
+      this.secretEntriesProvider?.().map(entry => entry.value) ?? []
+    )
+  }
+
+  /**
    * Handle approval timeout: auto-deny the executor and clean up.
    */
   private handleApprovalTimeout(requestId: string): void {
     const entry = this.approvalMap.get(requestId)
     if (!entry) return
+    if (entry.kind === 'helper') {
+      // The helper gets the expiry; the parent task keeps processing.
+      this.helperApprovalBroker.expire(requestId)
+      return
+    }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') return
@@ -1166,7 +1398,7 @@ export class AgentStateMachine extends EventEmitter {
     // terminal would see stale entries.
     this.approvalMap.delete(requestId)
     this.activeExecutors.delete(entry.taskId)
-    this.releaseSessionForTask(executor.sourceTask)
+    this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
 
     // Now fire the lifecycle transition. Subscribers see clean coordinator state.
     // Distinguishes timeout-triggered denial from user-triggered denial in the
@@ -1190,6 +1422,192 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   /**
+   * Issue #1640 (X11, R74/R80/R82/R85/R88): scoped reconciliation when a
+   * provider identity is unlinked (404 -> workspace/target-wide), loses access
+   * to one channel (403 -> channel-scoped), or relinks to a new linkedUserId.
+   *
+   * Strict non-dispatching order (the steps keep their earlier numbers; the
+   * per-target step is step 4):
+   * 1. Purge matching queued tasks in SessionProcessor and non-active TaskLifecycle
+   *    records BEFORE unwinding active work (so releasing an active session
+   *    cannot dispatch a stale User A queued task).
+   * 2. Purge matching entries in `pendingTaskResults` (all statuses).
+   * 4. Synchronously select the matching `processing` executors and the matching
+   *    `waiting_approval` executors that still hold an `approvalMap` entry; mark
+   *    each cancelled and aborted, and retire each waiting target's approval
+   *    entries. Then, per target, await a bounded unwind (processing targets
+   *    only) and commit `endObsoleteApprovalSession` BEFORE releasing the
+   *    session key.
+   */
+  async reconcileChannelIdentity(filter: ChannelReconcileFilter): Promise<void> {
+    const endReason: 'identity_revoked' | 'identity_changed' =
+      filter.liveLinkedUserId === null ? 'identity_revoked' : 'identity_changed'
+
+    // Step 1: Purge matching queued tasks from SessionProcessor first (no dispatch).
+    if (this.sessionProcessor?.purgeMatchingTasks) {
+      const purgedTasks = this.sessionProcessor.purgeMatchingTasks(task => {
+        const msg = task.sourceMessage
+        if (!msg) return false
+        const identity = allowlistProviderIdentity(msg.providerIdentity)
+        return matchesChannelReconcileTarget(
+          {
+            medium: identity?.medium ?? msg.channelType,
+            providerUserId: identity?.providerUserId ?? msg.sender,
+            linkedUserId: task.admittedLinkedUserId ?? msg.admittedLinkedUserId,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerChannelId: identity?.providerChannelId ?? msg.channelId,
+            communicationChannelRef: communicationChannelRefForIdentity(identity),
+          },
+          filter
+        )
+      })
+      for (const task of purgedTasks) {
+        this.lifecycle.transition(task.id, 'cancelled', endReason)
+        this.lifecycle.purgeRecord(task.id)
+        this.queue.purgeTask(task.id)
+        this.pendingTaskResults?.delete(task.id)
+      }
+    }
+
+    // Purge matching pending/terminal lifecycle records (active processing /
+    // waiting_approval records are unwound in step 4).
+    const purgedLifecycle = this.lifecycle.purgeMatchingRecords(
+      record =>
+        record.status !== 'processing' &&
+        record.status !== 'waiting_approval' &&
+        matchesChannelReconcileTarget(
+          {
+            medium: record.providerIdentity?.medium ?? record.submittedChannelType,
+            providerUserId: record.providerIdentity?.providerUserId ?? record.submittedBy,
+            linkedUserId: record.linkedUserId,
+            workspaceOrTargetKey: record.workspaceOrTargetKey,
+            providerChannelId: record.providerChannelId ?? record.submittedChannelId,
+            communicationChannelRef: communicationChannelRefForIdentity(record.providerIdentity),
+          },
+          filter
+        ),
+      endReason
+    )
+    for (const record of purgedLifecycle) {
+      this.queue.purgeTask(record.id)
+      this.pendingTaskResults?.delete(record.id)
+    }
+
+    // Step 2: Purge matching entries in pendingTaskResults across all statuses.
+    if (this.pendingTaskResults) {
+      for (const [taskId, entry] of this.pendingTaskResults.entries()) {
+        if (
+          matchesChannelReconcileTarget(
+            {
+              medium: entry.providerIdentity?.medium ?? entry.source.channelType,
+              providerUserId: entry.providerIdentity?.providerUserId ?? entry.source.sender,
+              linkedUserId: entry.linkedUserId,
+              workspaceOrTargetKey: entry.workspaceOrTargetKey,
+              providerChannelId: entry.providerChannelId ?? entry.source.channelId,
+              communicationChannelRef: communicationChannelRefForIdentity(entry.providerIdentity),
+            },
+            filter
+          )
+        ) {
+          this.pendingTaskResults.delete(taskId)
+        }
+      }
+    }
+
+    // Step 4: select every target synchronously, with no await, so no decision,
+    // approval timeout or overlapping reconcile acts on a target between its
+    // selection and its retirement. A processing target stays in
+    // `activeExecutors` until its `run()` unwinds below. A waiting target is
+    // retired here: its approval timers and `approvalMap` entries are cleared
+    // and it leaves `activeExecutors`, so a decision on it misses the lookup and
+    // an overlapping reconcile does not select it again. A waiting executor
+    // whose entry a decision has already consumed (a denial in flight) is not a
+    // target: that decision owns it. The references are retained so the loop
+    // below still ends the SQLite session and drops the caches.
+    const targets = new Map<
+      string,
+      {
+        executor: TaskExecutor
+        sessionKey: string
+        obsoleteSessionId: string | undefined
+        suspended: boolean
+      }
+    >()
+    for (const [taskId, executor] of Array.from(this.activeExecutors.entries())) {
+      const state = executor.executorState
+      if (state !== 'processing' && state !== 'waiting_approval') continue
+      if (!matchesChannelReconcileTarget(executor.identityScope, filter)) continue
+      const suspended = state === 'waiting_approval'
+      if (
+        suspended &&
+        !Array.from(this.approvalMap.values()).some(entry => entry.taskId === taskId)
+      ) {
+        continue
+      }
+      const sessionKey =
+        executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
+      const obsoleteSessionId =
+        executor.conversationId ?? this.conversationManager.getSessionByKey(sessionKey)?.id
+      this.lifecycle.transition(taskId, 'cancelled', endReason)
+      if (suspended) {
+        for (const [reqId, approvalEntry] of Array.from(this.approvalMap.entries())) {
+          if (approvalEntry.taskId !== taskId) continue
+          if (approvalEntry.timerId) clearTimeout(approvalEntry.timerId)
+          this.approvalMap.delete(reqId)
+        }
+        this.activeExecutors.delete(taskId)
+      }
+      executor.abortForIdentity(endReason)
+      targets.set(taskId, { executor, sessionKey, obsoleteSessionId, suspended })
+    }
+
+    // Step 4, per target: await a bounded unwind of a processing target (a suspended
+    // target's `run()` has already returned), commit `endObsoleteApprovalSession`
+    // for the aborted session BEFORE releasing `suspendedSessions`, and never end
+    // a newer session under the same key.
+    for (const [taskId, target] of targets.entries()) {
+      const { executor, sessionKey, suspended } = target
+      const obsoleteSessionId =
+        target.obsoleteSessionId ??
+        executor.conversationId ??
+        this.conversationManager.getSessionByKey(sessionKey)?.id
+      if (!suspended) {
+        await Promise.race([
+          executor.waitForCompletion(),
+          new Promise<void>(resolve => setTimeout(resolve, 5_000)),
+        ])
+      }
+      for (const [reqId, approvalEntry] of Array.from(this.approvalMap.entries())) {
+        if (approvalEntry.taskId !== taskId) continue
+        if (approvalEntry.timerId) clearTimeout(approvalEntry.timerId)
+        this.approvalMap.delete(reqId)
+      }
+      this.activeExecutors.delete(taskId)
+      this.pendingTaskResults?.delete(taskId)
+      this.lifecycle.purgeRecord(taskId)
+      this.queue.purgeTask(taskId)
+      this.promptCache?.drop(sessionKey)
+      const store = this.conversationManager.getStore()
+      if (obsoleteSessionId) {
+        await store.endObsoleteApprovalSession({
+          sessionKey,
+          sessionId: obsoleteSessionId,
+          endReason,
+        })
+      } else if (filter.liveLinkedUserId === null) {
+        // Revocation only: an `identity_changed` reconcile with no session id
+        // ends nothing, because the session is keyed by sender and
+        // CommunicationChannel, not by linked user (an owner decision).
+        await store.endObsoleteApprovalSession({
+          sessionKey,
+          endReason,
+        })
+      }
+      this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
+    }
+  }
+
+  /**
    * Phase 6: Handle an approval decision.
    * Looks up by requestId -> approvalMap -> activeExecutors.
    */
@@ -1200,20 +1618,45 @@ export class AgentStateMachine extends EventEmitter {
     channelType?: string,
     channelId?: string,
     shellAction?: ShellAction
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; error?: string; code?: 'approval_not_pending' }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
-      return { success: false, error: `No pending approval for request ${requestId}` }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
+    }
+    if (entry.kind === 'helper') {
+      const refused = this.refuseHelperDecision(requestId, entry, userId, channelType, channelId)
+      if (refused) return refused
+      // A helper card allows this call once. `alwaysApprove` and `shellAction`
+      // store no grant, and the parent is not resumed.
+      const decided = await this.helperApprovalBroker.decide(requestId, 'allow', userId)
+      if (decided.ok) return { success: true }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
     }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
       this.approvalMap.delete(requestId)
-      return { success: false, error: 'Task is no longer awaiting approval' }
+      return {
+        success: false,
+        error: 'Task is no longer awaiting approval',
+        code: 'approval_not_pending',
+      }
     }
     if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
-      return { success: false, error: 'Approval request has expired' }
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
     }
     const bindingError = this.validateApprovalDecisionBinding(
       entry.binding,
@@ -1259,7 +1702,9 @@ export class AgentStateMachine extends EventEmitter {
     })
 
     // Resume execution (fire and forget).
-    // Session release happens in onComplete/onFail callbacks.
+    // Session release happens in onComplete/onFail callbacks. A user cancel or
+    // an identity abort unwinds the resume without calling either, so the
+    // `.finally` below releases the session then.
     // The effective mode is the live answer-time value, not the mode that
     // opened the card: a ceiling, switch or approver-policy change made while
     // the card waited applies. rpc is the desktop surface; every other channel
@@ -1269,8 +1714,8 @@ export class AgentStateMachine extends EventEmitter {
       : undefined
     const live = this.approvalSnapshot()
     const effectiveMode = effectiveApprovalMode(
-      normalizeApprovalMode(conversation?.approval_mode),
-      readModeCeiling(live),
+      requestedApprovalMode(conversation?.channel_type, conversation?.approval_mode),
+      readModeCeiling(live, conversation?.channel_type),
       readChannelCap(live, conversation?.channel_type, conversation?.user_id)
     )
     executor
@@ -1281,6 +1726,15 @@ export class AgentStateMachine extends EventEmitter {
       })
       .catch(err => {
         logger.error({ err: err }, `Resume after approval failed:`)
+      })
+      .finally(() => {
+        if (
+          executor.executorState !== 'waiting_approval' &&
+          this.activeExecutors.get(entry.taskId) === executor
+        ) {
+          this.activeExecutors.delete(entry.taskId)
+          this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
+        }
       })
 
     return { success: true }
@@ -1295,20 +1749,50 @@ export class AgentStateMachine extends EventEmitter {
     requestId: string,
     channelType?: string,
     channelId?: string
-  ): Promise<{ success: boolean; error?: string; code?: 'denial_not_saved' }> {
+  ): Promise<{
+    success: boolean
+    error?: string
+    code?: 'denial_not_saved' | 'approval_not_pending'
+  }> {
     const entry = this.approvalMap.get(requestId)
     if (!entry) {
-      return { success: false, error: `No pending approval for request ${requestId}` }
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
+    }
+    if (entry.kind === 'helper') {
+      const refused = this.refuseHelperDecision(requestId, entry, userId, channelType, channelId)
+      if (refused) return refused
+      // The helper's deny effects are applied before this awaits their save.
+      // The parent task keeps processing, so `deny()` is not called.
+      const decided = await this.helperApprovalBroker.decide(requestId, 'deny', userId)
+      if (decided.ok) return { success: true }
+      if (decided.code === 'denial_not_saved') return denialNotSavedResult()
+      return {
+        success: false,
+        error: `No pending approval for request ${requestId}`,
+        code: 'approval_not_pending',
+      }
     }
 
     const executor = this.activeExecutors.get(entry.taskId)
     if (!executor || executor.executorState !== 'waiting_approval') {
       this.approvalMap.delete(requestId)
-      return { success: false, error: 'Task is no longer awaiting approval' }
+      return {
+        success: false,
+        error: 'Task is no longer awaiting approval',
+        code: 'approval_not_pending',
+      }
     }
     if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
       this.handleApprovalTimeout(requestId)
-      return { success: false, error: 'Approval request has expired' }
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
     }
     const bindingError = this.validateApprovalDecisionBinding(
       entry.binding,
@@ -1362,18 +1846,55 @@ export class AgentStateMachine extends EventEmitter {
       logger.error({ err: err, requestId, taskId: entry.taskId }, `executor.deny() failed:`)
     }
     this.activeExecutors.delete(entry.taskId)
-    this.releaseSessionForTask(executor.sourceTask)
+    this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
 
     if (!saved) {
-      // A terminal outcome, not a retryable failure: the call is cancelled and
-      // the request consumed. Clients key on `code` to stop offering a retry.
-      return {
-        success: false,
-        code: 'denial_not_saved',
-        error: 'The tool call was cancelled, but the denial could not be saved.',
-      }
+      // The call is cancelled and the request consumed.
+      return denialNotSavedResult()
     }
     return { success: true }
+  }
+
+  /**
+   * The checks a decision on a helper card must pass, in the ordinary order
+   * minus the `waiting_approval` test (the parent keeps processing while the
+   * card is open): the expiry, then the binding. A helper card also needs the
+   * decision to name channel type `rpc` and a channel id, because the binding
+   * check accepts a decision that names no channel. An expired card settles as
+   * an expiry; any other refusal leaves the entry and its timer as they were.
+   */
+  private refuseHelperDecision(
+    requestId: string,
+    entry: ApprovalMapEntry,
+    userId: string,
+    channelType: string | undefined,
+    channelId: string | undefined
+  ): { success: false; error: string; code?: 'approval_not_pending' } | null {
+    if (entry.expiresAt !== undefined && entry.expiresAt <= Date.now()) {
+      this.handleApprovalTimeout(requestId)
+      return {
+        success: false,
+        error: 'Approval request has expired',
+        code: 'approval_not_pending',
+      }
+    }
+    const bindingError = this.validateApprovalDecisionBinding(
+      entry.binding,
+      userId,
+      channelType,
+      channelId
+    )
+    if (bindingError) return { success: false, error: bindingError }
+    if (channelType !== 'rpc') {
+      return {
+        success: false,
+        error: 'Approval decision does not match the originating channel type',
+      }
+    }
+    if (typeof channelId !== 'string' || channelId.length === 0) {
+      return { success: false, error: 'Approval decision does not match the originating channel' }
+    }
+    return null
   }
 
   /**
@@ -1421,6 +1942,12 @@ export class AgentStateMachine extends EventEmitter {
     const drained = this.lifecycle.drainNonTerminal()
     if (drained > 0) {
       logger.info({ count: drained }, 'Shutdown cancelled non-terminal tasks')
+    }
+
+    // The drain withdrew the helper cards of each turn it cancelled; this
+    // withdraws any other turn's, so no helper entry is left for the sweep below.
+    for (const parentTaskId of this.helperApprovalBroker.parentTaskIds()) {
+      this.helperApprovalBroker.withdrawTurn(parentTaskId, 'cancel')
     }
 
     // Clear all approval timers (drain already cleared the approvalMap entries
@@ -1600,13 +2127,21 @@ export class AgentStateMachine extends EventEmitter {
     try {
       await executor.run()
     } finally {
-      // Remove if completed/failed but NOT if waiting_approval
-      if (executor.executorState !== 'waiting_approval') {
+      // Remove if completed/failed/aborted, but NOT if still waiting_approval
+      // OR already resumed into processing by `handleApproval` before `run()`'s
+      // finally settled (`R62`, `R85`).
+      const stillActive =
+        !executor.signal.aborted &&
+        (executor.executorState === 'waiting_approval' || executor.executorState === 'processing')
+      if (!stillActive) {
         this.activeExecutors.delete(task.id)
       }
     }
 
-    return executor.executorState === 'waiting_approval'
+    return (
+      !executor.signal.aborted &&
+      (executor.executorState === 'waiting_approval' || executor.executorState === 'processing')
+    )
   }
 
   private createTaskExecutor(
@@ -1634,18 +2169,29 @@ export class AgentStateMachine extends EventEmitter {
       )
     }
 
-    return new TaskExecutor(task, {
+    // The callbacks release the session under this executor's own key. They run
+    // only from run(), deny() and the resume path, never from the constructor,
+    // so `executor` is initialised before any of them reads it. The map is not
+    // read for the key: the timeout path deletes the executor from it before
+    // deny() reaches onComplete.
+    const executor: TaskExecutor = new TaskExecutor(task, {
       conversationManager: this.conversationManager,
       llmProvider: effective?.provider ?? this.llmProvider,
       mcpManager: this.mcpManager,
       workspaceService: this.workspaceProvider?.forSource(task.sourceMessage),
       gfsDownloadStore: this.gfsDownloadStore,
       gfsCallerWorkspacePath: gfsCallerRoot.root,
+      channelAttachmentStore: this.channelAttachmentStore,
+      resolveChannelCallerContext: this.resolveChannelCallerContext,
       config: this.config,
       modelName: effective?.model ?? this.modelName,
       contextWindowTokens: effective?.contextWindowTokens,
       approvalConfig: this.approvalConfig,
       approvalConfigProvider: () => this.approvalSnapshot(),
+      subAgentsProvider: () => this.subAgentsSnapshot(),
+      helperCapacity: this.helperCapacity,
+      helperModelGate: this.helperModelGate,
+      helperCards: this.helperApprovalBroker,
       guardrailsConfig: this.guardrailsConfig,
       coreEvents: this.coreEvents,
       cronScheduler: this.cronScheduler,
@@ -1670,7 +2216,7 @@ export class AgentStateMachine extends EventEmitter {
       onComplete: t => {
         this.enqueueTaskTrace(t, 'run_end', `task:${t.id}:end`, { status: 'succeeded' })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t)
+        this.releaseSessionForTask(t, executor.sessionKey)
         this.queue.completeTask(t)
         this.emitEvent('task:completed', { task: t })
       },
@@ -1680,10 +2226,11 @@ export class AgentStateMachine extends EventEmitter {
           error_class: error.code,
         })
         this.activeExecutors.delete(t.id)
-        this.releaseSessionForTask(t)
+        this.releaseSessionForTask(t, executor.sessionKey)
         this.handleTaskFailure(t, error, attachments)
       },
     })
+    return executor
   }
 
   private enqueueTaskTrace(
@@ -1721,25 +2268,33 @@ export class AgentStateMachine extends EventEmitter {
   private buildApprovalNotification(
     approval: PendingApproval,
     _userId: string,
-    channelType?: string
+    channelType: string | undefined,
+    addressing: ApprovalPromptAddressing
   ): string {
-    const body = approvalNotificationBody(this.approvalConfig, approval, channelType)
+    const body = approvalNotificationBody(this.approvalConfig, approval, channelType, addressing)
     return approval.reask ? `${reaskNotice(approval.reask)} ${body}` : body
   }
 
   /**
    * Release a suspended session in the SessionProcessor after approval resolves.
+   *
+   * The key is the releasing executor's own session key: the key its task was
+   * queued and suspended under, in process and after a cold boot (R1-L20). A
+   * key recomputed from the source message differs from it for an origin-less
+   * cron task, whose suspension was then never released. An executor without a
+   * conversation has suspended nothing; for it the canonical key of its own
+   * task is passed, as before.
+   *
+   * The task id is passed too: the processor releases the key only while this
+   * task holds its lock, so a late or repeated release cannot free the lock of
+   * the next turn on the same chat.
    */
-  private releaseSessionForTask(task: Task): void {
+  private releaseSessionForTask(task: Task, executorSessionKey: string | undefined): void {
     if (!this.sessionProcessor?.releaseSuspendedSession) return
-    const msg = task.sourceMessage
-    const sessionKey = serializeSessionKey({
-      userId: msg?.sender || 'anonymous',
-      channelType: msg?.channelType || 'internal',
-      channelId: msg?.channelId || 'default',
-      threadId: msg?.threadId,
-    })
-    this.sessionProcessor.releaseSuspendedSession(sessionKey)
+    this.sessionProcessor.releaseSuspendedSession(
+      executorSessionKey ?? resolveCanonicalSessionKey(task.sourceMessage),
+      task.id
+    )
   }
 
   /**
@@ -1820,6 +2375,12 @@ export class AgentStateMachine extends EventEmitter {
   private subscribeLifecycle(): void {
     this.lifecycle.on('transition', ev => {
       if (ev.to !== 'cancelled') return
+      // Issue #1640 (X11/R85): identity revocation/relink reconciliation owns
+      // its own unwind + `endObsoleteApprovalSession` boundary; do not run the
+      // generic `cancelTurnBySessionKey` / `clearPendingApproval` subscriber.
+      if (ev.reason === 'identity_revoked' || ev.reason === 'identity_changed') {
+        return
+      }
       const executor = this.activeExecutors.get(ev.taskId)
       if (!executor) return
 
@@ -1832,13 +2393,11 @@ export class AgentStateMachine extends EventEmitter {
           if (entry?.timerId) clearTimeout(entry.timerId)
           this.approvalMap.delete(reqId)
 
-          const msg = executor.sourceTask.sourceMessage
-          const sessionKey = serializeSessionKey({
-            userId: msg?.sender || 'anonymous',
-            channelType: msg?.channelType || 'internal',
-            channelId: msg?.channelId || 'default',
-            threadId: msg?.threadId,
-          })
+          // The conversation that holds the turn and the approval is the one
+          // under the executor's own key (differs from the canonical key for an
+          // origin-less cron task).
+          const sessionKey =
+            executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
           this.conversationManager.cancelTurnBySessionKey(sessionKey)
           // T2.1: clearPendingApproval is async (IronClaw write-through for
           // the cancel-during-approval path). B5 — wrapped in a bounded
@@ -1847,7 +2406,7 @@ export class AgentStateMachine extends EventEmitter {
           // forget by design (the lifecycle subscriber is sync); the retry
           // timer drains pending failures.
           this.tryClearPendingApproval(sessionKey)
-          this.releaseSessionForTask(executor.sourceTask)
+          this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
           executor.abort() // defensive; no-op while suspended
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
           return
@@ -1855,6 +2414,8 @@ export class AgentStateMachine extends EventEmitter {
 
         // Processing branch: executor is in the tool-use loop.
         // run()'s finally block handles activeExecutors.delete after the loop exits.
+        // The turn's helper cards are withdrawn first, with no next card.
+        this.helperApprovalBroker.withdrawTurn(ev.taskId, 'cancel')
         executor.abort()
       } catch (err) {
         logger.error({ taskId: ev.taskId, err }, 'Lifecycle cleanup failed')
@@ -1980,10 +2541,49 @@ function reaskNotice(reask: 'denied' | 'denials_active'): string {
     : 'This tool can run other tools, and another tool was denied in this chat.'
 }
 
+/**
+ * Who a typed approval command must name. In a Telegram group or supergroup a
+ * command decides only when it names the receiving bot (`/approve@<bot>`), so
+ * the prompt teaches that form, or only the buttons when the bot username is
+ * unknown. Every other conversation keeps the bare sentences.
+ */
+export type ApprovalPromptAddressing =
+  | { kind: 'default' }
+  | { kind: 'telegram-group'; botUsername: string | null }
+
+export const DEFAULT_APPROVAL_PROMPT_ADDRESSING: ApprovalPromptAddressing = { kind: 'default' }
+
+/** The addressing of the approval prompt for the message that started the task. */
+export function approvalPromptAddressing(msg: Task['sourceMessage']): ApprovalPromptAddressing {
+  const identity = msg?.providerIdentity
+  if (msg?.channelType !== 'telegram' || !identity) return DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  const chatType = identity.providerChannelType
+  if (chatType !== 'group' && chatType !== 'supergroup') return DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  const username = identity.providerTarget?.providerBotUsername?.trim()
+  return { kind: 'telegram-group', botUsername: username ? username : null }
+}
+
+const APPROVAL_BUTTONS_ONLY_SENTENCE = 'Use the approval buttons to continue or cancel.'
+
+/** The group sentence of the workflow prompt. */
+function telegramGroupWorkflowSentence(botUsername: string | null): string {
+  return botUsername
+    ? `Send /approve@${botUsername} to continue or /deny@${botUsername} to cancel, or use the buttons.`
+    : APPROVAL_BUTTONS_ONLY_SENTENCE
+}
+
+/** The group sentence of the tool and stateless-cron prompts. */
+function telegramGroupToolSentence(botUsername: string | null): string {
+  return botUsername
+    ? `Send /approve@${botUsername} or /deny@${botUsername}, or use the buttons.`
+    : APPROVAL_BUTTONS_ONLY_SENTENCE
+}
+
 function approvalNotificationBody(
   approvalConfig: ApprovalConfig | null | undefined,
   approval: PendingApproval,
-  channelType?: string
+  channelType: string | undefined,
+  addressing: ApprovalPromptAddressing
 ): string {
   const workflowName =
     approval.tool_name === 'workflow_trigger' && typeof approval.parameters.name === 'string'
@@ -2001,9 +2601,11 @@ function approvalNotificationBody(
   if (workflowName && canApproveViaChannel) {
     return [
       `Approval needed to run workflow ${workflowName}.`,
-      channelType === 'slack'
-        ? 'Use the approval buttons to continue or cancel.'
-        : 'Reply /approve to continue or /deny to cancel.',
+      addressing.kind === 'telegram-group'
+        ? telegramGroupWorkflowSentence(addressing.botUsername)
+        : channelType === 'slack'
+          ? 'Use the approval buttons to continue or cancel.'
+          : 'Reply /approve to continue or /deny to cancel.',
     ].join(' ')
   }
 
@@ -2022,9 +2624,11 @@ function approvalNotificationBody(
       `${approval.description} ` +
       `Parameters: ${paramSummary}. ` +
       (canApproveViaChannel
-        ? channelType === 'slack'
-          ? 'Use the approval controls to continue or cancel.'
-          : 'Reply /approve or /deny to this message.'
+        ? addressing.kind === 'telegram-group'
+          ? telegramGroupToolSentence(addressing.botUsername)
+          : channelType === 'slack'
+            ? 'Use the approval controls to continue or cancel.'
+            : 'Reply /approve or /deny to this message.'
         : `Request ID: ${approval.request_id}. Please approve via CLI: POST /v1/runtime/approvals/approve`)
     )
   }
@@ -2033,9 +2637,11 @@ function approvalNotificationBody(
     return (
       `Tool \`${approval.tool_name}\` requires approval. ` +
       `Parameters: ${paramSummary}. ` +
-      (channelType === 'slack'
-        ? `Use the approval controls to continue or cancel.`
-        : `Reply /approve or /deny to this message.`)
+      (addressing.kind === 'telegram-group'
+        ? telegramGroupToolSentence(addressing.botUsername)
+        : channelType === 'slack'
+          ? `Use the approval controls to continue or cancel.`
+          : `Reply /approve or /deny to this message.`)
     )
   }
 

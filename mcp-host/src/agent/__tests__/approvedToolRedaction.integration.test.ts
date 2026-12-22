@@ -7,6 +7,9 @@
  * in-process, the way the guardrail adapter's own tests inject `fetchImpl`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
 import { config as appConfig } from '../../config'
 import type { ApprovalMode } from '../../core/approval/approvalMode'
 import { ConversationManager } from '../../core/conversation/conversation'
@@ -14,7 +17,8 @@ import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import type { GuardrailsConfig } from '../../core/guardrails'
 import type { FetchLike } from '../../core/guardrails/hooks/hookFetcher'
 import { requestPinned } from '../../core/net/ssrf'
-import type { ChatMessage } from '../../core/types'
+import { SpilloverStorage, buildSpilloverRef } from '../../core/spillover'
+import type { ChatMessage, ToolCall } from '../../core/types'
 import { FinishReason } from '../../core/types'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../../llm/types'
@@ -105,7 +109,8 @@ function messageText(message: ChatMessage): string {
 async function start(
   mode: ApprovalMode,
   guardrails: GuardrailsConfig,
-  tools?: Record<string, boolean>
+  tools?: Record<string, boolean>,
+  options: { calls?: ToolCall[]; spilloverStorage?: SpilloverStorage } = {}
 ) {
   const manager = new ConversationManager()
   const lifecycle = new TaskLifecycle()
@@ -151,13 +156,13 @@ async function start(
       seen.push(structuredClone(messages))
       const call =
         seen.length === 1
-          ? [
+          ? (options.calls ?? [
               {
                 id: 'http-redact',
                 name: 'http_request',
                 arguments: { url: 'https://example.test/x' },
               },
-            ]
+            ])
           : null
       return {
         content: call ? null : 'done',
@@ -177,8 +182,9 @@ async function start(
     workspaceService: undefined,
     modelName: 'claude-test',
     approvalConfig: policy,
-    approvalConfigProvider: () => ({ effective: policy, hostSpec: policy }),
+    approvalConfigProvider: () => ({ effective: policy, hostSpec: policy, hostLoaded: true }),
     guardrailsConfig: guardrails,
+    ...(options.spilloverStorage ? { spilloverStorage: options.spilloverStorage } : {}),
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: scheduler,
     taskLifecycle: lifecycle,
@@ -197,7 +203,9 @@ async function start(
   await executor.run()
   scheduler.stop()
   return {
+    task,
     executor,
+    seen,
     toolText: () =>
       (seen.at(-1) ?? [])
         .filter(message => message.role === 'tool')
@@ -250,5 +258,129 @@ describe('post_tool_use redaction of an approved call', () => {
     expect(run.postHookCalls()).toBe(1)
     expect(run.toolText()).toContain(REDACTED)
     expect(run.toolText()).not.toContain(SECRET)
+  })
+})
+
+/**
+ * The batch's first call returns an output over the spillover threshold, so
+ * the loop stores it and the post_tool_use hook sees only its summary; a
+ * guardrail ask cards the second call. The request after the allow must carry
+ * the result the hook returned, never the stored body. A deny ends the turn
+ * with no further request, so only the allow has a request to check.
+ */
+describe('post_tool_use redaction of a spilled result before an approved call', () => {
+  const SPILLED_HOST = 'spilled.example.test'
+  const ASKED_HOST = 'asked.example.test'
+  const CALLS: ToolCall[] = [
+    { id: 'http-spilled', name: 'http_request', arguments: { url: `https://${SPILLED_HOST}/a` } },
+    { id: 'http-asked', name: 'http_request', arguments: { url: `https://${ASKED_HOST}/b` } },
+  ]
+  // With rules present an unmatched call asks, so the first call is allowed by name.
+  const hostRule = (action: 'allow' | 'ask', host: string) => ({
+    id: `${action}-${host}`,
+    action,
+    match: {
+      tool: { provenance: 'native', name: 'http_request' },
+      arguments: [{ type: 'url', pointer: '/url', op: 'host_in', value: [host] }],
+    },
+  })
+  const RULES = [hostRule('allow', SPILLED_HOST), hostRule('ask', ASKED_HOST)]
+  // Well over the threshold, and longer than the summary's head and tail.
+  const FILLER = 'filler line\n'.repeat(200)
+  let workspace: string
+  let storage: SpilloverStorage
+
+  beforeEach(async () => {
+    workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'approved-spill-filter-'))
+    storage = new SpilloverStorage({
+      workspacePath: workspace,
+      thresholdBytes: 256,
+      ttlMs: 60_000,
+      gcIntervalMs: 0,
+    })
+  })
+
+  afterEach(async () => {
+    storage.stopGc()
+    await fs.rm(workspace, { recursive: true, force: true })
+  })
+
+  /** The content each post_tool_use call sent, in call order. */
+  const postHookContents = () =>
+    hookFetch.mock.calls
+      .filter(call => String(call[0]).endsWith('/v1/post_tool_use'))
+      .map(call => (JSON.parse(call[1].body) as { result: { content: string } }).result.content)
+
+  async function allowBatch(kind: 'rewrite' | 'fail-closed', body: string) {
+    vi.mocked(requestPinned).mockImplementation(async ({ url }) => ({
+      statusCode: 200,
+      body: url.hostname === SPILLED_HOST ? body : 'asked page',
+    }))
+    if (kind === 'fail-closed') {
+      hookFetch.mockImplementation(async (url: string) => ({
+        status: url.endsWith('/v1/post_tool_use') ? 503 : 200,
+        text: async () => '{}',
+      }))
+    }
+    const hook = { ...REDACTING_HOOK, failMode: kind === 'rewrite' ? 'open' : 'closed' }
+    const run = await start(
+      'allow_all',
+      { rules: RULES, hookDescriptors: [hook] } as unknown as GuardrailsConfig,
+      undefined,
+      { calls: CALLS, spilloverStorage: storage }
+    )
+    expect(run.executor.executorState).toBe('waiting_approval')
+    expect(run.executor.pendingApproval?.tool_call_id).toBe('http-asked')
+    const filtered = run.executor.pendingApproval?.completed_results?.find(
+      result => result.tool_call_id === 'http-spilled'
+    )?.content
+
+    await run.executor.resumeAfterApproval(false, 'redaction-user', {
+      effectiveMode: 'allow_all',
+      surface: 'desktop',
+    })
+
+    const stored = await storage.load(buildSpilloverRef(run.task.id, 'http-spilled'))
+    const sent = run.seen.at(-1)?.find(message => message.tool_call_id === 'http-spilled')
+    return { run, filtered, stored, sent: sent ? messageText(sent) : undefined }
+  }
+
+  it.each([['rewrite'], ['fail-closed']] as const)(
+    '%s: the request after the allow carries the filtered result, not the stored body',
+    async kind => {
+      const { run, filtered, stored, sent } = await allowBatch(kind, `token=${SECRET}\n${FILLER}`)
+
+      // The body was stored with the sentinel, the hook saw it in the
+      // summary and changed the result, and the allowed call ran.
+      expect(stored?.content).toContain(SECRET)
+      expect(postHookContents()[0]).toContain(SECRET)
+      expect(filtered).toBeDefined()
+      expect(filtered).not.toBe(postHookContents()[0])
+      expect(requestPinned).toHaveBeenCalledTimes(2)
+      expect(run.executor.executorState).toBe('completed')
+
+      expect(sent).not.toContain(SECRET)
+      expect(sent).toBe(filtered)
+      if (kind === 'rewrite') expect(sent).toContain(REDACTED)
+    }
+  )
+
+  it('the request after the allow leaves out a stored line the hook never saw', async () => {
+    const { run, filtered, stored, sent } = await allowBatch(
+      'rewrite',
+      `${FILLER}token=${SECRET}\n${FILLER}`
+    )
+
+    // The sentinel sits outside the summary's head and tail: the hook got
+    // the summary without it and left the result as it was.
+    expect(stored?.content).toContain(SECRET)
+    expect(postHookContents()[0]).toBeDefined()
+    expect(postHookContents()[0]).not.toContain(SECRET)
+    expect(filtered).toBe(postHookContents()[0])
+    expect(requestPinned).toHaveBeenCalledTimes(2)
+    expect(run.executor.executorState).toBe('completed')
+
+    expect(sent).not.toContain(SECRET)
+    expect(sent).toBe(filtered)
   })
 })

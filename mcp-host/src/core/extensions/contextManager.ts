@@ -12,6 +12,7 @@
  * InLoopContextManager is a simpler version with a single threshold.
  */
 import { Counter, Histogram } from 'prom-client'
+import { TaskBrakeTripError } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import type { Workspace } from '../../workspace/service'
 import {
@@ -198,6 +199,19 @@ function withSystemPrompt(
   return [{ role: 'system', content: systemPrompt }, ...messages]
 }
 
+/**
+ * The text a pressure count adds to the messages: the system prompt and the
+ * loop's model-only text (the channel context block, which the reasoning call
+ * carries on a projected copy of a user message). Neither is part of
+ * `messages`; both share the request cap, so both are counted.
+ */
+function countedRequestText(options: ContextManageOptions | undefined): string | undefined {
+  const parts = [options?.systemPrompt, options?.modelOnlyText].filter(
+    (part): part is string => part !== undefined
+  )
+  return parts.length === 0 ? undefined : parts.join('\n\n')
+}
+
 type PressureTier = 'passthrough' | 'workspace' | 'summarize' | 'truncate'
 
 function tierFor(pressure: number): PressureTier {
@@ -378,7 +392,7 @@ export class PressureContextManager implements ContextManager {
     }
 
     const tools = options?.tools ?? []
-    const systemPrompt = options?.systemPrompt
+    const systemPrompt = countedRequestText(options)
     const pressure = await this.computePressure(messages, tools, systemPrompt)
 
     if (pressure < COMPACTION_PRESSURE_THRESHOLD) {
@@ -739,6 +753,21 @@ export class PressureContextManager implements ContextManager {
         'Summarize: condensed turns'
       )
     } catch (err) {
+      if (err instanceof TaskBrakeTripError) {
+        // The task is over its per-task cap: the summary call was never sent.
+        // The loop's next model call is refused the same way and ends the loop.
+        logger.info(
+          {
+            component: 'ContextManager',
+            taskId: this.taskId,
+            unit: err.trip.unit,
+            spent: err.trip.spent,
+            limit: err.trip.limit,
+          },
+          'Summarize: task budget reached, falling back to MoveToWorkspace'
+        )
+        return this.moveToWorkspace(systemMsgs, nonSystemMsgs, keepRecent)
+      }
       logger.error(
         { component: 'ContextManager', err },
         'Summarize: LLM call failed, falling back to MoveToWorkspace'
@@ -824,10 +853,11 @@ export class InLoopContextManager implements ContextManager {
     if (conversation.pending_approval !== undefined) {
       return messages
     }
-    // The tool schemas and the system prompt travel with every request, so they
-    // count against the threshold exactly as in PressureContextManager.computePressure.
+    // The tool schemas, the system prompt and the model-only text travel with
+    // every request, so they count against the threshold exactly as in
+    // PressureContextManager.computePressure.
     const estimated =
-      estimateTokens(withSystemPrompt(messages, options?.systemPrompt)) +
+      estimateTokens(withSystemPrompt(messages, countedRequestText(options))) +
       heuristicCountTools(options?.tools ?? [])
 
     if (estimated < this.thresholdTokens) {

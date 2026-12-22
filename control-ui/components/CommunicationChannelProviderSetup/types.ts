@@ -5,12 +5,11 @@ import type { CommunicationChannelProvider } from '@lib/communicationChannelProv
 export type ProviderDraft = Pick<
   CommunicationChannelDraftState,
   | 'slackBotHandle'
-  | 'slackReplyOnlyWhenMentioned'
   | 'slackReplyInThreads'
+  | 'slackReadableExternalBots'
   | 'teamsAppName'
   | 'teamsAppId'
   | 'teamsTenantId'
-  | 'teamsReplyOnlyWhenMentioned'
   | 'telegramBotHandle'
   | 'telegramReplyOnlyWhenMentioned'
 >
@@ -35,10 +34,8 @@ export type CommandBlockProps = {
   onCopy: () => void
 }
 export type ProviderPanelProps = {
-  checked: boolean
   children: ReactNode
   disabled: boolean
-  onCheckedChange: (checked: boolean) => void
   onReplyInThreadsChange?: (checked: boolean) => void
   provider: CommunicationChannelProvider
   replyInThreads?: boolean

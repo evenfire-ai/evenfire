@@ -426,6 +426,13 @@ describe('network/gateway intent (manifest-level)', () => {
     expect(funnelConf).toContain('client_max_body_size 25165824;')
   })
 
+  it('keeps the external-rest-api body limit before authentication at 1 MiB', () => {
+    // The deployment reads this value, so it overrides the default in
+    // external-rest-api/src/config.ts.
+    const configmaps = read(`${BASE}/profiles/configmaps.yaml`)
+    expect(configmaps).toMatch(/^  EXTERNAL_REST_API_JSON_BODY_LIMIT: 1mb$/m)
+  })
+
   it('keeps the GFS v2 part cap chain below the gateway request cap', () => {
     // Upload v2 is indexed binary streaming: product policy is writer-advertised
     // session metadata, while protocol and per-request safety remain compiled.
@@ -545,6 +552,25 @@ describe('network/gateway intent (manifest-level)', () => {
     expect(gatewayConf).toMatch(
       /location = \/api\/v1\/mcp-host\/hosts\/heartbeat \{[^}]*?limit_except POST/
     )
+  })
+
+  it('routes the session catalog ingest and rebuild through the mcp-host gateway', () => {
+    const configmaps = read(`${BASE}/control-plane/configmaps.yaml`)
+    const gatewayConf = docContaining(yamlDocs(configmaps), 'name: nginx-workflow-approval-gateway')
+    const events = locationBlock(gatewayConf, 'location = /api/v1/mcp-host/session-catalog/events')
+    const rebuild = locationBlock(
+      gatewayConf,
+      'location = /api/v1/mcp-host/session-catalog/rebuild'
+    )
+
+    expect(events).toContain('limit_except POST {')
+    expect(rebuild).toContain('limit_except GET POST {')
+    for (const route of [events, rebuild]) {
+      expect(route).toContain('proxy_pass http://control_api_upstream;')
+      expect(route).toContain('proxy_set_header Authorization $http_authorization;')
+      // The default 1m covers the 256 KiB ingest cap and the rebuild pages.
+      expect(route).not.toContain('client_max_body_size')
+    }
   })
 
   it('routes promptBridge JIT credential tickets through the mcp-host gateway', () => {
@@ -848,6 +874,9 @@ describe('network/gateway intent (manifest-level)', () => {
     )
     expect(workflowGatewayConf).toContain('location ~ ^/api/v1/workflows/[^/]+/[^/]+/trigger$')
     expect(workflowGatewayConf).toContain('location = /api/v1/workflow-approval-mediums/resolve')
+    expect(workflowGatewayConf).toContain(
+      'location = /api/v1/workflow-approval-mediums/slack/context-senders'
+    )
     expect(workflowGatewayConf).toContain(
       'location ~ ^/api/v1/workflow-approvals/[^/]+/provider-decision$'
     )

@@ -42,14 +42,36 @@ function providerIdentityPayload(message: IncomingMessage): Record<string, unkno
   ) {
     return null
   }
+  const providerDirectoryUserId =
+    typeof identity.providerDirectoryUserId === 'string' && identity.providerDirectoryUserId.trim()
+      ? identity.providerDirectoryUserId
+      : undefined
+  const serviceUrl =
+    typeof identity.serviceUrl === 'string' && identity.serviceUrl.trim()
+      ? identity.serviceUrl
+      : undefined
   return {
     medium: identity.medium,
     providerUserId: identity.providerUserId,
+    ...(providerDirectoryUserId ? { providerDirectoryUserId } : {}),
     ...(identity.providerWorkspaceId ? { providerWorkspaceId: identity.providerWorkspaceId } : {}),
     providerChannelId: identity.providerChannelId,
     ...(identity.providerChannelType ? { providerChannelType: identity.providerChannelType } : {}),
+    ...(serviceUrl ? { serviceUrl } : {}),
     ...(identity.providerTarget ? { providerTarget: identity.providerTarget } : {}),
   }
+}
+
+/**
+ * `<namespace>/<name>` of the CommunicationChannel in the message's
+ * `providerTarget`, or undefined when either part is missing or blank.
+ */
+function communicationChannelRefOf(message: IncomingMessage): string | undefined {
+  const target = message.providerIdentity?.providerTarget
+  const namespace = target?.communicationChannelNamespace?.trim()
+  const name = target?.communicationChannelName?.trim()
+  if (!namespace || !name) return undefined
+  return `${namespace}/${name}`
 }
 
 export async function resolveProviderWorkflowCallerContext(
@@ -89,6 +111,17 @@ export async function resolveProviderWorkflowCallerContext(
   const userId = typeof record.userId === 'string' ? record.userId.trim() : ''
   if (!userId) return null
 
+  // #1640 R1-M3: the reply thread is `replyThreadId` when channel-reader sends
+  // the key (`null` = top-level); an older channel-reader sends only `threadId`.
+  const replyThread = message.replyThreadId !== undefined ? message.replyThreadId : message.threadId
+  const sourceThreadId = replyThread?.trim()
+  const communicationChannelRef = communicationChannelRefOf(message)
+  const serviceUrl =
+    typeof message.providerIdentity?.serviceUrl === 'string' &&
+    message.providerIdentity.serviceUrl.trim()
+      ? message.providerIdentity.serviceUrl
+      : undefined
+
   return {
     targetUserId: userId,
     conversationId: conversationIdForMessage(message),
@@ -96,8 +129,10 @@ export async function resolveProviderWorkflowCallerContext(
     providerUserId: message.providerIdentity?.providerUserId,
     providerWorkspaceId: message.providerIdentity?.providerWorkspaceId ?? null,
     providerChannelId: message.providerIdentity?.providerChannelId,
+    ...(serviceUrl ? { serviceUrl } : {}),
+    ...(communicationChannelRef ? { communicationChannelRef } : {}),
     providerEventId: message.providerIdentity?.providerEventId,
-    ...(message.threadId?.trim() ? { sourceThreadId: message.threadId.trim() } : {}),
+    ...(sourceThreadId ? { sourceThreadId } : {}),
     sourceMessageId: message.messageId,
     sourceMessageContent: message.content,
   }

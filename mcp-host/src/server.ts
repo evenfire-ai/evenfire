@@ -29,6 +29,7 @@ import {
   handleActivityRoute,
   handleActivityStreamRoute,
   handleApprovalRoute,
+  handleChannelAttachmentIngestRoute,
   handleCompactionRoute,
   handleContextBreakdownRoute,
   handleCronResultAckRoute,
@@ -46,6 +47,7 @@ import {
   handleSetApprovalModeRoute,
   handleSetModelRoute,
   handleSetTitleRoute,
+  handleSlackContextSendersRoute,
   handleStatusRoute,
   handleTaskResultRoute,
   handleTelegramWorkflowApprovalVerificationRoute,
@@ -61,6 +63,7 @@ import type {
   ActivityStreamHandler,
   ApprovalHandler,
   CancelHandler,
+  ChannelAttachmentIngestHandler,
   CompactionHandler,
   ContextBreakdownHandler,
   CronResultAckHandler,
@@ -78,6 +81,7 @@ import type {
   SetApprovalModeHandler,
   SetModelHandler,
   SetTitleHandler,
+  SlackContextSendersHandler,
   StatusHandler,
   TaskResultHandler,
   TelegramWorkflowApprovalVerificationHandler,
@@ -104,6 +108,7 @@ export type {
   IncomingMessage,
   MessageResponse,
   ProviderMessageAuthorization,
+  ProviderMessageAuthorizationResult,
   StatusResponse,
   ProviderWorkflowApprovalDecision,
   ProviderWorkflowApprovalResolve,
@@ -121,6 +126,11 @@ export type {
   ActivityStreamCheckpointHandler,
   ActivityStreamHandler,
   ApprovalHandler,
+  ChannelAttachmentIngestError,
+  ChannelAttachmentIngestHandler,
+  ChannelAttachmentIngestMetadataV1,
+  ChannelAttachmentIngestResponse,
+  ChannelAttachmentReceiptV1,
   ProviderMessageAuthorizationHandler,
   ProviderWorkflowApprovalDecisionHandler,
   ProviderWorkflowApprovalResolveHandler,
@@ -352,6 +362,8 @@ export class RPCServer {
     null
   private providerWorkflowResultRequestHandler: ProviderWorkflowResultRequestHandler | null = null
   private providerMessageAuthorizationHandler: ProviderMessageAuthorizationHandler | null = null
+  private slackContextSendersHandler: SlackContextSendersHandler | null = null
+  private channelAttachmentIngestHandler: ChannelAttachmentIngestHandler | null = null
   private workflowApprovalNotificationClaimHandler: WorkflowApprovalNotificationClaimHandler | null =
     null
   private workflowApprovalNotificationTerminalHandler: WorkflowApprovalNotificationTerminalHandler | null =
@@ -417,6 +429,10 @@ export class RPCServer {
       },
     })
     this.app.use((req, res, next) => {
+      if (req.method === 'POST' && req.path === '/v1/runtime/channel-attachments/ingest') {
+        next()
+        return
+      }
       const isChatMessagePost = req.method === 'POST' && req.path === '/v1/runtime/messages'
       const parser = isChatMessagePost ? chatJsonParser : jsonParser
       parser(req, res, error => {
@@ -524,6 +540,14 @@ export class RPCServer {
     )
 
     this.app.post(
+      '/v1/runtime/channel-attachments/ingest',
+      runtimeEdgeGuard(['channel-reader']),
+      async (req, res) => {
+        await handleChannelAttachmentIngestRoute(req, res, this.routeDeps(), this.lifecycleGate)
+      }
+    )
+
+    this.app.post(
       '/v1/runtime/approvals/approve',
       runtimeEdgeGuard(
         ['rpc-proxy', 'channel-reader'],
@@ -552,6 +576,14 @@ export class RPCServer {
       runtimeEdgeGuard(['channel-reader', 'workflow-approval-request-reader']),
       async (req, res) => {
         await handleProviderMessageAuthorizationRoute(req, res, this.routeDeps())
+      }
+    )
+
+    this.app.post(
+      '/v1/runtime/provider-messages/context-senders',
+      runtimeEdgeGuard(['channel-reader']),
+      async (req, res) => {
+        await handleSlackContextSendersRoute(req, res, this.routeDeps())
       }
     )
 
@@ -1010,6 +1042,14 @@ export class RPCServer {
     this.providerMessageAuthorizationHandler = handler
   }
 
+  onSlackContextSenders(handler: SlackContextSendersHandler): void {
+    this.slackContextSendersHandler = handler
+  }
+
+  onChannelAttachmentIngest(handler: ChannelAttachmentIngestHandler): void {
+    this.channelAttachmentIngestHandler = handler
+  }
+
   onWorkflowApprovalNotificationClaim(handler: WorkflowApprovalNotificationClaimHandler): void {
     this.workflowApprovalNotificationClaimHandler = handler
   }
@@ -1134,6 +1174,8 @@ export class RPCServer {
       providerWorkflowApprovalResolveHandler: this.providerWorkflowApprovalResolveHandler,
       providerWorkflowResultRequestHandler: this.providerWorkflowResultRequestHandler,
       providerMessageAuthorizationHandler: this.providerMessageAuthorizationHandler,
+      slackContextSendersHandler: this.slackContextSendersHandler,
+      channelAttachmentIngestHandler: this.channelAttachmentIngestHandler,
       workflowApprovalNotificationClaimHandler: this.workflowApprovalNotificationClaimHandler,
       workflowApprovalNotificationTerminalHandler: this.workflowApprovalNotificationTerminalHandler,
       workflowApprovalMediumEnrollmentHandler: this.workflowApprovalMediumEnrollmentHandler,

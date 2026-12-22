@@ -25,6 +25,14 @@ import { Attachment, ChatMessage, Conversation, PendingApproval, ToolDefinition 
 export interface LoopConfig {
   /** Preserve source identities only for chains whose request contract needs them. */
   imageSourceIdentity?: boolean
+  /** Provider type of the session, for diagnostics only. */
+  providerName?: string
+  /**
+   * Provider that served the latest model call when failover may have moved
+   * the session off its primary; undefined falls back to `providerName`.
+   * For diagnostics only.
+   */
+  servedProviderName?: () => string | undefined
   // Core dependencies
   reasoning: ReasoningPort
   toolRegistry: ToolRegistry
@@ -78,6 +86,9 @@ export interface LoopConfig {
    */
   approvalMode?: ApprovalModeInputs
 
+  /** Exact membership in the task's registered native-tool set. */
+  isVerifiedInternalTool?: (toolName: string) => boolean
+
   // Progress reporting
   progressReporter?: ProgressReporter
 
@@ -86,6 +97,13 @@ export interface LoopConfig {
   /** Retain trusted artifacts at tool completion and loop exit; consumers deduplicate. */
   onAttachments?: (attachments: Attachment[]) => void
   toolTimeout: number // ms per tool execution
+  /**
+   * Turns off the workflow-trigger recovery prompts (text-only trigger, after
+   * `workflow_list`, and error recovery). Default true; only `false` disables.
+   */
+  workflowTriggerRecovery?: boolean
+  /** Prepended to the call id in spillover keys only. */
+  spilloverKeyPrefix?: string
   toolProgressInterval: number // ms between tool_progress snapshots; 0 disables streaming
 
   /** Optional abort signal. When aborted, the loop exits at the next checkpoint. */
@@ -123,12 +141,23 @@ export interface LoopConfig {
   skipContextManager?: boolean
 
   /**
+   * Model-only input (the rendered Slack channel context block). On every
+   * iteration the loop projects it onto a copy of one user message in the
+   * messages it hands to the reasoning call; the loop's own `messages`, the
+   * saved approval context and stored history never carry it. The context
+   * manager counts it with the system prompt. Helper loops never inherit it.
+   */
+  modelOnlyContext?: string
+
+  /**
    * T1.5 — Tool-result spillover. When set, `executeSingleTool` calls
    * `spilloverStorage.maybePersist(...)` on every non-error output of a tool
    * that does not declare `spilloverExempt()` (`clerum__spillover_read` and
    * `clerum__attachment_read` do). Outputs over the threshold are persisted
    * out-of-band and the `tool` message ships a `SpilloverSummary` in
-   * `content` plus the URI on the lateral `spillover_ref` field.
+   * `content` plus the URI on the lateral `spillover_ref` field. A result
+   * that goes through a post_tool_use hook keeps the summary the hook
+   * returned and no URI.
    *
    * When undefined, `executeSingleTool` returns inline content as before
    * (1:1 with the pre-T1.5 behavior).
@@ -140,6 +169,14 @@ export interface LoopConfig {
    * `TaskExecutor.taskId`.
    */
   taskId?: string
+  /**
+   * Issue #1640 (R68) — `(linkedUserId, sessionKey)` scope recorded on spilled
+   * blobs and enforced on `clerum__spillover_read`.
+   */
+  spilloverScope?: {
+    linkedUserId?: string | null
+    sessionKey?: string | null
+  }
 
   /**
    * F3 (dynamic-tool-loading) — context the `clerum__tool_call` bridge intercept
@@ -245,6 +282,7 @@ export function buildLoopConfig(params: {
   toolTimeout?: number
   toolProgressInterval?: number
   guardrails?: ToolLaneGuardrail
+  isVerifiedInternalTool?: (toolName: string) => boolean
 }): LoopConfig {
   const dc = new DefaultLoopController()
 
@@ -275,6 +313,7 @@ export function buildLoopConfig(params: {
     toolOutputProcessor:
       params.toolOutputProcessor ?? new DefaultToolOutputProcessor(params.safety),
     guardrails: params.guardrails,
+    isVerifiedInternalTool: params.isVerifiedInternalTool,
     progressReporter: params.progressReporter,
     maxIterations: params.maxIterations ?? 10,
     toolTimeout: params.toolTimeout ?? 60000,

@@ -49,6 +49,30 @@ export const TOKEN_LEAK_REDACT_PATHS: readonly string[] = [
   '*.access_token',
   '*.refresh_token',
   '*.id_token',
+  // The invitation link's bearer token, which an OIDC sign-in started from
+  // that link posts in its request body. `*.` reaches one level only, so a
+  // logged request's body needs its own path.
+  'invitationToken',
+  '*.invitationToken',
+  'body.invitationToken',
+  'req.body.invitationToken',
+  // The same link token as the invitation routes read it: `req.params.token`
+  // and `req.body.token`. The top-level `token` entry above does not reach
+  // into a logged body or request.
+  'body.token',
+  'req.body.token',
+  'req.params.token',
+  // Email addresses: the email link compares the provider mailbox field in
+  // memory and neither stores nor logs it. `*.` reaches one level only, so
+  // `profile.email` (the Slack `users.info` shape) has its own paths, and so
+  // does `user.profile.email`, a whole `users.info` body logged under a key.
+  'email',
+  '*.email',
+  'providerEmail',
+  '*.providerEmail',
+  'profile.email',
+  '*.profile.email',
+  '*.user.profile.email',
 ]
 
 /** Asserted by unit tests so redactions can grow but never shrink. */
@@ -92,4 +116,18 @@ export const REQUIRED_REDACT_PATHS: readonly string[] = [
   '*.access_token',
   '*.refresh_token',
   '*.id_token',
+  'invitationToken',
+  '*.invitationToken',
+  'body.invitationToken',
+  'req.body.invitationToken',
+  'body.token',
+  'req.body.token',
+  'req.params.token',
+  'email',
+  '*.email',
+  'providerEmail',
+  '*.providerEmail',
+  'profile.email',
+  '*.profile.email',
+  '*.user.profile.email',
 ]

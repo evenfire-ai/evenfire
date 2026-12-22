@@ -111,7 +111,7 @@ function makeAdmission(
     dispatch,
     fileReferenceGfs,
     logger: { info, warn },
-    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
     ...overrides,
   }
   return {

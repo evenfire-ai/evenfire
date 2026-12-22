@@ -28,6 +28,7 @@ import {
 import { GfsWatchEventSource, mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
 import { GfsActionHost } from '..'
 import { delegationAffordances } from '../../../../../src/gfs/delegation.js'
+import { isMenuItemEnabled } from '../../../test/gfsMenuItemState'
 import { useGfsActionHost } from '../context'
 import type { GfsActionHostContextValue, GfsHostActionTarget } from '../types'
 
@@ -236,6 +237,22 @@ async function settleUntil(ready: () => boolean, maxTurns = 200) {
   }
   expect(ready()).toBe(true)
 }
+
+/**
+ * Opens Move on `target` and returns its dialog once the dialog's effects have
+ * run. The dialog's DOM commits before its passive effects. Those effects
+ * register its Escape listener and set the mounted flag that a Move click
+ * checks after its first await; until they run, the click returns without a
+ * move and the Escape is not heard. findByRole can resolve in that gap, since
+ * React yields to paint after the commit and Testing Library's own timer can
+ * fire first. The dialog renders inside an act() turn here, and act() runs its
+ * effects before the turn returns.
+ */
+async function openMove(h: Harness, target: GfsHostActionTarget) {
+  h.open(target, 'move')
+  await settleUntil(() => screen.queryByRole('dialog', { name: /move/i }) !== null)
+  return screen.getByRole('dialog', { name: /move/i })
+}
 const toastMessages = (h: Harness) => h.toasts.map(toast => toast.message)
 
 /** Opens Rename on `target` and waits for its dialog. */
@@ -357,26 +374,22 @@ describe('GfsActionHost — opening an action', () => {
 })
 
 describe('GfsActionHost — copy', () => {
-  afterEach(() => {
-    delete (navigator as { clipboard?: unknown }).clipboard
-  })
-
-  function deferClipboard() {
-    const written = deferred<void>()
-    const writeText = vi.fn(() => written.promise)
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
-    return { written, writeText }
+  function deferDeepLink() {
+    const copied = deferred<{ url: string }>()
+    const copyDeepLink = vi.fn(() => copied.promise)
+    ;(window.clerum.gfs as { copyDeepLink?: unknown }).copyDeepLink = copyDeepLink
+    return { copied, copyDeepLink }
   }
 
   it('a copy that lands after a session switch shows no toast in the new session', async () => {
     const h = await harness()
-    const { written, writeText } = deferClipboard()
+    const { copied, copyDeepLink } = deferDeepLink()
 
-    h.open(await listedRow('file-t', 'notes.txt', 'file'), 'copy-route')
-    expect(writeText).toHaveBeenCalledWith('gfs://main/file-t')
+    h.open(await listedRow('file-t', 'notes.txt', 'file'), 'copy-link')
+    expect(copyDeepLink).toHaveBeenCalledWith('gfs://main/file-t')
     h.main.generation = 2
     h.publish(2)
-    await act(async () => written.resolve())
+    await act(async () => copied.resolve({ url: 'https://example.test/l' }))
     await act(async () => {})
 
     expect(h.toasts).toEqual([])
@@ -384,12 +397,12 @@ describe('GfsActionHost — copy', () => {
 
   it('(control) the same copy in the same session toasts it', async () => {
     const h = await harness()
-    const { written } = deferClipboard()
+    const { copied } = deferDeepLink()
 
-    h.open(await listedRow('file-t', 'notes.txt', 'file'), 'copy-route')
-    await act(async () => written.resolve())
+    h.open(await listedRow('file-t', 'notes.txt', 'file'), 'copy-link')
+    await act(async () => copied.resolve({ url: 'https://example.test/l' }))
 
-    await waitFor(() => expect(toastMessages(h)).toEqual(['File ID copied']))
+    await waitFor(() => expect(toastMessages(h)).toEqual(['Shareable EvenDrive link copied']))
   })
 })
 
@@ -759,8 +772,10 @@ describe('GfsActionHost — move', () => {
       )
     )
 
-    h.open(target, 'move')
-    await screen.findByRole('dialog', { name: /move/i })
+    // CI runs 46950047092, 46920996982 and 46797995828 failed the wait below
+    // after about 4s with the dialog still open: the Escape was pressed before
+    // the dialog registered its listener (see openMove).
+    await openMove(h, target)
     fireEvent.keyDown(document.body, { key: 'Escape' })
 
     await waitFor(() => expect(dialog()).toBeNull())
@@ -791,8 +806,10 @@ describe('GfsActionHost — move', () => {
     const landed = deferred<Awaited<ReturnType<typeof moveResourceReceipt>>>()
     h.bridge.moveResource.mockImplementation(() => landed.promise)
 
-    h.open(target, 'move')
-    const moveDialog = await screen.findByRole('dialog', { name: /move/i })
+    // CI run 46942442387 (job 143680566020) failed here after 4,021ms with
+    // moveResource never called and the idle dialog showing an enabled Move:
+    // the click landed before the dialog's effects ran (see openMove).
+    const moveDialog = await openMove(h, target)
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
     await waitFor(() => expect(h.bridge.moveResource).toHaveBeenCalledTimes(1))
     expect(h.host().hostMovingResourceId).toBe('file-t')
@@ -849,9 +866,7 @@ describe('GfsActionHost — move close controls', () => {
         within(shown).getByRole('button', { name: 'Close move dialog' }),
       ].map(button => (button as HTMLButtonElement).disabled)
 
-    h.open(target, 'move')
-    await settleUntil(() => screen.queryByRole('dialog', { name: /move/i }) !== null)
-    const moveDialog = screen.getByRole('dialog', { name: /move/i })
+    const moveDialog = await openMove(h, target)
     expect(closeControls(moveDialog)).toEqual([false, false])
 
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
@@ -955,11 +970,9 @@ describe('GfsActionHost — review round', () => {
       return landed.promise
     })
 
-    h.open(await moveTarget(), 'move')
     // Every bridge call answers at once, so the dialog opens after a fixed number of
     // task turns however loaded the machine is; a wall-clock timeout would not.
-    await settleUntil(() => screen.queryByRole('dialog', { name: /move/i }) !== null)
-    const moveDialog = screen.getByRole('dialog', { name: /move/i })
+    const moveDialog = await openMove(h, await moveTarget())
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
     await act(async () => committing.promise)
     expect(h.bridge.moveResource).toHaveBeenCalledTimes(1)
@@ -992,13 +1005,22 @@ describe('GfsActionHost — review round', () => {
       moveResourceReceipt('file-t', 'folder-q', 5)
     )
 
-    h.open(await moveTarget(), 'move')
-    const moveDialog = await screen.findByRole('dialog', { name: /move/i })
+    // CI run 46650740891 spent 4,025ms in this test — asyncUtilTimeout is
+    // 4s — and the failure DOM was still the idle dialog (no banner, Move
+    // enabled): the click landed before the dialog's effects ran (see
+    // openMove). The enabled check is a guard, not the fix: on this path the
+    // first paint already enables Move, but React would discard a click on a
+    // disabled button.
+    const moveDialog = await openMove(h, await moveTarget())
+    await settleUntil(() => {
+      const moveHere = within(moveDialog).queryByRole('button', { name: 'Move here (Archive)' })
+      return moveHere !== null && !moveHere.hasAttribute('disabled')
+    })
     fireEvent.click(within(moveDialog).getByRole('button', { name: 'Move here (Archive)' }))
-
-    await waitFor(() =>
-      expect(within(moveDialog).getByText(/changed while you were moving it/)).toBeTruthy()
-    )
+    await settleUntil(() => {
+      const open = screen.queryByRole('dialog', { name: /move/i })
+      return open !== null && within(open).queryByText(/changed while you were moving it/) !== null
+    })
     expect(h.bridge.moveResource).not.toHaveBeenCalled()
     expect(dialog()).toBe(moveDialog)
     expect(h.host().hostMovingResourceId).toBeNull()
@@ -1011,8 +1033,9 @@ describe('GfsActionHost — review round', () => {
       moveResourceReceipt('file-t', 'folder-q', 4)
     )
 
-    h.open(await moveTarget(), 'move')
-    const moveDialog = await screen.findByRole('dialog', { name: /move/i })
+    // Opened before the dialog's effects ran, the click below returned
+    // without a resolve and the wait for it failed (see openMove).
+    const moveDialog = await openMove(h, await moveTarget())
     const moveHere = within(moveDialog).getByRole('button', { name: 'Move here (Archive)' })
     h.bridge.resolve.mockImplementation(async () => {
       revoke(h)
@@ -1403,7 +1426,9 @@ describe('GfsActionHost — Share role dropdown layering', () => {
     const menu = await screen.findByRole('menu', { name: 'Actions for chatllm' })
     expect(menu.parentElement).not.toBe(document.body)
     expect(share.contains(menu)).toBe(true)
-    expect(within(menu).getByRole('menuitem', { name: 'Remove access' })).toBeTruthy()
+    expect(isMenuItemEnabled(within(menu).getByRole('menuitem', { name: 'Remove access' }))).toBe(
+      true
+    )
 
     fireEvent.keyDown(document, { key: 'Escape' })
     await waitFor(() =>

@@ -177,6 +177,19 @@ spec:
         # (HCC calls control-api directly via CONTROL_API_BASE_URL).
         - name: MCP_HOST_GATEWAY_URL
           value: http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092
+        # profile-ui origin for the EvenDrive web links of 1st-party mcp-host
+        # pods, forwarded to them as MCP_HOST_PROFILE_UI_BASE_URL. It is the
+        # key invitations already send users to, read from the rendered
+        # ConfigMap at container start, so a later change to the key needs a
+        # HCC restart (which restarts every Host pod).
+        # Optional: without the key HCC forwards nothing, so the pods have no
+        # origin to build web links from.
+        - name: HCC_MCP_HOST_PROFILE_UI_BASE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: control-api-config
+              key: CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL
+              optional: true
         # Plugin image-host allowlist (Phase 2.3) — audit mode by default. Base
         # ships a vendor-neutral default; environment overlays override this env
         # with the image prefixes for their own registry.

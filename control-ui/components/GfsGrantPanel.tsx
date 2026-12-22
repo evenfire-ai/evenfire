@@ -429,10 +429,17 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     () => buildGfsBulkSubjectOptions({ users, teams, hosts, recipes }),
     [hosts, recipes, teams, users]
   )
-  const subjectOptions = useMemo<SelectionDropdownOption[]>(
-    () => [...bulkSubjectOptions, OPERATOR_OPTION],
-    [bulkSubjectOptions]
-  )
+  const subjectOptions = useMemo<SelectionDropdownOption[]>(() => {
+    const activeUserIds = new Set(
+      users.filter(user => user.lifecycleState === 'active').map(user => user.id)
+    )
+    return [
+      ...bulkSubjectOptions.filter(
+        option => option.subject.type !== 'user' || activeUserIds.has(option.subject.id)
+      ),
+      OPERATOR_OPTION,
+    ]
+  }, [bulkSubjectOptions, users])
   const operatorSelected = selectedValues.includes(OPERATOR_VALUE)
   const selectedBulkOptions = useMemo(
     () =>

@@ -24,10 +24,21 @@ import type { TaskError } from '../queue/types'
 export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  /** Microsoft Entra object id of the sender (`from.aadObjectId`), a GUID. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
   providerEventId?: string
+  /**
+   * Teams Bot Connector address of the delivery. The Host forwards it to
+   * control-api on resolve and code-confirm calls, copies it into a workflow
+   * trigger's `providerBinding.serviceUrl` (stored by control-api with the
+   * approval request) and into a cron job's in-memory `origin.serviceUrl`.
+   * `allowlistProviderIdentity` drops it from the identity kept on approvals,
+   * tasks and pending results.
+   */
+  serviceUrl?: string | null
   providerTarget?: {
     hostRef: string
     communicationChannelNamespace: string
@@ -41,6 +52,96 @@ export interface ProviderDecisionIdentity extends ProviderIdentity {
   providerEventId: string
 }
 
+export interface ChannelAttachmentIngestError {
+  filename: string | null
+  code: string
+  message: string
+}
+
+export interface ChannelAttachmentIngestMetadataV1 {
+  channelType: 'telegram' | 'slack' | 'teams'
+  channelId: string
+  sender: string
+  sessionThreadId?: string
+  messageId: string
+  providerIdentity: ProviderIdentity
+  providerAttachmentId: string
+  filename: string | null
+  declaredMediaType: string | null
+}
+
+export type ChannelAttachmentReceiptV1 =
+  | {
+      ok: true
+      attachmentId: string
+      fileReference: FileReferenceV1
+      expiresAt: string
+      width?: number
+      height?: number
+      visualValid?: boolean
+      documentReadOverLimit?: boolean
+      deduplicated?: boolean
+    }
+  | {
+      ok: false
+      error: {
+        code: string
+        message: string
+        retryable: boolean
+      }
+    }
+
+/**
+ * Who wrote one message of a Slack context read, as channel-reader classified
+ * it. `member` is a sender linked to an active Evenfire user;
+ * `workspace_member` is an unlinked full member of the receiving Slack
+ * workspace (not a guest, not a bot, not deleted).
+ */
+export type ChannelContextAuthor =
+  | 'member'
+  | 'workspace_member'
+  | 'this_bot'
+  | 'evenfire_bot'
+  | 'evenfire_notice'
+  | 'external_bot'
+
+/** The closed list of notice kinds an Evenfire notice marker can carry. */
+export type ChannelContextNoticeKind =
+  | 'approval_requested'
+  | 'workflow_event'
+  | 'approval_decision'
+  | 'workflow_run_completed'
+  | 'plugin_notification'
+
+export interface ChannelContextMessage {
+  ts: string
+  author: ChannelContextAuthor
+  authorId: string
+  text: string
+  /**
+   * The notice kind channel-reader read from an Evenfire notice marker; it
+   * sends it only with `author: 'evenfire_notice'`. Rendered on notice lines.
+   */
+  noticeKind?: ChannelContextNoticeKind
+  /** The thread root, kept only when its sender is included. */
+  root?: true
+}
+
+/**
+ * The Slack conversation a mention was sent in, read by channel-reader before
+ * the hand-off. Only included senders' text is present; excluded senders are
+ * counted in `omittedOutside`. The Host renders it as model-only input.
+ */
+export interface ChannelContext {
+  kind: 'slack.context.v1'
+  scope: 'thread' | 'channel'
+  messages: ChannelContextMessage[]
+  /** Messages of excluded senders: counted, text dropped. */
+  omittedOutside: number
+  /** Included messages left out at the character stop or the read bound. */
+  omittedEarlier: number
+}
+
 export interface IncomingMessage {
   content: string
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
@@ -50,9 +151,48 @@ export interface IncomingMessage {
   messageId: string
   hostRef: string
   threadId?: string
+  /**
+   * Issue #1640 R1-M3 — reply target of workflow notifications, sent by
+   * channel-reader apart from the session partition `threadId`. `null` means
+   * top-level; an absent key means the reply target is `threadId`.
+   */
+  replyThreadId?: string | null
   attachments?: Attachment[]
+  /**
+   * Issue #1640 — Host-issued opaque IDs of inbound channel attachments
+   * persisted via `POST /v1/runtime/channel-attachments/ingest`.
+   * Rejected/stripped on `channelType === 'rpc'`.
+   */
+  channelAttachmentIds?: string[]
+  /**
+   * Issue #1640 — Per-file ingest/download errors surfaced to the user on the
+   * same turn. Rejected/stripped on `channelType === 'rpc'`.
+   */
+  attachmentIngestErrors?: ChannelAttachmentIngestError[]
+  /**
+   * The Slack conversation of a mention, read by channel-reader. Accepted only
+   * from the `channel-reader` caller on a Slack message with `providerIdentity`
+   * (`validateChannelContext`); refused on every other caller and channel. It
+   * reaches the model only through the loop's model-only projection; the
+   * durable approval row does not keep it (`sourceMessageForResume`).
+   */
+  channelContext?: ChannelContext
+  /**
+   * Server-owned: live verified linked user ID resolved on external channel
+   * admission BEFORE `MessageQueue.admit`. Client input is always discarded.
+   */
+  admittedLinkedUserId?: string
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
+  /**
+   * Set by `MessageQueue.createTaskFromCron` only: the origin's provider
+   * target on a cron turn, carried without a `providerIdentity` so the
+   * identity gates stay off. Read by `resolveCronTaskSessionKey` (the cron
+   * task's key) and by `cron_manage` create (the new job's origin). A channel
+   * message's key reads `providerIdentity.providerTarget` and ignores this
+   * field. The message route deletes a client-sent value.
+   */
+  providerTarget?: ProviderIdentity['providerTarget']
   traceContext?: TraceContextV1 | null
   /**
    * R2 — optional per-session model that rides WITH the message. Because a
@@ -118,7 +258,7 @@ export interface RuntimeCallerContext {
 
 export interface MessageResponse {
   success: boolean
-  status?: 'completed' | 'waiting_approval' | 'pending'
+  status?: 'completed' | 'waiting_approval' | 'pending' | 'cancelled'
   response?: string
   attachments?: Attachment[]
   error?: TaskError
@@ -193,6 +333,19 @@ export interface MessageResponse {
     alwaysApproveAllowed?: false
     /** Shell card buttons. Omitted when this suspension is not a shell card. */
     shellCard?: ShellCardDescriptor
+    /**
+     * Set only when a task-result poll, or a synchronous message's response,
+     * shows a helper sub-agent's open card
+     * (`projectHelperCardTaskResultApproval`): the card's name, as its
+     * `suspended` event carries it. The parent's own card names its tool in
+     * `notification`.
+     */
+    displayName?: string
+    /**
+     * Set only on a helper card, and only when the card has one (a shell
+     * call): the redacted, bounded input from its `suspended` event.
+     */
+    inputPreview?: ApprovalInputPreview
   }
 }
 
@@ -336,9 +489,11 @@ export type ActivityStreamHandler = (onEvent: (event: HostActivityEvent) => void
 export type ActivityStreamCheckpointHandler = (
   binding: AuthorityBindingV2
 ) => Promise<'allowed' | 'denied' | 'unavailable'>
-export type ApprovalHandler = (
-  decision: ApprovalDecision
-) => Promise<{ success: boolean; error?: string; code?: 'denial_not_saved' }>
+export type ApprovalHandler = (decision: ApprovalDecision) => Promise<{
+  success: boolean
+  error?: string
+  code?: 'denial_not_saved' | 'approval_not_pending'
+}>
 export interface ProviderWorkflowApprovalDecision {
   approvalRequestId: string
   decision: 'approve' | 'deny'
@@ -371,6 +526,8 @@ export interface WorkflowApprovalNotificationClaim {
   medium: WorkflowApprovalNotificationMedium
   providerChannelIds: string[]
   providerWorkspaceId?: string | null
+  /** `<namespace>/<name>` of the polling CommunicationChannel; Slack and Teams claims. */
+  communicationChannelRef?: string | null
   hostRef: string
   limit: number
 }
@@ -415,9 +572,13 @@ export interface WorkflowApprovalMediumEnrollment {
   nonce: string
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
+  providerDirectoryUserId?: string | null
   providerWorkspaceId?: string | null
   providerChannelId: string
   providerChannelType?: string | null
+  providerChannelTitle: string | null
+  providerTeamId: string | null
+  providerTeamsChannelId: string | null
   serviceUrl?: string | null
   communicationChannelRef?: string | null
 }
@@ -445,9 +606,30 @@ export type ProviderWorkflowResultRequestHandler = (
   input: ProviderWorkflowResultRequest,
   caller?: RuntimeCallerContext
 ) => Promise<MessageResponse>
+export interface ProviderMessageAuthorizationResult {
+  authorized: boolean
+  reason?: 'unresolved' | 'error'
+  /**
+   * Why an `unresolved` sender was refused, so channel-reader can word its notice:
+   * the account is not linked (`no_match`), or control-api denied access to this channel
+   * (`missing_channel_grant`): the person has no grant for it, or the Host or channel does
+   * not serve it. Absent for every other answer.
+   */
+  noticeReason?: 'no_match' | 'missing_channel_grant'
+}
 export type ProviderMessageAuthorizationHandler = (
   input: ProviderMessageAuthorization
-) => Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }>
+) => Promise<ProviderMessageAuthorizationResult>
+export interface ChannelAttachmentIngestResponse {
+  status: number
+  body: ChannelAttachmentReceiptV1
+}
+export type ChannelAttachmentIngestHandler = (input: {
+  metadata: ChannelAttachmentIngestMetadataV1
+  stream: NodeJS.ReadableStream
+  contentLength?: number
+  caller: RuntimeCallerContext
+}) => Promise<ChannelAttachmentIngestResponse>
 export type WorkflowApprovalNotificationClaimHandler = (
   input: WorkflowApprovalNotificationClaim
 ) => Promise<{ deliveries: WorkflowApprovalNotificationDelivery[] } | { error: string }>
@@ -456,6 +638,20 @@ export type WorkflowApprovalNotificationTerminalHandler = (
   action: 'ack' | 'fail',
   input: WorkflowApprovalNotificationTerminal
 ) => Promise<{ ok: boolean; error?: string }>
+/** Body of the Slack context sender classification, forwarded to control-api unchanged. */
+export interface SlackContextSendersRequest {
+  providerTarget: Record<string, unknown>
+  providerWorkspaceId: string
+  senderIds: string[]
+}
+/** control-api's status and body, relayed to channel-reader. */
+export interface SlackContextSendersResult {
+  status: number
+  body: unknown
+}
+export type SlackContextSendersHandler = (
+  input: SlackContextSendersRequest
+) => Promise<SlackContextSendersResult>
 export type TelegramWorkflowApprovalVerificationHandler = (
   input: TelegramWorkflowApprovalVerification
 ) => Promise<{ ok: true; accountId: string } | { ok: false; error: string }>
@@ -605,7 +801,13 @@ export interface SessionStateWire {
   tokens?: SessionTokensWire
   /** Stored mode. A choice above the ceiling is still this value. */
   approvalMode: ApprovalMode
-  /** Live Host-spec ceiling. An env-only policy is manual outside dev mode. */
+  /**
+   * Live Host-spec ceiling for this session's channel. Outside dev mode an
+   * env-only policy does not set it: a loaded Host with no `modeCeiling` reads
+   * allow_all for a Telegram, Slack or Teams session and manual for every
+   * other channel (an rpc session reads manual), and a Host not read yet
+   * reads manual.
+   */
   modeCeiling: ApprovalMode
   /**
    * Live cap from the stored channel type, not from the session key, and,

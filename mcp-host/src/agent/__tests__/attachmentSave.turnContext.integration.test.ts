@@ -1,5 +1,5 @@
 /** The task executor exposes attachment save context and tools together. */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { config as appConfig } from '../../config'
 import { ConversationManager } from '../../core/conversation/conversation'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
@@ -97,7 +97,11 @@ async function runTask() {
       capability: { state: 'supported', evidence: EVIDENCE },
     })),
     approvalConfig: undefined,
-    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     config: {
       maxTaskDuration: 300000,
       maxToolCallsPerTask: 10,
@@ -123,12 +127,22 @@ describe('attachment save context through a complete task', () => {
     enableApproval: appConfig.enableApproval,
     dynamicToolsEnabled: appConfig.dynamicToolsEnabled,
     promptCacheEnabled: appConfig.promptCacheEnabled,
+    profileUiBaseUrl: appConfig.profileUiBaseUrl,
   }
+  const savedNativeToolBase = appConfig.nativeTool.profileUiBaseUrl
+
+  // The exact lines below are the ones without EvenDrive links: a base from
+  // the environment would add a webLink and the link instruction.
+  beforeEach(() => {
+    Object.assign(appConfig, { profileUiBaseUrl: null })
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: null })
+  })
 
   afterEach(() => {
     // Restores the real implementation and drops unconsumed one-shot values.
     vi.mocked(gfsClient.getGfsToolScopes).mockReset()
     Object.assign(appConfig, saved)
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: savedNativeToolBase })
     if (previousAccess === undefined) delete process.env[ACCESS_ENV]
     else process.env[ACCESS_ENV] = previousAccess
   })

@@ -1,3 +1,5 @@
+import { logCaughtError } from '../safeLog'
+
 export type TelegramEntity = {
   type: string
   offset: number
@@ -54,8 +56,15 @@ export function parseTelegramVerifyCommand(text: string): string | null {
   return match?.[1] ?? null
 }
 
-export function redactTelegramVerificationText(text: string): string {
-  return isTelegramVerifyCommand(text) ? '/verify [redacted]' : text
+/** Returns the reply text chosen from the error code that control-api or mcp-host returned. */
+export function telegramVerificationFailureReply(error: string): string {
+  if (error === 'telegram_code_confirm_rate_limited' || error === 'Too Many Requests') {
+    return 'Too many verification attempts. Wait a minute, then send /verify with your code again.'
+  }
+  if (error === 'rate_limit_unavailable') {
+    return 'Telegram verification is temporarily unavailable. Try again in a few minutes.'
+  }
+  return 'Verification failed. Check that the code is active and try again.'
 }
 
 export async function handleTelegramVerificationCommand(params: {
@@ -136,16 +145,11 @@ export async function handleTelegramVerificationCommand(params: {
         : {}),
     })
     await params.sendReply(
-      result.ok
-        ? 'Telegram identity confirmed.'
-        : 'Verification failed. Check that the code is active and try again.'
+      result.ok ? 'Telegram identity confirmed.' : telegramVerificationFailureReply(result.error)
     )
     return result.ok
   } catch (err) {
-    console.warn(
-      '[Telegram] Verification challenge confirmation failed:',
-      err instanceof Error ? err.message : err
-    )
+    logCaughtError('warn', 'telegram_verification_challenge_failed', err)
     await params.sendReply('Verification failed. Check that the code is active and try again.')
     return false
   }

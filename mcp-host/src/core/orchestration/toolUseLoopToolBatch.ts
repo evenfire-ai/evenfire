@@ -1,5 +1,7 @@
 import { BRIDGE_TOOL_NAMES } from '../../capabilities/toolCatalogTools'
 import { extractToolIntent, getDisplayName } from '../../progress/intentExtraction.js'
+import { gitRedirectCounter } from '../approval/gitRedirect'
+import { setPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
 import {
   buildConnectRequiredApproval,
   extractConnectRequiredMarker,
@@ -102,9 +104,9 @@ function resolveBridgeCall(
     // membership in the native registry (deferred natives are not in the MCP
     // catalog). The rewrite keeps `call.id` and the normal gate below then
     // admits the REAL native exactly like a direct call (safety parameter
-    // checks, guardrails, approval; no native schema validation on either
-    // path, #1017), so the bridge never widens what the model could call
-    // directly.
+    // checks, the native tool's own validateParams when it has one,
+    // guardrails, approval), so the bridge never widens what the model could
+    // call directly.
     if (bridge.nativeTargets && bridge.nativeNames.has(name)) {
       return {
         id: call.id,
@@ -207,6 +209,19 @@ export async function executeToolCalls(
   // and skip `continue`s above the emit never reach reportToolComplete).
   let usageEmitted = false
 
+  // Compliance with a typed-git redirect is counted on the next model turn's
+  // batch: the redirect's own batch sets the flag after this check.
+  if (config.conversation.git_redirect_pending && calls.length > 0) {
+    const callsGitRead = calls.some(
+      c =>
+        c.name === 'git_read' ||
+        (c.name === 'clerum__tool_call' &&
+          (c.arguments as Record<string, unknown> | undefined)?.name === 'git_read')
+    )
+    gitRedirectCounter.inc({ followed: callsGitRead ? 'yes' : 'no' })
+    config.conversation.git_redirect_pending = false
+  }
+
   for (let i = 0; i < calls.length; i++) {
     let call = calls[i]
 
@@ -247,6 +262,21 @@ export async function executeToolCalls(
       return { toolResults, cancelled: true }
     }
     if (admission.kind === 'result') {
+      // A reported result (the git redirect) shows as a tool step in progress.
+      if (admission.report) {
+        const start = reportToolStart(config, call, iteration, i, calls.length, llmTextContent)
+        reportToolComplete(
+          config,
+          call,
+          admission.toolResult,
+          start,
+          iteration,
+          i,
+          calls.length,
+          usageEmitted ? undefined : usage
+        )
+        usageEmitted = true
+      }
       toolResults.push(admission.toolResult)
       continue
     }
@@ -280,6 +310,14 @@ export async function executeToolCalls(
       }
       if (priorMessages && gate.approval.completed_results) {
         gate.approval.completed_results = [...toolResults]
+      }
+
+      if (
+        gate.approval.tool_name === call.name &&
+        getDisplayName(call.name) === 'Clerum' &&
+        config.isVerifiedInternalTool?.(call.name)
+      ) {
+        setPendingApprovalDisplayNameOverride(gate.approval, 'Evenfire')
       }
 
       events.emit({

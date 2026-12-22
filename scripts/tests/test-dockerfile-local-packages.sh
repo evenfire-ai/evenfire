@@ -176,6 +176,107 @@ assert_dockerignore_narrow_package() {
   fi
 }
 
+# Narrow allowlist for a prebuilt package: exactly its directory plus the listed
+# files, in that order, so test fixtures and generators stay out of the image.
+assert_dockerignore_allows_exactly() {
+  local file="$1"
+  local package="$2"
+  shift 2
+  local ignore="$file"
+  local expected actual entry
+  if [[ "$ignore" != /* ]]; then
+    ignore="$REPO_ROOT/$file"
+  fi
+  expected="!packages/$package/"
+  for entry in "$@"; do
+    expected="$expected"$'\n'"!packages/$package/$entry"
+  done
+  actual="$(awk -v prefix="!packages/$package/" 'index($0, prefix) == 1 { print }' "$ignore")"
+  if [[ "$actual" != "$expected" ]]; then
+    fail "$file must allow exactly packages/$package/{$(IFS=,; echo "$*")}"
+  fi
+}
+
+# Every COPY that takes sources from packages/<package> must list exactly the
+# given files.  The dockerignore allowlist only bounds what the context may
+# hold; without this a COPY that drops a runtime file (index.cjs) still builds
+# and the image fails on its first require.
+assert_copy_lists_exactly() {
+  local file="$1"
+  local package="$2"
+  shift 2
+  local dockerfile="$file"
+  local expected actual entry line token found=0 bad=0
+  if [[ "$dockerfile" != /* ]]; then
+    dockerfile="$REPO_ROOT/$file"
+  fi
+  expected="$(for entry in "$@"; do echo "packages/$package/$entry"; done | LC_ALL=C sort)"
+  while IFS= read -r line; do
+    [[ "$line" == COPY\ * ]] || continue
+    actual=""
+    local tokens=($line)
+    local last=$(( ${#tokens[@]} - 1 ))
+    local i
+    for (( i = 1; i < last; i++ )); do
+      token="${tokens[$i]}"
+      [[ "$token" == --* ]] && continue
+      actual="$actual$token"$'\n'
+    done
+    if [[ "$actual" != *"packages/$package/"* && "$actual" != *"packages/$package"$'\n'* ]]; then
+      continue
+    fi
+    found=1
+    actual="$(printf '%s' "$actual" | LC_ALL=C sort)"
+    if [[ "$actual" != "$expected" ]]; then
+      bad=1
+    fi
+  done < <(awk '{ if (sub(/\\$/, "")) { buf = buf $0 " " } else { print buf $0; buf = "" } }' "$dockerfile")
+  if [[ "$found" -eq 0 || "$bad" -ne 0 ]]; then
+    fail "$file must COPY exactly packages/$package/{$(IFS=,; echo "$*")}"
+  fi
+}
+
+assert_copy_lists_mutations_rejected() {
+  local fixture_dir mutant before
+  fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-copy-list-contract.XXXXXX")"
+  local name sources
+  for name in missing-entry extra-entry whole-directory absent; do
+    case "$name" in
+      missing-entry) sources='packages/demo/package.json packages/demo/index.d.ts' ;;
+      extra-entry) sources='packages/demo/package.json packages/demo/index.cjs packages/demo/index.d.ts packages/demo/index.test.cjs' ;;
+      whole-directory) sources='packages/demo' ;;
+      absent) sources='' ;;
+    esac
+    mutant="$fixture_dir/$name.Dockerfile"
+    {
+      echo 'FROM node:24 AS build'
+      if [[ -n "$sources" ]]; then
+        echo "COPY $sources ./packages/demo/"
+      fi
+      echo 'RUN npm ci'
+    } > "$mutant"
+    before="$failures"
+    assert_copy_lists_exactly "$mutant" demo package.json index.cjs index.d.ts 2>/dev/null
+    if [[ "$failures" -eq "$before" ]]; then
+      fail "COPY list contract must reject a $name COPY"
+    else
+      failures="$before"
+    fi
+  done
+  mutant="$fixture_dir/continued.Dockerfile"
+  printf '%s\n' 'FROM node:24 AS build' \
+    'COPY packages/demo/index.d.ts \' \
+    '     packages/demo/package.json packages/demo/index.cjs ./packages/demo/' \
+    'RUN npm ci' > "$mutant"
+  before="$failures"
+  assert_copy_lists_exactly "$mutant" demo package.json index.cjs index.d.ts 2>/dev/null
+  if [[ "$failures" -ne "$before" ]]; then
+    failures="$before"
+    fail 'COPY list contract must accept an exact list split across lines'
+  fi
+  rm -rf "$fixture_dir"
+}
+
 assert_dockerignore_mutations_rejected() {
   local fixture_dir negated_node_modules extra_secret
   fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-dockerignore-contract.XXXXXX")"
@@ -647,30 +748,44 @@ assert_publish_root_build_context() {
     fail "$selector publish must use the repository-root Docker build context"
   fi
 }
-assert_jwt_policy_runtime_context() {
-  local service="$1" ignore="$REPO_ROOT/$1/Dockerfile.dockerignore"
-  local actual expected
-  expected="$(printf '%s\n' \
-    '!packages/jwt-key-policy/' \
-    '!packages/jwt-key-policy/package.json' \
-    '!packages/jwt-key-policy/index.cjs' \
-    '!packages/jwt-key-policy/index.d.ts' \
-    '!packages/jwt-key-policy/dev-store.cjs' \
-    '!packages/jwt-key-policy/dev-store.d.ts')"
-  actual="$(awk 'index($0, "!packages/jwt-key-policy/") == 1 { print }' "$ignore")"
+# A prebuilt runtime package (no build step of its own) that a Node service
+# imports at runtime: the Docker context allows exactly its shipped files, the
+# builder copies it before npm ci resolves the file: link, and the final stage
+# copies it next to the service so the link still resolves in the image.
+assert_runtime_package_context() {
+  local service="$1" package="$2" ignore="$REPO_ROOT/$1/Dockerfile.dockerignore"
+  local dockerfile="$REPO_ROOT/$1/Dockerfile"
+  local actual expected file runtime_from
+  expected="$(printf '%s\n' "!packages/$package/" "${@:3}" | sed "2,\$s|^|!packages/$package/|")"
+  actual="$(awk -v prefix="!packages/$package/" 'index($0, prefix) == 1 { print }' "$ignore")"
   if [[ "$actual" != "$expected" ]]; then
-    fail "$service context must allow only the policy runtime files and types"
+    fail "$service context must allow only the $package runtime files and types"
   fi
-  assert_copy_before_first_ci "$service/Dockerfile" jwt-key-policy
-  if ! grep -Fq '/app/packages' "$REPO_ROOT/$service/Dockerfile" || \
-     ! grep -Fq "WORKDIR /app/$service" "$REPO_ROOT/$service/Dockerfile"; then
+  assert_copy_before_first_ci "$service/Dockerfile" "$package"
+  runtime_from="$(line_of_last "$dockerfile" 'FROM ')"
+  if ! awk -v start="$runtime_from" -v package="$package" '
+    NR > start && /^COPY --from=builder / &&
+      (index($0, " /app/packages ./packages") ||
+       index($0, " /app/packages/" package " ./packages/" package)) { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$dockerfile"; then
+    fail "$service runtime stage must copy packages/$package from the builder"
+  fi
+  if ! grep -Fq "WORKDIR /app/$service" "$dockerfile"; then
     fail "$service must preserve the runtime package/service file-link layout"
   fi
+}
+
+assert_jwt_policy_runtime_context() {
+  assert_runtime_package_context "$1" jwt-key-policy \
+    package.json index.cjs index.d.ts dev-store.cjs dev-store.d.ts
 }
 
 for service in control-api rpc-proxy external-rest-api; do
   assert_jwt_policy_runtime_context "$service"
 done
+assert_runtime_package_context external-rest-api desktop-app-links \
+  package.json index.cjs index.d.ts
 
 assert_control_api_runtime_prune_after_builds() {
   local file="$REPO_ROOT/control-api/Dockerfile" final_build prune runtime
@@ -719,7 +834,7 @@ assert_service_make_root_context rpc-proxy docker-push-cross
 # Direct consumers.  The first four are Node services; profile-ui and
 # control-ui are Next.js consumers and therefore also require materialization.
 assert_copy_before_every_ci control-api/Dockerfile \
-  display-field grok-provider-attempt-contract image-policy llm-provider-attempt-contract \
+  desktop-app-links display-field grok-provider-attempt-contract image-policy llm-provider-attempt-contract \
   llm-providers workflow-recipe-capability-policy workflow-runtime-core
 assert_copy_before_every_ci control-ui/Dockerfile \
   display-field frontend-components gfs-interaction-policy llm-providers workflow-recipe-capability-policy
@@ -727,13 +842,17 @@ assert_copy_before_every_ci profile-ui/Dockerfile desktop-app-links frontend-com
 assert_copy_before_every_ci host-context-controller/Dockerfile \
   image-policy llm-providers network-policy-core workflow-recipe-capability-policy
 assert_copy_before_every_ci mcp-host/Dockerfile \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 assert_copy_before_every_ci mcp-host/Dockerfile.desktop \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 assert_copy_before_every_ci mcp-host/Dockerfile.full \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 assert_copy_before_every_ci mcp-host/Dockerfile.slim \
-  gfs-interaction-policy grok-provider-attempt-contract llm-provider-attempt-contract llm-providers
+  desktop-app-links gfs-interaction-policy grok-provider-attempt-contract \
+  llm-provider-attempt-contract llm-providers
 
 # Discover the expected local-package image artifacts independently from real
 # package manifests, Dockerfiles, and executable local build targets. The
@@ -778,6 +897,11 @@ assert_materialized control-ui/Dockerfile workflow-recipe-capability-policy
 assert_materialized profile-ui/Dockerfile desktop-app-links
 assert_materialized profile-ui/Dockerfile frontend-components
 
+assert_dockerignore_allows_exactly control-api/Dockerfile.dockerignore desktop-app-links \
+  package.json index.cjs index.d.ts
+assert_copy_lists_exactly control-api/Dockerfile desktop-app-links \
+  package.json index.cjs index.d.ts
+assert_copy_lists_mutations_rejected
 assert_dockerignore_allows control-api/Dockerfile.dockerignore display-field
 assert_dockerignore_allows control-api/Dockerfile.dockerignore grok-provider-attempt-contract
 assert_dockerignore_allows control-api/Dockerfile.dockerignore llm-provider-attempt-contract

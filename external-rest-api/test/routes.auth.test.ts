@@ -176,7 +176,7 @@ describe('routes/auth password-login', () => {
       'profile_session=profile-session-test-token'
     )
     expect(String(res.headers['set-cookie'])).toContain('HttpOnly')
-    expect(String(res.headers['set-cookie'])).toContain('Max-Age=604800')
+    expect(String(res.headers['set-cookie'])).toContain('Max-Age=2592000')
     expect(String(res.headers['set-cookie'])).toContain('Secure')
     expect(String(res.headers['set-cookie'])).toContain('SameSite=Lax')
     expect(String(res.headers['set-cookie'])).toContain('Path=/')

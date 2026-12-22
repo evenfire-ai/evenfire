@@ -119,7 +119,27 @@ which `deploy/base/kustomization.yaml` deliberately does not include. To use it,
 add `../../base/ingress` (or your path to it) to your overlay and supply the
 tunnel credentials Secret yourself. To use any other ingress controller, either
 run it so it matches those selectors or patch those NetworkPolicies in your
-overlay.
+overlay. That ingress must set the real client address, without a port, as the
+last `X-Forwarded-For` entry: `webhook-proxy` counts its per-client limits by
+that entry. If the last entry is a proxy of yours, all clients share one limit.
+
+**Rate-limit the webhook hostname at the edge.** `webhook-proxy` forwards the
+Slack, Teams and Telegram callbacks (`/webhooks/slack/<target>`,
+`/webhooks/teams/<target>` and `/webhooks/telegram`) to the workflow approval
+reader. Before it forwards a callback, `webhook-proxy` counts it against its
+per-pod limits for the client address
+(`WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE` and
+`WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE`, see the
+[webhook-proxy README](../../webhook-proxy/README.md)). The reader keeps a
+request budget only for requests that passed provider authentication. Nothing
+in the platform bounds the total rate of unauthenticated requests spread over
+many client addresses, and base ships no Ingress. An unauthenticated Slack
+request with a current timestamp still costs control-api up to two Kubernetes
+reads before its signature is refused, and a Teams request up to one. We
+recommend a rate-limiting rule at your edge for the `/webhooks/`
+path prefix of the webhook hostname. With the Cloudflare Tunnel stack above,
+that is a Cloudflare rate-limiting rule on that hostname and prefix. Size it
+well above the callback rate of your Slack, Teams and Telegram traffic.
 
 Then point the platform at your public URLs. In base and the minikube configs
 these are unset or `127.0.0.1`/`localhost` values that only work with
@@ -129,15 +149,92 @@ port-forwards; set them in your overlay:
 | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
 | `CONTROL_API_CONTROL_UI_BASE_URL`                                                                                                     | `control-api-config` |
 | `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`, `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL` | `control-api-config` |
+| `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`                                                                                       | `external-rest-api`  |
 | `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                 | `control-api-config` |
 | `CONTROL_API_GOOGLE_CLIENT_ID` (placeholder in base)                                                                                  | `control-api-config` |
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
+
+host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
+`control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
+create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
+`WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set. The controllers validate neither
+value: whatever consumes them in the pod must treat a local-only origin, one that only reaches the machine
+opening the link, as unconfigured unless that flag reaches it. That covers more than the obvious hosts: for
+example any `*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
+`localhost`. Do not set
+those flags in your overlay; set the profile-ui URL instead. Because base ships a loopback value, the first
+rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
+recreates the eager Plugin Workload SDK mcp-host pods once.
+
+In the pod they arrive as `MCP_HOST_PROFILE_UI_BASE_URL` and `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`.
+host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`.
+host-context-controller loads that ConfigMap into every Host pod it creates, including those it sends no
+origin to, so a value there bypasses the controllers (workflow-recipes pods do not load it). With a usable
+origin, mcp-host adds a `webLink` next to each `gfsUri` in EvenDrive tool results (listings excepted). In
+agent turns it also tells the model to cite those links and only those.
+Workflow steps receive the same links in their tool results but not that instruction. An invalid value, or
+a local-only one without the flag, is ignored with a warning at startup, and the Host behaves as if none
+was set.
+
+Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
+restarts them when `control-api-config` changes. After changing that key later (for example, a new
+domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old
+value. That restart in turn restarts every Host pod and recreates the eager Plugin Workload SDK mcp-host
+pods, because the value is part of their pod spec.
 
 Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` and `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`
 to the same public origin, with no path or trailing slash. If you use OAuth
 connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.
 Base leaves it off, and without it the agent asks for consent forever even after
 the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md).
+
+Do not set `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI` in production. Only the
+minikube overlays set it (`"true"`), because their Profile UI lives at
+`127.0.0.1`. Without it, a `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` that only
+the opening machine can reach (for example `127.0.0.0/8`, `localhost`,
+`*.localhost` or `0.0.0.0`) makes `GET /api/v1/gfs/links` answer
+`503 profile_ui_base_unconfigured`, so no share link is produced for it.
+Setting a public `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` is the fix.
+
+`EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL` is an `env` entry on the
+`external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
+key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap
+from another namespace. It **must** be the same origin as
+`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, and nothing in your overlay keeps
+the two in sync for you. If they diverge, the Desktop App opens share links on
+the Profile UI of `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`, while the
+links that control-api (invitations, EvenDrive links), the agents' mcp-host
+pods and workflow recipes build point at the one in `control-api-config`, so
+the same user lands on two different Profile UIs. If you also set
+`CLERUM_PROFILE_UI_URL` in `clerum-channel-reader-config` (namespace
+`channels`, optional: the link in the notice sent to an unverified Slack
+sender), use that same origin too. On a local Minikube branch profile the
+deploy scripts generate all three from the branch's own Profile UI port
+(`deploy/overlays/minikube/patches/profile-ui-origin.yaml` for control-api-config
+and the channel-reader config, and a rewrite of the external-rest-api
+Deployment right after each overlay apply, together with
+`EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`
+for the branch's forwarded ports). external-rest-api publishes it as
+`profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
+uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
+the response carries `profileUiBaseUrl: null` silently; any other value that is
+not an `http(s)` origin without credentials, path, query or fragment also
+publishes `null` and logs one warning at startup. With `null` the Desktop App
+keeps resolving Profile UI on its
+own.
+
+The server accepts any `http(s)` origin, but the Desktop App keeps only the
+ones it can safely put in a shared link, and treats any other value as `null`
+(it drops the origin it had stored, and nothing is logged on the server):
+
+- When it reaches external-rest-api on a loopback address (a port-forward),
+  it keeps only a loopback origin: `localhost`, `127.0.0.1` or `[::1]`.
+- Otherwise it keeps only an `https` origin whose host is not local to the
+  machine that opens the link: not `localhost` or `*.localhost`, not
+  `127.0.0.0/8` or `0.0.0.0/8` (also IPv4-mapped), not `[::1]` or `[::]`, and
+  not a hosts-file loopback alias such as `localhost.localdomain`.
+
+In production, set it to the public `https` origin of Profile UI.
 
 `RPC_PROXY_MCP_SERVER_NAMESPACE` (base Deployment `env`, default `mcp-server`
 when unset) names the namespace of the MCP servers for rpc-proxy. If you move the
@@ -278,6 +375,65 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
       template label, or the unlabelled pods by name). HCC retries on the next
       reconcile of the Host.
 
+  - Each Host's channel-reader now runs as its own ServiceAccount,
+    `channel-reader-<host>`, in the channels namespace. HCC creates and
+    deletes that ServiceAccount, and creates, updates and deletes a Role and
+    RoleBinding of the same name. The Role grants `list` and `watch` on CommunicationChannels and
+    `get` on only the own credentials Secret of each of the Host's
+    CommunicationChannels, `cc-<channel-name>-credentials` (`resourceNames`).
+    HCC also writes a `SecretResolved` condition to each
+    CommunicationChannel's status, which Control UI shows as the channel's
+    credentials state. With this release the channel-reader can no longer read
+    the credentials of a CommunicationChannel that names another Secret: find
+    and repair those first, see
+    [Per-Host channel-reader RBAC](releases-and-upgrades.md#per-host-channel-reader-rbac).
+    Before HCC rolls out, in this order:
+    1. Apply the CRDs, so the CommunicationChannel schema keeps `status`:
+
+       ```bash
+       kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+       ```
+
+    2. Apply the HCC channels Role (`host-context-controller-channels-runtime`
+       in `deploy/base/channels/rbac.yaml`). It gains `get`, `list`, `create`
+       and `delete` on `serviceaccounts`, `roles` and `rolebindings`, `update`
+       on `roles` and `rolebindings`, and `get` and `patch` on
+       `communicationchannels/status`. Run
+       `deploy/scripts/bootstrap-rbac.sh` as above. Check with:
+
+       ```bash
+       for r in serviceaccounts roles.rbac.authorization.k8s.io rolebindings.rbac.authorization.k8s.io; do
+         kubectl --context "$KCTX" auth can-i create "$r" -n channels \
+           --as=system:serviceaccount:control-plane:host-context-controller
+       done
+       kubectl --context "$KCTX" auth can-i patch communicationchannels.clerum.io \
+         --subresource=status -n channels \
+         --as=system:serviceaccount:control-plane:host-context-controller
+       ```
+
+    3. Roll out the channel-reader image of this release together with or
+       before the new HCC image. HCC creates the reader Deployments, so the
+       image is the `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` value on the HCC
+       Deployment; when it is unset, HCC uses the default built into its own
+       image. An older channel-reader stops every channel
+       of its Host when it is refused one CommunicationChannel's Secret; this
+       release's channel-reader leaves that channel out, logs it, and serves
+       the others.
+
+    If HCC rolls out before step 2, every reader ServiceAccount, Role and
+    RoleBinding call in the channels namespace answers 403 until the Role is
+    applied. The HCC log has the error and HCC records
+    `channel_reader_reconcile_failed`; no new reader Deployment is created,
+    none is scaled or rolled, and a credential rotation is logged but not
+    rolled out. Host deletes and the orphan sweep fail on the same 403 after
+    their other deletes ran, and HCC retries them. A missing Host Secret is
+    reported as a reconcile exception instead of `SecretNotFound`. Reader pods
+    that are already running keep the shared ServiceAccount and keep serving.
+    If the `communicationchannels/status` rule is missing, HCC logs each
+    refused status write and the reader result is unchanged. If the CRD is
+    still the previous one, the API server drops the status, so the Control
+    UI credentials badge stays `Unknown`.
+
   - HCC refuses to start unless
     `CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL=signed-assertion-v1`.
     `deploy/base/control-plane/host-context-controller.yaml` sets it. An
@@ -307,6 +463,14 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   the Hosts are new, every Host answers 401 until HCC has replaced them all.
   Roll back by hand in this order: HCC, wait until the label check below
   lists nothing, then RPC Proxy, then control-api.
+  - If you already deleted the retired shared channel-reader RBAC objects,
+    re-apply them before you roll HCC back. **Retired shared channel-reader
+    RBAC** below says how, and which file not to apply whole.
+  - After HCC rolls back, ignore the `SecretResolved` condition on
+    CommunicationChannels. An earlier HCC does not write it, so the last value
+    stays: a channel can still read `SecretFound`, and Control UI can still show
+    **Credentials ready**, after its Secret is gone. HCC of this release
+    corrects the conditions when it runs again.
   - Roll HCC back to its previous Deployment revision, which restores image,
     env and labels together:
     `kubectl --context "$KCTX" -n control-plane rollout undo deployment/host-context-controller --to-revision=<n>`.
@@ -398,6 +562,57 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   with `CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL=dedicated-header-v1` writes
   Host pods that require the Secret, and that RPC Proxy build uses the key
   only for V2 Host traffic (it starts without it).
+- **Retired shared channel-reader RBAC.** This release no longer ships the
+  five objects the channel-reader pods shared: ServiceAccount
+  `clerum-channel-reader`, Role and RoleBinding
+  `clerum-channel-reader-secrets` (namespace `channels`), and ClusterRole and
+  ClusterRoleBinding `clerum-channel-reader`. An overlay apply does not delete
+  them. The previous HCC writes `serviceAccountName: clerum-channel-reader`
+  into every reader Deployment, so keep the five objects until the rollback
+  window closes, then delete them, and only when this check passes:
+
+  ```bash
+  kubectl --context "$KCTX" -n channels get pods -l app=channel-reader \
+    -o custom-columns='POD:.metadata.name,HOST:.metadata.labels.clerum\.io/host,SA:.spec.serviceAccountName'
+  ```
+
+  It passes when every listed pod's `SA` is `channel-reader-<HOST>` for its
+  own `HOST`, and no pod runs as `clerum-channel-reader`. The check reads the
+  pods, not the Deployment templates: a template changes before its pods do,
+  and a pod of an old ReplicaSet that is still terminating stays in the list
+  until it is gone, so a stalled rollout fails the check. An empty list passes
+  only when no Host has channels. Then delete the five objects by name:
+
+  ```bash
+  kubectl --context "$KCTX" -n channels delete serviceaccount clerum-channel-reader
+  kubectl --context "$KCTX" -n channels delete rolebinding clerum-channel-reader-secrets
+  kubectl --context "$KCTX" -n channels delete role clerum-channel-reader-secrets
+  kubectl --context "$KCTX" delete clusterrolebinding clerum-channel-reader
+  kubectl --context "$KCTX" delete clusterrole clerum-channel-reader
+  ```
+
+  A rollback after the deletion first re-applies the five objects from the
+  previous release's `deploy/base` (`deploy/base/channels/channel-reader.yaml`,
+  `deploy/base/channels/rbac.yaml`, `deploy/base/cluster-wide/clusterroles.yaml`
+  and `deploy/base/cluster-wide/clusterrolebindings.yaml`, for example with
+  `deploy/scripts/bootstrap-rbac.sh` and `kubectl apply -f` run from a checkout
+  of that release), and only then rolls the previous HCC image. From
+  `channel-reader.yaml` apply only the ServiceAccount document: the file also
+  holds the ConfigMap `clerum-channel-reader-config`, and its base values would
+  replace the ones your overlay sets. Without the
+  ServiceAccount the API server refuses the pods the previous HCC creates, and
+  without the Roles a reader pod on that ServiceAccount cannot list
+  CommunicationChannels or read their Secrets.
+
+  If your reader image is private and you added `imagePullSecrets` to
+  ServiceAccount `clerum-channel-reader`, they do not carry over: HCC creates
+  each `channel-reader-<HOST>` ServiceAccount without `imagePullSecrets` and
+  sets none on the reader Deployment. Give the nodes read access to the
+  registry before this rollout. Otherwise add the `imagePullSecrets` to every
+  `channel-reader-<HOST>` ServiceAccount, also for each Host created later, and
+  delete the reader pods created before you did: a pod takes them from its
+  ServiceAccount only when it is created. HCC keeps them, because it never
+  updates a reader ServiceAccount that exists.
 - **Key sync after every overlay apply.** From this release every Desktop →
   Host route depends on `CLERUM_AUTH_JWT_PUBLIC_KEY` in `mcp-host-config`;
   before it, only `POST /v1/runtime/compact` and session search did. An
@@ -468,7 +683,8 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    [`deploy/scripts/gen-jwt-keys.sh`](../../deploy/scripts/gen-jwt-keys.sh)
    with `CONTEXT="$KCTX"`. It creates the four RSA-4096 key pairs
    (session, rpc, admin, wrc), the OAuth state HMAC and encryption key, the
-   Control UI CSRF secret, the prompt-history encryption key, and the
+   Control UI CSRF secret, the prompt-history encryption key, the session
+   catalog title key (`SESSION_CATALOG_TITLE_ENCRYPTION_KEY`), and the
    Secrets and public-key ConfigMaps that carry them. Then run
    [`deploy/scripts/apply-inter-service-tokens.sh`](../../deploy/scripts/apply-inter-service-tokens.sh)
    for the service-to-service tokens with the same explicit context:

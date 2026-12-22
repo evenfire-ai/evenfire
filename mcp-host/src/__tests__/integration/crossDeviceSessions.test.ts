@@ -60,7 +60,8 @@ function makeApp(convManager: ConversationManager) {
     redactToolError: (_toolName, rawError) => rawError,
     redactTitle: rawTitle => rawTitle,
     // No Host approval config and no Host model, as main.ts reports them.
-    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
+    openHelperCard: () => undefined,
     sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
   })
   const handlers = makeHandlers({

@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 afterEach(() => {
@@ -25,7 +25,7 @@ it.each(
     ])
   }
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const gate = deferred<void>()
   const entered = deferred<void>()
   clerum.chat.setLastActive.mockImplementationOnce(async () => {
@@ -93,7 +93,7 @@ it.each(['imperative', 'sidebar'] as const)(
     const clerum = installMockClerum()
     await clerum.chat.create('agent-x', 'requested')
     const controller = renderController({ loadMenuData: false })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     const gate = deferred<void>()
     clerum.chat.setLastActive.mockImplementationOnce(() => gate.promise)
     let request!: Promise<void>
@@ -110,7 +110,7 @@ it.each(['imperative', 'sidebar'] as const)(
       controller.rerender({ navItem: DESKTOP_ROUTES.chat })
     })
     const observed = request.catch(cause => cause)
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     act(() => controller.rerender({ navItem: DESKTOP_ROUTES.agents }))
     await waitFor(() => expect(controller.result.current.activeChatId).toBeNull())
     const error = new Error('coalesced failure')
@@ -134,7 +134,7 @@ it('a coalesced sidebar failure without cancellation reports exactly once', asyn
   ])
   clerum.chat.getIndex.mockImplementation(clerum.readIndex)
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const gate = deferred<void>()
   clerum.chat.setLastActive.mockImplementationOnce(() => gate.promise)
   let request!: Promise<void>
@@ -143,7 +143,7 @@ it('a coalesced sidebar failure without cancellation reports exactly once', asyn
     request = controller.result.current.handleSelectChat('requested')
     controller.rerender({ navItem: DESKTOP_ROUTES.chat })
   })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   expect(controller.result.current.chatMessagesLoading).toBe(true)
   await act(async () => {
     gate.reject(new Error('current sidebar coalesced failure'))
@@ -167,7 +167,7 @@ it('cancelled coalesced waiter cannot report or settle a superseding imperative 
   }
   clerum.chat.getIndex.mockImplementation(clerum.readIndex)
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const first = deferred<void>()
   const next = deferred<void>()
   const successorEntered = deferred<void>()
@@ -181,7 +181,7 @@ it('cancelled coalesced waiter cannot report or settle a superseding imperative 
     controller.rerender({ navItem: DESKTOP_ROUTES.chat })
   })
   const observed = request.catch(error => error)
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   act(() => controller.rerender({ navItem: DESKTOP_ROUTES.agents }))
   await waitFor(() => expect(controller.result.current.activeChatId).toBeNull())
   clerum.chat.setLastActive.mockImplementationOnce(async () => {

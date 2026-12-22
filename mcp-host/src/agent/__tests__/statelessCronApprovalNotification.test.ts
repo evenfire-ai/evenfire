@@ -9,10 +9,19 @@ import { describe, expect, it } from 'vitest'
 import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import { STATELESS_CRON_APPROVAL_PROMPT } from '../../core/extensions/mcpApprovalGateController'
 import type { PendingApproval } from '../../core/types'
-import { AgentStateMachine } from '../stateMachine'
+import {
+  AgentStateMachine,
+  type ApprovalPromptAddressing,
+  DEFAULT_APPROVAL_PROMPT_ADDRESSING,
+} from '../stateMachine'
 
 type NotificationBuilder = {
-  buildApprovalNotification(approval: PendingApproval, userId: string, channelType?: string): string
+  buildApprovalNotification(
+    approval: PendingApproval,
+    userId: string,
+    channelType: string | undefined,
+    addressing: ApprovalPromptAddressing
+  ): string
 }
 
 /**
@@ -26,7 +35,13 @@ function buildNotification(
   channelType?: string
 ): string {
   const proto = AgentStateMachine.prototype as unknown as NotificationBuilder
-  return proto.buildApprovalNotification.call({ approvalConfig }, approval, 'user-1', channelType)
+  return proto.buildApprovalNotification.call(
+    { approvalConfig },
+    approval,
+    'user-1',
+    channelType,
+    DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  )
 }
 
 function makeApproval(overrides: Partial<PendingApproval> = {}): PendingApproval {
