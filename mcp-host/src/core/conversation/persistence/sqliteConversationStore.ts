@@ -64,6 +64,7 @@ import {
 import type { PersistQueue } from './persistQueue'
 import { CacheOverflowError, PinnedLRUMap } from './pinnedLruMap'
 import {
+  type ReconstructResult,
   groupMessagesIntoTurns,
   parseModelSelections,
   reconstructConversation,
@@ -334,7 +335,8 @@ export class SqliteConversationStore implements ConversationStore {
       rehydrationDurationHistogram?.labels('hit').observe(seconds)
       return raced
     }
-    const { conversation, highestOrdinal, highestTurnNumber } = reconstructConversation(persisted)
+    const reconstructed = reconstructConversation(persisted)
+    const { conversation, highestOrdinal } = reconstructed
     const pinned = conversation.state !== 'idle' || conversation.pending_approval !== undefined
     try {
       this.cache.set(sessionKey, conversation, { pinned })
@@ -359,7 +361,7 @@ export class SqliteConversationStore implements ConversationStore {
     this.sessionKeyById.set(conversation.id, sessionKey)
     this.ordinals.set(conversation.id, {
       nextOrdinal: highestOrdinal + 1,
-      nextTurnNumber: Math.max(highestTurnNumber + 1, 1),
+      nextTurnNumber: this.resumedTurnCounter(reconstructed),
     })
     pinnedCountGauge?.set(this.cache.pinnedCount())
     const seconds = Number(process.hrtime.bigint() - start) / 1e9
@@ -383,13 +385,14 @@ export class SqliteConversationStore implements ConversationStore {
     for (const row of rows) {
       const key = row.session.session_key
       if (this.cache.has(key)) continue
-      const { conversation, highestOrdinal, highestTurnNumber } = reconstructConversation(row)
+      const reconstructed = reconstructConversation(row)
+      const { conversation, highestOrdinal } = reconstructed
       const pinned = conversation.state !== 'idle' || conversation.pending_approval !== undefined
       this.cache.set(key, conversation, { pinned })
       this.sessionKeyById.set(conversation.id, key)
       this.ordinals.set(conversation.id, {
         nextOrdinal: highestOrdinal + 1,
-        nextTurnNumber: Math.max(highestTurnNumber + 1, 1),
+        nextTurnNumber: this.resumedTurnCounter(reconstructed),
       })
     }
     pinnedCountGauge?.set(this.cache.pinnedCount())
@@ -575,7 +578,7 @@ export class SqliteConversationStore implements ConversationStore {
         this.sessionKeyById.set(conv.id, sessionKey)
         this.ordinals.set(conv.id, {
           nextOrdinal: reconstructed.highestOrdinal + 1,
-          nextTurnNumber: Math.max(reconstructed.highestTurnNumber + 1, 1),
+          nextTurnNumber: this.resumedTurnCounter(reconstructed),
         })
       } else {
         this.cache.pin(sessionKey)
@@ -899,8 +902,13 @@ export class SqliteConversationStore implements ConversationStore {
     const state = this.ordinals.get(conv.id) ?? this.initOrdinalState(conv.id)
     // Reserve before the durability await. If persistTurnComplete already
     // reserved this completed turn, keep that reservation rather than skipping
-    // another number while failing the same in-RAM turn.
-    state.nextTurnNumber = Math.max(state.nextTurnNumber, conv.turns.length + 1)
+    // another number while failing the same in-RAM turn. After a cold load the
+    // counter sits on the open turn's stored number, which can exceed the turn count.
+    state.nextTurnNumber = Math.max(
+      state.nextTurnNumber,
+      conv.turns.length + 1,
+      (conv.turns.at(-1)?.number ?? 0) + 1
+    )
     await this.persistQueue.enqueueSync(
       {
         kind: 'update_session_state',
@@ -1148,6 +1156,24 @@ export class SqliteConversationStore implements ConversationStore {
     const sessionKey = this.sessionKeyById.get(conv.id)
     if (sessionKey) this.reconcilePinning(sessionKey, conv)
     const deniedToolsJson = decision === 'cancel' ? undefined : serializeDenials(conv)
+    if (decision === 'cancel') {
+      // Today only SqliteColdStartLoader.releaseDropped reaches this arm: its cold
+      // load left the counter on the dropped (last) turn, so the next turn starts one
+      // past that turn's number. clearPendingApproval does not reach it, because
+      // cancelTurn has already cleared pending_approval. The max is defensive: a
+      // cancel resolution after persistTurnCancel advanced the counter leaves it.
+      // Both arms adjust an existing counter only: a conversation returned uncached
+      // (CacheOverflowError in getOrLoad) has none, and creating one here would leak.
+      const state = this.ordinals.get(conv.id)
+      if (state) {
+        state.nextTurnNumber = Math.max(state.nextTurnNumber, (conv.turns.at(-1)?.number ?? 0) + 1)
+      }
+    } else if (decision === 'deny') {
+      // A deny needs AwaitingApproval, so no cancel or completion has advanced the
+      // counter and the denied turn's user row sits at it: the next turn is one past.
+      const state = this.ordinals.get(conv.id)
+      if (state) state.nextTurnNumber = Math.max(state.nextTurnNumber + 1, conv.turns.length + 1)
+    }
     try {
       await this.persistQueue.enqueueSync(
         {
@@ -1355,6 +1381,19 @@ export class SqliteConversationStore implements ConversationStore {
   }
 
   // ─── Internals ──────────────────────────────────────────────────────
+
+  /**
+   * Turn counter for a session rebuilt from disk. An open turn (processing or
+   * awaiting approval) already has its user row stored at the highest turn
+   * number, so its reply and cancel rows must reuse that number; only an idle
+   * session continues at the next one.
+   */
+  private resumedTurnCounter(reconstructed: ReconstructResult): number {
+    if (reconstructed.conversation.state !== ConversationState.Idle) {
+      return Math.max(reconstructed.highestTurnNumber, 1)
+    }
+    return Math.max(reconstructed.highestTurnNumber + 1, 1)
+  }
 
   private initOrdinalState(sessionId: string): SessionOrdinalState {
     const state: SessionOrdinalState = { nextOrdinal: 0, nextTurnNumber: 1 }

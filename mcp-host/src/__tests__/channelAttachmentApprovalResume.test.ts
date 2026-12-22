@@ -1657,6 +1657,97 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
+  it('a decision after a cold boot stores its reply in the open turn, and the next turn matches RAM', async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && last.content.includes('GATE')) {
+        return {
+          content: null,
+          tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      if (last?.role === 'tool') return { content: 'resumed-reply-48' }
+      if (last?.content.includes('third message')) return { content: 'third-reply-48' }
+      return { content: 'first-reply-48' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const keyA = 'S48:slack:C48|cc=channels/slack-bot:default'
+    const incoming = (content: string, messageId: string): IncomingMessage => ({
+      content,
+      channelType: 'slack',
+      channelId: 'C48',
+      sender: 'S48',
+      timestamp: new Date().toISOString(),
+      messageId,
+      hostRef: 'ns/host-appr',
+      admittedLinkedUserId: 'linked-user-a',
+      providerIdentity: makeIdentity('slack', 'S48', 'C48', 'W48'),
+    })
+    const pod1 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    let requestId: string
+    try {
+      const first = await pod1.send(incoming('first message', 'm-48-1'))
+      expect(first.status).toBe('completed')
+      const suspended = await pod1.send(incoming('GATE before the restart', 'm-48-2'))
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+    } finally {
+      await pod1.coldCrash()
+    }
+
+    const pod2 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    try {
+      const idle = () =>
+        (
+          pod2.storeHandle.worker.db
+            .prepare('SELECT state FROM sessions WHERE session_key = ?')
+            .get(keyA) as { state: string }
+        ).state
+      await pod2.agent.bootstrap()
+      expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+
+      const decision = await pod2.agent.handleApproval('S48', requestId, true, 'slack', 'C48')
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(idle()).toBe('idle'))
+
+      const third = pod2.sendAsync(incoming('third message', 'm-48-3'))
+      await vi.waitFor(() => expect(pod2.lifecycle.getStatus(third.taskId!)).toBe('completed'))
+      await vi.waitFor(() => expect(idle()).toBe('idle'))
+
+      const rows = pod2.storeHandle.worker.db
+        .prepare(
+          `SELECT m.role AS role, m.content AS content, m.turn_number AS turn
+             FROM messages m JOIN sessions s ON s.id = m.session_id
+            WHERE s.session_key = ? ORDER BY m.ordinal`
+        )
+        .all(keyA) as Array<{ role: string; content: string | null; turn: number }>
+      const turnOf = (role: string, content: string) =>
+        rows.find(r => r.role === role && r.content === content)?.turn
+      expect({
+        second: {
+          user: turnOf('user', 'GATE before the restart'),
+          reply: turnOf('assistant', 'resumed-reply-48'),
+        },
+        third: {
+          user: turnOf('user', 'third message'),
+          reply: turnOf('assistant', 'third-reply-48'),
+        },
+      }).toEqual({ second: { user: 2, reply: 2 }, third: { user: 3, reply: 3 } })
+
+      const conversation = await pod2.agent
+        .getConversationManager()
+        .getSessionByKeyForUserAsync(keyA, 'S48')
+      expect(conversation?.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await pod2.shutdown()
+    }
+  })
+
   it('approval-mode command first: the fixed reply writes no row, the first task through CC A writes the per-CC row, and a cold boot loads its approval', async () => {
     const responder = async (messages: ChatMessage[]) => {
       const last = messages[messages.length - 1]
