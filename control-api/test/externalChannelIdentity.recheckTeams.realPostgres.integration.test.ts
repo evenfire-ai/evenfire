@@ -478,19 +478,47 @@ describeRealPostgres('Teams email link recheck (real PostgreSQL)', () => {
         expect(providerCalls()).toEqual(MEMBER_ASKED)
       })
 
-      it.each([
+      it.each<{ cause: string; label: string; answer: TeamsFakeAnswer }>([
         {
           cause: 'external_tenant',
-          label: 'another tenant',
-          overrides: { tenantId: OTHER_TENANT },
+          label: 'an answer with another tenant',
+          answer: member({ tenantId: OTHER_TENANT }),
         },
-        { cause: 'no_email', label: 'an empty email', overrides: { email: '' } },
-        { cause: 'no_email', label: 'no email', overrides: { email: undefined } },
+        {
+          cause: 'no_email',
+          label: 'an answer with an empty email',
+          answer: member({ email: '' }),
+        },
+        {
+          cause: 'no_email',
+          label: 'an answer with no email',
+          answer: member({ email: undefined }),
+        },
+        {
+          cause: 'member_not_found',
+          label: 'a 404 MemberNotFoundInConversation',
+          answer: connectorError(404, 'MemberNotFoundInConversation'),
+        },
+        {
+          cause: 'member_mismatch',
+          label: 'an answer with another object id',
+          answer: member({ aadObjectId: TEAMS_FIXTURE.otherObjectUserId }),
+        },
+        ...(['aadObjectId', 'tenantId', 'userRole'] as const).flatMap(field =>
+          [
+            { label: `an answer without ${field}`, value: undefined },
+            { label: `an answer with a blank ${field}`, value: '  ' },
+          ].map(({ label, value }) => ({
+            cause: 'incomplete_answer',
+            label,
+            answer: member({ [field]: value }),
+          }))
+        ),
       ])(
-        'keeps and stamps the link, with one log line: $cause, an answer with $label',
-        async ({ cause, overrides }) => {
+        'keeps and stamps the link, with one log line: $cause, $label',
+        async ({ cause, answer }) => {
           const linked = await linkMember({ admittedBy })
-          botFake.setMemberAnswer(member(overrides))
+          botFake.setMemberAnswer(answer)
           logs = captureLogs()
 
           expect(await sendMessage()).toEqual({ status: 200, body: { userId: linked.userId } })
@@ -507,6 +535,10 @@ describeRealPostgres('Teams email link recheck (real PostgreSQL)', () => {
           expect(await pauses()).toEqual([])
           expect(await endEvents(linked.identityId)).toEqual([])
           expectOneLineFor(cause)
+
+          // Checked within the day: the next message asks nobody.
+          expect(await sendMessage()).toEqual({ status: 200, body: { userId: linked.userId } })
+          expect(providerCalls()).toEqual(MEMBER_ASKED)
         }
       )
 
@@ -514,7 +546,6 @@ describeRealPostgres('Teams email link recheck (real PostgreSQL)', () => {
         cause: string
         label: string
         arrange?: () => void
-        answer?: TeamsFakeAnswer
         serviceUrl?: string | null
         calls: ProviderCalls
         // The ownership check and the access check read the channel once each;
@@ -545,38 +576,11 @@ describeRealPostgres('Teams email link recheck (real PostgreSQL)', () => {
           calls: NO_CALLS,
           channelReads: 2,
         },
-        {
-          cause: 'member_not_found',
-          label: 'a 404 MemberNotFoundInConversation',
-          answer: connectorError(404, 'MemberNotFoundInConversation'),
-          calls: MEMBER_ASKED,
-          channelReads: 3,
-        },
-        {
-          cause: 'member_mismatch',
-          label: 'an answer with another object id',
-          answer: member({ aadObjectId: TEAMS_FIXTURE.otherObjectUserId }),
-          calls: MEMBER_ASKED,
-          channelReads: 3,
-        },
-        ...(['aadObjectId', 'tenantId', 'userRole'] as const).flatMap(field =>
-          [
-            { label: `an answer without ${field}`, value: undefined },
-            { label: `an answer with a blank ${field}`, value: '  ' },
-          ].map(({ label, value }) => ({
-            cause: 'incomplete_answer',
-            label,
-            answer: member({ [field]: value }),
-            calls: MEMBER_ASKED,
-            channelReads: 3,
-          }))
-        ),
       ])(
         'keeps the link without a stamp or a pause, with one log line: $cause, $label',
-        async ({ cause, arrange, answer, serviceUrl, calls, channelReads }) => {
+        async ({ cause, arrange, serviceUrl, calls, channelReads }) => {
           const linked = await linkMember({ admittedBy })
           arrange?.()
-          if (answer) botFake.setMemberAnswer(answer)
           logs = captureLogs()
 
           expect(await sendMessage({ serviceUrl })).toEqual({

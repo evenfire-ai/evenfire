@@ -1498,17 +1498,18 @@ From the control-api rollout:
 - control-api checks an email link at the person's next message or approval
   decision, and again when a day has passed since the link was made or last
   checked. No link has a check time after the migration, so the first use of
-  each one is checked. An answer without an email, or from another workspace or
-  tenant, counts as a check and keeps the link.
+  each one is checked. An answer that does not give the person's email counts as
+  a check and keeps the link: one without an email, from another workspace or
+  tenant, with incomplete account data, or saying that the person is not found.
 - The link ends when Slack or Teams reports an email that is not the person's
   Evenfire email, or reports the account as a guest. For Slack it also ends for
   a bot or a deactivated account. That message or decision is refused as one
   from an unlinked account. The account is not linked by email again; the
   person links it with a code from Profile.
 - The link is also kept when the check cannot be completed: a failed request,
-  a missing `users:read.email` scope, a Slack user the bot cannot see, or a Teams
-  conversation that cannot answer. The person's next message or decision then
-  asks again, unless lookups through that communication channel are paused.
+  a missing `users:read.email` scope, or a Teams request without a usable service
+  URL. The person's next message or decision then asks again, unless lookups
+  through that communication channel are paused.
 - After a failed request or without the scope, control-api sends no email lookup
   through that communication channel for 60 seconds. When Slack names a wait time
   in `Retry-After`, that time is used instead, up to 10 minutes. A Slack user the

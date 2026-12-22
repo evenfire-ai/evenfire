@@ -547,7 +547,7 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
           `a sender Slack does not find (${how})`,
           {
             answers: { failure: { method: 'users.info', how } },
-            checked: 'due',
+            checked: 'now',
             calls: ONE_LOOKUP,
             logged: 'sender_not_found',
             pause: [],
@@ -592,7 +592,7 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
         if (expected.logged) expect(linesNaming(expected.logged)).toHaveLength(1)
       })
 
-      it('asks Slack again at the next message when the sender was not found', async () => {
+      it('does not ask Slack again within the day when the sender was not found', async () => {
         const link = await dueEmailLink()
         slack.failure = { method: 'users.info', how: 'user_not_found' }
         const linked = { status: 200, body: { userId: link.userId } }
@@ -600,8 +600,8 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
         expect(await sendMessage({ providerChannelId })).toEqual(linked)
         expect(callCounts().info).toBe(1)
         expect(await sendMessage({ providerChannelId })).toEqual(linked)
-        expect(callCounts().info).toBe(2)
-        expect(await stateOf(link)).toEqual(keptState('due'))
+        expect(callCounts().info).toBe(1)
+        expect(await stateOf(link)).toEqual(keptState('now'))
       })
 
       const ended: Array<[string, () => Promise<Partial<SlackAnswers>>]> = [

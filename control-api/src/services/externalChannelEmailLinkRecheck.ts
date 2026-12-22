@@ -238,14 +238,15 @@ function slackFinding(lookup: Awaited<ReturnType<typeof lookupSlackSenderEmail>>
       return { action: 'compare', providerEmail: lookup.email }
     case 'not_email_linkable':
       return { action: 'end', outcome: { kind: 'not_email_linkable' } }
+    // Slack answered about the sender, so asking again within the day would cost
+    // a call per message for the same answer.
     case 'external_team':
     case 'no_email':
-      return { action: 'keep', cause: lookup.kind, stamp: true, failure: null }
-    // Not stamped: another channel's bot, of the link's workspace, can check it,
-    // or Slack did not show this bot the sender, which does not say that the link
-    // is wrong.
-    case 'workspace_mismatch':
     case 'sender_not_found':
+      return { action: 'keep', cause: lookup.kind, stamp: true, failure: null }
+    // Not stamped: Slack was not asked about the sender, and another channel's
+    // bot, of the link's workspace, can check the link.
+    case 'workspace_mismatch':
       return { action: 'keep', cause: lookup.kind, stamp: false, failure: null }
     case 'permission_missing':
       return {
@@ -276,16 +277,18 @@ function teamsFinding(lookup: TeamsMemberCause): LinkFinding {
       return { action: 'compare', providerEmail: lookup.email }
     case 'not_email_linkable':
       return { action: 'end', outcome: { kind: 'not_email_linkable' } }
+    // Bot Connector answered about the member, so asking again within the day
+    // would cost two calls per message for the same answer.
     case 'external_tenant':
     case 'no_email':
-      return { action: 'keep', cause: lookup.kind, stamp: true, failure: null }
-    // Not stamped: the next request that carries a usable address and
-    // conversation checks the link again.
-    case 'tenant_mismatch':
-    case 'address_unusable':
     case 'member_not_found':
     case 'member_mismatch':
     case 'incomplete_answer':
+      return { action: 'keep', cause: lookup.kind, stamp: true, failure: null }
+    // Not stamped: the provider was not asked, and the next request with a usable
+    // address and the channel's tenant checks the link.
+    case 'tenant_mismatch':
+    case 'address_unusable':
       return { action: 'keep', cause: lookup.kind, stamp: false, failure: null }
     case 'failed':
       return {
