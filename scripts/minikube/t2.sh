@@ -124,8 +124,13 @@ run_t0() {
   if [ -n "$T2_T0_COMMAND" ]; then
     t2_run_outside_lease bash -c "$T2_T0_COMMAND"
   fi
-  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh"
-  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh"
+  # Fixtures exercise real launchers with stubbed commands. Label their output
+  # so a simulated T1 or sync cannot be mistaken for a second live run.
+  local label_contract='{ print "[minikube-t0] contract | " $0; fflush() }'
+  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh" 2>&1 |
+    awk "$label_contract" || return $?
+  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh" 2>&1 |
+    awk "$label_contract" || return $?
   T2_T0_STATUS=PASS
   t2_evidence_write T0 PASS "syntax, ShellCheck when available, affected package test/build/typecheck, contract, and diff checks passed; duration=$((SECONDS - phase_started_seconds))s"
 }

@@ -458,6 +458,9 @@ TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
   [private PostgreSQL lane](password-recovery-private-postgres.md), reported as
   `NOT_RUN` by T1. A T1 pass does not verify Member Registration integration.
 
+  Lines prefixed with `[minikube-t0] contract |` come from test fixtures.
+  A simulated PostgreSQL launch or sync on those lines is part of T0.
+  The live T1 lane starts at `[minikube-t2] T1: Real PostgreSQL suites`.
   Both `make minikube-t2` and `make minikube-t2-real-postgres` show T1
   preflight, database setup, file progress and cleanup. Each file emits
   `start`, a `running` update every 30 seconds and a result. These lines

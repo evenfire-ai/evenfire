@@ -156,8 +156,13 @@ test "$MINIKUBE_PROFILE" = "$T2_CONTEXT"
 test "$CONTROL_API_REAL_PG_CONTEXT" = "$T2_CONTEXT"
 printf '%064x\n' 42 >&3
 STUB_T0
-  : >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh"
-  : >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh"
+  cat >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh" <<'STUB_CONTRACT'
+echo '[minikube-t1] running simulated suite'
+exit "${T0_FIXTURE_CONTRACT_EXIT:-0}"
+STUB_CONTRACT
+  cat >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh" <<'STUB_HANDOFF'
+echo '[pre-gate-sync] simulated setup' >&2
+STUB_HANDOFF
   t2_marker_check() { return 0; }
   make() {
     [[ "$MINIKUBE_PROFILE" == "$T2_CONTEXT" && "$CONTROL_API_REAL_PG_CONTEXT" == "$T2_CONTEXT" ]] ||
@@ -165,7 +170,22 @@ STUB_T0
     [[ "$T2_MCP_UNIT_INPUTS" == "$(printf '%064x' 42)" ]] ||
       fail 'pre-gate did not receive the passing T0 receipt'
   }
-  run_t0
+  run_t0 >"$WORK/t0.log" 2>&1
+  grep -Fxq '[minikube-t0] contract | [minikube-t1] running simulated suite' "$WORK/t0.log" ||
+    fail 'T0 printed a fixture as a live T1 suite'
+  grep -Fxq '[minikube-t0] contract | [pre-gate-sync] simulated setup' "$WORK/t0.log" ||
+    fail 'T0 did not label the setup fixture on stderr'
+  if grep -Eq '^\[(minikube-t1|pre-gate-sync)\]' "$WORK/t0.log"; then
+    fail 'a T0 fixture duplicated a real phase marker'
+  fi
+  contract_status=0
+  (T0_FIXTURE_CONTRACT_EXIT=17 run_t0) >"$WORK/failed-contract.log" 2>&1 || contract_status=$?
+  [[ "$contract_status" == 17 ]] || fail "expected contract exit 17, got $contract_status"
+  grep -Fxq '[minikube-t0] contract | [minikube-t1] running simulated suite' "$WORK/failed-contract.log" ||
+    fail 'the failing fixture did not run'
+  if grep -Fq 'simulated setup' "$WORK/failed-contract.log"; then
+    fail 'T0 continued after a failed contract'
+  fi
   run_pre_gate
 )
 printf '%s\n' 'PASS: T0 receipt and pre-gate use the same resolved context'
