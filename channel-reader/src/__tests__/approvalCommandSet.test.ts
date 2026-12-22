@@ -174,6 +174,7 @@ describe('channel-reader approval command set', () => {
         await instrumentedReader()
 
       await reader.handleSlackHandoff(slackHandoff(index, text, false))
+      await reader.flushConversationQueues()
 
       expect(rpc.authorizeProviderMessage, text).toHaveBeenCalledOnce()
       expect(handleApprovalCommand, text).not.toHaveBeenCalled()

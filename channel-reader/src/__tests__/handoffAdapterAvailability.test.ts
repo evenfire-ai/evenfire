@@ -64,7 +64,7 @@ type AuthAnswer = Record<string, unknown>
 type SlackApiListener = {
   /** Bearer token of each `auth.test` request, in arrival order. */
   authTests: string[]
-  /** Paths of every other request; the tests mock every other Slack call. */
+  /** Paths of every other request; the tests mock every other Slack call but the name lookup. */
   otherPaths: string[]
   close: () => Promise<void>
 }
@@ -430,7 +430,8 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
       await vi.waitFor(() => expect(editMessage).toHaveBeenCalledTimes(1))
       expect(editMessage.mock.calls[0]?.[2]).toBe('fixture reply')
       expect(editMessage.mock.contexts[0]).toBe(rebuilt)
-      expect(api.otherPaths).toEqual([])
+      // The sender's name, asked once for the one message forwarded.
+      expect(api.otherPaths).toEqual(['/api/users.info'])
     } finally {
       releaseSecondAuthTest.resolve()
       config.devMode = savedDevMode
@@ -713,7 +714,8 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
       await vi.waitFor(() => expect(editMessage).toHaveBeenCalledTimes(1))
       expect(editMessage.mock.calls[0]?.[2]).toBe('fixture reply')
       expect(editMessage.mock.contexts[0]).toBe(adapter)
-      expect(api.otherPaths).toEqual([])
+      // The sender's name, asked once for the one message forwarded.
+      expect(api.otherPaths).toEqual(['/api/users.info'])
     } finally {
       await api.close()
     }

@@ -66,7 +66,12 @@ import {
   slackContextFailureReplyText,
   slackContextReadKind,
 } from './slackContextRead'
-import { noSlackNames } from './slackNames'
+import {
+  type SlackDeliveryNames,
+  nameSlackDelivery,
+  newSlackUserLookupBudget,
+  noSlackNames,
+} from './slackNames'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -3039,6 +3044,7 @@ export class ChannelReader {
         }
 
         const lookUpSlackNames = adapter?.lookUpNames?.bind(adapter) ?? noSlackNames
+        let slackNames: SlackDeliveryNames | null = null
 
         // Slack context read (PR11): a mention outside a 1:1 DM reads its thread
         // or channel before the hand-off. A failed read ends the message here:
@@ -3094,6 +3100,29 @@ export class ChannelReader {
               continue
             }
             runtimeMsg = { ...runtimeMsg, channelContext: read.channelContext }
+            slackNames = read.names
+          }
+        }
+
+        // Every other Slack message is named here, right before the forward.
+        // mcp-host takes the names only beside a provider identity, which every
+        // hand-off carries; only a hand-built message can lack it.
+        if (msg.channelType === 'slack' && msg.providerIdentity) {
+          slackNames ??= await nameSlackDelivery(
+            {
+              senderId: msg.sender,
+              authorIds: [],
+              texts: [runtimeMsg.content],
+              readChannelId: null,
+            },
+            lookUpSlackNames,
+            newSlackUserLookupBudget()
+          )
+          const readableContent = slackNames.replaceMentions(runtimeMsg.content)
+          runtimeMsg = {
+            ...runtimeMsg,
+            senderName: slackNames.labelOf(msg.sender),
+            ...(readableContent !== runtimeMsg.content ? { readableContent } : {}),
           }
         }
 

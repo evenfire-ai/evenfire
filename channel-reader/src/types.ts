@@ -350,6 +350,13 @@ export interface Message {
   /** The Slack context read's body, sent to mcp-host as `channelContext`. */
   channelContext?: SlackChannelContextV1
   /**
+   * Slack only: the sender's label and, when it differs from `content`, that
+   * text with its mentions replaced by names. Sent to mcp-host beside `sender`
+   * and `content`, which stay as Slack sent them.
+   */
+  senderName?: string
+  readableContent?: string
+  /**
    * Telegram only: the forum topic the message was sent in, which is its
    * `message_thread_id` when `is_topic_message` is true. Absent for every
    * other message, including replies that carry a reply-chain
