@@ -8,6 +8,7 @@ import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
   type SlackAppPerChannelVerdict,
   checkSlackAppPerChannel,
+  isSlackChannel,
 } from '../../services/slackSharedWorkspaceCheck.js'
 import {
   ccCredentialsSecretName,
@@ -73,9 +74,9 @@ function quotedChannelNames(namespace: string, refs: string[]): string {
 /**
  * Answers a save that the one-Slack-app-per-channel check refuses, before
  * anything is written. Returns false when the check lets the save go on.
- * Used by the create and the credentials PUT, when the request carries
- * `slack-bot-token`, and by a create or a spec PUT that attaches a stored
- * credentials Secret.
+ * Used by the create and the credentials PUT that send `slack-bot-token` to a
+ * channel with Slack on, and by a create or a spec PUT that turns Slack on over
+ * a stored credentials Secret.
  */
 export function sendSlackAppCheckRefusal(
   res: Response,
@@ -90,9 +91,7 @@ export function sendSlackAppCheckRefusal(
       error:
         `This channel's bot token belongs to the same Slack app as the External channel ${names}. ` +
         'Each External channel needs its own Slack app. Enter the bot token of another Slack app in ' +
-        "this channel's credentials and save again. If a channel named here does not use Slack, " +
-        'clear its Slack bot token first: on its Edit page, choose Slack as the provider, clear the ' +
-        'token and save.',
+        "this channel's credentials and save again, or replace the bot token of the channel named here.",
       conflictingChannels: verdict.conflictingChannels,
     })
     return true
@@ -114,7 +113,9 @@ export function sendSlackAppCheckRefusal(
       'the credentials Secret of one of them. This request saved nothing. Try again.' +
       (unansweredChannels.length > 0
         ? ` External channels without an answer: ${quotedChannelNames(namespace, unansweredChannels)}. ` +
-          'If this error continues, replace or clear the Slack bot token of those channels.'
+          'If this error continues, replace or clear the Slack bot token of those channels, or remove ' +
+          "Slack from them; if control-api cannot read a channel's credentials Secret (log event " +
+          'slack_app_check_secret_unreadable), restore its access to that Secret instead.'
         : ''),
     ...(unansweredChannels.length > 0 ? { unansweredChannels } : {}),
   })
@@ -207,7 +208,7 @@ export function registerCommunicationChannelCredentialsRoutes(
         }
       }
       const botToken = data['slack-bot-token']
-      if (botToken !== undefined) {
+      if (botToken !== undefined && isSlackChannel(storedSpec)) {
         const slackAppVerdict = await checkSlackAppPerChannel(
           gateway,
           { namespace: ns, name },

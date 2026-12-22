@@ -226,78 +226,113 @@ request URL names one channel, so Slack delivers the app's events to only one
 of them. The app of a channel is the bot `user_id` that Slack's `auth.test`
 returns for the channel's bot token, not `slackSettings.workspaceId`.
 
-control-api checks this before anything is written (`checkSlackAppPerChannel`)
-whenever a create or a credentials PUT carries `slack-bot-token`, whether or
-not the channel is, or becomes, a Slack channel. It compares that token with
-every other channel stored in the same namespace as the channel being saved
-that holds a bot token, whatever providers that channel has. A channel holds
-the bot token of the Secret that its stored `spec.credentialsSecretRef` names.
-A create or a spec PUT that attaches a credentials Secret the stored channel did
-not reference is checked too, with the bot token that Secret holds: such a
-Secret can be left over after a Kubernetes call failed. A spec PUT that omits
-`credentialsSecretRef` on a channel without one attaches the Secret
-`cc-<name>-credentials` when it exists. Any other spec PUT makes no Slack call,
-including one that turns a channel into a Slack channel on a token stored
-earlier. A token stored by a create or a credentials PUT was checked then. A
-later create or credentials PUT of another channel in that namespace that
-carries a bot token is compared with it for as long as the channel's stored
-`spec.credentialsSecretRef` names the Secret that holds it. For a Slack channel
-stored without that reference, for example through GitOps, the token compared
-is the one of `cc-<name>-credentials`. A spec PUT that sends no `credentialsSecretRef` keeps the
-stored one, and a create or a PUT of a channel whose body has no `spec` object
-answers `422` with `spec is required` and writes nothing.
+control-api checks this before anything is written (`checkSlackAppPerChannel`),
+and only when a save makes a channel start using a bot token for Slack. A
+channel uses Slack when its spec has a non-empty `slack` list or one of the
+Slack settings `workspaceId`, `botHandle`, `replyOnlyWhenMentioned` or
+`replyInThreads`. The checked saves are:
 
-- `409 slack_app_shared`: another External channel uses the same Slack app.
-  `conflictingChannels` names it, as `namespace/name`. Enter the bot token of
-  another Slack app in this channel's credentials and save again. The channel
-  named can be one that does not use Slack but still holds a bot token, for
-  example after Slack was removed from it and its key was kept. In that case
-  clear its Slack bot token first: on its Edit page, choose Slack as the
-  provider, clear the token and save, or call
-  `DELETE /api/v1/admin/communication-channels/<name>/credentials/slack-bot-token`.
-  Then save this channel again. When the refused save sent no token, the token is
-  the one of a leftover Secret `cc-<name>-credentials` that no channel
-  references. No control-api route changes that Secret while no channel
-  references it: delete it with
-  `kubectl -n channels delete secret cc-<name>-credentials` and save again with
-  credentials.
+- a create whose `credentials` carry `slack-bot-token` and whose spec uses
+  Slack;
+- a credentials PUT that carries `slack-bot-token` to a channel whose stored
+  spec uses Slack;
+- a create without `credentials`, or a spec PUT, whose resulting spec uses Slack
+  and references a credentials Secret, when the stored channel did not use Slack
+  with that reference. The token checked is the one that Secret holds, and a
+  Secret without a bot token is not checked. This covers the PUT that turns
+  Slack on over a token stored earlier, and the first spec PUT of a Slack
+  channel stored without `credentialsSecretRef` (for example through GitOps),
+  which attaches `cc-<name>-credentials` when it exists.
+
+Every other save makes no Slack call and is never refused by this check: a bot
+token sent to a channel that does not use Slack is stored unchecked, and so is a
+spec PUT of a Slack channel that keeps its reference. The token is compared with
+every other channel of the same namespace that uses Slack, through the Secret
+its `spec.credentialsSecretRef` names, else `cc-<name>-credentials`. Channels
+that do not use Slack are not compared. A spec PUT that sends no
+`credentialsSecretRef` keeps the stored one, and a create or a PUT of a channel
+whose body has no `spec` object answers `422` with `spec is required` and writes
+nothing.
+
+Removing Slack from a channel takes it out of the comparison and keeps its
+Secret, so another channel can then be given the same Slack app. control-api
+delivers an app's events to the channel named in the app's event request URL,
+using that channel's stored Secret, whatever its Slack settings. After such a
+move, point the app's request URL at the channel that keeps the app; otherwise
+the old channel still receives the events and the new one receives none. Turning
+Slack on again on the old channel is checked, and answers `409 slack_app_shared`
+while the other channel still uses that app.
+
+- `409 slack_app_shared`: another External channel that uses Slack has the same
+  Slack app. `conflictingChannels` names it, as `namespace/name`. Enter the bot
+  token of another Slack app in this channel's credentials and save again, or
+  replace the bot token of the channel named, on its Edit page. Removing Slack
+  from the channel named also ends the refusal; see the note on the request URL
+  above.
 - `400 slack_bot_token_rejected`: Slack rejected this channel's bot token;
   `providerError` is Slack's error, or `invalid_token_format` when the token
   holds a character an HTTP header cannot carry. When the refused save sent no
-  token, delete the leftover Secret as described for the 409.
-- `503 slack_app_check_unavailable`: control-api could not make the check.
-  Slack gave no usable answer for this channel's token or for another
-  channel's (for example a timeout, a network or HTTP failure, or a Slack error
-  that is not a verdict on the token), control-api could not list the other
-  channels (logged as `slack_app_check_channel_list_failed`, with the error
-  name only), or it could not read another channel's credentials Secret for
-  another reason than a missing Secret (logged as
-  `slack_app_check_secret_unreadable`, with `channel`, `savedChannel`,
-  `errorName` and, when the Kubernetes error carries a numeric status code,
-  `status`; never the error message). A conflict found on another channel
-  still answers 409. This request saved nothing; try again. When another channel
-  is the cause, `unansweredChannels` and the error text name it, whether or not
-  that channel uses Slack. If the error continues, replace or clear the Slack
-  bot token of that channel.
+  token, the token is the stored one: enter a valid token in the same Save. For
+  a create that names an existing Secret, create the channel without Slack,
+  replace the token, then add Slack.
+- `503 slack_app_check_unavailable`: control-api could not make the check, and
+  this request saved nothing. Try again. A conflict found on another channel
+  still answers 409. The causes:
+  - Slack gave no usable answer for this channel's token (a timeout, a network
+    or HTTP failure, or a Slack error that is not a verdict on the token), or
+    control-api could not list the other channels (logged as
+    `slack_app_check_channel_list_failed`, with the error name only). The answer
+    names no channel.
+  - Slack gave no usable answer for the token of another channel that uses Slack
+    (logged as `slack_app_check_slack_unavailable`). `unansweredChannels` and
+    the error text name it. If the error continues, replace or clear that
+    channel's bot token, or remove Slack from it. When two channels give no
+    answer, a new token for one of them is refused because of the other: clear
+    the token of the channel the answer names first.
+  - control-api could not read the credentials Secret of another channel that
+    uses Slack, for another reason than a missing Secret. `unansweredChannels`
+    and the error text name it too; the log line
+    `slack_app_check_secret_unreadable` tells this cause apart (with `channel`,
+    `savedChannel`, `errorName` and, when the Kubernetes error carries a numeric
+    status code, `status`; never the error message). Restore control-api's
+    access to that Secret; a new token does not help.
+
+Two limits of these ways out:
+
+- A Slack channel stored without `spec.credentialsSecretRef` whose Secret
+  `cc-<name>-credentials` exists, whether it is the channel being saved or the
+  one the answer names: the credentials routes cannot replace or clear its token
+  (`409 AlreadyExists`, `404 credentials_secret_not_found`), and its own
+  settings save is a checked one. Remove Slack from it first; that save attaches
+  the Secret and is not checked. Then replace the token and add Slack again.
+  With kubectl instead:
+  `kubectl -n channels delete secret cc-<name>-credentials`, which removes every
+  credential of that channel, then enter all of them again on its Edit page.
+- The Edit page does not remove the last provider of a channel. To remove Slack
+  from a Slack-only channel, send
+  `PUT /api/v1/admin/communication-channels/<name>` with a spec that has no
+  `slack` and no `slackSettings`.
 
 The check does not see every sharing:
 
-- a token stored before this check existed, or by anything other than a
-  channel create or a credentials PUT (for example kubectl or GitOps);
+- a token stored before this check existed, or by anything other than the admin
+  API (for example kubectl or GitOps);
 - a Slack channel stored in another namespace;
-- a channel whose stored bot token Slack rejects, for example a revoked one: it
-  is skipped, and logged as `slack_app_check_channel_skipped`;
 - two saves at the same moment.
 
-Such a sharing, or one older than the check, is reported in the control-api
-log at each start instead, once both channels are Slack channels. The report
-refuses nothing, and the save check goes on as before: while two channels of
-one namespace hold tokens of the same Slack app, a later create or credentials
-PUT in that namespace that sends a token of that app is compared like any
-other and answers `409 slack_app_shared`, for either of the two channels, once
-Slack has identified both tokens. A save that sends no bot token and attaches no
-credentials Secret is not refused because of the sharing. Each time
-control-api starts, it runs `auth.test` once per Slack channel and logs:
+Such a sharing is reported in the control-api log at each start instead. The
+report refuses nothing, and the save check goes on as before: while two Slack
+channels of one namespace hold tokens of the same Slack app, a later checked
+save in that namespace with a token of that app answers `409 slack_app_shared`,
+for either of the two channels, once Slack has identified both tokens. A save
+that is not checked is not refused because of the sharing.
+
+A channel whose stored bot token Slack rejects, for example a revoked one, is
+compared by neither: the save check skips it (logged as
+`slack_app_check_channel_skipped`), and the startup report logs
+`slack_shared_workspace_startup_auth_test_failed` for it and no
+`slack_shared_app` line. Each time control-api starts, it runs `auth.test` once
+per Slack channel and logs:
 
 - one error per pair of channels that use the same Slack app, with
   `event: slack_shared_app`, `channels` (both, as `namespace/name`) and

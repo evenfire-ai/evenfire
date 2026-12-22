@@ -40,6 +40,7 @@ import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
   checkAttachedSlackApp,
   checkSlackAppPerChannel,
+  isSlackChannel,
 } from '../../services/slackSharedWorkspaceCheck.js'
 import {
   ClerumResourceType,
@@ -831,8 +832,8 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
-        // A create without credentials can name a Secret left over from an
-        // earlier channel: its bot token is checked like a sent one.
+        // A create without credentials can turn Slack on over a Secret left
+        // from an earlier channel: its bot token is checked like a sent one.
         const createdName = body.metadata?.name
         if (createdName && !body.credentials) {
           const attachedVerdict = await checkAttachedSlackApp(
@@ -863,10 +864,11 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: 'metadata.name is required' })
           return
         }
-        // One Slack app per External channel, before anything is written: a
-        // refused create leaves no Secret behind.
+        // One Slack app per External channel, checked when the created spec has
+        // Slack on, before anything is written: a refused create leaves no
+        // Secret behind.
         const botToken = credentialValidation.values['slack-bot-token']
-        if (botToken !== undefined) {
+        if (botToken !== undefined && isSlackChannel(body.spec)) {
           const slackAppVerdict = await checkSlackAppPerChannel(
             gateway,
             { namespace: ns, name: ccName },
@@ -1368,8 +1370,8 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: transitionError })
           return
         }
-        // Only a PUT that attaches a Secret the stored channel did not reference
-        // (sent, or found by the preserve step above) can call Slack.
+        // Only a PUT whose result has Slack on with a Secret reference the
+        // stored channel did not have with Slack on can call Slack.
         const attachedVerdict = await checkAttachedSlackApp(
           gateway,
           { namespace: ns, name: req.params.name },
@@ -1499,8 +1501,9 @@ export function createAdminResourcesRouter(
       // roll. Tradeoff: if Secret delete fails after CC delete, an orphan
       // Secret survives. It does nothing while no CC references it, but once
       // a channel of the same name exists again, a spec PUT, or the create
-      // when it names the Secret in `spec.credentialsSecretRef`, attaches it
-      // after the one-Slack-app check (`checkAttachedSlackApp`).
+      // when it names the Secret in `spec.credentialsSecretRef`, attaches it;
+      // the one-Slack-app check runs when that save has Slack on
+      // (`checkAttachedSlackApp`).
       // It is still easier to clean up than an orphan CC.
       // A ref that names another Secret is not cleaned up: that Secret is not
       // this channel's, so it is neither read nor deleted.
