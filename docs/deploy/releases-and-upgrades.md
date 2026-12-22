@@ -1721,5 +1721,9 @@ Rolling back only one of the two has more effects:
   channel's list but reports that the server did not process the access change,
   and people added there may not have the agent. Giving access on the agent's
   **Access** tab fails.
-- **Only Control UI.** The earlier channel page can change the agent of an open
-  channel. Every active member then gets the new agent, with no confirmation.
+- **Only Control UI.** The earlier channel page does not know the setting. Saving
+  a list there on an open channel leaves the channel open: everyone who has the
+  agent can still talk to it, whatever the list says. To restrict the channel, set
+  `spec.access.mode` to `members` with `kubectl`. The earlier page can also change
+  the agent of an open channel. Every active member then gets the new agent, with
+  no confirmation.
