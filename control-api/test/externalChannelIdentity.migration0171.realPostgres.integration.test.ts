@@ -31,7 +31,7 @@ type LinkMedium = 'slack' | 'teams'
 // workflowApprovalMediumLinkSessionService.ts:408-410 (code confirm, new
 // account) and :501-507 (code confirm, existing account);
 // workflowApprovalMediumTelegramTargetAssociationService.ts:320-321 (delete of a
-// disabled account).
+// disabled account). The RETURNING lists of the code confirm are shortened.
 const PREVIOUS_IMAGE_REMEMBER_SENDER_SQL = `INSERT INTO external_channel_unmatched_senders
        (communication_channel_ref, medium, provider_scope_id, provider_account_id,
         attempt_count, first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id)
