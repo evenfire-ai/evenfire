@@ -21,11 +21,7 @@ import {
   type InvitationPurpose,
   insertInvitationForTeams,
 } from '../src/services/directory/invitationStore.js'
-import {
-  findFirstActiveMembership,
-  googleLoginData,
-  passwordLoginData,
-} from '../src/services/directory/login.js'
+import { findFirstActiveMembership, passwordLoginData } from '../src/services/directory/login.js'
 import {
   acceptInvitationForEmail,
   acceptInvitationForEmailInTransaction,
@@ -753,7 +749,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     })
   })
 
-  it("an inviter's member invitation to an admin stays pending through OIDC sign-in, and neither the sign-in nor a later Google login demotes the admin", async () => {
+  it("an inviter's member invitation to an admin stays pending through OIDC sign-in, and neither the sign-in nor a later password login demotes the admin", async () => {
     const email = `${uniqueLabel('demotion')}@fixture.test`
     const userId = await seedUser(email)
     const adminTeam = await seedTeam('demotion-admin-team')
@@ -791,14 +787,19 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       info.mockRestore()
     }
 
-    // The sign-in left the invitation pending, so a later Google login finds
+    // The sign-in left the invitation pending, so a later password login finds
     // no accepted invitation to heal from and the role stays admin. That login
-    // never heals a linked account is proven by the "does not restore the
-    // teams of an account that OIDC sign-in re-created" tests.
-    const google = await googleLoginData({ email })
+    // never heals a linked account is proven by the "password login does not
+    // restore the teams of an account that OIDC sign-in re-created" test.
+    const password = 'demotion-password-fixture'
+    const reset = await createSilentPasswordResetInvitation({ email, inviteeName: 'Kept Admin' })
+    expect(await setInvitationPasswordForEmail(email, reset.id, password, userId)).toMatchObject({
+      data: { passwordUpdated: true },
+    })
+    await testPool.query('DELETE FROM password_verification_pace')
+    const login = await passwordLoginData({ email, password })
 
-    expect(google).toMatchObject({
-      isNewUser: false,
+    expect(login).toMatchObject({
       user: { id: userId },
       membership: { team_id: adminTeam, role: 'admin' },
     })
@@ -1887,28 +1888,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
     })
 
-    it('Google login does not restore the teams of an account that OIDC sign-in re-created', async () => {
-      const orphan = await orphanedAdminInvitation('recreated-google')
-      const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-google')
-
-      const google = await googleLoginData({
-        email: orphan.email,
-      })
-
-      expect(google).toMatchObject({
-        isNewUser: false,
-        user: { id: userId, email: orphan.email },
-        membership: { team_id: null, role: 'member' },
-      })
-      expect(await teamRows(orphan.teamId)).toEqual([])
-      expect(await membershipsOf(userId)).toEqual([])
-      expect(await invitationState(orphan.invitationId)).toEqual({
-        status: 'accepted',
-        accepted_user_id: null,
-      })
-    })
-
-    it('control: an account without an OIDC link is still healed by password and Google login', async () => {
+    it('control: an account without an OIDC link is still healed by password login', async () => {
       // Password login heals an account with no active team.
       const byPassword = await orphanedAdminInvitation('recreated-unlinked-password')
       const passwordUser = await createAdminUser({
@@ -1931,32 +1911,6 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       expect(await invitationState(byPassword.invitationId)).toEqual({
         status: 'accepted',
         accepted_user_id: passwordUser.id,
-      })
-
-      // Google login heals on every login.
-      const byGoogle = await orphanedAdminInvitation('recreated-unlinked-google')
-      const googleUser = await createAdminUser({
-        gateway: fakeChannelGateway({ channels: [] }),
-        operatorSub: randomUUID(),
-        email: byGoogle.email,
-        name: 'Re-created Member',
-      })
-
-      const google = await googleLoginData({
-        email: byGoogle.email,
-      })
-
-      expect(google).toMatchObject({
-        isNewUser: false,
-        user: { id: googleUser.id },
-        membership: { team_id: byGoogle.teamId, role: 'admin' },
-      })
-      expect(await teamRows(byGoogle.teamId)).toEqual([
-        { user_id: googleUser.id, role: 'admin', status: 'active' },
-      ])
-      expect(await invitationState(byGoogle.invitationId)).toEqual({
-        status: 'accepted',
-        accepted_user_id: googleUser.id,
       })
     })
 

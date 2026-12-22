@@ -897,8 +897,8 @@ const ACCEPTANCE_USER_SAVEPOINT = 'invitation_acceptance_user'
  * Lock order: the user row, then the invitation, then that user's
  * team_members. Every transaction that writes an invitation and a user of the
  * same person takes the user first (user deletion with its ON DELETE SET NULL
- * on invitations.accepted_user_id, Google login, password reset, first
- * password setup, managed resend and revoke), so acceptance must not hold the
+ * on invitations.accepted_user_id, password reset, first password setup,
+ * managed resend and revoke), so acceptance must not hold the
  * invitation row while it waits for the user. The unlocked first read only
  * spares the user insert on an obviously refused call: every refusal is
  * decided again on the locked invitation row, and the lifecycle decision, the
@@ -929,7 +929,7 @@ async function acceptInvitationInTransaction(
   }
 
   // ensureInvitationUser locks the user before the profile insert (users ->
-  // profiles, the order Google login uses). This by-id read re-locks the row
+  // profiles, the order provisionMemberFromAdmin uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
   // Someone already used an accepted invitation. If that user was deleted since,
   // the user created here gets no agents: nobody invited the person again.

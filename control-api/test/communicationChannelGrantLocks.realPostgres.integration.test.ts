@@ -9,11 +9,12 @@ import { initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import { createAdminRouter } from '../src/routes/admin/index.js'
+import { resolveEffectiveUserAccessPolicy } from '../src/services/access/userAccessRuntimePolicy.js'
+import { authenticatePasswordAndIssueSession } from '../src/services/auth/passwordSessionAuthentication.js'
 import { createUserSession } from '../src/services/auth/userSessionService.js'
 import {
   createAdminUser,
   getUserAgents,
-  googleLoginData,
   listUsersByAgent,
   passwordLoginData,
   retireDesktopUser,
@@ -127,6 +128,8 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
     started = []
     heldWrites = new Map()
     await database.reset()
+    // The next password check must not wait for the pace of an earlier case.
+    await observer.query('DELETE FROM password_verification_pace')
     cluster.reset()
     cluster.putHost(AGENT, { contextRef: CONTEXT })
     cluster.putHost(OTHER_AGENT)
@@ -775,6 +778,12 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
   describe('other requests while a channel is being opened', () => {
     it('sign-ins and the permission events of other requests are not blocked', async () => {
       const [person, other] = await database.addUsers(2)
+      const email = `${person}@example.test`
+      const password = `fixture-${randomUUID()}`
+      await observer.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
+        person,
+        await bcrypt.hash(password, 12),
+      ])
       cluster.putChannel('support', list())
       const write = holdChannelWrite('support')
 
@@ -786,10 +795,18 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
         'user_contexts RowExclusiveLock',
       ])
 
-      const email = `${person}@example.test`
-      const signedIn = await finish(start(googleLoginData({ email, name: 'signed in' })))
-      expect(signedIn).toMatchObject({ isNewUser: false, user: { id: person, name: 'signed in' } })
-      const session = { userId: person!, email, authenticationMethods: ['google'] }
+      // This sign-in locks the user row FOR NO KEY UPDATE.
+      const signIn = authenticatePasswordAndIssueSession({
+        email,
+        password,
+        contract: 'v1',
+        policy: await resolveEffectiveUserAccessPolicy(),
+      })
+      expect(await finish(start(signIn))).toMatchObject({
+        user: { id: person },
+        issued: { contract: 'v1', token: expect.any(String) },
+      })
+      const session = { userId: person!, email, authenticationMethods: ['pwd'] }
       await finish(start(createUserSession(session)))
       await finish(start(setUserAgents(other!, [OTHER_AGENT], operatorSub)))
       expect(await database.grantEvents(`agent:${OTHER_AGENT}`, operatorSub)).toEqual([other])

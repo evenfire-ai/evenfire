@@ -19,9 +19,6 @@ const FIRST_RUN_SETUP = 'services/directory/adminProvisioning.ts provisionAdminD
  */
 const OIDC_RESOLUTION = 'services/auth/oidcAccountResolution.ts resolveOidcAccount'
 
-/** Creates an account for a person no administrator let in, so it grants nothing. */
-const GOOGLE_SIGN_IN = 'services/directory/login.ts googleLoginData'
-
 /** The top-level functions of a file. Text before the first one is `(module)`. */
 function topLevelFunctions(source: string): Array<{ name: string; body: string }> {
   return source
@@ -48,13 +45,12 @@ const userInserts = functions
   }))
 
 describe('every path that creates a user', () => {
-  it('is known: six inserts, one per function', () => {
+  it('is known: five inserts, one per function', () => {
     expect(userInserts.map(({ site, inserts }) => `${site} ${inserts}`).sort()).toEqual([
       `${OIDC_RESOLUTION} 1`,
       `${FIRST_RUN_SETUP} 1`,
       'services/directory/adminProvisioning.ts provisionMemberFromAdmin 1',
       'services/directory/invitationStore.ts ensureInvitationUser 1',
-      `${GOOGLE_SIGN_IN} 1`,
       'services/directory/users.ts createAdminUser 1',
     ])
   })
@@ -66,7 +62,7 @@ describe('every path that creates a user', () => {
         .filter(({ grants }) => !grants)
         .map(({ site }) => site)
         .sort()
-    ).toEqual([OIDC_RESOLUTION, FIRST_RUN_SETUP, GOOGLE_SIGN_IN])
+    ).toEqual([OIDC_RESOLUTION, FIRST_RUN_SETUP])
   })
 
   it('grants in the caller of the OIDC account resolution, which does not grant itself', () => {
