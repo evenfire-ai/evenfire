@@ -1329,7 +1329,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
   it.each([
     ['code link by another user after the owner unlinked the key'],
-    ['new user created with the address of a deleted user'],
+    ['new user with the address of a deleted user who links with a code'],
   ] as const)(
     'a recorded "%s" answer at authorize ends the earlier user\'s approval and keeps the idle session of CommunicationChannel B for the new user',
     async caseName => {

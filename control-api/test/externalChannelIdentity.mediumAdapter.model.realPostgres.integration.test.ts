@@ -152,7 +152,6 @@ const OTHER_HOST = TEAMS_FIXTURE.otherHostRef
 const TENANT = TEAMS_FIXTURE.tenantId
 const WORKSPACE = 'T0MODELWS'
 const SLACK_ROOT = 'https://slack.fixture.invalid/api'
-const SLACK_TOKEN = TEAMS_FIXTURE.slackBotToken
 const SERVICE_URL = TEAMS_FIXTURE.serviceUrl
 
 type Medium = 'slack' | 'teams'
@@ -521,6 +520,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   let retireActorId: string
   let interleaver: Interleaver | null = null
   let userIds: string[] = []
+  let slackToken = ''
   let env: Env
   let previousRoot: string
   let botConnector: TeamsBotConnectorFake
@@ -571,7 +571,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   async function slackFetch(url: URL, init: RequestInit | undefined): Promise<Response> {
     const headers = new Headers(init?.headers)
     const token = (headers.get('authorization') ?? '').split(' ')[1] ?? ''
-    if (token !== SLACK_TOKEN)
+    if (token !== slackToken)
       return new Response(JSON.stringify({ ok: false, error: 'invalid_auth' }), { status: 200 })
     if (url.pathname.endsWith('/auth.test')) {
       return new Response(JSON.stringify({ ok: true, user_id: 'U0BOT', team_id: WORKSPACE }), {
@@ -614,13 +614,6 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
        VALUES ($1, $2, 'model-retire-fixture', 'admin', 'active')`,
       [retireActorId, `model-retire-actor-${retireActorId}`]
     )
-    for (const ch of CHANNELS) {
-      gatewayFake.setSecret(
-        NS,
-        `cc-${CHANNEL_NAME[ch]}-credentials`,
-        mediumOf(ch) === 'teams' ? teamsFixtureSecretData() : slackFixtureSecretData(SLACK_TOKEN)
-      )
-    }
     // A resolve parks before each channel read; a read made by the access check
     // is counted for the per-resolve bound.
     gatewayFake.setOnGetResource(async () => {
@@ -719,13 +712,23 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   async function setupRun(initial: Initial): Promise<void> {
     await pool.query(
       `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, notification_deliveries,
                 workflow_approval_trigger_intents, workflow_approval_requests,
                 team_members, teams, user_agents, desktop_user_retirement_operations,
                 users CASCADE`
     )
     userIds = PEOPLE.map(() => randomUUID())
+    // The service keeps an `auth.test` answer per token for a minute.
+    slackToken = `xoxb-fixture-${randomUUID()}`
+    for (const ch of CHANNELS) {
+      gatewayFake.setSecret(
+        NS,
+        `cc-${CHANNEL_NAME[ch]}-credentials`,
+        mediumOf(ch) === 'teams' ? teamsFixtureSecretData() : slackFixtureSecretData(slackToken)
+      )
+    }
     env = {
       exists: { TA: true, TB: true, SA: true, SB: true },
       access: Object.fromEntries(CHANNELS.map(ch => [ch, new Set(initial.access[ch])])) as Record<
@@ -1902,7 +1905,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     'admin removal': 'admin_removal',
   }
 
-  it('an email link held before its identity insert writes nothing for a key linked and ended meanwhile, on both media', async () => {
+  it('an email link held before it locks the key writes nothing for a key linked and ended meanwhile, on both media', async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom<Medium>('slack', 'teams'),
@@ -1915,9 +1918,9 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           })
           const acct = ACCOUNTS_OF[medium][0]
           const ch = CHANNELS_OF[medium][0]
-          // Hold the email link of person 0 after its read of the key's
-          // identities and before its identity insert.
-          const park = parkPoint(/INSERT INTO external_channel_identities/)
+          // Hold the email link of person 0 after its lookup and before it locks
+          // the key. Once it has the lock, every other writer of the key waits.
+          const park = parkPoint(/pg_advisory_xact_lock/)
           const resolving = settle(
             lockStore.run({ park }, () =>
               resolve({ kind: 'resolve', acct, ch, named: 'own', conv: 'x', upper: false })
@@ -1951,7 +1954,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           park.release.resolve()
           const resolved = await resolving
           const ended = await linkAndEnd
-          // The held link reached its insert, and the second client finished
+          // The held link reached the key lock, and the second client finished
           // while it was held: the key was linked and ended inside the gap.
           expect(park.hit).toBe(true)
           expect(witness).toBe('done')
@@ -1990,12 +1993,13 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   }
 
   // The key is ended (`admin_removal`) between the email link's
-  // blocked-key read and its insert. The link's in-transaction read of the key
-  // waits on the lock of the removed identity, held by a code confirm of the
-  // same person that inserts a new identity, and then sees only the removed
-  // identity: the link writes nothing and answers without a person.
+  // blocked-key read and its transaction. The link waits for the key lock, held
+  // by a code confirm of the same person that inserts a new identity, and then
+  // reads both identities: it writes no identity and answers as a message sent
+  // after the confirm does, with the person and the account row of its own
+  // conversation.
   it.each(MEDIA)(
-    'a %s email link that waits on a removed identity locked by a code re-link of the same person answers without a person and writes no row',
+    'a %s email link that waits for a code re-link of a removed key by the same person answers with that person and writes no identity',
     async medium => {
       await setupRun({
         access: { TA: [0, 1, 2], TB: [0, 1, 2], SA: [0, 1, 2], SB: [0, 1, 2] },
@@ -2030,7 +2034,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       )
       expect(removed.rows).toHaveLength(1)
 
-      // C: a second code confirm of person 0 locks the removed identity and is
+      // C: a second code confirm of person 0 locks the key and is
       // held before it inserts the new one.
       const parkC = parkPoint(/INSERT INTO external_channel_identities/)
       const relinking = settle(
@@ -2040,12 +2044,12 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       )
       await withTimeout(parkC.reached.promise, 10_000, 'code_confirm_park_not_reached')
 
-      // E's locking read of the key waits on C's lock of the removed identity.
+      // E waits for the key lock that C holds.
       parkE.release.resolve()
       expect(await lockWaiterOrDone(resolving)).toBe('waiting')
       const waiting = await lockWaitingStatements()
       expect(waiting).toHaveLength(1)
-      expect(waiting[0]).toMatch(/FROM external_channel_identities[\s\S]*FOR UPDATE/)
+      expect(waiting[0]).toMatch(/pg_advisory_xact_lock/)
 
       parkC.release.resolve()
       const relinked = await relinking
@@ -2076,17 +2080,20 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           active: true,
         },
       ])
-      // The held link answers without a person and writes no row: the only
-      // active row is the code confirm's own row, and no projected row exists.
-      expect(resolved).toEqual({ ok: true, value: expect.objectContaining({ ok: false }) })
+      // The link answers with the person who re-linked the key. Beside the code
+      // confirm's own row it writes the projected row of its conversation.
+      expect(resolved).toEqual({
+        ok: true,
+        value: expect.objectContaining({ ok: true, userId: userIds[0] }),
+      })
       const rows = await pool.query(
         `SELECT user_id, projected, disabled_at IS NULL AS active
            FROM workflow_approval_medium_accounts ORDER BY created_at, id`
       )
       expect(rows.rows.filter(row => row.active)).toEqual([
         { user_id: userIds[0], projected: false, active: true },
+        { user_id: userIds[0], projected: true, active: true },
       ])
-      expect(rows.rows.filter(row => row.projected)).toEqual([])
     },
     60_000
   )
