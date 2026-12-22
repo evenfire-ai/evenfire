@@ -21,6 +21,7 @@ import {
 import { matchButtonDecisionIdentity } from '../src/services/workflowApprovalMediumOperationalIdentityService.js'
 import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { resetChannelIdentityModel } from './helpers/resetChannelIdentityModel.js'
 import './realPostgres.requirement.ts'
 
 // Model-based test of the Slack sender resolve, the code-link confirm and the
@@ -844,17 +845,6 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     }
   })
 
-  async function resetDatabase(): Promise<void> {
-    await pool.query(
-      `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
-                user_notification_preferences, notification_deliveries,
-                workflow_approval_trigger_intents, workflow_approval_requests,
-                team_members, teams, user_agents, desktop_user_retirement_operations,
-                users CASCADE`
-    )
-  }
-
   async function insertUser(id: string, email: string): Promise<void> {
     await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'model fixture')`, [
       id,
@@ -1163,7 +1153,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     scenario: Scenario,
     releaserFor: (roundIndex: number) => Releaser
   ): Promise<void> {
-    await resetDatabase()
+    await resetChannelIdentityModel(pool)
     env.channels = new Set<Bot>(['A', 'B'])
     env.grants = { A: new Set(scenario.grants.A), B: new Set(scenario.grants.B) }
     env.userIds = new Map()
@@ -1636,7 +1626,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
   }
 
   async function singleUserFixture(grants: Bot[]) {
-    await resetDatabase()
+    await resetChannelIdentityModel(pool)
     env.channels = new Set<Bot>(['A', 'B'])
     const userId = randomUUID()
     await insertUser(userId, slotEmail(0))
@@ -1948,7 +1938,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
           limitB: fc.integer({ min: 1, max: 4 }),
         }),
         async ({ linked, retired, audience, deliveries, limitA, limitB }) => {
-          await resetDatabase()
+          await resetChannelIdentityModel(pool)
           const members: string[] = []
           for (const slot of [0, 1, 2]) {
             const id = randomUUID()

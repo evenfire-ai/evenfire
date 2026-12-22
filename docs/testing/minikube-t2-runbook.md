@@ -299,10 +299,17 @@ builds, Minikube image operations, Minikube status/docker-env, Kubernetes node
 inventory, and targeted health commands all have validated finite deadlines
 and process-group cleanup on timeout or interrupt.
 
-Host `npm test` is a separate precondition from cluster Ready. The T1
-preflight (`[real-pg-preflight] PASS ... packages=2`) only checks
-`control-api` and `gfs-controller` for host `vitest`+`pg`. After planner PASS
-and Ready deployments, `pre-gate-sync` still runs host `npm test` in each
+Host `npm test` is a separate precondition from cluster Ready. The first
+probe (`[real-pg-preflight] PASS ... packages=2`) checks `control-api` and
+`gfs-controller` for host `vitest` and `pg`. The certification input check
+also verifies dependencies used by tests that import sibling source.
+Two Control API suites import the workflow run processor from `workflow-recipes`.
+The Slack integration in `workflow-approval-request-reader` imports the adapter
+from `channel-reader`, which resolves `@slack/web-api` from its own installation.
+Install dependencies in `workflow-recipes` before T1. For the full T2 command,
+also install dependencies in `channel-reader` before starting T0.
+
+After planner PASS and Ready deployments, `pre-gate-sync` runs host `npm test` in each
 changed package listed in `scripts/minikube/pre-gate-sync.sh` (`run_if_changed`).
 `sh: vitest: command not found` / `minikube-pre-gate-sync` Error 127 is a
 missing host `npm ci` in that directory — not GFS and not a new profile.
@@ -311,10 +318,9 @@ See `.cursor/skills/minikube-t0-t1-t2/reference.md` (Host npm vs cluster Ready).
 
 The local Real PostgreSQL lane resolves the
 `control-postgres` Secret using the explicit context, constructs its admin DSN
-only in process memory, and passes it only to the shared-server suites. Suites
-that drop or rewrite cluster-global roles (`db.realPostgresMigration`,
-`gfsReaderRole`) run against a throwaway `postgres:16-alpine` container so they
-never share live `control-postgres` (#412). CI continues to use
+only in process memory, and passes it only to the shared-server suites. All
+public Control API suites use a throwaway `postgres:16-alpine` container
+because any migration path can change cluster-global roles (#412). CI continues to use
 `CONTROL_API_REAL_PG_ADMIN_URL` unchanged.
 
 GFS runtime credentials are self-healing inside the single run. The
@@ -440,9 +446,9 @@ TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
 
 - **T0** — shell syntax/ShellCheck where available, contract tests, affected
   package builds/typechecks, and `git diff --check`.
-* **T1** — the Real PostgreSQL suites execute against the validated local
-  `control-postgres`, except the role-reset suites which use an isolated
-  Postgres 16; the lane reports `PASS`, `FAIL`, `SKIPPED`, and `NOT_RUN`
+* **T1** — all public Control API suites run on a disposable Postgres 16
+  because migrations can change cluster-wide roles. GFS Controller uses the
+  branch profile's `control-postgres`. The lane reports `PASS`, `FAIL`, `SKIPPED`, and `NOT_RUN`
   separately and fails on an unavailable DSN, an isolated server that did not
   start, or zero executed tests. A fast Node/package/Docker preflight runs
   before T0. T1 is serial by contract (`VITEST_MAX_WORKERS=1`, no file
@@ -455,6 +461,38 @@ TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
   suites must still exist, but their execution is a separate
   [private PostgreSQL lane](password-recovery-private-postgres.md), reported as
   `NOT_RUN` by T1. A T1 pass does not verify Member Registration integration.
+
+  Lines prefixed with `[minikube-t0] contract |` come from test fixtures.
+  A simulated PostgreSQL launch or sync on those lines is part of T0.
+  The live T1 lane starts at `[minikube-t2] T1: Real PostgreSQL suites`.
+  Both `make minikube-t2` and `make minikube-t2-real-postgres` show T1
+  preflight, database setup, file progress and cleanup. Each file emits
+  `start`, a `running` update every 30 seconds and a result. These lines
+  describe one execution and exclude test output.
+
+  - `file` and `elapsed` identify the file within its package and its age.
+    The file index starts over for GFS Controller.
+  - `done`, the percentage and `left` count files across both packages.
+    A failed or skipped file counts as finished. Files vary in duration,
+    so 50% of files can take more than half the time.
+  - `t1_elapsed` includes T1 setup and both packages as they run. T0 and
+    the preceding `pre-gate-sync` have their own timings in the T2 evidence.
+  - `package_eta` estimates time left in the **current package**. It excludes
+    later packages and cleanup. `(cache)` uses positive Vitest durations for
+    every selected file and adds the observed average setup time per file.
+    Vitest keeps these timings in each package's `node_modules/.vite-t1`
+    so ordinary runs that skip PostgreSQL files preserve their durations.
+    Without a complete successful cache, `estimating` changes to `(recent)`
+    after 20 results. That estimate uses the median interval between the
+    latest 20 completions. A change in file mix can move it in either direction.
+
+  Wait for `T1_STATUS=PASS` after cleanup and a zero process exit, even at
+  100%. `make minikube-t2` prints separate durations for `pre-gate-sync`
+  and T1. A failed sync or a missing marker after sync records
+  `pre-gate-sync FAIL` with its duration and stops before T1.
+  The T1 `duration` matches `T1_DURATION_SECONDS` and includes GFS
+  restoration. `orchestratorDuration` also includes the child process exit
+  and result validation. The T2 evidence records the same values.
 * **T2** — the final exact-head preflight inside `make minikube-t2` (or
   `make minikube-t2-runtime`): the marker matches this worktree/`HEAD`, the
   image manifest is current, PostgreSQL and required namespaces/Services are
