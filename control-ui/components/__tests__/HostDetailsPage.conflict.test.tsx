@@ -237,6 +237,53 @@ describe('HostDetailsPage AP-6 save conflict handling', () => {
     mockParams = { name: 'foo' }
   })
 
+  it('saves agent type in both directions using the refreshed version', async () => {
+    mockParams = { name: 'foo', tab: 'advanced' }
+    const initial = { ...formLoadHost, spec: { ...baseSpec, lifecycle: { stateless: true } } }
+    setupApiMocks(initial)
+    render(<HostDetailsPage />)
+    fireEvent.click(await screen.findByRole('tab', { name: 'Agent type' }))
+    const select = await screen.findByLabelText('Agent type')
+    await waitFor(() => expect(select).toHaveValue('stateless'))
+    const save = screen.getByRole('button', { name: 'Save' })
+    for (const [type, version, nextVersion] of [
+      ['stateful', 'rv-form-load', 'rv-two'],
+      ['stateless', 'rv-two', 'rv-three'],
+    ]) {
+      const spec = { ...baseSpec, lifecycle: { stateless: type === 'stateless' } }
+      setupApiMocks(
+        { metadata: { name: 'foo', resourceVersion: nextVersion }, spec },
+        refetchedHost
+      )
+      fireEvent.change(select, { target: { value: type } })
+      expect(save).toBeEnabled()
+      fireEvent.click(save)
+      await waitFor(() =>
+        expect(api.apiSend).toHaveBeenLastCalledWith('PUT', '/api/v1/admin/hosts/foo', {
+          metadata: { resourceVersion: version },
+          spec,
+        })
+      )
+      await waitFor(() => expect(select).toBeEnabled())
+      expect(save).toBeDisabled()
+      expect(select).toHaveValue(type)
+    }
+  })
+
+  it('retains the agent type draft on conflict', async () => {
+    mockParams = { name: 'foo', tab: 'advanced' }
+    setupApiMocks(formLoadHost)
+    vi.mocked(api.apiSend).mockRejectedValueOnce(makeConflictError())
+    render(<HostDetailsPage />)
+    fireEvent.click(await screen.findByRole('tab', { name: 'Agent type' }))
+    const select = await screen.findByLabelText('Agent type')
+    fireEvent.change(select, { target: { value: 'stateless' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByText(/This agent changed since/)).toBeInTheDocument()
+    expect(select).toHaveValue('stateless')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
   it('sends the resourceVersion captured at form load, not the pre-save re-fetch version', async () => {
     setupApiMocks(formLoadHost, refetchedHost)
     render(<HostDetailsPage />)

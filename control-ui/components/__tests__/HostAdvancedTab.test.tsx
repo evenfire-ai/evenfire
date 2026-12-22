@@ -84,8 +84,17 @@ describe('HostAdvancedTab sub-tabs', () => {
 
   it('allows changing the agent type in Advanced', () => {
     const save = vi.fn().mockResolvedValue(true)
-    render(<HostAdvancedTab busy={false} hostName="foo" initialLoading={false}
-      initialGuardrails={undefined} onSaveGuardrails={vi.fn()} agentType="stateless" onSaveAgentType={save} />)
+    render(
+      <HostAdvancedTab
+        busy={false}
+        hostName="foo"
+        initialLoading={false}
+        initialGuardrails={undefined}
+        onSaveGuardrails={vi.fn()}
+        agentType="stateless"
+        onSaveAgentType={save}
+      />
+    )
     fireEvent.click(screen.getByRole('tab', { name: 'Agent type' }))
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
     fireEvent.change(screen.getByLabelText('Agent type'), { target: { value: 'stateful' } })

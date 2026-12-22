@@ -370,6 +370,7 @@ export default function HostDetailsPage() {
   const [selectedConnectorNames, setSelectedConnectorNames] = useState<string[]>([])
   const [hostStatusLabel, setHostStatusLabel] = useState('Unknown')
   const [hostStatusTone, setHostStatusTone] = useState<'active' | 'inactive' | 'unknown'>('unknown')
+  const [alwaysOnReason, setAlwaysOnReason] = useState('')
   const [hostAgentType, setHostAgentType] = useState<AgentLifecycleType>('stateful')
   const [hostCreatedAt, setHostCreatedAt] = useState('')
   const [accessSummary, setAccessSummary] = useState<{
@@ -599,6 +600,15 @@ export default function HostDetailsPage() {
       // AP-6: remember the version of THIS read — the edit drafts below are
       // built from it, so it is the correct precondition for the eventual save.
       formResourceVersionRef.current = String(host.metadata?.resourceVersion || '')
+      setHostAgentType(agentLifecycleTypeFromSpec(spec))
+      const rejection = host.status?.conditions?.find(
+        condition => condition.type === 'StatelessEnableRejected' && condition.status === 'True'
+      )
+      setAlwaysOnReason(
+        spec.lifecycle?.stateless && rejection
+          ? rejection.message || 'Stateless mode is unavailable.'
+          : ''
+      )
       if (resetDrafts === 'all' || resetDrafts === 'overview') {
         const overview = {
           hostName: String(host.metadata?.name || routeName),
@@ -619,8 +629,7 @@ export default function HostDetailsPage() {
         const ref = overview.contextRef
         const matched = ref
           ? ((contextsList || []).find(item => item.metadata?.name === ref) as
-              | ContextResource
-              | undefined)
+              ContextResource | undefined)
           : undefined
         setAgentContext(matched ?? null)
         const servers = normalizeConnectorNames(matched?.spec?.mcpServers)
@@ -651,7 +660,6 @@ export default function HostDetailsPage() {
         const lifecycleState = String(
           (host.status as { lifecycle?: { state?: string } } | undefined)?.lifecycle?.state || ''
         ).trim()
-        setHostAgentType(agentLifecycleTypeFromSpec(spec))
         const lowerState = lifecycleState.toLowerCase()
         if (lowerState === 'active' || lowerState === 'ready') {
           setHostStatusLabel('Active')
@@ -718,6 +726,7 @@ export default function HostDetailsPage() {
       }
       setSecretKeysByName(keysMap)
       setAvailableLlmSecrets(secretOptions)
+      return true
     } catch (e) {
       if (!mountedRef.current) return
       const message = e instanceof Error ? e.message : 'Failed to load agent details'
@@ -1371,16 +1380,23 @@ export default function HostDetailsPage() {
       const currentHost = await getHost(routeName, { signal: NEVER_ABORTED_SIGNAL })
       await apiSend('PUT', `/api/v1/admin/hosts/${encodeURIComponent(routeName)}`, {
         metadata: { resourceVersion: version },
-        spec: { ...currentHost.spec, lifecycle: { ...currentHost.spec?.lifecycle, stateless: nextType === 'stateless' } },
+        spec: {
+          ...currentHost.spec,
+          lifecycle: { ...currentHost.spec?.lifecycle, stateless: nextType === 'stateless' },
+        },
       })
-      await loadData('none')
+      if (!(await loadData('none'))) return false
       showToast('Agent type saved.', { tone: 'success' })
       return true
     } catch (e) {
       const error = e as { status?: number; code?: string } | null
-      setError(error?.status === 409 && error.code === 'conflict'
-        ? "This agent changed since you opened the form (another edit, or the agent's own lifecycle state updated). Reload to see the latest, then re-apply your change."
-        : e instanceof Error ? e.message : 'Failed to save agent type')
+      setError(
+        error?.status === 409 && error.code === 'conflict'
+          ? "This agent changed since you opened the form (another edit, or the agent's own lifecycle state updated). Reload to see the latest, then re-apply your change."
+          : e instanceof Error
+            ? e.message
+            : 'Failed to save agent type'
+      )
       return false
     } finally {
       endBusy()
@@ -1710,6 +1726,8 @@ export default function HostDetailsPage() {
           <HostAdvancedTab
             busy={busy}
             agentType={hostAgentType}
+            alwaysOnReason={alwaysOnReason}
+            typeUnavailable={Boolean(loadError)}
             onSaveAgentType={saveAgentType}
             hostName={routeName}
             initialGuardrails={guardrailsData}

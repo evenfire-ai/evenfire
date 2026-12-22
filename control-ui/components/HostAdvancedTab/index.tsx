@@ -20,6 +20,8 @@ const DEFAULT_SUB_TAB: AdvancedSubTab = 'hooks'
 
 export function HostAdvancedTab({
   busy,
+  alwaysOnReason,
+  typeUnavailable,
   agentType,
   onSaveAgentType,
   hostName,
@@ -93,19 +95,40 @@ export function HostAdvancedTab({
           </>
         )}
 
-        {subTab === 'lifecycle' && (
-          <div className="cu-form-stack">
-            <label htmlFor="agent-lifecycle-type">Agent type</label>
-            <select id="agent-lifecycle-type" value={draftType} disabled={busy || initialLoading}
-              onChange={event => setDraftType(event.target.value as typeof agentType)}>
-              <option value="stateless">Stateless (suspends when idle)</option>
-              <option value="stateful">Stateful (always on)</option>
-            </select>
-            <p className="cu-muted">Stateless agents suspend when idle and wake on demand. Communication channels keep an agent always on, and desktop agents require a stateful agent.</p>
-            <button type="button" className="cu-btn cu-btn--primary" disabled={busy || initialLoading || draftType === agentType}
-              onClick={() => void onSaveAgentType(draftType)}>Save</button>
-          </div>
-        )}
+        {subTab === 'lifecycle' &&
+          (initialLoading || typeUnavailable ? (
+            <p role="status">{initialLoading ? 'Loading…' : 'Reload to view the agent type.'}</p>
+          ) : (
+            <div className="cu-form-stack">
+              {alwaysOnReason && (
+                <p role="status">This agent is running continuously. {alwaysOnReason}</p>
+              )}
+              <label htmlFor="agent-lifecycle-type">Agent type</label>
+              <select
+                id="agent-lifecycle-type"
+                value={draftType}
+                disabled={busy || initialLoading}
+                onChange={event => setDraftType(event.target.value as typeof agentType)}
+              >
+                <option value="stateless">Stateless (suspends when idle)</option>
+                <option value="stateful">Stateful (always on)</option>
+              </select>
+              <p className="cu-muted">
+                Stateless agents suspend when idle and wake on demand. Desktop agents and agents
+                with communication channels stay on even when configured as stateless. Changing the
+                type restarts the agent. If scheduling is restricted, choose Stateful to create or
+                enable scheduled tasks.
+              </p>
+              <button
+                type="button"
+                className="cu-btn cu-btn--primary"
+                disabled={busy || initialLoading || draftType === agentType}
+                onClick={() => void onSaveAgentType(draftType)}
+              >
+                Save
+              </button>
+            </div>
+          ))}
 
         {subTab === 'env' && <HostEnvTable hostRef={hostName} onActionsChange={onActionsChange} />}
       </div>
