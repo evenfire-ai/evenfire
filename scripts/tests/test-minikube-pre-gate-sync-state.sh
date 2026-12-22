@@ -113,6 +113,23 @@ else
   fail "incremental sync does not map known runtime paths precisely"
 fi
 
+# A consumed setup handoff leaves no targets. Exercise all three readers
+# under nounset, including the empty-array behavior of macOS Bash 3.2.
+if (
+  PROJECT_DIR="$PWD"
+  KC=false
+  # shellcheck source=scripts/minikube/pre-gate-incremental.sh
+  source "$INCREMENTAL_SCRIPT"
+  [[ "$(incremental_target_summary)" == none ]] &&
+    ! incremental_requires_database_reconcile &&
+    ! incremental_requires_gfs_verify &&
+    incremental_restart_targets
+); then
+  pass "a completed setup needs no further image targets or restarts"
+else
+  fail "an empty incremental plan failed after setup"
+fi
+
 # A two-line case body cannot be proven by grep (the mcp-host target line also
 # exists under mcp-host/*), so classify the path for real and compare targets.
 gfs_policy_targets="$(

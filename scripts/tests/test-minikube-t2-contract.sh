@@ -543,18 +543,39 @@ cp "$T1_LOCAL_PREFLIGHT" "$ops6_project/scripts/e2e/real-postgres-local-prefligh
 cat >"$ops6_project/scripts/e2e/minikube-real-postgres.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'invoked\n' >"$OPS6_STUB_MARKER"
+[ "${1:-}" = --progress-fd3 ]
+# A reader in the child's process group can die on interrupt before the
+# cleanup trap has finished writing its diagnostics.
+[ -f /dev/fd/1 ] && [ -f /dev/fd/2 ] || exit 1
+progress="T1 progress before exit ${OPS6_EXIT:-0}"
+printf '%s\n' "$progress" >&3
+deadline=$((SECONDS + 5))
+until grep -Fxq "$progress" "$OPS6_RUN_OUT"; do
+  [ "$SECONDS" -lt "$deadline" ] || exit 1
+  sleep 0.05
+done
 printf 'T1_STATUS=PASS\nT1_TESTS=3\nT1_PASSED_TESTS=3\nT1_PENDING_TESTS=0\n'
 printf 'T1_EXPECTED_FILES=2\nT1_REPORTED_FILES=2\nT1_DURATION_SECONDS=1\n'
 printf 'T1_EVIDENCE=%s\n' "$OPS6_CHILD_EVIDENCE"
+printf 'result printed before exit %s\n' "${OPS6_EXIT:-0}" >"$OPS6_STUB_MARKER"
+exit "${OPS6_EXIT:-0}"
 EOF
 ops6_child_evidence="$ops6_project/child-evidence/evidence.json"
 if ! T2_PROJECT_DIR="$ops6_project" T2_EVIDENCE_ROOT="$tmp/t1-evidence-records" T2_TMP_ROOT="$tmp" \
   T2_HEAD=0123456789abcdef T2_RUN_T1=true MINIKUBE_PROFILE=clerum-t1-evidence T2_CONTEXT=clerum-t1-evidence \
   OPS6_STUB_MARKER="$tmp/t1-evidence-stub-invoked" OPS6_CHILD_EVIDENCE="$ops6_child_evidence" \
+  OPS6_RUN_OUT="$tmp/t1-evidence-run.out" \
   bash -c '
     source "$1"
     t2_evidence_init
+    if OPS6_EXIT=7 run_t1; then
+      echo "FAIL: a failed T1 child was hidden by output capture" >&2
+      exit 1
+    fi
+    # Reject an early fixture failure before the successful child can mask it.
+    grep -Fxq "result printed before exit 7" "$OPS6_STUB_MARKER"
+    grep -Fxq "T1_STATUS=PASS" "$OPS6_RUN_OUT"
+    grep -Fxq "T1_EVIDENCE=$OPS6_CHILD_EVIDENCE" "$OPS6_RUN_OUT"
     run_t1
     printf "%s\n" "$T2_EVIDENCE_FILE" >"$2"
   ' bash "$T2" "$tmp/t1-evidence-record-path" >"$tmp/t1-evidence-run.out" 2>&1; then
@@ -562,12 +583,13 @@ if ! T2_PROJECT_DIR="$ops6_project" T2_EVIDENCE_ROOT="$tmp/t1-evidence-records" 
   echo 'FAIL: run_t1 did not accept the stubbed passing T1 result' >&2
   exit 1
 fi
-if [ ! -f "$tmp/t1-evidence-stub-invoked" ] || ! grep -Fxq "T1_EVIDENCE=$ops6_child_evidence" "$tmp/t1-evidence-run.out"; then
+if ! grep -Fxq 'result printed before exit 0' "$tmp/t1-evidence-stub-invoked" || ! grep -Fxq "T1_EVIDENCE=$ops6_child_evidence" "$tmp/t1-evidence-run.out"; then
   echo 'FAIL: the stubbed T1 child did not run or did not print T1_EVIDENCE=' >&2
   exit 1
 fi
-python3 - "$(cat "$tmp/t1-evidence-record-path")" "$ops6_child_evidence" <<'PY'
+python3 - "$(cat "$tmp/t1-evidence-record-path")" "$ops6_child_evidence" "$tmp/t1-evidence-run.out" <<'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -577,6 +599,12 @@ last = record["phases"][-1]
 assert last["name"] == "T1" and last["status"] == "PASS", last
 assert last["detail"].endswith(expected_suffix), last["detail"]
 assert record["phase"] == "T1" and record["detail"] == last["detail"], record
+timing = re.search(r"duration=1s; orchestratorDuration=\d+s", last["detail"])
+assert timing, last["detail"]
+lines = Path(sys.argv[3]).read_text().splitlines()
+summary = [line for line in lines if line.startswith("[minikube-t2] T1 PASS ")]
+assert summary == ["[minikube-t2] T1 PASS " + timing[0].replace(";", "")], summary
+assert lines.index(summary[0]) > lines.index("T1 progress before exit 0")
 PY
 
 T2_LOCK_ROOT="$tmp/locks" MINIKUBE_PROFILE=clerum-test-contract T2_CONTEXT=clerum-test-contract \
