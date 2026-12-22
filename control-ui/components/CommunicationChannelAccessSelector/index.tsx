@@ -325,7 +325,7 @@ export function CommunicationChannelAccessSelector({
       )}
       {holders.status === 'failed' ? (
         <div className="cu-banner cu-banner--error" role="alert">
-          {holdersUnavailableText(access.hostRef)}
+          {holdersUnavailableText(access.hostRef, access.loaded === null)}
         </div>
       ) : null}
       {access.mode === 'workspace' ? (

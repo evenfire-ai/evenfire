@@ -21,6 +21,7 @@ import { useToast } from '@components/Toast'
 import { Button } from '@components/ui'
 import {
   CREATE_AND_GIVE_ACCESS,
+  CREATE_MAY_BE_INCOMPLETE,
   MEMBER_COUNT_UNAVAILABLE,
   grantedEveryoneText,
 } from '@constants/communicationChannelAccess'
@@ -392,7 +393,7 @@ export default function CreateCommunicationChannelPage() {
       router.push(CONTROL_ROUTES.externalChannels.root)
     } catch (createError) {
       setError(
-        channelWriteErrorText(createError, channelAccess.nameOf) ??
+        channelWriteErrorText(createError, channelAccess.nameOf, CREATE_MAY_BE_INCOMPLETE) ??
           (createError instanceof Error
             ? createError.message
             : 'Failed to create communication channel')

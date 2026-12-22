@@ -2812,13 +2812,13 @@ describe('EditCommunicationChannelPage combined save order', () => {
     "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
 
   function expectedUnknownMessage(variant: UnknownVariant, errorSentence: string): string {
-    if (errorSentence === INCOMPLETE_SAVE) {
+    if (errorSentence.endsWith(INCOMPLETE_SAVE)) {
       // Its own next step is to reload, so no "Retry Save" follows it.
       return variant === 'failed replacement'
-        ? `Some credential changes failed: Telegram bot token, and channel settings may not have been saved: ${INCOMPLETE_SAVE}`
+        ? `Some credential changes failed: Telegram bot token, and channel settings may not have been saved: ${errorSentence}`
         : variant === 'stored replacement'
-          ? `Credential changes were saved, but channel settings may not have been saved: ${INCOMPLETE_SAVE}`
-          : INCOMPLETE_SAVE
+          ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}`
+          : errorSentence
     }
     if (variant === 'failed replacement') {
       return `Some credential changes failed: Telegram bot token, and channel settings may not have been saved: ${errorSentence} Retry Save to apply the remaining changes.`
@@ -2861,12 +2861,18 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
   it.each(VARIANTS)('case 15: no answer to the spec PUT, %s', async variant => {
     const { server, firstBody } = await unknownSpecOutcome(variant, noAnswer)
-    await expectUnknownOutcome(server, variant, firstBody, INCOMPLETE_SAVE)
+    await expectUnknownOutcome(
+      server,
+      variant,
+      firstBody,
+      `Request timed out. Check that Control API is reachable. ${INCOMPLETE_SAVE}`
+    )
   })
 
   /** The two 500 bodies of control-api's error handler (`control-api/src/http/errorHandler.ts`,
    *  unhandled error): production sends no `message`, other environments send the
-   *  error's message. The page shows the same text for both. */
+   *  error's message. The page shows the message as one sentence, so
+   *  both give the same text with one final period. */
   const SERVER_ERROR_BODIES: [string, Record<string, unknown>][] = [
     ['production body', { error: 'Internal Server Error', correlationId: 'fixture-correlation' }],
     [
@@ -2885,7 +2891,12 @@ describe('EditCommunicationChannelPage combined save order', () => {
     const { server, firstBody } = await unknownSpecOutcome(variant as UnknownVariant, () =>
       answer(500, 'Internal Server Error', body as Record<string, unknown>)
     )
-    await expectUnknownOutcome(server, variant as UnknownVariant, firstBody, INCOMPLETE_SAVE)
+    await expectUnknownOutcome(
+      server,
+      variant as UnknownVariant,
+      firstBody,
+      `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`
+    )
   })
 
   it.each(VARIANTS)('case 17: the crd_outdated 409 after the write, %s', async variant => {
@@ -3055,8 +3066,8 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
   function person(id: string) {
     return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
   }
-  function failure(status: number, body: Record<string, unknown>) {
-    return api.formatApiError(new Response(null, { status }), JSON.stringify(body))
+  function failure(status: number, body: Record<string, unknown>, statusText = '') {
+    return api.formatApiError(new Response(null, { status, statusText }), JSON.stringify(body))
   }
 
   /**
@@ -3295,8 +3306,16 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
       () => failure(422, { error: 'access_subject_not_found', userIds: ['a2'], teamIds: [] }),
       'The channel was not saved: Person a2 is no longer active or was deleted. Remove them from the list and save again.',
     ],
-    ['the server failed', () => failure(500, { error: 'Internal Server Error' }), INCOMPLETE_SAVE],
-    ['no answer came', () => new Error(api.REQUEST_TIMED_OUT_MESSAGE), INCOMPLETE_SAVE],
+    [
+      'the server failed',
+      () => failure(500, { error: 'Internal Server Error' }, 'Internal Server Error'),
+      `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`,
+    ],
+    [
+      'no answer came',
+      () => new Error(api.REQUEST_TIMED_OUT_MESSAGE),
+      `Request timed out. Check that Control API is reachable. ${INCOMPLETE_SAVE}`,
+    ],
   ])('keeps the edits and says what to do when %s', async (_label, error, text) => {
     const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
     await openAccessStep()
@@ -3440,7 +3459,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
       vi.mocked(api.getAgentUsers).mockResolvedValueOnce({ items: [] })
       await pressSave()
       expect(await screen.findByRole('alert')).toHaveTextContent(
-        'Could not load how many members would get this agent. Reload the page.'
+        'Could not load how many members would get this agent. Try again.'
       )
       expect(puts()).toHaveLength(0)
     })

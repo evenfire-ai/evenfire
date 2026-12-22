@@ -294,10 +294,10 @@ function expectedMessage(
     if ((spec!.error as { status?: number }).status !== 409) {
       return {
         exact: failed.length
-          ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${INCOMPLETE_SAVE}`
+          ? `Some credential changes failed: ${labels}, and channel settings may not have been saved: ${sentence} ${INCOMPLETE_SAVE}`
           : credentialsSaved
-            ? `Credential changes were saved, but channel settings may not have been saved: ${INCOMPLETE_SAVE}`
-            : INCOMPLETE_SAVE,
+            ? `Credential changes were saved, but channel settings may not have been saved: ${sentence} ${INCOMPLETE_SAVE}`
+            : `${sentence} ${INCOMPLETE_SAVE}`,
       }
     }
     return {

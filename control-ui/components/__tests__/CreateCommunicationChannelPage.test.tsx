@@ -1324,9 +1324,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     breakCount()
     fireEvent.click(createButton())
     expect(
-      await screen.findByText(
-        'Could not load how many members would get this agent. Reload the page.'
-      )
+      await screen.findByText('Could not load how many members would get this agent. Try again.')
     ).toBeVisible()
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     expect(api.apiSend).not.toHaveBeenCalled()
@@ -1342,7 +1340,8 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
   })
 
   it('says that the holders could not be loaded until a load succeeds', async () => {
-    const failed = 'Could not load who has the agent agent-a. Reload the page.'
+    const failed =
+      'Could not load who has the agent agent-a. Go back one step and return to try again.'
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('500 Internal Server Error'))
     renderPage()
     await openAccessStep()
@@ -1353,6 +1352,35 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(await screen.findByText(/^Could not load how many members/)).toBeVisible()
     expect(screen.getByText(failed)).toBeVisible()
     expect(screen.queryByText(/500 Internal Server Error/)).not.toBeInTheDocument()
+
+    // The advice: opening the step again loads again, whether or not it works.
+    const reopenStep = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+      expect(screen.queryByText(failed)).not.toBeInTheDocument()
+      vi.mocked(api.getAgentUsers).mockClear()
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    }
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Back' })).toBeEnabled())
+    reopenStep()
+    await waitFor(() =>
+      expect(api.getAgentUsers).toHaveBeenCalledWith('agent-a', expect.anything())
+    )
+    expect(await screen.findByText(failed)).toBeVisible()
+
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: 2 })
+    reopenStep()
+    await waitFor(() => expect(createButton()).toBeEnabled())
+    expect(api.getAgentUsers).toHaveBeenCalledWith('agent-a', expect.anything())
+    expect(screen.queryByText(failed)).not.toBeInTheDocument()
+    expect(posts()).toHaveLength(0)
+  })
+
+  it('drops the failed load of the holders once the question could read them', async () => {
+    const failed = /^Could not load who has the agent agent-a\./
+    vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('500 Internal Server Error'))
+    renderPage()
+    await openAccessStep()
+    expect(screen.getByRole('alert')).toHaveTextContent(failed)
 
     vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [], activeMembersWithoutAgent: 2 })
     fireEvent.click(createButton())
@@ -1524,30 +1552,40 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(screen.queryByText('Communication channel created.')).not.toBeInTheDocument()
   })
 
+  const MAY_BE_CREATED =
+    'The channel may have been created. Check the External Channels list before you create it again. Do not reload this page: that clears the form.'
+  const apiError = (status: number, body: Record<string, unknown>) =>
+    api.formatApiError(new Response(null, { status }), JSON.stringify(body))
+
   it.each([
     [
       'names the people and teams the server refused',
-      422,
-      { error: 'access_subject_not_found', userIds: ['u1'], teamIds: ['team-x'] },
+      () =>
+        apiError(422, {
+          error: 'access_subject_not_found',
+          userIds: ['u1'],
+          teamIds: ['team-x'],
+        }),
       'The channel was not saved: Person u1, team-x are no longer active or were deleted. Remove them from the list and save again.',
     ],
     [
       'names the only person the server refused',
-      422,
-      { error: 'access_subject_not_found', userIds: ['u1'], teamIds: [] },
+      () => apiError(422, { error: 'access_subject_not_found', userIds: ['u1'], teamIds: [] }),
       'The channel was not saved: Person u1 is no longer active or was deleted. Remove them from the list and save again.',
     ],
     [
       'does not claim a result after a server error',
-      500,
-      { error: 'Internal Server Error' },
-      "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again.",
+      () => apiError(500, { error: 'Internal Server Error' }),
+      `500 - Internal Server Error. ${MAY_BE_CREATED}`,
     ],
-  ])('%s', async (_label, status, body, text) => {
+    [
+      'does not claim a result when no answer came',
+      () => new Error(api.REQUEST_TIMED_OUT_MESSAGE),
+      `Request timed out. Check that Control API is reachable. ${MAY_BE_CREATED}`,
+    ],
+  ])('%s', async (_label, error, text) => {
     vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })
-    vi.mocked(api.apiSend).mockRejectedValue(
-      api.formatApiError(new Response(null, { status }), JSON.stringify(body))
-    )
+    vi.mocked(api.apiSend).mockRejectedValue(error())
     renderPage()
     await openAccessStep()
     fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
@@ -1557,5 +1595,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(posts()).toHaveLength(1)
     expect(mockPush).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Remove Person u1' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(screen.getByLabelText('Telegram bot token')).toHaveValue('123456789:ABCDEF')
   })
 })
