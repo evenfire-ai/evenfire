@@ -1,0 +1,163 @@
+[
+  {
+    "name": "plain message without a mention",
+    "text": "status please",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "bare mention of the bot",
+    "text": "<@U0BOTA00001>",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "mention of the bot then a message",
+    "text": "<@U0BOTA00001> summarize the report",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "mention of the bot then an approval command",
+    "text": "<@U0BOTA00001> /approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "mention of the bot then an approval command with a target",
+    "text": "<@U0BOTA00001> /approve always",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "mention of the bot then a deny command with a target",
+    "text": "<@U0BOTA00001> /deny release-1",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "mention of the bot then a verify command",
+    "text": "<@U0BOTA00001> verify 123456",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "a bare approval command without a mention",
+    "text": "/approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "a bare verify command without a mention",
+    "text": "verify 123456",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "another user's mention then an approval command, read as a command for that user by the reader",
+    "text": "<@U0BOTB00002> /approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "another user's labelled mention then an approval command",
+    "text": "<@U0BOTB00002|fixture-bot> /approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "another user's mention then a verify command",
+    "text": "<@U0BOTB00002> verify 123456",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "a longer id that begins with the bot id then an approval command",
+    "text": "<@U0BOTA000011> /approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "an approval command glued to a mention of the bot",
+    "text": "<@U0BOTA00001>/approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "an approval command glued to a mention of another user",
+    "text": "<@U0BOTB00002>/approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "two mentions, neither the bot, then an approval command",
+    "text": "<@U0BOTB00002> <@U0BOTC00003> /approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "the bot mention and another mention then an approval command",
+    "text": "<@U0BOTA00001> <@U0BOTB00002> /approve",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "another user's mention only, then a message",
+    "text": "<@U0BOTB00002> summarize the report",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "another user's mention then text that starts like a verify command with five digits",
+    "text": "<@U0BOTB00002> verify 12345",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "bare text that starts like a verify command with five digits",
+    "text": "verify 12345",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": true,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "the other bot's own mention then an approval command, with the other bot as the own id",
+    "text": "<@U0BOTB00002> /approve",
+    "botUserId": "U0BOTB00002",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  },
+  {
+    "name": "mention of the first bot then an approval command, with the other bot as the own id",
+    "text": "<@U0BOTA00001> /approve",
+    "botUserId": "U0BOTB00002",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": true
+  },
+  {
+    "name": "an uppercase approval command after the bot mention",
+    "text": "<@U0BOTA00001> /APPROVE",
+    "botUserId": "U0BOTA00001",
+    "readerOpensThread": false,
+    "controlApiEffectiveOpensThread": false
+  }
+]

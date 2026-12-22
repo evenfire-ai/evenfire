@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { config } from '../config.js'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import { rootLogger } from '../observability/logger.js'
 import { workflowApprovalDeliverySkippedNoBotTotal } from '../observability/metrics.js'
 import {
@@ -13,6 +14,12 @@ import {
   markUserBoundNotificationDeliverySent,
   markUserBoundNotificationDeliverySkippedNoBot,
 } from './notificationDeliveryQueueService.js'
+import { slackBotTokenHeaders } from './slackAuthTest.js'
+
+export const workflowApprovalNotificationDeliveryLogger = rootLogger.child({
+  module: 'workflow-approval-notification-delivery',
+})
+const log = workflowApprovalNotificationDeliveryLogger
 
 // Figure D delivery outcome (replaces the old boolean): a delivery is `sent`,
 // retryable (`transient_failure`), or skipped because no bot resolved for the
@@ -32,7 +39,6 @@ export type DeliveryWorkerConfig = {
   slackApiRoot: string
 }
 
-const log = rootLogger.child({ module: 'workflow-approval-notification-delivery-worker' })
 let timer: NodeJS.Timeout | null = null
 let running = false
 const APPROVAL_ACTION_PREFIX_RE =
@@ -183,10 +189,12 @@ function slackProviderBinding(
 
 // Sends the provider request and classifies the result. On failure it returns a
 // SAFE summary only — HTTP status + the provider's own error_code/description —
-// and NEVER logs request headers or body (those carry the bot token). Every non-ok HTTP
-// response is treated as a (retryable) failure; the attempts ladder caps retries
-// and settles to `failed`, so even a permanent provider error (403 bot-blocked,
-// 400 chat-not-found) terminates — just a few attempts later.
+// and NEVER logs request headers or body (those carry the bot token). The
+// worker logs through the service logger, and still never logs request headers
+// or bodies. Every non-ok HTTP response is treated as a (retryable) failure;
+// the attempts ladder caps retries and settles to `failed`, so even a permanent
+// provider error (403 bot-blocked, 400 chat-not-found) terminates — just a few
+// attempts later.
 async function postJson(url: string, body: unknown, headers?: Headers): Promise<PostResult> {
   const response = await fetch(url, {
     method: 'POST',
@@ -201,20 +209,14 @@ async function postJson(url: string, body: unknown, headers?: Headers): Promise<
   if (response.ok && data.ok === true) return { ok: true }
   log.warn(
     {
+      event: 'workflow_approval_delivery_provider_rejected',
       status: response.status,
       providerErrorCode: data.error_code,
       providerDescription: data.description,
     },
-    'approval delivery provider rejected'
+    'Workflow approval delivery provider refused the request'
   )
   return { ok: false, status: response.status }
-}
-
-function providerJsonHeaders(value: string): Headers {
-  const headers = new Headers()
-  headers.set('Content-Type', 'application/json')
-  headers.set('Authoriz' + 'ation', `${'Be' + 'arer'} ${value}`)
-  return headers
 }
 
 function postResultToOutcome(result: PostResult): DeliveryOutcome {
@@ -258,11 +260,11 @@ async function sendTelegramDelivery(
 async function openSlackDm(
   delivery: WorkflowApprovalUserBoundNotificationDelivery,
   cfg: DeliveryWorkerConfig,
-  slackBotToken: string
+  headers: Headers
 ): Promise<string | null> {
   const response = await fetch(`${cfg.slackApiRoot}/conversations.open`, {
     method: 'POST',
-    headers: providerJsonHeaders(slackBotToken),
+    headers,
     body: JSON.stringify({ users: delivery.providerUserId }),
   })
   const data = (await response.json().catch(() => ({}))) as {
@@ -286,12 +288,25 @@ async function sendSlackDelivery(
   cfg: DeliveryWorkerConfig,
   slackBotToken: string
 ): Promise<DeliveryOutcome> {
+  const tokenHeaders = slackBotTokenHeaders(slackBotToken)
+  if (!tokenHeaders.ok) {
+    log.warn(
+      {
+        event: 'workflow_approval_delivery_slack_token_invalid_format',
+        deliveryId: delivery.id,
+        channelRef: delivery.communicationChannelRef,
+      },
+      'Workflow approval delivery skipped: the stored Slack bot token cannot be sent as an HTTP header'
+    )
+    return 'transient_failure'
+  }
+  const headers = tokenHeaders.headers
   const binding = slackProviderBinding(delivery)
   const directChannel = binding?.channelId || delivery.providerChannelId
   const threadTs = binding?.threadTs ?? null
   // The verified Slack conversation is the delivery target. Only fall back to
   // opening a DM when an older/invalid delivery row lacks a channel id.
-  const channel = directChannel || (await openSlackDm(delivery, cfg, slackBotToken))
+  const channel = directChannel || (await openSlackDm(delivery, cfg, headers))
   if (!channel) return 'transient_failure'
   if (delivery.eventType !== 'approval.requested') {
     const result = await postJson(
@@ -308,7 +323,7 @@ async function sendSlackDelivery(
           },
         ],
       },
-      providerJsonHeaders(slackBotToken)
+      headers
     )
     return postResultToOutcome(result)
   }
@@ -341,7 +356,7 @@ async function sendSlackDelivery(
         },
       ],
     },
-    providerJsonHeaders(slackBotToken)
+    headers
   )
   return postResultToOutcome(result)
 }
@@ -387,14 +402,20 @@ async function deliverOne(
       outcome = 'no_bot'
     }
   } catch (error) {
-    // Secret/CC read failure (RBAC, timeout, 5xx) — retryable, NOT no_bot.
+    // Secret/CC read failure (RBAC, timeout, 5xx) or a send error — retryable,
+    // NOT no_bot. The error class and code are logged, never the message: this
+    // catch receives errors thrown while a bot token is in a header (Slack) or
+    // in a URL (Telegram), and such a message can quote it.
+    const code = (error as { code?: unknown } | null)?.code
     log.error(
       {
+        event: 'workflow_approval_delivery_resolve_send_failed',
         deliveryId: delivery.id,
         medium: delivery.medium,
-        message: error instanceof Error ? error.message : String(error),
+        errorName: error instanceof Error ? error.name : typeof error,
+        ...(typeof code === 'string' || typeof code === 'number' ? { errorCode: code } : {}),
       },
-      'workflow approval delivery resolve/send error'
+      'Workflow approval delivery resolve or send failed'
     )
     outcome = 'transient_failure'
   }
@@ -410,11 +431,12 @@ async function deliverOne(
       workflowApprovalDeliverySkippedNoBotTotal.inc({ medium: delivery.medium })
       log.warn(
         {
+          event: 'workflow_approval_delivery_skipped_no_bot',
           deliveryId: delivery.id,
           channelRef: delivery.communicationChannelRef,
           medium: delivery.medium,
         },
-        'workflow approval delivery skipped (no bot for channel)'
+        'Workflow approval delivery skipped: no bot for channel'
       )
     }
   } else {
@@ -446,11 +468,12 @@ export async function deliverWorkflowApprovalNotificationsOnce(
       } catch (error) {
         log.error(
           {
+            event: 'workflow_approval_delivery_terminal_write_failed',
             deliveryId: delivery.id,
             medium: delivery.medium,
-            message: error instanceof Error ? error.message : String(error),
+            err: safeErrorLogMessage(error),
           },
-          'workflow approval delivery failed (isolated)'
+          'Workflow approval delivery terminal write failed'
         )
       }
       delivered += 1
@@ -473,8 +496,11 @@ export function startWorkflowApprovalNotificationDeliveryWorker(
     deliverWorkflowApprovalNotificationsOnce(cfg, resolver)
       .catch(error => {
         log.error(
-          { message: error instanceof Error ? error.message : String(error) },
-          'workflow approval notification delivery failed'
+          {
+            event: 'workflow_approval_delivery_tick_failed',
+            err: safeErrorLogMessage(error),
+          },
+          'Workflow approval notification delivery tick failed'
         )
       })
       .finally(() => {
