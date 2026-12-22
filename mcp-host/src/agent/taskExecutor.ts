@@ -1751,6 +1751,18 @@ export class TaskExecutor {
   }
 
   /**
+   * The sender as the model reads it. A name is chosen by the person, so it is
+   * shown as one quoted literal. A scheduled turn created from Slack has no
+   * `providerIdentity`: nobody sent it, and its `sender` is only a Slack id.
+   */
+  private modelSender(): string | null {
+    const source = this.task.sourceMessage
+    if (source?.senderName !== undefined) return quotePromptValue(source.senderName)
+    if (source?.channelType === 'slack' && !source.providerIdentity) return null
+    return source?.sender ?? null
+  }
+
+  /**
    * T2.2 — prepend the `<turn-context>` block to the latest user message
    * (mutates in place). The block carries date/channel/sender/cron; an empty
    * cron source still produces a valid block. For cron-originated turns with
@@ -1775,7 +1787,7 @@ export class TaskExecutor {
         date: new Date(),
         channel: {
           type: this.task.sourceMessage?.channelType ?? 'internal',
-          sender: this.task.sourceMessage?.sender ?? null,
+          sender: this.modelSender(),
         },
         cron: this.task.cronJobId
           ? {
@@ -2667,7 +2679,8 @@ export class TaskExecutor {
         metadata.channelType = 'desktop'
       } else {
         metadata.channelType = this.task.sourceMessage.channelType
-        metadata.sender = this.task.sourceMessage.sender
+        const sender = this.modelSender()
+        if (sender !== null) metadata.sender = sender
       }
     }
     return metadata
