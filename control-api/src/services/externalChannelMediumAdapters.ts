@@ -133,6 +133,7 @@ export const slackChannelMediumAdapter: ExternalChannelMediumAdapter = {
         return { kind: 'permission_missing' }
       case 'workspace_mismatch':
         return { kind: 'refused_unremembered' }
+      case 'sender_not_found':
       case 'external_team':
       case 'not_email_linkable':
       case 'no_email':

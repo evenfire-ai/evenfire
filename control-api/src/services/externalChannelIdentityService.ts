@@ -10,7 +10,12 @@ import type {
   ExternalChannelLookupOutcome,
   ExternalChannelMediumAdapter,
 } from './externalChannelMediumAdapters.js'
-import { createSlackAuthTestCache, slackAuthTest, slackUsersInfoEmail } from './slackAuthTest.js'
+import {
+  createSlackAuthTestCache,
+  isSlackUserNotFoundError,
+  slackAuthTest,
+  slackUsersInfoEmail,
+} from './slackAuthTest.js'
 import type { ProviderTargetBindingInput } from './workflowApprovalMediumOperationalIdentityService.js'
 import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOperationalIdentityService.js'
 
@@ -40,16 +45,21 @@ export type ExternalChannelDisableReason =
   | 'retire'
   | 'email_revalidation'
 
+/** Whether an identity that ended with the reason stops a new email link of its key. */
+const BLOCKS_EMAIL_LINK = {
+  user_unlink: true,
+  admin_removal: true,
+  retire: true,
+  email_revalidation: true,
+} as const satisfies Record<ExternalChannelDisableReason, boolean>
+
 /**
  * The reasons that stop an email link of a key. A person whose identity ended
  * with one of them links the key again with a code.
  */
-const EMAIL_LINK_BLOCKING_REASONS: readonly ExternalChannelDisableReason[] = [
-  'user_unlink',
-  'admin_removal',
-  'retire',
-  'email_revalidation',
-]
+const EMAIL_LINK_BLOCKING_REASONS: readonly ExternalChannelDisableReason[] = (
+  Object.keys(BLOCKS_EMAIL_LINK) as ExternalChannelDisableReason[]
+).filter(reason => BLOCKS_EMAIL_LINK[reason])
 
 export type ResolveExternalChannelSenderInput = {
   providerUserId: string
@@ -134,7 +144,8 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  *    lookups and stores nothing about the sender. A refusal that cannot be
  *    remembered, such as a message workspace other than the bot's, answers 404
  *    with nothing stored; a refusal remembered as `provider_only` answers 404
- *    and is stored.
+ *    and is stored. A Slack answer that the sender is not found or not visible
+ *    is a refusal that is remembered, not a failure.
  * 5. For an email match, the matched user's access check for the receiving
  *    channel (denied: the sender is remembered and the answer is 403; thrown:
  *    nothing written), then one transaction that writes the identity and the
@@ -557,6 +568,7 @@ function lookupFailure(
 type SlackLookupOutcome =
   | { kind: 'email'; email: string }
   | { kind: 'no_email' }
+  | { kind: 'sender_not_found' }
   | { kind: 'external_team' }
   | { kind: 'not_email_linkable' }
   | { kind: 'workspace_mismatch' }
@@ -568,12 +580,13 @@ type SlackLookupOutcome =
  * Step 4: the bot token of the receiving channel, `auth.test` (through a short
  * cache) for its team and scopes (the team must equal the message's workspace `providerScopeId` before
  * `users.info` is called), then `users.info` for the sender's email. Returns
- * one outcome per cause: `failed` (token unreadable or missing, or a Slack call
- * that failed), `workspace_mismatch` (the message's workspace is not the bot's
- * team), `permission_missing` (no `users:read.email` scope), `external_team`
- * (the sender's team is missing or is not the bot's team),
- * `not_email_linkable` (the sender is a guest, a bot or a deactivated account),
- * `no_email` or `email`. Each failure is logged with its provider error code only.
+ * one outcome per cause: `sender_not_found` (Slack answers `user_not_found` or
+ * `user_not_visible` for the sender), `failed` (token unreadable or missing, or
+ * a Slack call that failed for another reason), `workspace_mismatch` (the
+ * message's workspace is not the bot's team), `permission_missing` (no
+ * `users:read.email` scope), `external_team` (the sender's team is missing or is
+ * not the bot's team), `not_email_linkable` (the sender is a guest, a bot or a
+ * deactivated account), `no_email` or `email`. Each failure is logged with its provider error code only.
  * `signal` ends the Slack calls early, as their own timeouts do.
  */
 export async function lookupSlackSenderEmail(
@@ -628,7 +641,17 @@ export async function lookupSlackSenderEmail(
   } catch (err) {
     return failed('users_info_network_error', null, err)
   }
-  if (!info.ok) return failed(info.providerError, info.retryAfterSeconds)
+  if (!info.ok) {
+    if (!isSlackUserNotFoundError(info.providerError)) {
+      return failed(info.providerError, info.retryAfterSeconds)
+    }
+    // About this sender only, so it must not pause the channel as a failure does.
+    log.warn(
+      { communicationChannelRef: channel.ref, providerError: info.providerError },
+      'slack sender is not visible to the bot'
+    )
+    return { kind: 'sender_not_found' }
+  }
   if (!info.teamId || info.teamId !== auth.teamId) {
     log.warn(
       { communicationChannelRef: channel.ref, teamMatch: false },
@@ -1048,7 +1071,7 @@ export async function disableExternalChannelIdentityKey(
       WHERE medium = $1 AND provider_workspace_id = $2 AND ${adapter.accountRowKey.column} = $3
         AND disabled_at IS NULL
       ORDER BY id
-        FOR UPDATE`,
+        FOR NO KEY UPDATE`,
     [adapter.medium, key.providerScopeId, key.providerAccountId]
   )
   const disabled = await db.query(
@@ -1101,7 +1124,7 @@ export async function disableCommunicationChannelAccounts(ref: string): Promise<
          FROM workflow_approval_medium_accounts
         WHERE communication_channel_ref = $1 AND disabled_at IS NULL
         ORDER BY id
-          FOR UPDATE`,
+          FOR NO KEY UPDATE`,
       [ref]
     )
     const ids = (locked.rows as Array<{ id: string }>).map(row => row.id)

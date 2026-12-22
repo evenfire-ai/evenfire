@@ -11,7 +11,15 @@ import type {
  * Every transaction that writes an identity row takes its locks in this order:
  * the member's `users` row, when it reads or locks it; this lock; the link
  * challenge; the identity rows of the key; the account rows, by ascending id;
- * the preferences; the remembered senders.
+ * the preferences; the remembered senders. Two exceptions: the stamp of a check
+ * (`stampEmailLink`) is one statement on one identity row and takes no other of
+ * these locks; a retirement updates the member's link challenges last, after the
+ * account rows. A channel deletion writes no identity row and takes no key lock;
+ * it locks account rows in the same ascending order.
+ *
+ * The ordered locks of the account rows are `FOR NO KEY UPDATE`, so saving a
+ * preference that points at one does not wait for a disable. A code confirm
+ * locks its one account row `FOR UPDATE` and writes no preference.
  *
  * Row locks are not enough: a key with no identity row yet has nothing to lock,
  * and an email link and a code confirm of that key write the identity and the

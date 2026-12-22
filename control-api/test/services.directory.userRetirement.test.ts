@@ -451,7 +451,7 @@ describe('retireDesktopUser', () => {
     expect(sqls[4]).toContain('FROM external_channel_identities')
     expect(sqls[4]).toContain('FOR UPDATE')
     expect(sqls[5]).toContain('FROM workflow_approval_medium_accounts')
-    expect(sqls[5]).toMatch(/ORDER BY id\s+FOR UPDATE/)
+    expect(sqls[5]).toMatch(/ORDER BY id\s+FOR NO KEY UPDATE/)
     expect(sqls[6]).toContain('UPDATE workflow_approval_medium_accounts')
     expect(sqls[7]).toContain('UPDATE workflow_approval_medium_challenges')
     expect(sqls[8]).toContain("SET lifecycle_state = 'retired'")

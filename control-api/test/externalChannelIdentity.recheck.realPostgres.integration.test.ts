@@ -88,8 +88,15 @@ type SlackAnswers = {
   botTeamId: string
   scopes: string
   user: Record<string, unknown>
-  failure: { method: SlackMethod; how: 'http_500' | 'not_ok' | 'network' } | null
+  failure: {
+    method: SlackMethod
+    how: 'http_500' | 'not_ok' | 'network' | SenderNotFoundError
+  } | null
 }
+
+/** The Slack errors that are about the asked user. */
+const SENDER_NOT_FOUND_ERRORS = ['user_not_found', 'user_not_visible'] as const
+type SenderNotFoundError = (typeof SENDER_NOT_FOUND_ERRORS)[number]
 
 function memberAnswer(email: string | null, extra: Record<string, unknown> = {}) {
   return { team_id: WORKSPACE, profile: email === null ? {} : { email }, ...extra }
@@ -138,8 +145,8 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
       const how = slack.failure?.method === method ? slack.failure.how : null
       if (how === 'network') throw new TypeError('fetch failed')
       const body =
-        how === 'not_ok'
-          ? { ok: false, error: 'internal_error' }
+        how === 'not_ok' || how === 'user_not_found' || how === 'user_not_visible'
+          ? { ok: false, error: how === 'not_ok' ? 'internal_error' : how }
           : method === 'auth.test'
             ? { ok: true, user_id: 'U0BOT', team_id: slack.botTeamId }
             : { ok: true, user: { id: url.searchParams.get('user'), ...slack.user } }
@@ -536,6 +543,16 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
             pause: ['failed'],
           },
         ],
+        ...SENDER_NOT_FOUND_ERRORS.map((how): [string, Kept] => [
+          `a sender Slack does not find (${how})`,
+          {
+            answers: { failure: { method: 'users.info', how } },
+            checked: 'due',
+            calls: ONE_LOOKUP,
+            logged: 'sender_not_found',
+            pause: [],
+          },
+        ]),
         ...(
           [
             ['auth.test', 'http_500', { auth: 1, info: 0 }],
@@ -573,6 +590,18 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
         expect(await pauseCauses()).toEqual(expected.pause)
         expect(await endEvents(link.identityId)).toBe(0)
         if (expected.logged) expect(linesNaming(expected.logged)).toHaveLength(1)
+      })
+
+      it('asks Slack again at the next message when the sender was not found', async () => {
+        const link = await dueEmailLink()
+        slack.failure = { method: 'users.info', how: 'user_not_found' }
+        const linked = { status: 200, body: { userId: link.userId } }
+
+        expect(await sendMessage({ providerChannelId })).toEqual(linked)
+        expect(callCounts().info).toBe(1)
+        expect(await sendMessage({ providerChannelId })).toEqual(linked)
+        expect(callCounts().info).toBe(2)
+        expect(await stateOf(link)).toEqual(keptState('due'))
       })
 
       const ended: Array<[string, () => Promise<Partial<SlackAnswers>>]> = [
@@ -658,6 +687,7 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
     it.each([
       ['created by the email match one minute earlier', '1 minute'],
       ['checked an hour earlier', '1 hour'],
+      ['checked 23 hours earlier', '23 hours'],
     ])('an email link %s', async (_name, interval) => {
       const link = await emailLink()
       await age(interval)
