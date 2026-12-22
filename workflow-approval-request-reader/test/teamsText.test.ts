@@ -122,6 +122,12 @@ describe('mentions by entity', () => {
         clean: '@Fixture Bot @Ana hello',
       },
       {
+        name: 'with an earlier tag that no entity stands for, so the later one is the bot',
+        text: `${BOT} ${ANA} ${BOT} hello`,
+        entities: [teamsPersonMention(), teamsOwnMention()],
+        clean: '@Fixture Bot @Ana hello',
+      },
+      {
         name: 'entities out of text order, so the search starts over at the first free tag',
         text: `${BOT} ${BOT} ${ANA} hello`,
         entities: [teamsPersonMention(), teamsOwnMention(), namesake],
