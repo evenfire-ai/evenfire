@@ -255,12 +255,13 @@ export function SelectionDropdown({
                   ) : null}
                 </button>
                 {option.badges?.length ? (
-                  <span
-                    className="cu-selection-dropdown__team-badges"
-                    aria-label={`Access via ${option.badges.join(', ')}`}
-                  >
-                    {option.badges.slice(0, 3).map(badge => (
-                      <span className="cu-selection-dropdown__team-badge" key={badge} title={badge}>
+                  <span className="cu-selection-dropdown__team-badges" aria-hidden="true">
+                    {option.badges.slice(0, 3).map((badge, position) => (
+                      <span
+                        className="cu-selection-dropdown__team-badge"
+                        key={JSON.stringify(option.badges?.slice(0, position + 1))}
+                        title={badge}
+                      >
                         {badge}
                       </span>
                     ))}

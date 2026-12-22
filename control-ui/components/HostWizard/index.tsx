@@ -612,9 +612,7 @@ export function HostWizard({
     () => Array.from(new Set([...selectedUserIds, ...Object.keys(inheritedTeamsByUser)])),
     [selectedUserIds, inheritedTeamsByUser]
   )
-  const selectedMembershipIncomplete = selectedTeamIds.some(id =>
-    failedMembershipTeamIds.includes(id)
-  )
+  const selectedMembershipIncomplete = selectedTeamIds.some(id => !Object.hasOwn(teamMembers, id))
   const visibleUsers = useMemo(() => {
     const byId = new Map(users.map(user => [user.id, user]))
     for (const teamId of selectedTeamIds) {
@@ -692,35 +690,39 @@ export function HostWizard({
     [step, validationState, selectedMembershipIncomplete]
   )
 
+  const directoryRequest = useRef(0)
   const loadDirectory = useCallback(async () => {
+    const request = ++directoryRequest.current
     setDirectoryLoading(true)
     setDirectoryLoadError('')
     setError('')
     try {
       const [usersData, teamsData] = await Promise.all([getAdminUsers(''), getAdminTeams()])
       const directoryTeams = Array.isArray(teamsData.items) ? teamsData.items : []
-      if (!mountedRef.current) return
+      if (!mountedRef.current || request !== directoryRequest.current) return
       setUsers(Array.isArray(usersData.items) ? usersData.items : [])
       setTeams(directoryTeams)
-      const memberships = await Promise.allSettled(
+      const ids = new Set(directoryTeams.map(team => team.id))
+      setSelectedTeamIds(previous => previous.filter(id => ids.has(id)))
+      setTeamMembers({})
+      setFailedMembershipTeamIds([])
+      setDirectoryLoading(false)
+      await Promise.all(
         directoryTeams.map(async team => {
-          const members = await getAdminTeamMembers(team.id)
-          if (!Array.isArray(members.items)) throw new Error('Invalid team membership response')
-          return members.items
+          try {
+            const members = await getAdminTeamMembers(team.id)
+            if (!Array.isArray(members.items)) throw new Error('Invalid team membership response')
+            if (mountedRef.current && request === directoryRequest.current)
+              setTeamMembers(previous => ({ ...previous, [team.id]: members.items }))
+          } catch {
+            // Keep unresolved grants blocked and expose the affected team for retry.
+            if (mountedRef.current && request === directoryRequest.current)
+              setFailedMembershipTeamIds(previous => [...previous, team.id])
+          }
         })
       )
-      if (!mountedRef.current) return
-      const loadedMembers: Record<string, TeamMember[]> = {}
-      const failedTeamIds: string[] = []
-      memberships.forEach((result, index) => {
-        const teamId = directoryTeams[index].id
-        if (result.status === 'fulfilled') loadedMembers[teamId] = result.value
-        else failedTeamIds.push(teamId)
-      })
-      setTeamMembers(loadedMembers)
-      setFailedMembershipTeamIds(failedTeamIds)
     } catch (e) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || request !== directoryRequest.current) return
       const message =
         e instanceof Error
           ? `Failed to load users/teams: ${e.message}. You may not be able to grant access from this wizard — retry or check your session.`
@@ -728,7 +730,7 @@ export function HostWizard({
       setDirectoryLoadError(message)
       setError(message)
     } finally {
-      if (mountedRef.current) setDirectoryLoading(false)
+      if (mountedRef.current && request === directoryRequest.current) setDirectoryLoading(false)
     }
   }, [])
 
@@ -782,7 +784,7 @@ export function HostWizard({
       if (slotErrors.length > 0) return slotErrors[0]
     }
     if (step >= 2 && selectedMembershipIncomplete) {
-      return 'Retry loading team memberships or remove the affected teams before continuing.'
+      return 'Wait for team memberships to load or use Access to retry or remove affected teams.'
     }
     return ''
   }, [
@@ -1079,7 +1081,6 @@ export function HostWizard({
               </span>
             </div>
             <div className="cu-agent-namespace">Namespace: {HOST_NAMESPACE}</div>
-
           </div>
         )}
 
@@ -1178,7 +1179,9 @@ export function HostWizard({
                   />
                   {isOauthBrokerProvider(provider) && chainRequiresSecret ? (
                     <>
-                      <strong>LLM secret</strong>
+                      <strong>
+                        LLM secret<span className="cu-field__required"> *</span>
+                      </strong>
                       <LlmSecretSelect
                         value={existingLlmSecret}
                         placeholder="Select secret..."
@@ -1266,6 +1269,11 @@ export function HostWizard({
 
         {step === 2 && (
           <div className="cu-form-stack cu-agent-form-stack cu-agent-form-stack--wide">
+            {(directoryLoading ||
+              teams.some(
+                team =>
+                  !Object.hasOwn(teamMembers, team.id) && !failedMembershipTeamIds.includes(team.id)
+              )) && <p role="status">Loading access options…</p>}
             {directoryLoadError ? (
               <div className="cu-workflow-access__error" role="alert">
                 <span>{directoryLoadError}</span>

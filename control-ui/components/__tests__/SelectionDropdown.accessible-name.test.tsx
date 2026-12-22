@@ -80,7 +80,7 @@ describe('SelectionDropdown accessible option names', () => {
   })
 })
 
-it('shows the full team list on option focus and hover without an extra listbox tab stop', () => {
+it('shows the full team list on option focus and overflow hover without an extra listbox tab stop', () => {
   render(
     <SelectionDropdown
       inline

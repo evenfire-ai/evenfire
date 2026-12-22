@@ -7597,7 +7597,11 @@ td.cu-registry-description {
   cursor: pointer;
 }
 
-.cu-selection-dropdown__option:hover,
+.cu-selection-dropdown__option[aria-disabled='true'] {
+  cursor: default;
+}
+
+.cu-selection-dropdown__option:not([aria-disabled='true']):hover,
 .cu-selection-dropdown__option:focus-visible {
   color: var(--cu-text);
   background: rgba(var(--cu-accent-rgb), 0.16);
@@ -7709,7 +7713,14 @@ td.cu-registry-description {
   box-shadow: inset 0 0 0 2px var(--cu-text);
 }
 
+@media (max-width: 640px) {
+  .cu-selection-dropdown__option-row--badges {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .cu-selection-dropdown__team-badges {
+  justify-self: end;
   display: flex;
   align-items: center;
   justify-content: flex-end;

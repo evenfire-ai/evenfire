@@ -112,7 +112,7 @@ vi.mock('../../lib/api', () => ({
   }),
   getAdminTeamMembers: vi.fn().mockResolvedValue({ items: [] }),
   getAdminTeams: vi.fn().mockResolvedValue({
-    items: [{ id: 'team-1', name: 'Engineering', memberCount: 3 }],
+    items: [{ id: 'team-1', name: 'Engineering', memberCount: 0 }],
   }),
   updateAgentUsers: vi.fn().mockResolvedValue({ agentName: '', userIds: [] }),
   updateAgentTeams: vi.fn().mockResolvedValue({ agentName: '', teamIds: [] }),
@@ -323,7 +323,7 @@ afterEach(() => {
   vi.mocked(api.getAdminTeams)
     .mockReset()
     .mockResolvedValue({
-      items: [{ id: 'team-1', name: 'Engineering', memberCount: 3 }],
+      items: [{ id: 'team-1', name: 'Engineering', memberCount: 0 }],
     })
 })
 
@@ -681,7 +681,7 @@ describe('HostWizard — inherited team access', () => {
       ],
     })
     vi.mocked(api.getAdminTeamMembers).mockResolvedValue({
-      items: [{ id: 'user-a', email: 'alice@example.com', role: 'member' }],
+      items: [{ ...wizardDirectoryFixture.engineeringMembers[0], id: 'user-a' }],
     })
     await renderWizard()
     await walkToAccessStep()
@@ -779,6 +779,24 @@ describe('HostWizard — members beyond the directory limit', () => {
 })
 
 describe('HostWizard — incomplete team membership', () => {
+  it('allows deselecting a pending team and blocks forward jumps only while selected', async () => {
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep()
+    openTeamsAccessTab()
+    const team = screen.getByRole('option', { name: 'Engineering' })
+    const jump = screen.getByRole('button', { name: /Add Connectors/i })
+    expect(jump).toBeEnabled()
+    fireEvent.click(team)
+    expect(jump).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    fireEvent.click(team)
+    expect(jump).toBeEnabled()
+  })
+
   it('keeps directory choices available, warns when a selected team is incomplete, and recovers on retry', async () => {
     vi.mocked(api.getAdminUsers).mockResolvedValue({ items: wizardDirectoryFixture.users })
     vi.mocked(api.getAdminTeams).mockResolvedValue({ items: wizardDirectoryFixture.teams })
