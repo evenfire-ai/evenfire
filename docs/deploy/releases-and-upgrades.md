@@ -1121,7 +1121,8 @@ Roll the images in this order:
    until every Host pod runs it.
 4. control-ui. Before control-api has rolled, the channel edit page cannot read
    the Slack permission and shows that it cannot verify it, and the user page
-   tab **Approval DMs** shows an error instead of the approval list.
+   tab **Approval DMs** (named **Linked accounts** from the release that checks
+   email links again) shows an error instead of the approval list.
 5. External REST API, then Profile UI. Before control-api and the External REST
    API have rolled, the Profile UI page **Social channels** shows an error
    instead of the approval list.
@@ -1461,22 +1462,31 @@ Roll the images in this order:
    target type to `administrative_events`, the table
    `external_channel_lookup_pauses`, and a default of 1 to `attempt_count` in
    `external_channel_unmatched_senders`. It then marks an active email link as
-   a code link when the person also confirmed that account with a code, and
-   logs how many links it marked (`codeLinks`). A second run changes nothing.
+   a code link when the account row that proves that the person confirmed the
+   account with a code still exists, and logs how many links it marked
+   (`codeLinks`). An active row always counts; a disabled one counts only when it
+   was confirmed after the link was made. Without such a row the link stays an
+   email link and is checked. A second run changes nothing.
 
    It replaces CHECK constraints and a column default, so reads and writes of
    `external_channel_identities`, `administrative_events` and
    `external_channel_unmatched_senders` wait from the statement that changes
-   each table until the migration commits. Each lock wait is limited to 10
-   seconds and each statement to 15 seconds. The migration runs again after a
+   each table until these changes commit. Each lock wait is limited to 10
+   seconds and each statement to 15 seconds. These changes run again after a
    lock wait that runs out, with the same limits as
    `0170_workflow_approval_medium_directory_user_id` in
-   [Teams directory ids](#teams-directory-ids). A rollback does not reverse it:
-   there is no down migration.
+   [Teams directory ids](#teams-directory-ids).
 
-2. control-ui. The user page tab **Approval DMs** needs a list that only the new
-   control-api returns, and shows an error instead of the approval list with an
-   older one. Roll control-ui after control-api, and roll both back together.
+   The migration then checks the existing rows of `administrative_events`
+   against its two new constraints, each in its own transaction of at most 120
+   seconds. Reads and writes of the table continue meanwhile. If one of these
+   checks fails, the Job fails, and its next run repeats the migration. A
+   rollback does not reverse the migration: there is no down migration.
+
+2. control-ui. The user page tab **Linked accounts**, named **Approval DMs**
+   before this release, needs a list that only the new control-api returns, and
+   shows an error with an older one. Roll control-ui after control-api, and roll
+   both back together.
 
 workflow-approval-request-reader can roll before or after them. Until it runs
 this release, an approval button in Teams does not check the link, because the
@@ -1486,17 +1496,23 @@ message checks it.
 From the control-api rollout:
 
 - control-api checks an email link at the person's next message or approval
-  decision, and again at most once a day while they use it. No link has a check
-  time after the migration, so the first use of each one is checked.
+  decision, and again when a day has passed since the link was made or last
+  checked. No link has a check time after the migration, so the first use of
+  each one is checked. An answer without an email, or from another workspace or
+  tenant, counts as a check and keeps the link.
 - The link ends when Slack or Teams reports an email that is not the person's
   Evenfire email, or reports the account as a guest. For Slack it also ends for
   a bot or a deactivated account. That message or decision is refused as one
   from an unlinked account. The account is not linked by email again; the
   person links it with a code from Profile.
-- The link is kept when the provider cannot be asked or does not answer with
-  an email, for example without the `users:read.email` scope. After a failed
-  lookup, control-api sends no email lookup through that communication channel
-  for 60 seconds, or for the time the provider asks for, up to 10 minutes.
+- The link is also kept when the check cannot be completed: a failed request,
+  a missing `users:read.email` scope, a Slack user the bot cannot see, or a Teams
+  conversation that cannot answer. The person's next message or decision then
+  asks again, unless lookups through that communication channel are paused.
+- After a failed request or without the scope, control-api sends no email lookup
+  through that communication channel for 60 seconds. When Slack names a wait time
+  in `Retry-After`, that time is used instead, up to 10 minutes. A Slack user the
+  bot cannot see does not pause the channel.
 - A code link is never checked.
 - An account whose link ended because its user was retired is no longer linked
   by email to another user. It can be linked with a code.

@@ -267,11 +267,13 @@ spec:
 the bot, it looks you up in the conversation. If you are a member of the
 channel's tenant (not a guest account) and the email of your Teams account
 matches the email of your Evenfire profile, the bot recognizes you on your
-first message and no code is needed. Evenfire checks such a link again, at most
-once a day, when you send a message or decide an approval. The link ends when
-Teams reports another email or a guest account, and you can then link the account
-again only with a code. It stays when Teams does not give a clear answer. A link
-confirmed with a code is not checked.
+first message and no code is needed. Evenfire checks such a link again when you
+send a message or decide an approval and a day has passed since the link was
+made or last checked. The link ends when Teams reports another email or a guest
+account, and you can then link the account again only with a code. It stays
+otherwise. A check that could not be completed, for example because a request to
+Teams failed, is repeated at your next message or decision, unless lookups
+through that channel are paused. A link confirmed with a code is not checked.
 
 **Otherwise, link the account with a code before trying to chat.** Until the
 account is linked, the agent will not act on your messages.
@@ -309,7 +311,7 @@ listed apart, with the tenant id in its **Tenant** column. The person sees it
 in the Profile UI, page **Social channels**, tab **Teams**, under **Linked
 identities without a conversation**, and removes it with **Remove**. An
 administrator sees it in the Control UI, under **Users & Teams**, on the user's
-page, tab **Approval DMs**, under **Identities without a conversation**, and
+page, tab **Linked accounts**, under **Identities without a conversation**, and
 removes it with **Remove**. If the link gained a conversation after the list was
 loaded, **Remove** is refused and the list reloads; the link is then removed
 with that conversation: **Delete connection** in the Profile UI or **Revoke** in
