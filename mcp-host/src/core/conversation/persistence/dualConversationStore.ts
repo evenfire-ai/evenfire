@@ -382,6 +382,10 @@ export class DualConversationStore implements ConversationStore {
     ])
   }
 
+  async persistDeniedTools(conv: Conversation): Promise<void> {
+    await Promise.all([this.memory.persistDeniedTools(conv), this.sqlite.persistDeniedTools(conv)])
+  }
+
   async insertChannelAttachment(
     row: import('../../../db/worker/protocol').RetainedChannelAttachmentRow
   ) {

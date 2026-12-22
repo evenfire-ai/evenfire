@@ -21,6 +21,10 @@ import { CONTROL_ROUTES } from '@constants/routes'
 import { apiGet, apiSend } from '@lib/api'
 import type { ChannelType } from '@lib/channelTypes'
 import {
+  slackReadableExternalBotIds,
+  slackReadableExternalBotsError,
+} from '@lib/communicationChannelEdit'
+import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   type CommunicationChannelProvider,
 } from '@lib/communicationChannelProviders'
@@ -90,11 +94,13 @@ function providerSettings(provider: ChannelProvider, draft: DraftState) {
     }
   }
   if (provider === 'slack') {
+    const readableExternalBots = slackReadableExternalBotIds(draft.slackReadableExternalBots)
     return {
       slack: [],
       slackSettings: {
         botHandle: draft.slackBotHandle.trim(),
         replyInThreads: draft.slackReplyInThreads,
+        ...(readableExternalBots.length ? { readableExternalBots } : {}),
       },
     }
   }
@@ -150,6 +156,7 @@ export default function CreateCommunicationChannelPage() {
     hostRef: initialHost,
     slackBotHandle: '',
     slackReplyInThreads: true,
+    slackReadableExternalBots: [],
     teamsAppName: '',
     teamsAppId: '',
     teamsTenantId: '',
@@ -292,6 +299,13 @@ export default function CreateCommunicationChannelPage() {
     if (activeProvider === 'slack' && !draft.slackBotHandle.trim()) {
       setError('Slack App Name is required.')
       return false
+    }
+    if (activeProvider === 'slack') {
+      const readableBotsError = slackReadableExternalBotsError(draft.slackReadableExternalBots)
+      if (readableBotsError) {
+        setError(readableBotsError)
+        return false
+      }
     }
     if (activeProvider === 'teams') {
       if (teamsBotNameError) {

@@ -446,6 +446,7 @@ describe('session reads project the live approval config', () => {
       redactToolError: (_tool, raw) => raw,
       redactTitle: raw => raw,
       approvalSnapshot: () => live,
+      openHelperCard: () => undefined,
       sessionModel,
     })
   }

@@ -56,6 +56,8 @@ export type CommunicationChannelItem = {
       botHandle?: string
       replyOnlyWhenMentioned?: boolean
       replyInThreads?: boolean
+      /** Bot user ids (U... or W...) whose posts the app may read as context; never triggers. */
+      readableExternalBots?: string[]
     }
     teams?: CommunicationChannelGroup[]
     teamsSettings?: {

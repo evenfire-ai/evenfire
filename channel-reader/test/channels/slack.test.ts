@@ -81,11 +81,11 @@ beforeEach(() => {
 // ── connect() ─────────────────────────────────────────────────────────────────
 
 describe('SlackAdapter — connect()', () => {
-  it('creates the shared, the file-info and the status WebClient with the configured token', async () => {
+  it('creates the shared, the file-info, the status and the context-read WebClient with the configured token', async () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
 
-    expect(slackState.instances).toHaveLength(3)
+    expect(slackState.instances).toHaveLength(4)
   })
 
   it('calls auth.test() to verify connection', async () => {
