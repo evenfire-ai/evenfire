@@ -18,7 +18,8 @@ import type {
  * it locks account rows in the same ascending order.
  *
  * The ordered locks of the account rows are `FOR NO KEY UPDATE`, so saving a
- * preference that points at one does not wait.
+ * preference that points at one does not wait for a disable. A code confirm
+ * locks its one account row `FOR UPDATE` and writes no preference.
  *
  * Row locks are not enough: a key with no identity row yet has nothing to lock,
  * and an email link and a code confirm of that key write the identity and the
