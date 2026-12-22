@@ -277,8 +277,10 @@ function teamsFinding(lookup: TeamsMemberCause): LinkFinding {
       return { action: 'compare', providerEmail: lookup.email }
     case 'not_email_linkable':
       return { action: 'end', outcome: { kind: 'not_email_linkable' } }
-    // Bot Connector answered about the member, so asking again within the day
-    // would cost two calls per message for the same answer.
+    // Bot Connector answered about the member. Asking again for every message
+    // would cost two calls each, with no bound. Another conversation can answer
+    // otherwise to a member that this one does not find, so a changed email can
+    // be seen up to a day later.
     case 'external_tenant':
     case 'no_email':
     case 'member_not_found':

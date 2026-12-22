@@ -8,9 +8,9 @@ export const EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION =
  * Schema for checking an email link of an External channel account again with
  * the provider.
  *
- * - `external_channel_identities.email_checked_at`: when the provider last
- *   confirmed the address of an email link. Rows written before this migration,
- *   or by an older image, keep NULL and are due at their next use.
+ * - `external_channel_identities.email_checked_at`: when an email link was made,
+ *   or last checked with the provider. Rows written before this migration, or by
+ *   an older image, keep NULL and are due at their next use.
  * - `external_channel_identities.disabled_reason` accepts `email_revalidation`
  *   through one validating ADD CONSTRAINT: the table holds one row per link,
  *   ended ones included.
