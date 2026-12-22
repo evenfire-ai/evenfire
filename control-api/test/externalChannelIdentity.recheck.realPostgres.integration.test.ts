@@ -687,6 +687,7 @@ describeRealPostgres('daily check of an email link by a message (real PostgreSQL
     it.each([
       ['created by the email match one minute earlier', '1 minute'],
       ['checked an hour earlier', '1 hour'],
+      ['checked 23 hours earlier', '23 hours'],
     ])('an email link %s', async (_name, interval) => {
       const link = await emailLink()
       await age(interval)
