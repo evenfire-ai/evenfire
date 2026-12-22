@@ -3,6 +3,8 @@
  * the next message, and late failures are handled.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { SlackAdapter } from '../channels/slack'
+import { newSlackUserLookupBudget } from '../slackNames'
 import { namesReader } from './fixtures/slackNamesReader'
 import { nameWarnings, slackWorkspace, user } from './fixtures/slackNamesWorkspace'
 
@@ -121,4 +123,30 @@ it('a lookup that ends early leaves no timer behind', async () => {
   await settle()
   expect(forwarded.map(message => message.senderName)).toEqual(['Ana'])
   expect(vi.getTimerCount()).toBe(timersBefore)
+})
+
+it('a reconnect during a lookup starts no more calls and uses no answer of the old connection', async () => {
+  const adapter = new SlackAdapter()
+  await adapter.connect({ slackBotToken: 'xoxb-fixture' })
+  const budget = newSlackUserLookupBudget()
+  const lookup = adapter.lookUpNames({ userIds: MENTIONED, channelIds: [] }, budget)
+  await settle()
+  expect(held).toHaveLength(8)
+
+  await adapter.connect({ slackBotToken: 'xoxb-fixture' })
+  for (const call of held) call.answer(user(call.id))
+  await settle()
+  expect((await lookup).users.size).toBe(0)
+  expect(held).toHaveLength(8)
+  expect(budget).toEqual({ remaining: 42, stopped: false })
+
+  // Nothing was kept: the new connection asks about the same person again.
+  const next = adapter.lookUpNames(
+    { userIds: [MENTIONED[0]!], channelIds: [] },
+    newSlackUserLookupBudget()
+  )
+  await settle()
+  expect(held).toHaveLength(9)
+  held[8]!.answer(user(MENTIONED[0]!, 'Ana'))
+  expect((await next).users).toEqual(new Map([[MENTIONED[0], 'Ana']]))
 })
