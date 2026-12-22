@@ -1,16 +1,39 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getUserAgents } from '../src/services/directory/index.js'
+import { getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { ResourceService } from '../src/services/resourceService.js'
 import {
   type SlackApprovalTarget,
   addSlackTargetAssociation,
+  resolveSlackProviderEventTarget,
   userCanAccessSlackCommunicationChannel,
 } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
+import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
 import {
   LINK_CHANNEL_NAME,
   LINK_CHANNEL_NAMESPACE,
   channelLinkCluster,
 } from './helpers/channelLinkCluster.js'
+
+const slackLog = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}))
+
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const rootLogger = new Proxy(actual.rootLogger, {
+    get(target, prop, receiver) {
+      if (prop !== 'child') return Reflect.get(target, prop, receiver)
+      return (bindings: Record<string, unknown>, options?: object) =>
+        bindings?.service === 'workflow_approval_medium_slack'
+          ? slackLog
+          : target.child(bindings, options)
+    },
+  })
+  return { ...actual, rootLogger }
+})
 
 vi.mock('../src/db.js', () => ({
   pool: { query: vi.fn() },
@@ -303,5 +326,65 @@ describe('confirming the same Slack conversation again', () => {
 
     expect(cluster.mutateResource).not.toHaveBeenCalled()
     expect(cluster.reads).not.toHaveBeenCalled()
+  })
+})
+
+describe('the Slack link session workspace read', () => {
+  beforeEach(() => {
+    slackLog.debug.mockClear()
+    slackLog.info.mockClear()
+    slackLog.warn.mockClear()
+    slackLog.error.mockClear()
+  })
+
+  it('the link session reports a header-refused token as invalid_token_format and logs no token', async () => {
+    const tokenMarker = 'fixture-link-session-marker'
+    const refusedToken = `${['xoxb', 'fixture', tokenMarker].join('-')}\n${'more'}`
+    vi.mocked(getUserAgents).mockResolvedValueOnce({
+      userId: 'user-1',
+      agentNames: ['agent-a'],
+    } as never)
+    vi.mocked(listTeams).mockResolvedValueOnce({ currentTeamId: '', items: [] } as never)
+    const gateway = {
+      getResource: vi.fn().mockResolvedValue({
+        metadata: { name: LINK_CHANNEL_NAME, namespace: LINK_CHANNEL_NAMESPACE },
+        spec: {
+          hostRef: 'agent-a',
+          credentialsSecretRef: { name: 'cc-a-credentials' },
+          slackSettings: { botHandle: 'Fixture Bot' },
+          access: { users: ['user-1'], teams: [] },
+        },
+      }),
+      getSecret: vi.fn().mockResolvedValue({
+        metadata: { name: 'cc-a-credentials', namespace: LINK_CHANNEL_NAMESPACE },
+        data: { 'slack-bot-token': Buffer.from(refusedToken, 'utf8').toString('base64') },
+      }),
+    }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      await expect(
+        resolveSlackProviderEventTarget({
+          gateway: gateway as never,
+          userId: 'user-1',
+          targetId: encodeSlackTargetId(LINK_CHANNEL_NAMESPACE, LINK_CHANNEL_NAME),
+        })
+      ).rejects.toThrow('slack_workspace_unavailable')
+
+      // Witness: the warning line is present with the fixed reason and no err field.
+      expect(slackLog.warn).toHaveBeenCalledOnce()
+      const line = slackLog.warn.mock.calls[0]![0] as Record<string, unknown>
+      expect(line).toEqual({
+        event: 'slack_link_session_workspace_unavailable',
+        communicationChannelRef: `${LINK_CHANNEL_NAMESPACE}/${LINK_CHANNEL_NAME}`,
+        reason: 'invalid_token_format',
+      })
+      expect(line).not.toHaveProperty('err')
+      expect(fetchSpy).not.toHaveBeenCalled()
+      const logged = JSON.stringify([...slackLog.warn.mock.calls, ...slackLog.error.mock.calls])
+      expect(logged).not.toContain(refusedToken)
+      expect(logged).not.toContain(tokenMarker)
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 })

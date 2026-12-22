@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { config } from '../src/config.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSlackAuthTest.js'
 
 // The CC delete disables the channel's account rows in the database;
 // these route tests have no database, so the service is replaced and its call
@@ -27,7 +29,28 @@ const gatewayMock = {
   removeSecretKey: vi.fn(),
   deleteSecret: vi.fn(),
   getSecret: vi.fn(),
+  listResource: vi.fn(),
 }
+
+// A request that carries slack-bot-token runs the one-app-per-channel check
+// when the stored channel has Slack on: the check asks Slack's auth.test for
+// that token and lists the other channels. Slack is answered locally, and the
+// cluster holds no other channel.
+const SLACK_TEAM = 'T0FIXTURE1'
+const SLACK_BOT = 'U0CREDBOT01'
+let fakeSlack: FakeSlackAuthTest
+let previousSlackApiRoot: string
+
+beforeAll(async () => {
+  fakeSlack = await startFakeSlackAuthTest()
+  previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = fakeSlack.baseUrl
+})
+
+afterAll(async () => {
+  config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+  await fakeSlack.close()
+})
 
 function makeApp(): express.Express {
   const app = express()
@@ -39,6 +62,8 @@ function makeApp(): express.Express {
 describe('admin communicationchannels — credentials cascade', () => {
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
+    gatewayMock.listResource.mockResolvedValue([])
+    fakeSlack.reset()
     identityMocks.disableCommunicationChannelAccounts.mockReset().mockResolvedValue(0)
   })
 
@@ -246,7 +271,11 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('PUT /admin/communication-channels/:name/credentials patches existing Secret', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+      spec: {
+        hostRef: 'h1',
+        slackSettings: { botHandle: 'Fixture Bot' },
+        credentialsSecretRef: { name: 'cc-foo-credentials' },
+      },
     })
     gatewayMock.mergeSecret.mockResolvedValue({
       name: 'cc-foo-credentials',
@@ -254,11 +283,15 @@ describe('admin communicationchannels — credentials cascade', () => {
       keys: ['slack-bot-token', 'telegram-bot-token'],
     })
 
+    fakeSlack.identity('slack-token', SLACK_TEAM, SLACK_BOT)
+
     const res = await request(makeApp())
       .put('/admin/communication-channels/foo/credentials')
       .send({ 'telegram-bot-token': 'new-token', 'slack-bot-token': 'slack-token' })
 
     expect(res.status).toBe(200)
+    // The check ran: it asked Slack for the sent token and found no peer.
+    expect(fakeSlack.requests.map(entry => entry.token)).toEqual(['slack-token'])
     expect(res.body).toEqual({
       name: 'foo',
       secretName: 'cc-foo-credentials',
@@ -292,7 +325,11 @@ describe('admin communicationchannels — credentials cascade', () => {
     // handler ever echoes the Secret object again (e.g. `result: merged`).
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+      spec: {
+        hostRef: 'h1',
+        slackSettings: { botHandle: 'Fixture Bot' },
+        credentialsSecretRef: { name: 'cc-foo-credentials' },
+      },
     })
     const NEW_TOKEN_PLAIN = 'tg-new-token'
     const SLACK_TOKEN_PLAIN = 'xoxb-super-secret'
@@ -313,12 +350,15 @@ describe('admin communicationchannels — credentials cascade', () => {
       },
     })
 
+    fakeSlack.identity(SLACK_TOKEN_PLAIN, SLACK_TEAM, SLACK_BOT)
+
     const res = await request(makeApp()).put('/admin/communication-channels/foo/credentials').send({
       'telegram-bot-token': NEW_TOKEN_PLAIN,
       'slack-bot-token': SLACK_TOKEN_PLAIN,
     })
 
     expect(res.status).toBe(200)
+    expect(fakeSlack.requests.map(entry => entry.token)).toEqual([SLACK_TOKEN_PLAIN])
     // Names-only contract: metadata + the rotated key NAMES the caller sent.
     expect(res.body).toEqual({
       name: 'foo',
@@ -346,7 +386,7 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('PUT credentials on CC without credentialsSecretRef creates Secret + patches CC', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1' },
+      spec: { hostRef: 'h1', slackSettings: { botHandle: 'Fixture Bot' } },
     })
     gatewayMock.createSecret.mockResolvedValue({})
     gatewayMock.updateResource.mockResolvedValue({
@@ -354,11 +394,14 @@ describe('admin communicationchannels — credentials cascade', () => {
       spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
 
+    fakeSlack.identity('slack-tok', SLACK_TEAM, SLACK_BOT)
+
     const res = await request(makeApp())
       .put('/admin/communication-channels/foo/credentials')
       .send({ 'telegram-bot-token': 'tok', 'slack-bot-token': 'slack-tok' })
 
     expect(res.status).toBe(200)
+    expect(fakeSlack.requests.map(entry => entry.token)).toEqual(['slack-tok'])
     // Names-only for the rotated:false branch too: return the written key NAMES,
     // never the raw CRD object.
     expect(res.body).toEqual({
@@ -556,5 +599,98 @@ describe('admin communicationchannels — credentials cascade', () => {
     expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
       'channels/foo'
     )
+  })
+
+  it('a slack-bot-token outside printable ASCII is refused; other keys are not', async () => {
+    const expectedError =
+      'credentials["slack-bot-token"] must contain only printable ASCII characters and no spaces'
+    const badTokens = [
+      ['inner line break', `${['xoxb', 'fixture', 'line-break'].join('-')}\n${'more'}`],
+      ['space', ['xoxb', 'fixture', 'with space'].join('-')],
+      ['non-ASCII', ['xoxb', 'fixture', 'café'].join('-')],
+    ] as const
+
+    for (const [label, badToken] of badTokens) {
+      const res = await request(makeApp())
+        .put('/admin/communication-channels/foo/credentials')
+        .send({ 'slack-bot-token': badToken })
+      expect(res.status, label).toBe(400)
+      expect(res.body.error, label).toBe(expectedError)
+      expect(JSON.stringify(res.body), label).not.toContain(badToken)
+      // Negative: the refused token is never written; the 400 names the key.
+      expect(gatewayMock.mergeSecret, label).not.toHaveBeenCalled()
+      expect(gatewayMock.createSecret, label).not.toHaveBeenCalled()
+      expect(gatewayMock.getResource, label).not.toHaveBeenCalled()
+    }
+
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: {
+        hostRef: 'h1',
+        slackSettings: { botHandle: 'Fixture Bot' },
+        credentialsSecretRef: { name: 'cc-foo-credentials' },
+      },
+    })
+    gatewayMock.mergeSecret.mockResolvedValue({
+      name: 'cc-foo-credentials',
+      namespace: 'channels',
+      keys: ['slack-bot-token'],
+    })
+    const cleanToken = ['xoxb', 'fixture', 'clean-token'].join('-')
+    fakeSlack.identity(cleanToken, SLACK_TEAM, SLACK_BOT)
+    const clean = await request(makeApp())
+      .put('/admin/communication-channels/foo/credentials')
+      .send({ 'slack-bot-token': cleanToken })
+    expect(clean.status).toBe(200)
+    expect(fakeSlack.requests.map(entry => entry.token)).toEqual([cleanToken])
+    expect(clean.body).toMatchObject({ rotated: true, rotatedKeys: ['slack-bot-token'] })
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledOnce()
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledWith(
+      expect.objectContaining({ stringData: { 'slack-bot-token': cleanToken } })
+    )
+
+    gatewayMock.mergeSecret.mockClear()
+    const emailPassword = 'fixture pässword with space'
+    const email = await request(makeApp())
+      .put('/admin/communication-channels/foo/credentials')
+      .send({ 'email-password': emailPassword })
+    expect(email.status).toBe(200)
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledOnce()
+    expect(gatewayMock.mergeSecret).toHaveBeenCalledWith(
+      expect.objectContaining({ stringData: { 'email-password': emailPassword } })
+    )
+
+    const badToken = badTokens[0][1]
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('fixture-unexpected-slack-request'))
+    try {
+      const created = await request(makeApp())
+        .post('/admin/communicationchannels')
+        .send({
+          metadata: { name: 'bot' },
+          spec: {
+            hostRef: 'h1',
+            slackSettings: {
+              botHandle: 'Fixture Bot',
+              replyInThreads: true,
+              replyOnlyWhenMentioned: true,
+            },
+          },
+          credentials: {
+            'slack-bot-token': badToken,
+            'slack-signing-secret': 'fixture-signing-secret',
+          },
+        })
+      expect(created.status).toBe(400)
+      expect(created.body.error).toBe(expectedError)
+      expect(JSON.stringify(created.body)).not.toContain(badToken)
+      // Negative: the create never reached Slack or wrote anything.
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(gatewayMock.createSecret).not.toHaveBeenCalled()
+      expect(gatewayMock.createResource).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 })

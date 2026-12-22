@@ -373,11 +373,27 @@ describeRealPostgres('Slack thread participation states (S2)', () => {
       expect(await stateOf(appB, reply(root, 'ok', PERSON), true)).toBe('shared')
     })
 
-    it('R88, R89: under a post by A where another bot was addressed before, A follows alone', async () => {
+    it('R88, R89: a bot addressed before A followed the thread does not share it; A follows alone', async () => {
       const root = nextTs()
-      // B (or a bot of another installation) was addressed before the deploy
-      // and has no row; nobody names it again.
+      // B (or a bot of another installation) was addressed before A followed the
+      // thread and has no row; nobody names it again.
       expect(await stateOf(appA, reply(root, 'any update here?', BOT_A), true)).toBe('sole')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(fake.usersInfoCalls()).toHaveLength(0)
+    })
+
+    it('R89 (E1): <@C> summarize, <@A> you too, thanks is none -> sole -> sole with C a bot without a channel here', async () => {
+      const root = nextTs()
+      // C is a bot of another installation; it has no channel here.
+      const botC = 'U0BOTC00003'
+      fake.user(appA.token, botC, { kind: 'user', isBot: true })
+      expect(
+        await stateOf(appA, slackMessage({ ts: root, text: `<@${botC}> summarize` }), true)
+      ).toBe('none')
+      expect(await rows(root)).toEqual([])
+      expect(await stateOf(appA, reply(root, `<@${BOT_A}> you too`, PERSON), true)).toBe('sole')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(await stateOf(appA, reply(root, 'thanks', PERSON), true)).toBe('sole')
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
       expect(fake.usersInfoCalls()).toHaveLength(0)
     })
