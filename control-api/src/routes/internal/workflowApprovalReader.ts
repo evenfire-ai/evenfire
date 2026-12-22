@@ -30,9 +30,14 @@ import {
 import { type SlackPersonMessage, slackPersonMessage } from '../../services/slackEventFields.js'
 import { scanSlackMentions } from '../../services/slackMentionParser.js'
 import {
+  readTeamsAppPassword,
   teamsBotAccessTokenForTarget,
   teamsServiceBase,
 } from '../../services/teamsBotConnectorClient.js'
+import {
+  type TeamsThreadAuthorReader,
+  createTeamsThreadAuthorReader,
+} from '../../services/teamsThreadAuthor.js'
 import { matchButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
 import { type SlackTargetIdParts, tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
@@ -460,7 +465,9 @@ async function slackThreadParticipation(input: {
 
   let state: ThreadState
   try {
-    if (opensThread && addressesBot) await insertThreadParticipation(pool, key)
+    if (opensThread && addressesBot) {
+      await insertThreadParticipation(pool, key, { shared: false })
+    }
     state = await readThreadState(pool, key)
   } catch (err) {
     log.error(
@@ -523,7 +530,187 @@ async function shareThread(key: ThreadKey): Promise<ThreadParticipationAnswer> {
   return { ok: true, threadState: 'shared' }
 }
 
-export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
+/** Time a Teams thread-participation request has, from its arrival to its answer. */
+const TEAMS_THREAD_PARTICIPATION_DEADLINE_MS = 3500
+const TEAMS_CHANNEL_ID_MAX_CHARS = 256
+const TEAMS_THREAD_ROOT_ID_MAX_CHARS = 128
+
+type TeamsThreadMessage = {
+  /** The Teams channel, without the thread's `;messageid=`. */
+  channelId: string
+  /** The id of the thread's first message. */
+  rootId: string
+  /** The Microsoft 365 group id of the channel's team, or null when unknown. */
+  teamGroupId: string | null
+  namesThisBot: boolean
+  namesAnotherBot: boolean
+  opensThread: boolean
+}
+
+const TEAMS_THREAD_MESSAGE_FIELDS = [
+  'channelId',
+  'namesAnotherBot',
+  'namesThisBot',
+  'opensThread',
+  'rootId',
+  'teamGroupId',
+]
+
+function isBoundedString(value: unknown, maxChars: number): value is string {
+  return typeof value === 'string' && value.length >= 1 && value.length <= maxChars
+}
+
+/** The request body when it has exactly the fields of a `TeamsThreadMessage`, else null. */
+function teamsThreadMessage(value: unknown): TeamsThreadMessage | null {
+  const body = asRecord(value)
+  if (!body || Object.keys(body).sort().join() !== TEAMS_THREAD_MESSAGE_FIELDS.join()) return null
+  const { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, opensThread } = body
+  if (!isBoundedString(channelId, TEAMS_CHANNEL_ID_MAX_CHARS)) return null
+  if (!isBoundedString(rootId, TEAMS_THREAD_ROOT_ID_MAX_CHARS)) return null
+  if (teamGroupId !== null && !(typeof teamGroupId === 'string' && UUID_RE.test(teamGroupId))) {
+    return null
+  }
+  if (
+    typeof namesThisBot !== 'boolean' ||
+    typeof namesAnotherBot !== 'boolean' ||
+    typeof opensThread !== 'boolean'
+  ) {
+    return null
+  }
+  return { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, opensThread }
+}
+
+/**
+ * A step of the Teams thread participation that failed. `code` is the answer's
+ * error, `providerError` the author read's own code, and `cause` what the step
+ * threw.
+ */
+class TeamsThreadParticipationError extends Error {
+  readonly providerError?: string
+
+  constructor(
+    readonly code: string,
+    details: { providerError?: string; cause?: unknown } = {}
+  ) {
+    super(code, { cause: details.cause })
+    this.name = 'TeamsThreadParticipationError'
+    this.providerError = details.providerError
+  }
+}
+
+/**
+ * The thread participation of one message of a Teams channel, for the bot of the
+ * receiving channel. In this order, each statement committed on its own:
+ *
+ * 1. Insert the bot's row when the message mentions the bot and opens a thread
+ *    or names another bot. A message that names another bot stores the row
+ *    already shared.
+ * 2. Read the state.
+ * 3. With no row and no mention of the bot, the bot takes part only when it
+ *    wrote the thread's first message. That is read from Microsoft Graph, unless
+ *    the team is unknown or the thread is remembered as somebody else's: then
+ *    the state stays `none`. Under the bot's own message, insert the row as in
+ *    step 1 and read the state again.
+ * 4. Another bot named in a `sole` thread sets `shared_since`; the answer is
+ *    then `shared`, whatever the update's row count.
+ *
+ * At most three statements run. A failed statement, target read or author read,
+ * and an expired deadline, throw `TeamsThreadParticipationError`: never `none`,
+ * never `sole`. Rows already committed stay.
+ */
+async function teamsThreadParticipation(input: {
+  gateway: K8sGateway
+  authorReader: TeamsThreadAuthorReader
+  targetId: string
+  channelRef: string
+  message: TeamsThreadMessage
+  /** Epoch milliseconds. */
+  deadlineAt: number
+}): Promise<ThreadState> {
+  const { gateway, authorReader, channelRef, message, deadlineAt } = input
+  const { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot } = message
+  const key: ThreadKey = {
+    communicationChannelRef: channelRef,
+    conversationId: channelId,
+    threadRootId: rootId,
+  }
+
+  const checkDeadline = () => {
+    if (Date.now() >= deadlineAt) {
+      throw new TeamsThreadParticipationError('teams_thread_participation_timeout')
+    }
+  }
+  /** Runs one step in the time left; an error it throws becomes `code`. */
+  const step = async <T>(code: string, run: () => Promise<T>): Promise<T> => {
+    checkDeadline()
+    try {
+      return await run()
+    } catch (cause) {
+      throw new TeamsThreadParticipationError(code, { cause })
+    }
+  }
+  const insertRow = () =>
+    step('teams_thread_participation_failed', () =>
+      insertThreadParticipation(pool, key, { shared: namesAnotherBot })
+    )
+  const readState = () =>
+    step('teams_thread_participation_failed', () => readThreadState(pool, key))
+
+  if (namesThisBot && (message.opensThread || namesAnotherBot)) await insertRow()
+  let state = await readState()
+
+  if (
+    state === 'none' &&
+    !namesThisBot &&
+    teamGroupId !== null &&
+    !authorReader.isRememberedAsNotOurs({ channelRef, channelId, rootId })
+  ) {
+    const resolved = await step('teams_target_read_failed', () =>
+      resolveTeamsTarget(gateway, input.targetId)
+    )
+    if (!resolved.ok) throw new TeamsThreadParticipationError(resolved.error)
+    const secret = await step(
+      'teams_target_read_failed',
+      () =>
+        gateway.getSecret(resolved.secretName, resolved.channelNamespace) as Promise<SecretResource>
+    )
+    const appPassword = readTeamsAppPassword(secret)
+    if (!appPassword) throw new TeamsThreadParticipationError('teams_app_password_missing')
+    const read = await step('teams_thread_author_failed', () =>
+      authorReader.readTeamsThreadAuthor({
+        channelRef,
+        teamGroupId,
+        channelId,
+        rootId,
+        appId: resolved.appId,
+        tenantId: resolved.tenantId,
+        appPassword,
+        deadlineAt,
+      })
+    )
+    if (!read.ok) {
+      throw new TeamsThreadParticipationError('teams_thread_author_failed', {
+        providerError: read.error,
+      })
+    }
+    if (read.author === 'this_bot') {
+      await insertRow()
+      state = await readState()
+    }
+  }
+
+  if (state === 'sole' && namesAnotherBot) {
+    await step('teams_thread_participation_failed', () => markThreadShared(pool, key))
+    state = 'shared'
+  }
+  checkDeadline()
+  return state
+}
+
+export function createInternalWorkflowApprovalReaderRouter(
+  gateway: K8sGateway,
+  teamsThreadAuthorReader: TeamsThreadAuthorReader = createTeamsThreadAuthorReader()
+): Router {
   const router = Router()
   const slackBotUserIds = createSlackBotUserIdCache({
     ttlMs: SLACK_BOT_USER_ID_TTL_MS,
@@ -753,6 +940,63 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           return
         }
         res.status(200).json({ ok: true, id: body.id ?? null })
+      } catch (err) {
+        next(err)
+      }
+    }
+  )
+
+  /**
+   * The state of a Teams channel thread for this target's bot, after the message
+   * the body describes is counted (`teamsThreadParticipation`). The body has
+   * exactly the fields of `TeamsThreadMessage`. A failure is a 502 with an error
+   * code, never a state, so the reader can tell it from `none`.
+   */
+  router.post(
+    '/internal/workflow-approval-reader/teams-targets/:targetId/thread-participation',
+    requireInternalToken,
+    requireInternalService('workflow-approval-reader'),
+    async (req, res, next) => {
+      const deadlineAt = Date.now() + TEAMS_THREAD_PARTICIPATION_DEADLINE_MS
+      try {
+        const targetId = String(req.params.targetId || '')
+        const target = tryDecodeTeamsTargetId(targetId)
+        if (!target) {
+          res.status(400).json({ error: 'invalid_target_id' })
+          return
+        }
+        const message = teamsThreadMessage(req.body)
+        if (!message) {
+          res.status(400).json({ error: 'invalid_teams_thread_message' })
+          return
+        }
+        const channelRef = `${target.namespace}/${target.name}`
+        try {
+          const threadState = await teamsThreadParticipation({
+            gateway,
+            authorReader: teamsThreadAuthorReader,
+            targetId,
+            channelRef,
+            message,
+            deadlineAt,
+          })
+          res.status(200).json({ ok: true, threadState })
+        } catch (err) {
+          if (!(err instanceof TeamsThreadParticipationError)) throw err
+          const providerError =
+            err.providerError === undefined ? {} : { providerError: err.providerError }
+          log.error(
+            {
+              event: 'teams_thread_participation_failed',
+              communicationChannelRef: channelRef,
+              error: err.code,
+              ...providerError,
+              ...(err.cause === undefined ? {} : errorKind(err.cause)),
+            },
+            'Teams thread participation failed'
+          )
+          res.status(502).json({ error: err.code, ...providerError })
+        }
       } catch (err) {
         next(err)
       }

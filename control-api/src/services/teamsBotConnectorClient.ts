@@ -3,12 +3,14 @@ import type { K8sGateway } from '../k8s.js'
 /** Timeout of one Bot Connector call (token exchange or operation). */
 export const TEAMS_BOT_CONNECTOR_TIMEOUT_MS = 3000
 
-const TEAMS_BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
+/** Token scope of Bot Connector calls. */
+export const TEAMS_BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
 const TEAMS_SERVICE_HOST = 'smba.trafficmanager.net'
 
 type SecretResource = { data?: Record<string, string> }
 
-function isTimeoutError(err: unknown): boolean {
+/** Whether a fetch or a body read ended because its AbortSignal fired. */
+export function isTimeoutError(err: unknown): boolean {
   return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
 }
 
@@ -52,24 +54,33 @@ export function teamsBotConnectorHeaders(accessToken: string): Headers {
 }
 
 export type TeamsBotAccessTokenResult =
-  | { ok: true; accessToken: string }
+  | {
+      ok: true
+      accessToken: string
+      /** The answer's `expires_in`, or null when it is not a positive number. */
+      expiresInSeconds: number | null
+    }
   | { ok: false; status: number; error: string }
 
 /**
- * Exchanges a Teams channel app's credentials for a Bot Framework access
- * token. A timeout, a refused exchange, a non-2xx answer or a body without an
- * access token returns a typed failure; every other network error propagates.
+ * Exchanges a Teams channel app's credentials for an app access token of
+ * `scope` (Bot Connector or Microsoft Graph). `timeoutMs` limits the request
+ * and the read of its body. A timeout, a refused exchange, a non-2xx answer or
+ * a body without an access token returns a typed failure; every other network
+ * error propagates.
  */
 export async function fetchTeamsBotAccessToken(params: {
   appId: string
   tenantId: string
   appPassword: string
+  scope: string
+  timeoutMs: number
 }): Promise<TeamsBotAccessTokenResult> {
   const body = new URLSearchParams({
     client_id: params.appId,
     client_secret: params.appPassword,
     grant_type: 'client_credentials',
-    scope: TEAMS_BOT_CONNECTOR_SCOPE,
+    scope: params.scope,
   })
   let response: Response
   try {
@@ -81,18 +92,18 @@ export async function fetchTeamsBotAccessToken(params: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body,
-        signal: AbortSignal.timeout(TEAMS_BOT_CONNECTOR_TIMEOUT_MS),
+        signal: AbortSignal.timeout(params.timeoutMs),
       }
     )
   } catch (err) {
     if (isTimeoutError(err)) return { ok: false, status: 502, error: 'timeout' }
     throw err
   }
-  let tokenBody: { access_token?: string; error?: string } = {}
+  let tokenBody: { access_token?: string; expires_in?: unknown; error?: string } = {}
   try {
     const parsed: unknown = await response.json()
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      tokenBody = parsed as { access_token?: string; error?: string }
+      tokenBody = parsed as typeof tokenBody
     }
   } catch (err) {
     if (isTimeoutError(err)) return { ok: false, status: 502, error: 'timeout' }
@@ -107,7 +118,15 @@ export async function fetchTeamsBotAccessToken(params: {
       error: tokenBody.error || 'teams_token_exchange_failed',
     }
   }
-  return { ok: true, accessToken: tokenBody.access_token }
+  const expiresIn = tokenBody.expires_in
+  return {
+    ok: true,
+    accessToken: tokenBody.access_token,
+    expiresInSeconds:
+      typeof expiresIn === 'number' && Number.isFinite(expiresIn) && expiresIn > 0
+        ? expiresIn
+        : null,
+  }
 }
 
 /** The `teams-app-password` of a Teams channel's credentials Secret, or null when absent. */
@@ -147,6 +166,8 @@ export async function teamsBotAccessTokenForTarget(
     appId: resolved.appId,
     tenantId: resolved.tenantId,
     appPassword,
+    scope: TEAMS_BOT_CONNECTOR_SCOPE,
+    timeoutMs: TEAMS_BOT_CONNECTOR_TIMEOUT_MS,
   })
   if (!token.ok) {
     return {
