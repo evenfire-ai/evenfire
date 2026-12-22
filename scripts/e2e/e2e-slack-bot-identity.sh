@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Slack bot identity lane: two Slack agent apps in one workspace, both bound to
 # one Host, receive the same channel messages. No replayed message is in a
-# one-to-one DM or a thread, or is only a mention, so the reader hands a
-# person's message (or edit) to a bot when its text mentions that bot in any
-# position or is a text approval command, and ignores it otherwise. The reader
-# does not read the channels' stored replyOnlyWhenMentioned, which
-# lane-objects.cjs still sets to true.
+# one-to-one DM or is only a mention, and the one thread reply (scenario M2)
+# mentions bot A, so the reader hands a person's message (or edit) to a bot
+# when its text mentions that bot in any position or is a text approval
+# command, and ignores it otherwise. The reader does not read the channels'
+# stored replyOnlyWhenMentioned, which lane-objects.cjs still sets to true.
 # A fake Slack provider pod replays recorded Events API envelopes to the
 # approval reader's two Slack target routes and the lane checks which bot each
 # message reaches:
@@ -18,6 +18,23 @@
 # The lane sets up no pending approval and asserts nothing about channel-reader's
 # approval-command mention gate: `Provider Event:` is logged before that gate
 # runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
+# Context read (PR11): before channel-reader forwards a mention to mcp-host it
+# reads the channel or thread from Slack, asks mcp-host to classify the
+# senders and looks up the rest with users.info; a failed read is answered in
+# Slack and the message is not forwarded. The fake answers those reads from
+# `context` in envelopes.json (the identity scenarios' channel has an empty
+# history, so their mentions forward with an empty context), and the preload
+# also logs a `[lane-witness]` line for each classification call and each
+# forward with mcp-host's HTTP status and the context's shape. Scenarios M1-M4
+# run in their own channels: M1 a channel of mixed senders (members, guests,
+# Slack Connect, deleted, unknown, bots), M2 a thread, M3 55 unknown senders
+# (at most 50 users.info lookups, newest first), M4 a
+# history read refused with missing_scope (named failure reply, no forward).
+# After the Provider Event wait, the lane waits up to $CONTEXT_WAIT_SECONDS for
+# each context scenario's terminal line (its forwards, or its failure reply)
+# and fails the run (exit 2) when the deadline passes. evaluate.cjs checks the
+# forwards, contexts, Slack reads, users.info lookups and replies per scenario
+# from channel-reader's and the fake pod's logs.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
 # for the run, so auth.test resolves each app's bot identity and scopes, and
 # users.info gives the sender's email. channel-reader has no such setting, and it
@@ -79,8 +96,9 @@
 #   4. the agent is taken from the person: refused. No second notice: channel-reader
 #      sends one in 24 hours per cause, app, person and conversation.
 # The verdict of each message comes from the channel-reader lines after its own
-# `Provider Event:` line. The first check that is red ends the phase, because the
-# later ones build on it. When a scenario or the email link is red the phase does
+# `Provider Event:` line. channel-reader reads the channel's context after it let
+# the sender in, so a failed read is reported as such and not as a refusal. The
+# first check that is red ends the phase, because the later ones build on it. When a scenario or the email link is red the phase does
 # not run: messages of the replay can still be waiting in channel-reader, and
 # their lines would be read as the answer to a message of the phase.
 # Opening the channel gives $HOST_REF to every active user of the profile. On exit
@@ -151,6 +169,7 @@ CLEANUP_REVISION_SECONDS=30
 HANDOFF_READY_SECONDS=120
 LOG_WAIT_SECONDS=90
 LOG_SETTLE_SECONDS=10
+CONTEXT_WAIT_SECONDS=120
 ADMISSION_WAIT_SECONDS=90
 
 DRY_RUN=false
@@ -665,9 +684,12 @@ node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));
   "$LANE_DIR/envelopes.json" "$MEMBER_USER" "$MEMBER_EMAIL" >"$RUN_DIR/envelopes.json" ||
   die 'cannot write the fixture of this run'
 CREATED_MANIFESTS=true
+# The fake shifts the context messages it serves with the epoch the replay uses.
+printf '{"runEpoch":%s}\n' "$RUN_EPOCH" >"$RUN_DIR/run.json" || die "cannot write $RUN_DIR/run.json"
 kctl -n "$CHANNELS_NS" create configmap "$FAKE" \
   --from-file=server.cjs="$LANE_DIR/server.cjs" \
-  --from-file=envelopes.json="$RUN_DIR/envelopes.json" >/dev/null ||
+  --from-file=envelopes.json="$RUN_DIR/envelopes.json" \
+  --from-file=run.json="$RUN_DIR/run.json" >/dev/null ||
   die "cannot create configmap $FAKE"
 kctl apply -f "$LANE_DIR/manifests.yaml" >/dev/null || die "cannot apply $LANE_DIR/manifests.yaml"
 CONTROL_API_PATCHED=true
@@ -762,11 +784,28 @@ while :; do
   [ "$SECONDS" -ge "$log_wait_end" ] && break
   sleep 5
 done
+collect_fake_log() {
+  kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$RUN_DIR/fake-slack-provider.log"
+}
+# The context read's signals come after several Slack calls and mcp-host
+# calls, so each context scenario's terminal line is waited for, with a
+# deadline measured with SECONDS and checked after each pass.
+context_wait_end=$((SECONDS + CONTEXT_WAIT_SECONDS))
+while :; do
+  collect_logs || die "cannot read $CHANNEL_READER logs"
+  collect_fake_log || die "cannot read $FAKE logs"
+  pending="$(node "$LANE_DIR/evaluate.cjs" pending "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log" \
+    "$RUN_DIR/fake-slack-provider.log" 2>"$RUN_DIR/context-pending.txt")" ||
+    die "cannot count the pending context scenarios: $(cat "$RUN_DIR/context-pending.txt")"
+  [ "$pending" -eq 0 ] && break
+  [ "$SECONDS" -ge "$context_wait_end" ] &&
+    die "$pending context scenario(s) without their forward or failure reply after ${CONTEXT_WAIT_SECONDS}s: $(tr '\n' ';' <"$RUN_DIR/context-pending.txt")"
+  sleep 5
+done
 # Late or extra hand-offs must still reach the log before the verdict.
 sleep "$LOG_SETTLE_SECONDS"
 collect_logs || die "cannot read $CHANNEL_READER logs"
-kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$RUN_DIR/fake-slack-provider.log" ||
-  die "cannot read $FAKE logs"
+collect_fake_log || die "cannot read $FAKE logs"
 kctl -n "$CHANNELS_NS" logs -l "app.kubernetes.io/name=$READER_SERVICE" --tail=-1 \
   >"$RUN_DIR/reader.log" || die "cannot read $READER_SERVICE logs"
 
@@ -778,7 +817,7 @@ restarts_after="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpa
 header 'Verdict'
 verdict_rc=0
 node "$LANE_DIR/evaluate.cjs" verdict "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log" \
-  >"$RUN_DIR/verdict.txt" || verdict_rc=$?
+  "$RUN_DIR/fake-slack-provider.log" >"$RUN_DIR/verdict.txt" || verdict_rc=$?
 cat "$RUN_DIR/verdict.txt"
 # channel-reader authorized each handed-off message through control-api, which
 # links the fixture's human by email. The link is read until it shows origin
@@ -855,6 +894,10 @@ admission_check() {
   done
   if [ "$outcome" = none ]; then
     admission_say "ADMISSION FAIL: $text: expected $want, no answer in the $CHANNEL_READER log after ${ADMISSION_WAIT_SECONDS}s"
+    return 1
+  fi
+  if [ "$outcome" = read-failed ]; then
+    admission_say "ADMISSION FAIL: $text: expected $want, the sender was let in and then the context read of the message failed"
     return 1
   fi
   if [ "$outcome" != "$want" ]; then

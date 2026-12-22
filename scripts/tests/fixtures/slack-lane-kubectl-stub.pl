@@ -18,7 +18,8 @@
 #   SLACK_LANE_STUB_DIR    directory holding `state.json` (written by the test
 #                          before the run), `actions` (may be empty), `calls.log`
 #                          and the marker files; in mode C also `replay.json`
-#                          and `channel-reader.log`, and `channel-reader-late.log`
+#                          `channel-reader.log` and `fake-slack-provider.log`,
+#                          and `channel-reader-late.log`
 #                          when `state.json` sets `windowLateAfterSeconds`
 #                          (written by the test). Each `create -f -` appends its
 #                          stdin and a newline to `create-input.json` there
@@ -40,7 +41,9 @@
 #                          sets `windowLateAfterSeconds`, a window read that
 #                          starts at least that many seconds after the first
 #                          one also prints `channel-reader-late.log`. The fake
-#                          provider's and the reader's logs print nothing. A
+#                          provider's log prints `fake-slack-provider.log` once
+#                          `replayed` is set, and nothing before; the approval
+#                          reader's log prints nothing. A
 #                          missing file ends the call with exit 98. A and B
 #                          never open them.
 #   SLACK_LANE_STUB_IMAGE  the image `get pods -A` reports as running
@@ -68,7 +71,8 @@
 #   log, notices  the channel-reader lines and the fake provider lines added by the
 #                 messages sent so far
 #   operations    the admin operations done, in order, without their secrets
-# A test may set `admissionOutcome` ({"<number>": "admitted|refused|none"}) to give
+# A test may set `admissionOutcome`
+# ({"<number>": "admitted|refused|read-failed|none"}) to give
 # a message another answer than the one its state asks for, `admissionNotice`
 # ({"<number>": true|false}) to do the same for its notice, and
 # `admissionOrigin` (default "email"; null: no row) for the identity read. The
@@ -411,6 +415,8 @@ sub admission_message {
   my $outcome = ($state->{admissionOutcome} // {})->{$number} // ($admitted ? 'admitted' : 'refused');
   my $log = "[Main]   Provider Event: $event_id\n";
   $log .= "[Main] Forwarding message to mcp-host...\n" if $outcome eq 'admitted';
+  $log .= qq({"level":"warn","msg":"slack_context_read_failed","reason":"slack_unavailable","channelId":"C00000001"}\n)
+    if $outcome eq 'read-failed';
   if ($outcome eq 'refused') {
     # One notice per cause, app, person and conversation in 24 hours.
     my $notice = ($state->{admissionNotice} // {})->{$number} // !$admission->{notices};
@@ -582,9 +588,10 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
     $err = "error: the stub's replay fails in mode B\n";
   }
 } elsif ($mode eq 'C' && $line eq '-n channels logs fake-slack-provider-pod -c server') {
-  # The fake provider's log of the run: empty, but for the notices of the access
-  # checks.
-  $out = ($state->{admission} // {})->{notices} // '';
+  # The fake provider's log of the run: its context reads, users.info lookups
+  # and chat posts, once the replay ran, then the notices of the access checks.
+  $out = read_fixture("$dir/fake-slack-provider.log") if $state->{replayed};
+  $out .= ($state->{admission} // {})->{notices} // '';
 } elsif ($mode eq 'C'
   && $line eq '-n channels logs -l app.kubernetes.io/name=workflow-approval-request-reader --tail=-1') {
   # The reader pods' log: empty.

@@ -9,7 +9,7 @@ import { createAdminResourcesRouter } from '../../src/routes/admin/resources.js'
 import { ResourceService } from '../../src/services/resourceService.js'
 
 type Spec = Record<string, unknown>
-type Metadata = { name: string; uid: string; resourceVersion: string }
+type Metadata = { name: string; namespace: string; uid: string; resourceVersion: string }
 type Stored = { metadata: Metadata; spec: Spec }
 type Operation = 'create' | 'replace' | 'delete' | 'deleteSecret'
 type Moment = 'before' | 'after'
@@ -47,7 +47,12 @@ export function channelSaveCluster(options: { adminSub?: string } = {}) {
   const put = (plural: string, name: string, spec: Spec, uid: string): Stored => {
     const persisted = structuredClone(spec)
     if (!crdHasAccessMode && persisted.access) delete (persisted.access as Spec).mode
-    const stored = { metadata: { name, uid, resourceVersion: nextVersion() }, spec: persisted }
+    const namespace =
+      plural === 'hosts' ? config.hostsNamespace : config.communicationChannelsNamespace
+    const stored = {
+      metadata: { name, namespace, uid, resourceVersion: nextVersion() },
+      spec: persisted,
+    }
     objects.set(`${plural}/${name}`, stored)
     return structuredClone(stored)
   }

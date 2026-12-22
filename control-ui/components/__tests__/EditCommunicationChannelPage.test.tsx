@@ -1583,6 +1583,144 @@ describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () 
   })
 })
 
+/**
+ * Z-M7: the edit page validates the readable bot list before any write, as the
+ * create page does. Each case goes through the page's real Save or delete and
+ * reads the PUT the page sends.
+ */
+describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
+  const CHANNEL = 'slack-channel'
+  const CHANNEL_PATH = `/api/v1/admin/communication-channels/${CHANNEL}`
+  /** Written out, not imported: this copy is what the operator sees. */
+  const LEGACY_BOT_ID_ERROR =
+    "B0LEGACY001 is a bot ID. Use the bot's member ID (U... or W...) from its Slack profile."
+  const SLACK_ALPHA = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'Alpha' }
+
+  function readableBotsInput() {
+    return screen.getByLabelText('Other bots the app may read')
+  }
+
+  function putCalls() {
+    return vi.mocked(api.apiSend).mock.calls.filter(([method]) => method === 'PUT') as Array<
+      [string, string, { spec: ChannelSpec }]
+    >
+  }
+
+  it('refuses to save a legacy B... bot id before any write, and saves the member id', async () => {
+    mockChannel(CHANNEL, SLACK_CHANNEL_SPEC)
+    await renderLoadedPage()
+    expect(api.apiGet).toHaveBeenCalledWith(CHANNEL_PATH)
+
+    fireEvent.change(readableBotsInput(), { target: { value: 'B0LEGACY001' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    // Witness: only draftValidationError puts this copy in the save banner.
+    expect(
+      await screen.findByText(LEGACY_BOT_ID_ERROR, { selector: '[role="alert"]' })
+    ).toBeVisible()
+    expect(api.apiSend).not.toHaveBeenCalled()
+
+    fireEvent.change(readableBotsInput(), { target: { value: 'U012AB3CD' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalledTimes(1))
+    const [method, path, body] = putCalls()[0]
+    expect(method).toBe('PUT')
+    expect(path).toBe(CHANNEL_PATH)
+    expect((body.spec.slackSettings as Record<string, unknown>).readableExternalBots).toEqual([
+      'U012AB3CD',
+    ])
+  })
+
+  it('keeps a stored readable bot list when another field is saved', async () => {
+    mockChannel(CHANNEL, {
+      ...SLACK_CHANNEL_SPEC,
+      slackSettings: {
+        botHandle: 'Evenfire',
+        replyOnlyWhenMentioned: true,
+        readableExternalBots: ['U012AB3CD'],
+      },
+    })
+    await renderLoadedPage()
+    expect(readableBotsInput()).toHaveValue('U012AB3CD')
+
+    fireEvent.change(screen.getByLabelText(/Slack App Name/), { target: { value: 'Support Bot' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalledTimes(1))
+    const [method, path, body] = putCalls()[0]
+    expect(method).toBe('PUT')
+    expect(path).toBe(CHANNEL_PATH)
+    expect(body.spec.slackSettings).toEqual({
+      botHandle: 'Support Bot',
+      replyOnlyWhenMentioned: true,
+      replyInThreads: false,
+      readableExternalBots: ['U012AB3CD'],
+    })
+  })
+
+  it('removes the list from the saved spec when the field is emptied', async () => {
+    mockChannel(CHANNEL, {
+      ...SLACK_CHANNEL_SPEC,
+      slackSettings: {
+        botHandle: 'Evenfire',
+        replyOnlyWhenMentioned: true,
+        readableExternalBots: ['U012AB3CD'],
+      },
+    })
+    await renderLoadedPage()
+    expect(readableBotsInput()).toHaveValue('U012AB3CD')
+
+    fireEvent.change(readableBotsInput(), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalledTimes(1))
+    const [method, path, body] = putCalls()[0]
+    expect(method).toBe('PUT')
+    expect(path).toBe(CHANNEL_PATH)
+    // buildCommunicationChannelSpec emits readableExternalBots only when the
+    // list holds an id, so the full-spec PUT drops it from the CR.
+    expect(body.spec.slackSettings).toEqual({
+      botHandle: 'Evenfire',
+      replyOnlyWhenMentioned: true,
+      replyInThreads: false,
+    })
+  })
+
+  it('refuses a conversation delete while the list holds a legacy bot id, as Save does', async () => {
+    mockChannel(CHANNEL, { ...SLACK_CHANNEL_SPEC, slack: [SLACK_ALPHA] })
+    await renderLoadedPage()
+    const user = userEvent.setup()
+
+    async function deleteAlpha() {
+      await user.click(screen.getByRole('button', { name: 'Actions for Alpha' }))
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
+    }
+
+    fireEvent.change(readableBotsInput(), { target: { value: 'B0LEGACY001' } })
+    await deleteAlpha()
+
+    // Witness: only draftValidationError puts this copy in the save banner.
+    expect(
+      await screen.findByText(LEGACY_BOT_ID_ERROR, { selector: '[role="alert"]' })
+    ).toBeVisible()
+    expect(api.apiSend).not.toHaveBeenCalled()
+
+    fireEvent.change(readableBotsInput(), { target: { value: 'U012AB3CD' } })
+    await deleteAlpha()
+
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalledTimes(1))
+    const [method, path, body] = putCalls()[0]
+    expect(method).toBe('PUT')
+    expect(path).toBe(CHANNEL_PATH)
+    expect(body.spec.slack).toEqual([])
+    expect((body.spec.slackSettings as Record<string, unknown>).readableExternalBots).toEqual([
+      'U012AB3CD',
+    ])
+  })
+})
+
 describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)', () => {
   const CHANNEL = 'slack-label-two-groups'
   const SLACK_ALPHA = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'Alpha' }

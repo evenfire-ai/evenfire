@@ -306,6 +306,9 @@ class Real {
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => adapter.deliverable,
       fetchMessages: vi.fn(async () => []),
+      // The Slack context read (PR11) of a mention finds an empty conversation.
+      readHistory: vi.fn(async () => []),
+      readThread: vi.fn(async () => undefined),
       sendMessage: vi.fn((_channelId: string, content: string, replyTo?: string) => {
         this.sent.push({ threadTs: replyTo, content })
         const id = `sent-${this.sent.length}`

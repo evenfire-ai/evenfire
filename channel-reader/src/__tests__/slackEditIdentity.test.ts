@@ -87,6 +87,9 @@ function slackAdapter(): ChannelAdapter {
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
+    // The Slack context read (PR11) of a mention finds an empty conversation.
+    readHistory: vi.fn(async () => []),
+    readThread: vi.fn(async () => undefined),
     sendMessage: vi.fn(async () => 'sent'),
     editMessage: vi.fn(async () => undefined),
   }
