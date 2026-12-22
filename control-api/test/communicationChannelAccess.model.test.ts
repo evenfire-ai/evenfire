@@ -18,7 +18,10 @@ import {
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
 } from '../src/services/communicationChannelAccess.js'
-import { grantWorkspaceChannelAgentsToNewUser } from '../src/services/directory/newUserChannelGrants.js'
+import {
+  grantOpenChannelAgentsToNewUser,
+  withOpenChannelAgents,
+} from '../src/services/directory/newUserChannelGrants.js'
 import type { ResourceService } from '../src/services/resourceService.js'
 import {
   addTelegramTargetAssociation,
@@ -520,15 +523,17 @@ class World {
           teamIds: intent.teams,
         })
       case 'new user':
-        await withTransaction(async db => {
-          await db.query('INSERT INTO users(id) VALUES ($1)', [intent.user])
-          await grantWorkspaceChannelAgentsToNewUser({
-            db,
-            gateway,
-            userId: intent.user,
-            operatorSub: ADMIN,
+        await withOpenChannelAgents(gateway, openChannelAgents =>
+          withTransaction(async db => {
+            await db.query('INSERT INTO users(id) VALUES ($1)', [intent.user])
+            await grantOpenChannelAgentsToNewUser({
+              db,
+              userId: intent.user,
+              operatorSub: ADMIN,
+              openChannelAgents,
+            })
           })
-        })
+        )
         return done
       case 'retirement':
         await withTransaction(db =>
