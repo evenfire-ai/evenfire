@@ -317,8 +317,11 @@ interface Runtime {
   sessionProcessor: SessionProcessor
   scheduler: CronScheduler
   send: (msg: IncomingMessage) => Promise<MessageResponse | undefined>
-  /** `[task id, key passed to releaseSuspendedSession]`, in call order. */
-  releases: Array<{ taskId: string; key: string }>
+  /**
+   * `[task id, key and task id passed to releaseSuspendedSession]`, in call
+   * order.
+   */
+  releases: Array<{ taskId: string; key: string; ownerTaskId: string | undefined }>
   failures: Array<{ taskId: string; message: string }>
   runningTaskByKey: Map<string, string>
   suspendEvents: number
@@ -665,7 +668,7 @@ function buildRuntime(real: Omit<Real, 'rt'>): Runtime {
   })
 
   // S-2 is read where the state machine releases: the task it releases for and
-  // the key the processor receives, one processor call per release.
+  // the key and task id the processor receives, one processor call per release.
   const internals = agentInternals(agent)
   const releaseForTask = internals.releaseSessionForTask.bind(agent)
   const processorRelease = vi.spyOn(sessionProcessor, 'releaseSuspendedSession')
@@ -674,7 +677,7 @@ function buildRuntime(real: Omit<Real, 'rt'>): Runtime {
     releaseForTask(task, executorSessionKey)
     const calls = processorRelease.mock.calls.slice(before)
     expect(calls).toHaveLength(1)
-    runtime.releases.push({ taskId: task.id, key: calls[0]![0] })
+    runtime.releases.push({ taskId: task.id, key: calls[0]![0], ownerTaskId: calls[0]![1] })
   })
   const failTask = internals.handleTaskFailure.bind(agent)
   vi.spyOn(internals, 'handleTaskFailure').mockImplementation((task, error, ...rest: unknown[]) => {
@@ -806,9 +809,10 @@ function checkInvariants(m: Model, real: Real): void {
       k.queue.map(t => t.taskId)
     )
   }
-  // S-2: every release carried the key of the task it was made for.
+  // S-2: every release carried the key and the id of the task it was made for.
   for (const release of real.rt.releases) {
     expect(release.key).toBe(m.taskKeys.get(release.taskId))
+    expect(release.ownerTaskId).toBe(release.taskId)
   }
   // S-5: no dispatched task met a conversation that was not idle; the only
   // failures are the ones planned before a conversation exists (R26).

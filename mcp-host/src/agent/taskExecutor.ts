@@ -45,6 +45,7 @@ import {
 import { compactConversation } from '../core/conversation/compaction'
 import { ConversationManager } from '../core/conversation/conversation'
 import type { SessionTokenUsage } from '../core/conversation/conversationStore'
+import { recordDenial } from '../core/conversation/denialPolicy'
 import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
 import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { deriveAutoTitle } from '../core/conversation/sessionTitle'
@@ -69,8 +70,14 @@ import type {
   ContextManager,
   LlmPort,
   LoopController,
+  Safety,
   ToolRegistry,
 } from '../core/interfaces'
+import {
+  approvedCallMessages,
+  executeApprovedTool,
+  resolveApprovedBatch,
+} from '../core/orchestration/approvedCall'
 import { DeferrableToolController } from '../core/orchestration/deferrableToolController'
 import type { SimpleEventEmitter } from '../core/orchestration/eventEmitter'
 import { buildLoopConfig } from '../core/orchestration/loopConfig'
@@ -79,25 +86,19 @@ import { DefaultLoopController } from '../core/orchestration/loopConfig'
 import { NativeToolPresentationController } from '../core/orchestration/nativeToolPresentationController'
 import type { SpilloverResolver } from '../core/orchestration/spilloverResolver'
 import { StubSpilloverResolver } from '../core/orchestration/spilloverResolver'
-import { approvedToolResultTransform } from '../core/orchestration/toolCallPolicy'
 import {
   resolveToolPresentation,
   selectDeferredNatives,
 } from '../core/orchestration/toolPresentationPolicy'
 import {
   buildOutputPreview,
-  executeSingleTool,
   extractInputPreview,
   runToolUseLoop,
-  validateToolLinkages,
 } from '../core/orchestration/toolUseLoop'
 import {
   SPAWN_AGENT_TOOL_NAME,
-  appendToolResults,
   collectToolAttachments,
   mergeCollectedAttachments,
-  requestImageUsage,
-  unansweredBatchResults,
 } from '../core/orchestration/toolUseLoopMessages'
 import { turnStopResult } from '../core/orchestration/toolUseLoopRuntime'
 import {
@@ -200,9 +201,10 @@ import {
 import { sessionChannelIdFor } from '../session/types'
 import type { HelperCapacity } from '../subAgents/capacity'
 import type { SubAgentsConfig } from '../subAgents/config'
+import { deniedEntry } from '../subAgents/helperOutcome'
 import type { HelperModelGate } from '../subAgents/modelGate'
-import { helperSurface, runHelper } from '../subAgents/runHelper'
-import { SpawnAgentTool } from '../subAgents/spawnAgentTool'
+import { type HelperCardPort, helperSurface, runHelper } from '../subAgents/runHelper'
+import { type HelperSpawnCards, SpawnAgentTool } from '../subAgents/spawnAgentTool'
 import { HelperFileWriteGuard, HelperGeneratorNaming } from '../subAgents/toolPolicy'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
@@ -229,6 +231,7 @@ import {
   gfsWorkspaceExecutionEnabled,
 } from './gfsExecutionCapability'
 import { hasLargeAvailableGfsReferences, prepareGfsFiles } from './gfsFilePreparation'
+import type { HelperCardOutcome, HelperCardRequest } from './helperApprovalBroker'
 import { buildHelperLoop } from './helperLoopBuilder'
 import type {
   HelperLoopContext,
@@ -392,6 +395,11 @@ export interface TaskExecutorDeps {
   helperCapacity?: HelperCapacity
   /** Host-wide helper model-call gate, shared by every executor of this process. */
   helperModelGate?: HelperModelGate
+  /**
+   * The state machine's helper-approval broker. Without it a spawn keeps the
+   * stage 1 behaviour, whatever `helperApprovalCards` says.
+   */
+  helperCards?: { request(req: HelperCardRequest): Promise<HelperCardOutcome> }
   guardrailsConfig?: GuardrailsConfig
   coreEvents: SimpleEventEmitter
   cronScheduler: CronScheduler | null
@@ -970,6 +978,28 @@ export class TaskExecutor {
   }
 
   /**
+   * The executor's spillover resolver for one approved call.
+   * FsSpilloverResolver attaches a context to any ApprovalExpiredError it
+   * throws: `ctx`, or, while helper calls resolve concurrently, possibly
+   * another call's (see `FsSpilloverResolver.withContext`). Other resolver
+   * implementations (e.g. test mocks) are expected to throw their own
+   * ApprovalExpiredError directly.
+   */
+  private spilloverResolverFor(ctx: {
+    taskId: string
+    requestId: string
+    toolName: string
+  }): (m: Pick<ToolResult, 'content' | 'spillover_ref'>) => Promise<string> {
+    return async m => {
+      const resolver = this.spilloverResolver
+      if (resolver instanceof FsSpilloverResolver) {
+        return resolver.withContext(ctx, () => resolver.resolve(m))
+      }
+      return resolver.resolve(m)
+    }
+  }
+
+  /**
    * Resume execution after approval was granted.
    */
   async resumeAfterApproval(
@@ -1090,33 +1120,20 @@ export class TaskExecutor {
       // expired or GC'd) we abort early — the audit invariant is that what
       // executes equals what the user approved. Re-running prior tools to
       // regenerate the blob could yield different output (web page changed,
-      // file modified) → audit broken.
+      // file modified) → audit broken. The approved-call sequence
+      // (`resolveApprovedBatch`, `executeApprovedTool`, `approvedCallMessages`)
+      // takes everything as arguments, so another runner can share it; the
+      // bookkeeping around it stays here.
       const resolveCtx = {
         taskId: this.taskId,
         requestId: approval.request_id,
         toolName: approval.tool_name,
       }
-      const resolveOnce = async (
-        m: Pick<ToolResult, 'content' | 'spillover_ref'>
-      ): Promise<string> => {
-        // FsSpilloverResolver attaches `resolveCtx` to any ApprovalExpiredError
-        // it throws. Other resolver implementations (e.g. test mocks) are
-        // expected to throw their own ApprovalExpiredError directly.
-        const resolver = this.spilloverResolver
-        if (resolver instanceof FsSpilloverResolver) {
-          return resolver.withContext(resolveCtx, () => resolver.resolve(m))
-        }
-        return resolver.resolve(m)
-      }
-      const resolvedCompletedResults: ToolResult[] = []
+      const resolveOnce = this.spilloverResolverFor(resolveCtx)
+      // The batch results the frozen messages do not hold yet, resolved.
+      let batchResults: ToolResult[]
       try {
-        for (const tr of approval.completed_results ?? []) {
-          const resolvedContent = await resolveOnce({
-            content: tr.content,
-            spillover_ref: tr.spillover_ref,
-          })
-          resolvedCompletedResults.push({ ...tr, content: resolvedContent })
-        }
+        batchResults = (await resolveApprovedBatch(approval, resolveOnce)).batch
       } catch (error) {
         if (error instanceof ApprovalExpiredError) {
           logger.warn({ taskId: this.taskId }, 'Approval expired before tool execution')
@@ -1180,20 +1197,9 @@ export class TaskExecutor {
       // it through either approval gate. The local frozen approval still owns
       // message reconstruction and any connect_required re-suspension below.
       this.conversation.pending_approval = undefined
-      // The batch results the frozen messages do not hold yet.
-      const batchResults = unansweredBatchResults(
-        approval.context_snapshot,
-        resolvedCompletedResults
-      )
       // The frozen request: its messages plus the batch results before this call.
       // The result gets the same post_tool_use redaction as a call the loop admits.
-      const toolResult = await executeSingleTool(
-        suspendedCall,
-        loopConfig,
-        undefined,
-        approvedToolResultTransform(suspendedCall, loopConfig),
-        requestImageUsage(approval.context_snapshot, batchResults)
-      )
+      const toolResult = await executeApprovedTool(approval, loopConfig, batchResults)
       collectToolAttachments([toolResult], this.completedAttachments)
       this.executionBudget.assertTime()
 
@@ -1249,29 +1255,16 @@ export class TaskExecutor {
       // same name, with arguments the user did not see, has to ask again.
       this.conversation.pending_approval = undefined
 
-      // Reconstruct messages using the resolved completed_results.
-      // `resolvedCompletedResults` is `approval.completed_results` with any
-      // spillover ref's blob body swapped in for its content (invariant #2);
-      // the map below drops the ref, so the rebuilt tool messages carry none.
-      // Only the results the snapshot does not answer yet are appended (P1,
-      // A-1). The batch is appended the way the
-      // loop appends it, image parts included: a visual read's pages reach
-      // the model and match the image count forwarded above (review M1). The
-      // scratch collection starts from the turn's attachments before this
-      // batch, the state the loop's own append would have seen; the response
-      // attachments below keep their separate collection.
-      const messages: ChatMessage[] = [...approval.context_snapshot]
-      appendToolResults(
-        messages,
-        [...batchResults, toolResult].map(result => ({
-          ...result,
-          spillover_ref: undefined,
-        })),
-        [...(approval.attachments ?? [])],
+      // Reconstruct messages from the resolved batch results (invariant #2),
+      // without their spillover refs; only the results the snapshot does not
+      // answer yet are appended (P1, A-1). The response attachments below
+      // keep their separate collection.
+      const messages = approvedCallMessages(
+        approval,
+        batchResults,
+        toolResult,
         loopConfig.imageSourceIdentity === true
       )
-
-      validateToolLinkages(messages)
 
       const previousAttachments = [
         ...(approval.attachments || []),
@@ -2538,12 +2531,13 @@ export class TaskExecutor {
       governed: {
         // The emitter's payload already holds only allowlisted keys; `model`
         // is added on `llm_call`, as on the parent's own `llm_call`.
-        record: (kind, key, payload, at) =>
+        record: (kind, key, payload, at, approvalRequestId) =>
           this.enqueueGovernedRunEvent(
             kind,
             key,
             kind === 'llm_call' ? { ...payload, model: this.deps.modelName } : payload,
-            at
+            at,
+            approvalRequestId
           ),
       },
       modelGate,
@@ -3284,7 +3278,8 @@ export class TaskExecutor {
   /**
    * The helper spawn tool, on interactive channel turns with the Host switch
    * on. The tool reads the switch again on every call, so a Host edit that
-   * turns it off stops new spawns without a new registry.
+   * turns it off stops new spawns without a new registry. Each spawn reads
+   * once whether approval cards apply, and keeps that answer to its end.
    */
   private registerSpawnAgentTool(registry: ToolRegistry): void {
     const subAgents = this.deps.subAgentsProvider
@@ -3307,7 +3302,13 @@ export class TaskExecutor {
         capacity,
         safety,
         parentIterationsLeft: () => this.executionBudget.remainingIterations,
-        startHelper: async (task, helperKey, signals) => {
+        cardsApply: () => this.helperCardsApply(subAgents()),
+        // Only the clock: the image-read budget stays open while helpers wait.
+        parentClock: {
+          pause: () => this.executionBudget.pauseClock(),
+          resume: () => this.executionBudget.resumeClock(this.abortController),
+        },
+        startHelper: async (task, helperKey, signals, cards) => {
           const context = this.helperLoopContext()
           const loop = await buildHelperLoop(context, {
             helperKey,
@@ -3315,6 +3316,16 @@ export class TaskExecutor {
             task: task.task,
             context: task.context,
             signal: signals.signal,
+            ...(cards
+              ? {
+                  spawnDenials: cards.spawnDenials,
+                  // A call refused on arrival is listed with the reason the
+                  // spawn's set holds for it.
+                  onSpawnDenied: (tool: string, params: Record<string, unknown>, reason) => {
+                    cards.denied.push(deniedEntry(tool, params, reason))
+                  },
+                }
+              : {}),
           })
           return runHelper(
             {
@@ -3328,12 +3339,73 @@ export class TaskExecutor {
                 mode: () => this.helperMetricsMode(),
                 surface: helperSurface(this.task.sourceMessage?.channelType),
               },
+              ...(cards
+                ? { cards: this.helperCardPort(cards, context.parentConversation, safety) }
+                : {}),
             },
             loop
           )
         },
       })
     )
+  }
+
+  /**
+   * Approval cards apply to a spawn: the Host's `helperApprovalCards` is on
+   * and this is a Desktop (`rpc`) turn. Cards also need the broker; without
+   * it the spawn keeps the stage 1 behaviour.
+   */
+  private helperCardsApply(config: SubAgentsConfig): boolean {
+    if (config.helperApprovalCards !== true) return false
+    if (this.task.sourceMessage?.channelType !== 'rpc') return false
+    if (this.deps.helperCards) return true
+    logger.warn(
+      { taskId: this.taskId },
+      'Helper approval cards are on but the broker is not wired; the spawn keeps the stage 1 behaviour'
+    )
+    return false
+  }
+
+  /**
+   * One helper's card port: the spawn's part, plus the parent's side. A card
+   * goes to the broker under this task, with the helper's label redacted as
+   * the spawn's progress lines and result redact it: the model chose the
+   * label, and the card's display name carries it to the Desktop. A deny is
+   * recorded on the parent conversation and its denial list is saved while
+   * the turn still runs. An approved call's spillover refs resolve as on the
+   * parent's resume.
+   */
+  private helperCardPort(
+    cards: HelperSpawnCards,
+    parentConversation: Conversation,
+    safety: Safety
+  ): HelperCardPort {
+    const broker = this.deps.helperCards
+    if (!broker) throw new Error('helperCardPort() needs the helper-approval broker')
+    // A helper has one card at a time, so the call it runs is the one it last
+    // asked about. The request is copied; its approval object is passed on
+    // as the loop produced it, because its display override is not an
+    // enumerable property.
+    let asked: PendingApproval | undefined
+    return {
+      ...cards,
+      request: req => {
+        asked = req.approval
+        return broker.request({
+          ...req,
+          label: safety.sanitizeOutput(SPAWN_AGENT_TOOL_NAME, req.label).content,
+          parentTaskId: this.taskId,
+        })
+      },
+      recordDenial: (toolName, userId) => recordDenial(parentConversation, toolName, userId),
+      persistDenials: () => this.deps.conversationManager.persistDenials(parentConversation),
+      resolveSpillover: m =>
+        this.spilloverResolverFor({
+          taskId: this.taskId,
+          requestId: asked?.request_id ?? '',
+          toolName: asked?.tool_name ?? '',
+        })(m),
+    }
   }
 
   /** The parent's effective approval mode now, as the tool policy computes it. */
