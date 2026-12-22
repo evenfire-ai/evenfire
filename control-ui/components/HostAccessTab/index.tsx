@@ -50,6 +50,11 @@ const ACCESS_SUB_TABS: { key: AccessSubTab; label: string }[] = [
   { key: 'teams', label: 'Teams' },
 ]
 
+type OpenChannelsRead =
+  | { state: 'pending' }
+  | { state: 'loaded'; names: string[] }
+  | { state: 'failed'; message: string }
+
 function describeGrantError(error: unknown, subjectName: (id: string) => string): string {
   const { status, code, body } = error as ApiRequestError
   const channelFailure = channelFailureOfAgentGrant(error)
@@ -84,7 +89,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
   const [allTeams, setAllTeams] = useState<AccessTeamDirectoryRow[]>([])
   const [usersWithAccess, setUsersWithAccess] = useState<AccessUserRow[]>([])
   const [teamsWithAccess, setTeamsWithAccess] = useState<AccessTeamRow[]>([])
-  const [openChannelNames, setOpenChannelNames] = useState<string[]>([])
+  const [openChannels, setOpenChannels] = useState<OpenChannelsRead>({ state: 'pending' })
   const [selectedUserIdsToGrant, setSelectedUserIdsToGrant] = useState<string[]>([])
   const [selectedTeamIdsToGrant, setSelectedTeamIdsToGrant] = useState<string[]>([])
   const [showAddUser, setShowAddUser] = useState(false)
@@ -100,39 +105,58 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     }
   }, [])
 
+  const loadOpenChannels = useCallback(
+    async (requestId: number) => {
+      setOpenChannels({ state: 'pending' })
+      try {
+        const result = (await apiGet('/api/v1/admin/communication-channels')) as {
+          items?: CommunicationChannelItem[]
+        }
+        if (!mountedRef.current || requestId !== loadRequestId.current) return
+        setOpenChannels({
+          state: 'loaded',
+          names: (result.items || [])
+            .filter(
+              channel =>
+                channel.spec?.hostRef === hostName && channel.spec.access?.mode === 'workspace'
+            )
+            .map(channel => channel.metadata?.name || '')
+            .filter(Boolean),
+        })
+      } catch (e) {
+        if (!mountedRef.current || requestId !== loadRequestId.current) return
+        setOpenChannels({
+          state: 'failed',
+          message: e instanceof Error ? e.message : 'Unknown error',
+        })
+      }
+    },
+    [hostName]
+  )
+
   const loadAccess = useCallback(async () => {
     const requestId = loadRequestId.current + 1
     loadRequestId.current = requestId
     setInitialLoading(true)
     setError('')
+    // On its own: the channels only feed a notice, so neither a slow nor a
+    // failed read of them may hold back who has access and the actions.
+    void loadOpenChannels(requestId)
     try {
       // Lightweight endpoints instead of the full host detail bundle —
       // page.tsx already loads the bundle on mount, so reusing it here would
       // fetch the whole payload twice.
-      const [usersResult, teamsResult, agentUsersResult, agentTeamsResult, channelsResult] =
-        await Promise.all([
-          getAdminUsers('', { active: true }),
-          getAdminTeams(),
-          getAgentUsers(hostName),
-          getAgentTeams(hostName),
-          apiGet('/api/v1/admin/communication-channels') as Promise<{
-            items?: CommunicationChannelItem[]
-          }>,
-        ])
+      const [usersResult, teamsResult, agentUsersResult, agentTeamsResult] = await Promise.all([
+        getAdminUsers('', { active: true }),
+        getAdminTeams(),
+        getAgentUsers(hostName),
+        getAgentTeams(hostName),
+      ])
       if (!mountedRef.current || requestId !== loadRequestId.current) return
       setAllUsers(Array.isArray(usersResult.items) ? usersResult.items : [])
       setAllTeams(Array.isArray(teamsResult.items) ? teamsResult.items : [])
       setUsersWithAccess(Array.isArray(agentUsersResult.items) ? agentUsersResult.items : [])
       setTeamsWithAccess(Array.isArray(agentTeamsResult.items) ? agentTeamsResult.items : [])
-      setOpenChannelNames(
-        (channelsResult.items || [])
-          .filter(
-            channel =>
-              channel.spec?.hostRef === hostName && channel.spec.access?.mode === 'workspace'
-          )
-          .map(channel => channel.metadata?.name || '')
-          .filter(Boolean)
-      )
     } catch (e) {
       if (!mountedRef.current || requestId !== loadRequestId.current) return
       const message = e instanceof Error ? e.message : 'Failed to load access data'
@@ -143,7 +167,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
         setInitialLoading(false)
       }
     }
-  }, [hostName, showToast])
+  }, [hostName, loadOpenChannels, showToast])
 
   useEffect(() => {
     void loadAccess()
@@ -443,9 +467,14 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
           ) : null}
         </div>
         <p className="cu-field__hint">{AGENT_ACCESS_CHANNELS_NOTE}</p>
-        {openChannelNames.length > 0 ? (
+        {openChannels.state === 'failed' ? (
+          <div className="cu-banner cu-banner--warning" role="status">
+            {`This page cannot say whether ${hostName} has channels open to everyone. Reload the page to try again. Could not load the channels: ${openChannels.message}`}
+          </div>
+        ) : null}
+        {openChannels.state === 'loaded' && openChannels.names.length > 0 ? (
           <div className="cu-banner cu-banner--info">
-            {`${hostName} has channels open to everyone: ${openChannelNames.join(', ')}. Removing a person here also stops them from talking to the agent in those channels, unless they also have it through a team; nothing gives it back unless a channel is opened to everyone again.`}
+            {`${hostName} has channels open to everyone: ${openChannels.names.join(', ')}. Removing a person here also stops them from talking to the agent in those channels, unless they also have it through a team; nothing gives it back unless a channel is opened to everyone again.`}
           </div>
         ) : null}
 
