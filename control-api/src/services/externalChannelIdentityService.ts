@@ -27,7 +27,11 @@ const log = rootLogger.child({ module: 'external-channel-identity' })
 const SLACK_EMAIL_SCOPE = 'users:read.email'
 const REMEMBERED_LOOKUP_INTERVAL = "interval '1 day'"
 
-export type ExternalChannelDisableReason = 'user_unlink' | 'admin_removal' | 'retire'
+export type ExternalChannelDisableReason =
+  | 'user_unlink'
+  | 'admin_removal'
+  | 'retire'
+  | 'email_revalidation'
 
 export type ResolveExternalChannelSenderInput = {
   providerUserId: string

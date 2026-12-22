@@ -56,7 +56,8 @@ export type ExternalChannelLookupContext = {
 }
 
 export type ExternalChannelLookupOutcome =
-  | { kind: 'failed' }
+  /** `retryAfterSeconds`: the wait the provider asked for, when it named one. */
+  | { kind: 'failed'; retryAfterSeconds?: number | null }
   | { kind: 'permission_missing' }
   | { kind: 'refused_unremembered' }
   | { kind: 'refused_remembered' }
