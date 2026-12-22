@@ -1732,6 +1732,7 @@ Rolling back only one of the two has more effects:
 - **Only Control UI.** The earlier channel page does not know the setting. Saving
   a list there on an open channel leaves the channel open: everyone who has the
   agent can still talk to it, whatever the list says. To restrict the channel, set
-  `spec.access.mode` to `members` with `kubectl`. The earlier page can also change
-  the agent of an open channel. Every active member then gets the new agent, with
-  no confirmation.
+  `spec.access.mode` to `members` with `kubectl`. The earlier page cannot change
+  the agent of an open channel: control-api refuses the save with
+  [`409 access_change_required`](../crds/communicationchannel.md#change-the-access-through-control-api)
+  and changes nothing.
