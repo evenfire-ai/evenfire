@@ -19,7 +19,6 @@ const FIRST_RUN_SETUP = 'services/directory/adminProvisioning.ts provisionAdminD
  */
 const OIDC_RESOLUTION = 'services/auth/oidcAccountResolution.ts resolveOidcAccount'
 
-/** Creates an account for a person no administrator let in, so it grants nothing. */
 const GOOGLE_SIGN_IN = 'services/directory/login.ts googleLoginData'
 
 /** The top-level functions of a file. Text before the first one is `(module)`. */
