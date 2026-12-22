@@ -155,7 +155,9 @@ export interface LoopConfig {
    * that does not declare `spilloverExempt()` (`clerum__spillover_read` and
    * `clerum__attachment_read` do). Outputs over the threshold are persisted
    * out-of-band and the `tool` message ships a `SpilloverSummary` in
-   * `content` plus the URI on the lateral `spillover_ref` field.
+   * `content` plus the URI on the lateral `spillover_ref` field. A result
+   * that goes through a post_tool_use hook keeps the summary the hook
+   * returned and no URI.
    *
    * When undefined, `executeSingleTool` returns inline content as before
    * (1:1 with the pre-T1.5 behavior).

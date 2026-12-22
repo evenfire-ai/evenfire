@@ -128,6 +128,16 @@ const NON_LITERAL_HOST_REQUESTS: ReadonlyArray<{ file: string; argument: string;
     argument: "'POST',",
     why: "the rebuilder's own request(method, body, signal) to SESSION_CATALOG_REBUILD_PATH, not WorkflowBrokerClient",
   },
+  {
+    file: 'mcp-host/src/agent/taskExecutor.ts',
+    argument: '{ ...req, label: safety.sanitizeOutput(SPAWN_AGENT_TOOL_NAME,',
+    why: "the helper approval broker's in-process request(card), not WorkflowBrokerClient",
+  },
+  {
+    file: 'mcp-host/src/subAgents/runHelper.ts',
+    argument: '{ helperKey: helperKeyOf(input),',
+    why: "the helper card port's in-process request(card), not WorkflowBrokerClient",
+  },
 ]
 
 function readBaseControlPlaneConfigmaps(): string {

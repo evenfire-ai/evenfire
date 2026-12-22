@@ -28,6 +28,7 @@ import { parseChannelAttachmentMetaHeader } from './channelAttachmentIngest'
 import { validateChannelContext } from './channelContextValidation'
 import { getRuntimeCallerContext, runtimeActionTargetMatches } from './edgeRuntimeAuth'
 import { badRequest, json } from './httpUtils'
+import { READER_CHANNEL_REQUIRED_ERROR, readerChannelRefused } from './readerChannel'
 import type {
   ActivitySnapshotHandler,
   ActivityStreamCheckpointHandler,
@@ -1134,6 +1135,12 @@ export async function handleApprovalRoute(
         })
       ) {
         json(res, 403, { error: 'Runtime edge source mismatch' })
+        return
+      }
+      // A reader caller decides only for its own channel. A Desktop card is
+      // bound to channel type rpc, and its decision comes through rpc-proxy.
+      if (readerChannelRefused(channelType)) {
+        json(res, 403, { error: READER_CHANNEL_REQUIRED_ERROR })
         return
       }
     }

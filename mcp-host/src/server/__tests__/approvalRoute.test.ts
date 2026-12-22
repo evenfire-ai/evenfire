@@ -359,3 +359,117 @@ describe('handleApprovalRoute — V2 task.manage target', () => {
     }
   )
 })
+
+// A reader caller (any caller other than rpc-proxy) decides only for its own
+// channel, so it must name a non-empty channel type other than rpc. Its caller
+// context mirrors the body, as channel-reader sends it, so the source check
+// passes and only the channel decides.
+describe('handleApprovalRoute — reader callers name a non-rpc channel', () => {
+  // The binding of a live Desktop card: channel type rpc, channel id = Host ref.
+  const HOST_REF = 'host-1'
+  const OWNER = 'user-1'
+  const requestId = 'req-reader-1'
+
+  function readerDecision(body: Record<string, unknown>): Request {
+    return makeReq(body, {
+      caller: 'channel-reader',
+      hostRef: HOST_REF,
+      channelType: body.channelType,
+      channelId: body.channelId,
+      sender: body.userId,
+    })
+  }
+
+  async function post(
+    action: string,
+    req: Request,
+    approvalHandler = approvalHandlerMock()
+  ): Promise<{ status?: number; body: unknown; approvalHandler: typeof approvalHandler }> {
+    const out = makeRes()
+    await handleApprovalRoute(req, out.res, action === 'approve', makeHandlers({ approvalHandler }))
+    return { status: out.statusCode, body: out.jsonBody, approvalHandler }
+  }
+
+  it.each(['approve', 'deny'])(
+    'refuses a channel-reader %s naming rpc with the live card binding',
+    async action => {
+      const res = await post(
+        action,
+        readerDecision({ channelType: 'rpc', channelId: HOST_REF, userId: OWNER, requestId })
+      )
+
+      expect(res.status).toBe(403)
+      expect(res.body).toEqual({ error: 'Runtime edge channel required' })
+      expect(res.approvalHandler).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['approve', 'deny'])('refuses a channel-reader %s naming no channel', async action => {
+    const res = await post(action, readerDecision({ userId: OWNER, requestId }))
+
+    expect(res.status).toBe(403)
+    expect(res.body).toEqual({ error: 'Runtime edge channel required' })
+    expect(res.approvalHandler).not.toHaveBeenCalled()
+  })
+
+  it.each<[string, unknown]>([
+    ['approve', ''],
+    ['deny', ''],
+    ['approve', 7],
+  ])(
+    'refuses a channel-reader %s whose channel type %j is not a non-empty string',
+    async (action, channelType) => {
+      const res = await post(
+        action,
+        readerDecision({ channelType, channelId: 'C-1', userId: OWNER, requestId })
+      )
+
+      expect(res.status).toBe(403)
+      expect(res.body).toEqual({ error: 'Runtime edge channel required' })
+      expect(res.approvalHandler).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([['rpc'], [undefined]])(
+    'a reader decision with channel %s and no userId (or no requestId) still gets 400',
+    async channelType => {
+      const channel = channelType === undefined ? {} : { channelType, channelId: HOST_REF }
+      const approvalHandler = approvalHandlerMock()
+
+      const noUser = await post(
+        'approve',
+        readerDecision({ ...channel, requestId }),
+        approvalHandler
+      )
+      const noRequest = await post(
+        'deny',
+        readerDecision({ ...channel, userId: OWNER }),
+        approvalHandler
+      )
+
+      expect(noUser.status).toBe(400)
+      expect(noUser.body).toEqual({ error: 'Missing userId or requestId' })
+      expect(noRequest.status).toBe(400)
+      expect(noRequest.body).toEqual({ error: 'Missing userId or requestId' })
+      expect(approvalHandler).not.toHaveBeenCalled()
+    }
+  )
+
+  it('positive control: a channel-reader decision naming its slack channel reaches the handler', async () => {
+    const res = await post(
+      'approve',
+      readerDecision({ channelType: 'slack', channelId: 'C-1', userId: OWNER, requestId })
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.approvalHandler).toHaveBeenCalledTimes(1)
+    expect(res.approvalHandler).toHaveBeenCalledWith({
+      userId: OWNER,
+      requestId,
+      approved: true,
+      alwaysApprove: false,
+      channelType: 'slack',
+      channelId: 'C-1',
+    })
+  })
+})
