@@ -190,7 +190,7 @@ type FirstBumpEvent = Readonly<{
  * login (op 1 of each, with a failing answer so no later bump in the same op runs), logout, and
  * start's own bump.
  */
-const EIGHT_FIRST_BUMPS: ReadonlyArray<FirstBumpEvent> = [
+const FIRST_BUMPS: ReadonlyArray<FirstBumpEvent> = [
   {
     label: 'restore (restoreSavedSessionOnce commit)',
     keptToken: true,
@@ -237,7 +237,7 @@ const EIGHT_FIRST_BUMPS: ReadonlyArray<FirstBumpEvent> = [
 ]
 
 describe('the generation hook at every first bump (G2-6)', () => {
-  it.each(EIGHT_FIRST_BUMPS.map(event => [event.label, event] as const))(
+  it.each(FIRST_BUMPS.map(event => [event.label, event] as const))(
     'G2-6 %s ends a waiting attempt replaced at once',
     async (_label, event) => {
       const harness = await createBrowserSignInHarness({

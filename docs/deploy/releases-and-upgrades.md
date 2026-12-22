@@ -1745,6 +1745,9 @@ product used this sign-in by default.
   sign-in" in the [control-api README](../../control-api/README.md).
 - If your own client calls `POST /api/v1/auth/google`, change it before you
   upgrade.
+- Accounts that signed in this way stay. Their owners can set a password with
+  **Forgot password**, or sign in through OIDC with the same verified email
+  address. Google as the OIDC provider accepts only Google Workspace accounts.
 - control-api no longer reads `CONTROL_API_GOOGLE_CLIENT_ID`, and external-rest-api
   no longer reads `EXTERNAL_REST_API_GOOGLE_CLIENT_ID`. Delete them only after both
   services run the new images: the earlier images do not start without them, so a
