@@ -1972,7 +1972,7 @@ describe('turn counter after a cold load', () => {
     }
   })
 
-  // Guards that a failed open turn frees its number for the next turn.
+  // Guards that a failed open turn keeps its number, so the next turn takes the following one.
   it('a cold-loaded open turn that then fails leaves the next turn at the following number', async () => {
     const handle = await freshStore()
     try {
