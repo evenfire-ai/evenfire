@@ -763,7 +763,7 @@ test('a run that matches every expectation is green', async () => {
   assert.equal(passes.length, fixture.scenarios.length)
   assert.equal(fixture.scenarios.length, 11)
   assert.ok(verdict.lines.includes('scenarios: 11 passed, 0 failed'), verdict.lines.join('\n'))
-  assert.ok(verdict.lines.some(line => /^CHECK PASS: every users\.info \(POST\) lookup is expected \(58 ids\)$/.test(line)))
+  assert.ok(verdict.lines.some(line => /^CHECK PASS: every users\.info \(POST\) lookup is an expected account check \(58 ids\) or a name of an included author \(4 ids\)$/.test(line)))
   assert.equal(evaluator.countProviderEvents(results, text), expected)
   assert.throws(() => evaluator.evaluate(results, text), /the fake provider log is required/)
 })
@@ -1192,13 +1192,16 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       kind: 'slack_channel_context',
       scope: 'thread',
       messages: [
-        { ts: '1.1', author: 'workspace_member', authorId: 'U2FULL', text: 'private root words', root: true },
+        { ts: '1.1', author: 'workspace_member', authorId: 'U2FULL', authorName: 'Thread Owner', text: 'private root words <#C0CTX0002|private>', root: true },
         { ts: '1.2', author: 'member', authorId: 'U00000001', text: 'private reply words' },
       ],
       omittedOutside: 1,
       omittedEarlier: 0,
     },
     content: 'private trigger words',
+    senderName: 'Lane Person',
+    // A channel by name, one token left behind, and a link, which is no token.
+    readableContent: 'private #lane-thread <!subteam^S0GROUP001> <https://example.com|private>',
   }
   const { out } = await runWithPreloadRaw(
     fake.origin,
@@ -1240,6 +1243,9 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       target: 'lane-slack-a',
       channelId: 'C0CTX0002',
       success: true,
+      senderName: 'Lane Person',
+      authorNames: ['Thread Owner', null],
+      mentionTokens: 2,
       context: {
         scope: 'thread',
         authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],
@@ -1256,6 +1262,9 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       target: 'lane-slack-a',
       channelId: 'C0CTX0002',
       success: null,
+      senderName: 'Lane Person',
+      authorNames: ['Thread Owner', null],
+      mentionTokens: 2,
       context: {
         scope: 'thread',
         authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],
@@ -1417,6 +1426,56 @@ test('a forwarded context that differs from the expected one is red: a guest as 
   ])
 })
 
+// One lane_runtime_message line of a scenario, changed.
+const editForward = (scenario, change) =>
+  evaluateEdited(lines => ({
+    ...lines,
+    witness: lines.witness.map(line => {
+      const record = witnessRecord(line)
+      const expected = JSON.stringify(fixtureScenario(scenario).expectContext)
+      if (record.event !== 'lane_runtime_message' || JSON.stringify(record.context) !== expected) return line
+      return witnessLine({ ...record, ...change })
+    }),
+  }))
+
+test('a forward with a wrong name, without names or with a mention token left is red', async () => {
+  const names = fixtureScenario(M1).expectNames
+  const expected = JSON.stringify([names.sender, ...names.authors])
+  const swapped = ['Full Member', 'Lane Person', ...names.authors.slice(2)]
+  for (const [change, line] of [
+    [{ authorNames: swapped }, `expected names ${expected}, saw ${JSON.stringify([names.sender, ...swapped])}`],
+    [{ senderName: null }, `expected names ${expected}, saw ${JSON.stringify([null, ...names.authors])}`],
+    [{ mentionTokens: 1 }, 'expected no mention token in the texts, saw 1'],
+    [{ mentionTokens: undefined }, 'expected no mention token in the texts, saw undefined'],
+  ]) {
+    const { verdict } = await editForward(M1, change)
+    assert.equal(verdict.exitCode, 1)
+    assert.deepEqual(redLines(verdict), [`SCENARIO FAIL: ${M1}: forward of lane-slack-a: ${line}`])
+  }
+  const unasked = await evaluateEdited(lines => ({
+    ...lines,
+    fake: lines.fake.filter(line => !line.includes('"conversations.info"')),
+  }))
+  assert.equal(unasked.verdict.exitCode, 1)
+  assert.deepEqual(redLines(unasked.verdict), [
+    `SCENARIO FAIL: ${M1}: expected a conversations.info answer for C0CTX0002, saw none`,
+  ])
+})
+
+test('users.info and conversations.info answer the names of the fixture', () => {
+  const apps = fakeAppsConfig()
+  const profile = id => server.usersInfoAnswer(fixture, apps, apps.apps.A.token, id).body.user.profile
+  assert.equal(profile('U00000001').display_name, 'Lane Person')
+  assert.equal(profile('U1FULL').display_name, 'Full Member')
+  assert.equal(profile('UCAP01').display_name, '')
+  assert.deepEqual(profile('U0000000B'), { display_name: '', real_name: 'fake_bot_b' })
+  const info = (channel, token = apps.apps.A.token) => server.channelInfoAnswer(fixture, apps, token, channel).body
+  assert.equal(info('C0CTX0002').channel.name, 'lane-thread')
+  assert.equal(info('C0CTX0002').channel.is_private, false)
+  assert.deepEqual(info('C0000000Z'), { ok: false, error: 'channel_not_found' })
+  assert.deepEqual(info('C0CTX0002', 'xoxb-fake-stranger'), { ok: false, error: 'invalid_auth' })
+})
+
 const lookupLine = user => JSON.stringify({ event: 'users.info', app: 'A', ok: true, method: 'POST', user })
 const UCAP = n => `UCAP${String(n).padStart(2, '0')}`
 
@@ -1450,13 +1509,27 @@ test('M3 is red unless users.info looked up exactly the newest 50 senders, once 
   assert.match(redLines(oldest.verdict)[0], new RegExp(`^SCENARIO FAIL: ${M3}:`))
 })
 
-test('a users.info lookup of a member, an app bot or an allowlisted bot is a stray lookup', async () => {
-  for (const user of ['U00000001', 'U0000000A', 'U0000000B', 'U1EXTBOT']) {
-    const { verdict } = await evaluateEdited(lines => ({ ...lines, fake: [...lines.fake, lookupLine(user)] }))
-    assert.equal(verdict.exitCode, 1, user)
-    assert.deepEqual(redLines(verdict), [], user)
-    assert.ok(verdict.lines.includes(`CHECK FAIL: users.info (POST) for ids no scenario expects: ["${user}"]`), user)
-  }
+test('a users.info lookup may ask for the name of an included author, and for no other id', async () => {
+  // The green run asks for the names of the member, the app bots and the allowlisted bot.
+  const green = await evaluateEdited(lines => {
+    for (const user of ['U00000001', 'U0000000A', 'U0000000B', 'U1EXTBOT']) {
+      assert.ok(lines.fake.includes(lookupLine(user)), user)
+    }
+    return lines
+  })
+  assert.equal(green.verdict.exitCode, 0, green.verdict.lines.join('\n'))
+  assert.ok(
+    green.verdict.lines.includes(
+      'CHECK PASS: every users.info (POST) lookup is an expected account check (58 ids) or a name of an included author (4 ids)'
+    ),
+    green.verdict.lines.join('\n')
+  )
+  const stranger = await evaluateEdited(lines => ({ ...lines, fake: [...lines.fake, lookupLine('U0STRANGER')] }))
+  assert.equal(stranger.verdict.exitCode, 1)
+  assert.deepEqual(redLines(stranger.verdict), [])
+  assert.ok(
+    stranger.verdict.lines.includes('CHECK FAIL: users.info (POST) for ids no scenario expects: ["U0STRANGER"]')
+  )
   // control-api's own lookup is a GET and is not counted.
   const { verdict } = await evaluateEdited(lines => ({
     ...lines,
@@ -1494,7 +1567,7 @@ test('M4 is red without its one missing_scope reply, with another reason, or wit
   const m4Id = scenarioId(run.results, M4)
   const withForward = evaluator.evaluate(
     run.results,
-    [...run.log, ...run.accepted, ...run.witness, witnessLine({ event: 'lane_runtime_message', status: 202, providerEventId: m4Id, target: 'lane-slack-a', channelId: 'C0CTX0004', success: true, context: null })].join('\n'),
+    [...run.log, ...run.accepted, ...run.witness, witnessLine({ event: 'lane_runtime_message', status: 202, providerEventId: m4Id, target: 'lane-slack-a', channelId: 'C0CTX0004', success: true, mentionTokens: 0, context: null })].join('\n'),
     run.fake
   )
   assert.deepEqual(redLines(withForward), [`SCENARIO FAIL: ${M4}: expected 0 forward(s) to mcp-host, saw 1`])

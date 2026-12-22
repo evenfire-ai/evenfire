@@ -28,8 +28,8 @@ send to link your account.
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)      |
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)  |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
-   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
-   | `users:read`                                                       | naming DM conversations at link time, and telling full members from guests in the conversation read (`users.info`) |
+   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time, and the name of a channel that a message mentions (`conversations.info`) |
+   | `users:read`                                                       | naming DM conversations at link time, telling full members from guests in the conversation read, and giving the agent names instead of Slack IDs (`users.info`) |
    | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer) |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`) |
 
@@ -692,6 +692,32 @@ model along with the message, as context only.
   up to 10 minutes; an expired entry stays in `channel-reader`'s memory until the
   sender is looked up again, the 5,000-entry bound pushes out the oldest entry,
   or the Slack adapter connects or disconnects; all entries are lost on restart.
+- **Names instead of Slack IDs.** On every Slack message, in a DM too,
+  `channel-reader` gives the agent the name of the sender, and replaces each
+  person, app, channel and user group mentioned in the text with its name. In a
+  conversation read it does the same for the authors and the texts of the
+  messages it includes; messages left out are not named. A person or app is
+  shown with its Slack display name, else its full name, else as
+  `unnamed person`; when two of them share a name in one message, the second is
+  shown with ` (2)`. A private channel other than the one being read is shown as
+  `a private channel` unless Slack sent its name with the mention, and a channel
+  whose name Slack did not give as `a channel`.
+
+  The names come from `users.info` and `conversations.info`, with scopes the
+  manifest already requests. One message asks for at most 50 people, counted
+  together with the account checks above, and at most 10 channels, and waits at
+  most 3 seconds. A name that does not arrive never fails the message: the agent
+  gets the texts above instead, and `channel-reader` logs one warning
+  (`slack_name_lookup_incomplete`) with counts and error codes, without IDs or
+  names. A name is kept in memory for up to 24 hours, so a person who changes
+  their name can be shown with the old one until then.
+
+  A name is not an identity: anyone can choose any display name. The model is
+  told so on every Slack turn. Access, approvals and workflow checks use the
+  Slack ID and the original text, never a name.
+- **Threads are read only from inside.** A top-level mention does not read the
+  replies inside the channel's threads. The model is told so, and to ask to be
+  mentioned inside the thread when someone asks about one.
 - **Who is included.** A message is passed to the model only when its sender is
   one of:
   - a member: a Slack user of this workspace linked to an active Evenfire user
@@ -725,6 +751,8 @@ model along with the message, as context only.
   answer. The model sees
   one line that counts them:
   `(<n> messages from senders who are not full workspace members or listed bots, or were not checked, omitted)`.
+  The model is told to keep that line to itself and, when the gap matters to its
+  answer, to say in plain words that part of the conversation may not be visible.
   Posts of Evenfire apps that carry
   a notice marker (a Block Kit block whose `block_id` is
   `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
@@ -1004,6 +1032,11 @@ mention with the `host_upgrading` reply whenever the read finds an earlier
 message to classify. An older `channel-reader` with a newer `mcp-host` runs
 turns as before, without the read. The release needs no reinstall of the Slack
 app.
+
+The release that adds names (see **Names instead of Slack IDs** in the same
+section) deploys `mcp-host` before `channel-reader`. An older `mcp-host` ignores
+the names a new `channel-reader` sends for the sender and the authors. It needs
+no reinstall of the Slack app either.
 
 Any later release that adds an author kind or a notice kind to
 `slack.context.v1` deploys `mcp-host` before `channel-reader`: an `mcp-host`

@@ -250,7 +250,8 @@ function contextUserKinds(fixture) {
 
 // The users.info `user` object of a context sender, with the flags Slack sets
 // for its kind (channel-reader reads team_id, is_bot, is_restricted,
-// is_ultra_restricted and deleted).
+// is_ultra_restricted and deleted) and its display name, empty when the
+// fixture gives none, as Slack answers a person who set none.
 function contextUser(fixture, userId, kind) {
   const context = contextSection(fixture)
   return {
@@ -261,7 +262,7 @@ function contextUser(fixture, userId, kind) {
     is_bot: kind === 'bot',
     is_restricted: kind === 'guest' || kind === 'single_channel_guest',
     is_ultra_restricted: kind === 'single_channel_guest',
-    profile: {},
+    profile: { display_name: (context.names || {})[userId] || '' },
   }
 }
 
@@ -319,6 +320,30 @@ function contextReadAnswer(fixture, appsConfig, runEpoch, method, token, fields)
   return { app, body: { ok: true, messages, has_more: false, response_metadata: { next_cursor: '' } } }
 }
 
+// The answer to conversations.info: channel-reader asks for the name of a
+// channel a text mentions. Every fixture channel is public.
+function channelInfoAnswer(fixture, appsConfig, token, channelId) {
+  const app = appOfToken(appsConfig, token)
+  if (!app) return { app: null, body: { ok: false, error: 'invalid_auth' } }
+  const channel = contextSection(fixture).channels[channelId]
+  if (!channel) return { app, body: { ok: false, error: 'channel_not_found' } }
+  return {
+    app,
+    body: {
+      ok: true,
+      channel: {
+        id: channelId,
+        name: channel.name || channelId.toLowerCase(),
+        is_channel: true,
+        is_group: false,
+        is_im: false,
+        is_mpim: false,
+        is_private: false,
+      },
+    },
+  }
+}
+
 const CONTEXT_READ_METHODS = new Set(['conversations.history', 'conversations.replies'])
 
 // The fixed failure replies of channel-reader's context read
@@ -353,7 +378,9 @@ function usersInfoAnswer(fixture, appsConfig, token, userId) {
   if (!userId || (!human && !bot)) {
     return { app, scopes, body: { ok: false, error: 'user_not_found' } }
   }
-  const profile = {}
+  const profile = bot
+    ? { display_name: '', real_name: bot.userName }
+    : { display_name: human.displayName || '', real_name: '' }
   if (human && human.email && scopes.split(',').includes(EMAIL_SCOPE)) profile.email = human.email
   return {
     app,
@@ -440,7 +467,7 @@ function postSigned(url, signingSecret, rawBody) {
 }
 
 // The per-scenario context-read expectations evaluate.cjs checks.
-const CONTEXT_EXPECTATION_KEYS = ['expectForwards', 'expectContext', 'expectSlackCalls', 'expectReadFailure']
+const CONTEXT_EXPECTATION_KEYS = ['expectForwards', 'expectContext', 'expectNames', 'expectSlackCalls', 'expectReadFailure']
 
 async function replay(fixture, appsConfig, runEpoch, post = postSigned) {
   const deliveries = []
@@ -586,6 +613,21 @@ function serve(fixture, appsConfig, port, runEpoch) {
         }
         console.log(JSON.stringify(line))
         body = answer.body
+      } else if (path === '/api/conversations.info') {
+        const event = 'conversations.info'
+        const rawBody = Buffer.concat(chunks)
+        let answer = { app: null, body: { ok: false, error: 'invalid_arguments' } }
+        let fields = {}
+        try {
+          fields = requestFields(req.url, req.headers, rawBody)
+          answer = channelInfoAnswer(fixture, appsConfig, tokenFromRequest(req.headers, rawBody), fields.channel)
+        } catch (err) {
+          console.log(JSON.stringify({ event, error: err.name }))
+        }
+        console.log(
+          JSON.stringify({ event, app: answer.app, channel: fields.channel, ok: answer.body.ok, error: answer.body.error })
+        )
+        body = answer.body
       } else if (path.startsWith('/api/') && CONTEXT_READ_METHODS.has(path.slice('/api/'.length))) {
         const event = path.slice('/api/'.length)
         const rawBody = Buffer.concat(chunks)
@@ -657,6 +699,7 @@ if (require.main === module) {
 module.exports = {
   authTestAnswer,
   contextReadAnswer,
+  channelInfoAnswer,
   contextUser,
   contextUserKinds,
   readRunEpoch,

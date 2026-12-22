@@ -69,15 +69,31 @@ function contextSendersWitness(request, answer) {
   }
 }
 
+// A Slack code that stands for a person, an app, a channel or a user group.
+const MENTION_TOKEN_RE = /<(?:@[UW]|#[CDG]|!subteam\^S)[A-Z0-9]*(?:\|[^<>]*)?>/g
+
+function mentionTokens(texts) {
+  return texts.reduce((count, text) => count + (String(text ?? '').match(MENTION_TOKEN_RE) ?? []).length, 0)
+}
+
+// The names come from the fixture. Of the texts only the number of mention
+// tokens left in what the model reads is logged.
 function runtimeMessageWitness(request, answer) {
   const identity = request.providerIdentity ?? {}
   const target = identity.providerTarget ?? {}
   const context = request.channelContext
+  const messages = Array.isArray(context?.messages) ? context.messages : []
   return {
     providerEventId: identity.providerEventId ?? null,
     target: target.communicationChannelName ?? null,
     channelId: request.channelId ?? null,
     success: answer.success ?? null,
+    senderName: request.senderName ?? null,
+    authorNames: messages.map(message => message.authorName ?? null),
+    mentionTokens: mentionTokens([
+      request.readableContent ?? request.content,
+      ...messages.map(message => message.text),
+    ]),
     context:
       context && typeof context === 'object'
         ? {

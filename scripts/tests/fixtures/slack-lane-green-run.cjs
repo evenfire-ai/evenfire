@@ -7,8 +7,9 @@
 //            channel-reader (one lane_context_senders per scenario whose context
 //            names a sender, one lane_runtime_message per expected forward);
 //   fake:    the fake provider's log lines (server.cjs serve): the context
-//            reads, channel-reader's users.info lookups (POST), control-api's
-//            email lookup (GET), and one chat.postMessage per forward (status
+//            reads, channel-reader's users.info lookups (POST, account checks
+//            and names) and conversations.info lookups, control-api's email
+//            lookup (GET), and one chat.postMessage per forward (status
 //            message) or per expected failure reply.
 // Tests that expect red remove or change one of these lines.
 
@@ -57,6 +58,12 @@ function greenRunEvidence(fixture, results, apps) {
       continue
     }
     const authors = scenario.expectContext.authors
+    const names = scenario.expectNames
+    if (names) {
+      const named = [...new Set(authors.map(author => author[1]))].filter(id => !calls.usersInfo.includes(id))
+      for (const user of named) log({ event: 'users.info', app: 'A', ok: true, method: 'POST', user })
+      for (const channel of names.channels) log({ event: 'conversations.info', app: 'A', channel, ok: true })
+    }
     if (authors.length) {
       const ids = authors.map(author => author[1])
       witness.push({
@@ -78,6 +85,9 @@ function greenRunEvidence(fixture, results, apps) {
         target: key.target,
         channelId: scenario.channel,
         success: true,
+        senderName: names ? names.sender : null,
+        authorNames: names ? names.authors : authors.map(() => null),
+        mentionTokens: 0,
         context: scenario.expectContext,
       })
     }

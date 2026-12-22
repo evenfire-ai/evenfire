@@ -21,7 +21,9 @@
 # Context read (PR11): before channel-reader forwards a mention to mcp-host it
 # reads the channel or thread from Slack, asks mcp-host to classify the
 # senders and looks up the rest with users.info; a failed read is answered in
-# Slack and the message is not forwarded. The fake answers those reads from
+# Slack and the message is not forwarded. It then asks Slack for the names of
+# the people, apps and channels the model will read (users.info,
+# conversations.info), and forwards names instead of Slack codes. The fake answers those reads from
 # `context` in envelopes.json (the identity scenarios' channel has an empty
 # history, so their mentions forward with an empty context), and the preload
 # also logs a `[lane-witness]` line for each classification call and each
@@ -33,7 +35,7 @@
 # After the Provider Event wait, the lane waits up to $CONTEXT_WAIT_SECONDS for
 # each context scenario's terminal line (its forwards, or its failure reply)
 # and fails the run (exit 2) when the deadline passes. evaluate.cjs checks the
-# forwards, contexts, Slack reads, users.info lookups and replies per scenario
+# forwards, contexts, names, Slack reads, users.info lookups and replies per scenario
 # from channel-reader's and the fake pod's logs.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
 # for the run, so auth.test resolves each app's bot identity and scopes, and
