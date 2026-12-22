@@ -20,6 +20,7 @@ import {
   type CommunicationChannelCondition,
   type CommunicationChannelItem,
   communicationChannelCredentialsBadge,
+  configuredCommunicationChannelProviders,
 } from '@lib/communicationChannels'
 import { apiSend } from '../lib/api'
 import { useConfirmDialog } from './ConfirmDialog'
@@ -67,41 +68,8 @@ const COMMUNICATION_CHANNEL_COLUMNS: TableHeaderColumn[] = [
   { key: 'actions', width: '3.5rem', align: 'right', ariaLabel: 'Actions' },
 ]
 
-function hasConversationEntries(
-  conversations: NonNullable<CommunicationChannelItem['spec']>['telegram']
-): boolean {
-  return Array.isArray(conversations) && conversations.length > 0
-}
-
-function hasNonEmptyString(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().length > 0
-}
-
 function configuredProviders(item: CommunicationChannelItem): Set<CommunicationChannelProvider> {
-  const spec = item.spec || {}
-  const providers = new Set<CommunicationChannelProvider>()
-  if (
-    hasConversationEntries(spec.telegram) ||
-    hasNonEmptyString(spec.telegramSettings?.botHandle)
-  ) {
-    providers.add('telegram')
-  }
-  if (
-    hasConversationEntries(spec.slack) ||
-    hasNonEmptyString(spec.slackSettings?.botHandle) ||
-    hasNonEmptyString(spec.slackSettings?.workspaceId)
-  ) {
-    providers.add('slack')
-  }
-  if (
-    hasConversationEntries(spec.teams) ||
-    hasNonEmptyString(spec.teamsSettings?.appName) ||
-    hasNonEmptyString(spec.teamsSettings?.appId) ||
-    hasNonEmptyString(spec.teamsSettings?.tenantId)
-  ) {
-    providers.add('teams')
-  }
-  return providers
+  return new Set(configuredCommunicationChannelProviders(item))
 }
 
 function copyTargetsForChannel(item: CommunicationChannelItem): CommunicationChannelProvider[] {

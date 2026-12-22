@@ -25,6 +25,13 @@ describe('HostTabPage', () => {
     expect(notFound).not.toHaveBeenCalled()
   })
 
+  it('with tab channels renders and does not call notFound', async () => {
+    const element = await call('channels')
+
+    expect(element).toBeTruthy()
+    expect(notFound).not.toHaveBeenCalled()
+  })
+
   it('calls notFound for an unknown tab', async () => {
     await expect(call('approvals')).rejects.toThrow('NEXT_NOT_FOUND')
     expect(notFound).toHaveBeenCalledTimes(1)
