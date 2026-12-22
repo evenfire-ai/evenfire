@@ -1464,11 +1464,12 @@ Roll the images in this order:
    a code link when the person also confirmed that account with a code, and
    logs how many links it marked (`codeLinks`). A second run changes nothing.
 
-   It replaces CHECK constraints, so reads and writes of
-   `external_channel_identities` and `administrative_events` wait while it
-   checks the rows of each table and until it commits. Each lock wait is limited
-   to 10 seconds and each statement to 15 seconds. The migration runs again after
-   a lock wait that runs out, with the same limits as migration 0170 in
+   It replaces CHECK constraints and a column default, so reads and writes of
+   `external_channel_identities`, `administrative_events` and
+   `external_channel_unmatched_senders` wait from the statement that changes
+   each table until the migration commits. Each lock wait is limited to 10
+   seconds and each statement to 15 seconds. The migration runs again after a
+   lock wait that runs out, with the same limits as migration 0170 in
    [Teams directory ids](#teams-directory-ids). A rollback does not reverse it:
    there is no down migration.
 
