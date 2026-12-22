@@ -523,6 +523,68 @@ describeRealPostgres('end of an email link beside other writers (real PostgreSQL
     })
   })
 
+  describe('a link read as fresh by a message and ended by another request', () => {
+    /**
+     * Holds the next account-row read, before it runs or with its rows already read.
+     * `reached` returns once a message is at that read.
+     */
+    function holdAccountRowRead(moment: 'before' | 'after') {
+      const query = pool.query.bind(pool) as (...args: unknown[]) => Promise<unknown>
+      let release = () => {}
+      const released = new Promise<void>(resolve => (release = resolve))
+      let reached = false
+      const spy = vi.spyOn(pool, 'query').mockImplementation((async (...args: unknown[]) => {
+        const sql = String(args[0])
+        const isAccountRead =
+          /^\s*SELECT/.test(sql) && sql.includes('workflow_approval_medium_accounts')
+        if (reached || !isAccountRead) return query(...args)
+        const rows = moment === 'after' ? await query(...args) : null
+        reached = true
+        await released
+        return rows ?? query(...args)
+      }) as never)
+      return {
+        reached: () => waitUntil('the held account-row read', () => reached),
+        release: () => release(),
+        restore: () => spy.mockRestore(),
+      }
+    }
+
+    it.each([
+      ['before the message reads its account row: refused', 'before', 404],
+      ['after the message read its account row: admitted', 'after', 200],
+    ] as const)('the end commits %s', async (_name, moment, status) => {
+      const link = await dueEmailLink()
+      // One request read the link as due and waits for Slack; another one checked it since.
+      const [ending] = await messagesInLookup(1)
+      await pool.query(`UPDATE external_channel_identities SET email_checked_at = now()`)
+      const held = holdAccountRowRead(moment)
+      try {
+        const fresh = sendMessage()
+        await held.reached()
+
+        heldLookups[0]!(GUEST)
+        await waitUntil('the committed end', async () => (await endEvents(link.identityId)) === 1)
+        held.release()
+
+        expect(await ending).toEqual(REFUSED)
+        expect(await fresh).toEqual(
+          status === 200 ? { status, body: { userId: link.userId } } : REFUSED
+        )
+      } finally {
+        held.release()
+        held.restore()
+      }
+      // The message that read the link as fresh asked Slack nothing.
+      expect(usersInfoCalls).toBe(1)
+      expect(await identities()).toMatchObject([
+        { id: link.identityId, origin: 'email', reason: 'email_revalidation' },
+      ])
+      expect(await activeAccounts(link.userId)).toBe(0)
+      expect(await sendMessage()).toEqual(REFUSED)
+    })
+  })
+
   describe('the end transaction beside another transaction', () => {
     function endLink(link: Link) {
       return endEmailLink({
