@@ -15,6 +15,7 @@ import {
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -199,6 +200,7 @@ async function harness(options: { withAdapter?: boolean } = {}) {
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: noSlackNames,
     fetchMessages: vi.fn(async () => []),
     // The Slack context read (PR11) of a mention finds an empty conversation.
     readHistory: vi.fn(async () => []),

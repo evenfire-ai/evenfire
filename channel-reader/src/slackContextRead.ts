@@ -679,10 +679,10 @@ async function readWindow(
  * lookup for the senders it left unclassified (none when it left none), the
  * classification, one name lookup for the included messages and the hand-off
  * itself, the character stop and the body. It stores nothing. A failure of any
- * step but the name lookup fails the whole read: no partial body. The name
- * lookup never fails; an id it did not learn is shown as unnamed. A sender
- * whose `users.info` call Slack did not answer is not a failure of the user
- * lookup: the adapter gives it no key, so it is excluded and counted in
+ * step fails the whole read: no partial body. The name lookup does not fail
+ * for a name it did not learn: that id is shown as unnamed. A sender whose
+ * `users.info` call Slack did not answer is not a failure of the user lookup:
+ * the adapter gives it no key, so it is excluded and counted in
  * omittedOutside.
  */
 export async function readSlackContext(

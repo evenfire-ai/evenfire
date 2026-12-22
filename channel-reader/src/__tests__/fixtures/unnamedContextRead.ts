@@ -13,7 +13,8 @@ import {
   readSlackContext,
   slackContextIncluded,
 } from '../../slackContextRead'
-import { SlackDeliveryNames, noSlackNames } from '../../slackNames'
+import { SlackDeliveryNames } from '../../slackNames'
+import { noSlackNames } from './noSlackNames'
 
 export function readUnnamedSlackContext(
   input: SlackContextReadInput,

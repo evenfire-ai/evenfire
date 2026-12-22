@@ -47,6 +47,7 @@ import type {
   Message,
   ProviderAttachmentDescriptorV1,
 } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 const streams = vi.hoisted(() => ({
   onSuspendedByTask: new Map<string, (data: SuspendedEventData) => Promise<void> | void>(),
@@ -304,6 +305,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: noSlackNames,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-status-ts'),
     editMessage: vi.fn(async (_channelId: string, _messageId: string, content: string) => {
@@ -1245,6 +1247,7 @@ function buildD22World(s: fc.Scheduler, answers: D22Answer[]): D22World {
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: noSlackNames,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-status-ts'),
     editMessage: vi.fn((_channelId: string, _messageId: string, content: string) => {
@@ -1879,6 +1882,7 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: noSlackNames,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-reply-ts'),
     editMessage: vi.fn(async () => undefined),

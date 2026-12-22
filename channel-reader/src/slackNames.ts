@@ -66,7 +66,7 @@ export interface SlackNameRequest {
   channelIds: readonly string[]
 }
 
-/** Never rejects: an id it got no answer about has no key. */
+/** Does not reject for an id it got no answer about: that id has no key. */
 export type SlackNameLookup = (
   request: SlackNameRequest,
   budget: SlackUserLookupBudget
@@ -228,9 +228,6 @@ export class SlackDeliveryNames {
       : readable
   }
 }
-
-/** A lookup that knows no name, for an adapter that has none: every id stays unnamed. */
-export const noSlackNames: SlackNameLookup = async () => ({ users: new Map(), channels: new Map() })
 
 export interface SlackDeliveryNamesInput {
   /** The sender of the delivery. */
