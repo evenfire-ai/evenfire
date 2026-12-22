@@ -1,0 +1,154 @@
+import React, { type ReactNode, useState } from 'react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { HostChannelsTab } from '../HostChannelsTab'
+
+const push = vi.fn()
+const router = { push }
+const apiGet = vi.fn()
+const apiSend = vi.fn()
+const showToast = vi.fn()
+const confirm = vi.fn()
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => router,
+}))
+
+vi.mock('next/image', () => ({
+  default: (props: React.ImgHTMLAttributes<HTMLImageElement>) => <img {...props} alt={props.alt || ''} />,
+}))
+
+vi.mock('@lib/api', () => ({
+  apiGet: (...args: unknown[]) => apiGet(...args),
+  apiSend: (...args: unknown[]) => apiSend(...args),
+  isSilentApiError: () => false,
+}))
+
+vi.mock('@components/Toast', () => ({
+  useToast: () => ({ showToast }),
+}))
+
+vi.mock('@components/ConfirmDialog', () => ({
+  useConfirmDialog: () => ({ confirm, confirmDialog: null }),
+}))
+
+function HostChannelsHarness({ hostName }: { hostName: string }) {
+  const [actions, setActions] = useState<ReactNode>(null)
+  return (
+    <div>
+      <div data-testid="header-actions">{actions}</div>
+      <HostChannelsTab hostName={hostName} onActionsChange={setActions} />
+    </div>
+  )
+}
+
+describe('HostChannelsTab', () => {
+  beforeEach(() => {
+    push.mockReset()
+    apiGet.mockReset()
+    apiSend.mockReset()
+    showToast.mockReset()
+    confirm.mockReset()
+  })
+
+  it('shows only external channels linked to the current agent and navigates on CTA click', async () => {
+    apiGet.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: 'support-telegram', namespace: 'default' },
+          spec: {
+            hostRef: 'agent-alpha',
+            telegram: [],
+            telegramSettings: { botHandle: '@support_bot' },
+          },
+          status: {
+            conditions: [
+              {
+                type: 'SecretResolved',
+                status: 'True',
+                reason: 'SecretFound',
+              },
+            ],
+          },
+        },
+        {
+          metadata: { name: 'other-agent-slack', namespace: 'default' },
+          spec: {
+            hostRef: 'agent-beta',
+            slack: [],
+            slackSettings: { botHandle: '@other_bot' },
+          },
+        },
+      ],
+    })
+
+    render(<HostChannelsHarness hostName="agent-alpha" />)
+
+    await waitFor(() => {
+      expect(screen.getByText('support-telegram')).toBeInTheDocument()
+    })
+
+    expect(screen.queryByText('other-agent-slack')).not.toBeInTheDocument()
+    expect(screen.getByText('Telegram')).toBeInTheDocument()
+    expect(screen.getByText('Credentials ready')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add external channel' }))
+    expect(push).toHaveBeenCalledWith('/external-channels/new?host=agent-alpha')
+
+    fireEvent.click(screen.getByText('support-telegram'))
+    expect(push).toHaveBeenCalledWith('/external-channels/support-telegram/edit')
+  })
+
+  it('shows empty state when no channels are linked to the agent', async () => {
+    apiGet.mockResolvedValue({ items: [] })
+
+    render(<HostChannelsHarness hostName="agent-alpha" />)
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('No external channels linked to this agent yet.')
+      ).toBeInTheDocument()
+    })
+  })
+
+  it('deletes a linked channel after confirmation', async () => {
+    apiGet
+      .mockResolvedValueOnce({
+        items: [
+          {
+            metadata: { name: 'support-telegram', namespace: 'default' },
+            spec: {
+              hostRef: 'agent-alpha',
+              telegram: [],
+              telegramSettings: { botHandle: '@support_bot' },
+            },
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ items: [] })
+    confirm.mockResolvedValue(true)
+    apiSend.mockResolvedValue({})
+
+    render(<HostChannelsHarness hostName="agent-alpha" />)
+
+    await waitFor(() => {
+      expect(screen.getByText('support-telegram')).toBeInTheDocument()
+    })
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for external channel support-telegram' })
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete channel' }))
+
+    await waitFor(() => {
+      expect(apiSend).toHaveBeenCalledWith(
+        'DELETE',
+        '/api/v1/admin/communication-channels/support-telegram'
+      )
+    })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(showToast).toHaveBeenCalledWith('Deleted external channel "support-telegram".', {
+      tone: 'success',
+    })
+  })
+})
