@@ -23,6 +23,7 @@ import { uninstallMcpServer } from '../../oauth/mcpServerUninstall.js'
 import { deleteSharedGrantsForContextExcept } from '../../oauth/store.js'
 import { rootLogger } from '../../observability/logger.js'
 import { contextAllowlist } from '../../services/access/mcpInvocable.js'
+import { readCommunicationChannelAccessMode } from '../../services/communicationChannelAccess.js'
 import {
   type CommunicationChannelAccessResolution,
   type CommunicationChannelGrant,
@@ -170,6 +171,15 @@ function droppedCommunicationChannelField(
 
     for (const field of fields) {
       if (requestedSettings[field] === undefined) continue
+      // A missing mode means `members`, so a dropped `members` loses nothing.
+      if (
+        settingsKey === 'access' &&
+        field === 'mode' &&
+        readCommunicationChannelAccessMode(requestedSpec) ===
+          readCommunicationChannelAccessMode(persistedSpec)
+      ) {
+        continue
+      }
       if (persistedSettings?.[field] === undefined) return `spec.${settingsKey}.${field}`
     }
   }
