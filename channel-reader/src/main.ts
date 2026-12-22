@@ -401,7 +401,7 @@ const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
 const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
-const SLACK_APPROVAL_COMMAND_MENTION_NOTICE =
+const APPROVAL_COMMAND_MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
 /**
  * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
@@ -412,6 +412,26 @@ const SLACK_APPROVAL_COMMAND_MENTION_NOTICE =
  */
 function isSlackDirectMessageChannel(channelId: string): boolean {
   return channelId.startsWith('D')
+}
+/**
+ * A Teams channel, group chat or meeting chat, which several people and bots can
+ * read. Only a hand-off that says `personal` is a 1:1 chat; a missing type is not.
+ */
+function isTeamsSharedConversation(msg: Message): boolean {
+  return msg.channelType === 'teams' && msg.providerIdentity?.providerChannelType !== 'personal'
+}
+/**
+ * Text typed in a Teams shared conversation that does not name the receiving bot.
+ * A typed message is its own source; a press has the pressed card as source, or
+ * none when it names no card.
+ */
+function isUnnamedTeamsTypedText(msg: Message): boolean {
+  return (
+    isTeamsSharedConversation(msg) &&
+    msg.mentionedTargetBot !== true &&
+    msg.sourceMessageId !== undefined &&
+    msg.sourceMessageId === msg.messageId.trim()
+  )
 }
 /**
  * Periodic CommunicationChannel resync interval (production mode only).
@@ -1806,6 +1826,10 @@ export class ChannelReader {
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId,
       ...(sourceMessageId ? { sourceMessageId } : {}),
+      // Not validated either: without a boolean the message counts as not naming the bot.
+      ...(typeof handoff.mentionedTargetBot === 'boolean'
+        ? { mentionedTargetBot: handoff.mentionedTargetBot }
+        : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
       providerIdentity: {
@@ -2699,9 +2723,9 @@ export class ChannelReader {
   /**
    * Handle received messages by forwarding them to mcp-host and replying with LLM response.
    * Intercepts /approve and /deny commands when an approval is pending. On Slack
-   * outside a 1:1 DM, and on Telegram in groups and supergroups, a text approval
-   * command that does not address the receiving bot gets a notice and decides
-   * nothing.
+   * outside a 1:1 DM, on Teams outside a personal chat, and on Telegram in groups
+   * and supergroups, a text approval command that does not address the receiving
+   * bot gets a notice and decides nothing.
    */
   async handleMessages(messages: Message[]): Promise<void> {
     for (const msg of messages) {
@@ -2774,7 +2798,11 @@ export class ChannelReader {
         const runtimeContent = contentWithoutAddressedBotMention(msg)
         let runtimeMsg: Message =
           runtimeContent === msg.content ? msg : { ...msg, content: runtimeContent }
-        const toolApprovalAction = parseToolApprovalAction(runtimeContent)
+        // A button's value typed in a Teams shared conversation without naming the
+        // bot is ordinary text: only a press, or a named message, decides with it.
+        const toolApprovalAction = isUnnamedTeamsTypedText(msg)
+          ? null
+          : parseToolApprovalAction(runtimeContent)
         if (toolApprovalAction && 'rejected' in toolApprovalAction) {
           if (providerEventKey) {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
@@ -2822,13 +2850,15 @@ export class ChannelReader {
         const isToolApprovalTextCommand = toolDecision !== null
         const providerChannelType = msg.providerIdentity?.providerChannelType
         // Where several of our bots can share one conversation (Slack outside a
-        // 1:1 DM, Telegram groups and supergroups), a text approval command
-        // decides only when it addresses the bot of the receiving channel;
-        // otherwise each bot would act on it. The command is answered with a
-        // notice instead of being dropped silently. A 1:1 DM or a private chat
-        // holds one of our bots only, so a bare command decides.
+        // 1:1 DM, Teams outside a personal chat, Telegram groups and
+        // supergroups), a text approval command decides only when it addresses
+        // the bot of the receiving channel; otherwise each bot would act on it.
+        // The command is answered with a notice instead of being dropped
+        // silently. A 1:1 DM, a personal chat or a private chat holds one of our
+        // bots only, so a bare command decides.
         const sharedConversation =
           (msg.channelType === 'slack' && !isSlackDirectMessageChannel(msg.channelId)) ||
+          isTeamsSharedConversation(msg) ||
           (msg.channelType === 'telegram' &&
             (providerChannelType === 'group' || providerChannelType === 'supergroup'))
         if (
@@ -2841,7 +2871,7 @@ export class ChannelReader {
           if (providerEventKey) {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
-          let notice = SLACK_APPROVAL_COMMAND_MENTION_NOTICE
+          let notice = APPROVAL_COMMAND_MENTION_NOTICE
           if (msg.channelType === 'telegram') {
             // The Telegram notice shows the form that names this bot, so it needs
             // the bot's own username, which the adapter sets when it connects. A

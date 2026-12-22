@@ -893,7 +893,11 @@ const SESSION_CASES: SessionCase[] = [
         `approval-${n}`,
         'teams-user-1'
       ),
-    typeCommand: h => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('command', '/approve')),
+    typeCommand: h =>
+      h.reader.handleTeamsHandoff({
+        ...teamsChannelThreadHandoff('command', '/approve'),
+        mentionedTargetBot: true,
+      }),
     press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
   },
   {
@@ -915,7 +919,11 @@ const SESSION_CASES: SessionCase[] = [
         `approval-${n}`,
         'teams-user-1'
       ),
-    typeCommand: h => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('command', '/approve')),
+    typeCommand: h =>
+      h.reader.handleTeamsHandoff({
+        ...teamsSuffixedReplyHandoff('command', '/approve'),
+        mentionedTargetBot: true,
+      }),
     press: (h, value) => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('press', value)),
   },
   {
@@ -1445,7 +1453,14 @@ describe('S15: a typed command with no entry in its slot', () => {
       h => telegramText(h, BOT_A, update(FORUM, '/approve@bot_a', { topic: TOPIC_T })),
     ],
     ['Slack', h => h.reader.handleSlackHandoff(slackThreadHandoff('command', '/approve', true))],
-    ['Teams', h => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('command', '/approve'))],
+    [
+      'Teams',
+      h =>
+        h.reader.handleTeamsHandoff({
+          ...teamsChannelThreadHandoff('command', '/approve'),
+          mentionedTargetBot: true,
+        }),
+    ],
     ['email', h => h.reader.handleMessages([email('email-1', '/approve')])],
   ]
 

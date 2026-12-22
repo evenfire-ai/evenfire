@@ -68,6 +68,11 @@ export type TeamsMessageHandoff = {
    * that predates the field.
    */
   providerSourceMessageId?: string
+  /**
+   * True when the message names the receiving bot: its own mention, or a quote of
+   * it in a group chat. Absent from a reader that predates the field.
+   */
+  mentionedTargetBot?: boolean
   providerChannelType?: string | null
   providerEventId: string
   providerMessageId: string
