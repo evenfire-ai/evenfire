@@ -188,7 +188,14 @@ describe('Slack adapter member 5 kind mapping', () => {
   })
 
   it.each([
-    [{ kind: 'failed' }, { kind: 'failed' }],
+    [
+      { kind: 'failed', retryAfterSeconds: 30 },
+      { kind: 'failed', retryAfterSeconds: 30 },
+    ],
+    [
+      { kind: 'failed', retryAfterSeconds: null },
+      { kind: 'failed', retryAfterSeconds: null },
+    ],
     [{ kind: 'permission_missing' }, { kind: 'permission_missing' }],
     [{ kind: 'workspace_mismatch' }, { kind: 'refused_unremembered' }],
     [{ kind: 'external_team' }, { kind: 'refused_remembered' }],
@@ -214,7 +221,8 @@ describe('Slack adapter member 5 kind mapping', () => {
         ref: 'channels/slack-fixture',
       },
       'U0SENDER1',
-      'T0FIXTURE1'
+      'T0FIXTURE1',
+      null
     )
   })
 
