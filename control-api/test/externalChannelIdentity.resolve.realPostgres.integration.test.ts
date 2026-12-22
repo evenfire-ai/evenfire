@@ -402,11 +402,12 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     return rows[0]!.at
   }
 
+  // An email link checked now: a resolve asks the provider nothing about it.
   async function insertIdentity(userId: string, origin: 'email' | 'code') {
     await pool.query(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin)
-       VALUES ($1, 'slack', $2, $3, $4)`,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+       VALUES ($1, 'slack', $2, $3, $4::text, CASE WHEN $4::text = 'email' THEN now() END)`,
       [userId, WORKSPACE, SENDER, origin]
     )
   }

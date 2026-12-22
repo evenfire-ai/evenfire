@@ -241,6 +241,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     return teamId
   }
 
+  // An email link checked now: a resolve asks the provider nothing about it.
   async function insertTeamsIdentity(params: {
     userId: string
     workspace?: string
@@ -251,9 +252,10 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     const disabled = params.disabledReason ?? null
     const { rows } = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at,
           disabled_at, disabled_reason)
-       VALUES ($1, 'teams', $2, $3, $4, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, $5)
+       VALUES ($1, 'teams', $2, $3, $4::text, CASE WHEN $4::text = 'email' THEN now() END,
+               CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, $5)
        RETURNING id`,
       [
         params.userId,

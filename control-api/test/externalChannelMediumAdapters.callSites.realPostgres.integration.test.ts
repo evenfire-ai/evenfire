@@ -622,9 +622,10 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
     const disabledReason = options.disabledReason ?? null
     const { rows } = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at,
           disabled_at, disabled_reason)
-       VALUES ($1, $2, $3, $4, $5, CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $6)
+       VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END,
+               CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $6)
        RETURNING id`,
       [userId, medium, info.workspace, info.accountId, options.origin ?? 'code', disabledReason]
     )

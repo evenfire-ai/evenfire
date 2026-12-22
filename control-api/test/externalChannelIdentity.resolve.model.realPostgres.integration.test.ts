@@ -589,6 +589,8 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
       m.providerFails = cmd.on
       return { applies: true, expected: null }
     case 'advanceDay':
+      // It ages the remembered lookups only. Every email link stays checked
+      // within the day, so no resolve of the model looks a linked sender up.
       for (const row of m.unmatched) row.lookedUpAt = EXPIRED
       return { applies: true, expected: null }
     case 'endPauses':
@@ -1952,8 +1954,8 @@ describeRealPostgres('External channel identity resolve, reference model (real P
   async function identityFixture(userId: string, key: Key, otherBot: Bot) {
     const identity = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin)
-       VALUES ($1, 'slack', $2, $3, 'email') RETURNING id`,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+       VALUES ($1, 'slack', $2, $3, 'email', now()) RETURNING id`,
       [userId, WORKSPACE, PROVIDER_USER[key]]
     )
     const account = await pool.query<{ id: string }>(

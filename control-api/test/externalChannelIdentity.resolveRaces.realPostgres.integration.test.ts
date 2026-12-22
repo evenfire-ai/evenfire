@@ -492,11 +492,12 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     return rows.map(row => row.pid)
   }
 
+  // An email link checked now: a resolve asks the provider nothing about it.
   async function seedIdentity(userId: string): Promise<void> {
     await pool.query(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin)
-       VALUES ($1, 'slack', $2, $3, 'email')`,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+       VALUES ($1, 'slack', $2, $3, 'email', now())`,
       [userId, WORKSPACE, SENDER]
     )
   }
