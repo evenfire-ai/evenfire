@@ -3,7 +3,6 @@ import {
   CHANNEL_CHANGED_WHILE_SAVING,
   EVERYONE_CHANGE_NOT_PROCESSED,
   LIST_CHANGE_NOT_PROCESSED,
-  SAVE_MAY_BE_INCOMPLETE,
   accessSubjectsNotFoundText,
 } from '@constants/communicationChannelAccess'
 import {
@@ -43,13 +42,21 @@ function idsOf(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []
 }
 
+/** An error text as a sentence: one final period, never two. */
+export function asSentence(text: string): string {
+  return text.endsWith('.') ? text : `${text}.`
+}
+
 /**
  * The text of a failed channel write that already says what to do next, or
- * `null` when the error's own message is the one to show.
+ * `null` when the error's own message is the one to show. `unknownOutcomeText`
+ * is the page's next step when nothing says whether the write was stored; the
+ * error's own message goes before it.
  */
 export function channelWriteErrorText(
   error: unknown,
-  nameOf: (subject: ChannelAccessSubject, id: string) => string
+  nameOf: (subject: ChannelAccessSubject, id: string) => string,
+  unknownOutcomeText: string
 ): string | null {
   const { status, code } = apiFailure(error)
   const body = (apiFailure(error).body ?? {}) as Record<string, unknown>
@@ -61,7 +68,10 @@ export function channelWriteErrorText(
       ...idsOf(body.teamIds).map(id => nameOf('team', id)),
     ])
   }
-  return status !== 409 && channelWriteFailure(error) === 'unknown' ? SAVE_MAY_BE_INCOMPLETE : null
+  if (status === 409 || channelWriteFailure(error) !== 'unknown') return null
+  return error instanceof Error && error.message
+    ? `${asSentence(error.message)} ${unknownOutcomeText}`
+    : unknownOutcomeText
 }
 
 /**

@@ -26,6 +26,7 @@ import {
   EMAIL_CHANNEL_NEEDS_LIST,
   MEMBER_COUNT_UNAVAILABLE,
   SAVE_AND_GIVE_ACCESS,
+  SAVE_MAY_BE_INCOMPLETE,
   grantedEveryoneText,
 } from '@constants/communicationChannelAccess'
 import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicationChannelFlow'
@@ -63,6 +64,7 @@ import {
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
+  asSentence,
   channelWriteErrorText,
   channelWriteFailure,
   unprocessedAccessText,
@@ -154,11 +156,6 @@ type SpecOutcome = 'accepted' | 'refused' | 'unknown' | 'notSent'
 
 function saveErrorText(error: unknown): string {
   return error instanceof Error ? error.message : 'Failed to save communication channel'
-}
-
-/** An error text as a sentence: one final period, never two. */
-function asSentence(text: string): string {
-  return text.endsWith('.') ? text : `${text}.`
 }
 
 function conversationsForProvider(
@@ -534,7 +531,10 @@ export default function EditCommunicationChannelPage() {
         )
         return true
       }
-      setSaveError(channelWriteErrorText(error, channelAccess.nameOf) ?? saveErrorText(error))
+      setSaveError(
+        channelWriteErrorText(error, channelAccess.nameOf, SAVE_MAY_BE_INCOMPLETE) ??
+          saveErrorText(error)
+      )
       return false
     } finally {
       setSaving(false)
@@ -709,9 +709,13 @@ export default function EditCommunicationChannelPage() {
         // replacement stored here is read back into the key list, so the panel
         // and the next plan see it; a failure of that read shows in the panel.
         if (successful.length) await loadCredentialKeys(name)
-        // A text that names the next step replaces both the error and the
-        // "Retry Save" advice, which would contradict it.
-        const nextStepText = channelWriteErrorText(specError, channelAccess.nameOf)
+        // A text that names the next step replaces the "Retry Save" advice,
+        // which would contradict it.
+        const nextStepText = channelWriteErrorText(
+          specError,
+          channelAccess.nameOf,
+          SAVE_MAY_BE_INCOMPLETE
+        )
         const errorText = nextStepText ?? saveErrorText(specError)
         const errorSentence = asSentence(errorText)
         const labels = failedLabels.join(', ')

@@ -49,8 +49,11 @@ export const ALL_HOLDERS_SELECTED_NOTICE =
 export const ACCESS_LIST_NOTICE =
   "Adding a person or team here also gives them the agent: Desktop, MCP tools and files. It does not add them to the agent's other channels; if they are still listed in another channel of this agent, or the agent has a channel open to everyone, they can use that one too. Removing them here removes them from this channel only; they keep the agent."
 
-export function holdersUnavailableText(agent: string): string {
-  return `Could not load who has the agent ${agent}. Reload the page.`
+/** On the create page a reload would discard the form; opening the step again loads again. */
+export function holdersUnavailableText(agent: string, creating: boolean): string {
+  return creating
+    ? `Could not load who has the agent ${agent}. Go back one step and return to try again.`
+    : `Could not load who has the agent ${agent}. Reload the page.`
 }
 
 export const NO_DIRECT_ACCESS_TITLE = 'In this channel without direct access to the agent'
@@ -83,8 +86,8 @@ export function grantEveryoneText({
   const lack = agentHasTeams ? 'not have the agent personally' : `not have the agent ${agent}`
   const receives =
     membersWithoutAgent === 0
-      ? `Every active member already has the agent ${agent}. Members who join later will get it too.`
-      : `${membersWithoutAgent} ${membersWithoutAgent === 1 ? 'member who does' : 'members who do'} ${lack} will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files.`
+      ? `Every active member already has the agent ${agent}. Members who join later will get it too. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
+      : `${membersWithoutAgent} ${membersWithoutAgent === 1 ? 'member who does' : 'members who do'} ${lack} will get it now, and members who join later will get it too. They get the agent in Desktop, its MCP tools and its files. Members who join later include anyone that a team Leader or Inviter invites; no operator approves those invitations.`
   return previousAgent
     ? `${receives} Members keep the access they have to ${previousAgent}.`
     : receives
@@ -94,7 +97,7 @@ export const CREATE_AND_GIVE_ACCESS = 'Create and give access'
 export const SAVE_AND_GIVE_ACCESS = 'Save and give access'
 
 export const MEMBER_COUNT_UNAVAILABLE =
-  'Could not load how many members would get this agent. Reload the page.'
+  'Could not load how many members would get this agent. Try again.'
 
 export function grantedEveryoneText({ agent, users }: { agent: string; users: number }): string {
   return `${users} ${users === 1 ? 'member' : 'members'} got the agent ${agent}.`
@@ -116,6 +119,9 @@ export const CHANNEL_CHANGED_WHILE_SAVING =
 
 export const SAVE_MAY_BE_INCOMPLETE =
   "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+
+export const CREATE_MAY_BE_INCOMPLETE =
+  'The channel may have been created. Check the External Channels list before you create it again. Do not reload this page: that clears the form.'
 
 export const LIST_CHANGE_NOT_PROCESSED =
   'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.'
