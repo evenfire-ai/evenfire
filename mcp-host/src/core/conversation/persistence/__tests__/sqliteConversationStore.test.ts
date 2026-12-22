@@ -6,6 +6,7 @@ import { ConversationManager } from '../../conversation'
 import { recordDenial } from '../../denialPolicy'
 import { CacheOverflowError } from '../pinnedLruMap'
 import { reconstructPendingApproval } from '../reconstruct'
+import { SqliteColdStartLoader } from '../sqliteColdStartLoader'
 import { type StoreHandle, makeSqliteStore } from './testHelpers'
 
 const SESSION_KEY = 'u-1:rpc:agent-x:chat-1'
@@ -1803,6 +1804,528 @@ describe('SqliteConversationStore — reapAwaitingApprovalSessions (S1, reap-all
         .get(conv.id) as { content: string; content_parts: string | null }
       expect(lastMsg.content).toBe('[Approval expired during server downtime]')
       expect(JSON.parse(lastMsg.content_parts!).error_code).toBe('APPROVAL_EXPIRED_DURING_DOWNTIME')
+    } finally {
+      await handle.shutdown()
+    }
+  })
+})
+
+describe('turn counter after a cold load', () => {
+  type Handle = Awaited<ReturnType<typeof freshStore>>
+  const suspend = (
+    manager: ConversationManager,
+    conv: Awaited<ReturnType<ConversationManager['getOrCreate']>>
+  ) =>
+    manager.suspendForApproval(conv, {
+      request_id: 'req-open',
+      task_budget: { elapsedActiveMs: 10, iterationsUsed: 1, durationMs: 1000, maxIterations: 10 },
+      tool_name: 'shell_exec',
+      tool_call_id: 'tc-open',
+      parameters: {},
+      description: 'open turn',
+      context_snapshot: [],
+    })
+  const dropFromRam = (handle: Handle) => {
+    handle.store['cache'].delete(SESSION_KEY)
+    handle.store['ordinals'].clear()
+    handle.store['sessionKeyById'].clear()
+  }
+  const readRows = async (handle: Handle) => {
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    const rows = handle.worker.db
+      .prepare('SELECT role, content, turn_number FROM messages ORDER BY ordinal')
+      .all() as Array<{ role: string; content: string; turn_number: number }>
+    return rows.map(row => [row.role, row.content, row.turn_number])
+  }
+  // Stored histories can skip a turn number: move every row from `from` on up by one.
+  const skipTurnNumber = (handle: Handle, sessionId: string, from: number) =>
+    handle.worker.db
+      .prepare(
+        'UPDATE messages SET turn_number = turn_number + 1 WHERE session_id = ? AND turn_number >= ?'
+      )
+      .run(sessionId, from)
+  const awaitingSecondTurn = async (handle: Handle, opts?: { channelType: 'rpc' }) => {
+    const manager = new ConversationManager(handle.store)
+    const conv = await manager.getOrCreate(SESSION_KEY, opts)
+    await manager.startTurn(conv, 'first', 'task-1')
+    await manager.completeTurn(conv, 'first reply')
+    await manager.startTurn(conv, 'second', 'task-2')
+    await suspend(manager, conv)
+    return manager
+  }
+
+  it('a cold-loaded session awaiting approval keeps the open turn number for its reply and the next turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.approve(conv, false)
+      await manager.completeTurn(conv, 'resumed reply')
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(await readRows(handle)).toEqual([
+        ['user', 'first', 1],
+        ['assistant', 'first reply', 1],
+        ['user', 'second', 2],
+        ['assistant', 'resumed reply', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('the boot load of a pending approval resumes at the open turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const listings = await handle.store.loadAllPendingApprovals()
+      expect(listings).toHaveLength(1)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.approve(conv, false)
+      await manager.completeTurn(conv, 'resumed reply')
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(await readRows(handle)).toEqual([
+        ['user', 'first', 1],
+        ['assistant', 'first reply', 1],
+        ['user', 'second', 2],
+        ['assistant', 'resumed reply', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a prefetch cold load of a session awaiting approval stores the reply in the open turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      await handle.store.prefetchUserSessions('u-1:rpc:')
+      // Read from the cache only: getOrLoad would cold-load through its own path.
+      const conv = handle.store.get(SESSION_KEY)
+      expect(conv?.state).toBe(ConversationState.AwaitingApproval)
+      await manager.approve(conv!, false)
+      await manager.completeTurn(conv!, 'resumed reply')
+
+      expect((await readRows(handle)).slice(-2)).toEqual([
+        ['user', 'second', 2],
+        ['assistant', 'resumed reply', 2],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cold-loaded processing session completes its open turn at its own number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(first, 'only', 'task-1')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.Processing)
+      await manager.completeTurn(conv, 'reply')
+
+      expect(await readRows(handle)).toEqual([
+        ['user', 'only', 1],
+        ['assistant', 'reply', 1],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cold-loaded open turn that is cancelled keeps the next turn at the following number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      manager.cancelTurn(conv)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.slice(-2)).toEqual([
+        ['assistant', '[Task cancelled by user before completion]', 2],
+        ['user', 'third', 3],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // Guards that a failed open turn keeps its number, so the next turn takes the following one.
+  it('a cold-loaded open turn that then fails leaves the next turn at the following number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.approve(conv, false)
+      await manager.failTurn(conv)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+      expect(rows).toContainEqual(['user', 'second', 2])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // Guards the idle branch of the resumed counter: with no open turn, the next
+  // turn takes the number after the highest stored one.
+  it('a cold-loaded idle session resumes after its highest turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(first, 'first', 'task-1')
+      await manager.completeTurn(first, 'first reply')
+      await manager.startTurn(first, 'second', 'task-2')
+      await manager.completeTurn(first, 'second reply')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.Idle)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['assistant', 'second reply', 2])
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a new turn in a cold-loaded session with a stored gap numbers after the last stored turn', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      for (const input of ['first', 'second', 'fourth']) {
+        await manager.startTurn(first, input, `task-${input}`)
+        await manager.completeTurn(first, `${input} reply`)
+      }
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      skipTurnNumber(handle, first.id, 3)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.Idle)
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4])
+      await manager.startTurn(conv, 'next', 'task-next')
+      await manager.completeTurn(conv, 'next reply')
+
+      expect(conv.turns.at(-1)?.number).toBe(5)
+      expect((await readRows(handle)).slice(-2)).toEqual([
+        ['user', 'next', 5],
+        ['assistant', 'next reply', 5],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a failed open turn in a cold-loaded session with a stored gap keeps the next turn apart', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      for (const input of ['first', 'second']) {
+        await manager.startTurn(first, input, `task-${input}`)
+        await manager.completeTurn(first, `${input} reply`)
+      }
+      await manager.startTurn(first, 'fourth', 'task-fourth')
+      await suspend(manager, first)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      skipTurnNumber(handle, first.id, 3)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.AwaitingApproval)
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4])
+      await manager.approve(conv, false)
+      await manager.failTurn(conv)
+      await manager.startTurn(conv, 'next', 'task-next')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['user', 'fourth', 4])
+      expect(rows.at(-1)).toEqual(['user', 'next', 5])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4, 5])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a denied open turn in a cold-loaded session with a stored gap keeps the next turn apart', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY)
+      for (const input of ['first', 'second']) {
+        await manager.startTurn(first, input, `task-${input}`)
+        await manager.completeTurn(first, `${input} reply`)
+      }
+      await manager.startTurn(first, 'fourth', 'task-fourth')
+      await suspend(manager, first)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      skipTurnNumber(handle, first.id, 3)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(conv.state).toBe(ConversationState.AwaitingApproval)
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4])
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'next', 'task-next')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['user', 'fourth', 4])
+      expect(rows.at(-1)).toEqual(['user', 'next', 5])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4, 5])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a pending approval the boot loader drops in a session with a stored gap keeps the next turn apart', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const first = await manager.getOrCreate(SESSION_KEY, { channelType: 'rpc' })
+      for (const input of ['first', 'second']) {
+        await manager.startTurn(first, input, `task-${input}`)
+        await manager.completeTurn(first, `${input} reply`)
+      }
+      await manager.startTurn(first, 'fourth', 'task-fourth')
+      await suspend(manager, first)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      skipTurnNumber(handle, first.id, 3)
+      // The approval's TTL has passed by the time the pod boots.
+      handle.worker.db.prepare('UPDATE pending_approvals SET expires_at = 1').run()
+      dropFromRam(handle)
+
+      const expired: string[] = []
+      const loader = new SqliteColdStartLoader(handle.store, {
+        onExpired: entry => {
+          expired.push(entry.request_id)
+        },
+      })
+      const kept = await loader.loadPendingApprovals(Date.now())
+      // Positive: the loader reached the drop path rather than keeping the approval.
+      expect(expired).toEqual(['req-open'])
+      expect(kept).toEqual([])
+
+      const conv = handle.store.get(SESSION_KEY)!
+      expect(conv.state).toBe(ConversationState.Idle)
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4])
+      await manager.startTurn(conv, 'next', 'task-next')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['user', 'fourth', 4])
+      expect(rows.at(-1)).toEqual(['user', 'next', 5])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 4, 5])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a pending approval the boot loader drops leaves the next turn at the following number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      // The approval's TTL has passed by the time the pod boots.
+      handle.worker.db.prepare('UPDATE pending_approvals SET expires_at = 1').run()
+      dropFromRam(handle)
+
+      const expired: string[] = []
+      const loader = new SqliteColdStartLoader(handle.store, {
+        onExpired: entry => {
+          expired.push(entry.request_id)
+        },
+      })
+      const kept = await loader.loadPendingApprovals(Date.now())
+      // Positive: the loader reached the drop path rather than keeping the approval.
+      expect(expired).toEqual(['req-open'])
+      expect(kept).toEqual([])
+
+      const conv = handle.store.get(SESSION_KEY)!
+      expect(conv.state).toBe(ConversationState.Idle)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cancel resolution after the turn was already cancelled does not skip a turn number', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      const requestId = conv.pending_approval?.request_id
+      expect(requestId).toBe('req-open')
+      manager.cancelTurn(conv)
+      await handle.store.persistApprovalResolved(conv, requestId!, 'cancel')
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.slice(-2)).toEqual([
+        ['assistant', '[Task cancelled by user before completion]', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('the turn after a denied turn gets the next number (hot)', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows.slice(-2)).toEqual([
+        ['user', 'second', 2],
+        ['user', 'third', 3],
+      ])
+      expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // Guards that a deny of a cold-loaded open turn advances past that turn: the cold
+  // load leaves the counter on the open turn's own number.
+  it('the turn after a denied turn gets the next number after a cold load', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      const rows = await readRows(handle)
+      expect(rows).toContainEqual(['user', 'second', 2])
+      expect(rows.at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cold read after a deny keeps the denied turn and the next turn apart', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle, { channelType: 'rpc' })
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const page = await handle.store.getSessionMessagesByKey(SESSION_KEY, 'u-1:rpc:')
+      expect(page).toBeDefined()
+      expect(page!.turns.map(t => [t.number, t.user_input])).toEqual([
+        [1, 'first'],
+        [2, 'second'],
+        [3, 'third'],
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('an approval decision on a conversation returned uncached creates no turn counter', async () => {
+    const handle = await freshStore({ cacheSize: 2 })
+    try {
+      const manager = new ConversationManager(handle.store)
+      const suspendAs = async (sessionKey: string, requestId: string) => {
+        const conv = await manager.getOrCreate(sessionKey)
+        await manager.startTurn(conv, requestId, `task-${requestId}`)
+        await manager.suspendForApproval(conv, {
+          request_id: requestId,
+          task_budget: {
+            elapsedActiveMs: 10,
+            iterationsUsed: 1,
+            durationMs: 1000,
+            maxIterations: 10,
+          },
+          tool_name: 'shell_exec',
+          tool_call_id: `tc-${requestId}`,
+          parameters: {},
+          description: requestId,
+          context_snapshot: [],
+        })
+        await handle.persistQueue.drainSessionKey(sessionKey)
+      }
+      const deniedKey = 'u-1:rpc:agent-x:chat-denied'
+      const cancelledKey = 'u-1:rpc:agent-x:chat-cancelled'
+      await suspendAs(deniedKey, 'req-denied')
+      await suspendAs(cancelledKey, 'req-cancelled')
+      handle.store['cache'].clear()
+      handle.store['ordinals'].clear()
+      handle.store['sessionKeyById'].clear()
+      // Two pinned sessions fill the cache, so the next loads come back uncached.
+      await suspendAs('u-2:rpc:agent-x:chat-pinned', 'req-pinned-a')
+      await suspendAs('u-3:rpc:agent-x:chat-pinned', 'req-pinned-b')
+
+      const denied = (await handle.store.getOrLoad(deniedKey))!
+      const cancelled = (await handle.store.getOrLoad(cancelledKey))!
+      expect([handle.store.has(deniedKey), handle.store.has(cancelledKey)]).toEqual([false, false])
+
+      await manager.deny(denied, { userId: 'user-a' })
+      cancelled.state = ConversationState.Idle
+      cancelled.pending_approval = undefined
+      await handle.store.persistApprovalResolved(cancelled, 'req-cancelled', 'cancel')
+
+      expect({
+        deny: handle.store['ordinals'].has(denied.id),
+        cancel: handle.store['ordinals'].has(cancelled.id),
+      }).toEqual({ deny: false, cancel: false })
+      // Both decisions were written: their approvals are consumed and the sessions idle.
+      const pending = handle.worker.db
+        .prepare('SELECT request_id FROM pending_approvals ORDER BY request_id')
+        .all() as Array<{ request_id: string }>
+      expect(pending.map(row => row.request_id)).toEqual(['req-pinned-a', 'req-pinned-b'])
+      const states = handle.worker.db
+        .prepare('SELECT session_key, state FROM sessions WHERE id IN (?, ?) ORDER BY session_key')
+        .all(denied.id, cancelled.id) as Array<{ session_key: string; state: string }>
+      expect(states.map(row => [row.session_key, row.state])).toEqual([
+        [cancelledKey, 'idle'],
+        [deniedKey, 'idle'],
+      ])
     } finally {
       await handle.shutdown()
     }
