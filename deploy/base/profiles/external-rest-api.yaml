@@ -56,6 +56,10 @@ spec:
                   name: external-rest-api-config
             - name: EXTERNAL_REST_API_CORS_ORIGIN
               value: 'http://localhost:3001'
+            # Nothing in this version reads it. Images up to v0.14.0 do not start without it,
+            # and deploy/components/ghcr-images still pins them. Delete it when that pin moves on.
+            - name: EXTERNAL_REST_API_GOOGLE_CLIENT_ID
+              value: unused.apps.googleusercontent.com
             - name: EXTERNAL_REST_API_CONTROL_API_BASE_URL
               value: http://profile-control-funnel.profiles.svc.cluster.local:8080/api/v1
             - name: EXTERNAL_REST_API_CONTROL_API_SERVICE_NAME
