@@ -457,14 +457,29 @@ TASK106_R61_B1_LATEST_DEV_SOURCE_DIR="$PRODUCERS/latest-dev" \
   suites must still exist, but their execution is a separate
   [private PostgreSQL lane](password-recovery-private-postgres.md), reported as
   `NOT_RUN` by T1. A T1 pass does not verify Member Registration integration.
-  Both `make minikube-t2-real-postgres` and `make minikube-t2` show the
-  package, file number and total, relative path and elapsed time per file.
-  A `start` line and a result line describe one execution. Every 30 seconds
-  a `running` line reports how long that file has been active. The counter
-  starts over for GFS Controller. These lines exclude test output and do
-  not certify the lane. Wait for `T1_STATUS=PASS` after cleanup and a zero
-  process exit. `T1_DURATION_SECONDS` includes cleanup and excludes T0
-  and the preceding profile sync.
+
+  Both `make minikube-t2` and `make minikube-t2-real-postgres` show T1
+  preflight, database setup, file progress and cleanup. Each file emits
+  `start`, a `running` update every 30 seconds and a result. These lines
+  describe one execution and exclude test output.
+
+  - `file` and `elapsed` identify the file within its package and its age.
+    The file index starts over for GFS Controller.
+  - `done`, the percentage and `left` count files across both packages.
+    A failed or skipped file counts as finished. Files vary in duration,
+    so 50% of files can take more than half the time.
+  - `t1_elapsed` includes T1 setup and both packages as they run. T0 and
+    the preceding `pre-gate-sync` have their own timings in the T2 evidence.
+  - `package_eta` estimates time left in the **current package**. It excludes
+    later packages and cleanup. `(cache)` uses positive Vitest durations for
+    every selected file and adds the observed average setup time per file.
+    Without a complete successful cache, `estimating` changes to `(recent)`
+    after 20 results. That estimate uses the median interval between the
+    latest 20 completions. A change in file mix can move it in either direction.
+
+  Wait for `T1_STATUS=PASS` after cleanup and a zero process exit, even at
+  100%. `T1_DURATION_SECONDS` includes GFS restoration. The T2 evidence also
+  records `orchestratorDuration` through the child process exit.
 * **T2** — the final exact-head preflight inside `make minikube-t2` (or
   `make minikube-t2-runtime`): the marker matches this worktree/`HEAD`, the
   image manifest is current, PostgreSQL and required namespaces/Services are
