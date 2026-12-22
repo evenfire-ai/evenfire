@@ -1149,6 +1149,25 @@ describeRealPostgres(
         expect(await rememberedSenders()).toEqual([`${channel.ref} U0NOBODY`])
         expect(await pauses()).toEqual(before)
 
+        // A deletion refused at its commit, after every statement ran.
+        await pool.query(
+          `CREATE OR REPLACE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'commit refused'; END $$`
+        )
+        await pool.query(
+          `CREATE CONSTRAINT TRIGGER refuse_commit AFTER UPDATE ON workflow_approval_medium_accounts
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_commit()`
+        )
+        try {
+          await expect(disableCommunicationChannelAccounts(channel.ref)).rejects.toThrow(
+            'commit refused'
+          )
+        } finally {
+          await pool.query(`DROP TRIGGER refuse_commit ON workflow_approval_medium_accounts`)
+        }
+        expect(await activeAccounts(channel)).toBe(1)
+        expect(await pauses()).toEqual(before)
+
         expect(await disableCommunicationChannelAccounts(channel.ref)).toBe(1)
         expect(await activeAccounts(channel)).toBe(0)
         expect(await rememberedSenders()).toEqual([])
