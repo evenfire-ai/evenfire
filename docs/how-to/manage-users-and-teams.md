@@ -186,10 +186,11 @@ overwriting another admin's change.
 teams in one request, with the body `{ "userIds": [], "teamIds": [] }`. It only
 adds, and it gives the agent to all of them or to none.
 
-These APIs add the people and teams to the agent's channels that use a member
-list before they give the agent. If one of those channels cannot be updated,
-the call fails with `503 channel_access_propagation_failed`, names the channel,
-and gives the agent to nobody. Send the request again.
+These APIs add the people and teams to the agent's channels that use a list
+before they give the agent. If that fails, the call answers
+`503 channel_access_propagation_failed` and gives the agent to nobody. When one
+channel could not be updated, `channel` in the answer is its name. When the list
+of channels could not be read, `channel` is `null`. Send the request again.
 
 ### Agent access through external channels
 
