@@ -3,12 +3,12 @@
  * (scripts/e2e/fake-slack-provider/envelopes.json), replayed without a cluster.
  * The lane's fake Slack provider (`server.cjs` `serve`) answers over HTTP; a
  * real SlackAdapter per app, with the real Slack WebClient rooted at the fake,
- * supplies the pages and the `users.info` lookups of `readSlackContext`, bound
- * as `main.ts` binds them. Only the sender classification (control-api through
+ * supplies the pages, the `users.info` lookups and the names of
+ * `readSlackContext`, bound as `main.ts` binds them. Only the sender classification (control-api through
  * mcp-host) is a stub, built like control-api's answer from the fixture's
  * directory. Every context scenario must give exactly what envelopes.json
- * expects (`expectForwards`, `expectContext`, `expectReadFailure`,
- * `expectSlackCalls`), checked as `evaluate.cjs` checks the lane's run, so a
+ * expects (`expectForwards`, `expectContext`, `expectNames`,
+ * `expectReadFailure`, `expectSlackCalls`), checked as `evaluate.cjs` checks the lane's run, so a
  * fixture that drifts from channel-reader fails here before a cluster run.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -23,6 +23,7 @@ import {
   type SlackChannelContextV1,
   type SlackContextReadResult,
   type SlackContextSendersRequest,
+  readSlackContext,
   slackContextFailureReplyText,
   slackContextReadKind,
 } from '../slackContextRead'
@@ -30,7 +31,6 @@ import {
   type ContextSendersDirectory,
   contextSendersAnswer,
 } from './fixtures/contextSendersAnswers'
-import { readUnnamedSlackContext } from './fixtures/unnamedContextRead'
 
 /** The fake's Web API root, set once it listens; every WebClient is rooted there. */
 const fakeSlack = vi.hoisted(() => ({ apiUrl: null as string | null }))
@@ -76,6 +76,7 @@ type Scenario = {
   deliveries: Delivery[]
   expectForwards?: number
   expectContext?: ExpectedContext
+  expectNames?: { sender: string; authors: string[]; channels: string[] }
   expectReadFailure?: string
   expectSlackCalls?: { history: number; replies: number; usersInfo: string[] }
 }
@@ -121,6 +122,7 @@ type FakeRecord = {
 /** One context read: the first hand-off of each (app, provider event) of a scenario. */
 type ReadOutcome = {
   app: AppKey
+  event: SlackEvent
   result: SlackContextReadResult
   senderCalls: SlackContextSendersRequest[]
   records: FakeRecord[]
@@ -164,6 +166,13 @@ function witnessContext(context: SlackChannelContextV1): ExpectedContext {
     omittedEarlier: context.omittedEarlier,
   }
 }
+
+/** The authors of every scenario's included messages: the ids a name may be asked for. */
+const includedAuthors = new Set(
+  fixture.scenarios.flatMap(scenario =>
+    (scenario.expectContext?.authors ?? []).map(author => (author as [string, string])[1])
+  )
+)
 
 const contextScenarios = fixture.scenarios.filter(scenario => scenario.expectForwards !== undefined)
 
@@ -225,7 +234,7 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
         const adapter = adapters.get(delivery.app)!
         const senderCalls: SlackContextSendersRequest[] = []
         const logStart = fakeLog.length
-        const result = await readUnnamedSlackContext(
+        const result = await readSlackContext(
           {
             kind,
             channelId: event.channel,
@@ -252,9 +261,16 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
               }
             },
             userAccounts: adapter.readUserAccounts.bind(adapter),
-          }
+          },
+          adapter.lookUpNames.bind(adapter)
         )
-        reads.push({ app: delivery.app, result, senderCalls, records: fakeLog.slice(logStart) })
+        reads.push({
+          app: delivery.app,
+          event,
+          result,
+          senderCalls,
+          records: fakeLog.slice(logStart),
+        })
       }
       outcomes.set(scenario.name, reads)
     }
@@ -310,7 +326,22 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
       expect(forwards).toHaveLength(scenario.expectForwards!)
       for (const forward of forwards) {
         if (!forward.result.ok) throw new Error('unreachable: filtered on ok')
-        expect(witnessContext(forward.result.channelContext)).toEqual(scenario.expectContext)
+        const { channelContext, names } = forward.result
+        expect(witnessContext(channelContext)).toEqual(scenario.expectContext)
+        // expectNames, and no mention token left in what the model reads.
+        if (scenario.expectNames) {
+          expect([
+            names.labelOf(forward.event.user),
+            ...channelContext.messages.map(message => message.authorName),
+          ]).toEqual([scenario.expectNames.sender, ...scenario.expectNames.authors])
+        }
+        expect(forward.event.text).toContain('<@')
+        for (const text of [
+          names.replaceMentions(forward.event.text),
+          ...channelContext.messages.map(message => message.text),
+        ]) {
+          expect(text).not.toMatch(/<[@#!]/)
+        }
       }
 
       // expectReadFailure: one failure, whose reply the fake classifies as the
@@ -347,7 +378,17 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
         .filter(record => record.event === 'users.info' && record.method === 'POST')
         .map(record => record.user)
         .sort()
+      for (const channel of scenario.expectNames?.channels ?? []) {
+        expect(records).toContainEqual(
+          expect.objectContaining({ event: 'conversations.info', channel, ok: true })
+        )
+      }
       const calls = scenario.expectSlackCalls
+      const accountChecks = new Set(calls?.usersInfo)
+      // The other lookups ask for a name, and only of an included author.
+      for (const user of lookedUp) {
+        expect(accountChecks.has(user!) || includedAuthors.has(user!), user).toBe(true)
+      }
       if (calls) {
         // The reads of the scenario's own channel, as the lane counts them.
         const channel = scenario.deliveries[0]!.payload.event.channel
@@ -363,14 +404,14 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
         for (const read of [...history, ...replies]) {
           expect({ ok: read.ok, ...(answer.ok ? {} : { error: read.error }) }).toEqual(answer)
         }
-        // Every POST users.info of the reads, once each: exactly the expected
-        // ids (the lane counts these ids; here no other id may be looked up).
-        expect(lookedUp).toEqual([...calls.usersInfo].sort())
+        // The account checks, once each: exactly the expected ids.
+        expect(lookedUp.filter(user => accountChecks.has(user!))).toEqual(
+          [...calls.usersInfo].sort()
+        )
       } else {
         // A scenario that names no Slack calls reads a context with no sender
-        // to look up (its expectContext has no author).
+        // to check (its expectContext has no author).
         expect(scenario.expectContext?.authors ?? []).toEqual([])
-        expect(lookedUp).toEqual([])
       }
     }
   )
