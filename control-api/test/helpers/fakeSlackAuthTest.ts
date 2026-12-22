@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net'
  */
 export type FakeAuthTestAnswer =
   | { kind: 'identity'; userId?: string; teamId?: string }
-  | { kind: 'json'; status: number; body: unknown }
+  | { kind: 'json'; status: number; body: unknown; headers?: Record<string, string> }
   | { kind: 'hang' }
   /** Sends a 2xx status and its headers, then never ends the body. */
   | { kind: 'hangBody'; status: number }
@@ -52,7 +52,7 @@ export async function startFakeSlackAuthTest(): Promise<FakeSlackAuthTest> {
     }
     if (answer.kind === 'json') {
       res
-        .writeHead(answer.status, { 'content-type': 'application/json' })
+        .writeHead(answer.status, { 'content-type': 'application/json', ...answer.headers })
         .end(JSON.stringify(answer.body))
       return
     }
