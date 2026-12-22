@@ -293,7 +293,11 @@ async function signInResolvedMember(
     ? undefined
     : ((await findFirstActiveMembership(db, account.userId)).rows[0] as SessionTeam | undefined)
   const applied = await applyPendingInvitations(db, account)
-  if (account.created.account) {
+  // A person outside the organization, a guest, gets the agents only when an
+  // invitation brought them: that sign-in applies it, whether it started from
+  // the invitation's link or only has its address. Everyone else is a person
+  // the configuration, or the invitation that created the account, let in.
+  if (account.created.account && (!resolution.guest || applied.length > 0)) {
     await grantOpenChannelAgentsToNewUser({
       db,
       userId: account.userId,
@@ -376,8 +380,8 @@ async function signInResolvedMember(
  * runs once more in a new transaction with the same proof (no second provider
  * call). The transaction runner must surface the PostgreSQL error unchanged.
  *
- * A sign-in that creates an account also runs again, once, after the agents of
- * the open channels are read (withOpenChannelAgents). Its first transaction has
+ * A sign-in whose new account gets the agents of the open channels also runs
+ * again, once, after they are read (withOpenChannelAgents). Its first transaction has
  * then rolled back whole, before any session or code. The unique-key rerun is
  * inside each of those two runs, so it reuses the agents already read.
  */
