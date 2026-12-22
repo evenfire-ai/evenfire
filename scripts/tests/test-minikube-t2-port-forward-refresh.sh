@@ -69,7 +69,7 @@ reset_pre_gate_case() {
   T2_MARKER_MATCHES_HEAD=false
   T2_BOOTSTRAP_REQUIRED=false
 }
-make() { printf 'make %s\n' "$*" >>"$CALLS"; }
+make() { printf 'make %s\n' "$*" >>"$CALLS"; return "${SYNC_EXIT:-0}"; }
 SYNC_CALL='make minikube-pre-gate-sync GATE=minikube-t2 ARGS=--skip-port-forwards'
 
 # already-synced: no sync and no marker re-read.
@@ -103,6 +103,28 @@ for plan_state in targeted-sync full-reconcile full-bootstrap; do
     fail "a ${plan_state} plan left fingerprint='${T2_CLUSTER_FINGERPRINT}' matches=${T2_MARKER_MATCHES_HEAD} bootstrap=${T2_BOOTSTRAP_REQUIRED} evidence=${EVIDENCE_LOG}"
 done
 
+# The planner treats a missing marker as a request to bootstrap. A completed
+# sync must have written one, even when make itself returned zero.
+reset_pre_gate_case
+T2_PLAN_STATE=full-bootstrap
+T2_BOOTSTRAP_REQUIRED=true
+FAKE_MARKER=''
+if run_pre_gate >"$WORK/missing.log" 2>&1; then
+  fail 'a bootstrap without a marker was reported as a successful sync'
+fi
+[[ "$T2_ERROR_CODE" == HEAD_MARKER_MISMATCH && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' &&
+  "$EVIDENCE_DETAIL" =~ ^duration=[0-9]+s[[:space:]] && "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
+  fail 'missing marker did not fail the sync with a recorded duration'
+grep -Fxq "[minikube-t2] pre-gate-sync FAIL ${EVIDENCE_DETAIL%% *}" "$WORK/missing.log" ||
+  fail 'missing marker did not print the failed sync duration'
+
+reset_pre_gate_case
+T2_PLAN_STATE=targeted-sync
+sync_exit=0
+SYNC_EXIT=23 run_pre_gate >"$WORK/failed.log" 2>&1 || sync_exit=$?
+[[ "$sync_exit" == 23 && ! -s "$KC_CALLS" && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' ]] ||
+  fail 'a failing sync lost its exit code or read a stale marker'
+
 # A stamped marker that does not describe the current source fails the sync
 # before its PASS evidence is written.
 reset_pre_gate_case
@@ -116,7 +138,7 @@ if grep -Fq 'pre-gate-sync PASS' "$WORK/mismatch.log"; then
 fi
 [[ "$(cat "$CALLS")" == "$SYNC_CALL" && "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
   fail "the foreign-fingerprint case did not sync and re-read: calls=$(cat "$CALLS") kc=$(cat "$KC_CALLS")"
-[[ "$T2_ERROR_CODE" == HEAD_MARKER_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == '' ]] ||
+[[ "$T2_ERROR_CODE" == HEAD_MARKER_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' ]] ||
   fail "a foreign fingerprint returned ${T2_ERROR_CODE:-<empty>} fingerprint='${T2_CLUSTER_FINGERPRINT}' evidence=${EVIDENCE_LOG}"
 
 # A marker stamped by another worktree keeps its ownership code: the re-read
@@ -129,7 +151,7 @@ if run_pre_gate >/dev/null 2>&1; then
 fi
 [[ "$(grep -c 'get configmap' "$KC_CALLS")" == 1 ]] ||
   fail "the ownership case did not re-read the marker: kc=$(cat "$KC_CALLS")"
-[[ "$T2_ERROR_CODE" == PROFILE_OWNERSHIP_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == '' ]] ||
+[[ "$T2_ERROR_CODE" == PROFILE_OWNERSHIP_MISMATCH && -z "$T2_CLUSTER_FINGERPRINT" && "$EVIDENCE_LOG" == 'pre-gate-sync=FAIL;' ]] ||
   fail "a foreign-owned marker returned ${T2_ERROR_CODE:-<empty>} fingerprint='${T2_CLUSTER_FINGERPRINT}' evidence=${EVIDENCE_LOG}"
 unset -f make t2_kc
 T2_PROJECT_DIR="$SAVED_PROJECT_DIR"
@@ -163,7 +185,7 @@ STUB_CONTRACT
   cat >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh" <<'STUB_HANDOFF'
 echo '[pre-gate-sync] simulated setup' >&2
 STUB_HANDOFF
-  t2_marker_check() { return 0; }
+  t2_marker_check() { T2_MARKER_MATCHES_HEAD=true; }
   make() {
     [[ "$MINIKUBE_PROFILE" == "$T2_CONTEXT" && "$CONTROL_API_REAL_PG_CONTEXT" == "$T2_CONTEXT" ]] ||
       fail 'pre-gate did not receive the resolved context'
