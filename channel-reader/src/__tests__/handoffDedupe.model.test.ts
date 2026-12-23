@@ -26,8 +26,6 @@ vi.hoisted(() => {
 const slackBoundary = vi.hoisted(() => ({
   generation: 0,
   authTest: null as null | (() => Promise<unknown>),
-  /** When set, `conversations.info` answers once this gate releases it. */
-  conversationsInfoGate: null as null | (() => Promise<void>),
   /** An edit (`chat.update`) replaces the text of its post, as in Slack. */
   posts: [] as Array<{
     generation: number
@@ -57,10 +55,7 @@ vi.mock('@slack/web-api', () => ({
       conversations: {
         history: vi.fn(async () => ({ ok: true, messages: [] })),
         replies: vi.fn(async () => ({ ok: true, messages: [] })),
-        info: vi.fn(async () => {
-          if (slackBoundary.conversationsInfoGate) await slackBoundary.conversationsInfoGate()
-          return { ok: true, channel: { is_im: true, user: 'U0FIXTUREONE' } }
-        }),
+        info: vi.fn(async () => ({ ok: true, channel: { is_im: true, user: 'U0FIXTUREONE' } })),
         list: vi.fn(async () => ({ ok: true, channels: [] })),
       },
       users: { info: vi.fn(async () => ({ ok: true, user: { name: 'fixture-user' } })) },
@@ -594,8 +589,6 @@ class S110Real {
       providerUserId: S110_SLACK_USER_ID.u1,
       providerWorkspaceId: 'T0FIXTURE',
       providerChannelId: 'D0FIXTURE',
-      providerChannelType: null,
-      providerChannelTitle: null,
       ...(eventId ? { providerEventId: `slack:T0FIXTURE:D0FIXTURE:${eventId}` } : {}),
       responseThreadTs: null,
       providerTarget: {
@@ -1463,10 +1456,6 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             slackBoundary.generation = 0
             slackBoundary.authTest = null
             slackBoundary.posts.length = 0
-            // The enrollment block reads the conversation metadata (scheduled)
-            // between its accept and its mark.
-            slackBoundary.conversationsInfoGate = () =>
-              s.schedule(Promise.resolve(), 'conversations.info')
             const model = s110EmptyModel()
             const real = new S110Real(s, model)
             const warnsBefore = warn.mock.calls.length
@@ -1591,7 +1580,6 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
     } finally {
       config.devMode = savedDevMode
       slackBoundary.authTest = null
-      slackBoundary.conversationsInfoGate = null
       log.mockRestore()
       warn.mockRestore()
       error.mockRestore()

@@ -1010,8 +1010,6 @@ describe('Slack hand-offs that report their own failures', () => {
       providerUserId: 'U0FIXTUREUSER',
       providerWorkspaceId: 'T0FIXTURE',
       providerChannelId: 'D0FIXTURE',
-      providerChannelType: 'im',
-      providerChannelTitle: null,
       responseThreadTs: null,
       providerTarget: {
         hostRef: 'test-host',
@@ -1277,43 +1275,6 @@ describe('Slack hand-offs that report their own failures', () => {
         `${ENROLLMENT_UNCONFIRMED} https://profile.example.com/channels/slack`,
       ])
     })
-
-    // R136: the conversation metadata read throws before the confirm. No
-    // reply, no confirm and no mark, so a later hand-off of the event confirms.
-    const reading = await harness()
-    const readingSent: string[] = []
-    const getConversationMetadata = vi
-      .fn<SlackAdapter['getConversationMetadata']>()
-      .mockRejectedValueOnce(new Error('conversations.info failed'))
-      .mockResolvedValueOnce({ providerChannelType: 'im' })
-    const slackAdapter = Object.assign(Object.create(SlackAdapter.prototype) as SlackAdapter, {
-      channelType: 'slack' as const,
-      getConversationMetadata,
-      sendMessage: vi.fn(async (_channelId: string, content: string) => {
-        readingSent.push(content)
-        return 'sent'
-      }),
-    })
-    ;(reading.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
-      SLACK_ADAPTER_KEY,
-      slackAdapter
-    )
-    const eventId = 'slack:T0FIXTURE:D0FIXTURE:enroll-metadata'
-    await expect(
-      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
-    ).resolves.toEqual({ ok: true })
-    await flush()
-    // Liveness witness: the block ran and read the metadata once.
-    expect(getConversationMetadata).toHaveBeenCalledTimes(1)
-    expect(reading.host.count(confirmPath)).toBe(0)
-    expect(readingSent).toEqual([])
-    await expect(
-      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
-    ).resolves.toEqual({ ok: true })
-    await flush()
-    expect(getConversationMetadata).toHaveBeenCalledTimes(2)
-    expect(reading.host.count(confirmPath)).toBe(1)
-    expect(readingSent).toEqual(['Slack identity confirmed.'])
   })
 
   it('a non-refusal confirm answer gets the neutral reply', async () => {
@@ -1356,6 +1317,77 @@ describe('Slack hand-offs that report their own failures', () => {
     })
   })
 
+  it('an enrollment confirms without asking Slack about the conversation or the person', async () => {
+    quietLogs()
+    const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+    // The hand-off of a reader that still sends the two values, of one that sends
+    // them as null, and of one that does not send them.
+    const rows: Array<[string, Record<string, unknown>]> = [
+      ['values', { providerChannelType: 'im', providerChannelTitle: '@fixture-user' }],
+      ['null', { providerChannelType: null, providerChannelTitle: null }],
+      ['absent', {}],
+    ]
+    for (const [name, extra] of rows) {
+      const { reader, host } = await harness()
+      const conversationsInfo = vi.fn(async () => ({
+        ok: true,
+        channel: { id: 'D0FIXTURE', is_im: true, user: 'U0FIXTUREUSER' },
+      }))
+      const usersInfo = vi.fn(async () => ({ ok: true, user: { name: 'fixture-user' } }))
+      const postMessage = vi.fn(async (_message: { channel: string; text?: string }) => ({
+        ok: true,
+        ts: '1764500000.000900',
+      }))
+      // A real adapter; every Slack client it holds is this one.
+      const client = {
+        conversations: { info: conversationsInfo },
+        users: { info: usersInfo },
+        chat: { postMessage },
+      }
+      const slackAdapter = Object.assign(new SlackAdapter(), {
+        client,
+        fileInfoClient: client,
+        statusClient: client,
+        readClient: client,
+        nameClient: client,
+      })
+      ;(reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
+        SLACK_ADAPTER_KEY,
+        slackAdapter
+      )
+      const handoff = {
+        ...enrollmentHandoff({ providerEventId: `slack:T0FIXTURE:D0FIXTURE:enroll-${name}` }),
+        ...extra,
+      }
+      await expect(reader.handleSlackHandoff(handoff), name).resolves.toEqual({ ok: true })
+      await flush()
+
+      // Liveness witness: the confirm arrived with the person, workspace and
+      // channel, and its answer was posted.
+      const confirms = host.requests.filter(request => request.path === confirmPath)
+      expect(
+        confirms.map(request => request.body),
+        name
+      ).toEqual([
+        {
+          nonce: 'fixture-nonce-1',
+          medium: 'slack',
+          providerUserId: 'U0FIXTUREUSER',
+          providerWorkspaceId: 'T0FIXTURE',
+          providerChannelId: 'D0FIXTURE',
+          communicationChannelRef: `channels/${TARGET}`,
+        },
+      ])
+      expect(postMessage, name).toHaveBeenCalledTimes(1)
+      expect(postMessage.mock.calls[0]?.[0], name).toMatchObject({
+        channel: 'D0FIXTURE',
+        text: 'Slack identity confirmed.',
+      })
+      expect(conversationsInfo, name).not.toHaveBeenCalled()
+      expect(usersInfo, name).not.toHaveBeenCalled()
+    }
+  })
+
   it('one enrollment event is confirmed once', async () => {
     quietLogs()
     const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
@@ -1387,36 +1419,19 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(late.sent.map(reply => reply.content)).toEqual([confirmed])
     expect(duplicateLines()).toHaveLength(1)
 
-    // R132: two hand-offs of one event accepted while both still read the
-    // conversation metadata: the second block ends before its confirm.
-    const reading = await harness()
-    const metadata = deferred<{ providerChannelType?: string }>()
-    const readingSent: string[] = []
-    const slackAdapter = Object.assign(Object.create(SlackAdapter.prototype) as SlackAdapter, {
-      channelType: 'slack' as const,
-      getConversationMetadata: vi.fn(() => metadata.promise),
-      sendMessage: vi.fn(async (_channelId: string, content: string) => {
-        readingSent.push(content)
-        return 'sent'
-      }),
-    })
-    ;(reading.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
-      SLACK_ADAPTER_KEY,
-      slackAdapter
-    )
-    await expect(
-      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
-    ).resolves.toEqual({ ok: true })
-    await expect(
-      reading.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
-    ).resolves.toEqual({ ok: true })
-    // Liveness witness: both blocks were started and read the metadata.
-    expect(slackAdapter.getConversationMetadata).toHaveBeenCalledTimes(2)
-    expect(reading.host.count(confirmPath)).toBe(0)
-    metadata.resolve({ providerChannelType: 'im' })
+    // Two hand-offs of one event in the same tick: the first one writes the mark
+    // before it waits for anything, so the second one is the duplicate.
+    const sameTick = await harness()
+    vi.mocked(console.warn).mockClear()
+    const answers = [
+      sameTick.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId })),
+      sameTick.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId })),
+    ]
+    await expect(Promise.all(answers)).resolves.toEqual([{ ok: true }, { ok: true }])
     await flush()
-    expect(reading.host.count(confirmPath)).toBe(1)
-    expect(readingSent).toEqual([confirmed])
+    expect(sameTick.host.count(confirmPath)).toBe(1)
+    expect(sameTick.sent.map(reply => reply.content)).toEqual([confirmed])
+    expect(duplicateLines()).toHaveLength(1)
 
     // R131: a 503 before accept writes no mark, so the retry confirms.
     const retried = await harness({ withAdapter: false })
