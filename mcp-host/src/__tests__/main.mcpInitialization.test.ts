@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { config } from '../config'
-import { ContextMapperRequestError } from '../contextMapperClient'
+import { ContextMapperRequestError, type HostInventory } from '../contextMapperClient'
 import { logger } from '../logger'
 import {
   admitDevelopmentMcpServers,
@@ -98,6 +98,7 @@ describe('admitDevelopmentMcpServers', () => {
 describe('runAuthoritativeMcpInitialization', () => {
   it('obtains an authoritative snapshot before replacing the current fleet', async () => {
     const effects: string[] = []
+    const inventory = { servers: [], contextDescription: 'Answers questions about orders.' }
     const client = {
       healthCheck: vi.fn(async () => {
         effects.push('ready')
@@ -105,15 +106,15 @@ describe('runAuthoritativeMcpInitialization', () => {
       }),
       listServersForHost: vi.fn(async () => {
         effects.push('snapshot')
-        return []
+        return inventory
       }),
     }
 
     await runAuthoritativeMcpInitialization({
       client,
-      replaceFleet: async servers => {
+      replaceFleet: async received => {
         effects.push('replace')
-        expect(servers).toEqual([])
+        expect(received).toEqual(inventory)
       },
       sleep: vi.fn(),
       maxRetries: 2,
@@ -154,7 +155,7 @@ describe('runAuthoritativeMcpInitialization', () => {
     'drops delayed initial discovery after %s while the manager is still null',
     async invalidation => {
       const discoveryStarted = deferred()
-      const delayedDiscovery = deferred<McpServerInfo[]>()
+      const delayedDiscovery = deferred<HostInventory>()
       const candidateManager = {
         addServer: appliedAdmission(),
         disconnectAll: vi.fn().mockResolvedValue(undefined),
@@ -169,7 +170,7 @@ describe('runAuthoritativeMcpInitialization', () => {
       })
       const startPolling = vi.fn()
       const createManager = vi.fn(() => candidateManager)
-      const replaceFleet = vi.fn((servers: McpServerInfo[]) =>
+      const replaceFleet = vi.fn(({ servers }: HostInventory) =>
         replaceAuthoritativeMcpFleet({
           servers,
           previousManager: currentManager,
@@ -200,7 +201,7 @@ describe('runAuthoritativeMcpInitialization', () => {
         shuttingDown = true
       }
       currentGeneration += 1
-      delayedDiscovery.resolve([readyServer({ auth: { type: 'none' } })])
+      delayedDiscovery.resolve({ servers: [readyServer({ auth: { type: 'none' } })] })
       await initialization
 
       expect(replaceFleet).not.toHaveBeenCalled()

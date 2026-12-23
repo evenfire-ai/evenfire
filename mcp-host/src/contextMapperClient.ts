@@ -8,8 +8,14 @@ import { CONTEXT_MAPPER_REQUEST_TIMEOUT_MS, config } from './config'
 import { logger } from './logger'
 import { McpServerInfo } from './types'
 
-export interface McpServersResponse {
+/** What HCC answers about the connectors of one Host. */
+export interface HostInventory {
   servers: McpServerInfo[]
+  /** What the administrator wrote about the Context; absent when blank or from an older HCC. */
+  contextDescription?: string
+}
+
+export interface McpServersResponse extends HostInventory {
   timestamp: string
 }
 
@@ -179,7 +185,14 @@ function decodeInventoryResponse(value: unknown): McpServersResponse {
   if (!isRecord(value) || !Array.isArray(value.servers) || typeof value.timestamp !== 'string') {
     throw new Error('HCC inventory response is malformed')
   }
-  return { servers: value.servers.map(decodeMcpServer), timestamp: value.timestamp }
+  return {
+    servers: value.servers.map(decodeMcpServer),
+    // Descriptive text: a value of another type never costs the inventory.
+    ...(typeof value.contextDescription === 'string'
+      ? { contextDescription: value.contextDescription }
+      : {}),
+    timestamp: value.timestamp,
+  }
 }
 
 function decodeCredentialResponse(value: unknown): AuthTokenResponse {
@@ -294,11 +307,11 @@ export class ContextMapperClient {
   }
 
   /**
-   * List only the McpServers authorized for the authenticated Host. The old
-   * global/context-selecting v1 routes are intentionally not represented by
-   * this client.
+   * List only the McpServers authorized for the authenticated Host, with the
+   * description of its Context. The old global/context-selecting v1 routes are
+   * intentionally not represented by this client.
    */
-  async listServersForHost(): Promise<McpServerInfo[]> {
+  async listServersForHost(): Promise<HostInventory> {
     const response = await this.protectedFetch('/api/v2/hosts/self/mcpservers', 'inventory')
     const data = decodeInventoryResponse(await response.json())
     // The Host restart lane reads this message with its count.
@@ -306,7 +319,7 @@ export class ContextMapperClient {
       { component: 'ContextMapper' },
       `Received ${data.servers.length} authorized MCP server(s)`
     )
-    return data.servers
+    return data
   }
 
   /**
@@ -341,10 +354,9 @@ export class ContextMapperClient {
    * so callers preserve their last known fleet instead of treating an
    * unavailable controller as an authoritative empty inventory.
    */
-  async pollServers(): Promise<{ servers: McpServerInfo[]; timestamp: string }> {
+  async pollServers(): Promise<McpServersResponse> {
     const response = await this.protectedFetch('/api/v2/hosts/self/mcpservers', 'inventory')
-    const data = decodeInventoryResponse(await response.json())
-    return { servers: data.servers, timestamp: data.timestamp }
+    return decodeInventoryResponse(await response.json())
   }
 }
 

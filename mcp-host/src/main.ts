@@ -42,7 +42,11 @@ import {
   projectModels,
   resolveSessionModel,
 } from './config/modelResolution'
-import { ContextMapperClient, getContextMapperClient } from './contextMapperClient'
+import {
+  ContextMapperClient,
+  type HostInventory,
+  getContextMapperClient,
+} from './contextMapperClient'
 import { applyHostChange } from './core/approval/hostChange'
 import { createHostEventGate } from './core/approval/hostEventGate'
 import {
@@ -1252,10 +1256,10 @@ async function initializeMcpServers(): Promise<void> {
   const isInitializationCurrent = (): boolean =>
     !isShuttingDown && mcpInitializationGeneration === initializationGeneration
 
-  const replaceFleet = async (servers: McpServerInfo[]): Promise<void> => {
+  const replaceFleet = async (inventory: HostInventory): Promise<void> => {
     const previousManager = mcpManager
     await replaceAuthoritativeMcpFleet({
-      servers,
+      servers: inventory.servers,
       previousManager,
       createManager: () =>
         new McpManager(
@@ -1273,6 +1277,7 @@ async function initializeMcpServers(): Promise<void> {
         return ensureAuthenticatedContextMapperClient().getAuthToken(serverName, expectedRevision)
       },
       installFleet: (nextManager, nextServerState) => {
+        nextManager.setContextDescription(inventory.contextDescription)
         mcpManager = nextManager
         lastServerState = nextServerState
         recordMcpAuthoritySuccess()
@@ -1296,7 +1301,7 @@ async function initializeMcpServers(): Promise<void> {
       isCurrent: isInitializationCurrent,
     })
   } else {
-    await replaceFleet([])
+    await replaceFleet({ servers: [] })
   }
 
   // Successful discovery always installs a manager, including an
@@ -1337,8 +1342,8 @@ export async function runContextMapperPoll<M>(deps: {
   getManager: () => M | null
   isShuttingDown: () => boolean
   initialize: () => Promise<void>
-  pollServers: () => Promise<{ servers: McpServerInfo[] }>
-  reconcile: (servers: McpServerInfo[], manager: M) => Promise<void>
+  pollServers: () => Promise<HostInventory>
+  reconcile: (inventory: HostInventory, manager: M) => Promise<void>
   recordSuccess: () => void
   onFailure: (error: unknown) => void
 }): Promise<void> {
@@ -1357,7 +1362,7 @@ export async function runContextMapperPoll<M>(deps: {
       // A delayed fetch may resolve after shutdown or after a manager swap.
       // Never publish that stale snapshot into a closed/retired manager.
       isCurrent: () => !deps.isShuttingDown() && deps.getManager() === manager,
-      reconcile: servers => deps.reconcile(servers, manager),
+      reconcile: inventory => deps.reconcile(inventory, manager),
     })
     if (!deps.isShuttingDown() && deps.getManager() === manager) {
       deps.recordSuccess()
@@ -1367,7 +1372,8 @@ export async function runContextMapperPoll<M>(deps: {
   }
 }
 
-type ContextMapperPollManager = Parameters<typeof reconcileAuthoritativeMcpSnapshot>[0]['manager']
+type ContextMapperPollManager = Parameters<typeof reconcileAuthoritativeMcpSnapshot>[0]['manager'] &
+  Pick<McpManager, 'setContextDescription'>
 
 /**
  * The module state one context-mapper poll reads and writes. This module
@@ -1402,15 +1408,19 @@ export function createContextMapperPoll<M extends ContextMapperPollManager>(
       isShuttingDown: () => state.isShuttingDown(),
       initialize: () => state.initialize(),
       pollServers: () => state.getClient()!.pollServers(),
-      reconcile: (servers, manager) =>
-        reconcileAuthoritativeMcpSnapshot({
-          servers,
+      reconcile: (inventory, manager) => {
+        // Before the first await, while the manager is known to be current: a
+        // slow connector must not delay it or bring it back to a closed fleet.
+        manager.setContextDescription(inventory.contextDescription)
+        return reconcileAuthoritativeMcpSnapshot({
+          servers: inventory.servers,
           manager,
           serverState: state.getServerState(),
           getAuthToken: (serverName, expectedRevision) =>
             state.getClient()!.getAuthToken(serverName, expectedRevision),
           coordinator: state.coordinator,
-        }),
+        })
+      },
       recordSuccess: () => state.recordSuccess(),
       onFailure: error =>
         handleMcpAuthorityPollFailure(

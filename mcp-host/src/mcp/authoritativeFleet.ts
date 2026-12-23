@@ -1,5 +1,6 @@
 import {
   type ContextMapperClient,
+  type HostInventory,
   isContextMapperAuthorityRevocation,
 } from '../contextMapperClient'
 import { logger } from '../logger'
@@ -11,7 +12,7 @@ import type { McpAdmissionControl, McpAdmissionOutcome } from './manager'
  */
 export async function runAuthoritativeMcpInitialization(options: {
   client: Pick<ContextMapperClient, 'healthCheck' | 'listServersForHost'>
-  replaceFleet: (servers: McpServerInfo[]) => Promise<void>
+  replaceFleet: (inventory: HostInventory) => Promise<void>
   isCurrent?: () => boolean
   sleep?: (milliseconds: number) => Promise<void>
   maxRetries?: number
@@ -25,9 +26,9 @@ export async function runAuthoritativeMcpInitialization(options: {
     const ready = await options.client.healthCheck()
     if (options.isCurrent?.() === false) return
     if (ready) {
-      const servers = await options.client.listServersForHost()
+      const inventory = await options.client.listServersForHost()
       if (options.isCurrent?.() === false) return
-      await options.replaceFleet(servers)
+      await options.replaceFleet(inventory)
       return
     }
 
@@ -944,11 +945,11 @@ export async function reconcileAuthoritativeMcpSnapshot(options: {
 }
 
 export async function pollAuthoritativeMcpSnapshotIfCurrent(options: {
-  poll: () => Promise<{ servers: McpServerInfo[] }>
+  poll: () => Promise<HostInventory>
   isCurrent: () => boolean
-  reconcile: (servers: McpServerInfo[]) => Promise<void>
+  reconcile: (inventory: HostInventory) => Promise<void>
 }): Promise<void> {
-  const { servers } = await options.poll()
+  const inventory = await options.poll()
   if (!options.isCurrent()) return
-  await options.reconcile(servers)
+  await options.reconcile(inventory)
 }

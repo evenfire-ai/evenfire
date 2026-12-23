@@ -36,6 +36,7 @@ function fakeManager() {
     getKnownServers: vi.fn(() => [...connected]),
     replaceServer: vi.fn(async () => 'applied' as const),
     recordAdmissionFailure: vi.fn(),
+    setContextDescription: vi.fn(),
     removeServer: vi.fn(async (name: string) => {
       connected.delete(name)
     }),
@@ -143,6 +144,7 @@ describe('createContextMapperPoll (BR-15, #1491): the adapter main.ts polls with
     // Witness: the fetch ran and resolved.
     expect(h.client.pollServers).toHaveBeenCalledTimes(1)
     expect(h.manager.addServer).not.toHaveBeenCalled()
+    expect(h.manager.setContextDescription).not.toHaveBeenCalled()
     expect(h.state.recordSuccess).not.toHaveBeenCalled()
   })
 
