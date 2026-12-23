@@ -15,7 +15,11 @@ import {
   markThreadShared,
   readThreadState,
 } from '../../services/communicationChannelThreadParticipation.js'
-import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
+import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
+import {
+  externalChannelMediumAdapterFor,
+  teamsChannelMediumAdapter,
+} from '../../services/externalChannelMediumAdapters.js'
 import {
   SLACK_BOT_USER_ID_MAX_ENTRIES,
   SLACK_BOT_USER_ID_TTL_MS,
@@ -530,7 +534,7 @@ async function shareThread(key: ThreadKey): Promise<ThreadParticipationAnswer> {
   return { ok: true, threadState: 'shared' }
 }
 
-/** Time a Teams thread-participation request has, from its arrival to its answer. */
+/** Time, from its arrival, after which a Teams thread-participation request starts no further step. */
 const TEAMS_THREAD_PARTICIPATION_DEADLINE_MS = 3500
 const TEAMS_CHANNEL_ID_MAX_CHARS = 256
 const TEAMS_THREAD_ROOT_ID_MAX_CHARS = 128
@@ -629,8 +633,8 @@ function teamsThreadMessage(value: unknown): TeamsThreadMessage | null {
 
 /**
  * A step of the Teams thread participation that failed. `code` is the answer's
- * error, `providerError` the author read's own code, and `cause` what the step
- * threw.
+ * error, `providerError` the own code of the author read or of the sender's
+ * access check, and `cause` what the step threw.
  */
 class TeamsThreadParticipationError extends Error {
   readonly providerError?: string
@@ -649,21 +653,28 @@ class TeamsThreadParticipationError extends Error {
  * The thread participation of one message of a Teams channel, for the bot of the
  * receiving channel. In this order, each statement committed on its own:
  *
- * 1. Insert the bot's row when the message mentions the bot and opens a thread
- *    or names another bot. A message that names another bot stores the row
- *    already shared.
+ * 1. Insert the bot's row, already shared, when the message mentions the bot and
+ *    names another bot.
  * 2. Read the state.
- * 3. With no row and no mention of the bot, the bot takes part only when it
+ * 3. With no row, a mention that opens the thread and names no other bot inserts
+ *    the row only when its sender has access to the bot
+ *    (`resolveExternalChannelSender`), then reads the state again. A sender
+ *    without access leaves no row, and the state stays `none`.
+ * 4. With no row and no mention of the bot, the bot takes part only when it
  *    wrote the thread's first message. That is read from Microsoft Graph, unless
  *    the team is unknown or the thread is remembered as somebody else's: then
- *    the state stays `none`. Under the bot's own message, insert the row as in
- *    step 1 and read the state again.
- * 4. Another bot named in a `sole` thread sets `shared_since`; the answer is
+ *    the state stays `none`. Under the bot's own message, insert the row,
+ *    already shared when the message names another bot, and read the state again.
+ *    What makes the bot take part here is its own message, so the sender's
+ *    access is not checked.
+ * 5. Another bot named in a `sole` thread sets `shared_since`; the answer is
  *    then `shared`, whatever the update's row count.
  *
- * At most three statements run. A failed statement, target read or author read,
- * and an expired deadline, throw `TeamsThreadParticipationError`: never `none`,
- * never `sole`. Rows already committed stay.
+ * At most three statements run on the participation table; the access check's
+ * reads and writes are its own. A failed statement, target read or author read,
+ * an access check that could not be decided, and an expired deadline, throw
+ * `TeamsThreadParticipationError`: never `none`, never `sole`. Rows already
+ * committed stay.
  */
 async function teamsThreadParticipation(input: {
   gateway: K8sGateway
@@ -675,7 +686,7 @@ async function teamsThreadParticipation(input: {
   deadlineAt: number
 }): Promise<ThreadState> {
   const { gateway, authorReader, channelRef, message, deadlineAt } = input
-  const { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot } = message
+  const { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, sender } = message
   const key: ThreadKey = {
     communicationChannelRef: channelRef,
     conversationId: channelId,
@@ -702,9 +713,78 @@ async function teamsThreadParticipation(input: {
     )
   const readState = () =>
     step('teams_thread_participation_failed', () => readThreadState(pool, key))
+  const readTarget = async () => {
+    const resolved = await step('teams_target_read_failed', () =>
+      resolveTeamsTarget(gateway, input.targetId)
+    )
+    if (!resolved.ok) throw new TeamsThreadParticipationError(resolved.error)
+    return resolved
+  }
+  /**
+   * Whether the sender may use the bot, by the resolve that also authorizes the
+   * message itself in mcp-host. The Host is the channel resource's, never the
+   * caller's. A refusal is false; an undecided check throws.
+   */
+  const senderHasAccess = async (): Promise<boolean> => {
+    const target = await readTarget()
+    const access = await step('teams_sender_access_failed', () =>
+      resolveExternalChannelSender(
+        {
+          providerUserId: sender.providerUserId,
+          providerDirectoryUserId: sender.providerDirectoryUserId,
+          providerWorkspaceId: target.tenantId,
+          providerChannelId: sender.providerChannelId,
+          providerChannelType: 'channel',
+          serviceUrl: sender.serviceUrl,
+          providerTarget: {
+            hostRef: target.hostRef,
+            communicationChannelNamespace: target.channelNamespace,
+            communicationChannelName: target.channelName,
+          },
+        },
+        { gateway },
+        teamsChannelMediumAdapter
+      )
+    )
+    if (access.ok) return true
+    switch (access.error) {
+      case 'medium_account_not_found':
+      case 'communication_channel_access_denied':
+        log.info(
+          {
+            event: 'teams_thread_follow_up_not_started',
+            communicationChannelRef: channelRef,
+            reason: access.error,
+          },
+          'Teams thread not followed: its sender has no access to the bot'
+        )
+        return false
+      case 'lookup_permission_missing':
+      case 'email_lookup_failed':
+        checkDeadline()
+        throw new TeamsThreadParticipationError('teams_sender_access_failed', {
+          providerError: access.error,
+        })
+      default: {
+        const unhandled: never = access.error
+        throw new Error(`Unhandled sender resolve error: ${String(unhandled)}`)
+      }
+    }
+  }
 
-  if (namesThisBot && (message.opensThread || namesAnotherBot)) await insertRow()
+  if (namesThisBot && namesAnotherBot) await insertRow()
   let state = await readState()
+
+  if (
+    state === 'none' &&
+    namesThisBot &&
+    message.opensThread &&
+    !namesAnotherBot &&
+    (await senderHasAccess())
+  ) {
+    await insertRow()
+    state = await readState()
+  }
 
   if (
     state === 'none' &&
@@ -712,10 +792,7 @@ async function teamsThreadParticipation(input: {
     teamGroupId !== null &&
     !authorReader.isRememberedAsNotOurs({ channelRef, channelId, rootId })
   ) {
-    const resolved = await step('teams_target_read_failed', () =>
-      resolveTeamsTarget(gateway, input.targetId)
-    )
-    if (!resolved.ok) throw new TeamsThreadParticipationError(resolved.error)
+    const resolved = await readTarget()
     const secret = await step(
       'teams_target_read_failed',
       () =>
@@ -994,8 +1071,10 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
   /**
    * The state of a Teams channel thread for this target's bot, after the message
    * the body describes is counted (`teamsThreadParticipation`). The body has
-   * exactly the fields of `TeamsThreadMessage`. A failure is a 502 with an error
-   * code, never a state, so the reader can tell it from `none`.
+   * exactly the fields of `TeamsThreadMessage`. `sender` is the author of the
+   * activity; it is read only when the message would start the follow-up. A
+   * failure is a 502 with an error code, never a state, so the reader can tell it
+   * from `none`.
    */
   router.post(
     '/internal/workflow-approval-reader/teams-targets/:targetId/thread-participation',

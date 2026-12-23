@@ -14,18 +14,23 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
   FakeMicrosoft,
   Gate,
+  type GrantAccess,
   type PersonWithUser,
   READER_TOKEN,
   TEAMS_CHANNEL,
   TEAM_GROUP_ID,
   type TeamsApp,
+  type TeamsPerson,
   type ThreadMessage,
   grantDirectAccess,
+  grantTeamAccess,
   linkPerson,
   participationPath,
   personWithUser,
   postParticipation,
   seedTeamsApp,
+  strangerInTeams,
+  unlinkPerson,
 } from './helpers/teamsThreadParticipationHarness.js'
 import { MockGateway } from './mockGateway.js'
 import './realPostgres.requirement.ts'
@@ -206,11 +211,69 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
     return postParticipation(on, teamsApp, message).then(response => response)
   }
 
-  /** Holds the next statement of a kind before it runs. */
-  function holdNext(statement: Statement): Gate {
+  /** Runs `run` before the next statement of a kind, after `skip` others of that kind. */
+  function beforeNext(statement: Statement, run: () => void | Promise<void>, skip = 0): void {
+    for (let n = 0; n < skip; n += 1) pg.before.push({ statement, run: () => undefined })
+    pg.before.push({ statement, run })
+  }
+
+  /** Holds the next statement of a kind before it runs, after `skip` others of that kind. */
+  function holdNext(statement: Statement, skip = 0): Gate {
     const gate = new Gate()
-    pg.before.push({ statement, run: () => gate.wait() })
+    beforeNext(statement, () => gate.wait(), skip)
     return gate
+  }
+
+  /** A person Bot Connector knows and no Evenfire user matches. */
+  function stranger(): TeamsPerson {
+    const person = strangerInTeams()
+    microsoft.joined(person)
+    return person
+  }
+
+  /** A person with access to `appA` whom no message has linked yet; their address matches. */
+  async function newcomer(grant: GrantAccess): Promise<PersonWithUser> {
+    const person = await personWithUser(pool)
+    await grant(pool, gateway, appA, person.userId)
+    microsoft.joined(person)
+    return person
+  }
+
+  async function linkedWithoutAccess(): Promise<PersonWithUser> {
+    const person = await personWithUser(pool)
+    await linkPerson(pool, person)
+    return person
+  }
+
+  async function identities(person: TeamsPerson) {
+    const result = await pool.query(
+      `SELECT user_id AS "userId", disabled_reason AS "disabledReason"
+         FROM external_channel_identities
+        WHERE medium = 'teams' AND provider_account_id = $1`,
+      [person.directoryUserId]
+    )
+    return result.rows
+  }
+
+  async function accounts(person: TeamsPerson) {
+    const result = await pool.query(
+      `SELECT provider_channel_id AS conversation, communication_channel_ref AS ref
+         FROM workflow_approval_medium_accounts
+        WHERE medium = 'teams' AND provider_directory_user_id = $1 AND disabled_at IS NULL`,
+      [person.directoryUserId]
+    )
+    return result.rows
+  }
+
+  /** What the last lookup of an unlinked person found, per channel. */
+  async function remembered(person: TeamsPerson) {
+    const result = await pool.query(
+      `SELECT communication_channel_ref AS ref, outcome
+         FROM external_channel_unmatched_senders
+        WHERE medium = 'teams' AND provider_account_id = $1`,
+      [person.directoryUserId]
+    )
+    return result.rows
   }
 
   /** Holds the next read of a thread's first message; the stored one answers it later. */
@@ -229,7 +292,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       const { response, statements } = await post(mention(root))
       expect(response.status).toBe(200)
       expect(response.body).toEqual({ ok: true, threadState: 'sole' })
-      expect(statements).toEqual(['INSERT', 'SELECT'])
+      expect(statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
       expect(await stateOf(reply(root))).toBe('sole')
       expect(microsoft.graphCalls).toHaveLength(0)
@@ -267,6 +330,223 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(statements).toEqual(['INSERT', 'SELECT'])
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
       expect(await stateOf(reply(root))).toBe('shared')
+    })
+  })
+
+  describe('the sender of the mention that opens a thread', () => {
+    const grants: Array<[string, GrantAccess]> = [
+      ['directly', grantDirectAccess],
+      ['only through a team', grantTeamAccess],
+    ]
+
+    it.each(grants)('linked, with access %s: the thread is followed', async (_name, grant) => {
+      const root = nextMessageId()
+      const person = await linkedWithoutAccess()
+      await grant(pool, gateway, appA, person.userId)
+      const { response, statements } = await post(mention(root, { sender: person.sender }))
+      expect(response.body).toEqual({ ok: true, threadState: 'sole' })
+      expect(statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(microsoft.memberCalls).toHaveLength(0)
+      // The team case gives the user neither the Host nor the channel directly.
+      const own = await pool.query(`SELECT 1 FROM user_agents WHERE user_id = $1`, [person.userId])
+      expect(own.rows).toHaveLength(grant === grantDirectAccess ? 1 : 0)
+    })
+
+    it.each(grants)(
+      'not linked, with access %s: the lookup links the person and the thread is followed',
+      async (_name, grant) => {
+        const root = nextMessageId()
+        const person = await newcomer(grant)
+        // Differs from the body's `channelId`, as in a reply without `channelData.channel.id`.
+        const conversation = `${TEAMS_CHANNEL};messageid=${root}`
+        const sender = { ...person.sender, providerChannelId: conversation }
+        const { response } = await post(mention(root, { sender }))
+        expect(response.body).toEqual({ ok: true, threadState: 'sole' })
+        expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+        expect(microsoft.memberCalls.map(call => call.url)).toEqual([
+          `https://smba.trafficmanager.net/fixture/v3/conversations/${encodeURIComponent(
+            conversation
+          )}/members/${person.directoryUserId}`,
+        ])
+        expect(await identities(person)).toEqual([{ userId: person.userId, disabledReason: null }])
+        expect(await accounts(person)).toEqual([{ conversation, ref: appA.ref }])
+
+        expect(await stateOf(mention(nextMessageId(), { sender }))).toBe('sole')
+        expect(microsoft.memberCalls).toHaveLength(1)
+      }
+    )
+
+    it('not linked and without a user: none and no row', async () => {
+      const root = nextMessageId()
+      const person = stranger()
+      const { response, statements } = await post(mention(root, { sender: person.sender }))
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({ ok: true, threadState: 'none' })
+      expect(statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([])
+      expect(microsoft.memberCalls).toHaveLength(1)
+      expect(await remembered(person)).toEqual([{ ref: appA.ref, outcome: 'no_user_match' }])
+    })
+
+    it('linked and never given access: none and no row', async () => {
+      const root = nextMessageId()
+      const person = await linkedWithoutAccess()
+      const getResource = vi.spyOn(gateway, 'getResource')
+      expect(await stateOf(mention(root, { sender: person.sender }))).toBe('none')
+      expect(await rows(root)).toEqual([])
+      expect(getResource).toHaveBeenCalledTimes(2)
+      expect(await stateOf(mention(root))).toBe('sole')
+    })
+
+    it('linked and no longer with access: none and no row', async () => {
+      expect(await stateOf(mention(nextMessageId()))).toBe('sole')
+      expect(await accounts(member)).toEqual([{ conversation: TEAMS_CHANNEL, ref: appA.ref }])
+      const channel = (await gateway.getResource(
+        'communicationchannels',
+        appA.name,
+        'channels'
+      )) as { spec: { access?: unknown } }
+      channel.spec.access = { users: [], teams: [] }
+
+      const root = nextMessageId()
+      const getResource = vi.spyOn(gateway, 'getResource')
+      expect(await stateOf(mention(root))).toBe('none')
+      expect(await rows(root)).toEqual([])
+      expect(getResource).toHaveBeenCalledTimes(2)
+      expect(await accounts(member)).toHaveLength(1)
+    })
+
+    it.each(['user_unlink', 'admin_removal'] as const)(
+      'with access, after a %s: none, no row and no lookup',
+      async reason => {
+        const root = nextMessageId()
+        const person = await newcomer(grantDirectAccess)
+        await linkPerson(pool, person)
+        await unlinkPerson(pool, person, reason)
+        const getResource = vi.spyOn(gateway, 'getResource')
+        expect(await stateOf(mention(root, { sender: person.sender }))).toBe('none')
+        expect(await rows(root)).toEqual([])
+        expect(microsoft.memberCalls).toHaveLength(0)
+        // Witness: the target was read, and the blocked link is what the check found.
+        expect(getResource).toHaveBeenCalledTimes(1)
+        expect(await identities(person)).toEqual([
+          { userId: person.userId, disabledReason: reason },
+        ])
+      }
+    )
+
+    it('without a directory id: none and no row', async () => {
+      const root = nextMessageId()
+      const sender = { ...member.sender, providerDirectoryUserId: null }
+      const getResource = vi.spyOn(gateway, 'getResource')
+      expect(await stateOf(mention(root, { sender }))).toBe('none')
+      expect(await rows(root)).toEqual([])
+      expect(getResource).toHaveBeenCalledTimes(1)
+      expect(await stateOf(mention(root))).toBe('sole')
+    })
+
+    it('502 and no row when the lookup fails', async () => {
+      const root = nextMessageId()
+      const person = await newcomer(grantDirectAccess)
+      microsoft.queueMember(() =>
+        Response.json({ error: { code: 'ServiceError' } }, { status: 500 })
+      )
+      const { response, statements } = await post(mention(root, { sender: person.sender }))
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({
+        error: 'teams_sender_access_failed',
+        providerError: 'email_lookup_failed',
+      })
+      expect(statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([])
+      expect(microsoft.memberCalls).toHaveLength(1)
+    })
+
+    it.each([
+      ['the target', 1, 'teams_target_read_failed'],
+      ['the access check', 2, 'teams_sender_access_failed'],
+    ])('502 and no row when %s cannot read the channel resource', async (_name, failing, error) => {
+      const root = nextMessageId()
+      const read = gateway.getResource.bind(gateway)
+      const getResource = vi.spyOn(gateway, 'getResource')
+      getResource.mockImplementation((...args) =>
+        getResource.mock.calls.length === failing
+          ? Promise.reject(Object.assign(new Error('fixture read failure'), { statusCode: 503 }))
+          : read(...args)
+      )
+      const { response, statements } = await post(mention(root))
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({ error })
+      expect(statements).toEqual(['SELECT'])
+      expect(getResource).toHaveBeenCalledTimes(failing)
+      expect(await rows(root)).toEqual([])
+      getResource.mockImplementation(read)
+      expect(await stateOf(mention(root))).toBe('sole')
+    })
+
+    it('is not checked when the bot already has a row', async () => {
+      const root = nextMessageId()
+      const person = await linkedWithoutAccess()
+      expect(await stateOf(mention(root))).toBe('sole')
+      const getResource = vi.spyOn(gateway, 'getResource')
+      const { response, statements } = await post(mention(root, { sender: person.sender }))
+      expect(response.body).toEqual({ ok: true, threadState: 'sole' })
+      expect(statements).toEqual(['SELECT'])
+      expect(getResource).not.toHaveBeenCalled()
+      // Witness: in a thread without a row the same sender is checked.
+      expect(await stateOf(mention(nextMessageId(), { sender: person.sender }))).toBe('none')
+      expect(getResource).toHaveBeenCalledTimes(2)
+    })
+
+    it('is not checked when the mention names another bot: the row is stored already shared', async () => {
+      const root = nextMessageId()
+      const person = await linkedWithoutAccess()
+      const getResource = vi.spyOn(gateway, 'getResource')
+      const { response, statements } = await post(
+        mention(root, { sender: person.sender, namesAnotherBot: true })
+      )
+      expect(response.body).toEqual({ ok: true, threadState: 'shared' })
+      expect(statements).toEqual(['INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(getResource).not.toHaveBeenCalled()
+      expect(await stateOf(mention(nextMessageId(), { sender: person.sender }))).toBe('none')
+      expect(getResource).toHaveBeenCalledTimes(2)
+    })
+
+    it('without access, under the bot post: the mention stores nothing, a plain reply does', async () => {
+      const root = nextMessageId()
+      microsoft.postedByApp(root, appA)
+      const { sender } = await linkedWithoutAccess()
+      expect(await stateOf(mention(root, { sender }))).toBe('none')
+      expect(await rows(root)).toEqual([])
+      expect(microsoft.graphCalls).toHaveLength(0)
+      expect(await stateOf(reply(root, { sender }))).toBe('sole')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(microsoft.graphCalls).toHaveLength(1)
+    })
+
+    it('without access, in a thread our other bot follows: that bot stops by its own delivery', async () => {
+      const root = nextMessageId()
+      const { sender } = await linkedWithoutAccess()
+      expect(await stateOf(mention(root), appB)).toBe('sole')
+      expect(await stateOf(mention(root, { sender }), appA)).toBe('none')
+      expect(await rows(root)).toEqual([{ ref: appB.ref, shared: false }])
+      expect(await stateOf(reply(root), appB)).toBe('sole')
+      expect(await stateOf(reply(root, { sender, namesAnotherBot: true }), appB)).toBe('shared')
+      expect(await rows(root)).toEqual([{ ref: appB.ref, shared: true }])
+    })
+
+    it('without access, before our other bot is mentioned: only that bot follows the thread', async () => {
+      const root = nextMessageId()
+      const person = stranger()
+      microsoft.postedByPerson(root)
+      expect(await stateOf(mention(root, { sender: person.sender }), appA)).toBe('none')
+      expect(microsoft.memberCalls).toHaveLength(1)
+      expect(await stateOf(mention(root), appB)).toBe('sole')
+      expect(await stateOf(reply(root, { namesAnotherBot: true }), appA)).toBe('none')
+      expect(await rows(root)).toEqual([{ ref: appB.ref, shared: false }])
+      expect(await stateOf(reply(root), appB)).toBe('sole')
     })
   })
 
@@ -372,13 +652,29 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
 
     it('an insert that commits before a failed state read keeps the row; a later reply is followed', async () => {
       const root = nextMessageId()
+      const refuse = () => {
+        throw statementRefused
+      }
+      beforeNext('SELECT', refuse, 1)
+      const { response, statements } = await post(mention(root))
+      expect(response.status).toBe(502)
+      expect(statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(await stateOf(reply(root))).toBe('sole')
+    })
+
+    it('a first mention whose first state read fails stores no row; a later mention is followed', async () => {
+      const root = nextMessageId()
+      const getResource = vi.spyOn(gateway, 'getResource')
       pg.fail = { statement: 'SELECT', error: statementRefused }
       const { response, statements } = await post(mention(root))
       expect(response.status).toBe(502)
-      expect(statements).toEqual(['INSERT', 'SELECT'])
-      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(response.body).toEqual({ error: 'teams_thread_participation_failed' })
+      expect(statements).toEqual(['SELECT'])
+      expect(getResource).not.toHaveBeenCalled()
+      expect(await rows(root)).toEqual([])
       pg.fail = null
-      expect(await stateOf(reply(root))).toBe('sole')
+      expect(await stateOf(mention(root))).toBe('sole')
     })
 
     it('known gap: after a failed share mark the thread is still followed until another bot is named again', async () => {
@@ -473,7 +769,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
         sender: member.sender,
       })
       expect(accepted.response.status).toBe(200)
-      expect(accepted.statements).toEqual(['INSERT', 'SELECT'])
+      expect(accepted.statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
     })
 
     it('accepts ids of the longest length', async () => {
@@ -501,7 +797,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(response.body).toEqual({ error: 'invalid_target_id' })
       expect(statements).toEqual([])
       const accepted = await post({ ...valid, rootId: nextMessageId(), sender: member.sender })
-      expect(accepted.statements).toEqual(['INSERT', 'SELECT'])
+      expect(accepted.statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
     })
 
     it.each<[string, Record<string, string>]>([
@@ -534,7 +830,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
         })
         .send(body)
       expect(accepted.status).toBe(200)
-      expect(pg.statements).toEqual(['INSERT', 'SELECT'])
+      expect(pg.statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
     })
   })
 
@@ -630,14 +926,17 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(microsoft.graphCalls).toHaveLength(1)
     })
 
-    it('reads the channel resource only when it reads the first message', async () => {
+    it('reads the channel resource only when it reads the first message or checks the sender', async () => {
       const getResource = vi.spyOn(gateway, 'getResource')
       const root = nextMessageId()
       expect(await stateOf(mention(root))).toBe('sole')
+      // The target, then the access check's own read.
+      expect(getResource).toHaveBeenCalledTimes(2)
       expect(await stateOf(reply(root))).toBe('sole')
-      expect(getResource).not.toHaveBeenCalled()
+      expect(await stateOf(mention(root))).toBe('sole')
+      expect(getResource).toHaveBeenCalledTimes(2)
       expect(await stateOf(reply(nextMessageId()))).toBe('none')
-      expect(getResource).toHaveBeenCalledTimes(1)
+      expect(getResource).toHaveBeenCalledTimes(3)
     })
   })
 
@@ -767,9 +1066,13 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
     })
 
-    /** Lets `ms` pass on the clock just before the next statement of a kind runs. */
-    function passBefore(statement: Statement, ms: number): void {
-      pg.before.push({ statement, run: () => void vi.setSystemTime(Date.now() + ms) })
+    function pass(ms: number): void {
+      vi.setSystemTime(Date.now() + ms)
+    }
+
+    /** Lets `ms` pass on the clock just before a statement runs (see `beforeNext`). */
+    function passBefore(statement: Statement, ms: number, skip = 0): void {
+      beforeNext(statement, () => pass(ms), skip)
     }
 
     it('answers when 3499 ms have passed', async () => {
@@ -779,11 +1082,11 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
 
     it('502 when it ends during the last statement; the row stays', async () => {
       const root = nextMessageId()
-      passBefore('SELECT', 3500)
+      passBefore('SELECT', 3500, 1)
       const { response, statements } = await post(mention(root))
       expect(response.status).toBe(502)
       expect(response.body).toEqual({ error: 'teams_thread_participation_timeout' })
-      expect(statements).toEqual(['INSERT', 'SELECT'])
+      expect(statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
       expect(await stateOf(reply(root))).toBe('sole')
     })
@@ -792,7 +1095,67 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       passBefore('INSERT', 3500)
       const { response, statements } = await post(mention(nextMessageId()))
       expect(response.status).toBe(502)
-      expect(statements).toEqual(['INSERT'])
+      expect(statements).toEqual(['SELECT', 'INSERT'])
+    })
+
+    it('502 without the access check or a row when it ends during the first state read', async () => {
+      const root = nextMessageId()
+      const getResource = vi.spyOn(gateway, 'getResource')
+      passBefore('SELECT', 3500)
+      const { response, statements } = await post(mention(root))
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({ error: 'teams_thread_participation_timeout' })
+      expect(statements).toEqual(['SELECT'])
+      expect(getResource).not.toHaveBeenCalled()
+      expect(await rows(root)).toEqual([])
+      expect(await stateOf(mention(root))).toBe('sole')
+      expect(getResource).toHaveBeenCalledTimes(2)
+    })
+
+    it('502 without a row when it ends while a sender with access is looked up; the sender is linked', async () => {
+      const root = nextMessageId()
+      const person = await newcomer(grantDirectAccess)
+      microsoft.queueMember(call => {
+        pass(3500)
+        return microsoft.storedMember(call)
+      })
+      const { response, statements } = await post(mention(root, { sender: person.sender }))
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({ error: 'teams_thread_participation_timeout' })
+      expect(statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([])
+      // Witness: the check ran to its end.
+      expect(await identities(person)).toEqual([{ userId: person.userId, disabledReason: null }])
+      expect(await accounts(person)).toEqual([{ conversation: TEAMS_CHANNEL, ref: appA.ref }])
+    })
+
+    it('502 without a row when it ends before a sender is found to have no user', async () => {
+      const root = nextMessageId()
+      const person = stranger()
+      microsoft.queueMember(call => {
+        pass(3500)
+        return microsoft.storedMember(call)
+      })
+      const { response, statements } = await post(mention(root, { sender: person.sender }))
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({ error: 'teams_thread_participation_timeout' })
+      expect(statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([])
+      expect(await remembered(person)).toEqual([{ ref: appA.ref, outcome: 'no_user_match' }])
+    })
+
+    it('502 for the time, not for the lookup, when it ends before the lookup fails', async () => {
+      const root = nextMessageId()
+      const person = await newcomer(grantDirectAccess)
+      microsoft.queueMember(() => {
+        pass(3500)
+        return Response.json({ error: { code: 'ServiceError' } }, { status: 500 })
+      })
+      const { response } = await post(mention(root, { sender: person.sender }))
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({ error: 'teams_thread_participation_timeout' })
+      expect(microsoft.memberCalls).toHaveLength(1)
+      expect(await rows(root)).toEqual([])
     })
 
     it('502 without a token request when it ends before that request', async () => {
@@ -921,7 +1284,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
     it('a caller that stops waiting does not undo the row', async () => {
       const root = nextMessageId()
       const insert = holdNext('INSERT')
-      const read = holdNext('SELECT')
+      const read = holdNext('SELECT', 1)
       const abandoned = postParticipation(app, appA, mention(root))
       let answered = false
       abandoned.end(() => {
