@@ -78,13 +78,16 @@ describe('the calls of one delivery', () => {
     )
   })
 
-  it('20 account checks leave exactly 30 name calls', async () => {
+  it.each([
+    ['a mention', true],
+    ['a reply without a mention', false],
+  ])('%s: 20 account checks leave exactly 30 name calls', async (_name, mentionedTargetBot) => {
     const people = ids('UNLINKED', 20)
     threadOf(people)
     const mentioned = ids('MENTIONED', 60)
     const { deliver } = await namesReader()
 
-    const message = (await deliver({ content: mention(mentioned) }))!
+    const message = (await deliver({ content: mention(mentioned), mentionedTargetBot }))!
 
     expect(checks()).toHaveLength(20)
     // The sender, the root's author, then the mentions in their order. The
