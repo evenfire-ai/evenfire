@@ -398,6 +398,26 @@ describeRealPostgres('exclusions on Telegram (real PostgreSQL)', () => {
       }
     )
 
+    // An older release that runs after a rollback writes such a row: it links a
+    // member without reading the exclusions.
+    it.each(['telegram', 'all_channels'])(
+      'refuses an excluded member whose row is still active (%s)',
+      async kind => {
+        await link(EXCLUDED, ACCOUNT)
+        await link(OTHER, FREE_ACCOUNT)
+        await expect(message(ACCOUNT)).resolves.toEqual(answeredAs(EXCLUDED))
+
+        await pool.query(
+          `INSERT INTO external_channel_exclusions (user_id, scope_kind) VALUES ($1, $2)`,
+          [EXCLUDED, kind]
+        )
+
+        expect(await storedRows(ACCOUNT)).toEqual([{ userId: EXCLUDED, active: true }])
+        await expect(message(ACCOUNT)).resolves.toEqual(DENIED)
+        await expect(message(FREE_ACCOUNT)).resolves.toEqual(answeredAs(OTHER))
+      }
+    )
+
     it('answers "not linked" for a disabled row when no active exclusion covers Telegram', async () => {
       const row = await link(EXCLUDED, ACCOUNT)
       await link(OTHER, FREE_ACCOUNT)
