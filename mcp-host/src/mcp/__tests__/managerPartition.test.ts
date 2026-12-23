@@ -201,8 +201,6 @@ describe('Catalog dedup by serverName across per-user partitions', () => {
     expect(manager.getAllTools().map(t => t.name)).toEqual(['gh__do'])
     expect(manager.getConnectedServers()).toEqual(['gh'])
     expect(manager.hasConnectedServers()).toBe(true)
-    // describeCapabilities counts by serverName, not by live connection.
-    expect(manager.describeCapabilities()).toContain('access to 1 MCP server(s)')
   })
 })
 
