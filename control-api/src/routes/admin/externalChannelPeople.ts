@@ -23,9 +23,9 @@ export function createAdminExternalChannelPeopleRouter(gateway: K8sGateway): Rou
       const ns = config.communicationChannelsNamespace
       const name = req.params.name
       const channel = (await gateway.getResource('communicationchannels', name, ns)) as {
-        spec: { telegram?: TelegramConversationEntry[] }
+        spec?: { telegram?: TelegramConversationEntry[] }
       }
-      res.status(200).json(await listLinkedPeople(`${ns}/${name}`, channel.spec.telegram ?? []))
+      res.status(200).json(await listLinkedPeople(`${ns}/${name}`, channel.spec?.telegram ?? []))
     })
   )
 
