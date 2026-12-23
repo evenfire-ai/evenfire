@@ -16,6 +16,7 @@ import {
 import { loopInjectedUserMessage } from '../../core/orchestration/toolUseLoopMessages'
 import { type ChannelProfile, buildTurnContextBlock } from '../../core/orchestration/turnContext'
 import type { Attachment, ChatMessage } from '../../core/types'
+import { MessageQueue } from '../../queue'
 import type { IncomingMessage } from '../../server/types'
 import type { TaskExecutorDeps } from '../taskExecutor'
 import { workflowIntentText } from '../workflowIntentText'
@@ -159,6 +160,13 @@ const cases: Array<{ name: string; message: IncomingMessage }> = [
   {
     name: 'only a readable text',
     message: slackMessage({ content: NAMES.content, readableContent: NAMES.readableContent }),
+  },
+  {
+    name: 'a request that starts by calling everyone here',
+    message: slackMessage({
+      content: '<!here> run my-workflow recipe',
+      readableContent: '@here run my-workflow recipe',
+    }),
   },
   {
     name: 'an image named like the readable text',
@@ -513,4 +521,32 @@ describe('workflowIntentText', () => {
       )
     })
   })
+})
+
+describe('a scheduled turn', () => {
+  it.each([true, false])(
+    'the name of its creator is no request, prompt cache %s',
+    async promptCache => {
+      appConfig.promptCacheEnabled = promptCache
+      const askOnce: Respond = index => (index === 0 ? askShell : { content: 'done' })
+      const { requests } = await runTurn(
+        new MessageQueue().createTaskFromCron('cron-job-1', 'Post the summary', {
+          channelType: 'slack',
+          channelId: 'C0CONTEXT',
+          sender: SENDER_ID,
+          senderName: HOSTILE,
+        }),
+        askOnce
+      )
+      expect(requestText(requests[0]!)).toContain(quotePromptValue(HOSTILE))
+      const checked = takeCheckedTexts()
+      expect(checked).toHaveLength(1)
+      expect(checked[0]).toContain('Scheduled task triggered: cron-job-1')
+      expect(checked[0]).not.toContain(HOSTILE)
+
+      // The same words sent as a message do reach the checks.
+      await runTurn(channelTask(slackMessage({ content: HOSTILE, senderName: 'Ana' })), askOnce)
+      expect(takeCheckedTexts()).toEqual([expect.stringContaining(HOSTILE)])
+    }
+  )
 })

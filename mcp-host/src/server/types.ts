@@ -196,7 +196,8 @@ export interface IncomingMessage {
   /**
    * The name channel-reader shows for `sender`, which stays the identity. The
    * person chooses it: quote it. Accepted under the same condition as
-   * `channelContext`.
+   * `channelContext`. A scheduled turn has the name of who created its job
+   * (`CronJob.origin.senderName`).
    */
   senderName?: string
   timestamp: string

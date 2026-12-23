@@ -162,6 +162,11 @@ export interface CronJob {
     channelId: string
     sender: string
     /**
+     * The name the creator had on a Slack turn, so the job's turns can say who
+     * asked for it. It is the name of that moment: nothing looks it up again.
+     */
+    senderName?: string
+    /**
      * The creating task's provider target, so the job's turns derive the
      * session channel id of their origin's CommunicationChannel.
      */

@@ -1,7 +1,8 @@
 /**
  * What cron_manage tells the model about where a job came from. A job created
- * from Slack shows no sender id and no channel id; the stored job keeps both,
- * and its owner still finds it. Another channel's job shows them.
+ * from Slack shows no sender id, no sender name and no channel id; the stored
+ * job keeps them, its turns show the name, and its owner still finds it. Another
+ * channel's job shows its ids.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CHANNEL_ID, SENDER_ID, slackMessage } from '../../../agent/__tests__/channelTurnHarness'
@@ -93,6 +94,29 @@ describe('cron_manage origin', () => {
       ...ORIGIN,
       providerTarget: PROVIDER_TARGET,
     })
+  })
+
+  it('a job keeps the name of its creator, for its turns and not for the output', async () => {
+    const { texts, jobs, stored } = await outputs({ ...fromSlack(), senderName: 'Ana López' })
+    for (const job of jobs) {
+      expect(job.origin).toEqual({ channelType: 'slack', providerTarget: PROVIDER_TARGET })
+    }
+    for (const text of texts) expect(text).not.toContain('Ana')
+    expect(stored.origin).toEqual({
+      channelType: 'slack',
+      ...ORIGIN,
+      senderName: 'Ana López',
+      providerTarget: PROVIDER_TARGET,
+    })
+  })
+
+  it('a job created by a scheduled turn keeps the name of the first creator', async () => {
+    const first = await outputs({ ...fromSlack(), senderName: 'Ana López' })
+    const task = new MessageQueue().createTaskFromCron('job-1', 'Plan more', first.stored.origin)
+
+    const second = await outputs(task.sourceMessage!)
+
+    expect(second.stored.origin).toEqual(first.stored.origin)
   })
 
   it('a job from Telegram shows them as before', async () => {

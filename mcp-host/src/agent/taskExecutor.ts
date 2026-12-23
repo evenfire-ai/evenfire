@@ -1793,7 +1793,9 @@ export class TaskExecutor {
    * The sender as the model reads it: the name in the chat, else the Evenfire
    * name, else the id. A name is chosen by the person, so it is shown as one
    * quoted literal. A scheduled turn created from Slack has no
-   * `providerIdentity`: nobody sent it, and its `sender` is only a Slack id.
+   * `providerIdentity`: nobody sent it. It shows the name of who created the
+   * job, or nothing when the job has none, because its `sender` is only a
+   * Slack id.
    */
   private modelSender(): string | null {
     const source = this.task.sourceMessage
