@@ -633,6 +633,12 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       })
 
       expect(await unlinkedAccountIds()).toEqual(['U0RECENT'])
+
+      // An ended link is no link: the sender is listed again.
+      await pool.query(
+        `UPDATE external_channel_identities SET disabled_at = now(), disabled_reason = 'user_unlink'`
+      )
+      expect(await unlinkedAccountIds()).toEqual(['U0ANA', 'U0RECENT'])
     })
 
     it('names the matched user of a refused lookup only while that user is active', async () => {
