@@ -65,6 +65,9 @@
 #     Slack on over a stored credentials Secret (auth.test for that token and
 #     for the stored token of each other Slack channel of the namespace); no
 #     other save runs it;
+#   - the email permission check of a create or a spec PUT that opens a channel
+#     with Slack on to everyone, or that moves an open one to another agent
+#     (auth.test for that channel's token);
 #   - the approval reader's verify-signature route (auth.test, for a request
 #     that needs the bot's user id and finds none cached, and users.info for the
 #     ids named in a thread the bot follows alone);
