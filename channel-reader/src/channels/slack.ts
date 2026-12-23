@@ -499,9 +499,10 @@ export class SlackAdapter implements ChannelAdapter {
   > = new Map()
   /**
    * No `users.info` call for a name starts before this time (ms, 0 = no pause):
-   * Slack refused such a call and said how long to wait. Slack counts names and
-   * the account checks of a context read against one limit, and a sender whose
-   * check gets no answer is left out of the read, so names wait and checks do not.
+   * Slack refused a `users.info` call, for a name or for an account check of a
+   * context read, and said how long to wait. Slack counts both against one limit,
+   * and a sender whose check gets no answer is left out of the read, so names
+   * wait and checks do not.
    */
   private userNamesPausedUntil = 0
   private channelIdByNameCache: Map<string, string> = new Map()

@@ -3173,9 +3173,9 @@ export class ChannelReader {
         }
 
         // Every other Slack message is named here, right before the forward.
-        // mcp-host takes the names and what each mention is only beside a provider
-        // identity, which every hand-off carries; only a hand-built message can
-        // lack it.
+        // mcp-host takes the names, what each mention is and where the message was
+        // sent only beside a provider identity, which every hand-off carries; only
+        // a hand-built message can lack it.
         if (msg.channelType === 'slack' && msg.providerIdentity) {
           slackNames ??= await nameSlackDelivery(
             {

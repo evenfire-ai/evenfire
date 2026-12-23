@@ -15,9 +15,9 @@
 // channel-reader's context read of a mention from `context` in envelopes.json,
 // and users.info also answers its lookups of the senders mcp-host did not
 // classify and of the names it shows (logged with the user id and the HTTP
-// method). `conversations.info` answers channel-reader's lookup of the name of a
-// channel a text mentions; every channel it knows is public. Any other method is
-// an unknown_method answer.
+// method). `conversations.info` answers channel-reader's lookup of the channel a
+// message was sent in and of a channel a text mentions; every channel it knows is
+// public. Any other method is an unknown_method answer.
 //
 // `node server.cjs replay <runEpochSeconds>` is run inside the pod with
 // `kubectl exec`. It POSTs every envelope of envelopes.json, in order, to the
@@ -327,8 +327,8 @@ function contextReadAnswer(fixture, appsConfig, runEpoch, method, token, fields)
   return { app, body: { ok: true, messages, has_more: false, response_metadata: { next_cursor: '' } } }
 }
 
-// The answer to conversations.info: channel-reader asks for the name of a
-// channel a text mentions. Every fixture channel is public.
+// The answer to conversations.info: channel-reader asks for the channel a message
+// was sent in and for a channel a text mentions. Every fixture channel is public.
 function channelInfoAnswer(fixture, appsConfig, token, channelId) {
   const app = appOfToken(appsConfig, token)
   if (!app) return { app: null, body: { ok: false, error: 'invalid_auth' } }
