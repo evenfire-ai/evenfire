@@ -20,6 +20,21 @@ const contract = JSON.parse(
   )
 ) as { accepted: Answer; refusals: Record<string, Answer> }
 
+type Spec = Record<string, unknown>
+type Exchange = { body: { spec: Spec }; answer: Answer }
+/** The page builds the same bodies in its own contract test. */
+const visit = JSON.parse(
+  readFileSync(
+    new URL('../../tests/contracts/communication-channel-settings-save.json', import.meta.url),
+    'utf8'
+  )
+) as {
+  stored: { spec: Spec }
+  save: Exchange
+  confirmed: { channelId: string }
+  deletion: Exchange
+}
+
 const state = vi.hoisted(() => ({
   missing: new Set<string>(),
   slackVerdict: { kind: 'unique' } as SlackAppPerChannelVerdict,
@@ -139,6 +154,40 @@ const refusedSaves: Record<string, () => PromiseLike<Answer>> = {
     return put({ spec: SPEC, accessChange: {}, settingsBase: {} })
   },
 }
+
+describe('a visit to the edit page', () => {
+  /** Kubernetes sets the rest of the metadata, and it changes on every write. */
+  const answered = ({ status, body }: Answer) => {
+    const { name } = body.metadata as { name: string }
+    return { status, body: { ...body, metadata: { name } } }
+  }
+
+  it('stores the settings of the save and deletes only the named conversation', async () => {
+    cluster.setSpec('support', visit.stored.spec)
+
+    const saved = await put(visit.save.body)
+    expect(answered(saved)).toEqual(visit.save.answer)
+    expect(cluster.spec('support')).toEqual(visit.save.answer.body.spec)
+
+    const telegram = [...(saved.body.spec.telegram as unknown[]), visit.confirmed]
+    cluster.setSpec('support', { ...saved.body.spec, telegram })
+
+    const deleted = await put(visit.deletion.body)
+    expect(answered(deleted)).toEqual(visit.deletion.answer)
+    expect(cluster.spec('support')).toEqual(visit.deletion.answer.body.spec)
+  })
+
+  it('refuses the same save again, because its base is no longer the stored one', async () => {
+    cluster.setSpec('support', visit.stored.spec)
+    expect((await put(visit.save.body)).status).toBe(200)
+
+    const again = await put(visit.save.body)
+    expect({ status: again.status, body: again.body }).toEqual(
+      contract.refusals.settings_base_changed
+    )
+    expect(cluster.spec('support')).toEqual(visit.save.answer.body.spec)
+  })
+})
 
 describe('the answers of a channel access save', () => {
   it('has a save for every refusal of the contract', () => {

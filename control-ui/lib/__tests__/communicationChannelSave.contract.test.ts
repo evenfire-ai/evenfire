@@ -9,19 +9,30 @@ import {
   grantedEveryoneText,
 } from '@constants/communicationChannelAccess'
 import { formatApiError } from '../api'
-import { type ChannelSaveAnswer, NEW_CHANNEL_ACCESS } from '../communicationChannelAccess'
 import {
+  type ChannelSaveAnswer,
+  NEW_CHANNEL_ACCESS,
+  accessAfterAcceptedSave,
+  buildAccessChange,
+  resetChannelAccess,
+  storedChannelAccess,
+} from '../communicationChannelAccess'
+import {
+  type CommunicationChannelDraftState,
   buildCommunicationChannelSpec,
   createCommunicationChannelDraft,
 } from '../communicationChannelEdit'
 import {
+  type ConversationRemoval,
   buildChannelSaveBody,
   buildConversationDeletionBody,
   channelWriteErrorText,
   channelWriteFailure,
   draftWithoutConversation,
+  storedChannelOfAnswer,
   unprocessedAccessText,
 } from '../communicationChannelSave'
+import type { CommunicationChannelItem } from '../communicationChannels'
 
 /** control-api's contract test gets the same answers from the route. */
 type Answer = { status: number; body: Record<string, unknown> }
@@ -33,6 +44,20 @@ const contract = JSON.parse(
 ) as {
   accepted: { status: number; body: ChannelSaveAnswer }
   refusals: Record<string, Answer>
+}
+
+/** control-api's contract test sends the same bodies to the route. */
+const visit = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../tests/contracts/communication-channel-settings-save.json'),
+    'utf8'
+  )
+) as {
+  stored: CommunicationChannelItem
+  edit: Partial<CommunicationChannelDraftState>
+  save: { body: unknown; answer: Answer }
+  deleted: ConversationRemoval
+  deletion: { body: unknown }
 }
 
 const UNKNOWN_OUTCOME = 'Reload the page.'
@@ -164,5 +189,27 @@ describe('the body of a channel save and of a conversation deletion', () => {
     expect(body.settingsBase).toStrictEqual(
       buildChannelSaveBody({ stored, draft, access, accessChange: {} }).settingsBase
     )
+  })
+
+  it('is what the route gets from a save and from the deletion that follows it', () => {
+    const { stored, edit, save, deleted, deletion } = visit
+    const accessState = resetChannelAccess(storedChannelAccess(stored), false)
+    const saveBody = buildChannelSaveBody({
+      stored,
+      draft: { ...createCommunicationChannelDraft(stored), ...edit },
+      access: accessAfterAcceptedSave(accessState),
+      accessChange: buildAccessChange(accessState),
+    })
+    // As the request carries it: JSON has no undefined values.
+    expect(JSON.parse(JSON.stringify(saveBody))).toStrictEqual(save.body)
+
+    const answered = storedChannelOfAnswer(save.answer.body)!
+    const deletionBody = buildConversationDeletionBody({
+      stored: answered,
+      draft: draftWithoutConversation(createCommunicationChannelDraft(answered), deleted),
+      access: storedChannelAccess(answered),
+      conversation: deleted,
+    })
+    expect(JSON.parse(JSON.stringify(deletionBody))).toStrictEqual(deletion.body)
   })
 })
