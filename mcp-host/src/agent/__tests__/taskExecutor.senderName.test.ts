@@ -11,7 +11,7 @@ import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { MessageQueue } from '../../queue'
 import { HelperCapacity } from '../../subAgents/capacity'
 import { HelperModelGate } from '../../subAgents/modelGate'
-import { NAMES_SENTENCE } from '../channelContext'
+import { NAMES_SENTENCE, SCHEDULED_SENTENCE } from '../channelContext'
 import { buildHelperLoop } from '../helperLoopBuilder'
 import {
   CHANNEL_ID,
@@ -74,6 +74,14 @@ describe('without a name', () => {
   })
 })
 
+describe('a message somebody sent', () => {
+  it('is not called a scheduled task', async () => {
+    const { requests } = await runTurn(channelTask(slackMessage({ senderName: 'Ana López' })))
+    expect(requestText(requests[0])).toContain(`sender: ${quotePromptValue('Ana López')}`)
+    expect(requestText(requests[0])).not.toContain(SCHEDULED_SENTENCE)
+  })
+})
+
 describe('scheduled turn and helper', () => {
   it.each([true, false])(
     'a scheduled turn shows the quoted name of who created the job, prompt cache %s',
@@ -94,6 +102,7 @@ describe('scheduled turn and helper', () => {
           : `Message received from slack channel (sender: ${quotePromptValue(HOSTILE)}).`
       )
       if (promptCache) expect(text).toContain('\ncron_job: cron-job-1\n')
+      expect(text).toContain(`${SCHEDULED_SENTENCE}\n${NAMES_SENTENCE}`)
       expect(text.split(NAMES_SENTENCE)).toHaveLength(2)
       expect(text).not.toContain(SENDER_ID)
       expect(text).not.toContain('\u202e')
@@ -115,6 +124,8 @@ describe('scheduled turn and helper', () => {
       expect(text).toContain(
         promptCache ? '\nchannel: slack\n' : 'Message received from slack channel.'
       )
+      expect(text).toContain(NAMES_SENTENCE)
+      expect(text).not.toContain(SCHEDULED_SENTENCE)
       expect(text).not.toContain(SENDER_ID)
       expect(text).not.toContain('sender: ')
       // The identity itself is untouched: ownership and delivery read it.

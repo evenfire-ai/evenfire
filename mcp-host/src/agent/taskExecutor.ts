@@ -236,6 +236,7 @@ import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
 import {
   NAMES_SENTENCE,
+  SCHEDULED_SENTENCE,
   conversationSentence,
   namesText,
   renderChannelContextBlock,
@@ -1770,7 +1771,8 @@ export class TaskExecutor {
    * served with, or only the text about names and the mentions of the member's
    * own message when it carries no channel context (a direct message, a
    * scheduled turn, a cold resume). Where the message was sent stands first, when
-   * channel-reader said it. Other channels get nothing.
+   * channel-reader said it; on a scheduled turn that shows a name, whose name it
+   * is. Other channels get nothing.
    */
   private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
     const source = this.task.sourceMessage
@@ -1789,9 +1791,12 @@ export class TaskExecutor {
           ownMentions
         )
       : namesText(ownMentions, [], false)
-    loopConfig.modelOnlyContext = source.channelConversation
-      ? `${conversationSentence(source.channelConversation)}\n${text}`
-      : text
+    const scheduledByName = this.task.source === 'cron' && source.senderName !== undefined
+    loopConfig.modelOnlyContext = [
+      ...(source.channelConversation ? [conversationSentence(source.channelConversation)] : []),
+      ...(scheduledByName ? [SCHEDULED_SENTENCE] : []),
+      text,
+    ].join('\n')
   }
 
   /**

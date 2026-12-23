@@ -86,8 +86,15 @@ export function conversationSentence(conversation: ChannelConversation): string 
   }
 }
 
+/**
+ * Goes with a scheduled turn that shows a name. Without it the model answers
+ * that it does not know who created the task.
+ */
+export const SCHEDULED_SENTENCE =
+  'A scheduled task started this turn, not a message. The sender of this turn is the person who created the task.'
+
 export const THREADS_SENTENCE =
-  'You do not see the replies inside the threads of this channel, except those also sent to the channel. If someone asks about a thread, say that you may not see all its replies from this message and ask to be mentioned inside that thread.'
+  'You do not see the replies inside the threads of this channel, except those also sent to the channel. When someone asks about a thread, always do both: say that you may not see all its replies from this message, and ask to be mentioned inside that thread.'
 
 export const COUNTING_SENTENCE =
   'Lines that start with a parenthesis are notes for you: do not quote them or their numbers. If the gap matters to your answer, say in plain words that part of the conversation may not be visible to you.'
