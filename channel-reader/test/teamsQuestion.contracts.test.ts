@@ -6,7 +6,10 @@
  * compiles src/ alone and the other two services are not under it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { validateTeamsChannelContext } from '../../mcp-host/src/server/channelContextValidation'
+import {
+  isChannelName,
+  validateTeamsChannelContext,
+} from '../../mcp-host/src/server/channelContextValidation'
 import { handoffTeamsMessageToChannelReader } from '../../workflow-approval-request-reader/src/channelReaderClient.js'
 import type { ReaderConfig } from '../../workflow-approval-request-reader/src/config.js'
 import { normalizeTeamsMessage } from '../../workflow-approval-request-reader/src/decisionHandler.js'
@@ -57,7 +60,12 @@ const questionOver = (author: Record<string, unknown>) =>
     { attachments: [graphQuoteAttachment(QUOTED_ID, author, 'the quoted text')] }
   )
 
-const ROOT = graphMessage(TEAMS_ACTIVITY.threadRootId, ana, '<p>Shall we ship B?</p>')
+const ROOT = graphMessage(
+  TEAMS_ACTIVITY.threadRootId,
+  ana,
+  '<p>Shall we ship <a href="https://example.com/b">B</a>?</p>',
+  { subject: 'Release' }
+)
 const EARLIER = [
   graphMessage('1700000000030', guest, '<p>a text of a guest</p>'),
   graphMessage('1700000000020', thisBot, '<p>Noted.</p>'),
@@ -170,7 +178,13 @@ describe('a captured question, from the approval reader to mcp-host', () => {
         },
       ],
     })
-    expect((context.messages as unknown[]).length).toBe(scope === 'thread' ? 3 : 2)
+    const messages = context.messages as Array<{ text: string }>
+    expect(messages.length).toBe(scope === 'thread' ? 3 : 2)
+    if (scope === 'thread') {
+      expect(messages[0]!.text).toBe('[title: "Release"]\nShall we ship B (https://example.com/b)?')
+    }
+    expect(body.senderName).toBe(TEAMS_GRAPH.senderName)
+    expect(isChannelName(body.senderName)).toBe(true)
     expect(JSON.stringify(body)).not.toContain('a text of a guest')
   })
 
