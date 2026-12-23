@@ -129,6 +129,15 @@ const refusedSaves: Record<string, () => PromiseLike<Answer>> = {
       httpStatus: null,
       retryAfterSeconds: null,
     }),
+  settings_base_changed: () =>
+    put({ spec: SPEC, accessChange: {}, settingsBase: { slackSettings: { botHandle: 'Old' } } }),
+  provider_has_conversations: () => {
+    cluster.setSpec('support', {
+      ...STORED,
+      telegram: [{ channelId: '-1', chatType: 'group' }],
+    })
+    return put({ spec: SPEC, accessChange: {}, settingsBase: {} })
+  },
 }
 
 describe('the answers of a channel access save', () => {
