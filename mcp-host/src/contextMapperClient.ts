@@ -5,6 +5,7 @@
  * doesn't need direct K8s access to McpServer resources.
  */
 import { CONTEXT_MAPPER_REQUEST_TIMEOUT_MS, config } from './config'
+import { logger } from './logger'
 import { McpServerInfo } from './types'
 
 export interface McpServersResponse {
@@ -287,7 +288,7 @@ export class ContextMapperClient {
       const response = await this.fetch(`${this.baseUrl}/ready`)
       return response.ok
     } catch {
-      console.error('[ContextMapper] Health check failed (reason=transport)')
+      logger.error({ component: 'ContextMapper', reason: 'transport' }, 'Health check failed')
       return false
     }
   }
@@ -300,7 +301,11 @@ export class ContextMapperClient {
   async listServersForHost(): Promise<McpServerInfo[]> {
     const response = await this.protectedFetch('/api/v2/hosts/self/mcpservers', 'inventory')
     const data = decodeInventoryResponse(await response.json())
-    console.log(`[ContextMapper] Received ${data.servers.length} authorized MCP server(s)`)
+    // The Host restart lane reads this message with its count.
+    logger.info(
+      { component: 'ContextMapper' },
+      `Received ${data.servers.length} authorized MCP server(s)`
+    )
     return data.servers
   }
 

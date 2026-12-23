@@ -2,6 +2,7 @@ import {
   type ContextMapperClient,
   isContextMapperAuthorityRevocation,
 } from '../contextMapperClient'
+import { logger } from '../logger'
 import type { McpServerInfo } from '../types'
 import type { McpAdmissionControl, McpAdmissionOutcome } from './manager'
 
@@ -30,7 +31,7 @@ export async function runAuthoritativeMcpInitialization(options: {
       return
     }
 
-    console.log(`[Main] Waiting for Context Mapper... (${attempt}/${maxRetries})`)
+    logger.info({ component: 'Main', attempt, maxRetries }, 'Waiting for Context Mapper...')
     if (attempt < maxRetries) {
       await sleep(2000)
     }
@@ -281,7 +282,7 @@ export class AuthoritativeMcpFleetCoordinator {
       if (pending?.lease.isCurrent(serverName)) {
         const next = this.startAdmission(serverName, byName, slot, pending)
         void next.catch(error => {
-          console.error(`[Main] MCP queued admission failed: ${serverName}`, error)
+          logger.error({ component: 'Main', serverName, err: error }, 'MCP queued admission failed')
         })
       } else {
         byName.delete(serverName)
@@ -336,7 +337,7 @@ export class AuthoritativeMcpFleetCoordinator {
     let task!: Promise<void>
     task = this.withPermit('cleanup', () => this.runCleanupWithTimeout(cleanup))
       .catch(error => {
-        console.error('[Main] MCP detached client cleanup failed:', error)
+        logger.error({ component: 'Main', err: error }, 'MCP detached client cleanup failed')
       })
       .finally(() => {
         this.cleanupTasks.delete(task)
@@ -360,8 +361,9 @@ export class AuthoritativeMcpFleetCoordinator {
     try {
       const result = await Promise.race([admissionsDrained, timeout])
       if (result === timedOut) {
-        console.warn(
-          `[Main] MCP admission drain exceeded ${this.admissionDrainTimeoutMs}ms; abandoning transport wait`
+        logger.warn(
+          { component: 'Main', timeoutMs: this.admissionDrainTimeoutMs },
+          'MCP admission drain exceeded its timeout; abandoning transport wait'
         )
       }
     } finally {
@@ -388,8 +390,9 @@ export class AuthoritativeMcpFleetCoordinator {
     try {
       const result = await Promise.race([cleanupResult, timeoutResult])
       if (result === timedOut) {
-        console.warn(
-          `[Main] MCP detached client cleanup exceeded ${this.cleanupTimeoutMs}ms; abandoning wait`
+        logger.warn(
+          { component: 'Main', timeoutMs: this.cleanupTimeoutMs },
+          'MCP detached client cleanup exceeded its timeout; abandoning wait'
         )
       }
     } finally {
@@ -563,9 +566,15 @@ export async function replaceAuthoritativeMcpFleet<
         nextManager.recordAdmissionFailure(server, error)
         admissionFailures.push(error)
         if (isContextMapperAuthorityRevocation(error)) {
-          console.error('[Main] MCP credential admission rejected (reason=authority_revoked)')
+          logger.error(
+            { component: 'Main', reason: 'authority_revoked' },
+            'MCP credential admission rejected'
+          )
         } else {
-          console.error(`[Main] MCP server admission failed; will retry: ${server.name}`, error)
+          logger.error(
+            { component: 'Main', serverName: server.name, err: error },
+            'MCP server admission failed; will retry'
+          )
         }
         return
       }
@@ -585,7 +594,10 @@ export async function replaceAuthoritativeMcpFleet<
         // addServer owns connection-failure status. Avoid recording the same
         // transition twice while keeping the desired revision retryable.
         admissionFailures.push(error)
-        console.error(`[Main] MCP server admission failed; will retry: ${server.name}`, error)
+        logger.error(
+          { component: 'Main', serverName: server.name, err: error },
+          'MCP server admission failed; will retry'
+        )
       }
     }
 
@@ -600,7 +612,10 @@ export async function replaceAuthoritativeMcpFleet<
     )
     if (coldStart && coordinator.reconcilesInBackground) {
       void reconciliation.catch(error => {
-        console.error('[Main] MCP background cold-start reconciliation failed:', error)
+        logger.error(
+          { component: 'Main', err: error },
+          'MCP background cold-start reconciliation failed'
+        )
       })
       return
     }
@@ -631,7 +646,10 @@ export async function replaceAuthoritativeMcpFleet<
     try {
       await nextManager.disconnectAll()
     } catch (cleanupError) {
-      console.error('[Main] Failed to clean up rejected MCP fleet candidate:', cleanupError)
+      logger.error(
+        { component: 'Main', err: cleanupError },
+        'Failed to clean up rejected MCP fleet candidate'
+      )
     }
     throw error
   }
@@ -643,7 +661,10 @@ export async function replaceAuthoritativeMcpFleet<
     try {
       await options.previousManager.disconnectAll()
     } catch (cleanupError) {
-      console.error('[Main] Failed to retire previous MCP fleet after replacement:', cleanupError)
+      logger.error(
+        { component: 'Main', err: cleanupError },
+        'Failed to retire previous MCP fleet after replacement'
+      )
     }
   }
 }
@@ -882,7 +903,10 @@ export async function reconcileAuthoritativeMcpSnapshot(options: {
             options.serverState.delete(name)
           }
         } catch (error) {
-          console.error(`[Main] MCP server deletion failed; will retry: ${name}`, error)
+          logger.error(
+            { component: 'Main', serverName: name, err: error },
+            'MCP server deletion failed; will retry'
+          )
         }
       })
     }
@@ -894,7 +918,10 @@ export async function reconcileAuthoritativeMcpSnapshot(options: {
           reconcileServer(server, isCurrent)
         )
       } catch (error) {
-        console.error(`[Main] MCP server reconciliation failed; will retry: ${server.name}`, error)
+        logger.error(
+          { component: 'Main', serverName: server.name, err: error },
+          'MCP server reconciliation failed; will retry'
+        )
       }
     })
   }
@@ -906,7 +933,10 @@ export async function reconcileAuthoritativeMcpSnapshot(options: {
   const reconciliation = runMcpFleetEffects(effects, maxConcurrency, effect => effect())
   if (coordinator.reconcilesInBackground) {
     void reconciliation.catch(error => {
-      console.error('[Main] MCP background snapshot reconciliation failed:', error)
+      logger.error(
+        { component: 'Main', err: error },
+        'MCP background snapshot reconciliation failed'
+      )
     })
     return
   }

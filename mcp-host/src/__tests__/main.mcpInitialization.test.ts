@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { config } from '../config'
 import { ContextMapperRequestError } from '../contextMapperClient'
+import { logger } from '../logger'
 import {
   admitDevelopmentMcpServers,
   createCoalescedPollRunner,
@@ -413,7 +414,7 @@ describe('AuthoritativeMcpFleetCoordinator scheduling', () => {
   it('observes manager-scheduled cleanup rejection and drains the tracked task', async () => {
     const { McpClient } = await import('../mcp/client')
     const error = new Error('cleanup rejected')
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {})
     const connect = vi.spyOn(McpClient.prototype, 'connect').mockResolvedValue(undefined)
     const retire = vi.spyOn(McpClient.prototype, 'retire').mockReturnValue(async () => {
       throw error
@@ -426,7 +427,10 @@ describe('AuthoritativeMcpFleetCoordinator scheduling', () => {
     await manager.close(cleanup => coordinator.scheduleCleanup(cleanup))
     await coordinator.drainCleanups()
 
-    expect(errorSpy).toHaveBeenCalledWith('[Main] MCP detached client cleanup failed:', error)
+    expect(errorSpy).toHaveBeenCalledWith(
+      { component: 'Main', err: error },
+      'MCP detached client cleanup failed'
+    )
     expect(retire).toHaveBeenCalledTimes(1)
     connect.mockRestore()
     retire.mockRestore()
@@ -481,7 +485,7 @@ describe('AuthoritativeMcpFleetCoordinator scheduling', () => {
 
   it('bounds shutdown admission drain when transport connect never settles', async () => {
     vi.useFakeTimers()
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {})
     try {
       const coordinator = new AuthoritativeMcpFleetCoordinator(1, 1, true, 30_000, 25)
       const manager = {}
@@ -496,7 +500,8 @@ describe('AuthoritativeMcpFleetCoordinator scheduling', () => {
       await drain
 
       expect(warnSpy).toHaveBeenCalledWith(
-        '[Main] MCP admission drain exceeded 25ms; abandoning transport wait'
+        { component: 'Main', timeoutMs: 25 },
+        'MCP admission drain exceeded its timeout; abandoning transport wait'
       )
     } finally {
       warnSpy.mockRestore()
