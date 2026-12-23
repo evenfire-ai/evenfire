@@ -6,6 +6,7 @@ import { recheckEmailLinkIfDue } from './externalChannelEmailLinkRecheck.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import { enterLookupGate, settleLookup } from './externalChannelLookupPause.js'
 import type {
+  ChannelResource,
   ExternalChannelIdentityKey,
   ExternalChannelLookupOutcome,
   ExternalChannelMediumAdapter,
@@ -74,7 +75,8 @@ export type ResolveExternalChannelSenderInput = {
 export type ResolveExternalChannelSenderDeps = { gateway: K8sGateway }
 
 export type ResolveExternalChannelSenderResult =
-  | { ok: true; userId: string }
+  /** `channel`: the receiving channel, as the access check of this resolve read it. */
+  | { ok: true; userId: string; channel: ChannelResource }
   | {
       ok: false
       status: 403 | 404 | 502
@@ -232,7 +234,12 @@ export async function resolveExternalChannelSender(
     // The remembered user only decides whether a new lookup is worth a provider
     // call. Who gets linked is always the match of the lookup below.
     if (
-      !(await canAccessReceivingChannel(deps.gateway, adapter, remembered.matchedUserId, channel))
+      !(await readAccessibleReceivingChannel(
+        deps.gateway,
+        adapter,
+        remembered.matchedUserId,
+        channel
+      ))
     ) {
       return ACCESS_DENIED
     }
@@ -286,7 +293,13 @@ export async function resolveExternalChannelSender(
       }
       // The access read comes before any write: a read that throws leaves
       // nothing, and a denied user leaves no identity and no account row.
-      if (!(await canAccessReceivingChannel(deps.gateway, adapter, matchedUserId, channel))) {
+      const accessibleChannel = await readAccessibleReceivingChannel(
+        deps.gateway,
+        adapter,
+        matchedUserId,
+        channel
+      )
+      if (!accessibleChannel) {
         await rememberSender(channel.ref, adapter, key, {
           outcome: 'match_denied',
           matchedUserId,
@@ -316,7 +329,7 @@ export async function resolveExternalChannelSender(
               `${adapter.medium} email link created`
             )
           }
-          return { ok: true, userId: matchedUserId }
+          return { ok: true, userId: matchedUserId, channel: accessibleChannel }
         case 'held':
           return finishResolve(input, deps, adapter, link.userId, null)
         case 'refused':
@@ -336,13 +349,13 @@ export async function resolveExternalChannelSender(
   }
 }
 
-function canAccessReceivingChannel(
+function readAccessibleReceivingChannel(
   gateway: K8sGateway,
   adapter: ExternalChannelMediumAdapter,
   userId: string,
   channel: ReceivingChannel
-): Promise<boolean> {
-  return adapter.canAccessChannel({
+): Promise<ChannelResource | null> {
+  return adapter.readAccessibleChannel({
     gateway,
     userId,
     hostRef: channel.hostRef,
@@ -359,10 +372,15 @@ async function finishResolve(
   stepOneRef: string | null
 ): Promise<ResolveExternalChannelSenderResult> {
   const { channel } = receivingChannel(input.providerTarget)
-  if (!channel || !(await canAccessReceivingChannel(deps.gateway, adapter, userId, channel))) {
-    return ACCESS_DENIED
-  }
-  if (stepOneRef === channel.ref) return { ok: true, userId }
+  if (!channel) return ACCESS_DENIED
+  const accessibleChannel = await readAccessibleReceivingChannel(
+    deps.gateway,
+    adapter,
+    userId,
+    channel
+  )
+  if (!accessibleChannel) return ACCESS_DENIED
+  if (stepOneRef === channel.ref) return { ok: true, userId, channel: accessibleChannel }
   const key = adapter.identityKey({
     providerWorkspaceId: input.providerWorkspaceId,
     providerUserId: input.providerUserId,
@@ -385,10 +403,11 @@ async function finishResolve(
     providerChannelId: input.providerChannelId,
     communicationChannelRef: channel.ref,
   })
-  return projected ? { ok: true, userId } : NOT_FOUND
+  return projected ? { ok: true, userId, channel: accessibleChannel } : NOT_FOUND
 }
 
-async function findActiveIdentityUser(
+/** The active user of the key's active identity, read only: no recheck and no email lookup. */
+export async function findActiveIdentityUser(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
   key: ExternalChannelIdentityKey

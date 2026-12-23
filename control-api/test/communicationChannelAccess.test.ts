@@ -6,13 +6,13 @@ import {
 } from '../src/services/communicationChannelAccess.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import {
+  readAccessibleSlackChannel,
   resolveSlackProviderEventTarget,
-  userCanAccessSlackCommunicationChannel,
 } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
 import {
   listTeamsApprovalTargets,
+  readAccessibleTeamsChannel,
   resolveTeamsProviderEventTarget,
-  userCanAccessTeamsCommunicationChannel,
 } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
 import {
   listTelegramApprovalTargets,
@@ -42,7 +42,8 @@ const PROVIDERS = [
   {
     medium: 'slack',
     settings: { slackSettings: { workspaceId: 'T0FIXTURE1' } },
-    canAccess: userCanAccessSlackCommunicationChannel,
+    canAccess: async (params: Parameters<typeof readAccessibleSlackChannel>[0]) =>
+      (await readAccessibleSlackChannel(params)) !== null,
   },
   {
     medium: 'teams',
@@ -53,7 +54,8 @@ const PROVIDERS = [
         tenantId: '11111111-1111-4111-8111-111111111111',
       },
     },
-    canAccess: userCanAccessTeamsCommunicationChannel,
+    canAccess: async (params: Parameters<typeof readAccessibleTeamsChannel>[0]) =>
+      (await readAccessibleTeamsChannel(params)) !== null,
   },
   {
     medium: 'telegram',

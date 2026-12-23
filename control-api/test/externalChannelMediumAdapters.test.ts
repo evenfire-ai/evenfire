@@ -8,10 +8,10 @@ import {
 } from '../src/services/externalChannelMediumAdapters.js'
 
 const lookupSlackSenderEmail = vi.hoisted(() => vi.fn())
-const userCanAccessSlackCommunicationChannel = vi.hoisted(() => vi.fn())
+const readAccessibleSlackChannel = vi.hoisted(() => vi.fn())
 const removeSlackAssociations = vi.hoisted(() => vi.fn())
 const lookupTeamsMemberEmail = vi.hoisted(() => vi.fn())
-const userCanAccessTeamsCommunicationChannel = vi.hoisted(() => vi.fn())
+const readAccessibleTeamsChannel = vi.hoisted(() => vi.fn())
 const removeTeamsAssociations = vi.hoisted(() => vi.fn())
 const slackAuthTest = vi.hoisted(() => vi.fn())
 const slackUsersInfoEmail = vi.hoisted(() => vi.fn())
@@ -38,7 +38,7 @@ vi.mock('../src/services/externalChannelIdentityService.js', () => ({
 
 vi.mock('../src/services/workflowApprovalMediumSlackVerificationService.js', () => ({
   removeSlackAssociations,
-  userCanAccessSlackCommunicationChannel,
+  readAccessibleSlackChannel,
 }))
 
 vi.mock('../src/services/teamsMemberLookup.js', () => ({
@@ -47,7 +47,7 @@ vi.mock('../src/services/teamsMemberLookup.js', () => ({
 
 vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => ({
   removeTeamsAssociations,
-  userCanAccessTeamsCommunicationChannel,
+  readAccessibleTeamsChannel,
 }))
 
 function lookupContext(
@@ -92,12 +92,12 @@ describe('ExternalChannelMediumAdapter members', () => {
   it('each adapter has the eight members', () => {
     const members = [
       'accountRowKey',
-      'canAccessChannel',
       'claimsReflessBindingsByRow',
       'directRefDecisionByRow',
       'identityKey',
       'lookupSenderEmail',
       'medium',
+      'readAccessibleChannel',
       'removeChannelAssociations',
     ]
     expect(Object.keys(slackChannelMediumAdapter).sort()).toEqual(members)
@@ -279,9 +279,12 @@ describe('adapter members 4, 5 and 6 delegate to the provider functions', () => 
       channelName: 'slack-fixture',
       channelNamespace: 'channels',
     }
-    userCanAccessSlackCommunicationChannel.mockResolvedValueOnce(true)
-    await expect(slackChannelMediumAdapter.canAccessChannel(accessParams)).resolves.toBe(true)
-    expect(userCanAccessSlackCommunicationChannel).toHaveBeenCalledWith(accessParams)
+    const channel = { metadata: { name: 'slack-fixture', namespace: 'channels' } }
+    readAccessibleSlackChannel.mockResolvedValueOnce(channel)
+    await expect(slackChannelMediumAdapter.readAccessibleChannel(accessParams)).resolves.toBe(
+      channel
+    )
+    expect(readAccessibleSlackChannel).toHaveBeenCalledWith(accessParams)
 
     const ctx = lookupContext()
     lookupSlackSenderEmail.mockResolvedValueOnce({ kind: 'no_email' })
@@ -312,9 +315,9 @@ describe('adapter members 4, 5 and 6 delegate to the provider functions', () => 
       channelName: 'teams-fixture',
       channelNamespace: 'channels',
     }
-    userCanAccessTeamsCommunicationChannel.mockResolvedValueOnce(false)
-    await expect(teamsChannelMediumAdapter.canAccessChannel(accessParams)).resolves.toBe(false)
-    expect(userCanAccessTeamsCommunicationChannel).toHaveBeenCalledWith(accessParams)
+    readAccessibleTeamsChannel.mockResolvedValueOnce(null)
+    await expect(teamsChannelMediumAdapter.readAccessibleChannel(accessParams)).resolves.toBeNull()
+    expect(readAccessibleTeamsChannel).toHaveBeenCalledWith(accessParams)
 
     const ctx = lookupContext({
       channelName: 'teams-fixture',
@@ -454,12 +457,8 @@ describe('open channel sender resolution', () => {
       typeof import('../src/services/workflowApprovalMediumTeamsVerificationService.js')
     >('../src/services/workflowApprovalMediumTeamsVerificationService.js')
     lookupSlackSenderEmail.mockImplementation(identity.lookupSlackSenderEmail)
-    userCanAccessSlackCommunicationChannel.mockImplementation(
-      slack.userCanAccessSlackCommunicationChannel
-    )
-    userCanAccessTeamsCommunicationChannel.mockImplementation(
-      teams.userCanAccessTeamsCommunicationChannel
-    )
+    readAccessibleSlackChannel.mockImplementation(slack.readAccessibleSlackChannel)
+    readAccessibleTeamsChannel.mockImplementation(teams.readAccessibleTeamsChannel)
   })
 
   async function resolveSlack(providerUserId: string, providerWorkspaceId = WORKSPACE) {
@@ -520,7 +519,7 @@ describe('open channel sender resolution', () => {
 
   async function expectLinkedSenderEnters(): Promise<void> {
     linked.set(`slack/${WORKSPACE}/U0LINKED`, MEMBER)
-    await expect(resolveSlack('U0LINKED')).resolves.toEqual({ ok: true, userId: MEMBER })
+    await expect(resolveSlack('U0LINKED')).resolves.toMatchObject({ ok: true, userId: MEMBER })
     expect(agentReads).toEqual([MEMBER])
     expect(accountRows).toEqual([MEMBER])
   }
@@ -587,7 +586,7 @@ describe('open channel sender resolution', () => {
     expect(accountRows).toEqual([])
 
     linked.set(`slack/${WORKSPACE}/U0GUEST`, MEMBER)
-    await expect(resolveSlack('U0GUEST')).resolves.toEqual({ ok: true, userId: MEMBER })
+    await expect(resolveSlack('U0GUEST')).resolves.toMatchObject({ ok: true, userId: MEMBER })
     expect(agentReads).toEqual([MEMBER])
     expect(accountRows).toEqual([MEMBER])
   })
@@ -604,7 +603,7 @@ describe('open channel sender resolution', () => {
     expect(accountRows).toEqual([])
 
     linked.set(`teams/${TENANT}/${OBJECT_ID}`, MEMBER)
-    await expect(resolveTeams()).resolves.toEqual({ ok: true, userId: MEMBER })
+    await expect(resolveTeams()).resolves.toMatchObject({ ok: true, userId: MEMBER })
     expect(agentReads).toEqual([MEMBER])
     expect(accountRows).toEqual([MEMBER])
   })

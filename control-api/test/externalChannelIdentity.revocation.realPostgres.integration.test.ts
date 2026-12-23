@@ -957,7 +957,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
 
       // After the list read, a message on another channel projects a new row.
       const refB = addChannel('slack-b', [ana])
-      await expect(resolve('slack-b', 'D0CONV2')).resolves.toEqual({ ok: true, userId: ana })
+      await expect(resolve('slack-b', 'D0CONV2')).resolves.toMatchObject({ ok: true, userId: ana })
       const projectedId = await accountIdOn(ana, refB)
       const rowsBefore = await accountSnapshot()
       expect(rowsBefore.find(row => row.id === projectedId)).toMatchObject({
@@ -976,7 +976,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       })
       expect(await accountSnapshot()).toEqual(rowsBefore)
       // The key keeps resolving to the person.
-      await expect(resolve('slack-b', 'D0CONV2')).resolves.toEqual({ ok: true, userId: ana })
+      await expect(resolve('slack-b', 'D0CONV2')).resolves.toMatchObject({ ok: true, userId: ana })
     })
 
     it("the administrator's delete of an identity whose key has an account row written after the list was read answers 409", async () => {
@@ -987,7 +987,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       expect(listed.body.identities).toMatchObject([{ id: identityId }])
 
       const refB = addChannel('slack-b', [ana])
-      await expect(resolve('slack-b', 'D0CONV2')).resolves.toEqual({ ok: true, userId: ana })
+      await expect(resolve('slack-b', 'D0CONV2')).resolves.toMatchObject({ ok: true, userId: ana })
       const projectedId = await accountIdOn(ana, refB)
       const rowsBefore = await accountSnapshot()
       expect(rowsBefore.find(row => row.id === projectedId)).toMatchObject({
@@ -1231,7 +1231,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       expect(listed.body.identities).toMatchObject([{ id: identityId }])
 
       const refB = addChannel('slack-b', [ana])
-      await expect(resolve('slack-b', 'D0CONV2')).resolves.toEqual({ ok: true, userId: ana })
+      await expect(resolve('slack-b', 'D0CONV2')).resolves.toMatchObject({ ok: true, userId: ana })
       const projectedId = await accountIdOn(ana, refB)
       const rowsBefore = await accountSnapshot()
       expect(rowsBefore.find(row => row.id === projectedId)).toMatchObject({

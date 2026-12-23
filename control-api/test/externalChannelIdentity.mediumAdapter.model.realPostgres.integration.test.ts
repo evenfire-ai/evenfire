@@ -624,7 +624,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       Error.stackTraceLimit = 64
       const stack = new Error('channel read').stack ?? ''
       Error.stackTraceLimit = limit
-      if (/userCanAccess(Teams|Slack)CommunicationChannel/.test(stack)) actor.accessReads += 1
+      if (/readAccessible(Teams|Slack)Channel/.test(stack)) actor.accessReads += 1
       await parkResolve(interleaver, 'C')
     })
     // The member lookup answers with the email of the asked account, then the
