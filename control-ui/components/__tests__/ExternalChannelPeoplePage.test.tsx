@@ -170,6 +170,12 @@ async function open(people: unknown[], senders: unknown[], more = false) {
   await answer(read('unlinked-senders'), 200, { items: senders, more })
 }
 
+// Each text names every cause that the server records as `provider_only`.
+const SLACK_NOT_ELIGIBLE =
+  'Not eligible for email linking: not visible to the app, from another workspace, a guest, a bot, deactivated or without an email'
+const TEAMS_NOT_ELIGIBLE =
+  'Not eligible for email linking: from another tenant, a guest, without an email, or Teams gave incomplete or mismatched data'
+
 describe('ExternalChannelPeoplePage', () => {
   it('lists the linked people and the senders without a link', async () => {
     await open(
@@ -214,13 +220,13 @@ describe('ExternalChannelPeoplePage', () => {
     const seen = day(sender().lastSeenAt)
     expect(headings(sendersTable())).toEqual([
       'Slack account',
-      'Last lookup',
+      'Last email lookup',
       'Evenfire user',
-      'Last seen',
+      'Last recorded',
     ])
     expect(cells(sendersTable())).toEqual([
-      ['U0EXAMPLE7', 'No Evenfire user with this email', 'None', seen],
-      ['U0EXAMPLE8', 'Slack gave no email that can be used', 'None', seen],
+      ['U0EXAMPLE7', 'No single active Evenfire user with this email', 'None', seen],
+      ['U0EXAMPLE8', SLACK_NOT_ELIGIBLE, 'None', seen],
       ['U0EXAMPLE9', 'Not recorded', 'None', seen],
     ])
     expect(screen.queryByText(/^Only the first/)).not.toBeInTheDocument()
@@ -295,10 +301,7 @@ describe('ExternalChannelPeoplePage', () => {
     expect(headings(linkedTable())[2]).toBe('Account')
     expect(cells(linkedTable()).map(row => row[2])).toEqual(['Slack U0EXAMPLE1', 'Telegram 7001'])
     expect(headings(sendersTable())[0]).toBe('Microsoft Teams account')
-    expect(cells(sendersTable())[0].slice(0, 2)).toEqual([
-      'aad-1',
-      'Microsoft Teams gave no email that can be used',
-    ])
+    expect(cells(sendersTable())[0].slice(0, 2)).toEqual(['aad-1', TEAMS_NOT_ELIGIBLE])
   })
 
   it('names the workspace or tenant when one provider has several', async () => {
@@ -409,7 +412,7 @@ describe('ExternalChannelPeoplePage', () => {
     fireEvent.click(within(linkedTable()).getByText('Person One'))
     expect(navigation.push.mock.calls).toEqual([['/users-and-teams/users/user-1/linked-accounts']])
 
-    const outcome = 'Matches an Evenfire user who cannot use this channel'
+    const outcome = 'Matched an Evenfire user who could not use this channel'
     expect(cells(sendersTable()).map(row => row.slice(1, 3))).toEqual([
       [outcome, 'Person Eight'],
       [outcome, 'nine@example.com'],
