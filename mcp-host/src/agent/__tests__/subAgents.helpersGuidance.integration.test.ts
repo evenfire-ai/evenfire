@@ -12,6 +12,7 @@ import type { ChatMessage } from '../../core/types'
 import { SUB_AGENTS_DISABLED } from '../../subAgents/config'
 import { HELPER_PROMPT_STATEMENTS } from '../../subAgents/helperPrompt'
 import { SPAWN_AGENT_DESCRIPTION } from '../../subAgents/spawnAgentTool'
+import { NAMES_SENTENCE } from '../channelContext'
 import {
   type ModelCall,
   type SubAgentHarness,
@@ -94,6 +95,31 @@ describe.each([
     expect(harness.spawnResult().results[0]).toMatchObject({ status: 'completed' })
     expect(helperSystem).not.toContain(HELPERS_TEXT)
   })
+
+  it.each([
+    ['slack', 2],
+    ['teams', 1],
+    ['telegram', 1],
+    ['rpc', 1],
+  ] as const)(
+    "on %s, what a name is stands in the helper's prompt %i - 1 times",
+    async (channelType, parts) => {
+      harness = createSubAgentHarness({
+        channelType,
+        mode: 'allow_all',
+        script: {
+          parent: [spawnCall([{ task: 'HK-names list the open issues' }]), 'combined'],
+          helpers: { 'HK-names': ['three issues'] },
+        },
+      })
+      await harness.runTurn()
+
+      const helper = harness.modelCalls.find(c => c.key === 'HK-names' && c.index === 0)
+      expect(systemText(helper)).toContain(HELPER_PROMPT_STATEMENTS[0])
+      expect(systemText(helper).split(NAMES_SENTENCE)).toHaveLength(parts)
+      expect(harness.spawnResult().results[0]).toMatchObject({ status: 'completed' })
+    }
+  )
 
   it('a Host switch change in one session: off, on, off; the next turn gains then loses it, and both off turns send the same prompt', async () => {
     // The legacy prompt stamps the time; hold it so turns compare byte for byte.

@@ -234,7 +234,12 @@ import {
 } from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
-import { conversationSentence, namesText, renderChannelContextBlock } from './channelContext'
+import {
+  NAMES_SENTENCE,
+  conversationSentence,
+  namesText,
+  renderChannelContextBlock,
+} from './channelContext'
 import type { CronScheduler } from './cronScheduler'
 import { DirectoryMemory } from './directoryMemory'
 import {
@@ -2547,8 +2552,14 @@ export class TaskExecutor {
       coreEvents: this.deps.coreEvents,
       createToolRegistry: opts => this.createToolRegistry(opts),
       createLlmPort: opts => this.createHelperLlmPort(opts, modelGate, shared.oauthBroker),
-      createReasoning: (llmPort, identity, discoverableNatives, breakdownConversation) => {
+      createReasoning: (llmPort, helperIdentity, discoverableNatives, breakdownConversation) => {
         const metadata = this.reasoningMetadata()
+        // A helper's prompt can show the sender's name, and its loop has no
+        // model-only text to say what a name is.
+        const identity =
+          this.task.sourceMessage?.channelType === 'slack'
+            ? `${helperIdentity}\n\n${NAMES_SENTENCE}`
+            : helperIdentity
         const reasoning = this.createReasoningFactory(
           llmPort,
           llmPort.getTokenCounter?.() ?? this.createHelperTokenCounter(),
