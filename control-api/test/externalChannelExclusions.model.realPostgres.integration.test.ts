@@ -70,7 +70,8 @@ import './realPostgres.requirement.ts'
 // A `pair` command runs two of those at the same time. Every statement of both
 // waits for the fast-check scheduler, which picks the one that goes next, so
 // their transactions interleave. The answers and the rows must be those of one
-// of the two orders in which the pair could have run one after the other.
+// of the two orders in which the pair could have run one after the other, with
+// the one known exception of `sharedTelegramRace`.
 
 type Gate = <T>(run: () => Promise<T>) => Promise<T>
 
@@ -226,7 +227,7 @@ type Single =
       conversation: Conversation
     }
   | { kind: 'exclude'; member: MemberIndex; scope: ScopeName }
-  | { kind: 'revert'; member: MemberIndex; choice: number }
+  | { kind: 'revert'; member: MemberIndex; scope: ScopeName }
   | { kind: 'unlink'; member: MemberIndex; key: number }
   | {
       kind: 'dropTelegram'
@@ -416,12 +417,11 @@ function step(m: Model, command: Single): string {
     case 'exclude':
       return exclude(m, command.member, command.scope)
     case 'revert': {
-      const active = activeScopes(m, command.member)
-      if (active.length === 0) return NOTHING
-      const scope = active[command.choice % active.length]!
       const record = m.exclusions.find(
-        item => item.member === command.member && item.scope === scope && item.revertedAt === null
-      )!
+        item =>
+          item.member === command.member && item.scope === command.scope && item.revertedAt === null
+      )
+      if (!record) return NOTHING
       record.revertedAt = m.clock
       return OK
     }
@@ -485,7 +485,7 @@ const activeScopes = (m: Model, member: MemberIndex) =>
     )
   )
 
-/** Turns the end of a link to one that exists, when there is one to end. */
+/** Turns the end of a link, or a revert, to one that exists when there is one. */
 function aim(m: Model, command: Single): Single {
   switch (command.kind) {
     case 'remove':
@@ -499,9 +499,35 @@ function aim(m: Model, command: Single): Single {
       const { member, account, conversation } = row
       return { ...command, member, account, conversation }
     }
+    case 'revert': {
+      const active = activeScopes(m, command.member)
+      if (active.length === 0 || active.includes(command.scope)) return command
+      return { ...command, scope: active[SCOPE_NAMES.indexOf(command.scope) % active.length]! }
+    }
     default:
       return command
   }
+}
+
+/**
+ * The one outcome of a pair that neither order gives. Telegram has no lock per
+ * account, so a member can confirm a code from an account at the instant the
+ * exclusion of another member who linked it ends its rows. Both succeed.
+ */
+function sharedTelegramRace(m: Model, first: Single, second: Single) {
+  if (second.kind !== 'telegramConfirm' || !('member' in first)) return null
+  if (first.member === second.member) return null
+  const model = structuredClone(m)
+  if (step(structuredClone(m), second) !== OK) return null
+  const ended = step(model, first)
+  if (step(structuredClone(model), second) !== 'telegram_target_not_found') return null
+  const { member, account, conversation } = second
+  const own = model.telegram.find(
+    row => row.member === member && row.account === account && row.conversation === conversation
+  )
+  if (own) own.active = true
+  else model.telegram.push({ member, account, conversation, active: true })
+  return { model, outcome: { answers: [ended, OK], state: stateOf(model) } }
 }
 
 /** What the rows of the database say, in the shape `readState` gives. */
@@ -803,17 +829,18 @@ describeRealPostgres('exclusions from the external channels, model', () => {
           return result.created ? 'created' : 'kept'
         }
         case 'revert': {
-          const active = activeScopes(m, member)
-          const scope = SCOPES[active[command.choice % active.length]!]
+          const scope = SCOPES[command.scope]
           const { rows } = await pool.query<{ id: string }>(
             `SELECT id FROM external_channel_exclusions
               WHERE user_id = $1 AND scope_kind = $2 AND reverted_at IS NULL
                 AND provider_scope_id IS NOT DISTINCT FROM $3`,
             [userId, scope.kind, 'providerScopeId' in scope ? scope.providerScopeId : null]
           )
+          // The other side of a pair may have reverted it already.
+          if (!rows[0]) return NOTHING
           const reverted = await revertExclusion({
             userId,
-            exclusionId: rows[0]!.id,
+            exclusionId: rows[0].id,
             revertedBy: 'admin',
           })
           return reverted ? OK : NOTHING
@@ -1163,6 +1190,8 @@ describeRealPostgres('exclusions from the external channels, model', () => {
         const answered = answersOf(step(model, commands[0]!), step(model, commands[1]!))
         return { model, outcome: { answers: answered, state: stateOf(model) } }
       })
+      const shared = sharedTelegramRace(m, first, second)
+      if (shared) orders.push(shared)
       const match = orders.find(
         ({ outcome }) =>
           outcome.answers.every((expected, index) =>
@@ -1205,7 +1234,7 @@ describeRealPostgres('exclusions from the external channels, model', () => {
     ofKind('exclude', { member: memberArb, scope: scopeArb }),
     ofKind('remove', onKey),
     ofKind('removeTelegram', onTelegram),
-    ofKind('revert', { member: memberArb, choice: fc.nat({ max: 4 }) })
+    ofKind('revert', { member: memberArb, scope: scopeArb })
   )
   const singleArb = fc.oneof(
     { weight: 5, arbitrary: messageArb },
