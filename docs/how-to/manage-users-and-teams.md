@@ -259,10 +259,16 @@ They keep their agents in the Desktop App.
 
 While the exclusion lasts, two kinds of account are refused for other members
 too: the Slack and Teams accounts that were last linked to the person, and every
-Telegram account they have linked. A person who has never linked an account is
+Telegram account they have linked. If another member uses one of those Telegram
+accounts now, the exclusion ends that member's link too. A person who has never
+linked an account is
 recognized by the email that Slack or Teams reports. Telegram reports none, so a
 Telegram account the person never linked is answered as an account that is not
 linked.
+
+An exclusion does not stop work that is already running, but the person does not
+get its answer. Scheduled tasks that they created from Slack, Teams or Telegram
+keep running and keep posting their results to that conversation.
 
 **Let the person in again.** The Control UI does not show the exclusions. List
 them with `GET /api/v1/admin/users/<user id>/external-channel-exclusions`, and
