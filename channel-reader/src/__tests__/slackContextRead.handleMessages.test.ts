@@ -484,6 +484,51 @@ describe('Slack context read in handleMessages (X4)', () => {
     expect(conversationCalls()).toBe(0)
   })
 
+  it('a tool-approval click in a thread is decided without a read', async () => {
+    const { reader, rpc, sendReply } = await slackReader()
+
+    // As workflow-approval-request-reader hands a click off: never a mention,
+    // with the thread of the prompt.
+    await reader.handleSlackHandoff(
+      slackHandoff({
+        providerEventId: 'click-in-thread',
+        slackEventKind: 'block_actions',
+        content: 'tool:a:abcdefghijklmnop',
+        threadTs: ROOT_TS,
+        mentionedTargetBot: false,
+      })
+    )
+
+    // Witness: the click branch answered; no approval waits in this reader.
+    expect(sendReply.mock.calls.map(call => call[1])).toEqual([
+      'No pending approval found. Send a message first that triggers a tool requiring approval.',
+    ])
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(conversationCalls()).toBe(0)
+  })
+
+  it('a thread reply of a person without a linked account reads nothing', async () => {
+    const authorizeProviderMessage = vi.fn(async () => ({
+      authorized: false as const,
+      reason: 'unresolved' as const,
+    }))
+    const { reader, rpc, processed } = await slackReader({ authorizeProviderMessage })
+
+    await reader.handleSlackHandoff(
+      slackHandoff({
+        providerEventId: 'reply-unlinked',
+        threadTs: ROOT_TS,
+        mentionedTargetBot: false,
+      })
+    )
+
+    // Witness: the sender was checked and the message ended there.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(processed().has(providerEventKey('reply-unlinked'))).toBe(true)
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(conversationCalls()).toBe(0)
+  })
+
   it('a failed read of a reply without a mention stops the message and asks to send it again', async () => {
     const { reader, rpc, readClient, sendReply, processed } = await slackReader()
     readClient.conversations.replies.mockRejectedValueOnce(
