@@ -161,14 +161,16 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
    build the app from it — **Create New App** → **From an app manifest** → pick
    the workspace → paste. It makes the app an agent app and sets the scopes,
    the six bot events and both Request URLs. Then **Install to Workspace** and collect the two credentials.
-   The manifest always requests `users:read.email`. For a workspace your company does not administer, delete that line from the manifest before you create the app: see [Workspaces your company does not administer](#workspaces-your-company-does-not-administer).
+   The manifest always requests `users:read.email`, which a channel open to "Everyone in Evenfire" needs. For a workspace your company does not administer, delete that line from the manifest before you create the app, and choose "Only selected members and teams" in step 7: see [Workspaces your company does not administer](#workspaces-your-company-does-not-administer).
 6. Back in the still-open form, paste the **Slack signing secret** and the
    **Slack Bot User OAuth token** as write-only credentials. This writes a Secret
    in the `channels` namespace and points `spec.credentialsSecretRef` at it.
 7. Under "Who can talk to this agent", keep "Everyone in Evenfire", or choose
    "Only selected members and teams" and review the list. It starts with
    everyone who has the agent: remove those who should not use the channel, and
-   add others. Then create the channel.
+   add others. Then create the channel. With "Everyone in Evenfire" the channel
+   is created only when the Slack app has `users:read.email`: see
+   [The email permission of a channel open to everyone](#the-email-permission-of-a-channel-open-to-everyone).
    Both options give the agent to people: the first to every active Evenfire
    member and to members who join later, the second to the people and teams you
    add. Members who join later include anyone that a team Leader or Inviter
@@ -255,7 +257,7 @@ Slack settings `workspaceId`, `botHandle`, `replyOnlyWhenMentioned` or
   channel stored without `credentialsSecretRef` (for example through GitOps),
   which attaches `cc-<name>-credentials` when it exists.
 
-Every other save makes no Slack call and is never refused by this check: a bot
+This check makes no Slack call for any other save and never refuses it: a bot
 token sent to a channel that does not use Slack is stored unchecked, and so is a
 spec PUT of a Slack channel that keeps its reference. The token is compared with
 every other channel of the same namespace that uses Slack, through the Secret
@@ -380,6 +382,42 @@ through its credentials. The fix needs no restart of control-api. The next time
 control-api starts, its `slack_shared_workspace_startup_check` line shows
 `sharedAppPairs: 0`; the report is complete only when it also shows
 `unreadableChannels: 0`.
+
+### The email permission of a channel open to everyone
+
+A Slack channel can be set to "Everyone in Evenfire" only when its Slack app has
+`users:read.email`. control-api asks Slack with one `auth.test` call before it
+gives the agent to anyone or writes anything, when a create or a spec PUT leaves
+the channel open to everyone with Slack on and the stored channel:
+
+- does not exist yet;
+- was limited to selected members and teams;
+- did not have Slack on; or
+- belonged to another agent.
+
+Here Slack is on when the spec has a non-empty `slack` list or one of the Slack
+settings `workspaceId` or `botHandle`. A save that keeps an open Slack channel on
+the same agent is not checked, and neither is a credentials PUT: when the new
+token of an open channel lacks the permission, the channel stays open and its
+edit page shows the error about `users:read.email`. The token checked is the one
+sent with a create, or the one in the channel's credentials Secret. The check of
+one Slack app per channel runs first.
+
+- `409 slack_email_permission_required`: the app does not have the scope. Add it
+  as [Turn on email linking](#turn-on-email-linking) describes, save the bot
+  token again and repeat the save, or choose "Only selected members and teams".
+- `400 slack_bot_token_rejected`: Slack rejected the token; `providerError` is
+  the reason, as above.
+- `400` that names `credentials["slack-bot-token"]`: the credentials Secret does
+  not exist or holds no bot token.
+- `503 slack_email_permission_check_unavailable`: Slack gave no usable answer
+  (logged as `slack_email_permission_check_slack_unavailable`), or control-api
+  could not read the channel's credentials Secret (logged as
+  `slack_email_permission_check_secret_unreadable`). This request saved nothing.
+  Try again.
+
+The edit page stores new credentials before the channel settings, so a token
+entered in a save that is refused here stays stored.
 
 ### If you are pasting a Request URL by hand
 
@@ -531,7 +569,9 @@ ids of people and teams in `spec.access.users` and `spec.access.teams`; they
 also need the agent. Before you set `spec.access.mode: workspace` with
 `kubectl`, read
 [Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels):
-it opens the channel but gives the agent to nobody.
+it opens the channel but gives the agent to nobody. It also does not check that
+the Slack app has `users:read.email`; when the scope is missing, the channel's
+edit page shows an error that names it.
 
 ## Turn on email linking
 
@@ -641,7 +681,8 @@ time you paste that manifest: when you create an app, and when you re-apply the
 manifest later, for example to add `files:read`. An app installed without the
 scope links nobody by email, and each person links with a code
 ([Confirm your Slack identity](#confirm-your-slack-identity)), which does not
-need the scope.
+need the scope. A channel without the scope cannot be set to "Everyone in
+Evenfire": choose "Only selected members and teams" for it.
 
 An app that was installed or reinstalled with the scope keeps it. Removing the
 scope under **OAuth & Permissions → Bot Token Scopes** and reinstalling does not
