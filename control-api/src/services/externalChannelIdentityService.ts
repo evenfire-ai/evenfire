@@ -388,7 +388,8 @@ async function finishResolve(
   return projected ? { ok: true, userId } : NOT_FOUND
 }
 
-async function findActiveIdentityUser(
+/** The active user of the key's active identity, read only: no recheck and no email lookup. */
+export async function findActiveIdentityUser(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
   key: ExternalChannelIdentityKey
