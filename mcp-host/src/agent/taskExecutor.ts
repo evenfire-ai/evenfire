@@ -1166,7 +1166,8 @@ export class TaskExecutor {
       // Warm resume: the task still holds the message it received, so the
       // resumed loop projects a freshly rendered block. A cold resume (task
       // rebuilt from the durable row) has no channelContext: a Slack turn gets
-      // only the text about names and the mentions of the member's own message.
+      // only the text about names and the mentions of the member's own message,
+      // and a Teams turn gets that text when it shows the name of its sender.
       this.assignModelOnlyChannelContext(loopConfig)
       const suspendedCall = {
         id: approval.tool_call_id,

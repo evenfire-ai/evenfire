@@ -201,7 +201,7 @@ function withSystemPrompt(
 
 /**
  * The text a pressure count adds to the messages: the system prompt and the
- * loop's model-only text (the channel context block or, on a Slack turn without
+ * loop's model-only text (the channel context block or, on a turn without
  * one, the text about names and mentions; the reasoning call carries it on a
  * projected copy of a user message). Neither is part of `messages`; both share
  * the request cap, so both are counted.
