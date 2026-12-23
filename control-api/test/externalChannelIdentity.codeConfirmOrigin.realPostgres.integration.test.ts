@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import express from 'express'
+import express, { type NextFunction, type Request, type Response } from 'express'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
@@ -200,6 +200,9 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
     }
   }
 
+  /** The errors the route did not answer itself. */
+  const routeErrors: unknown[] = []
+
   async function postAsHost(path: string, body: Record<string, unknown>) {
     const { token } = issueMcpHostControlJwt(
       'sandbox-recipes',
@@ -370,9 +373,14 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
         })
       )
     )
+    app.use((error: unknown, _req: Request, _res: Response, next: NextFunction) => {
+      routeErrors.push(error)
+      next(error)
+    })
   })
 
   afterEach(() => {
+    routeErrors.length = 0
     vi.unstubAllGlobals()
   })
 
@@ -530,6 +538,7 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
       // The workspaces are compared after the link is stored, so the answer is
       // an error and the person stays linked.
       expect(answer.status).toBe(500)
+      expect(routeErrors).toEqual([new Error('slack_workspace_mismatch')])
       expect(await sessionConsumed(session.id)).toBe(true)
       expect(await identitiesOf(userId)).toHaveLength(1)
       expect(gatewayFake.channelWrites).toEqual([])
