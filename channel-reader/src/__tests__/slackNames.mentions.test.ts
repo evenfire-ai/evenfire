@@ -118,6 +118,8 @@ const REPLACED: Array<[string, string, string]> = [
   ['a user group with a label', '<!subteam^S0GROUP0001|@ops>', '@ops'],
   ['a user group with a label without @', '<!subteam^S0GROUP0001|ops>', '@ops'],
   ['a user group without a label', '<!subteam^S0GROUP0001>', 'a group'],
+  ['here, channel and everyone', '<!here> <!channel> <!everyone>', '@here @channel @everyone'],
+  ['here with a label, which is not shown', '<!here|@Bo> x', '@here x'],
   ['a user group with an empty label', '<!subteam^S0GROUP0001|@>', 'a group'],
   [
     'a token nested in a label: the outer code stays (known gap)',
@@ -132,7 +134,7 @@ const REPLACED: Array<[string, string, string]> = [
 ]
 
 const UNCHANGED: Array<[string, string]> = [
-  ['here, channel and everyone', '<!here> <!channel> <!everyone>'],
+  ['another command with a bang', '<!other> <!here2> <!Here> <!channel^x>'],
   ['a date', '<!date^1392734382^Posted {date_num}|Posted 2014-02-18>'],
   ['a link', '<https://example.com/a?b=c|the page>'],
   ['a permalink with a channel id', '<https://example.slack.com/archives/C0PUBLIC001/p1>'],

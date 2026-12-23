@@ -175,13 +175,14 @@ export function slackUserKind(user: unknown): SlackUserKind | null {
 }
 
 /**
- * Slack's mention tokens: a person or app `<@U…>`, a channel `<#C…>` and a user
- * group `<!subteam^S…>`, each with an optional `|label`. An id has at most 30
- * characters and a label holds neither `<` nor `>`, so an unclosed opening ends
- * at the next `<` and a scan is linear in the length of the text.
+ * Slack's mention tokens: a person or app `<@U…>`, a channel `<#C…>`, a user
+ * group `<!subteam^S…>` and the mentions of everyone in a channel, `<!here>`,
+ * `<!channel>` and `<!everyone>`, each with an optional `|label`. An id has at
+ * most 30 characters and a label holds neither `<` nor `>`, so an unclosed
+ * opening ends at the next `<` and a scan is linear in the length of the text.
  */
 const MENTION_TOKEN =
-  /<(?:@([UW][A-Z0-9]{1,29})|#([CDG][A-Z0-9]{1,29})|!subteam\^S[A-Z0-9]{1,29})(?:\|([^<>]*))?>/g
+  /<(?:@([UW][A-Z0-9]{1,29})|#([CDG][A-Z0-9]{1,29})|!(here|channel|everyone)|!subteam\^S[A-Z0-9]{1,29})(?:\|([^<>]*))?>/g
 
 /** The label of a channel token as it is shown, or null when it has none to show. */
 function channelTokenLabel(tokenLabel: string | undefined): string | null {
@@ -199,7 +200,7 @@ export function slackMentionedIds(texts: Iterable<string>): {
   const userIds = new Set<string>()
   const channelIds = new Set<string>()
   for (const text of texts) {
-    for (const [, userId, channelId, tokenLabel] of text.matchAll(MENTION_TOKEN)) {
+    for (const [, userId, channelId, , tokenLabel] of text.matchAll(MENTION_TOKEN)) {
       if (userId) userIds.add(userId)
       if (channelId && !channelTokenLabel(tokenLabel)) channelIds.add(channelId)
     }
@@ -301,7 +302,9 @@ export class SlackDeliveryNames {
 
   /**
    * `text` with every mention token replaced, in one pass: the text a token is
-   * replaced with is not scanned again. Everything else stays as Slack sent it.
+   * replaced with is not scanned again. `<!here>`, `<!channel>` and
+   * `<!everyone>` are shown as people see them, whatever their label is.
+   * Everything else stays as Slack sent it.
    * A result longer than the original and than SLACK_READABLE_TEXT_MAX_CHARS is
    * cut to at most that length and ends with ` [cut]`.
    */
@@ -312,8 +315,9 @@ export class SlackDeliveryNames {
         _token: string,
         userId: string | undefined,
         channelId: string | undefined,
+        everyone: string | undefined,
         tokenLabel: string | undefined
-      ) => this.shown(userId, channelId, tokenLabel).text
+      ) => (everyone ? `@${everyone}` : this.shown(userId, channelId, tokenLabel).text)
     )
     return readable.length > text.length && readable.length > SLACK_READABLE_TEXT_MAX_CHARS
       ? cutToLimit(readable)
@@ -323,12 +327,14 @@ export class SlackDeliveryNames {
   /**
    * What each mention of `texts` is, given the texts as Slack sent them: the
    * mentions `replaceMentions` replaces, each kind and text once, in the order
-   * they appear, the first SLACK_MENTIONS_MAX.
+   * they appear, the first SLACK_MENTIONS_MAX. `@here`, `@channel` and
+   * `@everyone` name no account and are not listed.
    */
   mentionsIn(texts: Iterable<string>): SlackMention[] {
     const found = new Map<string, SlackMention>()
     for (const original of texts) {
-      for (const [, userId, channelId, tokenLabel] of original.matchAll(MENTION_TOKEN)) {
+      for (const [, userId, channelId, everyone, tokenLabel] of original.matchAll(MENTION_TOKEN)) {
+        if (everyone) continue
         const { text, kind } = this.shown(userId, channelId, tokenLabel)
         const key = `${kind} ${text}`
         if (!found.has(key) && found.size < SLACK_MENTIONS_MAX) {

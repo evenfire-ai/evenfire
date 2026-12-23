@@ -67,6 +67,26 @@ describe('the names of a forwarded Slack message', () => {
     }
   )
 
+  it.each(['here', 'channel', 'everyone'])(
+    '<!%s> is shown as people see it and is no one on the list',
+    async code => {
+      const { deliver } = await namesReader()
+
+      const alone = (await deliver({ ...DIRECT_MESSAGE, content: `<!${code}> hello` }))!
+      expect(alone.content).toBe(`<!${code}> hello`)
+      expect(alone.readableContent).toBe(`@${code} hello`)
+      expect(alone).not.toHaveProperty('mentions')
+
+      const beside = (await deliver({
+        ...DIRECT_MESSAGE,
+        content: `<!${code}> ask <@U0PERSON002>`,
+      }))!
+      expect(beside.readableContent).toBe(`@${code} ask @Bo`)
+      expect(beside.mentions).toEqual([{ kind: 'person', text: '@Bo' }])
+      expect(slackWorkspace.asked('users.info')).toEqual([SENDER_ID, 'U0PERSON002'])
+    }
+  )
+
   it('a text without mentions is sent once', async () => {
     const { deliver } = await namesReader()
     const message = (await deliver({ ...DIRECT_MESSAGE, content: 'hello, U0PERSON002' }))!
