@@ -2,6 +2,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
+import { RPCClient } from '../../channel-reader/src/rpcClient.js'
+import { parseTeamsContextSendersAnswer } from '../../channel-reader/src/teamsContextRead.js'
 import { createApp } from '../src/app.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { teamsContextSendersLogger } from '../src/services/teamsContextSenders.js'
@@ -14,7 +16,13 @@ import './realPostgres.requirement.ts'
 // asks it, with the linked people in real PostgreSQL. The cluster is the
 // in-memory gateway; a stubbed `fetch` records any call to Microsoft.
 
-const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
+const routeTestState = vi.hoisted(() => {
+  // What channel-reader's config, which its client imports, requires at load.
+  process.env.CLERUM_HOST_REF ??= 'agent-a'
+  process.env.CLERUM_CONVERSATION_QUEUE_MAX_DEPTH ??= '64'
+  process.env.CLERUM_CONVERSATION_QUEUE_MAX_TOTAL ??= '256'
+  return { databasePool: null as unknown }
+})
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -423,6 +431,40 @@ describeRealPostgres('Teams context sender check on real PostgreSQL', () => {
         ])
       }
     )
+  })
+
+  it("accepts what channel-reader's own client sends, and channel-reader accepts the answer", async () => {
+    await addTeamsChannel('receiving', { appId: THIS_APP })
+    await addTeamsChannel('sibling', { appId: OTHER_APP, hostRef: OTHER_HOST })
+    const [linked, nobody] = [person(1), person(2)]
+    await linkIdentity(await insertUser('linked'), linked)
+    // The Host relays the body and the answer unchanged.
+    const relayed: string[] = []
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      relayed.push(new URL(url).pathname)
+      const res = await ask(JSON.parse(String(init.body)) as SendersBody)
+      return Response.json(res.body, { status: res.status })
+    })
+    const sent = {
+      providerTarget: {
+        hostRef: HOST,
+        communicationChannelNamespace: CHANNELS_NS,
+        communicationChannelName: 'receiving',
+      },
+      providerWorkspaceId: TENANT,
+      userIds: [linked, nobody],
+      applicationIds: [THIS_APP, OTHER_APP, STRANGER_APP],
+    }
+
+    const result = await new RPCClient('http://mcp-host.test').teamsContextSenders(sent, 10_000)
+
+    expect(relayed).toEqual(['/v1/runtime/provider-messages/teams-context-senders'])
+    if (!result.ok) throw result.error
+    expect(parseTeamsContextSendersAnswer(result.answer, sent)).toEqual({
+      members: new Set([linked]),
+      thisBot: THIS_APP,
+      evenfireBots: new Set([OTHER_APP]),
+    })
   })
 
   describe('request', () => {
