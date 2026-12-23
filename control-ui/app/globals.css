@@ -2238,6 +2238,11 @@ textarea.cu-input {
   white-space: nowrap;
 }
 
+/* Room for a Slack or Telegram id in one line beside a long text. */
+.cu-refusals-messages-table__id {
+  min-width: 9rem;
+}
+
 /* The text of a refused message, with the line breaks it was stored with. */
 .cu-refusals-messages-table__text {
   min-width: 18rem;

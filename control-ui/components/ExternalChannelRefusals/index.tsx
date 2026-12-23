@@ -215,7 +215,7 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
                           {formatRefusedAt(message.refusedAt)}
                         </time>
                       </td>
-                      <td>
+                      <td className="cu-refusals-messages-table__id">
                         {severalProviders ? (
                           <span className="cu-table__cell-muted">
                             {`${communicationChannelProviderLabel(message.medium)} `}
@@ -238,7 +238,7 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
                           <span className="cu-table__cell-muted">Not linked</span>
                         )}
                       </td>
-                      <td>
+                      <td className="cu-refusals-messages-table__id">
                         {message.conversationTitle || (
                           <span className="cu-code-text">{message.conversationId}</span>
                         )}
