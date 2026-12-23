@@ -275,12 +275,24 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
 
   async function team(
     name: string,
-    options: { agent?: boolean; members?: string[]; removed?: string[] } = {}
+    options: {
+      agent?: boolean
+      otherAgent?: boolean
+      members?: string[]
+      removed?: string[]
+    } = {}
   ): Promise<string> {
     const { rows } = await pool.query(`INSERT INTO teams(name) VALUES ($1) RETURNING id`, [name])
     const { id } = rows[0] as { id: string }
-    if (options.agent) {
-      await pool.query(`INSERT INTO team_agents(team_id, agent_name) VALUES ($1, $2)`, [id, HOST])
+    const agentNames = [
+      ...(options.agent ? [HOST] : []),
+      ...(options.otherAgent ? [OTHER_HOST] : []),
+    ]
+    for (const agentName of agentNames) {
+      await pool.query(`INSERT INTO team_agents(team_id, agent_name) VALUES ($1, $2)`, [
+        id,
+        agentName,
+      ])
     }
     const memberships = [
       ...(options.members ?? []).map(userId => [userId, 'active']),
@@ -777,6 +789,9 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
       await team('Without the agent', { members: [ASKER, both] })
       const withoutAgent = await team('Listed without the agent', { members: [both] })
       await team('Nobody in it', { agent: true })
+      // This team has an agent, but not the agent of the channel: it gives access to nobody.
+      const otherOnly = await person({ name: 'Only the other agent', agent: false })
+      await team('With another agent', { otherAgent: true, members: [ASKER, both, otherOnly] })
 
       setAccess({ mode: 'members', users: [ASKER], teams: [listed, withoutAgent] })
       expect((await ask()).body.people).toEqual([
@@ -800,7 +815,14 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
     })
 
     it('matches the access check of every person for random people, teams, grants and lists', async () => {
-      const seen = { included: 0, excluded: 0, workspace: 0, members: 0, refusedAskers: 0 }
+      const seen = {
+        included: 0,
+        excluded: 0,
+        workspace: 0,
+        members: 0,
+        refusedAskers: 0,
+        otherAgentTeams: 0,
+      }
       for (let seed = 1; seed <= 16; seed += 1) {
         const random = seededRandom(seed)
         const chance = (probability: number) => random() < probability
@@ -821,7 +843,10 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
         for (let index = 0; index < 5; index += 1) {
           const members = people.filter(() => chance(0.3))
           const removed = people.filter(id => !members.includes(id) && chance(0.2))
-          teams.push(await team(`Team ${index}`, { agent: chance(0.4), members, removed }))
+          const agent = chance(0.4)
+          const otherAgent = chance(0.4)
+          if (otherAgent && !agent && members.length > 0) seen.otherAgentTeams += 1
+          teams.push(await team(`Team ${index}`, { agent, otherAgent, members, removed }))
         }
         const access: AccessSpec = {
           ...(chance(0.8) ? { mode: chance(0.4) ? 'workspace' : 'members' } : {}),
@@ -860,6 +885,7 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
       expect(seen.included).toBeGreaterThan(30)
       expect(seen.excluded).toBeGreaterThan(30)
       expect(seen.refusedAskers).toBeGreaterThan(10)
+      expect(seen.otherAgentTeams).toBeGreaterThan(10)
     })
 
     it('answers for 5,000 people with the agent and refuses 5,001 whole', async () => {
