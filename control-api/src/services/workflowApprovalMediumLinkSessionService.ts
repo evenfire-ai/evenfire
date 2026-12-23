@@ -1,5 +1,6 @@
 import { createHash, randomInt } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { rootLogger } from '../observability/logger.js'
 import {
   isExcludedFrom,
   readActiveExclusions,
@@ -21,6 +22,8 @@ import {
   type VerifiedMediumAccount,
   normalizeMediumIdentity,
 } from './workflowApprovalMediumIdentityService.js'
+
+const log = rootLogger.child({ module: 'medium-link-session' })
 
 const LINK_SESSION_PROVIDER_USER_ID = '__reader_link__'
 const LINK_SESSION_HASH_PREFIX = 'reader-link-sha256'
@@ -384,7 +387,16 @@ async function writeCodeIdentity(
     return { ok: true, written: confirmed.rowCount === 1 }
   }
   const linkState = await readKeyLinkState(db, { medium: adapter.medium, ...key })
-  if (linkState.excluded) return excluded
+  if (linkState.excluded) {
+    // The key has ended identities only: it is refused because of the last one.
+    const endedAt = (row: (typeof rows)[number]) => new Date(row.disabledAt!).getTime()
+    const last = rows.reduce((latest, row) => (endedAt(row) > endedAt(latest) ? row : latest))
+    log.info(
+      { medium: adapter.medium, userId, lastHolderUserId: last.userId },
+      'link code refused: the last member linked to the account is excluded or was removed'
+    )
+    return excluded
+  }
   const unlinked = rows.find(
     candidate => candidate.userId === userId && candidate.disabledReason === 'user_unlink'
   )

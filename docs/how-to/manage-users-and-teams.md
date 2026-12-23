@@ -285,7 +285,9 @@ It does not cover these cases:
 **Give the account to another member.** While the person who last had a Slack or
 Teams account is excluded, a code from any other member fails there with "Check
 that the code is active and try again". Revert that person's exclusion first. The
-same applies after you choose **Revoke** to free the account.
+same applies after you choose **Revoke** to free the account. If you do not know
+who it was, the control-api log says it: look for `link code refused`, where
+`lastHolderUserId` is that person's user id.
 
 An exclusion does not stop work that is already running, but the person does not
 get its answer. Scheduled tasks that they created from Slack, Teams or Telegram
