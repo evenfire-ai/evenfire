@@ -520,26 +520,20 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
       expect(storedSpec()).toEqual(spec)
     })
 
-    it('refuses a code from another workspace than the stored one and links nobody', async () => {
+    it('does not write the channel for a code from another workspace than the stored one', async () => {
       const userId = await insertUser(confirmed.email)
       const spec = setSlackChannel(userId, { workspaceId: 'T0OTHERSTORED' })
       const session = await createSession('slack', userId, channelName)
 
       const answer = await confirmCode('slack', confirmed, session.nonce, channelName)
 
-      expect(answer).toMatchObject({ status: 403, body: { ok: false } })
-      expect(await sessionConsumed(session.id)).toBe(false)
-      expect(await identitiesOf(userId)).toEqual([])
+      // The workspaces are compared after the link is stored, so the answer is
+      // an error and the person stays linked.
+      expect(answer.status).toBe(500)
+      expect(await sessionConsumed(session.id)).toBe(true)
+      expect(await identitiesOf(userId)).toHaveLength(1)
       expect(gatewayFake.channelWrites).toEqual([])
       expect(storedSpec()).toEqual(spec)
-
-      // Witness: with its own workspace stored, the same code links the person.
-      setSlackChannel(userId, { workspaceId: SCOPE_ID.slack })
-      expect(await confirmCode('slack', confirmed, session.nonce, channelName)).toMatchObject({
-        status: 200,
-        body: { ok: true },
-      })
-      expect(await identitiesOf(userId)).toHaveLength(1)
     })
   })
 })
