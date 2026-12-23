@@ -113,15 +113,41 @@ const CREDENTIALS_REQUEST_ERROR = 'The credentials request failed.'
 const SLACK_EMAIL_PERMISSION_SHAPE_ERROR = 'The permission response did not carry a state.'
 const SLACK_EMAIL_PERMISSION_REQUEST_ERROR = 'The permission request failed.'
 
-/** Copy of the "Confirmed conversations" panel and its Delete confirm. */
-const CONFIRMED_CONVERSATIONS_SUBTITLE =
-  'Conversations are connected from Profile UI and can be removed here.'
-const SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE =
-  'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
-const DELETE_CONVERSATION_MESSAGE =
-  'Delete this confirmed conversation from the communication channel?'
-const SLACK_DELETE_CONVERSATION_MESSAGE =
-  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
+/** Shown on the Slack tab, which lists no conversations. */
+const SLACK_CONVERSATIONS_TEXT = (
+  <>
+    Slack conversations are not listed: they do not decide who can use this channel. To stop a
+    person, take away their access to the channel or its agent. <strong>Revoke</strong> (or{' '}
+    <strong>Remove</strong>, when the account has no conversation), in the{' '}
+    <strong>Linked accounts</strong> tab of their page under Users &amp; Teams, unlinks their Slack
+    account; someone who still has access can link it again.
+  </>
+)
+/** What the "Confirmed conversations" panel lists, and what deleting an entry does not do. */
+const CONFIRMED_CONVERSATIONS_SUBTITLE = {
+  telegram: (
+    <>
+      Chats where someone confirmed a code. Apart from link codes, the bot reads no other chat.
+      Deleting one does not unlink anyone or take away their access: do that in the channel&apos;s
+      access, or with <strong>Revoke</strong> in the person&apos;s <strong>Linked accounts</strong>{' '}
+      tab.
+    </>
+  ),
+  teams: (
+    <>
+      Conversations where someone confirmed a code. Deleting one does not stop the people in it,
+      unlink anyone or take away their access: do that in the channel&apos;s access, or with{' '}
+      <strong>Revoke</strong> (or <strong>Remove</strong>, when the account has no conversation) in
+      the person&apos;s <strong>Linked accounts</strong> tab.
+    </>
+  ),
+}
+const DELETE_CONVERSATION_MESSAGE = {
+  telegram:
+    'Delete this Telegram conversation? The bot stops answering everyone in that chat, and approvals in it are refused, until someone confirms a new code there. No one is unlinked and no one loses access to the channel.',
+  teams:
+    'Delete this Teams conversation? Its reply setting and its stored address are removed, and a notice may not reach it until someone writes there again. No one is unlinked and no one loses access to the channel.',
+}
 
 /**
  * Key names from `GET .../credentials`, or `undefined` when the answer is not
@@ -162,15 +188,10 @@ function saveErrorText(error: unknown): string {
 }
 
 function conversationsForProvider(
-  provider: ChannelProvider,
+  provider: CommunicationChannelConversation['provider'],
   draft: DraftState
 ): CommunicationChannelConversation[] {
-  const conversations =
-    provider === 'telegram' ? draft.telegram : provider === 'slack' ? draft.slack : draft.teams
-  return conversations.map(group => ({
-    ...group,
-    provider,
-  }))
+  return draft[provider].map(group => ({ ...group, provider }))
 }
 
 export default function EditCommunicationChannelPage() {
@@ -409,7 +430,6 @@ export default function EditCommunicationChannelPage() {
   const specDirty = settingsDirty || hasAccessEdits(access)
   const credentialsDirty = Object.values(credentialEditStates).some(credentialStateIsDirty)
   const formDirty = specDirty || credentialsDirty || saveRefreshPending
-  const activeConversations = draft ? conversationsForProvider(activeTab, draft) : []
   // Gated on the DRAFT, not the persisted item. Slack's own order is manifest
   // first, credentials second: the bot token only exists after the app has been
   // created and installed, so a manifest that needed a saved Slack spec could
@@ -889,29 +909,17 @@ export default function EditCommunicationChannelPage() {
     }
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
-      message:
-        conversation.provider === 'slack'
-          ? SLACK_DELETE_CONVERSATION_MESSAGE
-          : DELETE_CONVERSATION_MESSAGE,
+      message: DELETE_CONVERSATION_MESSAGE[conversation.provider],
       confirmLabel: 'Delete conversation',
       tone: 'danger',
     })
     if (!shouldDelete) return
-    const nextDraft =
-      conversation.provider === 'telegram'
-        ? {
-            ...draft,
-            telegram: draft.telegram.filter(group => group.channelId !== conversation.channelId),
-          }
-        : conversation.provider === 'slack'
-          ? {
-              ...draft,
-              slack: draft.slack.filter(group => group.channelId !== conversation.channelId),
-            }
-          : {
-              ...draft,
-              teams: draft.teams.filter(group => group.channelId !== conversation.channelId),
-            }
+    const nextDraft = {
+      ...draft,
+      [conversation.provider]: draft[conversation.provider].filter(
+        group => group.channelId !== conversation.channelId
+      ),
+    }
     await persistDraft(nextDraft, 'Conversation deleted.')
   }
 
@@ -1027,20 +1035,24 @@ export default function EditCommunicationChannelPage() {
                   />
 
                   <section className="cu-channel-provider-panel">
-                    <div className="cu-channel-provider-panel__head">
-                      <div>
-                        <p className="cu-section-title">Confirmed conversations</p>
-                        <p className="cu-muted">
-                          {activeTab === 'slack'
-                            ? SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE
-                            : CONFIRMED_CONVERSATIONS_SUBTITLE}
-                        </p>
-                      </div>
-                    </div>
-                    <CommunicationChannelConversationsTable
-                      conversations={activeConversations}
-                      onDelete={deleteConversation}
-                    />
+                    {activeTab === 'slack' ? (
+                      <p className="cu-muted">{SLACK_CONVERSATIONS_TEXT}</p>
+                    ) : (
+                      <>
+                        <div className="cu-channel-provider-panel__head">
+                          <div>
+                            <p className="cu-section-title">Confirmed conversations</p>
+                            <p className="cu-muted">
+                              {CONFIRMED_CONVERSATIONS_SUBTITLE[activeTab]}
+                            </p>
+                          </div>
+                        </div>
+                        <CommunicationChannelConversationsTable
+                          conversations={conversationsForProvider(activeTab, draft)}
+                          onDelete={deleteConversation}
+                        />
+                      </>
+                    )}
                   </section>
                 </div>
                 {step === 2 ? (

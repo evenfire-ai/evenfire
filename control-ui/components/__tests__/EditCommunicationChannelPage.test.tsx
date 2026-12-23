@@ -662,7 +662,7 @@ describe('EditCommunicationChannelPage setup guidance', () => {
     // A bare "No conversations have been confirmed yet." looks like the channel
     // is broken. Only the end user can confirm one, and nothing on this page
     // used to say so.
-    mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
+    mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC)
     await renderLoadedPage()
 
     expect(screen.getByText(EMPTY_CONVERSATIONS_COPY)).toBeInTheDocument()
@@ -2901,11 +2901,13 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     cleanup()
     vi.clearAllMocks()
-    const afterDelete = await loadPage()
-    selectProvider('Slack')
+    const afterDelete = await loadPage({
+      ...BASE_SPEC,
+      telegram: [{ channelId: 'chat-1', chatType: 'private', title: 'Telegram alpha' }],
+    })
     afterDelete.faults.push({ request: 'GET channel', error: new Error('read failed') })
     const user = userEvent.setup()
-    await user.click(screen.getByRole('button', { name: 'Actions for Alpha' }))
+    await user.click(screen.getByRole('button', { name: 'Actions for Telegram alpha' }))
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
     await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
     await waitFor(() => expect(saveMessage()).toMatch(/authoritative refresh failed/))
