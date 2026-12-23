@@ -836,12 +836,21 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         namesBot(message, bot) &&
         actOfMention(message, bot) === null
     )
+    const posts = microsoft.posts.filter(
+      post => post.appId === app.appId && post.channelId === conversation.channelId
+    )
+    const text = `posts after ${bare.map(label).join(' | ')}`
     expect(
-      microsoft.posts
-        .filter(post => post.appId === app.appId && post.channelId === conversation.channelId)
-        .map(post => post.text),
-      `posts after ${bare.map(label).join(' | ')}`
+      posts.map(post => post.text),
+      text
     ).toEqual(bare.length > 0 ? ['Tell me what you need in the same message as the mention.'] : [])
+    // The apps reply in threads, so the post is in the thread of one of those messages.
+    for (const post of posts) {
+      expect(
+        bare.map(({ message }) => message.rootId),
+        text
+      ).toContain(post.rootId)
+    }
     if (bare.length > 0) count('asked for the text')
   }
 

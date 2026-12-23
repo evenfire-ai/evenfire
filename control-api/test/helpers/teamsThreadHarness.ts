@@ -353,8 +353,14 @@ async function holdUntilAborted(
   return verdict
 }
 
-/** A message a bot posted through Bot Connector; `appId` is null for an unknown token. */
-export type BotPost = { appId: string | null; channelId: string; text: string }
+/** A message a bot posted through Bot Connector. */
+export type BotPost = {
+  appId: string
+  channelId: string
+  /** The thread the post was sent to; null at the top level of the channel. */
+  rootId: string | null
+  text: string
+}
 
 /**
  * Replaces `fetch` for the reader and control-api, which run in this process. Requests to
@@ -443,12 +449,14 @@ export function installFakeMicrosoft(driver: StepDriver) {
   function botPost(url: URL, init: RequestInit | undefined): Response {
     const [, conversation] = /\/v3\/conversations\/([^/]+)\//.exec(url.pathname)!
     const token = String(new Headers(init?.headers).get('authorization')).replace(/^Bearer /, '')
+    const appId = connectorTokens.get(token)
+    if (!appId) {
+      unexpected.push('a post without the token of an app')
+      return json(401, { error: { code: 'Unauthorized' } })
+    }
     const { text } = JSON.parse(String(init?.body)) as { text: string }
-    posts.push({
-      appId: connectorTokens.get(token) ?? null,
-      channelId: decodeURIComponent(conversation!).split(';')[0]!,
-      text,
-    })
+    const [channelId, rootId] = decodeURIComponent(conversation!).split(';messageid=')
+    posts.push({ appId, channelId: channelId!, rootId: rootId ?? null, text })
     return json(201, { id: randomUUID() })
   }
 
