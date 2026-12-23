@@ -22,6 +22,8 @@ import {
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = 'test-host'
+  // Not the default, and more messages than any test here lists but the one about the limit.
+  process.env.CLERUM_TEAMS_CONTEXT_MAX_MESSAGES = '3'
 })
 
 const ana = graphUser(TEAMS_GRAPH.personId, TEAMS_GRAPH.personName)
@@ -135,12 +137,16 @@ describe('reads the conversation of a question', () => {
     expect(h.forwarded()[0]!.channelContext).toMatchObject({ scope: 'chat', messages: SHOWN })
   })
 
-  it('checks the authors in the channel of the question', async () => {
+  it('checks the authors in the channel of the question, and shows the newest messages', async () => {
     const colleagueId = '00000000-0000-4000-8000-0000000000c4'
     const colleague = graphUser(colleagueId, 'Bob')
     const h = await teamsReadHarness({
       graph: graphConversation(
-        [...ENTRIES, graphMessage('1700000000005', colleague, '<p>B is ready.</p>')],
+        [
+          ...ENTRIES,
+          graphMessage('1700000000005', colleague, '<p>B is ready.</p>'),
+          graphMessage('1700000000001', ana, '<p>Older than the limit.</p>'),
+        ],
         ROOT
       ),
       member: aadObjectId =>
@@ -177,7 +183,7 @@ describe('reads the conversation of a question', () => {
         ...SHOWN,
       ],
       omittedOutside: 0,
-      omittedEarlier: 0,
+      omittedEarlier: 1,
     })
   })
 })
