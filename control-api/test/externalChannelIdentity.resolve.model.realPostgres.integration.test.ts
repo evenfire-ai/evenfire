@@ -1635,7 +1635,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     {
       weight: 3,
       arbitrary: fc.record({
-        initialSlots: fc.constant([0, 1]),
+        initialSlots: fc.constant<number[]>([0, 1]),
         grants: grantsArb,
         providerEmail: fc.record({
           s1: fc.constant('MEMBER0@fixture.example.test'),
