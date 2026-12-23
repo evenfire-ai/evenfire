@@ -2,6 +2,7 @@ import { config } from '../config'
 import type { Attachment, ResumeFileAttachment, ResumeSourceMessage } from '../core/types'
 import type { IncomingMessage } from '../server'
 import { allowlistProviderIdentity, isExternalChannelType } from '../workflow/channelIdentity'
+import { clientDrawsMermaid } from './displayCapabilities'
 
 /**
  * #666 R4-M2 / #1640 X11 — what a cold restart needs from the suspended turn's
@@ -12,6 +13,7 @@ import { allowlistProviderIdentity, isExternalChannelType } from '../workflow/ch
  * - `replyThreadId` (`null` included): the workflow caller context's reply
  *   thread, rebuilt on a cold resume (#1640 R1-M3).
  * - `metadata.teamId`: rpc team scope and budget attribution.
+ * - `displayCapabilities`: the diagram guidance a Desktop that draws Mermaid gets.
  * - `content`: the provider-workflow access gate and the tool registry.
  * - `hostRef`, `messageId`, `timestamp`: Host attribution and the pins' identity.
  * - `imageModel`: the visual model the turn was pinned to.
@@ -71,6 +73,7 @@ export function sourceMessageForResume(
     ...(message.threadId !== undefined ? { threadId: message.threadId } : {}),
     ...(message.replyThreadId !== undefined ? { replyThreadId: message.replyThreadId } : {}),
     ...(typeof teamId === 'string' ? { metadata: { teamId } } : {}),
+    ...(clientDrawsMermaid(message) ? { displayCapabilities: ['mermaid'] } : {}),
     ...(message.imageModel ? { imageModel: message.imageModel } : {}),
     ...(files.length ? { attachments: files.map(fileWithoutBytes) } : {}),
     ...(message.fileReferenceResolutions

@@ -117,6 +117,7 @@ import {
   HELPERS_TEXT,
   MCP_SERVER_SELECTION_TEXT,
   MEMORY_GUIDANCE_TEXT,
+  MERMAID_DIAGRAMS_GUIDANCE,
   WORKFLOW_RECIPES_TEXT,
   toolDiscoveryText,
 } from '../core/reasoning/promptBuilder'
@@ -221,6 +222,7 @@ import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
 import { renderChannelContextBlock } from './channelContext'
 import type { CronScheduler } from './cronScheduler'
+import { clientDrawsMermaid } from './displayCapabilities'
 import {
   referencedFilesForTurnContext,
   referencedFoldersForTurnContext,
@@ -2259,6 +2261,8 @@ export class TaskExecutor {
     })
 
     const metadata = this.reasoningMetadata()
+    // Not in reasoningMetadata(): a helper answers its parent, not the Desktop.
+    if (clientDrawsMermaid(this.task.sourceMessage)) metadata.mermaidDiagrams = true
 
     const {
       registry,
@@ -3021,6 +3025,7 @@ export class TaskExecutor {
 
     const cached = this.deps.promptCache.get(sessionKey)
     const provider = this.deps.llmProvider.getProviderType()
+    const drawsMermaid = clientDrawsMermaid(this.task.sourceMessage)
     // Only instruction-presence gates belong in the cache identity. Catalog
     // count and schemas do not: discovery guidance is constant at any scale.
     const toolGuidanceKey = JSON.stringify([
@@ -3035,6 +3040,8 @@ export class TaskExecutor {
       appConfig.nativeToolPresentation,
       // Spawn comes and goes with the Host helper switch between turns.
       tools.some(t => t.name === SPAWN_AGENT_TOOL_NAME),
+      // A session can move to a Desktop that does not draw Mermaid.
+      drawsMermaid,
     ])
     // R2 — the system prompt embeds the model name, so a cache entry built for a
     // different (e.g. just-swapped) model is a miss: rebuild, but keep the frozen
@@ -3081,6 +3088,9 @@ export class TaskExecutor {
     const platformHints: string[] = []
     if (hasDesktopTools) {
       platformHints.push(DESKTOP_ENVIRONMENT_HINT)
+    }
+    if (drawsMermaid) {
+      platformHints.push(MERMAID_DIAGRAMS_GUIDANCE)
     }
 
     const parts = builder.buildParts({

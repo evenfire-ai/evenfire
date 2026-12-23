@@ -12,6 +12,7 @@ import type {
   BrowserSignInStartResult,
   DeepLinkAcknowledgmentAuthority,
   DesktopRuntimeConfigHandoffSelection,
+  DiagramDrawRequest,
   GfsResourceDeepLinkEnvelope,
   GfsWatchEvent,
   GfsWatchSubscriptionRequest,
@@ -802,6 +803,9 @@ const clerum = Object.freeze({
   app: {
     openUrl: (url: string) => ipcRenderer.invoke('app:openUrl', { url }),
     rendererReady: () => ipcRenderer.invoke('app:rendererReady'),
+  },
+  diagrams: {
+    draw: (request: DiagramDrawRequest) => ipcRenderer.invoke('diagram:draw', request),
   },
   window: {
     getVisibility: () => ipcRenderer.invoke('window:getVisibility'),

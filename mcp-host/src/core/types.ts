@@ -222,6 +222,7 @@ export type ResumeSourceMessage = Pick<
   | 'imageModel'
   | 'fileReferenceResolutions'
   | 'locationReferenceResolutions'
+  | 'displayCapabilities'
   | 'authorityV2'
   | 'channelAttachmentIds'
   | 'attachmentIngestErrors'
