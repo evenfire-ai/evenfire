@@ -23,6 +23,7 @@ import {
   resolvePendingWorkflowApprovalDelivery,
 } from '../../services/notificationDeliveryQueueService.js'
 import { classifySlackContextSenders } from '../../services/slackContextSenders.js'
+import { classifyTeamsContextSenders } from '../../services/teamsContextSenders.js'
 import type { DirectRunAttributionBindingService } from '../../services/tracing/directRunAttributionBindingService.js'
 import {
   InvalidWorkflowApprovalRunBindingError,
@@ -318,6 +319,86 @@ function parseSlackContextSendersBody(
       communicationChannelRef: `${namespace}/${name}`,
       providerWorkspaceId,
       senderIds,
+    },
+  }
+}
+
+/**
+ * The most ids one Teams context senders request may carry, both lists
+ * together: the authors of a thread's first post and of N messages at its
+ * highest (channel-reader `MAX_TEAMS_CONTEXT_MAX_MESSAGES`, 500), and as many
+ * quoted authors. channel-reader (`TEAMS_CONTEXT_MAX_SENDER_IDS`) sends at most
+ * the same number.
+ */
+const TEAMS_CONTEXT_SENDER_IDS_MAX = 1002
+
+const LOWER_CASE_GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+function areDistinctLowerCaseGuids(ids: unknown[]): ids is string[] {
+  return (
+    ids.every(id => typeof id === 'string' && LOWER_CASE_GUID_RE.test(id)) &&
+    new Set(ids).size === ids.length
+  )
+}
+
+type TeamsContextSendersBody = {
+  hostRef: string
+  communicationChannelRef: string
+  providerWorkspaceId: string
+  userIds: string[]
+  applicationIds: string[]
+}
+
+/**
+ * `{ providerTarget, providerWorkspaceId, userIds, applicationIds }`: the
+ * receiving channel named by `providerTarget` (namespace and name), the read's
+ * tenant, and the people and apps to classify: lower-case GUIDs, distinct in
+ * each list, 1 to 1002 in both together. A missing `providerTarget.hostRef` is
+ * left to the caller's `hostRefs` check, as on the Slack route.
+ */
+function parseTeamsContextSendersBody(
+  body: unknown
+): { ok: true; parsed: TeamsContextSendersBody } | { ok: false; error: string } {
+  const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+  const providerTarget = parseProviderTarget(record.providerTarget)
+  const namespace = providerTarget?.communicationChannelNamespace ?? ''
+  const name = providerTarget?.communicationChannelName ?? ''
+  if (!namespace || !name) {
+    return { ok: false, error: 'providerTarget communication channel is required' }
+  }
+  const providerWorkspaceId =
+    typeof record.providerWorkspaceId === 'string' ? record.providerWorkspaceId : ''
+  if (!providerWorkspaceId.trim()) {
+    return { ok: false, error: 'teams tenant identity is required' }
+  }
+  if (
+    isProviderTargetTooLong(providerTarget) ||
+    isProviderIdentityPartTooLong(providerWorkspaceId)
+  ) {
+    return { ok: false, error: 'provider identity exceeds maximum length' }
+  }
+  const { userIds, applicationIds } = record
+  if (
+    !Array.isArray(userIds) ||
+    !Array.isArray(applicationIds) ||
+    userIds.length + applicationIds.length < 1 ||
+    userIds.length + applicationIds.length > TEAMS_CONTEXT_SENDER_IDS_MAX ||
+    !areDistinctLowerCaseGuids(userIds) ||
+    !areDistinctLowerCaseGuids(applicationIds)
+  ) {
+    return {
+      ok: false,
+      error: `userIds and applicationIds must be lists of distinct lower-case GUIDs, 1 to ${TEAMS_CONTEXT_SENDER_IDS_MAX} together`,
+    }
+  }
+  return {
+    ok: true,
+    parsed: {
+      hostRef: providerTarget?.hostRef ?? '',
+      communicationChannelRef: `${namespace}/${name}`,
+      providerWorkspaceId,
+      userIds,
+      applicationIds,
     },
   }
 }
@@ -1171,6 +1252,56 @@ export function createUserApprovalRequestsRoutes(
 
           const result = await classifySlackContextSenders(
             { receivingChannelRef: communicationChannelRef, providerWorkspaceId, senderIds },
+            { gateway }
+          )
+          if (!result.ok) return res.status(result.status).json({ error: result.error })
+          return res.status(200).json(result.answer)
+        } catch (err) {
+          next(err)
+        }
+      })()
+    }
+  )
+
+  // Sender classification of a Teams context read (channel-reader through the
+  // Host), with the checks of the Slack route in the same order. The answer
+  // holds only ids the request sent. Never a 404: the Host reads a 404 as an
+  // older control-api.
+  router.post(
+    '/workflow-approval-mediums/teams/context-senders',
+    mcpHostHttpMetrics('mcp_host_workflow_approval_medium_teams_context_senders'),
+    (req, res, next) => {
+      void (async () => {
+        try {
+          const caller = requireMcpHostControlWorkflowCaller(req, res)
+          if (!caller) return
+          if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
+          const callerKey = getMcpHostCallerKey(caller.claims)
+          if (!(await enforceMediumResolve(req, res, callerKey))) return
+
+          const body = parseTeamsContextSendersBody(req.body)
+          if (!body.ok) return res.status(400).json({ error: body.error })
+          const { hostRef, communicationChannelRef, providerWorkspaceId, userIds, applicationIds } =
+            body.parsed
+
+          if (!hostRef || !caller.claims.hostRefs.includes(hostRef)) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+          // The receiving channel must belong to that Host before any identity
+          // row or other channel is read.
+          if (
+            !(await hostOwnsCommunicationChannel({ gateway, hostRef, communicationChannelRef }))
+          ) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+
+          const result = await classifyTeamsContextSenders(
+            {
+              receivingChannelRef: communicationChannelRef,
+              providerWorkspaceId,
+              userIds,
+              applicationIds,
+            },
             { gateway }
           )
           if (!result.ok) return res.status(result.status).json({ error: result.error })
