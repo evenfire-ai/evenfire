@@ -73,9 +73,10 @@ describe('handleProviderMessageAuthorization', () => {
     })
   })
 
-  // A person removed from one Slack workspace keeps their link elsewhere, so an
-  // access refusal ends the records of this conversation only. A sender who is
-  // not linked at all loses them everywhere.
+  // An access refusal ends the records of this conversation only, also when an
+  // administrator excluded the person: control-api answers both with the same
+  // code. Their next message in another conversation ends that one's. A sender who
+  // is not linked at all loses the records of the whole workspace.
   describe('records ended by a refusal', () => {
     const reconcileChannelIdentity = vi.fn(async () => undefined)
 
