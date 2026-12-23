@@ -290,6 +290,7 @@ function slackSend(
       channelId: options.channel ?? SLACK_CHANNEL_ID,
       text: `${mention(options.user ?? HUMAN_USER_ID)} ${text}`,
       ...(options.threadTs ? { threadTs: options.threadTs } : {}),
+      noticeKind: 'sender_notice',
     },
   }
 }

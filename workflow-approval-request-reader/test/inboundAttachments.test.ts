@@ -2072,6 +2072,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         channelId: 'C123',
         text: `<@U123> ${expectedNotice}`,
         threadTs: '1710000900.000001',
+        noticeKind: 'sender_notice',
       })
       expect(sendTeamsTargetMessage).toHaveBeenCalledWith(expect.any(Object), {
         targetId: TEAMS_TARGET_ID,
@@ -2287,6 +2288,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         channelId: 'C123',
         text: `<@U123> ${expectedNotice}`,
         threadTs: undefined,
+        noticeKind: 'sender_notice',
       })
 
       // 2) A notice send that fails is logged with its status and error.

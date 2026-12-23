@@ -557,6 +557,7 @@ async function sendSlackNotice(
         threadTs: subject.threadTs,
         replyInThreads: slackTarget.replyInThreads,
       }),
+      noticeKind: 'sender_notice',
     })
     if (!noticeResult.ok) {
       log.warn(`${logName} failed`, {
@@ -663,6 +664,7 @@ async function sendSlackDecisionNotice(
     channelId: feedback.channelId,
     text: `<@${command.providerUserId}> ${text}`,
     threadTs: slackNoticeThreadTs(feedback),
+    noticeKind: 'approval_decision',
   })
   await logSlackDecisionFeedbackFailure(sendResult, {
     approvalRequestId: command.approvalRequestId,

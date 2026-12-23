@@ -129,6 +129,11 @@ const MARKERS: ReadonlyArray<readonly [kind: string, producer: string, marker: s
     `control-api ${READER}`,
     controlApiMarker(READER, 'SLACK_NOTICE_MARKER_APPROVAL_DECISION'),
   ],
+  [
+    'sender_notice',
+    `control-api ${READER}`,
+    controlApiMarker(READER, 'SLACK_NOTICE_MARKER_SENDER_NOTICE'),
+  ],
   ['workflow_run_completed', 'channel-reader formatter', formatterMarker(completedDelivery)],
   ['plugin_notification', 'channel-reader formatter', formatterMarker(pluginDelivery)],
 ]

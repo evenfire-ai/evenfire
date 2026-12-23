@@ -354,19 +354,31 @@ function providerJsonHeaders(value: string): Headers {
 /**
  * The Block Kit `block_id` that marks a Slack post as an Evenfire notice. Every
  * post and update of the Slack target routes is a notice of the approval
- * reader: a decision notice, the attachments-upgrading notice, or the notice to
- * the sender of a message that did not reach the agent. All of them carry this
- * kind, although only the first is about a decision. When the app later reads the
- * thread or channel as context, a post of an Evenfire bot carrying it is labelled
- * a notice.
+ * reader: a decision notice, or a notice to the sender of a message that did not
+ * reach the agent (the attachments-upgrading notice is one). When the app later
+ * reads the thread or channel as context, a post of an Evenfire bot carrying a
+ * marker is labelled a notice of that kind.
  */
 const SLACK_NOTICE_MARKER_APPROVAL_DECISION = 'evenfire_notice:approval_decision'
+const SLACK_NOTICE_MARKER_SENDER_NOTICE = 'evenfire_notice:sender_notice'
+
+/**
+ * The marker for the `noticeKind` of a send-message request, or null for a kind
+ * this route does not know. A reader from before the field sends none, and all
+ * its notices are marked as decisions.
+ */
+function slackNoticeMarker(noticeKind: unknown): string | null {
+  if (noticeKind === undefined || noticeKind === 'approval_decision') {
+    return SLACK_NOTICE_MARKER_APPROVAL_DECISION
+  }
+  return noticeKind === 'sender_notice' ? SLACK_NOTICE_MARKER_SENDER_NOTICE : null
+}
 
 /** The marked section block that carries a notice's text. */
-function slackApprovalDecisionNoticeBlock(text: string) {
+function slackNoticeBlock(marker: string, text: string) {
   return {
     type: 'section',
-    block_id: SLACK_NOTICE_MARKER_APPROVAL_DECISION,
+    block_id: marker,
     text: { type: 'mrkdwn', text },
   }
 }
@@ -1317,7 +1329,8 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         const channelId = String(req.body?.channelId || '').trim()
         const text = String(req.body?.text || '').trim()
         const threadTs = String(req.body?.threadTs || '').trim()
-        if (!channelId || !text) {
+        const marker = slackNoticeMarker(req.body?.noticeKind)
+        if (!channelId || !text || !marker) {
           res.status(400).json({ error: 'invalid_slack_message' })
           return
         }
@@ -1348,7 +1361,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
               channel: channelId,
               text,
               ...(threadTs ? { thread_ts: threadTs } : {}),
-              blocks: [slackApprovalDecisionNoticeBlock(text)],
+              blocks: [slackNoticeBlock(marker, text)],
             }),
           }
         )
@@ -1420,7 +1433,10 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
               text,
               // The replaced message stays a marked notice: the marker block
               // first, then any blocks the caller sent.
-              blocks: [slackApprovalDecisionNoticeBlock(text), ...(blocks ?? [])],
+              blocks: [
+                slackNoticeBlock(SLACK_NOTICE_MARKER_APPROVAL_DECISION, text),
+                ...(blocks ?? []),
+              ],
             }),
           }
         )

@@ -956,11 +956,12 @@ model along with the message, as context only.
   Posts of Evenfire apps that carry
   a notice marker (a Block Kit block whose `block_id` is
   `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
-  events and results, plugin notifications) are shown to the model as notices,
-  not as requests. The app's answers to a message that did not reach the agent
-  ([Talk to the agent](#talk-to-the-agent)) carry the kind of the approval
-  decisions, and so does the notice of `workflow-approval-request-reader` that
-  attachments are unavailable during an upgrade. No other post carries the marker,
+  events and results, plugin notifications, notices to the sender of a message)
+  are shown to the model as notices, not as requests. The last kind,
+  `sender_notice`, is on the app's answers to a message that did not reach the
+  agent ([Talk to the agent](#talk-to-the-agent)) and on the notice of
+  `workflow-approval-request-reader` that attachments are unavailable during an
+  upgrade. No other post carries the marker,
   which is added from this release on: notices posted before the upgrade, the app's
   replies, its other messages about attachments and its tool approval prompts are
   shown as the app's own messages. A person's message never counts as a notice,
@@ -1256,7 +1257,11 @@ model as `<@U…>`. The release needs no reinstall of the Slack app either.
 
 Any later release that adds an author kind, a notice kind or a mention kind
 deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
-kind refuses the whole message with 400, and the turn does not run.
+kind refuses the whole message with 400, and the turn does not run. A rollback
+goes the other way, `channel-reader` before `mcp-host`: posts keep their marker
+in Slack, so a newer `channel-reader` still sends the kind. control-api can go
+before or after either of them. A `channel-reader` that does not know a notice
+kind shows the post to the model as the app's own message.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third

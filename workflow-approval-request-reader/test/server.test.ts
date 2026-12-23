@@ -4672,6 +4672,7 @@ describe('placement of the texts about a message or a press', () => {
           channelId: SLACK_CHANNEL_ID,
           text: expect.stringContaining('I could not approve this workflow approval.'),
           ...(expected ? { threadTs: expected } : {}),
+          noticeKind: 'approval_decision',
         },
       })
     }
@@ -4739,6 +4740,7 @@ describe('placement of the texts about a message or a press', () => {
           channelId: SLACK_CHANNEL_ID,
           text: expect.stringContaining('File attachments are temporarily unavailable'),
           ...(expected ? { threadTs: expected } : {}),
+          noticeKind: 'sender_notice',
         },
       })
       expect(channelReader.handoffs).toHaveLength(1)

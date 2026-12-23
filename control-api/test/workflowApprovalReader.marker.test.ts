@@ -1,16 +1,18 @@
 /**
  * S26 (R54): every Slack post and update of the approval reader's Slack target
- * routes carries the notice marker `block_id` `evenfire_notice:approval_decision`:
- * - send-message (`chat.postMessage`): a decision notice, the
- *   attachments-upgrading notice, and the notice to the sender of a message that
- *   did not reach the agent;
+ * routes carries a notice marker `block_id`:
+ * - send-message (`chat.postMessage`): `evenfire_notice:approval_decision` on a
+ *   decision notice and on any notice without a `noticeKind`, which is what a
+ *   reader from before that field sends; `evenfire_notice:sender_notice` on a
+ *   notice to the sender of a message that did not reach the agent;
  * - update-message (`chat.update`): the replaced message keeps a marker block,
- *   with no blocks from the caller, with `blocks: []` (the reader's own call)
- *   and with caller blocks.
+ *   `evenfire_notice:approval_decision`, with no blocks from the caller, with
+ *   `blocks: []` (the reader's own call) and with caller blocks.
  * Notice texts come from the reader's own builder (`planDecisionFeedback`).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
+import { sendSlackTargetMessage } from '../../workflow-approval-request-reader/src/controlApiClient.js'
 import { planDecisionFeedback } from '../../workflow-approval-request-reader/src/decisionFeedback.js'
 import { createApp } from '../src/app.js'
 import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
@@ -21,7 +23,9 @@ vi.mock('../src/db.js', () => ({
 }))
 
 const READER_TOKEN = 'dev-wa-reader-token'
+const CONTROL_API_URL = 'http://control-api.test'
 const MARKER = 'evenfire_notice:approval_decision'
+const SENDER_MARKER = 'evenfire_notice:sender_notice'
 // workflow-approval-request-reader/src/server.ts:60-61 (module-private constant).
 const ATTACHMENTS_UPGRADING_NOTICE =
   'File attachments are temporarily unavailable while the assistant service is upgrading. Please resend your message in a moment.'
@@ -52,8 +56,8 @@ async function seedSlackTarget(gateway: MockGateway): Promise<string> {
   return encodeSlackTargetId('channels', 'slack-app')
 }
 
-function markedBlock(text: string) {
-  return { type: 'section', block_id: MARKER, text: { type: 'mrkdwn', text } }
+function markedBlock(text: string, marker = MARKER) {
+  return { type: 'section', block_id: marker, text: { type: 'mrkdwn', text } }
 }
 
 let app: ReturnType<typeof createApp>
@@ -110,6 +114,7 @@ describe('approval reader Slack routes: notice marker', () => {
       channelId: 'C123',
       text,
       threadTs: '1710000000.000001',
+      noticeKind: 'approval_decision',
     })
 
     expect(res.status).toBe(200)
@@ -123,15 +128,64 @@ describe('approval reader Slack routes: notice marker', () => {
     })
   })
 
-  it('send-message marks the attachments-upgrading notice with the same kind', async () => {
+  it.each([
+    { name: 'a notice to the sender', noticeKind: 'sender_notice', marker: SENDER_MARKER },
+    { name: 'a notice of a reader without the field', noticeKind: undefined, marker: MARKER },
+  ])('send-message marks $name', async ({ noticeKind, marker }) => {
     const text = `<@U0USER0001> ${ATTACHMENTS_UPGRADING_NOTICE}`
 
-    const res = await post('send-message', { channelId: 'C123', text })
+    const res = await post('send-message', { channelId: 'C123', text, noticeKind })
 
     expect(res.status).toBe(200)
     const call = slackCall()
     expect(call.url).toContain('/chat.postMessage')
-    expect(call.body.blocks).toEqual([markedBlock(text)])
+    expect(call.body.blocks).toEqual([markedBlock(text, marker)])
+  })
+
+  it.each([
+    { noticeKind: 'approval_decision', marker: MARKER },
+    { noticeKind: 'sender_notice', marker: SENDER_MARKER },
+  ] as const)("send-message takes the reader's own $noticeKind request", async testCase => {
+    const slackAnswer = fetchMock.getMockImplementation()!
+    // The reader's client sends to this app; every other call is the one to Slack.
+    fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+      if (!String(url).startsWith(CONTROL_API_URL)) return slackAnswer(url, init)
+      const res = await request(app)
+        .post(new URL(String(url)).pathname)
+        .set(init.headers as Record<string, string>)
+        .send(JSON.parse(String(init.body)))
+      return new Response(JSON.stringify(res.body), { status: res.status })
+    })
+
+    const result = await sendSlackTargetMessage(
+      {
+        controlApiBaseUrl: CONTROL_API_URL,
+        controlApiToken: READER_TOKEN,
+        controlApiTimeoutMs: 5000,
+      } as Parameters<typeof sendSlackTargetMessage>[0],
+      { targetId, channelId: 'C123', text: 'a notice', noticeKind: testCase.noticeKind }
+    )
+
+    expect(result).toMatchObject({ ok: true })
+    const slackCalls = fetchMock.mock.calls.filter(
+      ([url]) => !String(url).startsWith(CONTROL_API_URL)
+    )
+    expect(slackCalls).toHaveLength(1)
+    const sent = JSON.parse(String((slackCalls[0]![1] as RequestInit).body))
+    expect(sent.blocks).toEqual([markedBlock('a notice', testCase.marker)])
+  })
+
+  it('send-message refuses a kind it does not know', async () => {
+    const body = { channelId: 'C123', text: 'a notice' }
+
+    const res = await post('send-message', { ...body, noticeKind: 'workflow_event' })
+
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({ error: 'invalid_slack_message' })
+    expect(fetchMock).not.toHaveBeenCalled()
+    // Witness: the same request with a known kind is sent.
+    expect((await post('send-message', { ...body, noticeKind: 'sender_notice' })).status).toBe(200)
+    expect(slackCall().body.text).toBe(body.text)
   })
 
   const updates: Array<{ name: string; blocks?: unknown[]; expectedRest: unknown[] }> = [
