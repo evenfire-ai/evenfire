@@ -19,6 +19,7 @@ import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
 } from '../../src/services/workflowApprovalMediumLinkSessionService.js'
+import { endPoolAndWaitForClients } from './realPostgresTeardown.js'
 
 // Members, provider accounts, channels and exclusions for the tests of who may
 // link or be resolved while excluded. The database is real; Slack is a local
@@ -64,7 +65,14 @@ export async function createExclusionDatabase(adminPool: Pool, prefix: string) {
   const url = new URL(process.env.CONTROL_API_REAL_PG_ADMIN_URL!)
   url.pathname = `/${name}`
   const pool = new Pool({ connectionString: url.toString() })
-  await initDb({ connect: () => pool.connect() })
+  try {
+    await initDb({ connect: () => pool.connect() })
+  } catch (error) {
+    // The suite never gets the name, so it could not drop this one.
+    await endPoolAndWaitForClients(pool)
+    await adminPool.query(`DROP DATABASE "${name}" WITH (FORCE)`)
+    throw error
+  }
   return { name, pool }
 }
 
