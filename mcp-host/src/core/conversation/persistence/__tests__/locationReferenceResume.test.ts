@@ -140,7 +140,11 @@ describe('folder reference across a cold restart', () => {
         return { content: 'done', tool_calls: null, usage, finish_reason: FinishReason.Stop }
       },
     } as never)
-    agent.setMcpManager({ getAllTools: () => [], callTool: async () => ({}) } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: async () => ({}),
+    } as never)
     agent.setConversationStore(podB.store)
     agent.setColdStartLoader(new SqliteColdStartLoader(podB.store))
     try {

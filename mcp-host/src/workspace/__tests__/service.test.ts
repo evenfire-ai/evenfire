@@ -165,7 +165,7 @@ describe('WorkspaceService', () => {
   // ── assembleSystemPrompt ─────────────────────────────────────────────────────
 
   it('assembleSystemPrompt returns empty string when no identity files', async () => {
-    const prompt = await workspace.assembleSystemPrompt()
+    const { prompt } = await workspace.assembleSystemPrompt()
     expect(prompt).toBe('')
   })
 
@@ -174,7 +174,7 @@ describe('WorkspaceService', () => {
     await seedRaw(tmpDir, 'SOUL.md', 'Be honest.')
     await seedRaw(tmpDir, 'IDENTITY.md', 'You are Clerum.')
 
-    const prompt = await workspace.assembleSystemPrompt()
+    const { prompt } = await workspace.assembleSystemPrompt()
     expect(prompt).toContain('## Agent Instructions')
     expect(prompt).toContain('Always be helpful.')
     expect(prompt).toContain('## Core Values')
@@ -191,16 +191,17 @@ describe('WorkspaceService', () => {
     await seedRaw(tmpDir, 'AGENTS.md', '')
     await seedRaw(tmpDir, 'SOUL.md', 'Be honest.')
 
-    const prompt = await workspace.assembleSystemPrompt()
+    const { prompt } = await workspace.assembleSystemPrompt()
     expect(prompt).not.toContain('Agent Instructions')
     expect(prompt).toContain('Core Values')
   })
 
   // ── T2.2 — readIdentityFiles / snapshotDailyLogs ──────────────────────────
 
-  it('readIdentityFiles returns empty strings when none exist', async () => {
+  it('readIdentityFiles reports every file as missing when none exist', async () => {
     const files = await workspace.readIdentityFiles()
-    expect(files).toEqual({ identity: '', soul: '', agents: '', user: '' })
+    const missing = { content: '', state: 'missing' }
+    expect(files).toEqual({ identity: missing, soul: missing, agents: missing, user: missing })
   })
 
   it('readIdentityFiles returns each file separately (not pre-concatenated)', async () => {
@@ -210,10 +211,10 @@ describe('WorkspaceService', () => {
     await seedRaw(tmpDir, 'USER.md', 'jose')
 
     const files = await workspace.readIdentityFiles()
-    expect(files.identity).toBe('I am Clerum.')
-    expect(files.soul).toBe('Be honest.')
-    expect(files.agents).toBe('Always be helpful.')
-    expect(files.user).toBe('jose')
+    expect(files.identity).toEqual({ content: 'I am Clerum.', state: 'content' })
+    expect(files.soul).toEqual({ content: 'Be honest.', state: 'content' })
+    expect(files.agents).toEqual({ content: 'Always be helpful.', state: 'content' })
+    expect(files.user).toEqual({ content: 'jose', state: 'content' })
   })
 
   it('snapshotDailyLogs returns empty string when no daily files', async () => {

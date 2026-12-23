@@ -89,6 +89,7 @@ function weatherServer() {
         serverName: 'weather',
       },
     ],
+    configuredConnectors: () => [],
     callTool,
     bootstrapUserCatalog: vi.fn(async () => ({
       candidates: 0,
@@ -153,6 +154,7 @@ async function suspended() {
     workspaceService: undefined,
     modelName: RESPONSES_MODEL,
     approvalConfig: APPROVAL,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({ effective: APPROVAL, hostSpec: APPROVAL, hostLoaded: true }),
     config: {
       maxTaskDuration: 30_000,

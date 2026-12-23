@@ -82,6 +82,7 @@ import {
   isHelperToolAllowed,
 } from '../../subAgents/toolPolicy'
 import type { GovernedRunReporter } from '../../usage/usageReporter.js'
+import { identityFileReads } from '../../workspace/__tests__/identityFileReads'
 import { resolveCallerRootBinding } from '../../workspace/callerRootBinding'
 import { ScopedWorkspaceProvider } from '../../workspace/scopedWorkspace'
 import type { Workspace } from '../../workspace/service'
@@ -255,6 +256,7 @@ function fakeMcp(callTool: McpManager['callTool'], tools = ['jira__search']): Mc
         description: `${name} fixture`,
         inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
       })),
+    configuredConnectors: () => [],
     callTool,
     bootstrapUserCatalog: vi.fn(async () => ({
       candidates: 0,
@@ -315,6 +317,7 @@ async function setup(options: SetupOptions = {}): Promise<Built> {
     workspaceService: undefined,
     modelName: 'claude-test',
     approvalConfig: approval(),
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: approval(),
       hostSpec: approval(),
@@ -514,9 +517,9 @@ describe('buildHelperLoop over the parent executor', () => {
 
   it('helper registry is filtered and has no clerum__spawn_agent', async () => {
     const workspace = {
-      readIdentityFiles: async () => ({ identity: '', soul: '', agents: '', user: '' }),
+      readIdentityFiles: async () => identityFileReads(),
       snapshotDailyLogs: async () => '',
-      assembleSystemPrompt: async () => '',
+      assembleSystemPrompt: async () => ({ prompt: '', identityFiles: identityFileReads() }),
     } as unknown as Workspace
     const { executor, conversation, ctx } = await setup({
       deps: {
@@ -1044,14 +1047,13 @@ describe('buildHelperLoop over the parent executor', () => {
   it('the helper prompt comes from loadHelperIdentity and never from the prompt-cache parts', async () => {
     appConfig.promptCacheEnabled = true
     const snapshotDailyLogs = vi.fn(async () => 'DAILY-LOG-FIXTURE-TEXT')
-    const assembleSystemPrompt = vi.fn(async () => 'ASSEMBLED-FIXTURE-TEXT')
+    const identityFiles = identityFileReads({ identity: 'IDENTITY-FIXTURE-TEXT' })
+    const assembleSystemPrompt = vi.fn(async () => ({
+      prompt: 'ASSEMBLED-FIXTURE-TEXT',
+      identityFiles,
+    }))
     const workspace = {
-      readIdentityFiles: async () => ({
-        identity: 'IDENTITY-FIXTURE-TEXT',
-        soul: '',
-        agents: '',
-        user: '',
-      }),
+      readIdentityFiles: async () => identityFiles,
       snapshotDailyLogs,
       assembleSystemPrompt,
     } as unknown as Workspace

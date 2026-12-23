@@ -115,6 +115,7 @@ async function runTask(locationReferenceResolutions: LocationReferenceResolution
     workspaceService: undefined,
     modelName: 'test-model',
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,

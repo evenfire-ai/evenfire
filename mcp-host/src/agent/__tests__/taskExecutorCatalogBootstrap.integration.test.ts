@@ -141,6 +141,7 @@ function depsFor(
     workspaceService: undefined,
     modelName: 'test-model',
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
     config: {
       maxTaskDuration: 300000,

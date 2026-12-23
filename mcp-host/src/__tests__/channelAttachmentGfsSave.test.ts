@@ -210,7 +210,11 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
         },
       },
     }))
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     const sessionProcessor = new SessionProcessor({
       maxConcurrent: 4,
       lifecycle,

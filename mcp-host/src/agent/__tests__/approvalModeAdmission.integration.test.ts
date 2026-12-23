@@ -234,6 +234,7 @@ async function drive(options: DriveOptions): Promise<DriveResult> {
       : {}),
     modelName: 'claude-test',
     approvalConfig: holder.policy,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: holder.policy,
       hostSpec: options.noHostSpec ? undefined : holder.policy,
@@ -1704,6 +1705,7 @@ async function driveUnavailable(): Promise<DriveResult> {
     workspaceService: undefined,
     modelName: 'gpt-5.4-mini',
     approvalConfig: host,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({ effective: host, hostSpec: host, hostLoaded: true }),
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: null,

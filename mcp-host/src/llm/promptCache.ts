@@ -41,6 +41,11 @@ export interface PromptCacheEntry {
   model?: string
   provider?: string
   toolGuidanceKey?: string
+  /**
+   * The agent name, context description and connector text the cached `parts`
+   * were built with. A different value is a miss, as for `model`.
+   */
+  agentFactsKey?: string
 }
 
 export interface PromptCacheObserver {

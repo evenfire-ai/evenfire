@@ -177,6 +177,7 @@ describe('approved catalog across presentation and lifecycle', () => {
         const hasBridge = presented.some(tool => tool.name === 'clerum__tool_search')
         const parts = builder.buildParts({
           identityFiles: { identity: '', soul: '', agents: '', user: '' },
+          agentFacts: '',
           dailyLogSnapshot: '',
           model: 'codex-test',
           provider: 'codex-subscription',
@@ -682,6 +683,7 @@ describe('approved catalog across presentation and lifecycle', () => {
           workspaceService: undefined,
           modelName: 'gpt-5.6-luna',
           approvalConfig: undefined,
+          agentNameProvider: () => undefined,
           approvalConfigProvider: () => ({
             effective: undefined,
             hostSpec: undefined,

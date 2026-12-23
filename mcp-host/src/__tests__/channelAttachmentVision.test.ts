@@ -181,7 +181,11 @@ async function createChannelVisionHarness(provider: {
     provider.model
   )
   agent.setImageInputResolver(VISION_SUPPORTED)
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as never)
   const sessionProcessor = new SessionProcessor({
     maxConcurrent: 4,
     lifecycle,
@@ -1040,7 +1044,11 @@ describe('X12 & projectGfsApproval — channel_retained vision projection, limit
       'gpt-5.3-codex'
     )
     agent.setImageInputResolver(VISION_SUPPORTED)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     const sessionProcessor = new SessionProcessor({
       maxConcurrent: 4,
       lifecycle,

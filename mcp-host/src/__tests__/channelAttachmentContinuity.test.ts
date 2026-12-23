@@ -198,7 +198,11 @@ async function createHarness(opts: {
       },
     },
   }))
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as never)
 
   const sessionProcessor = new SessionProcessor({
     maxConcurrent: 4,
@@ -1283,6 +1287,7 @@ describe('R1-L20: a cron suspension is released under the executor session key (
       isError: false,
     })
     h.agent.setMcpManager({
+      configuredConnectors: () => [],
       getAllTools: () => [
         {
           name: TOOL,

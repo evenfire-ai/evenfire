@@ -1996,6 +1996,7 @@ function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateM
   // re-wiring.
   created.setTaskModelResolver(resolveTaskModel)
   created.setImageInputResolver(resolveImageInput)
+  created.setAgentNameProvider(() => currentHost?.spec.host)
 
   // R5 — inject the provider-fallback support. Closes over the module globals
   // (currentPolicy/failoverEngine/bootFallbackEntry + configStore) so each task

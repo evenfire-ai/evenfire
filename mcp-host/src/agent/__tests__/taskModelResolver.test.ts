@@ -78,7 +78,11 @@ describe('AgentStateMachine — per-task model resolution', () => {
     vi.clearAllMocks()
     agent = new AgentStateMachine(new MessageQueue(), new TaskLifecycle(), { autoStart: false })
     agent.setLLMProvider(makeProvider('openai') as never, 'host-default')
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValue({
       type: 'response',
       content: 'ok',

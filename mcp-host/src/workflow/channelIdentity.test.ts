@@ -497,6 +497,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
         workspaceService: undefined,
         modelName: 'fixture-model',
         approvalConfig: { defaultPolicy: 'channel_users', channels: {} },
+        agentNameProvider: () => undefined,
         approvalConfigProvider: () => ({
           effective: deps.approvalConfig,
           hostSpec: deps.approvalConfig,
