@@ -289,7 +289,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
       { gateway: gatewayFake.gateway },
       teamsChannelMediumAdapter
     )
-    expect(resolved).toEqual({ ok: true, userId })
+    expect(resolved).toMatchObject({ ok: true, userId })
     const rows = await pool.query(
       `SELECT provider_user_id, provider_directory_user_id, provider_workspace_id,
               provider_channel_id, communication_channel_ref, projected, disabled_at
