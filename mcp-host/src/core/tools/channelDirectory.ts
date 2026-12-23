@@ -31,7 +31,9 @@ const NO_ACCESS_TEXT =
   'The person you are talking to has no access to this channel now, so the list is not available to them.'
 const NOT_AVAILABLE_TEXT =
   'The channel directory is not available on this installation yet. This says nothing about who has access.'
-const TOO_LARGE_TEXT = 'Too many people can use this channel to list them here.'
+// The limit counts everyone who has the agent, before the channel's access rule.
+const TOO_LARGE_TEXT =
+  'The directory of people who have this agent is too large to list. This says nothing about how many people can use this channel, or who they are.'
 const TRY_LATER_TEXT = 'The channel directory could not answer now. Try again later.'
 
 const NOT_DONE_TEXT =

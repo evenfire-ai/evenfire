@@ -232,7 +232,8 @@ const refusal =
 
 const NO_ACCESS = 'has no access to this channel now'
 const NOT_AVAILABLE = 'is not available on this installation yet'
-const TOO_MANY = 'Too many people can use this channel'
+const TOO_MANY =
+  'The directory of people who have this agent is too large to list. This says nothing about how many people can use this channel, or who they are.'
 const TRY_LATER = 'Try again later'
 const NOT_DONE = 'lookup could not be done'
 const TEXTS = [NO_ACCESS, NOT_AVAILABLE, TOO_MANY, TRY_LATER, NOT_DONE]
@@ -249,7 +250,7 @@ describe('what the model reads when there is no page', () => {
     ['a denial', answers('no access to the channel'), NO_ACCESS],
     ['a gateway without the route', refusal(403), NOT_AVAILABLE],
     ['a control-api without the route', refusal(404), NOT_AVAILABLE],
-    ['a channel with too many people', answers('too many people'), TOO_MANY],
+    ['an agent that too many people have', answers('too many people'), TOO_MANY],
     ['a rate limit', answers('limit reached'), TRY_LATER],
     ['a rate limit that cannot be counted', answers('limit cannot be counted'), TRY_LATER],
     ['a server error', refusal(500, 'internal_error'), TRY_LATER],
