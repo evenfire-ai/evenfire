@@ -323,12 +323,6 @@ export async function addTeamsTargetAssociation(
       const spec = {
         ...(current.spec ?? {}),
       } as Record<string, unknown>
-      const settings =
-        spec.teamsSettings &&
-        typeof spec.teamsSettings === 'object' &&
-        !Array.isArray(spec.teamsSettings)
-          ? (spec.teamsSettings as Record<string, unknown>)
-          : {}
       const groups = normalizeTeamsGroups(spec.teams)
       const nextGroups = [...groups]
       const existingIndex = nextGroups.findIndex(
@@ -358,17 +352,12 @@ export async function addTeamsTargetAssociation(
         confirmedAt: existing?.confirmedAt ?? confirmedAt,
         replyInThreads,
       }
-      const nextSettings = {
-        ...settings,
-        tenantId: optionalString(settings.tenantId) ?? identity.providerWorkspaceId,
-      }
       if (
         existing &&
         isDeepStrictEqual(
           { ...nextGroup, confirmedAt: undefined },
           { ...existing, confirmedAt: undefined }
-        ) &&
-        isDeepStrictEqual(nextSettings, settings)
+        )
       ) {
         return null
       }
@@ -388,7 +377,6 @@ export async function addTeamsTargetAssociation(
       return {
         spec: {
           ...spec,
-          teamsSettings: nextSettings,
           teams: nextGroups,
         },
       }
