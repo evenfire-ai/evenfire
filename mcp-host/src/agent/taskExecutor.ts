@@ -386,7 +386,10 @@ export interface TaskExecutorDeps {
   gfsCallerWorkspacePath?: string
   /** Issue #1640 (X3/X10) — Host-owned PVC store for retained channel attachments. */
   channelAttachmentStore?: ChannelAttachmentStore
-  /** Optional injectable live channel caller context resolver (defaults to `resolveProviderWorkflowCallerContext`). */
+  /**
+   * Optional live channel caller context resolver. It replaces
+   * `resolveProviderWorkflowCallerContext` and answers no channel profile.
+   */
   resolveChannelCallerContext?: (
     message: IncomingMessage,
     traceContext?: TraceContextV1 | null

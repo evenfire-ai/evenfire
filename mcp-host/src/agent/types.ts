@@ -90,8 +90,8 @@ export interface AgentConfig {
   approvalTimeout: number
 
   /**
-   * Optional live external-channel caller-context resolver injected via DI
-   * (defaults to `resolveProviderWorkflowCallerContext`).
+   * Optional live external-channel caller-context resolver injected via DI. It
+   * replaces `resolveProviderWorkflowCallerContext` and answers no channel profile.
    */
   channelCallerContextResolver?: (
     message: IncomingMessage,
