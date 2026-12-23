@@ -22,6 +22,7 @@ import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -586,22 +587,19 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       // Resolve in channel A first, so the projected row is ana's oldest row
       // of ref A; then a code confirm in her DM through ref A; then a resolve
       // through ref B (identity hit, a second projected row).
-      await expect(resolve('U0ANA1', 'slack-a', 'C0CHANA1')).resolves.toMatchObject({
-        ok: true,
-        userId: ana,
-      })
+      await expect(resolve('U0ANA1', 'slack-a', 'C0CHANA1')).resolves.toEqual(
+        admittedSender(ana, 'slack-a')
+      )
       expect(await codeLink(ana, 'U0ANA1', 'slack-a', 'D0ANADM1')).toMatchObject({ ok: true })
-      await expect(resolve('U0ANA1', 'slack-b', 'C0CHANB1')).resolves.toMatchObject({
-        ok: true,
-        userId: ana,
-      })
+      await expect(resolve('U0ANA1', 'slack-b', 'C0CHANB1')).resolves.toEqual(
+        admittedSender(ana, 'slack-b')
+      )
       expect(await codeLink(bob, 'U0BOB1', 'slack-b', 'D0BOBDM1')).toMatchObject({ ok: true })
       // Carol is resolved by email through ref B: the projected row is her
       // only row.
-      await expect(resolve('U0CAROL1', 'slack-b', 'C0CHANB2')).resolves.toMatchObject({
-        ok: true,
-        userId: carol,
-      })
+      await expect(resolve('U0CAROL1', 'slack-b', 'C0CHANB2')).resolves.toEqual(
+        admittedSender(carol, 'slack-b')
+      )
 
       // A projected row alone: never claimed. Bob's code-confirmed row is
       // claimed in the same poll, and carol's delivery stays queued.
@@ -731,10 +729,9 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       const without = await threeDeliveries()
       expect(byEventType(await claimTelegram(['700101']))).toEqual(without)
 
-      await expect(resolve('U0USER1', 'slack-b', 'C0USERCH1')).resolves.toMatchObject({
-        ok: true,
-        userId: u,
-      })
+      await expect(resolve('U0USER1', 'slack-b', 'C0USERCH1')).resolves.toEqual(
+        admittedSender(u, 'slack-b')
+      )
       await expectNewestProjectedRow(u, 'C0USERCH1')
 
       const withRow = await threeDeliveries()
@@ -789,10 +786,9 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         hoursAgo: 2,
       })
       await optInChannelFallback(w)
-      await expect(resolve('U0STORED1', 'slack-b', 'C0STORED1')).resolves.toMatchObject({
-        ok: true,
-        userId: u,
-      })
+      await expect(resolve('U0STORED1', 'slack-b', 'C0STORED1')).resolves.toEqual(
+        admittedSender(u, 'slack-b')
+      )
       await expectNewestProjectedRow(u, 'C0STORED1')
 
       // With the code-confirmed row active, the stored Slack medium wins.
@@ -901,14 +897,12 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
 
       await claimRound()
 
-      await expect(resolve('U0UBOUND1', 'slack-b', 'C0UBOUND1')).resolves.toMatchObject({
-        ok: true,
-        userId: u,
-      })
-      await expect(resolve('U0VEMAIL1', 'slack-a', 'C0VEMAIL1')).resolves.toMatchObject({
-        ok: true,
-        userId: v,
-      })
+      await expect(resolve('U0UBOUND1', 'slack-b', 'C0UBOUND1')).resolves.toEqual(
+        admittedSender(u, 'slack-b')
+      )
+      await expect(resolve('U0VEMAIL1', 'slack-a', 'C0VEMAIL1')).resolves.toEqual(
+        admittedSender(v, 'slack-a')
+      )
       await expectNewestProjectedRow(u, 'C0UBOUND1')
       await expectNewestProjectedRow(v, 'C0VEMAIL1')
       expect(await slackRows(v)).toEqual([
