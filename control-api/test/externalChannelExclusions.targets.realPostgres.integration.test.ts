@@ -4,10 +4,12 @@ import { Pool } from 'pg'
 import { type DbClient, initDb } from '../src/db.js'
 import {
   listSlackApprovalTargets,
+  resolveSlackCommunicationChannelTarget,
   resolveSlackProviderEventTarget,
 } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
 import {
   listTeamsApprovalTargets,
+  resolveTeamsCommunicationChannelTarget,
   resolveTeamsProviderEventTarget,
 } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
 import {
@@ -216,6 +218,40 @@ describeRealPostgres('targets of a person excluded from the external channels', 
         channelName: name,
       })
     }
+  })
+
+  // The confirmation of a code reads the channel again, and an exclusion can
+  // have arrived since the code was issued.
+  it.each([
+    {
+      medium: 'slack',
+      channelName: SLACK,
+      resolve: resolveSlackCommunicationChannelTarget,
+      covering: ['slack_workspace', WORKSPACE] as Scope,
+      elsewhere: ['slack_workspace', OTHER_WORKSPACE] as Scope,
+    },
+    {
+      medium: 'teams',
+      channelName: TEAMS,
+      resolve: resolveTeamsCommunicationChannelTarget,
+      covering: ['teams_tenant', TENANT] as Scope,
+      elsewhere: ['teams_tenant', TEAMS_FIXTURE.otherTenantId] as Scope,
+    },
+  ])('the channel of a $medium code is refused at the confirmation', async item => {
+    const confirm = (userId: string) =>
+      item.resolve({
+        gateway: gatewayFake.gateway,
+        userId,
+        channelName: item.channelName,
+        channelNamespace: NAMESPACE,
+      })
+    const target = { channelName: item.channelName }
+
+    await exclude(excluded, item.elsewhere)
+    await expect(confirm(excluded)).resolves.toMatchObject(target)
+    await exclude(excluded, item.covering)
+    await expect(confirm(excluded)).rejects.toThrow(`${item.medium}_target_not_found`)
+    await expect(confirm(other)).resolves.toMatchObject(target)
   })
 
   it('a Slack channel without a workspace is listed, and its code is refused once auth.test names an excluded one', async () => {
