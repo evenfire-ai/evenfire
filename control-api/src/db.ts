@@ -15,6 +15,10 @@ import {
   applyDeliveryClaimedMedium,
 } from './migrations/deliveryClaimedMedium.js'
 import {
+  EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
+  applyExternalChannelExclusions,
+} from './migrations/externalChannelExclusions.js'
+import {
   EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
   applyExternalChannelLinkRevalidation,
 } from './migrations/externalChannelLinkRevalidation.js'
@@ -7129,6 +7133,12 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // not the validations that follow it.
     version: EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
     apply: applyExternalChannelLinkRevalidation,
+    lockRetries: 2,
+  },
+  {
+    // Its foreign key to users needs a lock on users, as 0159's does.
+    version: EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
+    apply: applyExternalChannelExclusions,
     lockRetries: 2,
   },
 ]
