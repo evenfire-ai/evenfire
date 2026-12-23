@@ -373,20 +373,9 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       return cluster.specs.get(channel)?.telegram as Spec[]
     }
 
-    /** What a code confirmation stores: the entry of the channel, then the account row. */
-    async function confirmTelegram(params: {
-      channel?: string
-      userId: string
-      account: string
-      /** The group's chat id; left out, the person's private chat, whose id is theirs. */
-      group?: string
-      /** The date of the confirmation, written to the entry and to the account row. */
-      confirmedAt?: string
-    }): Promise<string> {
-      const channel = params.channel ?? CHANNEL
-      const conversation = params.group ?? params.account
-      const confirmedAt = params.confirmedAt ?? '2026-12-01T10:00:00.000Z'
-      const association = await addTelegramTargetAssociation(
+    /** The entry that a code confirmation stores in the channel. */
+    function associate(channel: string, userId: string, account: string, group?: string) {
+      return addTelegramTargetAssociation(
         cluster.gateway,
         {
           id: ref(channel),
@@ -401,12 +390,28 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
           status: 'ready',
         },
         {
-          userId: params.userId,
-          providerUserId: params.account,
-          providerChannelId: conversation,
-          providerChannelType: params.group ? 'group' : 'private',
+          userId,
+          providerUserId: account,
+          providerChannelId: group ?? account,
+          providerChannelType: group ? 'group' : 'private',
         }
       )
+    }
+
+    /** What a code confirmation stores: the entry of the channel, then the account row. */
+    async function confirmTelegram(params: {
+      channel?: string
+      userId: string
+      account: string
+      /** The group's chat id; left out, the person's private chat, whose id is theirs. */
+      group?: string
+      /** The date of the confirmation, written to the entry and to the account row. */
+      confirmedAt?: string
+    }): Promise<string> {
+      const channel = params.channel ?? CHANNEL
+      const conversation = params.group ?? params.account
+      const confirmedAt = params.confirmedAt ?? '2026-12-01T10:00:00.000Z'
+      const association = await associate(channel, params.userId, params.account, params.group)
       expect(association).toEqual({ changed: true, previousGroup: null })
       telegramEntries(channel).at(-1)!.confirmedAt = confirmedAt
       const account = await upsertVerifiedTelegramAccount(
@@ -497,11 +502,19 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         userId: ana,
         account: '7001',
         group: GROUP,
-        confirmedAt: '2026-12-06T10:00:00.000Z',
+        confirmedAt: '2026-12-04T10:00:00.000Z',
       })
       const group = telegramEntries(CHANNEL).at(-1)!
       if (confirmedAt === undefined) delete group.confirmedAt
       else group.confirmedAt = confirmedAt
+      // The account row now names the other channel, so the entry's own date is read.
+      await confirmTelegram({
+        channel: OTHER_CHANNEL,
+        userId: ana,
+        account: '7001',
+        group: GROUP,
+        confirmedAt: '2026-12-06T10:00:00.000Z',
+      })
 
       expect((await linkedPeople()).items).toEqual([
         expect.objectContaining({ userId: ana, linkedSince: '2026-12-06T10:00:00.000Z' }),
@@ -534,6 +547,12 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         channelId: '7001',
         chatType: 'private',
         confirmedAt: '2026-11-20T10:00:00.000Z',
+      })
+      await confirmTelegram({
+        channel: OTHER_CHANNEL,
+        userId: ana,
+        account: '7001',
+        confirmedAt: '2026-12-09T10:00:00.000Z',
       })
 
       expect((await linkedPeople()).items).toEqual([
@@ -591,6 +610,33 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         expect.objectContaining({ confirmedByUserId: bob }),
       ])
       expect(await linkedUserIds()).toEqual([ana])
+    })
+
+    it('shows the new date of a person who confirms again after an administrator unlinked them', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const accountId = await confirmTelegram({ userId: ana, account: '7001' })
+      await request(app())
+        .delete(`/admin/users/${ana}/workflow-approval-mediums/${accountId}`)
+        .expect(204)
+      expect(await linkedUserIds()).toEqual([])
+
+      const before = Date.now()
+      // The channel kept the entry, so the new confirmation leaves it with its first date.
+      expect(await associate(CHANNEL, ana, '7001')).toEqual({ changed: false })
+      const again = await upsertVerifiedTelegramAccount(
+        pool as unknown as DbClient,
+        ana,
+        { providerUserId: '7001', providerChannelId: '7001' },
+        ref(CHANNEL)
+      )
+      expect(again).toEqual({ ok: true, accountId })
+      expect(telegramEntries(CHANNEL).map(entry => entry.confirmedAt)).toEqual([
+        '2026-12-01T10:00:00.000Z',
+      ])
+
+      const { items } = await linkedPeople()
+      expect(items.map(item => item.userId)).toEqual([ana])
+      expect(Date.parse(items[0]!.linkedSince)).toBeGreaterThanOrEqual(before - 1000)
     })
   })
 

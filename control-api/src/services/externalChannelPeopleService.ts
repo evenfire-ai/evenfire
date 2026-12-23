@@ -71,9 +71,12 @@ function confirmationDate(confirmedAt: string | undefined): Date | null {
  * their conversation and names them as its confirmer. An entry without a
  * confirmer counts only for a private chat, which has one person.
  *
- * The date of a Telegram person is the newest `confirmedAt` of those entries.
- * The account row's `verified_at` moves with a confirmation in any channel, so
- * it stands in only for an entry that holds no date.
+ * The date of a Telegram person is the newest confirmation in this channel. The
+ * account row's `verified_at` is the last confirmation in any channel, so it
+ * counts when the row names this one. An entry whose person confirms again
+ * unchanged keeps its first `confirmedAt`, also after an administrator unlinked
+ * them. When the row names another channel, the date is the entry's
+ * `confirmedAt`, and `verified_at` stands in only for an entry without a date.
  */
 export async function listLinkedPeople(
   communicationChannelRef: string,
@@ -102,7 +105,10 @@ export async function listLinkedPeople(
               max(telegram.confirmed_at) AS telegram_confirmed_at
          FROM workflow_approval_medium_accounts account
          LEFT JOIN LATERAL (
-           SELECT max(COALESCE(entry.confirmed_at, account.verified_at)) AS confirmed_at
+           SELECT max(CASE
+                        WHEN account.communication_channel_ref = $1 THEN account.verified_at
+                        ELSE COALESCE(entry.confirmed_at, account.verified_at)
+                      END) AS confirmed_at
              FROM unnest($2::text[], $3::text[], $4::timestamptz[])
                     AS entry(channel_id, confirmed_by, confirmed_at)
             WHERE account.medium = 'telegram'
