@@ -1,5 +1,5 @@
 {
-  "description": "Answers of PUT /admin/communication-channels/:name to a save of the channel's access. Read by control-api/test/communicationChannelAccessSave.contract.test.ts, which gets each answer from the route, and by control-ui/lib/__tests__/communicationChannelSave.contract.test.ts, which gives each answer to the code that picks the text of the page. `accepted.body` holds the fields that the route adds to the stored channel.",
+  "description": "Answers of PUT /admin/communication-channels/:name to a save of the channel's access or settings. Read by control-api/test/communicationChannelAccessSave.contract.test.ts, which gets each answer from the route, and by control-ui/lib/__tests__/communicationChannelSave.contract.test.ts, which gives each answer to the code that picks the text of the page. `accepted.body` holds the fields that the route adds to the stored channel.",
   "accepted": {
     "status": 200,
     "body": {
