@@ -184,6 +184,12 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     return id
   }
 
+  /** The server's clock, which dates the links: it may run on another machine. */
+  async function databaseNow(): Promise<number> {
+    const { rows } = await pool.query<{ now: Date }>(`SELECT clock_timestamp() AS now`)
+    return rows[0]!.now.getTime()
+  }
+
   /** An account row with the columns the identity service writes for a sender. */
   async function insertAccount(params: {
     userId: string
@@ -673,7 +679,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         .expect(204)
       expect(await linkedUserIds()).toEqual([])
 
-      const before = Date.now()
+      const before = await databaseNow()
       // The channel kept the entry, so the new confirmation leaves it with its first date.
       expect(await associate(CHANNEL, ana, '7001')).toEqual({ changed: false })
       const again = await upsertVerifiedTelegramAccount(
@@ -689,7 +695,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
 
       const { items } = await linkedPeople()
       expect(items.map(item => item.userId)).toEqual([ana])
-      expect(Date.parse(String(items[0]!.linkedSince))).toBeGreaterThanOrEqual(before - 1000)
+      expect(Date.parse(String(items[0]!.linkedSince))).toBeGreaterThanOrEqual(before)
     })
   })
 

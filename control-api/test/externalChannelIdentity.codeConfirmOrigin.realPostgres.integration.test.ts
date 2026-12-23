@@ -319,6 +319,12 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
     return rows[0]!.id
   }
 
+  /** The server's clock, which dates the links: it may run on another machine. */
+  async function databaseNow(): Promise<number> {
+    const { rows } = await pool.query<{ now: Date }>(`SELECT clock_timestamp() AS now`)
+    return rows[0]!.now.getTime()
+  }
+
   /** Moves the date of the user's one identity to the past, as if it were an old link. */
   async function backdateLink(userId: string): Promise<void> {
     const moved = await pool.query(
@@ -413,9 +419,9 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
     it('the People list shows a real link by email, then by code in a second channel', async () => {
       const userId = await insertUser(confirmed.email)
       setChannels(medium, [userId])
-      const linkedFrom = Date.now()
+      const linkedFrom = await databaseNow()
       await linkByEmail(medium, confirmed, userId)
-      const linkedUntil = Date.now()
+      const linkedUntil = await databaseNow()
 
       const person = {
         userId,
@@ -468,7 +474,7 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
       expect(await linkedPeople(medium)).toEqual([])
 
       const session = await createSession(medium, userId, CHANNEL[medium])
-      const relinkedFrom = Date.now()
+      const relinkedFrom = await databaseNow()
       const answer = await confirmCode(medium, confirmed, session.nonce, CHANNEL[medium])
       expect(answer).toMatchObject({ status: 200, body: { ok: true } })
 
@@ -477,7 +483,7 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
       const people = await linkedPeople(medium)
       expect(people).toEqual([expect.objectContaining({ userId, linkedBy: 'code' })])
       expect(Date.parse(people[0]!.linkedSince)).toBeGreaterThanOrEqual(relinkedFrom)
-      expect(Date.parse(people[0]!.linkedSince)).toBeLessThanOrEqual(Date.now())
+      expect(Date.parse(people[0]!.linkedSince)).toBeLessThanOrEqual(await databaseNow())
     })
 
     it('a code confirm of an email link keeps the date of the link', async () => {
