@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { config as appConfig } from '../../config'
 import type { ChannelConversation } from '../../server/types'
-import { NAMES_SENTENCE } from '../channelContext'
+import { CHANNEL_CONTEXT_FRAMING_SENTENCE, NAMES_SENTENCE } from '../channelContext'
 import { resolveTaskSessionKey } from '../taskExecutor'
 import {
   approve,
@@ -68,6 +68,42 @@ describe('where a Slack message was sent', () => {
   it.each(SAID)('%s', async (_name, channelConversation, sentence) => {
     const run = await runTurn(channelTask(slackMessage({ channelConversation })))
     expect(lineBeforeNames(requestText(run.requests[0]!))).toBe(sentence)
+  })
+
+  it('stands before the messages read, with what a name is between both', async () => {
+    const run = await runTurn(
+      channelTask(
+        slackMessage({
+          channelConversation: { kind: 'channel', name: 'team-sales' },
+          channelContext: {
+            kind: 'slack.context.v1',
+            scope: 'channel',
+            messages: [
+              {
+                ts: '1765000001.000100',
+                author: 'member',
+                authorId: 'U0MEMBER002',
+                authorName: 'Bo',
+                text: 'the read message',
+              },
+            ],
+            omittedOutside: 0,
+            omittedEarlier: 0,
+          },
+        })
+      )
+    )
+    const text = requestText(run.requests[0]!)
+    const places = [
+      'This message was sent in the Slack channel "#team-sales".',
+      CHANNEL_CONTEXT_FRAMING_SENTENCE,
+      NAMES_SENTENCE,
+      'the read message',
+    ].map(part => {
+      expect(text.split(part), part).toHaveLength(2)
+      return text.indexOf(part)
+    })
+    expect(places).toEqual([...places].sort((a, b) => a - b))
   })
 
   it('a name cannot start another line or close a tag', async () => {

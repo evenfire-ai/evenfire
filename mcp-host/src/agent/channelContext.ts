@@ -87,7 +87,7 @@ export function conversationSentence(conversation: ChannelConversation): string 
 }
 
 export const THREADS_SENTENCE =
-  'Replies inside threads are not included here. If someone asks about a thread, say that you do not see its replies from this message and ask to be mentioned inside that thread.'
+  'You do not see the replies inside the threads of this channel, except those also sent to the channel. If someone asks about a thread, say that you may not see all its replies from this message and ask to be mentioned inside that thread.'
 
 export const COUNTING_SENTENCE =
   'Lines that start with a parenthesis are notes for you: do not quote them or their numbers. If the gap matters to your answer, say in plain words that part of the conversation may not be visible to you.'
