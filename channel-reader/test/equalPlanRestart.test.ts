@@ -543,6 +543,32 @@ describe('a channel change that needs other connections', () => {
 })
 
 describe('a stored list of Slack conversations', () => {
+  it('starts no Slack adapter for a channel that has only the list', async () => {
+    const listOnly: CommunicationChannelCRD = {
+      name: 'old-list',
+      namespace: 'channels',
+      spec: {
+        hostRef: 'test-host',
+        credentialsSecretRef: { name: ownSecret('old-list') },
+        slack: [slackGroup('C0LIST')],
+      },
+    }
+    const world = await running([listOnly, SL])
+
+    expect([...world.before.keys()]).toEqual(['slack:channels/sl'])
+    // The pass read this channel's credentials too, so a token was there to connect with.
+    expect(secretReads(ownSecret('old-list'))).toBe(1)
+    await expect(
+      world.reader.handleSlackHandoff(slackHandoff('old-list', 'C0LIST'))
+    ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
+    await expect(world.reader.handleSlackHandoff(slackHandoff('sl', 'C0OLD'))).resolves.toEqual({
+      ok: true,
+    })
+    await world.reader.flushConversationQueues()
+    expect(world.rpc.sendMessage).toHaveBeenCalledTimes(1)
+    await world.loop.end()
+  })
+
   it('does not stop a channel with Slack settings when an entry is invalid', async () => {
     const invalid = withSpec(SL, { slack: [slackGroup('#general'), { channelId: '' }] })
     const world = await running([TG, invalid])

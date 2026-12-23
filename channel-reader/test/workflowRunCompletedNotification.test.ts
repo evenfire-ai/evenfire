@@ -192,6 +192,7 @@ describe('workflow.run.completed notification delivery', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'chatllm',
+        slackSettings: { workspaceId: 'T123' },
         slack: [{ channelId: 'C123', workspaceId: 'T123', userIds: ['U123'] }],
       },
     }

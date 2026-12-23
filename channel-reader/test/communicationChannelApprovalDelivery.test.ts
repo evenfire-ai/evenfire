@@ -303,6 +303,7 @@ describe('CommunicationChannel approval delivery path', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'chatllm',
+        slackSettings: { botHandle: 'evenfire-legacy' },
         slack: [{ channelId: '#general', userNames: ['alice'] }],
       },
     }
@@ -352,6 +353,7 @@ describe('workflow approval claim groups', () => {
     namespace: 'channels',
     spec: {
       hostRef: 'chatllm',
+      slackSettings: { botHandle: 'evenfire-a' },
       // A stale stored workspace: the claim must not use it.
       slack: [{ channelId: 'C123', workspaceId: 'TSTALE0', userIds: ['U123'] }],
     },
@@ -501,6 +503,38 @@ describe('workflow approval claim groups', () => {
   // (the bind comes before the connect): its adapter is built by
   // initializeAdapters, as in production, and never stored. After
   // initializeAdapters, CC A's adapter is also the medium's default.
+  it('claims for a channel with Slack settings and not for one with only a stored list', async () => {
+    const listOnly: CommunicationChannelCRD = {
+      name: 'slack-list-only',
+      namespace: 'channels',
+      spec: { hostRef: 'chatllm', slack: slackA.spec.slack },
+    }
+    const { reader, notificationDeliveryClient } = readerFor({
+      channels: [listOnly, slackA],
+      adapters: [
+        [adapterKeyFor('slack', listOnly), makeSlackAdapter('T999')],
+        [adapterKeyFor('slack', slackA), makeSlackAdapter('T123')],
+      ],
+      credentials: {
+        'slack-list-only': { slackBotToken: 'fixture-slack-token-list-only' },
+        'slack-a': { slackBotToken: 'fixture-slack-token-a' },
+      },
+    })
+    await initializeFromResolver(reader)
+
+    await reader.pollCycle()
+
+    expect(notificationDeliveryClient.fetchDeliveries.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          medium: 'slack',
+          providerWorkspaceId: 'T123',
+          communicationChannelRef: 'channels/slack-a',
+        }),
+      ],
+    ])
+  })
+
   it.each([
     ['no adapter key', false],
     ['an adapter key that is not initialized', true],

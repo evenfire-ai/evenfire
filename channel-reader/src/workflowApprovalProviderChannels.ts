@@ -29,12 +29,11 @@ export type ConfiguredProviderChannelGroup = {
 }
 
 /**
- * Whether a CommunicationChannel runs a Slack adapter: it has `spec.slack[]`
- * entries, or Slack settings with a workspace or bot handle. channel-reader
- * starts a Slack adapter for exactly these channels.
+ * Whether a CommunicationChannel serves Slack: its Slack settings hold a
+ * workspace or a bot handle. Stored `spec.slack[]` entries do not count.
+ * channel-reader plans a Slack adapter for these channels only.
  */
 export function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.slack && spec.slack.length > 0) return true
   const settings = spec.slackSettings
   return !!(settings?.workspaceId?.trim() || settings?.botHandle?.trim())
 }
