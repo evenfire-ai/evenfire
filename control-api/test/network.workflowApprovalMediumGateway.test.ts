@@ -208,6 +208,21 @@ describe('workflow approval medium gateway routes', () => {
     expect(route).not.toContain('proxy_set_header x-service-token $http_x_service_token;')
   })
 
+  it('lets the Host reach the channel directory through the gateway, POST only', () => {
+    const gatewayConf = docContaining(
+      yamlDocs(readBaseControlPlaneConfigmaps()),
+      'name: nginx-workflow-approval-gateway'
+    )
+    const route = locationBlock(
+      gatewayConf,
+      'location = /api/v1/workflow-approval-mediums/channel-directory {'
+    )
+    expect(route).toMatch(/limit_except POST \{\s+deny all;\s+\}/)
+    expect(route).toContain('proxy_pass http://control_api_upstream;')
+    expect(route).toContain('proxy_set_header Authorization $http_authorization;')
+    expect(route).not.toContain('proxy_set_header x-service-token $http_x_service_token;')
+  })
+
   it('has an exact gateway location for every literal path the Host sends through WorkflowBrokerClient', () => {
     const gatewayConf = docContaining(
       yamlDocs(readBaseControlPlaneConfigmaps()),
