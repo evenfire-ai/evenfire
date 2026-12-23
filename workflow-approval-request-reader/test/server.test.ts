@@ -3284,8 +3284,6 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
           'providerUserId',
           'providerWorkspaceId',
           'providerChannelId',
-          'providerChannelType',
-          'providerChannelTitle',
           'providerEventId',
           'providerMessageTs',
           'responseThreadTs',
