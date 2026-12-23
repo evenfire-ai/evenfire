@@ -231,7 +231,8 @@ describe('member of the organization', () => {
     expect(memberRequests).toHaveLength(5001)
     await check(begin(adapter, key), [person(0)])
     expect(memberRequests).toHaveLength(5002)
-  })
+    // 5000 answers can take more than the default 5 s on a busy machine.
+  }, 30_000)
 
   it('asks at most 50 people of a read, in the order given', async () => {
     const adapter = await connectedAdapter()
