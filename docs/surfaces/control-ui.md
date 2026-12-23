@@ -177,9 +177,10 @@ The text can contain personal data:
 - Messages of guests, of external people and of private chats with the bot are
   included.
 - Only the first 300 characters of each message are stored, as Evenfire
-  received them. A Teams message arrives without its mentions and in one line.
-  Nothing is filtered: a password that someone types in those characters is
-  stored too. The text is not written to the logs.
+  received them. A Teams message arrives in one line, without the mention of the
+  bot; other people it mentions stay as `@Name`. Nothing is filtered: a password
+  that someone types in those characters is stored too. The text is not written
+  to the logs.
 - A message that does not name the bot is stored when the bot would have
   answered it. This covers every message of a person without access in a
   Telegram group whose **Reply behavior** is **All messages**, and every reply
