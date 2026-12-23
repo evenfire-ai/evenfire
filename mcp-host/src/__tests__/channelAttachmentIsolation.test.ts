@@ -1177,9 +1177,11 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
 
       // 2) Liveness witness: same-user message via main.ts handleIncomingMessage does NOT purge User A's pending approval!
       vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-        targetUserId: 'linked-user-a',
-        conversationId: 'D_BR09',
-      } as never)
+        callerContext: {
+          targetUserId: 'linked-user-a',
+          conversationId: 'D_BR09',
+        } as never,
+      })
       const sameUserRes = await fetch(`${baseUrl}/v1/runtime/messages?async=true`, {
         method: 'POST',
         headers: edgeHeaders,
@@ -1225,9 +1227,11 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       // 4) Relinked User B sends a message -> handleIncomingMessage reconciles & purges User A's pending approval!
       liveUser = 'linked-user-b'
       vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-        targetUserId: 'linked-user-b',
-        conversationId: 'D_BR09',
-      } as never)
+        callerContext: {
+          targetUserId: 'linked-user-b',
+          conversationId: 'D_BR09',
+        } as never,
+      })
       const userBRes = await fetch(`${baseUrl}/v1/runtime/messages?async=true`, {
         method: 'POST',
         headers: edgeHeaders,

@@ -787,9 +787,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
       // S74 Case B: User B resolves in W1 -> proactively cancels User A's A1 WITHOUT clicking the card, unblocking m2!
       vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-        targetUserId: 'linked-user-b',
-        conversationId: 'C1',
-      } as never)
+        callerContext: {
+          targetUserId: 'linked-user-b',
+          conversationId: 'C1',
+        } as never,
+      })
       const authUserB = await handleProviderMessageAuthorization({
         providerIdentity: makeIdentity('slack', 'U_SCOPED', 'C1', 'W1'),
       })
@@ -1350,9 +1352,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         const userKeyBefore = deriveUserKeyFromSessionKey(t.keyB)
 
         vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-          targetUserId: memberV,
-          conversationId: 'C43',
-        } as never)
+          callerContext: {
+            targetUserId: memberV,
+            conversationId: 'C43',
+          } as never,
+        })
         expect(await handleProviderMessageAuthorization({ providerIdentity: t.identityA })).toEqual(
           {
             authorized: true,
@@ -1394,9 +1398,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const reqA = a.approval!.requestId
 
       vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-        targetUserId: memberU,
-        conversationId: 'C41K',
-      } as never)
+        callerContext: {
+          targetUserId: memberU,
+          conversationId: 'C41K',
+        } as never,
+      })
       expect(await handleProviderMessageAuthorization({ providerIdentity: t.identityA })).toEqual({
         authorized: true,
       })
@@ -2417,9 +2423,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     try {
       // 1) Submit async message as User A -> completes into main.ts pendingTaskResults!
       vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValue({
-        targetUserId: 'linked-user-a',
-        conversationId: 'chat-79',
-      } as never)
+        callerContext: {
+          targetUserId: 'linked-user-a',
+          conversationId: 'chat-79',
+        } as never,
+      })
 
       const submitRes = await fetch(`${baseUrl}/v1/runtime/messages?async=true`, {
         method: 'POST',
@@ -2469,9 +2477,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
       // 3) Admin relinks u-79 to User B -> poll returns terminal approval_identity_mismatch with ZERO response/attachments!
       vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-        targetUserId: 'linked-user-b',
-        conversationId: 'chat-79',
-      } as never)
+        callerContext: {
+          targetUserId: 'linked-user-b',
+          conversationId: 'chat-79',
+        } as never,
+      })
       const pollMismatch = await fetch(`${baseUrl}/v1/runtime/tasks/${taskId}/result`, {
         headers: edgeHeaders,
       })
@@ -2903,9 +2913,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
     try {
       vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValue({
-        targetUserId: 'linked-user-a',
-        conversationId: 'chat-brt1',
-      } as never)
+        callerContext: {
+          targetUserId: 'linked-user-a',
+          conversationId: 'chat-brt1',
+        } as never,
+      })
 
       // 1) Positive 200 witness: completed task
       llmMode = 'complete'

@@ -176,6 +176,7 @@ describe('folder reference across a cold restart', () => {
     const block = buildTurnContextBlock({
       date: new Date('2026-11-21T10:00:00Z'),
       channel: { type: 'rpc', sender: USER },
+      channelProfile: undefined,
       referencedFolders: referencedFoldersForTurnContext(message.locationReferenceResolutions),
     })
     const frozenUser = `${block}${CONTENT}`

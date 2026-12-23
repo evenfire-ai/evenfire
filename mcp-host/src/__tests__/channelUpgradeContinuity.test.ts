@@ -307,9 +307,11 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
     mainRpcTestSeams.setMessageQueue(queue)
     mainRpcTestSeams.setTaskLifecycle(lifecycle)
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValue({
-      targetUserId: 'linked-700100',
-      conversationId: CHAT,
-    } as never)
+      callerContext: {
+        targetUserId: 'linked-700100',
+        conversationId: CHAT,
+      } as never,
+    })
 
     const rpcServer = await mainRpcTestSeams.startRPCServer()
     try {
