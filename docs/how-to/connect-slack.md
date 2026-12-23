@@ -1235,8 +1235,12 @@ conversation read uses the thread, but tells the model that the reply mentions
 the app when any mention is listed. With an `mcp-host` that does not have the
 conversation read, a new `channel-reader` answers such a reply with the
 `host_upgrading` reply whenever the read finds an earlier message to classify,
-as it does for a mention. An older `channel-reader` with a newer `mcp-host` runs
-as before.
+as it does for a mention. In the same way, until the
+`nginx-workflow-approval-gateway` that has the route of the sender check is
+restarted, such a reply gets the `sender_check_unavailable` reply. An upgrade
+that takes the conversation read and this release together therefore also
+restarts the gateway before `channel-reader`. An older `channel-reader` with a
+newer `mcp-host` runs as before.
 
 Any later release that adds an author kind, a notice kind or a mention kind
 deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
