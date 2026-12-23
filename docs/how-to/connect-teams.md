@@ -454,13 +454,15 @@ request.
 
 - **How much.** At most the newest `CLERUM_TEAMS_CONTEXT_MAX_MESSAGES` messages, set
   on `channel-reader` (default 200, maximum 500; any other value stops the service
-  at startup). The first post of a thread is not counted. The newest are passed up
-  to 256,000 characters in all, and the model is told that earlier ones are missing.
+  at startup). Your message and the first post of a thread are not counted. The newest
+  are passed up to 256,000 characters in all, and the model is told that earlier ones
+  are missing.
 - **Whose messages.** People linked to an Evenfire user, full members of your
   organization who are still in the conversation, this bot and the other Evenfire
   bots of the tenant. Messages of guests who are not linked, of people outside the
   organization and of other apps are left out, and the model gets only their number.
-  One read checks at most 50 people who are not linked; the rest are left out.
+  One read checks at most 50 people who are not linked; the rest are left out, and so
+  is anyone whom Teams could not confirm at that moment.
 - **What of each message.** Its text. Files, images, cards and forwarded messages are
   not read.
 - **Quotes.** A quote inside those messages, or in your own message, is shown when

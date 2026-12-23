@@ -637,10 +637,11 @@ export function createUserApprovalRequestsRoutes(
   const router = Router()
   // The caller key is known only after the handler authenticates the caller,
   // so these routes use the enforcer instead of the middleware. One instance
-  // serves four routes (the two resolves, the Slack context senders and the
-  // notification claim): they share the `medium-resolve:<caller>` bucket. The
-  // Slack/Teams and Telegram code confirm routes share another instance and
-  // their own Host bucket, `code-confirm-host:<caller>`.
+  // serves five routes (the two resolves, the Slack and the Teams context
+  // senders, and the notification claim): they share the
+  // `medium-resolve:<caller>` bucket. The Slack/Teams and Telegram code confirm
+  // routes share another instance and their own Host bucket,
+  // `code-confirm-host:<caller>`.
   // A 503 would fail the approval a user is waiting on, so while Postgres
   // cannot count, the limit is counted in this process's memory.
   const enforceMediumResolveRateLimit = createRateLimitEnforcer({
