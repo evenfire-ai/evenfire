@@ -696,7 +696,7 @@ describeRealPostgres(
         first: 'a code confirm',
         second: 'an admin removal',
         seed: { identity: 'code', account: 'active' },
-        waitsFor: 'key',
+        waitsFor: 'member',
         rest: {
           answers: ['confirmed', 'true'],
           identities: ['member code admin_removal'],
@@ -707,7 +707,7 @@ describeRealPostgres(
         first: 'an admin removal',
         second: 'a code confirm',
         seed: { identity: 'code', account: 'active' },
-        waitsFor: 'key',
+        waitsFor: 'member',
         rest: {
           answers: ['true', 'refused'],
           identities: ['member code admin_removal'],
@@ -847,7 +847,8 @@ describeRealPostgres(
         },
       },
       // A link and an end read the member's row before the key lock and a retire
-      // holds that row, so these two meet there.
+      // holds that row, so these two meet there. An administrator's removal holds
+      // it too, and meets a code confirm there.
       {
         first: 'an email link',
         second: 'a retire',
@@ -902,8 +903,9 @@ describeRealPostgres(
             heldKeyLocks
           )
 
+          // Only a retire of a member without an identity has no key to lock.
+          expect(seen).toBe(first === 'a retire' && seed.identity === null ? 0 : 1)
           if (waitsFor === 'key') {
-            expect(seen).toBe(1)
             expect(secondWait).toMatchObject(keyLockWait(firstWait.pid))
           } else {
             expect(secondWait).toMatchObject({
@@ -995,23 +997,38 @@ describeRealPostgres(
 
       describe('the key ends while an email link of it runs', () => {
         it.each([
-          { writer: 'an unlink', reason: 'user_unlink', refused: 'refused 404', linkFirst: false },
-          { writer: 'an unlink', reason: 'user_unlink', refused: 'refused 404', linkFirst: true },
+          {
+            writer: 'an unlink',
+            reason: 'user_unlink',
+            refused: 'refused 404',
+            linkFirst: false,
+            meet: 'key',
+          },
+          {
+            writer: 'an unlink',
+            reason: 'user_unlink',
+            refused: 'refused 404',
+            linkFirst: true,
+            meet: 'key',
+          },
+          // The removal and the link both lock the member's row before the key.
           {
             writer: 'an admin removal',
             reason: 'admin_removal',
             refused: 'refused 403',
             linkFirst: false,
+            meet: 'member',
           },
           {
             writer: 'an admin removal',
             reason: 'admin_removal',
             refused: 'refused 403',
             linkFirst: true,
+            meet: 'member',
           },
         ])(
           '$writer refuses the link (link first: $linkFirst)',
-          async ({ writer, reason, refused, linkFirst }) => {
+          async ({ writer, reason, refused, linkFirst, meet }) => {
             const scene = await seedScene(medium, { identity: null, account: null })
             const code = await createCode(medium, scene.memberId, 'a')
             holdLookups()
@@ -1040,7 +1057,11 @@ describeRealPostgres(
               )
 
               expect(seen).toBe(1)
-              expect(secondWait).toMatchObject(keyLockWait(firstWait.pid))
+              expect(secondWait).toMatchObject(
+                meet === 'key'
+                  ? keyLockWait(firstWait.pid)
+                  : { locktype: 'transactionid', blockers: [firstWait.pid] }
+              )
               expect(answers).toEqual(linkFirst ? [refused, 'true'] : ['true', refused])
               expect(await identitiesAtRest()).toEqual([`member code ${reason}`])
               expect(await accountsAtRest(medium)).toEqual(['member a disabled'])

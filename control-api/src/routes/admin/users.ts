@@ -13,6 +13,12 @@ import {
   updateAdminUserContext,
 } from '../../services/directory/index.js'
 import {
+  excludeMember,
+  listExclusions,
+  parseExclusionScope,
+  revertExclusion,
+} from '../../services/externalChannelExclusionService.js'
+import {
   disableIdentityByIdForUser,
   listActiveIdentitiesWithoutAccount,
   listEndedIdentities,
@@ -117,8 +123,13 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
 
   router.delete(
     '/admin/users/:userId/workflow-approval-mediums/identities/:identityId',
-    async (req, res, next) => {
+    async (req: UiAuthedRequest, res, next) => {
       try {
+        const removedBy = req.adminAuth?.sub
+        if (!removedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
         const userId = req.params.userId
         const identityId = String(req.params.identityId || '').trim()
         if (!UUID_RE.test(identityId)) {
@@ -129,6 +140,7 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
           userId,
           identityId,
           reason: 'admin_removal',
+          removedBy,
         })
         res.status(disabled ? 204 : 404).send()
       } catch (error) {
@@ -164,8 +176,13 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
 
   router.delete(
     '/admin/users/:userId/workflow-approval-mediums/:accountId',
-    async (req, res, next) => {
+    async (req: UiAuthedRequest, res, next) => {
       try {
+        const removedBy = req.adminAuth?.sub
+        if (!removedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
         const accountId = String(req.params.accountId || '').trim()
         if (!UUID_RE.test(accountId)) {
           res.status(400).json({ error: 'Invalid account id format' })
@@ -174,8 +191,79 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         const disabled = await disableVerifiedMediumAccount({
           userId: req.params.userId,
           accountId,
+          removedBy,
         })
         res.status(disabled ? 204 : 404).send()
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
+
+  // Whom an administrator keeps out of the External channels (Slack, Teams,
+  // Telegram). It changes nothing on the web, in Desktop or in the agent grants.
+  // A retired member is accepted, so an exclusion can still be read and reverted.
+  router.get(
+    '/admin/users/:userId/external-channel-exclusions',
+    async (req: UiAuthedRequest, res, next) => {
+      try {
+        if (!req.adminAuth?.sub) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
+        if (!(await userExists(req.params.userId))) {
+          res.status(404).json({ error: 'not_found' })
+          return
+        }
+        res.status(200).json({ items: await listExclusions(req.params.userId) })
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
+
+  router.post(
+    '/admin/users/:userId/external-channel-exclusions',
+    async (req: UiAuthedRequest, res, next) => {
+      try {
+        const createdBy = req.adminAuth?.sub
+        if (!createdBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
+        const scope = parseExclusionScope(req.body?.scope)
+        if (!scope) {
+          res.status(400).json({ error: 'invalid_exclusion_scope' })
+          return
+        }
+        const result = await excludeMember({ userId: req.params.userId, scope, createdBy })
+        if (result.kind !== 'excluded') {
+          res.status(404).json({ error: 'not_found' })
+          return
+        }
+        res.status(result.created ? 201 : 200).json(result.exclusion)
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
+
+  router.delete(
+    '/admin/users/:userId/external-channel-exclusions/:exclusionId',
+    async (req: UiAuthedRequest, res, next) => {
+      try {
+        const revertedBy = req.adminAuth?.sub
+        if (!revertedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
+        const { userId, exclusionId } = req.params
+        if (!UUID_RE.test(exclusionId)) {
+          res.status(400).json({ error: 'Invalid exclusion id format' })
+          return
+        }
+        const reverted = await revertExclusion({ userId, exclusionId, revertedBy })
+        res.status(reverted ? 204 : 404).send()
       } catch (error) {
         next(error)
       }

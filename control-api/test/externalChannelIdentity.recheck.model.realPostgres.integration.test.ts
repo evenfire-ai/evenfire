@@ -1093,7 +1093,16 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
         op.overlapped = true
         const sameKey = op.key !== null && op.key === other.key && (changed || op.applied)
         const sharedLookup = op.calls.secret > 0 || op.probe
-        if (sameKey || usersChanged || slackChanged || sharedLookup) other.disturbed = true
+        // An administrator's removal ends every link of the member in the
+        // workspace, so it can change the answer of a call on the other key.
+        const workspaceEnded =
+          op.spec.kind === 'adminRemoval' &&
+          changed &&
+          other.key !== null &&
+          activeIdentityOf(before, other.key)?.userId === op.userId
+        if (sameKey || workspaceEnded || usersChanged || slackChanged || sharedLookup) {
+          other.disturbed = true
+        }
         this.see(other, after)
       }
       if (op.before) this.see(op, after)

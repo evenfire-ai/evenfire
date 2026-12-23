@@ -175,6 +175,12 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
   function adminApp() {
     const instance = express()
     instance.use(express.json())
+    instance.use((req, _res, next) => {
+      ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = {
+        sub: 'administrator-fixture',
+      }
+      next()
+    })
     instance.use(createAdminUsersRouter(gateway))
     return instance
   }
