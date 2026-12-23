@@ -1937,7 +1937,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     'admin removal': 'admin_removal',
   }
 
-  it('an email link held before it locks the key writes nothing for a key linked and ended meanwhile, on both media', async () => {
+  it('an email link held before it locks the key links nobody when the key is linked and ended meanwhile or right after, on both media', async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom<Medium>('slack', 'teams'),
