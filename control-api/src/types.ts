@@ -45,6 +45,7 @@ export interface HostOverview {
   accessSummary: {
     telegramUserIds: string[]
     emails: string[]
+    /** Always empty: a stored Slack list does not decide who can use a channel. */
     slackUserNames: string[]
   }
 }
