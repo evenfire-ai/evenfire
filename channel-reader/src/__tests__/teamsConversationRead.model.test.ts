@@ -249,7 +249,7 @@ class World {
     const token = this.tokens.get(
       new Headers(init.headers).get('authorization')!.replace('Bearer ', '')
     )!
-    // A token asked for on another connection is never used (N4).
+    // A token asked for on another connection is never used.
     expect(token.generation).toBe(this.bots[token.bot]!.generation)
     return url.hostname === 'graph.microsoft.com'
       ? this.graph(url, signal)
@@ -324,7 +324,7 @@ class World {
       ({ authorId }) => authorId !== GUEST && (authorId !== COLLEAGUE || colleagueShown)
     )
     expect(result.channelContext.unmentioned === true).toBe(read.unmentioned)
-    // Exactly the included messages of this conversation, in order, and the rest counted (N1-N3).
+    // Exactly the included messages of this conversation, in order, and the rest counted.
     expect(result.channelContext.messages.map(({ ts, text }) => [ts, text])).toEqual(
       expected.map(({ id, text }) => [id, text])
     )
