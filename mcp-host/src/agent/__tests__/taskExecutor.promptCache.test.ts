@@ -295,6 +295,30 @@ describe('prompt cache across a change of the agent', () => {
     expect(build).toHaveBeenCalledTimes(2)
   })
 
+  it('a file emptied during a build: the state shown belongs to the content shown', async () => {
+    const file = path.join(dir, 'IDENTITY.md')
+    await fs.writeFile(file, 'I book meeting rooms.')
+    const read = WorkspaceService.prototype.readIdentityFiles
+    const emptiedAfterRead = vi
+      .spyOn(WorkspaceService.prototype, 'readIdentityFiles')
+      .mockImplementationOnce(async function (this: WorkspaceService) {
+        const files = await read.call(this)
+        await fs.writeFile(file, '')
+        return files
+      })
+
+    const first = await turn()
+    expect(emptiedAfterRead).toHaveBeenCalledTimes(1)
+    expect(await fs.readFile(file, 'utf-8')).toBe('')
+    expect(first).toContain('I book meeting rooms.')
+    expect(first).not.toContain('Your identity is not filled in yet.')
+
+    // Known limit: the content of the files does not key the cache, so the next
+    // turn shows the same content, still with its own state.
+    expect(await turn()).toBe(first)
+    expect(build).toHaveBeenCalledTimes(1)
+  })
+
   it('a change of transport or credentials, or another order, keeps the build', async () => {
     const first = await turn()
     inventory = [
