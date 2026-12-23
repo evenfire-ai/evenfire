@@ -1375,8 +1375,6 @@ describe('Slack hand-offs that report their own failures', () => {
           providerUserId: 'U0FIXTUREUSER',
           providerWorkspaceId: 'T0FIXTURE',
           providerChannelId: 'D0FIXTURE',
-          providerChannelType: null,
-          providerChannelTitle: null,
           communicationChannelRef: `channels/${TARGET}`,
         },
       ])

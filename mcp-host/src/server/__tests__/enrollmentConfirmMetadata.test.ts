@@ -61,8 +61,6 @@ const slackProducerBody = {
   providerUserId: 'U123',
   providerWorkspaceId: 'T123',
   providerChannelId: 'C123',
-  providerChannelType: null,
-  providerChannelTitle: null,
   communicationChannelRef: 'channels/slack-fixture',
 }
 
@@ -107,19 +105,14 @@ describe('link-confirm route channel metadata', () => {
     expect(Object.keys(forwarded).sort()).toEqual(Object.keys(teamsProducerBody).sort())
   })
 
-  const {
-    providerChannelType: _type,
-    providerChannelTitle: _title,
-    ...slackBodyWithoutMetadata
-  } = slackProducerBody
   const noMetadata = { providerChannelType: null, providerChannelTitle: null }
   const earlierReaderMetadata = {
     providerChannelType: 'channel',
     providerChannelTitle: '#general',
   }
   it.each([
-    ['null', slackProducerBody, noMetadata],
-    ['absent', slackBodyWithoutMetadata, noMetadata],
+    ['absent', slackProducerBody, noMetadata],
+    ['null', { ...slackProducerBody, ...noMetadata }, noMetadata],
     [
       'sent by an earlier channel-reader',
       { ...slackProducerBody, ...earlierReaderMetadata },
@@ -134,7 +127,7 @@ describe('link-confirm route channel metadata', () => {
       expect(captured.jsonBody).toEqual({ ok: true })
       expect(handler).toHaveBeenCalledTimes(1)
       expect(handler).toHaveBeenCalledWith({
-        ...slackBodyWithoutMetadata,
+        ...slackProducerBody,
         ...forwardedMetadata,
         providerTeamId: null,
         providerTeamsChannelId: null,
