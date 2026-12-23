@@ -829,9 +829,14 @@ included. A guest who is not linked cannot ask for the list, but reads it when
 someone else asks there. Ask in a 1:1 DM to keep the answer private.
 
 **Where the answer can be saved.** While a lookup is part of the conversation the
-agent works with, the agent cannot write to its shared memory. It can save to the
-private memory of the person who asks, and says so. Session search, the daily log
-and the summaries of the conversation do not change.
+agent works with, its memory tool (`memory_write`) refuses to save to the memory
+that everyone who talks to the agent shares. It can save to the private memory of
+the person who asks, and says so. Only that tool refuses: a shell command
+(`shell_exec`) can still change the shared memory files. A Slack session runs
+shell commands without asking, unless the Host or the Slack cap lowers its
+approval mode (see [Approval modes](configure-approvals.md#approval-modes)).
+Session search, the daily log and the summaries of the conversation do not
+change.
 
 ### What the app reads when it is mentioned
 

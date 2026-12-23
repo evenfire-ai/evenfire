@@ -10,8 +10,9 @@ type DirectoryState = 'open' | NonNullable<ChatMessage['directoryState']>
 const RANK: Record<DirectoryState, number> = { open: 0, closed: 1, marked: 2 }
 
 /**
- * Whether the current turn can hold an answer of the channel directory, which
- * closes the memory that everybody who talks to the agent reads.
+ * Whether the current turn can hold an answer of the channel directory. While it
+ * can, `memory_write` refuses the memory that everybody who talks to the agent
+ * reads. Other tools do not ask.
  *
  * It only goes up inside a turn: compaction can cut the marked messages while
  * the model still has what it read in its context, or has repeated it.
