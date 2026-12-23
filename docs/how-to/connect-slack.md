@@ -905,8 +905,8 @@ model along with the message, as context only.
   (`is_bot`), and the agent's own app from the `auth.test` call made when the app
   connects, so no extra call is made. An account whose kind Slack did not give
   is marked unknown, never a person. The list does not say whether a bot is another
-  Evenfire app. `<!here>`, `<!channel>` and `<!everyone>` stay as Slack sent them
-  and are not listed. In a channel or a thread, a mention of the app at the start
+  Evenfire app. `<!here>`, `<!channel>` and `<!everyone>` are shown as `@here`,
+  `@channel` and `@everyone` and are not listed. In a channel or a thread, a mention of the app at the start
   of a message is removed from the text the agent gets. When a conversation read
   goes with that message and any mention is listed, the model is told that the
   message mentions it.
@@ -917,31 +917,43 @@ model along with the message, as context only.
   and waits at most 3 seconds. A name that does not arrive never fails the message:
   the agent gets the texts above instead, and `channel-reader` logs one warning
   (`slack_name_lookup_incomplete`) with counts and error codes, without IDs or
-  names. The sender is asked for first, then the authors of the conversation read,
-  then the people mentioned, so in a channel with many authors a person the
-  message mentions can be left as `unnamed account`. A name is kept in memory for
+  names. The sender is asked for first, then the people the message itself
+  mentions, then the authors of the conversation read, then the people only the
+  messages read mention. So when the calls run out, authors and people mentioned
+  by others are the ones left as `unnamed account`. A name is kept in memory for
   up to 24 hours, so a person who changes their name can be shown with the old one
   until then, and a public channel that becomes private can still be shown by
   name.
 
   The 50 people are counted per message. Many messages in the same minute that
   name people not asked for before can use up Slack's rate limit for
-  `users.info`, which the account checks share. A sender those checks get no
-  answer about is left out of the read and counted. A person the read leaves out,
+  `users.info`, which the account checks share. When Slack refuses a `users.info`
+  call and says how long to wait, `channel-reader` asks for no more people's names
+  until then, in any conversation of that app, so the checks have the calls that
+  are left. Meanwhile the agent gets the names already kept and `unnamed account`
+  for the others, and the warning says `usersPaused: true`. The checks do not
+  wait. A sender those checks get no answer about is left out of the read and
+  counted. A person the read leaves out,
   such as a guest, can still be shown by name when the message, or a message the
   read includes, mentions them.
 
   A name is not an identity: anyone can choose any display name. The model is
-  told so on every Slack turn. Access and approvals use the Slack ID, never a
+  told so on every Slack turn, and so is a helper the agent starts from one.
+  Access and approvals use the Slack ID, never a
   name. Workflow checks read the original text, without the names
   `channel-reader` puts in. That text can still hold a name Slack sent in it,
-  such as the author of a forwarded message. What a mention is serves the model
+  such as the author of a forwarded message, which is shown without `<` and `>`
+  so that it cannot be read as a mention. What a mention is serves the model
   only: no check reads it.
+
+  A scheduled task created from Slack tells the agent the name its creator had
+  when it was created. A later change of name is not seen until the task is
+  created again. A task created when Slack gave no name says `unnamed account`.
 
 - **Threads are read only from inside.** A top-level mention does not read the
   replies inside the channel's threads, except those also sent to the channel.
-  The model is told that replies inside threads are not included, and to ask to be
-  mentioned inside the thread when someone asks about one.
+  The model is told so, and to ask to be mentioned inside the thread when someone
+  asks about one.
 - **Who is included.** A message is passed to the model only when its sender is
   one of:
   - a member: a Slack user of this workspace linked to an active Evenfire user
