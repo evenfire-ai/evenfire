@@ -8,12 +8,87 @@ import {
   accessSubjectsNotFoundText,
 } from '@constants/communicationChannelAccess'
 import {
+  type ChannelAccessChange,
   type ChannelAccessState,
   type ChannelAccessSubject,
   type ChannelSaveAnswer,
+  type StoredChannelAccess,
   buildAccessChange,
   opensAgentToEveryone,
 } from './communicationChannelAccess'
+import {
+  type CommunicationChannelDraftState,
+  buildCommunicationChannelSpec,
+} from './communicationChannelEdit'
+import type { CommunicationChannelGroup, CommunicationChannelItem } from './communicationChannels'
+
+type StoredSpec = NonNullable<CommunicationChannelItem['spec']>
+
+/** The settings blocks the server compares with the ones it stores. */
+export type ChannelSettingsBase = Pick<
+  StoredSpec,
+  'telegramSettings' | 'slackSettings' | 'teamsSettings' | 'email'
+>
+
+/** A stored conversation. The CRD requires `channelId`, which the group type leaves optional. */
+export type ConversationRemoval = {
+  provider: 'telegram' | 'teams'
+  channelId: CommunicationChannelGroup['channelId']
+}
+
+type ChannelSaveInput = {
+  /** The channel object the server gave, which the edits of `draft` started from. */
+  stored: CommunicationChannelItem
+  draft: CommunicationChannelDraftState
+  access: StoredChannelAccess
+  accessChange: ChannelAccessChange
+}
+
+/**
+ * The settings blocks of `stored` exactly as the server gave them, never as the
+ * form would build them. A missing key says that the channel has no such block.
+ */
+function channelSettingsBase({ spec = {} }: CommunicationChannelItem): ChannelSettingsBase {
+  const { telegramSettings, slackSettings, teamsSettings, email } = spec
+  return {
+    ...(telegramSettings !== undefined ? { telegramSettings } : {}),
+    ...(slackSettings !== undefined ? { slackSettings } : {}),
+    ...(teamsSettings !== undefined ? { teamsSettings } : {}),
+    ...(email !== undefined ? { email } : {}),
+  }
+}
+
+/** The body of a channel PUT. */
+export function buildChannelSaveBody({ stored, draft, access, accessChange }: ChannelSaveInput) {
+  return {
+    spec: buildCommunicationChannelSpec(draft, access),
+    accessChange,
+    settingsBase: channelSettingsBase(stored),
+  }
+}
+
+/** `draft` without the entries that the server removes for this conversation. */
+export function draftWithoutConversation(
+  draft: CommunicationChannelDraftState,
+  { provider, channelId }: ConversationRemoval
+): CommunicationChannelDraftState {
+  return { ...draft, [provider]: draft[provider].filter(group => group.channelId !== channelId) }
+}
+
+/**
+ * The body of the PUT that deletes one conversation. It names the conversation
+ * by the exact id the server gave, and changes no access. `draft` no longer has
+ * the conversation: a server older than `conversationRemoval` stores its lists.
+ */
+export function buildConversationDeletionBody({
+  conversation: { provider, channelId },
+  ...input
+}: Omit<ChannelSaveInput, 'accessChange'> & { conversation: ConversationRemoval }) {
+  return {
+    ...buildChannelSaveBody({ ...input, accessChange: {} }),
+    conversationRemoval: { provider, channelId },
+  }
+}
 
 type ApiFailure = { status?: unknown; code?: unknown; body?: unknown }
 

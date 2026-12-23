@@ -11,8 +11,15 @@ import {
 import { formatApiError } from '../api'
 import { type ChannelSaveAnswer, NEW_CHANNEL_ACCESS } from '../communicationChannelAccess'
 import {
+  buildCommunicationChannelSpec,
+  createCommunicationChannelDraft,
+} from '../communicationChannelEdit'
+import {
+  buildChannelSaveBody,
+  buildConversationDeletionBody,
   channelWriteErrorText,
   channelWriteFailure,
+  draftWithoutConversation,
   unprocessedAccessText,
 } from '../communicationChannelSave'
 
@@ -110,5 +117,52 @@ describe('what the page makes of the answers of a channel access save', () => {
     expect(grantedEveryoneText(answer.grantedEveryone!)).toBe('7 members got the agent agent-a.')
     // An answer without the field is the one the page warns about.
     expect(unprocessedAccessText(opened, {})).toBe(EVERYONE_CHANGE_NOT_PROCESSED)
+  })
+})
+
+describe('the body of a channel save and of a conversation deletion', () => {
+  const access = { hostRef: 'agent-a', mode: 'members' as const, users: ['u1'], teams: [] }
+  // No block is what the form would build: one lacks a flag, one is empty.
+  const spec = {
+    hostRef: 'agent-a',
+    access: { mode: 'members' as const, users: ['u1'], teams: [] },
+    telegramSettings: { botHandle: '@ops_bot' },
+    telegram: [
+      { channelId: 'chat-1', chatType: 'private' as const },
+      { channelId: ' chat-1 ', chatType: 'private' as const },
+    ],
+    teamsSettings: {},
+    email: [{ channelId: 'inbox', emails: ['a1@example.com'] }],
+  }
+  const stored = { metadata: { name: 'fixture-channel', namespace: 'channels' }, spec }
+  const draft = createCommunicationChannelDraft(stored)
+
+  it('carries the stored settings blocks as they are and leaves out a missing one', () => {
+    const accessChange = { grantUsers: ['u2'] }
+    const edited = { ...draft, telegramBotHandle: '@next_bot' }
+    const body = buildChannelSaveBody({ stored, draft: edited, access, accessChange })
+
+    expect(body.settingsBase).toStrictEqual({
+      telegramSettings: { botHandle: '@ops_bot' },
+      teamsSettings: {},
+      email: spec.email,
+    })
+    expect(body.spec).toEqual(buildCommunicationChannelSpec(edited, access))
+    expect(body.spec.telegramSettings?.botHandle).toBe('@next_bot')
+    expect(body.accessChange).toBe(accessChange)
+    expect(body).not.toHaveProperty('conversationRemoval')
+  })
+
+  it('names the deleted conversation with its exact id and changes no access', () => {
+    const conversation = { provider: 'telegram' as const, channelId: ' chat-1 ', title: 'Alpha' }
+    const nextDraft = draftWithoutConversation(draft, conversation)
+    const body = buildConversationDeletionBody({ stored, draft: nextDraft, access, conversation })
+
+    expect(body.conversationRemoval).toStrictEqual({ provider: 'telegram', channelId: ' chat-1 ' })
+    expect(body.spec.telegram).toEqual([spec.telegram[0]])
+    expect(body.accessChange).toEqual({})
+    expect(body.settingsBase).toStrictEqual(
+      buildChannelSaveBody({ stored, draft, access, accessChange: {} }).settingsBase
+    )
   })
 })
