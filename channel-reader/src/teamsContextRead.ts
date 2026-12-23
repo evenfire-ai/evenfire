@@ -143,6 +143,8 @@ interface TeamsWindow {
   omittedEarlier: number
   /** The quotes of the question's own entry; none when Graph did not list it. */
   questionReferences: (QuoteReference | null)[]
+  /** The author of that entry, or null. */
+  questionSender: Sender | null
 }
 
 const isKept = (entry: TeamsGraphMessage): boolean =>
@@ -202,6 +204,7 @@ function teamsWindow(
     oldestFirst: newestFirst.slice(0, maxMessages).filter(isKept).reverse().map(windowMessage),
     omittedEarlier: newestFirst.slice(maxMessages).filter(isKept).length + (read.hasMore ? 1 : 0),
     questionReferences: question ? [...quoteReferences(question).values()] : [],
+    questionSender: question ? senderOf(question.from) : null,
   }
 }
 
@@ -315,6 +318,13 @@ class TeamsNames {
 
   labelOf(sender: Sender): string {
     return this.labels.labelOf(sender.key, this.names.get(sender.key) ?? sender.name)
+  }
+
+  /** The label of the person with this Entra object id, or null when no name of theirs was given. */
+  labelOfPerson(directoryId: string | null): string | null {
+    const id = asGuid(directoryId)
+    const name = id === null ? undefined : this.names.get(USER_KEY + id)
+    return name === undefined ? null : this.labels.labelOf(USER_KEY + id, name)
   }
 }
 
@@ -523,31 +533,39 @@ function quoteFields(
   }
 }
 
+/** What goes to mcp-host with a question. */
+interface TeamsQuestionContext {
+  channelContext: TeamsChannelContextV1
+  /** The name of the person who asks, as the context shows it; null when it is not known. */
+  senderName: string | null
+}
+
 /**
  * The context of a 1:1 question with quotes; null when it has none. Nothing is
  * read there, so a quote of anybody but this bot and the person who asks is
  * only counted, and so is one whose author's id is not known (`appId` or
- * `senderDirectoryId` null).
+ * `senderDirectoryId` null). The name of the person who asks comes from a quote
+ * of their own.
  */
 export function teamsPersonalContext(input: {
   quotes: readonly TeamsQuestionQuote[]
   appId: string | null
   senderDirectoryId: string | null
-}): TeamsChannelContextV1 | null {
+}): TeamsQuestionContext | null {
   if (input.quotes.length === 0) return null
   const { found, omitted } = questionQuotes(input.quotes, input.appId, input.senderDirectoryId, [])
   const shown = found.filter((quote): quote is ShownQuote => quote.author !== null)
+  const names = new TeamsNames(shown.map(quote => quote.sender))
   return {
-    kind: TEAMS_CONTEXT_KIND,
-    scope: 'personal',
-    messages: [],
-    omittedOutside: 0,
-    omittedEarlier: 0,
-    ...quoteFields(
-      shown,
-      omitted + found.length - shown.length,
-      new TeamsNames(shown.map(quote => quote.sender))
-    ),
+    channelContext: {
+      kind: TEAMS_CONTEXT_KIND,
+      scope: 'personal',
+      messages: [],
+      omittedOutside: 0,
+      omittedEarlier: 0,
+      ...quoteFields(shown, omitted + found.length - shown.length, names),
+    },
+    senderName: names.labelOfPerson(input.senderDirectoryId),
   }
 }
 
@@ -567,14 +585,14 @@ export interface TeamsContextReadInput {
 }
 
 export type TeamsContextReadResult =
-  | { ok: true; channelContext: TeamsChannelContextV1 }
+  | ({ ok: true } & TeamsQuestionContext)
   | { ok: false; reason: TeamsContextReadFailureReason; error: unknown; detail: string | null }
 
 async function buildContext(
   input: TeamsContextReadInput,
   reader: TeamsConversationReader,
   contextSenders: TeamsContextSenders
-): Promise<TeamsChannelContextV1> {
+): Promise<TeamsQuestionContext> {
   const read = await reader.readEntries(input.target, input.maxMessages, input.messageId)
   const window = teamsWindow(read, input.messageId, input.maxMessages)
   const quotes = questionQuotes(
@@ -622,6 +640,10 @@ async function buildContext(
     ...(included.root ? [included.root.sender] : []),
     ...included.newestFirst.map(message => message.sender),
     ...shownQuotes.map(quote => quote.sender),
+    // Last, so it changes no other label, and only when it is the person who asks.
+    ...(window.questionSender?.key === `${USER_KEY}${asGuid(input.senderDirectoryId)}`
+      ? [window.questionSender]
+      : []),
   ])
   const render = (message: IncludedMessage): { text: string; mentions: TeamsMention[] } =>
     renderMessage(message, authors, names, reader.appId)
@@ -635,7 +657,7 @@ async function buildContext(
   const mentions = distinctMentions(
     [...(root ? [root] : []), ...keptNewestFirst].flatMap(({ rendered }) => rendered.mentions)
   )
-  return {
+  const channelContext: TeamsChannelContextV1 = {
     kind: TEAMS_CONTEXT_KIND,
     scope: input.target.scope,
     messages: [
@@ -652,6 +674,7 @@ async function buildContext(
     ...(input.unmentioned ? { unmentioned: true as const } : {}),
     ...quoteFields(shownQuotes, quotes.omitted + quotes.found.length - shownQuotes.length, names),
   }
+  return { channelContext, senderName: names.labelOfPerson(input.senderDirectoryId) }
 }
 
 /**
@@ -666,7 +689,7 @@ export async function readTeamsContext(
   contextSenders: TeamsContextSenders
 ): Promise<TeamsContextReadResult> {
   try {
-    return { ok: true, channelContext: await buildContext(input, reader, contextSenders) }
+    return { ok: true, ...(await buildContext(input, reader, contextSenders)) }
   } catch (error) {
     const known = error instanceof TeamsContextReadError ? error : null
     return {

@@ -374,12 +374,15 @@ export interface Message {
   /** The Teams context read's body, sent to mcp-host as `channelContext` too. */
   teamsContext?: TeamsChannelContextV1
   /**
-   * Slack only: the sender's label; when it differs from `content`, that text
-   * with its mentions replaced by names; and what each mention shown by name
-   * is, when there is one. Sent to mcp-host beside `sender` and `content`,
-   * which stay as Slack sent them.
+   * The sender's label, sent to mcp-host beside `sender`, which stays as the
+   * platform sent it. On Teams only beside `teamsContext`.
    */
   senderName?: string
+  /**
+   * Slack only: when it differs from `content`, that text with its mentions
+   * replaced by names; and what each mention shown by name is, when there is
+   * one. Sent to mcp-host beside `content`, which stays as Slack sent it.
+   */
   readableContent?: string
   mentions?: SlackMention[]
   /**

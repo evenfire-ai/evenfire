@@ -233,39 +233,45 @@ describe('quotes of a 1:1 question', () => {
         quotes: [ofBot(id(-3), 'bot said'), ofOther(id(-2)), ofSender(id(-1), 'I said')],
       })
     ).toEqual({
-      kind: 'teams.context.v1',
-      scope: 'personal',
-      messages: [],
-      omittedOutside: 0,
-      omittedEarlier: 0,
-      quoted: [
-        {
-          ts: id(-3),
-          author: 'this_bot',
-          authorId: TEAMS_GRAPH.appId,
-          authorName: TEAMS_GRAPH.appName,
-          text: 'bot said',
-        },
-        {
-          ts: id(-1),
-          author: 'member',
-          authorId: TEAMS_GRAPH.senderId,
-          authorName: TEAMS_GRAPH.senderName,
-          text: 'I said',
-        },
-      ],
-      omittedQuotes: 1,
+      senderName: TEAMS_GRAPH.senderName,
+      channelContext: {
+        kind: 'teams.context.v1',
+        scope: 'personal',
+        messages: [],
+        omittedOutside: 0,
+        omittedEarlier: 0,
+        quoted: [
+          {
+            ts: id(-3),
+            author: 'this_bot',
+            authorId: TEAMS_GRAPH.appId,
+            authorName: TEAMS_GRAPH.appName,
+            text: 'bot said',
+          },
+          {
+            ts: id(-1),
+            author: 'member',
+            authorId: TEAMS_GRAPH.senderId,
+            authorName: TEAMS_GRAPH.senderName,
+            text: 'I said',
+          },
+        ],
+        omittedQuotes: 1,
+      },
     })
   })
 
   it('counts a quote whose author has no known id', () => {
-    const context = teamsPersonalContext({
+    const result = teamsPersonalContext({
       quotes: [ofBot(id(-2), 'bot said'), ofSender(id(-1), 'I said')],
       appId: null,
       senderDirectoryId: null,
     })
-    expect(context).toMatchObject({ scope: 'personal', omittedQuotes: 2 })
-    expect(context).not.toHaveProperty('quoted')
+    expect(result).toMatchObject({
+      senderName: null,
+      channelContext: { scope: 'personal', omittedQuotes: 2 },
+    })
+    expect(result!.channelContext).not.toHaveProperty('quoted')
   })
 
   it('is absent without a quote', () => {

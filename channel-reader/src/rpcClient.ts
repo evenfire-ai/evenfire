@@ -56,7 +56,7 @@ export interface OutgoingMessage {
    * message with quotes: what the model is shown of it.
    */
   channelContext?: SlackChannelContextV1 | TeamsChannelContextV1
-  /** Slack only: the sender's label (`Message.senderName`). */
+  /** The sender's label (`Message.senderName`); on Teams only beside `channelContext`. */
   senderName?: string
   /** Slack only: `content` with its mentions as names, when it differs (`Message.readableContent`). */
   readableContent?: string

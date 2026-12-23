@@ -1945,12 +1945,12 @@ export class ChannelReader {
     const senderDirectoryId = identity.providerDirectoryUserId ?? null
 
     if (!isTeamsSharedConversation(msg)) {
-      const channelContext = teamsPersonalContext({
+      const context = teamsPersonalContext({
         quotes,
         appId: adapter.ownAppId?.() ?? null,
         senderDirectoryId,
       })
-      return channelContext ? { ok: true, channelContext } : null
+      return context ? { ok: true, ...context } : null
     }
 
     const unmentioned = msg.mentionedTargetBot === false && teamsQuestionScope(msg) === 'thread'
@@ -3308,7 +3308,13 @@ export class ChannelReader {
             )
             continue
           }
-          if (read) runtimeMsg = { ...runtimeMsg, teamsContext: read.channelContext }
+          if (read) {
+            runtimeMsg = {
+              ...runtimeMsg,
+              teamsContext: read.channelContext,
+              ...(read.senderName === null ? {} : { senderName: read.senderName }),
+            }
+          }
         }
 
         // Every other Slack message is named here, right before the forward.

@@ -463,6 +463,9 @@ request.
   organization and of other apps are left out, and the model gets only their number.
   One read checks at most 50 people who are not linked; the rest are left out, and so
   is anyone whom Teams could not confirm at that moment.
+- **Who asks.** The model gets the name that your messages have in that conversation,
+  so it knows which ones are yours. In a 1:1 chat it gets your name only when you
+  quote one of your own messages. Without a name it gets your Teams id.
 - **What of each message.** Its title and its text, with the address of each web link whose text is
   something else. Files, images, cards and forwarded messages are
   not read.
