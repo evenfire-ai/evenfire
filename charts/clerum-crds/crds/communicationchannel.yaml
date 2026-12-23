@@ -184,9 +184,11 @@ spec:
                 slack:
                   type: array
                   description: >
-                    List of Slack channel groups. Workflow approval decisions require stable
-                    Slack user IDs plus workspace/team ID; userNames is retained for legacy
-                    chat allowlists only.
+                    Slack conversations that earlier releases stored. No longer read, except to
+                    find the Slack app of a scheduled job that was stored without its channel.
+                    An entry does not turn Slack on, admit anyone or decide who approves:
+                    spec.slackSettings turns Slack on and spec.access says who can use the
+                    channel. Nothing adds entries; a stored list is kept for a rollback.
                   items:
                     type: object
                     required:
@@ -201,28 +203,27 @@ spec:
                       channelId:
                         type: string
                         description: >
-                          Slack channel identifier. Workflow approval decisions require a stable
-                          Slack channel ID (C..., D..., or G...) together with userIds and workspaceId.
-                          Legacy userNames-only chat allowlists may retain their existing channel names.
+                          Slack conversation ID (C..., D..., or G...), or the channel name in an
+                          entry that has only userNames.
                       workspaceId:
                         type: string
                         pattern: '^T[A-Z0-9]+$'
-                        description: Slack workspace/team ID used for stable identity.
+                        description: Slack workspace/team ID of the conversation. Not read; the channel's workspace is spec.slackSettings.workspaceId.
                       conversationType:
                         type: string
-                        description: Slack conversation type captured at setup.
+                        description: Slack conversation type. A confirmation no longer writes it.
                       title:
                         type: string
-                        description: Slack conversation title captured at setup.
+                        description: Slack conversation title. A confirmation no longer writes it.
                       userIds:
                         type: array
-                        description: Allowed Slack user IDs for this group. Required for workflow approval decisions.
+                        description: Slack user IDs that confirmed the conversation. They admit no one and approve nothing.
                         minItems: 1
                         items:
                           type: string
                       userNames:
                         type: array
-                        description: Legacy allowed Slack usernames for non-workflow chat filtering. Do not use as workflow approval identity.
+                        description: Slack usernames of an old allowlist. They admit no one and approve nothing.
                         minItems: 1
                         items:
                           type: string
@@ -236,13 +237,14 @@ spec:
                 slackSettings:
                   type: object
                   description: >
-                    Public Slack app metadata and global bot behavior for conversations confirmed
-                    later. Secrets for the Slack app stay in credentialsSecretRef.
+                    Public Slack app metadata and bot behavior. Slack is on for this channel when
+                    workspaceId or botHandle is set. Secrets for the Slack app stay in
+                    credentialsSecretRef.
                   properties:
                     workspaceId:
                       type: string
                       pattern: '^T[A-Z0-9]+$'
-                      description: Slack workspace/team ID used while conversations are confirmed.
+                      description: Slack workspace/team ID of this channel. When it is missing, the first Slack confirmation stores it.
                     botHandle:
                       type: string
                       description: Slack App name shown during user setup.
@@ -391,10 +393,6 @@ spec:
           type: integer
           jsonPath: .spec.email
           description: Number of Email groups
-        - name: Slack Groups
-          type: integer
-          jsonPath: .spec.slack
-          description: Number of Slack groups
         - name: Teams Groups
           type: integer
           jsonPath: .spec.teams

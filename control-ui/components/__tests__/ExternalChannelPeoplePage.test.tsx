@@ -224,7 +224,7 @@ describe('ExternalChannelPeoplePage', () => {
       {
         hostRef: 'support-agent',
         telegramSettings: { botHandle: '@support_bot' },
-        slack: [{ channelId: 'C0EXAMPLE' }],
+        slackSettings: { workspaceId: 'T0EXAMPLE' },
         teamsSettings: { appId: 'app-1' },
       },
       ['Telegram', 'Slack', 'Microsoft Teams'],

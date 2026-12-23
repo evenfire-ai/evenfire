@@ -93,7 +93,7 @@ describe('CommunicationChannelsTable', () => {
           spec: {
             hostRef: 'agent-a',
             telegramSettings: { botHandle: '@evenfire_bot' },
-            slack: [{ channelId: 'C123' }],
+            slackSettings: { workspaceId: 'T0EXAMPLE' },
             teamsSettings: { appId: 'app-123' },
           },
         },
@@ -378,7 +378,12 @@ describe('provider channel tabs', () => {
       )
       const supportedChannel: CommunicationChannelItem = {
         metadata: { name: 'fixture-supported', namespace: 'channels' },
-        spec: { hostRef: 'agent-a', [provider]: [{ channelId: 'fixture-conversation' }] },
+        spec: {
+          hostRef: 'agent-a',
+          ...(provider === 'slack'
+            ? { slackSettings: { botHandle: 'Fixture App' } }
+            : { [provider]: [{ channelId: 'fixture-conversation' }] }),
+        },
       }
       render(
         <ToastProvider>
@@ -419,7 +424,7 @@ describe('provider channel tabs', () => {
         metadata: { name: 'shared' },
         spec: {
           telegram: [{ channelId: 'fixture-chat' }],
-          slack: [{ channelId: 'fixture-slack' }],
+          slackSettings: { botHandle: 'Fixture App' },
           teams: [{ channelId: 'fixture-teams' }],
         },
       },
@@ -462,6 +467,46 @@ describe('provider channel tabs', () => {
     expect(screen.getByText('teams-only')).toBeInTheDocument()
     expect(screen.getByText('shared')).toBeInTheDocument()
     expect(screen.queryByText('slack-only')).not.toBeInTheDocument()
+  })
+
+  it('does not read a stored Slack list for the tab, the counts or the search', () => {
+    const items: CommunicationChannelItem[] = [
+      {
+        metadata: { name: 'old-list', namespace: 'channels' },
+        spec: {
+          hostRef: 'agent-a',
+          telegram: [{ channelId: 'fixture-chat' }],
+          slack: [{ channelId: 'C0EXAMPLE' }],
+        },
+      },
+      {
+        metadata: { name: 'with-settings', namespace: 'channels' },
+        spec: { hostRef: 'agent-b', slackSettings: { workspaceId: 'T0EXAMPLE' } },
+      },
+    ]
+    const view = (provider?: 'slack') => (
+      <ToastProvider>
+        <CommunicationChannelsTable items={items} provider={provider} onChanged={vi.fn()} />
+      </ToastProvider>
+    )
+    const { rerender } = render(view())
+    const rowsFor = (query: string) => {
+      fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
+        target: { value: query },
+      })
+      return ['old-list', 'with-settings'].filter(name => screen.queryByRole('cell', { name }))
+    }
+
+    // The Telegram conversation and its count of the same channel are still found.
+    expect(rowsFor('')).toEqual(['old-list', 'with-settings'])
+    expect(rowsFor('fixture-chat')).toEqual(['old-list'])
+    expect(rowsFor('telegram: 1')).toEqual(['old-list'])
+    expect(rowsFor('C0EXAMPLE')).toEqual([])
+    expect(rowsFor('slack:')).toEqual([])
+
+    expect(rowsFor('')).toEqual(['old-list', 'with-settings'])
+    rerender(view('slack'))
+    expect(rowsFor('')).toEqual(['with-settings'])
   })
 })
 
