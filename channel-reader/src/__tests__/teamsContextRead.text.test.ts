@@ -110,6 +110,7 @@ describe('text of a message', () => {
     ],
     [`<a href="${PAGE}/" title="${PAGE}/">${PAGE}</a>`, PAGE],
     [`<a href="${PAGE}">example.com/page</a> now`, 'example.com/page now'],
+    [`see <a href="${PAGE}">${PAGE}</a> now`, `see ${PAGE} now`],
     [
       `<a href="${PAGE}"><b>https://example.com/other</b></a>`,
       `https://example.com/other (${PAGE})`,
