@@ -336,6 +336,10 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
   describe('linked people, Telegram', () => {
     const GROUP = '-100200300'
 
+    function telegramEntries(channel: string): Spec[] {
+      return cluster.specs.get(channel)?.telegram as Spec[]
+    }
+
     /** What a code confirmation stores: the entry of the channel, then the account row. */
     async function confirmTelegram(params: {
       channel?: string
@@ -343,11 +347,13 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       account: string
       /** The group's chat id; left out, the person's private chat, whose id is theirs. */
       group?: string
-      verifiedAt?: string
+      /** The date of the confirmation, written to the entry and to the account row. */
+      confirmedAt?: string
     }): Promise<string> {
       const channel = params.channel ?? CHANNEL
       const conversation = params.group ?? params.account
-      await addTelegramTargetAssociation(
+      const confirmedAt = params.confirmedAt ?? '2026-12-01T10:00:00.000Z'
+      const association = await addTelegramTargetAssociation(
         cluster.gateway,
         {
           id: ref(channel),
@@ -368,6 +374,8 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
           providerChannelType: params.group ? 'group' : 'private',
         }
       )
+      expect(association).toEqual({ changed: true, previousGroup: null })
+      telegramEntries(channel).at(-1)!.confirmedAt = confirmedAt
       const account = await upsertVerifiedTelegramAccount(
         pool as unknown as DbClient,
         params.userId,
@@ -377,7 +385,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       if (!account.ok) throw new Error(account.error)
       await pool.query(
         `UPDATE workflow_approval_medium_accounts SET verified_at = $2 WHERE id = $1`,
-        [account.accountId, params.verifiedAt ?? '2026-12-01T10:00:00.000Z']
+        [account.accountId, confirmedAt]
       )
       return account.accountId
     }
@@ -419,14 +427,84 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       expect(await linkedUserIds(OTHER_CHANNEL)).toEqual([ana])
     })
 
+    it('shows in each channel the date its own bot confirmed a private chat', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const person = { userId: ana, account: '7001' }
+      const here = '2026-12-02T10:00:00.000Z'
+      const there = '2026-12-08T10:00:00.000Z'
+      await confirmTelegram({ ...person, confirmedAt: here })
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: here }),
+      ])
+
+      await confirmTelegram({ ...person, channel: OTHER_CHANNEL, confirmedAt: there })
+
+      const { rows } = await pool.query<{ verified_at: Date }>(
+        `SELECT verified_at FROM workflow_approval_medium_accounts`
+      )
+      // Both bots share one account row, which holds the later date.
+      expect(rows.map(row => row.verified_at.toISOString())).toEqual([there])
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: here }),
+      ])
+      expect((await linkedPeople(OTHER_CHANNEL)).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: there }),
+      ])
+    })
+
+    it.each([
+      ['no date', undefined],
+      ['a text that is not a date', 'soon'],
+      ['a text that only ends like a year', 'step 1'],
+      ['a date that does not exist', '2026-13-45T10:00:00.000Z'],
+    ])('shows the date of the account for an entry with %s', async (_case, confirmedAt) => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      await confirmTelegram({ userId: ana, account: '7001' })
+      await confirmTelegram({
+        userId: ana,
+        account: '7001',
+        group: GROUP,
+        confirmedAt: '2026-12-06T10:00:00.000Z',
+      })
+      const group = telegramEntries(CHANNEL).at(-1)!
+      if (confirmedAt === undefined) delete group.confirmedAt
+      else group.confirmedAt = confirmedAt
+
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: '2026-12-06T10:00:00.000Z' }),
+      ])
+    })
+
     it('lists a person of two confirmed conversations once, with the newest confirmation', async () => {
       const ana = await insertUser('Ana', 'ana@example.test')
       const person = { userId: ana, account: '7001' }
-      await confirmTelegram({ ...person, verifiedAt: '2026-12-03T10:00:00.000Z' })
-      await confirmTelegram({ ...person, group: GROUP, verifiedAt: '2026-12-01T10:00:00.000Z' })
+      await confirmTelegram({ ...person, confirmedAt: '2026-12-03T10:00:00.000Z' })
+      await confirmTelegram({ ...person, group: GROUP, confirmedAt: '2026-12-01T10:00:00.000Z' })
+      // Another channel's bot confirms the group later; the date here is of this channel.
+      await confirmTelegram({
+        ...person,
+        channel: OTHER_CHANNEL,
+        group: GROUP,
+        confirmedAt: '2026-12-09T10:00:00.000Z',
+      })
 
       expect((await linkedPeople()).items).toEqual([
         expect.objectContaining({ userId: ana, linkedSince: '2026-12-03T10:00:00.000Z' }),
+      ])
+    })
+
+    it('shows the newest date of two entries for the same private chat', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      await confirmTelegram({ userId: ana, account: '7001' })
+      // An entry an administrator wrote names no confirmer; the confirmation adds its own.
+      telegramEntries(CHANNEL).unshift({
+        channelId: '7001',
+        chatType: 'private',
+        confirmedAt: '2026-11-20T10:00:00.000Z',
+      })
+
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: '2026-12-01T10:00:00.000Z' }),
       ])
     })
 
