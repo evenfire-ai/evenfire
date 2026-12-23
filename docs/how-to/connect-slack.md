@@ -865,8 +865,18 @@ model along with the message, as context only.
   most 3 seconds. A name that does not arrive never fails the message: the agent
   gets the texts above instead, and `channel-reader` logs one warning
   (`slack_name_lookup_incomplete`) with counts and error codes, without IDs or
-  names. A name is kept in memory for up to 24 hours, so a person who changes
-  their name can be shown with the old one until then.
+  names. The sender is asked for first, then the authors of the conversation read,
+  then the people mentioned, so in a channel with many authors a person the
+  message mentions can be left as `unnamed account`. A name is kept in memory for
+  up to 24 hours, so a person who changes their name can be shown with the old one
+  until then, and a public channel that becomes private can still be shown by
+  name.
+
+  The 50 people are counted per message. Many messages in the same minute that
+  name people not asked for before can use up Slack's rate limit for
+  `users.info`, which the account checks share. A sender those checks get no
+  answer about is left out of the read and counted. A person the read leaves out,
+  such as a guest, is still named when a message mentions them.
 
   A name is not an identity: anyone can choose any display name. The model is
   told so on every Slack turn. Access and approvals use the Slack ID, never a
@@ -876,7 +886,8 @@ model along with the message, as context only.
   only: no check reads it.
 
 - **Threads are read only from inside.** A top-level mention does not read the
-  replies inside the channel's threads. The model is told so, and to ask to be
+  replies inside the channel's threads, except those also sent to the channel.
+  The model is told that replies inside threads are not included, and to ask to be
   mentioned inside the thread when someone asks about one.
 - **Who is included.** A message is passed to the model only when its sender is
   one of:
@@ -1203,7 +1214,10 @@ the names a new `channel-reader` sends for the sender and the authors. It does
 show the names already placed in the texts of the conversation read, beside
 author IDs, and does not tell the model that a name proves nothing. It also
 ignores the lists that say what each mention is. Updating `mcp-host` first
-avoids this. The release needs no reinstall of the Slack app either.
+avoids this. The reader (`workflow-approval-request-reader`) goes after
+`channel-reader`: it writes the author of a forwarded message without a name as a
+mention, which an older `channel-reader` passes to the model as `<@U…>`. The
+release needs no reinstall of the Slack app either.
 
 Any later release that adds an author kind, a notice kind or a mention kind
 deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
