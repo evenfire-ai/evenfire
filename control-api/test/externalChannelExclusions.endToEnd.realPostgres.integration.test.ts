@@ -40,18 +40,26 @@ import {
   issueMcpHostControlJwt,
 } from '../src/utils/auth/mcpHostJwtToken.js'
 import { ADMIN, adminApp } from './helpers/externalChannelExclusionAdminFixtures.js'
-import { createExclusionDatabase } from './helpers/externalChannelExclusionScenario.js'
 import {
-  type TeamsGatewayFake,
-  createTeamsBotConnectorFake,
-  createTeamsGatewayFake,
-} from './helpers/teamsIdentityFakes.js'
+  HOST,
+  NAMESPACE,
+  OTHER_WORKSPACE,
+  SLACK,
+  SLACK_ELSEWHERE,
+  SLACK_NO_WORKSPACE,
+  SLACK_ROOT,
+  TEAMS,
+  TELEGRAM,
+  TELEGRAM_GROUP,
+  TENANT,
+  WORKSPACE,
+  startExclusionCluster,
+  stubExclusionProviders,
+} from './helpers/externalChannelExclusionCluster.js'
+import { createExclusionDatabase } from './helpers/externalChannelExclusionScenario.js'
+import type { TeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import {
   TEAMS_FIXTURE,
-  slackFixtureChannel,
-  slackFixtureSecretData,
-  teamsFixtureChannel,
-  teamsFixtureSecretData,
   teamsReaderMessageIdentity,
   teamsResolveBody,
 } from './helpers/teamsIdentityFixtures.js'
@@ -91,21 +99,6 @@ vi.mock('../src/db.js', async importOriginal => {
 })
 
 const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
-
-const HOST = TEAMS_FIXTURE.hostRef
-const NAMESPACE = TEAMS_FIXTURE.namespace
-const WORKSPACE = TEAMS_FIXTURE.slackWorkspaceId
-const OTHER_WORKSPACE = 'T0FIXTURE2'
-const TENANT = TEAMS_FIXTURE.tenantId
-
-const SLACK = TEAMS_FIXTURE.slackChannelName
-const SLACK_ELSEWHERE = 'slack-elsewhere-fixture'
-const SLACK_NO_WORKSPACE = 'slack-no-workspace-fixture'
-const TEAMS = TEAMS_FIXTURE.teamsChannelName
-const TELEGRAM = 'telegram-fixture'
-
-const SLACK_ROOT = 'https://slack.fixture.invalid/api'
-const TELEGRAM_GROUP = '-100700000300'
 
 type Medium = 'slack' | 'teams'
 type Answer = { status: number; body: Record<string, unknown> }
@@ -166,8 +159,11 @@ describeRealPostgres('a person an administrator excludes from the external chann
     )
     emails.clear()
     lookups = 0
-    startCluster()
-    startProviders()
+    cluster = startExclusionCluster()
+    stubExclusionProviders(account => {
+      lookups += 1
+      return emails.get(account) ?? `nobody-${account}@example.test`
+    })
     app = express()
     app.use(express.json())
     app.use(
@@ -183,80 +179,6 @@ describeRealPostgres('a person an administrator excludes from the external chann
   afterEach(() => {
     vi.unstubAllGlobals()
   })
-
-  /** Five channels of one Host, each open to everyone who has its agent. */
-  function startCluster(): void {
-    cluster = createTeamsGatewayFake()
-    const slackChannels = [
-      { name: SLACK, workspaceId: WORKSPACE },
-      { name: SLACK_ELSEWHERE, workspaceId: OTHER_WORKSPACE },
-      { name: SLACK_NO_WORKSPACE, workspaceId: '' },
-    ]
-    const channels = [
-      ...slackChannels.map(item =>
-        slackFixtureChannel({ ...item, secretName: `${item.name}-secret` })
-      ),
-      teamsFixtureChannel(),
-      {
-        metadata: { name: TELEGRAM, namespace: NAMESPACE },
-        spec: {
-          hostRef: HOST,
-          credentialsSecretRef: { name: 'telegram-secret-fixture' },
-          telegramSettings: { botHandle: '@clerum_fixture_bot' },
-        },
-      } as ReturnType<typeof teamsFixtureChannel>,
-    ]
-    for (const channel of channels) {
-      cluster.setChannel({ ...channel, spec: { ...channel.spec, access: { mode: 'workspace' } } })
-    }
-    for (const { name, workspaceId } of slackChannels) {
-      // The service keeps an `auth.test` answer per token for a minute.
-      const token = `xoxb-fixture-${workspaceId || WORKSPACE}-${randomUUID()}`
-      cluster.setSecret(NAMESPACE, `${name}-secret`, {
-        ...slackFixtureSecretData(token),
-        'slack-signing-secret': Buffer.from('fixture-signing-secret').toString('base64'),
-      })
-    }
-    cluster.setSecret(NAMESPACE, TEAMS_FIXTURE.teamsSecretName, teamsFixtureSecretData())
-  }
-
-  /** Slack and the Teams Bot Connector at the HTTP boundary. */
-  function startProviders(): void {
-    const emailOf = (account: string) => emails.get(account) ?? `nobody-${account}@example.test`
-    const teams = createTeamsBotConnectorFake({
-      memberAnswer: ({ askedObjectId, tenantId }) => {
-        lookups += 1
-        const email = emailOf(askedObjectId)
-        return {
-          kind: 'json',
-          status: 200,
-          body: {
-            aadObjectId: askedObjectId,
-            tenantId: tenantId === 'amer' ? TENANT : tenantId,
-            userPrincipalName: email,
-            email,
-            userRole: 'user',
-          },
-        }
-      },
-    })
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (!String(input).startsWith(SLACK_ROOT)) return teams.fetchMock(input, init)
-      const url = new URL(String(input))
-      const teamId = /xoxb-fixture-(\w+)-/.exec(
-        String(new Headers(init?.headers).get('authorization'))
-      )![1]
-      const answer = (body: Record<string, unknown>) =>
-        Response.json(
-          { ok: true, ...body },
-          { headers: { 'x-oauth-scopes': 'users:read,users:read.email' } }
-        )
-      if (url.pathname.endsWith('/auth.test')) return answer({ user_id: 'U0BOT', team_id: teamId })
-      lookups += 1
-      const id = url.searchParams.get('user')!
-      return answer({ user: { id, team_id: teamId, profile: { email: emailOf(id) } } })
-    })
-  }
 
   /** A member who has the agent of the channels. */
   async function member(options: { agent: boolean } = { agent: true }): Promise<Member> {
