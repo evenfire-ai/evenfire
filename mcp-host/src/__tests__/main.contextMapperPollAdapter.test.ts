@@ -13,8 +13,8 @@ import type { McpServerInfo } from '../types'
  * state. main.ts builds its poll with createContextMapperPoll when it loads,
  * so these tests run the adapter production runs, with the state a test can
  * observe. The bindings inside contextMapperPollState read module-private
- * variables no test can set; only the ones A7 checks are covered (documented
- * limit).
+ * variables no test can set; only the ones checked by A7 and by
+ * main.contextDescription.test.ts are covered (documented limit).
  */
 
 function readyServer(name = 'secured-server'): McpServerInfo {

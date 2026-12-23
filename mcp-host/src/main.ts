@@ -1445,9 +1445,10 @@ export function createContextMapperPoll<M extends ContextMapperPollManager>(
  * The live module state the context-mapper poll is bound to when this module
  * loads. Documented limit (#1491): these bindings read module-private
  * variables that no test can set, and their types accept null or an empty
- * value, so neither the tests nor the type checker detect a binding to the
- * wrong variable. Only recordSuccess, lastSuccessAt and revoke are checked
- * through this object (main.contextMapperPollAdapter.test.ts, A7).
+ * value, so the type checker does not detect a binding to the wrong variable.
+ * Tests check recordSuccess, lastSuccessAt and revoke through this object
+ * (main.contextMapperPollAdapter.test.ts, A7), and initialize, getClient and
+ * getManager (main.contextDescription.test.ts); the others are not covered.
  */
 export const contextMapperPollState: ContextMapperPollState<McpManager> = {
   getClient: () => contextMapperClient,
