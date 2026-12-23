@@ -137,7 +137,7 @@ export function hasSlackProviderEnabled(channel: CommunicationChannelResource): 
   )
 }
 
-function botHandleForChannel(channel: CommunicationChannelResource): string | null {
+export function botHandleForChannel(channel: CommunicationChannelResource): string | null {
   const raw = optionalString(
     slackSettings(channel).botHandle ?? channel.metadata?.annotations?.['clerum.io/slack-bot-label']
   )

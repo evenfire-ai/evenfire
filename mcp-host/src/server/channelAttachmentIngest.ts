@@ -310,7 +310,9 @@ export function createChannelAttachmentIngestHandler(
   deps: CreateChannelAttachmentIngestHandlerDeps
 ): ChannelAttachmentIngestHandler {
   const resolveCallerContext =
-    deps.resolveCallerContext ?? (msg => resolveProviderWorkflowCallerContext(msg))
+    deps.resolveCallerContext ??
+    (async msg =>
+      (await resolveProviderWorkflowCallerContext(msg, { channelProfile: false })).callerContext)
   const tracker = deps.tracker ?? new ChannelAttachmentIngestTracker()
   const now = deps.now ?? (() => Date.now())
 

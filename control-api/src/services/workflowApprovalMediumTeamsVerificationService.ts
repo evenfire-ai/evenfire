@@ -107,7 +107,7 @@ function hasTeamsProviderEnabled(channel: CommunicationChannelResource): boolean
   )
 }
 
-function appNameForChannel(channel: CommunicationChannelResource): string | null {
+export function appNameForChannel(channel: CommunicationChannelResource): string | null {
   const raw = optionalString(
     teamsSettings(channel).appName ?? channel.metadata?.annotations?.['clerum.io/teams-app-name']
   )

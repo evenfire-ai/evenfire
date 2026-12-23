@@ -2475,8 +2475,9 @@ async function handleIncomingMessage(
     }
     const identity = message.providerIdentity
     try {
-      const callerContext = await resolveProviderWorkflowCallerContext(
+      const { callerContext } = await resolveProviderWorkflowCallerContext(
         message,
+        { channelProfile: false },
         key => process.env[key],
         message.traceContext
       )
@@ -2755,7 +2756,7 @@ async function handleTaskResult(
       }
       const identity = result.providerIdentity
       try {
-        const liveContext = await resolveProviderWorkflowCallerContext(
+        const { callerContext: liveContext } = await resolveProviderWorkflowCallerContext(
           {
             content: '',
             channelType: identity.medium,
@@ -2766,6 +2767,7 @@ async function handleTaskResult(
             hostRef: identity.providerTarget?.hostRef || currentHost?.name || config.hostName,
             providerIdentity: identity,
           },
+          { channelProfile: false },
           key => process.env[key]
         )
         const liveLinkedUserId = liveContext?.targetUserId?.trim() ?? ''
@@ -2996,7 +2998,7 @@ export async function handleProviderMessageAuthorization(
 ): Promise<ProviderMessageAuthorizationResult> {
   const identity = input.providerIdentity
   try {
-    const context = await resolveProviderWorkflowCallerContext(
+    const { callerContext: context } = await resolveProviderWorkflowCallerContext(
       {
         content: '',
         channelType: identity.medium,
@@ -3007,6 +3009,7 @@ export async function handleProviderMessageAuthorization(
         hostRef: identity.providerTarget?.hostRef || '',
         providerIdentity: identity,
       },
+      { channelProfile: false },
       key => process.env[key]
     )
     const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
@@ -3098,9 +3101,14 @@ async function handleProviderWorkflowResultRequest(
     threadId: input.source.threadId,
     providerIdentity: input.providerIdentity,
   }
-  let context: Awaited<ReturnType<typeof resolveProviderWorkflowCallerContext>>
+  let context: Awaited<ReturnType<typeof resolveProviderWorkflowCallerContext>>['callerContext']
   try {
-    context = await resolveProviderWorkflowCallerContext(message, key => process.env[key])
+    const resolution = await resolveProviderWorkflowCallerContext(
+      message,
+      { channelProfile: false },
+      key => process.env[key]
+    )
+    context = resolution.callerContext
   } catch (error) {
     logResolveFailure(classifyAuthorizationFailureDetailed(error), input.providerIdentity, {
       fields: { err: error },
@@ -3528,8 +3536,15 @@ async function startRPCServer(): Promise<void> {
         }
         return store.insertChannelAttachment(row)
       },
-      resolveCallerContext: msg =>
-        resolveProviderWorkflowCallerContext(msg, key => process.env[key], msg.traceContext),
+      resolveCallerContext: async msg => {
+        const { callerContext } = await resolveProviderWorkflowCallerContext(
+          msg,
+          { channelProfile: false },
+          key => process.env[key],
+          msg.traceContext
+        )
+        return callerContext
+      },
       lifecycleGate: {
         isIntakeFenced: () => statelessHeartbeat?.isIntakeFenced() ?? false,
         noteIntakeActivity: () => {

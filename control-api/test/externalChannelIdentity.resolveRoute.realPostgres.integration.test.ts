@@ -104,6 +104,7 @@ type SlackFake = {
 type ChannelFixture = {
   users: string[]
   hostRef: string
+  botHandle?: string
   telegram?: Array<{ channelId: string; chatType: string }>
 }
 type RouteAnswer = { status: number; body: unknown }
@@ -177,7 +178,10 @@ describeRealPostgres(
           spec: {
             hostRef: channel.hostRef,
             credentialsSecretRef: { name: `cc-${name}-credentials` },
-            slackSettings: { workspaceId: WORKSPACE },
+            slackSettings: {
+              workspaceId: WORKSPACE,
+              ...(channel.botHandle ? { botHandle: channel.botHandle } : {}),
+            },
             access: { users: channel.users },
             ...(channel.telegram ? { telegram: channel.telegram } : {}),
           },
@@ -1272,11 +1276,53 @@ describeRealPostgres(
       ).toEqual([[MEMBER_V, 'channels/slack-b', true]])
     })
 
+    it('adds the channel profile to the answer of a linked sender only when it is requested', async () => {
+      channels.set(`${NS}/slack-a`, { users: [MEMBER_U], hostRef: HOST, botHandle: '@scout' })
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      await linkMemberUByEmail()
+      const body = { providerIdentity: slackIdentity('slack-a'), includeChannelProfile: true }
+
+      // Without a profile row the user name is the person's name.
+      await expect(resolveThroughRoute([HOST], body)).resolves.toEqual({
+        status: 200,
+        body: {
+          userId: MEMBER_U,
+          channelProfile: {
+            personName: 'resolve route fixture',
+            appName: 'scout',
+            audience: 'selected',
+          },
+        },
+      })
+
+      await pool.query(
+        `INSERT INTO profiles(user_id, display_name) VALUES ($1, ' Member U Fixture ')`,
+        [MEMBER_U]
+      )
+      const withProfile = await resolveThroughRoute([HOST], body)
+      expect(withProfile).toEqual({
+        status: 200,
+        body: {
+          userId: MEMBER_U,
+          channelProfile: {
+            personName: 'Member U Fixture',
+            appName: 'scout',
+            audience: 'selected',
+          },
+        },
+      })
+      record('linked sender with the channel profile requested', withProfile)
+
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+      ).resolves.toEqual({ status: 200, body: { userId: MEMBER_U } })
+    })
+
     it('matches every answer of this run with the shared fixture file', async () => {
       const cases = [...recorded.entries()]
         .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([name, answer]) => ({ case: name, status: answer.status, body: answer.body }))
-      expect(cases).toHaveLength(14)
+      expect(cases).toHaveLength(15)
       await expect(
         `${JSON.stringify({ description: FIXTURE_DESCRIPTION, cases }, null, 2)}\n`
       ).toMatchFileSnapshot(FIXTURE_FILE)

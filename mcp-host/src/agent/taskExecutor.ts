@@ -102,6 +102,7 @@ import {
 } from '../core/orchestration/toolUseLoopMessages'
 import { turnStopResult } from '../core/orchestration/toolUseLoopRuntime'
 import {
+  type ChannelProfile,
   type PreparedGfsFile,
   type TurnContextFolderTools,
   attachedFilesForTurnContext,
@@ -216,7 +217,11 @@ import {
   logResolveFailure,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
-import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
+import {
+  type ProviderCallerOptions,
+  type ProviderCallerResolution,
+  resolveProviderWorkflowCallerContext,
+} from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
 import { namesText, renderChannelContextBlock } from './channelContext'
@@ -543,6 +548,8 @@ export class TaskExecutor {
   private workflowCallerContextOverride: WorkflowCallerContext | null | undefined
   private workflowAccessDeniedResponse: string | null = null
   private workflowAccessDeniedReason: ProviderWorkflowAccessDenialReason | null = null
+  /** What the pre-session check learned about the channel; a cold resume has none. */
+  private channelProfile: ChannelProfile | undefined
   private resolvedLinkedUserId: string | undefined
   private hydratedChannelAttachments: HydratedChannelAttachment[] = []
   private identityAbortReason: 'identity_revoked' | 'identity_changed' | null = null
@@ -1761,13 +1768,16 @@ export class TaskExecutor {
   }
 
   /**
-   * The sender as the model reads it. A name is chosen by the person, so it is
-   * shown as one quoted literal. A scheduled turn created from Slack has no
+   * The sender as the model reads it: the name in the chat, else the Evenfire
+   * name, else the id. A name is chosen by the person, so it is shown as one
+   * quoted literal. A scheduled turn created from Slack has no
    * `providerIdentity`: nobody sent it, and its `sender` is only a Slack id.
    */
   private modelSender(): string | null {
     const source = this.task.sourceMessage
     if (source?.senderName !== undefined) return quotePromptValue(source.senderName)
+    const personName = this.channelProfile?.personName
+    if (personName !== undefined) return quotePromptValue(personName)
     if (source?.channelType === 'slack' && !source.providerIdentity) return null
     return source?.sender ?? null
   }
@@ -1799,6 +1809,7 @@ export class TaskExecutor {
           type: this.task.sourceMessage?.channelType ?? 'internal',
           sender: this.modelSender(),
         },
+        channelProfile: this.channelProfile,
         cron: this.task.cronJobId
           ? {
               jobId: this.task.cronJobId,
@@ -2082,14 +2093,11 @@ export class TaskExecutor {
       return { kind: 'proceed' }
     }
 
-    const resolveCaller =
-      this.deps.resolveChannelCallerContext ??
-      ((message: IncomingMessage, traceContext?: TraceContextV1 | null) =>
-        resolveProviderWorkflowCallerContext(message, key => process.env[key], traceContext))
-
-    let context: WorkflowCallerContext | null
+    let resolution: ProviderCallerResolution
     try {
-      context = await resolveCaller(msg, this.task.traceContext)
+      resolution = await this.resolveChannelCaller(msg, {
+        channelProfile: msg.channelType === 'slack' || msg.channelType === 'teams',
+      })
     } catch (error) {
       const detailed = classifyAuthorizationFailureDetailed(error)
       if (detailed === 'account_unresolved' || detailed === 'channel_access_denied') {
@@ -2104,6 +2112,7 @@ export class TaskExecutor {
       return { kind: 'transient_error' }
     }
 
+    const context = resolution.callerContext
     const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
     if (!liveLinkedUserId) {
       this.setProviderWorkflowAccessDenied(msg, 'unverified_provider_identity')
@@ -2145,6 +2154,7 @@ export class TaskExecutor {
     // linked-id change neither rotates the session nor moves the workspace.
     // The verified id scopes linked data (attachments, search).
     this.resolvedLinkedUserId = liveLinkedUserId
+    this.channelProfile = resolution.channelProfile
     return { kind: 'proceed' }
   }
 
@@ -3722,6 +3732,22 @@ export class TaskExecutor {
     }
   }
 
+  /** Asks who sent a channel message. An injected resolver answers no channel profile. */
+  private async resolveChannelCaller(
+    message: IncomingMessage,
+    options: ProviderCallerOptions
+  ): Promise<ProviderCallerResolution> {
+    const { traceContext } = this.task
+    const injected = this.deps.resolveChannelCallerContext
+    if (injected) return { callerContext: await injected(message, traceContext) }
+    return resolveProviderWorkflowCallerContext(
+      message,
+      options,
+      key => process.env[key],
+      traceContext
+    )
+  }
+
   private async prepareChannelWorkflowCallerContext(): Promise<
     WorkflowCallerContext | null | undefined
   > {
@@ -3749,12 +3775,10 @@ export class TaskExecutor {
       return null
     }
 
-    const resolveCaller =
-      this.deps.resolveChannelCallerContext ??
-      ((m: IncomingMessage, traceContext?: TraceContextV1 | null) =>
-        resolveProviderWorkflowCallerContext(m, key => process.env[key], traceContext))
     try {
-      const context = await resolveCaller(message, this.task.traceContext)
+      const { callerContext: context } = await this.resolveChannelCaller(message, {
+        channelProfile: false,
+      })
       if (context) {
         this.workflowAccessDeniedResponse = null
         this.workflowAccessDeniedReason = null

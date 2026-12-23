@@ -44,6 +44,18 @@
       }
     },
     {
+      "case": "linked sender with the channel profile requested",
+      "status": 200,
+      "body": {
+        "userId": "0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01",
+        "channelProfile": {
+          "personName": "Member U Fixture",
+          "appName": "scout",
+          "audience": "selected"
+        }
+      }
+    },
+    {
       "case": "matched user without access to the receiving channel",
       "status": 403,
       "body": {

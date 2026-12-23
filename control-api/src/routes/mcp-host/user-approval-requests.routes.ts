@@ -16,7 +16,12 @@ import {
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
-import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
+import {
+  type ChannelResource,
+  type ExternalChannelMedium,
+  externalChannelMediumAdapterFor,
+} from '../../services/externalChannelMediumAdapters.js'
+import { buildExternalChannelProfile } from '../../services/externalChannelProfile.js'
 import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
@@ -1056,6 +1061,8 @@ export function createUserApprovalRequestsRoutes(
           // resolveExternalChannelSender. Telegram keeps the account lookup here.
           const adapter = externalChannelMediumAdapterFor(medium)
           let resolvedUserId: string
+          // What the profile describes, for a medium with an adapter.
+          let external: { medium: ExternalChannelMedium; channel: ChannelResource } | null = null
           if (adapter) {
             const resolved = await resolveExternalChannelSender(
               {
@@ -1074,6 +1081,7 @@ export function createUserApprovalRequestsRoutes(
               return res.status(resolved.status).json({ error: resolved.error })
             }
             resolvedUserId = resolved.userId
+            external = { medium: adapter.medium, channel: resolved.channel }
           } else {
             // Resolve the account by provider identity first. The current channel,
             // bot binding, and user access are enforced below against providerTarget;
@@ -1144,6 +1152,13 @@ export function createUserApprovalRequestsRoutes(
             return res.status(403).json({ error: 'trace_binding_host_mismatch' })
           }
 
+          if (external && isPlainObject(req.body) && req.body.includeChannelProfile === true) {
+            const channelProfile = await buildExternalChannelProfile({
+              ...external,
+              userId: resolvedUserId,
+            })
+            return res.status(200).json({ userId: resolvedUserId, channelProfile })
+          }
           return res.status(200).json({ userId: resolvedUserId })
         } catch (err) {
           next(err)
