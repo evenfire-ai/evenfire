@@ -139,17 +139,26 @@ export async function unlinkPerson(
   if (ended.rowCount !== 1) throw new Error('the person has no link to end')
 }
 
+type StoredChannel = {
+  spec: { access?: { mode?: 'workspace' | 'members'; users?: string[]; teams?: string[] } }
+}
+
+/** The channel as the gateway holds it: a change to it is a change of the stored channel. */
+async function storedChannel(gateway: MockGateway, channel: ChannelOfHost): Promise<StoredChannel> {
+  return (await gateway.getResource(
+    'communicationchannels',
+    channel.name,
+    NAMESPACE
+  )) as StoredChannel
+}
+
 async function addToChannelAccess(
   gateway: MockGateway,
   channel: ChannelOfHost,
   list: 'users' | 'teams',
   id: string
 ): Promise<void> {
-  const resource = (await gateway.getResource(
-    'communicationchannels',
-    channel.name,
-    NAMESPACE
-  )) as { spec: { access?: { users?: string[]; teams?: string[] } } }
+  const resource = await storedChannel(gateway, channel)
   const access = resource.spec.access ?? {}
   resource.spec.access = { ...access, [list]: [...(access[list] ?? []), id] }
 }
@@ -161,12 +170,23 @@ export type GrantAccess = (
   userId: string
 ) => Promise<void>
 
-/** Gives the user the channel's Host and an entry of their own in the channel's access. */
-export const grantDirectAccess: GrantAccess = async (db, gateway, channel, userId) => {
+/** Gives the user the channel's Host, and no entry in the channel's access. */
+export async function giveHost(db: Pool, channel: ChannelOfHost, userId: string): Promise<void> {
   await db.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1, $2)`, [
     userId,
     channel.hostRef,
   ])
+}
+
+/** Opens the channel to everybody who has its Host, whatever its access lists say. */
+export async function openToWorkspace(gateway: MockGateway, channel: ChannelOfHost) {
+  const resource = await storedChannel(gateway, channel)
+  resource.spec.access = { ...resource.spec.access, mode: 'workspace' }
+}
+
+/** Gives the user the channel's Host and an entry of their own in the channel's access. */
+export const grantDirectAccess: GrantAccess = async (db, gateway, channel, userId) => {
+  await giveHost(db, channel, userId)
   await addToChannelAccess(gateway, channel, 'users', userId)
 }
 

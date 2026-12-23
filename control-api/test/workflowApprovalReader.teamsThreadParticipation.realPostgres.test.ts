@@ -22,9 +22,11 @@ import {
   type TeamsApp,
   type TeamsPerson,
   type ThreadMessage,
+  giveHost,
   grantDirectAccess,
   grantTeamAccess,
   linkPerson,
+  openToWorkspace,
   participationPath,
   personWithUser,
   postParticipation,
@@ -397,6 +399,34 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(await rows(root)).toEqual([])
       expect(getResource).toHaveBeenCalledTimes(2)
       expect(await stateOf(mention(root))).toBe('sole')
+    })
+
+    it('linked, with the agent and not listed, in a channel open to the workspace: the thread is followed', async () => {
+      const person = await linkedWithoutAccess()
+      await giveHost(pool, appA, person.userId)
+      // Witness: while the channel is for its members only, the same person has no access.
+      const before = nextMessageId()
+      expect(await stateOf(mention(before, { sender: person.sender }))).toBe('none')
+      expect(await rows(before)).toEqual([])
+
+      await openToWorkspace(gateway, appA)
+      const root = nextMessageId()
+      expect(await stateOf(mention(root, { sender: person.sender }))).toBe('sole')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+    })
+
+    it('linked and without the agent, in a channel open to the workspace: none and no row', async () => {
+      await openToWorkspace(gateway, appA)
+      const root = nextMessageId()
+      const person = await linkedWithoutAccess()
+      const getResource = vi.spyOn(gateway, 'getResource')
+      expect(await stateOf(mention(root, { sender: person.sender }))).toBe('none')
+      expect(await rows(root)).toEqual([])
+      expect(getResource).toHaveBeenCalledTimes(2)
+
+      // Witness: the agent is all that was missing.
+      await giveHost(pool, appA, person.userId)
+      expect(await stateOf(mention(root, { sender: person.sender }))).toBe('sole')
     })
 
     it('linked and no longer with access: none and no row', async () => {
