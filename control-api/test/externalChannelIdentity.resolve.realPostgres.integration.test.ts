@@ -8,6 +8,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import type { Logger } from '../src/observability/logger.js'
 import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
+import { listExclusions, revertExclusion } from '../src/services/externalChannelExclusionService.js'
 import {
   disableCommunicationChannelAccounts,
   matchActiveUserByEmail,
@@ -1411,9 +1412,13 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     )
 
     // Admin unlink of the code row disables the whole key (admin_removal).
-    await expect(disableVerifiedMediumAccount({ userId: ana, accountId: codeRowId })).resolves.toBe(
-      true
-    )
+    await expect(
+      disableVerifiedMediumAccount({
+        userId: ana,
+        accountId: codeRowId,
+        removedBy: 'admin-fixture',
+      })
+    ).resolves.toBe(true)
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'code', disabled_reason: 'admin_removal', active: false },
     ])
@@ -1434,12 +1439,15 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     // the person in again; then it creates a new identity.
     expect(await codeLink(ana, 'slack-a')).toEqual({ ok: false, error: 'slack_target_not_found' })
     expect(await identities()).toHaveLength(1)
-    await pool.query(
-      `INSERT INTO external_channel_exclusions
-         (user_id, scope_kind, created_by, reverted_at, reverted_by)
-       VALUES ($1, 'all_channels', 'fixture-admin', clock_timestamp(), 'fixture-admin')`,
-      [ana]
-    )
+    const [exclusion, ...others] = await listExclusions(ana)
+    expect(others).toEqual([])
+    expect(exclusion).toMatchObject({
+      scope: { kind: 'slack_workspace', providerScopeId: WORKSPACE },
+      revertedAt: null,
+    })
+    await expect(
+      revertExclusion({ userId: ana, exclusionId: exclusion!.id, revertedBy: 'fixture-admin' })
+    ).resolves.toBe(true)
     expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
     expect((await identities()).map(row => [row.origin, row.active])).toEqual([
       ['code', false],

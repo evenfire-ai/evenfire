@@ -496,6 +496,7 @@ describeRealPostgres(
         disableVerifiedMediumAccount({
           userId: scene.memberId,
           accountId: required(scene.accountId, 'account row'),
+          removedBy: 'admin-fixture',
         }),
       'a disable by identity id': scene =>
         disableIdentityByIdForUser({
@@ -996,6 +997,20 @@ describeRealPostgres(
       })
 
       describe('the key ends while an email link of it runs', () => {
+        /**
+         * The held link found no identity of the key and asks the provider; the
+         * member confirms a code meanwhile, which gives the key a row to end.
+         */
+        async function confirmDuringLookup(scene: Scene, code: string): Promise<Scene> {
+          await waitFor(() => (lookupHold!.arrived === 1 ? true : null), 'the email lookup')
+          expect(await confirmCode(medium, code, 'a')).toBe('confirmed')
+          const { rows } = await pool.query<{ id: string }>(
+            `SELECT id FROM workflow_approval_medium_accounts`
+          )
+          expect(rows).toHaveLength(1)
+          return { ...scene, accountId: rows[0]!.id }
+        }
+
         it.each([
           {
             writer: 'an unlink',
@@ -1019,13 +1034,6 @@ describeRealPostgres(
             linkFirst: false,
             meet: 'member',
           },
-          {
-            writer: 'an admin removal',
-            reason: 'admin_removal',
-            refused: 'refused 403',
-            linkFirst: true,
-            meet: 'member',
-          },
         ])(
           '$writer refuses the link (link first: $linkFirst)',
           async ({ writer, reason, refused, linkFirst, meet }) => {
@@ -1034,15 +1042,7 @@ describeRealPostgres(
             holdLookups()
             const linking = start('an email link', scene)
             try {
-              // The link found no identity of the key and asks the provider; the
-              // member confirms a code meanwhile, which gives the key a row to end.
-              await waitFor(() => (lookupHold!.arrived === 1 ? true : null), 'the email lookup')
-              expect(await confirmCode(medium, code, 'a')).toBe('confirmed')
-              const { rows } = await pool.query<{ id: string }>(
-                `SELECT id FROM workflow_approval_medium_accounts`
-              )
-              expect(rows).toHaveLength(1)
-              const linked: Scene = { ...scene, accountId: rows[0]!.id }
+              const linked = await confirmDuringLookup(scene, code)
 
               const link = () => {
                 lookupHold!.release()
@@ -1068,6 +1068,69 @@ describeRealPostgres(
             } finally {
               lookupHold!.release()
               await linking
+            }
+          }
+        )
+
+        // The link locks the member's row first, finds the key linked by the code
+        // and commits. It then checks the member's access and writes its account
+        // row in a second transaction, and the removal can go before or after that.
+        it.each([
+          {
+            order: 'before the link writes its row',
+            hold: `LOCK TABLE user_agents IN ACCESS EXCLUSIVE MODE`,
+            linkAhead: false,
+            answer: 'refused 403',
+            accounts: ['member a disabled'],
+          },
+          {
+            order: 'after the link wrote its row',
+            hold: `SELECT 1 FROM users FOR SHARE`,
+            linkAhead: true,
+            answer: 'resolved member',
+            accounts: ['member a disabled', 'member b disabled'],
+          },
+        ])(
+          'an admin removal that waited for the link ends the key $order',
+          async ({ hold, linkAhead, answer, accounts }) => {
+            const scene = await seedScene(medium, { identity: null, account: null })
+            const code = await createCode(medium, scene.memberId, 'a')
+            holdLookups()
+            const linking = start('an email link', scene)
+            const holders: OpenTransaction[] = []
+            let removing: Promise<string> | null = null
+            try {
+              const linked = await confirmDuringLookup(scene, code)
+              const identities = await holdIdentities()
+              holders.push(identities)
+              lookupHold!.release()
+              const linkWait = await nextWait([], 'the link to wait')
+              // The access check of the link reads `user_agents`, the removal does
+              // not. The removal waits for a share lock of the member's row, the
+              // link does not.
+              const behind = await openTransaction()
+              holders.push(behind)
+              await behind.client.query(hold)
+              removing = start('an admin removal', linked)
+              const removalWait = await nextWait([linkWait.pid], 'the removal to wait')
+              expect(removalWait.locktype).toBe('transactionid')
+
+              await identities.commit()
+              expect(await (linkAhead ? linking : removing)).toBe(linkAhead ? answer : 'true')
+              const heldBack = await nextWait([], 'the call that is held back')
+              expect(heldBack.blockers).toEqual([behind.pid])
+              expect(heldBack.pid === removalWait.pid).toBe(linkAhead)
+              await behind.commit()
+
+              expect(await Promise.all([linking, removing])).toEqual([answer, 'true'])
+              expect(await identitiesAtRest()).toEqual(['member code admin_removal'])
+              expect(await accountsAtRest(medium)).toEqual(accounts)
+              expect(await sendMessage(medium)).toBe('refused 403')
+            } finally {
+              lookupHold!.release()
+              for (const holder of holders) await holder.rollback()
+              await linking
+              await removing
             }
           }
         )

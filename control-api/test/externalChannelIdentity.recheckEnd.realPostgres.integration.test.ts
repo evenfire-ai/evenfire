@@ -269,6 +269,7 @@ describeRealPostgres('end of an email link beside other writers (real PostgreSQL
     const removed = await disableVerifiedMediumAccount({
       userId: link.userId,
       accountId: link.accountId,
+      removedBy: 'admin-fixture',
     })
     expect(removed).toBe(true)
   }
