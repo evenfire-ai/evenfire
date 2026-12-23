@@ -34,7 +34,13 @@ export type TeamsThreadQuestion = {
   sender: TeamsSenderIdentity
 }
 
-export type TeamsMessagePlan = {
+/** An activity the reader may act on. */
+type TeamsActivityOrigin = {
+  /** The Microsoft 365 group id of the team; null when the activity carries no GUID there. */
+  teamGroupId: string | null
+}
+
+export type TeamsMessagePlan = TeamsActivityOrigin & {
   kind: 'message'
   naming: TeamsNaming
   /** The text without the bot's own mention; other people's names stay. */
@@ -56,7 +62,9 @@ export type TeamsMessagePlan = {
  *   when `thread` is not null.
  */
 export type TeamsActivityPlan =
-  | { kind: 'ignored' | 'invalid' | 'button' | 'unaddressed_command' }
+  | { kind: 'ignored' }
+  | { kind: 'invalid' }
+  | (TeamsActivityOrigin & { kind: 'button' | 'unaddressed_command' })
   | TeamsMessagePlan
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -69,6 +77,12 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+function teamsTeamGroupId(payload: unknown): string | null {
+  const channelData = asRecord(asRecord(payload).channelData)
+  const teamGroupId = asString(asRecord(channelData.team).aadGroupId)
+  return GUID_RE.test(teamGroupId) ? teamGroupId : null
+}
+
 /**
  * The question for a channel message with the bot's own mention or inside a thread; null
  * for every other message, whose thread state decides nothing.
@@ -77,7 +91,8 @@ function teamsThreadQuestion(
   payload: unknown,
   naming: TeamsNaming,
   texts: string[],
-  sender: TeamsSenderIdentity
+  sender: TeamsSenderIdentity,
+  teamGroupId: string | null
 ): TeamsThreadQuestion | null {
   if (naming.kind !== 'channel') return null
   const activityId = teamsActivityId(payload)
@@ -86,14 +101,13 @@ function teamsThreadQuestion(
   const body = asRecord(payload)
   const channelData = asRecord(body.channelData)
   const conversationId = asString(asRecord(body.conversation).id)
-  const teamGroupId = asString(asRecord(channelData.team).aadGroupId)
   const isCommandOrAction = texts.some(
     text => isApprovalTextCommand(text) || isTeamsActionText(text) || VERIFY_COMMAND_RE.test(text)
   )
   return {
     channelId: asString(asRecord(channelData.channel).id) || conversationId.replace(/;.*$/, ''),
     rootId,
-    teamGroupId: GUID_RE.test(teamGroupId) ? teamGroupId : null,
+    teamGroupId,
     namesThisBot: naming.ownMention,
     namesAnotherBot: naming.namesAnotherBot,
     opensThread: naming.ownMention && !isCommandOrAction,
@@ -106,19 +120,21 @@ export function planTeamsActivity(payload: unknown): TeamsActivityPlan {
   if (type !== 'message' && type !== 'invoke') return { kind: 'ignored' }
   const sender = teamsSenderIdentity(payload)
   if (!sender) return { kind: 'invalid' }
-  if (type === 'invoke' || teamsPressAction(payload)) return { kind: 'button' }
+  const teamGroupId = teamsTeamGroupId(payload)
+  if (type === 'invoke' || teamsPressAction(payload)) return { kind: 'button', teamGroupId }
   const naming = teamsNaming(payload)
   const text = teamsCleanText(payload)
   if (naming.kind !== 'personal' && !naming.named && isApprovalTextCommand(text)) {
-    return { kind: 'unaddressed_command' }
+    return { kind: 'unaddressed_command', teamGroupId }
   }
   const textWithoutMentions = teamsTextWithoutMentions(payload)
   return {
     kind: 'message',
+    teamGroupId,
     naming,
     text,
     textWithoutMentions,
-    thread: teamsThreadQuestion(payload, naming, [text, textWithoutMentions], sender),
+    thread: teamsThreadQuestion(payload, naming, [text, textWithoutMentions], sender, teamGroupId),
   }
 }
 

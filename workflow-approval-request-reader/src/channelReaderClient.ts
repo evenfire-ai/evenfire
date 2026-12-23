@@ -223,6 +223,8 @@ export async function handoffTeamsMessageToChannelReader(
   command: ReaderMessageCommand & {
     serviceUrl?: string | null
     providerChannelType?: string | null
+    /** The Microsoft 365 group id of the team the message was sent in; a GUID. */
+    providerTeamGroupId?: string | null
   },
   mentionedTargetBot: boolean
 ): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
@@ -247,6 +249,7 @@ export async function handoffTeamsMessageToChannelReader(
     ...(command.providerSourceMessageId
       ? { providerSourceMessageId: command.providerSourceMessageId }
       : {}),
+    ...(command.providerTeamGroupId ? { providerTeamGroupId: command.providerTeamGroupId } : {}),
     providerChannelType: command.providerChannelType ?? null,
     providerEventId: command.providerEventId,
     providerMessageId: command.providerMessageTs,
