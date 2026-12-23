@@ -957,10 +957,12 @@ model along with the message, as context only.
   a notice marker (a Block Kit block whose `block_id` is
   `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
   events and results, plugin notifications) are shown to the model as notices,
-  not as requests. The marker is added from this release on, to those five kinds
-  only: notices posted before the upgrade, the app's replies and its tool
-  approval prompts are shown as the app's own messages. A person's message never
-  counts as a notice, even when it carries the same `block_id`.
+  not as requests. The app's answers to a message that did not reach the agent
+  ([Talk to the agent](#talk-to-the-agent)) and its notice about attachments carry
+  the kind of the approval decisions. No other post carries the marker, which is
+  added from this release on: notices posted before the upgrade, the app's replies
+  and its tool approval prompts are shown as the app's own messages. A person's
+  message never counts as a notice, even when it carries the same `block_id`.
 
 - **What the model receives is written by other people.** The messages passed
   to the model were written by the senders above, who can be people other than

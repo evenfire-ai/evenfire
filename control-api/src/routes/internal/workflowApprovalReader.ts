@@ -354,9 +354,11 @@ function providerJsonHeaders(value: string): Headers {
 /**
  * The Block Kit `block_id` that marks a Slack post as an Evenfire notice. Every
  * post and update of the Slack target routes is a notice of the approval
- * reader (a decision notice, or the attachments-upgrading notice), so all of
- * them carry this kind. When the app later reads the thread or channel as
- * context, a post of an Evenfire bot carrying it is labelled a notice.
+ * reader: a decision notice, the attachments-upgrading notice, or the notice to
+ * the sender of a message that did not reach the agent. All of them carry this
+ * kind, although only the first is about a decision. When the app later reads the
+ * thread or channel as context, a post of an Evenfire bot carrying it is labelled
+ * a notice.
  */
 const SLACK_NOTICE_MARKER_APPROVAL_DECISION = 'evenfire_notice:approval_decision'
 
