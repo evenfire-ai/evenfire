@@ -1561,7 +1561,11 @@ not deployed together. Finish that one first, with its last step: someone in eac
 team and group chat accepts the app permissions `ChannelMessage.Read.Group` and
 `ChatMessage.Read.Chat`. From this release on, a mention in a team or chat that has
 not accepted them gets a text that says the permission is missing, and no answer.
-1:1 chats are not affected.
+1:1 chats are not affected. An app that was installed without `webApplicationInfo`
+may not take the update: remove it from the team or chat and upload the new package,
+as step 3 of
+[Let the bot receive messages that do not mention it](../how-to/connect-teams.md#let-the-bot-receive-messages-that-do-not-mention-it)
+says.
 
 Roll the parts in this order, and wait for each step to finish before the next:
 
