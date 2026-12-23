@@ -851,6 +851,27 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       expect(await unlinkedSenders()).toEqual({ ...contract.unlinkedSenders, items })
     })
 
+    it('keeps the senders of two workspaces with the same account id apart', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const account = 'U0SAME'
+      await insertSender({ account, lastSeenAt: daysAgo(1) })
+      await insertSender({ account, workspace: OTHER_WORKSPACE, lastSeenAt: daysAgo(2) })
+      const workspaces = async () =>
+        (await unlinkedSenders()).items.map(item => item.providerWorkspaceId)
+      expect(await workspaces()).toEqual([WORKSPACE, OTHER_WORKSPACE])
+
+      await linkIdentity({
+        userId: ana,
+        medium: 'slack',
+        account,
+        origin: 'code',
+        createdAt: '2026-12-01T10:00:00.000Z',
+      })
+
+      // The link in one workspace hides only the sender of that workspace.
+      expect(await workspaces()).toEqual([OTHER_WORKSPACE])
+    })
+
     it('leaves out a sender not seen for 30 days and one linked since through another channel', async () => {
       const ana = await insertUser('Ana', 'ana@example.test')
       await insertSender({ account: 'U0RECENT', lastSeenAt: daysAgo(29) })
