@@ -102,19 +102,26 @@ function teamsMentions(payload: unknown): TeamsMention[] {
 
 /** A character that `tags` does not contain. */
 function characterOutside(tags: string): string {
-  const used = new Uint8Array(0x10000)
-  for (let i = 0; i < tags.length; i += 1) used[tags.charCodeAt(i)] = 1
-  const free = used.indexOf(0)
-  if (free === -1) throw new Error('teams_mention_tags_use_every_character')
-  return String.fromCharCode(free)
+  const used = new Set(tags.split(''))
+  for (let code = 0; code <= 0xffff; code += 1) {
+    const character = String.fromCharCode(code)
+    if (!used.has(character)) return character
+  }
+  throw new Error('teams_mention_tags_use_every_character')
+}
+
+/** A display name as the text of a tag spells it, whether or not its `&` is escaped. */
+function comparableName(name: string): string {
+  return name.replace(/&amp;/gi, '&').trim()
 }
 
 /**
  * The text with its quotes dropped and each mention replaced. A mention entity stands for
  * one occurrence of its tag, so a person who shares the bot's display name is told apart
  * from it by the order of the entities: each takes the next free occurrence after the
- * previous one, or the first free one when none follows. The replacements go in at the
- * end, so a display name is never read as a tag.
+ * previous one, or the first free one when none follows. An own mention whose tag the text
+ * does not contain stands for one leftover tag with the bot's name. The replacements go in
+ * at the end, so a display name is never read as a tag.
  */
 function rewriteTeamsText(payload: unknown, replacement: MentionReplacement): string {
   const rawText = asRecord(payload).text
@@ -124,23 +131,32 @@ function rewriteTeamsText(payload: unknown, replacement: MentionReplacement): st
   const mentions = teamsMentions(payload)
   // No tag contains it, so a blanked occurrence is never found again.
   const blank = characterOutside(mentions.map(mention => mention.tag).join(''))
+  const unplacedOwn: TeamsMention[] = []
   let free = text
   let cursor = 0
   for (const mention of mentions) {
-    if (!mention.tag) continue
-    let start = free.indexOf(mention.tag, cursor)
-    if (start === -1) start = free.indexOf(mention.tag)
-    if (start === -1) continue
+    let start = mention.tag ? free.indexOf(mention.tag, cursor) : -1
+    if (start === -1 && mention.tag) start = free.indexOf(mention.tag)
+    if (start === -1) {
+      if (mention.own && mention.name) unplacedOwn.push(mention)
+      continue
+    }
     cursor = start + mention.tag.length
     free = free.slice(0, start) + blank.repeat(mention.tag.length) + free.slice(cursor)
     taken.push({ start, end: cursor, content: replacement.mention(mention) })
   }
   taken.sort((a, b) => a.start - b.start)
 
+  const leftoverTag = (name: string): string => {
+    const index = unplacedOwn.findIndex(
+      mention => comparableName(mention.name) === comparableName(name)
+    )
+    if (index === -1) return replacement.tagWithoutEntity(name)
+    const [mention] = unplacedOwn.splice(index, 1)
+    return replacement.mention(mention!)
+  }
   const untaken = (start: number, end?: number): string =>
-    text
-      .slice(start, end)
-      .replace(AT_TAG_RE, (_tag, name: string) => replacement.tagWithoutEntity(name))
+    text.slice(start, end).replace(AT_TAG_RE, (_tag, name: string) => leftoverTag(name))
   let result = ''
   let position = 0
   for (const range of taken) {

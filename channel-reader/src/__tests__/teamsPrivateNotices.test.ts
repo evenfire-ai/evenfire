@@ -403,21 +403,24 @@ describe('refused, unknown, not sent', () => {
       expect(h.publicPosts()).toEqual([])
     })
 
-    it('a 429 answer posts nothing public and is tried again after a minute', async () => {
-      vi.useFakeTimers()
-      const h = await harness(answer, refused(429))
+    it.each([401, 429])(
+      'a %i answer posts nothing public and is tried again after a minute',
+      async status => {
+        vi.useFakeTimers()
+        const h = await harness(answer, refused(status))
 
-      await h.deliver(handoff('channel'))
-      await h.deliver(handoff('channel'))
-      expect(h.privatePosts()).toHaveLength(1)
+        await h.deliver(handoff('channel'))
+        await h.deliver(handoff('channel'))
+        expect(h.privatePosts()).toHaveLength(1)
 
-      await vi.advanceTimersByTimeAsync(60_001)
-      h.provider.private = posted
-      await h.deliver(handoff('channel'))
+        await vi.advanceTimersByTimeAsync(60_001)
+        h.provider.private = posted
+        await h.deliver(handoff('channel'))
 
-      expect(h.privatePosts()).toHaveLength(2)
-      expect(h.publicPosts()).toEqual([])
-    })
+        expect(h.privatePosts()).toHaveLength(2)
+        expect(h.publicPosts()).toEqual([])
+      }
+    )
   })
 
   it('an unknown result holds the person for the whole limit, not for the retry minute', async () => {

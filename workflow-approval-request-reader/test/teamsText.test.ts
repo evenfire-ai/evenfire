@@ -45,6 +45,33 @@ describe('mentions by entity', () => {
       without: 'hello again',
     },
     {
+      name: 'an own mention entity without a text removes one tag with its name',
+      text: `${BOT} /approve ${BOT}`,
+      entities: [{ ...teamsOwnMention(), text: undefined }],
+      clean: `/approve @${TEAMS_ACTIVITY.botName}`,
+      without: '/approve',
+    },
+    {
+      name: 'an own mention whose text escapes the name differently is removed',
+      text: '<at>R&amp;D Bot</at> /approve',
+      entities: [
+        {
+          ...teamsOwnMention(),
+          text: '<at>R&D Bot</at>',
+          mentioned: { id: TEAMS_ACTIVITY.botId, name: 'R&D Bot' },
+        },
+      ],
+      clean: '/approve',
+      without: '/approve',
+    },
+    {
+      name: 'an own mention without a text does not remove the tag of somebody else',
+      text: `${ANA} /approve`,
+      entities: [{ ...teamsOwnMention(), text: undefined }],
+      clean: '@Ana /approve',
+      without: '/approve',
+    },
+    {
       name: 'a person after the command is part of the text',
       text: `${BOT} /approve ${ANA}`,
       entities: [teamsOwnMention(), teamsPersonMention()],

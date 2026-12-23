@@ -135,6 +135,7 @@ const ACT_SITES: ActSite[] = [
 ]
 const TARGET_IGNORED = capturedTarget('ignored')
 const TARGET_THREAD_REPLIES = capturedTarget('thread-replies')
+const TARGET_OPENING_MENTION = capturedTarget('opening-mention')
 const TARGET_FAILED_THREAD = capturedTarget('failed-thread')
 const TARGET_DECISION_TWICE = capturedTarget('decision-twice')
 
@@ -313,6 +314,7 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
         ...ACT_SITES.map(site => site.target),
         TARGET_IGNORED,
         TARGET_THREAD_REPLIES,
+        TARGET_OPENING_MENTION,
         TARGET_FAILED_THREAD,
         TARGET_DECISION_TWICE,
       ],
@@ -614,6 +616,19 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     }
     const past = teamsChannelPost({ id: nextActivityId() })
     expect(await deliverTeams(TARGET_THREAD_REPLIES, past, true)).toEqual(RATE_LIMITED)
+  })
+
+  it('Teams: a mention that opens a thread spends once, and past the budget starts no follow-up', async () => {
+    const opening = () => teamsChannelPost({ id: nextActivityId() })
+    for (let act = 0; act < MAX; act += 1) {
+      expect(await deliverTeams(TARGET_OPENING_MENTION, opening(), true)).toEqual(ACCEPTED)
+    }
+    // Witness: each accepted mention asked control-api to open its thread.
+    const asked = () => controlApi.teamsThreadRequests.map(request => request.body.opensThread)
+    expect(asked()).toEqual(Array(MAX).fill(true))
+
+    expect(await deliverTeams(TARGET_OPENING_MENTION, opening(), true)).toEqual(RATE_LIMITED)
+    expect(asked()).toHaveLength(MAX)
   })
 
   it('Teams: a reply whose thread state is unknown spends no budget', async () => {
