@@ -55,33 +55,28 @@ export type IdentityState = {
   ended: EndReason | null
 }
 
-export async function createExclusionDatabase(prefix: string) {
-  const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
-  if (!adminUrl) throw new Error('the real PostgreSQL admin URL is not set')
-  const adminPool = new Pool({ connectionString: adminUrl })
-  const database = `${prefix}_${randomBytes(6).toString('hex')}`
-  await adminPool.query(`CREATE DATABASE "${database}"`)
-  const url = new URL(adminUrl)
-  url.pathname = `/${database}`
+/**
+ * A database of its own for one suite. The suite creates the administrative pool,
+ * drops the database and closes the pool in its own `afterAll`.
+ */
+export async function createExclusionDatabase(adminPool: Pool, prefix: string) {
+  const name = `${prefix}_${randomBytes(6).toString('hex')}`
+  await adminPool.query(`CREATE DATABASE "${name}"`)
+  const url = new URL(process.env.CONTROL_API_REAL_PG_ADMIN_URL!)
+  url.pathname = `/${name}`
   const pool = new Pool({ connectionString: url.toString() })
-  await initDb({ connect: () => pool.connect() })
-  return {
-    pool,
-    async close(): Promise<void> {
-      try {
-        await endPoolAndWaitForClients(pool)
-        await adminPool.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-            WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [database]
-        )
-        await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
-      } finally {
-        await adminPool.end()
-      }
-    },
+  try {
+    await initDb({ connect: () => pool.connect() })
+  } catch (error) {
+    // The suite never gets the name, so it could not drop this one.
+    await endPoolAndWaitForClients(pool)
+    await adminPool.query(`DROP DATABASE "${name}" WITH (FORCE)`)
+    throw error
   }
+  return { name, pool }
 }
+
+export type ExclusionDatabase = Awaited<ReturnType<typeof createExclusionDatabase>>
 
 /**
  * Excludes a member as one transaction of the caller: the user row is locked,

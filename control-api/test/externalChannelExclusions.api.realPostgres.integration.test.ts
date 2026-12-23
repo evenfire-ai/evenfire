@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
-import type { Pool } from 'pg'
+import { Pool } from 'pg'
 import request from 'supertest'
 import type { DbClient } from '../src/db.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
@@ -14,15 +14,20 @@ import {
 import {
   ADMIN,
   type EndReason,
-  type ExclusionDatabase,
+  type ExclusionFixtures,
   OTHER_ADMIN,
   OTHER_WORKSPACE,
   TENANT,
   WORKSPACE,
   adminApp,
-  createExclusionDatabase,
+  exclusionFixtures,
   newKey,
 } from './helpers/externalChannelExclusionAdminFixtures.js'
+import {
+  type ExclusionDatabase,
+  createExclusionDatabase,
+} from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // The administrator API that excludes a member from the External channels, lists
@@ -71,15 +76,26 @@ const RECEIVING: Record<string, ExternalChannelReceivingScope> = {
 }
 
 describeRealPostgres('administrator API of the exclusions (real PostgreSQL)', () => {
-  let db: ExclusionDatabase
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
+  let db: ExclusionFixtures
 
   beforeAll(async () => {
-    db = await createExclusionDatabase(adminUrl!, 'eceapi')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'eceapi')
+    db = exclusionFixtures(database.pool)
     testState.pool = db.pool
   }, 120_000)
 
   afterAll(async () => {
-    await db?.drop()
+    try {
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   const path = (userId: string) => `/admin/users/${userId}/external-channel-exclusions`

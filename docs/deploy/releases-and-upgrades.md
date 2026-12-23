@@ -1402,7 +1402,9 @@ Removing a Teams account now ends the person's Teams link, as removing a Slack
 account does. **Delete connection** in the Profile UI, **Revoke** in the Control
 UI and retiring the user disable every active Teams row with the same tenant
 and object id, not only the row of that conversation. **Revoke** on a row
-without an object id disables only that row.
+without an object id disables only that row. A later release makes **Revoke**
+end every link of the person in the tenant: see
+[Exclusions from external channels](#exclusions-from-external-channels).
 
 Rolling back one image:
 
@@ -1919,6 +1921,48 @@ Rolling back only one of the two has more effects:
   the agent of an open channel: control-api refuses the save with
   [`409 access_change_required`](../crds/communicationchannel.md#change-the-access-through-control-api)
   and changes nothing.
+
+### Exclusions from external channels
+
+From this release, removing a member's Slack, Teams or Telegram account in the
+Control UI, with **Revoke** or **Remove**, also excludes the member from that
+Slack workspace, that Teams tenant or Telegram. Before, it only ended the link,
+and the person could link again with a code. Now neither the email nor a code
+links them until an administrator reverts the exclusion. An administrator can
+also exclude a member through the API:
+[Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
+
+**What the upgrade records.** The migration `0172_external_channel_exclusions`
+creates the table. It also writes one exclusion, with no author, for each member
+an administrator had removed from a Slack workspace or Teams tenant and who is
+not linked there again. Those people can no longer link with a code. The
+migration logs how many it wrote. Revert the exclusions of the people you want
+back. The upgrade records nothing for:
+
+- **Telegram removals.** The stored rows do not say who ended them, so a person
+  you removed from Telegram can still link with a code. Exclude them through the
+  API.
+- **A person who is linked again** in the same workspace or tenant, with the same
+  account or another one. They keep that access. An account that an administrator
+  removed from them, and that nobody has linked since, is refused for everyone.
+  To free it, exclude the person and revert the exclusion. This also ends their
+  other links there.
+
+**Rolling out.** Only control-api changes, so the other components need no order.
+While the previous control-api serves the migrated schema, from the end of the
+migration Job until the rollout replaces its pod, a removal ends the link and
+records no exclusion. The removed Slack or Teams account is refused afterwards,
+but the person can link another one, and any Telegram account. Exclude the person
+through the API.
+
+**Rolling back.** The previous control-api ignores the exclusions, and there is
+no down migration. Excluded people can link with a code and are answered again;
+an account that an administrator removed is still not linked by email. The
+records stay and apply when you upgrade again. The upgrade does not end a link
+that an excluded person made in between: their messages are refused, but
+notifications can still reach the conversation, and some approval buttons still
+work. Exclude the person again through the API, which keeps the record and ends
+those links.
 
 ### Google ID token sign-in removed
 

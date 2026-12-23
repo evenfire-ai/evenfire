@@ -1,6 +1,7 @@
 import { type DbClient, pool, withTransaction } from '../db.js'
 import {
   type ExternalChannelExclusionScope,
+  WORKSPACE_SCOPE_KIND,
   exclusionCovers,
   storedProviderScopeId,
 } from './externalChannelExclusions.js'
@@ -110,7 +111,7 @@ export function workspaceExclusionScope(
   medium: ExternalChannelMedium,
   providerScopeId: string
 ): ExternalChannelExclusionScope {
-  return { kind: medium === 'slack' ? 'slack_workspace' : 'teams_tenant', providerScopeId }
+  return { kind: WORKSPACE_SCOPE_KIND[medium], providerScopeId }
 }
 
 /** The member's exclusions, active ones first, then newest first, at most `EXCLUSIONS_LIMIT`. */

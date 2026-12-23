@@ -38,9 +38,9 @@
     },
     {
       "case": "key disabled by an admin removal",
-      "status": 404,
+      "status": 403,
       "body": {
-        "error": "medium_account_not_found"
+        "error": "communication_channel_access_denied"
       }
     },
     {
