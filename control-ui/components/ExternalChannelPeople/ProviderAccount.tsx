@@ -11,6 +11,15 @@ export function accountColumnLabel(rows: ProviderAccountRow[]): string {
     : 'Account'
 }
 
+/** Whether the accounts of one provider come from more than one workspace or tenant. */
+export function spanWorkspaces(rows: ProviderAccountRow[]): boolean {
+  return rows.some(row =>
+    rows.some(
+      other => other.medium === row.medium && other.providerWorkspaceId !== row.providerWorkspaceId
+    )
+  )
+}
+
 /** The account id, with its provider when the heading does not name it. */
 export function ProviderAccount({
   row,

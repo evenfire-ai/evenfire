@@ -6,7 +6,7 @@ import { FormSection } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { formatCommunicationChannelConfirmedAt } from '@lib/communicationChannels'
 import type { ExternalChannelLinkedPerson } from '@lib/externalChannelPeople'
-import { ProviderAccount, accountColumnLabel } from './ProviderAccount'
+import { ProviderAccount, accountColumnLabel, spanWorkspaces } from './ProviderAccount'
 import type { LinkedPeopleTableProps } from './types'
 
 /** The columns of a table without rows: only rows can add the workspace column. */
@@ -14,16 +14,6 @@ const COLUMN_COUNT = 5
 const LINKED_BY_LABELS: Record<NonNullable<ExternalChannelLinkedPerson['linkedBy']>, string> = {
   email: 'Email',
   code: 'Code',
-}
-
-/** Whether the accounts of one provider come from more than one workspace or tenant. */
-function spanWorkspaces(people: ExternalChannelLinkedPerson[]): boolean {
-  return people.some(person =>
-    people.some(
-      other =>
-        other.medium === person.medium && other.providerWorkspaceId !== person.providerWorkspaceId
-    )
-  )
 }
 
 export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {

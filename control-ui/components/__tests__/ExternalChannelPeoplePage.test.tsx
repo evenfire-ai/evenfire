@@ -329,7 +329,17 @@ describe('ExternalChannelPeoplePage', () => {
       ['Microsoft Teams aad-1', 'tenant-1', 'Email'],
       ['Telegram 7001', '', 'Code'],
     ])
-    expect(headings(sendersTable())).toHaveLength(4)
+    expect(headings(sendersTable())).toEqual([
+      'Slack account',
+      'Workspace or tenant',
+      'Last email lookup',
+      'Evenfire user',
+      'Last recorded',
+    ])
+    expect(cells(sendersTable()).map(row => row.slice(0, 2))).toEqual([
+      ['U0EXAMPLE7', 'T0EXAMPLE'],
+      ['U0EXAMPLE7', 'T0OTHER'],
+    ])
   })
 
   it.each<[string, Partial<ExternalChannelLinkedPerson>[]]>([

@@ -4,9 +4,10 @@ import { FormSection } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { formatCommunicationChannelConfirmedAt } from '@lib/communicationChannels'
 import type { ExternalChannelUnlinkedSender } from '@lib/externalChannelPeople'
-import { ProviderAccount, accountColumnLabel } from './ProviderAccount'
+import { ProviderAccount, accountColumnLabel, spanWorkspaces } from './ProviderAccount'
 import type { UnlinkedSendersTableProps } from './types'
 
+/** The columns of a table without rows: only rows can add the workspace column. */
 const COLUMN_COUNT = 4
 
 /**
@@ -54,6 +55,7 @@ function MatchedUser({ sender }: { sender: ExternalChannelUnlinkedSender }) {
 
 export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
   const senders = state.status === 'loaded' ? state.value.items : []
+  const showWorkspace = spanWorkspaces(senders)
 
   return (
     <FormSection
@@ -65,6 +67,7 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
           <thead>
             <tr>
               <th>{accountColumnLabel(senders)}</th>
+              {showWorkspace ? <th>Workspace or tenant</th> : null}
               <th>Last email lookup</th>
               <th>Evenfire user</th>
               <th>Last recorded</th>
@@ -100,6 +103,11 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
                   <td>
                     <ProviderAccount row={sender} rows={senders} />
                   </td>
+                  {showWorkspace ? (
+                    <td>
+                      <span className="cu-code-text">{sender.providerWorkspaceId}</span>
+                    </td>
+                  ) : null}
                   <td>{lastLookupText(sender)}</td>
                   <td>
                     <MatchedUser sender={sender} />
