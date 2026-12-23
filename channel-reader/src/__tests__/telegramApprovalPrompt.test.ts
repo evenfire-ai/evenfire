@@ -535,14 +535,18 @@ function taughtCommands(prompt: string): string[] {
   return [...prompt.matchAll(/\/(?:approve|deny)(?:@[A-Za-z0-9_]+)?/g)].map(match => match[0])
 }
 
-function slackHandoff(eventSuffix: string, content: string): SlackMessageHandoff {
+function slackHandoff(
+  eventSuffix: string,
+  content: string,
+  channelId = 'C0FIXTURE'
+): SlackMessageHandoff {
   return {
     kind: 'slack.message',
     content,
     providerUserId: 'U0FIXTUREUSER',
     providerWorkspaceId: 'T0FIXTURE',
-    providerChannelId: 'C0FIXTURE',
-    providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventSuffix}`,
+    providerChannelId: channelId,
+    providerEventId: `slack:T0FIXTURE:${channelId}:${eventSuffix}`,
     providerMessageTs: '1764500000.000100',
     responseThreadTs: '1764500000.000001',
     providerTarget: {
@@ -622,9 +626,15 @@ describe('S4: the fallback prompt names the commands for its conversation', () =
       sentence: 'Reply /approve or /deny to this message.',
     },
     {
-      name: 'Slack',
+      name: 'Slack channel',
       channelType: 'slack',
       deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool')),
+      sentence: 'Use the approval buttons to continue or cancel.',
+    },
+    {
+      name: 'Slack 1:1 direct message',
+      channelType: 'slack',
+      deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool', 'D0FIXTURE')),
       sentence: 'Reply \\approve or \\deny to this message.',
     },
     {
@@ -804,9 +814,15 @@ describe('S5: the shell-card sentence names the command for its conversation', (
     teachesCommand: boolean
   }> = [
     {
-      name: 'Slack',
+      name: 'Slack channel',
       channelType: 'slack',
       deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool')),
+      teachesCommand: false,
+    },
+    {
+      name: 'Slack 1:1 direct message',
+      channelType: 'slack',
+      deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool', 'D0FIXTURE')),
       teachesCommand: true,
     },
     {
@@ -836,6 +852,9 @@ describe('S5: the shell-card sentence names the command for its conversation', (
         )
         if (!channel.teachesCommand) {
           expect(prompt.content).toBe(serverText)
+          // Witness: the buttons it leaves as the only way are there.
+          const buttons = prompt.options?.slackBlocks ?? prompt.options?.teamsActions
+          expect(buttons?.length).toBeGreaterThan(0)
           return
         }
         expect(shellSentenceCount(prompt.content)).toBe(1)

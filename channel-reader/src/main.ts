@@ -673,8 +673,9 @@ function readShellCard(value: unknown): ShellCardDescriptor | undefined {
  * In a Telegram group or supergroup several of our bots can share the chat and
  * a typed command decides only when it names the receiving bot, so a prompt
  * there teaches `/approve@<username>`; when the bot's username is not known it
- * teaches the buttons only. A Teams channel, group chat or meeting chat also
- * teaches the buttons only. Everywhere else prompts keep their bare commands.
+ * teaches the buttons only. A Teams channel, group chat or meeting chat, and a
+ * Slack conversation other than a 1:1 direct message, also teach the buttons
+ * only. Everywhere else prompts keep their bare commands.
  * mcp-host writes one prompt per task for the bot that started it, so a prompt
  * another bot of the same group posts is rewritten for the receiving bot
  * (approvalPromptText).
@@ -688,6 +689,9 @@ type PromptCommandAddressing =
 function promptCommandAddressing(msg: Message): PromptCommandAddressing {
   // Without an identity the message comes from no chat, for example a scheduled task.
   if (msg.providerIdentity && isTeamsSharedConversation(msg)) return { kind: 'buttons-only' }
+  if (msg.channelType === 'slack' && !isSlackDirectMessageChannel(msg.channelId)) {
+    return { kind: 'buttons-only' }
+  }
   const chatType = msg.providerIdentity?.providerChannelType
   if (msg.channelType !== 'telegram' || (chatType !== 'group' && chatType !== 'supergroup')) {
     return { kind: 'bare-commands' }
@@ -702,8 +706,8 @@ function promptCommandAddressing(msg: Message): PromptCommandAddressing {
  * The prompt text of a shell card: the notification with the sentence that
  * teaches the one-time command appended once. In a Telegram group the sentence
  * names the receiving bot (`/approve@<u> allows this command once.`); when the
- * bot's username is not known, or in a Teams shared conversation, nothing is
- * appended and the buttons remain. `msg` is the message the prompt answers.
+ * bot's username is not known, or in a Teams or Slack conversation where only
+ * the buttons are taught, nothing is appended and the buttons remain. `msg` is the message the prompt answers.
  */
 function withShellCardNotice(
   notification: string,
@@ -4413,9 +4417,7 @@ export class ChannelReader {
                 ? APPROVAL_BUTTONS_ONLY_SENTENCE
                 : msg.channelType === 'slack'
                   ? `Reply \\approve or \\deny to this message.`
-                  : msg.channelType === 'teams'
-                    ? `Reply approve or deny to this message.`
-                    : `Reply /approve or /deny to this message.`)
+                  : `Reply /approve or /deny to this message.`)
           let notificationRendered = false
           // The event itself says when the card must not offer a lasting grant,
           // so a failed task-result read below does not offer one.
