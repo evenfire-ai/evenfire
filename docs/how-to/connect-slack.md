@@ -1288,7 +1288,10 @@ happen:
   in a channel or group DM then decides nothing, even when it mentions the bot,
   and the commands `channel-reader` recognises get the mention notice (see
   [Typed approval commands](#typed-approval-commands)). Typed commands in a 1:1
-  DM and the Approve and Deny buttons keep working.
+  DM and the Approve and Deny buttons keep working. A mention inside a thread is
+  read as a reply without one: the model is not told that the message mentions
+  the app, and a failed read asks the person to send the message again instead
+  of mentioning the app again.
 - **New control-ui, reader from before v0.13.0.** An app created from the new
   manifest sends `app_home_opened`, and that reader answers it with
   `400 invalid_decision_payload`, which Slack retries, until the reader is
