@@ -137,7 +137,7 @@ export function hasSlackProviderEnabled(channel: CommunicationChannelResource): 
   )
 }
 
-function botHandleForChannel(channel: CommunicationChannelResource): string | null {
+export function botHandleForChannel(channel: CommunicationChannelResource): string | null {
   const raw = optionalString(
     slackSettings(channel).botHandle ?? channel.metadata?.annotations?.['clerum.io/slack-bot-label']
   )
@@ -330,23 +330,29 @@ export async function resolveSlackProviderEventTarget(params: {
   return { ...target, providerWorkspaceId }
 }
 
-export async function userCanAccessSlackCommunicationChannel(params: {
+/**
+ * The Slack channel, read once, when the person may talk to its agent. A missing
+ * channel (Kubernetes 404), one without a Slack projection, one of another Host
+ * and a refusal of `checkCommunicationChannelAccess` are `null`; every other
+ * read error propagates.
+ */
+export async function readAccessibleSlackChannel(params: {
   gateway: K8sGateway
   userId: string
   hostRef: string
   channelName: string
   channelNamespace: string
-}): Promise<boolean> {
+}): Promise<CommunicationChannelResource | null> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: params.channelName,
     channelNamespace: params.channelNamespace,
   })
-  if (!channel) return false
+  if (!channel) return null
   const target = projectTarget(channel)
-  if (!target || target.agentName !== params.hostRef) return false
+  if (!target || target.agentName !== params.hostRef) return null
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return checkCommunicationChannelAccess(channel.spec, subject) === null
+  return checkCommunicationChannelAccess(channel.spec, subject) === null ? channel : null
 }
 
 export async function resolveSlackCommunicationChannelTarget(params: {

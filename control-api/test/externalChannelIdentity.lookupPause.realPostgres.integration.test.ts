@@ -691,7 +691,7 @@ describeRealPostgres(
           expect(await pauses()).toEqual([])
 
           // Another sender of the channel is looked up and linked.
-          expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+          expect(await slackMessage(channel, 'U0ANA')).toMatchObject({ ok: true, userId: ana })
           expect(slackCalls(channel, 'users.info')).toBe(2)
 
           // The first sender is remembered, so Slack is not asked again.
@@ -775,13 +775,13 @@ describeRealPostgres(
 
         const refused = answers[0]!.ok ? 1 : 0
         expect(answers[refused]).toEqual(LOOKUP_FAILED)
-        expect(answers[1 - refused]).toEqual({ ok: true, userId: refused === 1 ? ana : ben })
+        expect(answers[1 - refused]).toMatchObject({ ok: true, userId: refused === 1 ? ana : ben })
         expect(slackCalls(channel, 'auth.test')).toBe(2)
         expect(slackCalls(channel, 'users.info')).toBe(1)
         expect(await pauses()).toEqual([])
 
         // The refused sender links with its next message.
-        expect(await slackMessage(channel, refused === 1 ? 'U0BEN' : 'U0ANA')).toEqual({
+        expect(await slackMessage(channel, refused === 1 ? 'U0BEN' : 'U0ANA')).toMatchObject({
           ok: true,
           userId: refused === 1 ? ben : ana,
         })
@@ -805,7 +805,7 @@ describeRealPostgres(
         expect(externalReads()).toEqual(before)
 
         releaseAll(hold)
-        expect(await probe).toEqual({ ok: true, userId: ana })
+        expect(await probe).toMatchObject({ ok: true, userId: ana })
         expect(await pauses()).toEqual([])
       })
 
@@ -865,7 +865,7 @@ describeRealPostgres(
           prepare(channel.bot)
           await expirePause(channel)
 
-          expect(await slackMessage(channel, 'U0ANA')).toEqual(
+          expect(await slackMessage(channel, 'U0ANA')).toMatchObject(
             linked ? { ok: true, userId: ana } : NOT_FOUND
           )
           expect(slackCalls(channel, 'auth.test')).toBe(2)
@@ -918,7 +918,7 @@ describeRealPostgres(
 
         advanceProcessClock(61_000)
         await expirePause(channel)
-        expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+        expect(await slackMessage(channel, 'U0ANA')).toMatchObject({ ok: true, userId: ana })
         expect(slackCalls(channel, 'auth.test')).toBe(2)
         expect(slackCalls(channel, 'users.info')).toBe(1)
         expect(await pauses()).toEqual([])
@@ -944,7 +944,7 @@ describeRealPostgres(
         expect(later).toEqual([expect.objectContaining({ cause: 'failed', seconds: 300 })])
 
         releaseAll(hold)
-        expect(await slow).toEqual({ ok: true, userId: ana })
+        expect(await slow).toMatchObject({ ok: true, userId: ana })
         expect(await pauses()).toEqual(later)
       })
 
@@ -1044,7 +1044,7 @@ describeRealPostgres(
           expect(await links()).toEqual([dueLinkOf(ana)])
           breakLookup(channel.bot)
 
-          expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+          expect(await slackMessage(channel, 'U0ANA')).toMatchObject({ ok: true, userId: ana })
 
           expect(slackCalls(channel, method)).toBe(1)
           const paused = await pauses()
@@ -1055,7 +1055,7 @@ describeRealPostgres(
 
           const before = externalReads()
           for (let message = 0; message < 3; message += 1) {
-            expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+            expect(await slackMessage(channel, 'U0ANA')).toMatchObject({ ok: true, userId: ana })
           }
           expect(await slackMessage(channel, 'U0TWO')).toEqual(unlinkedAnswer)
           expect(externalReads()).toEqual(before)
@@ -1077,7 +1077,7 @@ describeRealPostgres(
         const paused = await pauses()
         const before = externalReads()
         for (let message = 0; message < 3; message += 1) {
-          expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+          expect(await slackMessage(channel, 'U0ANA')).toMatchObject({ ok: true, userId: ana })
         }
         expect(externalReads()).toEqual(before)
         expect(await pauses()).toEqual(paused)
@@ -1085,7 +1085,7 @@ describeRealPostgres(
 
         // Witness: the same link is checked once the pause has ended.
         await expirePause(channel)
-        expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+        expect(await slackMessage(channel, 'U0ANA')).toMatchObject({ ok: true, userId: ana })
         expect(slackCalls(channel, 'users.info')).toBe(1)
         expect(await links()).toEqual([checkedLinkOf(ana)])
         expect(await pauses()).toEqual([])
@@ -1117,7 +1117,7 @@ describeRealPostgres(
         channel.bot.teamId = OTHER_WORKSPACE
 
         for (let message = 0; message < 4; message += 1) {
-          expect(await slackMessage(channel, 'U0ANA')).toEqual({ ok: true, userId: ana })
+          expect(await slackMessage(channel, 'U0ANA')).toMatchObject({ ok: true, userId: ana })
         }
         expect(slackCalls(channel, 'auth.test')).toBe(1)
         expect(slackCalls(channel, 'users.info')).toBe(0)
@@ -1260,7 +1260,7 @@ describeRealPostgres(
         // The first message after the pause is looked up and ends it.
         teamsMembers({ [anaObject]: 'ana@example.test' })
         await expirePause(channel, 'teams')
-        expect(await teamsMessage(channel, anaObject)).toEqual({ ok: true, userId: ana })
+        expect(await teamsMessage(channel, anaObject)).toMatchObject({ ok: true, userId: ana })
         expect(botFake.calls.member).toHaveLength(2)
         expect(await pauses()).toEqual([])
       })
@@ -1303,7 +1303,7 @@ describeRealPostgres(
         expect(await links()).toEqual([dueLinkOf(ana)])
         botFake.setMemberAnswer(memberReadFails)
 
-        expect(await teamsMessage(channel, anaObject)).toEqual({ ok: true, userId: ana })
+        expect(await teamsMessage(channel, anaObject)).toMatchObject({ ok: true, userId: ana })
         expect(botFake.calls.member).toHaveLength(1)
         const paused = await pauses()
         expect(paused).toEqual([
@@ -1312,7 +1312,7 @@ describeRealPostgres(
 
         const before = externalReads()
         for (let message = 0; message < 3; message += 1) {
-          expect(await teamsMessage(channel, anaObject)).toEqual({ ok: true, userId: ana })
+          expect(await teamsMessage(channel, anaObject)).toMatchObject({ ok: true, userId: ana })
         }
         expect(await teamsMessage(channel, randomUUID())).toEqual(LOOKUP_FAILED)
         expect(externalReads()).toEqual(before)
@@ -1322,7 +1322,7 @@ describeRealPostgres(
         // Witness: the same link is checked once the pause has ended.
         teamsMembers({ [anaObject]: 'ana@example.test' })
         await expirePause(channel, 'teams')
-        expect(await teamsMessage(channel, anaObject)).toEqual({ ok: true, userId: ana })
+        expect(await teamsMessage(channel, anaObject)).toMatchObject({ ok: true, userId: ana })
         expect(botFake.calls.member).toHaveLength(2)
         expect(await links()).toEqual([checkedLinkOf(ana)])
         expect(await pauses()).toEqual([])

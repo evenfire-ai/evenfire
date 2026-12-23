@@ -263,7 +263,7 @@ describeRealPostgres(
         expect(slack.authCalls).toBe(1)
         expect(slack.usersInfoCalls).toBe(1)
         if (row.fullMember) {
-          expect(result).toEqual({ ok: true, userId })
+          expect(result).toMatchObject({ ok: true, userId })
         } else {
           expect(result).toEqual(NOT_FOUND)
           expect(await remembered()).toEqual([{ outcome: 'provider_only', matched_user_id: null }])

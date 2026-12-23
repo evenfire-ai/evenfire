@@ -107,7 +107,7 @@ function hasTeamsProviderEnabled(channel: CommunicationChannelResource): boolean
   )
 }
 
-function appNameForChannel(channel: CommunicationChannelResource): string | null {
+export function appNameForChannel(channel: CommunicationChannelResource): string | null {
   const raw = optionalString(
     teamsSettings(channel).appName ?? channel.metadata?.annotations?.['clerum.io/teams-app-name']
   )
@@ -245,29 +245,29 @@ export async function resolveTeamsCommunicationChannelTarget(params: {
 
 /**
  * Teams access check for the shared external-channel functions, with the
- * contract of `userCanAccessSlackCommunicationChannel`: a missing channel
- * (Kubernetes 404) is false, every other read error propagates, a channel
- * without a Teams projection is false, and the person must pass
- * `checkCommunicationChannelAccess`.
+ * contract of `readAccessibleSlackChannel`: the channel it read when the person
+ * passes `checkCommunicationChannelAccess`; `null` for a refusal, a missing
+ * channel (Kubernetes 404), one without a Teams projection and one of another
+ * Host. Every other read error propagates.
  * This is not the code-confirm validator: it never throws `teams_target_*`.
  */
-export async function userCanAccessTeamsCommunicationChannel(params: {
+export async function readAccessibleTeamsChannel(params: {
   gateway: K8sGateway
   userId: string
   hostRef: string
   channelName: string
   channelNamespace: string
-}): Promise<boolean> {
+}): Promise<CommunicationChannelResource | null> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: params.channelName,
     channelNamespace: params.channelNamespace,
   })
-  if (!channel) return false
+  if (!channel) return null
   const target = projectTarget(channel)
-  if (!target || target.agentName !== params.hostRef) return false
+  if (!target || target.agentName !== params.hostRef) return null
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return checkCommunicationChannelAccess(channel.spec, subject) === null
+  return checkCommunicationChannelAccess(channel.spec, subject) === null ? channel : null
 }
 
 /**

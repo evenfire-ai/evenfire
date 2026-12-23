@@ -586,19 +586,19 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       // Resolve in channel A first, so the projected row is ana's oldest row
       // of ref A; then a code confirm in her DM through ref A; then a resolve
       // through ref B (identity hit, a second projected row).
-      await expect(resolve('U0ANA1', 'slack-a', 'C0CHANA1')).resolves.toEqual({
+      await expect(resolve('U0ANA1', 'slack-a', 'C0CHANA1')).resolves.toMatchObject({
         ok: true,
         userId: ana,
       })
       expect(await codeLink(ana, 'U0ANA1', 'slack-a', 'D0ANADM1')).toMatchObject({ ok: true })
-      await expect(resolve('U0ANA1', 'slack-b', 'C0CHANB1')).resolves.toEqual({
+      await expect(resolve('U0ANA1', 'slack-b', 'C0CHANB1')).resolves.toMatchObject({
         ok: true,
         userId: ana,
       })
       expect(await codeLink(bob, 'U0BOB1', 'slack-b', 'D0BOBDM1')).toMatchObject({ ok: true })
       // Carol is resolved by email through ref B: the projected row is her
       // only row.
-      await expect(resolve('U0CAROL1', 'slack-b', 'C0CHANB2')).resolves.toEqual({
+      await expect(resolve('U0CAROL1', 'slack-b', 'C0CHANB2')).resolves.toMatchObject({
         ok: true,
         userId: carol,
       })
@@ -731,7 +731,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       const without = await threeDeliveries()
       expect(byEventType(await claimTelegram(['700101']))).toEqual(without)
 
-      await expect(resolve('U0USER1', 'slack-b', 'C0USERCH1')).resolves.toEqual({
+      await expect(resolve('U0USER1', 'slack-b', 'C0USERCH1')).resolves.toMatchObject({
         ok: true,
         userId: u,
       })
@@ -789,7 +789,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         hoursAgo: 2,
       })
       await optInChannelFallback(w)
-      await expect(resolve('U0STORED1', 'slack-b', 'C0STORED1')).resolves.toEqual({
+      await expect(resolve('U0STORED1', 'slack-b', 'C0STORED1')).resolves.toMatchObject({
         ok: true,
         userId: u,
       })
@@ -901,11 +901,11 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
 
       await claimRound()
 
-      await expect(resolve('U0UBOUND1', 'slack-b', 'C0UBOUND1')).resolves.toEqual({
+      await expect(resolve('U0UBOUND1', 'slack-b', 'C0UBOUND1')).resolves.toMatchObject({
         ok: true,
         userId: u,
       })
-      await expect(resolve('U0VEMAIL1', 'slack-a', 'C0VEMAIL1')).resolves.toEqual({
+      await expect(resolve('U0VEMAIL1', 'slack-a', 'C0VEMAIL1')).resolves.toMatchObject({
         ok: true,
         userId: v,
       })
