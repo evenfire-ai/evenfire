@@ -56,9 +56,9 @@ export interface SlackConfig {
   userNames?: string[]
   /** Stable Slack workspace/team ID, for example T0123456789. */
   workspaceId?: string
-  /** Slack conversation type captured at setup, such as channel, private_channel, im, or mpim. */
+  /** Slack conversation type, such as channel, private_channel, im, or mpim. A confirmation no longer writes it. */
   conversationType?: string
-  /** Slack conversation display name captured at setup. */
+  /** Slack conversation display name. A confirmation no longer writes it. */
   title?: string
   /** User id of the member who verified this Slack conversation for approvals. */
   confirmedByUserId?: string

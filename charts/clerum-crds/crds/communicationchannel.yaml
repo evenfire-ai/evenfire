@@ -211,10 +211,10 @@ spec:
                         description: Slack workspace/team ID of the conversation. Not read; the channel's workspace is spec.slackSettings.workspaceId.
                       conversationType:
                         type: string
-                        description: Slack conversation type captured at setup.
+                        description: Slack conversation type. A confirmation no longer writes it.
                       title:
                         type: string
-                        description: Slack conversation title captured at setup.
+                        description: Slack conversation title. A confirmation no longer writes it.
                       userIds:
                         type: array
                         description: Slack user IDs that confirmed the conversation. They admit no one and approve nothing.
