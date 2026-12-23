@@ -1,5 +1,5 @@
 /**
- * Model-based test of the Teams conversation read. Two bots of one process read three
+ * Model-based test of the Teams conversation read. Two bots of one process read four
  * conversations with the real TeamsAdapter and the real `readTeamsContext`. HTTP and the
  * sender check are replaced, and time is a fake clock.
  *
@@ -67,7 +67,7 @@ interface Conversation {
 
 let worlds = 0
 
-function conversation(kind: 'short chat' | 'long chat' | 'thread'): Conversation {
+function conversation(kind: 'short chat' | 'long chat' | 'channel' | 'thread'): Conversation {
   worlds += 1
   const size = kind === 'long chat' ? 170 : 7
   const entry = (index: number): Entry => {
@@ -78,13 +78,17 @@ function conversation(kind: 'short chat' | 'long chat' | 'thread'): Conversation
   }
   const newestFirst = Array.from({ length: size }, (_, index) => entry(size - index))
   const isThread = kind === 'thread'
-  const key = `19:model-${worlds}@thread.${isThread ? 'tacv2' : 'v2'}`
+  const inTeam = isThread || kind === 'channel'
+  const key = `19:model-${worlds}@thread.${inTeam ? 'tacv2' : 'v2'}`
   const root = isThread ? entry(0) : null
+  const team = { teamGroupId: TEAMS_GRAPH.teamGroupId, channelId: key }
   return {
     key,
     target: root
-      ? { scope: 'thread', teamGroupId: TEAMS_GRAPH.teamGroupId, channelId: key, rootId: root.id }
-      : { scope: 'chat', chatId: key },
+      ? { scope: 'thread', ...team, rootId: root.id }
+      : inTeam
+        ? { scope: 'channel', ...team }
+        : { scope: 'chat', chatId: key },
     root,
     newestFirst,
     // 60 messages other than the question are in the second page of 50.
@@ -100,6 +104,7 @@ interface Token {
 interface Read {
   bot: BotIndex
   conversation: Conversation
+  unmentioned: boolean
   generation: number
   startMs: number
   endMs: number | null
@@ -113,6 +118,7 @@ class World {
   readonly conversations = [
     conversation('short chat'),
     conversation('long chat'),
+    conversation('channel'),
     conversation('thread'),
   ]
   readonly bots = BOT_APPS.map(() => ({
@@ -149,12 +155,13 @@ class World {
     await state.adapter.disconnect()
   }
 
-  ask(bot: BotIndex, index: number): Read {
+  ask(bot: BotIndex, index: number, unmentioned = false): Read {
     const { adapter, generation } = this.bots[bot]!
     const asked = this.conversations[index]!
     const read: Read = {
       bot,
       conversation: asked,
+      unmentioned,
       generation,
       startMs: performance.now(),
       endMs: null,
@@ -176,7 +183,7 @@ class World {
           communicationChannelName: 'teams-cc',
         },
         providerWorkspaceId: TEAMS_GRAPH.tenantId,
-        unmentioned: false,
+        unmentioned,
         quotes: [],
         senderDirectoryId: null,
       },
@@ -316,6 +323,7 @@ class World {
     const expected = window.filter(
       ({ authorId }) => authorId !== GUEST && (authorId !== COLLEAGUE || colleagueShown)
     )
+    expect(result.channelContext.unmentioned === true).toBe(read.unmentioned)
     // Exactly the included messages of this conversation, in order, and the rest counted (N1-N3).
     expect(result.channelContext.messages.map(({ ts, text }) => [ts, text])).toEqual(
       expected.map(({ id, text }) => [id, text])
@@ -368,12 +376,14 @@ const command = (label: string, run: (world: World) => Promise<unknown>): Comman
 const bot = fc.constantFrom<BotIndex>(0, 1)
 const mode = fc.constantFrom<Mode>('good', 'good', 403, 429, 503)
 /** One to three questions in the same conversation, before the first is answered. */
-const ask = fc.tuple(bot, fc.nat({ max: 2 }), fc.integer({ min: 1, max: 3 })).map(([b, c, n]) =>
-  command(`ask(bot ${b}, conversation ${c}, ${n} times)`, async world => {
-    for (let i = 0; i < n; i += 1) world.ask(b, c)
-    await vi.advanceTimersByTimeAsync(0)
-  })
-)
+const ask = fc
+  .tuple(bot, fc.nat({ max: 3 }), fc.integer({ min: 1, max: 3 }), fc.boolean())
+  .map(([b, c, n, unmentioned]) =>
+    command(`ask(bot ${b}, conversation ${c}, ${n} times, ${unmentioned})`, async world => {
+      for (let i = 0; i < n; i += 1) world.ask(b, c, unmentioned)
+      await vi.advanceTimersByTimeAsync(0)
+    })
+  )
 const release = fc.integer({ min: 1, max: 4 }).map(times =>
   command(`release(${times})`, async world => {
     for (let i = 0; i < times; i += 1) await world.releaseOne()
@@ -442,6 +452,9 @@ describe('Teams conversation reads under any order of events', () => {
           await world.connect(0, 'fixture-last')
           const last = world.conversations.map((_, index) => world.ask(0, index))
           await world.rest()
+          await vi.advanceTimersByTimeAsync(0)
+          // First, since a broken property inside `fetch` also fails its read.
+          expect(broken).toEqual([])
           for (const read of last) {
             expect(read.result).toMatchObject({ ok: true })
             expect(read.endMs! - read.startMs).toBeLessThan(5000)
@@ -455,9 +468,6 @@ describe('Teams conversation reads under any order of events', () => {
             expect(requests.graph).toBeLessThanOrEqual(reads * asked.maxRequests)
             expect(requests.member).toBeLessThanOrEqual(reads * 2)
           }
-          await vi.advanceTimersByTimeAsync(0)
-          expect(broken).toEqual([])
-
           for (const { result } of world.reads.slice(0, -last.length)) {
             if (!result!.ok) seen.failures.add(`${result!.reason} ${result!.detail}`)
             else {
