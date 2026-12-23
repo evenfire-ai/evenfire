@@ -111,6 +111,55 @@ describe('HostChannelsTab', () => {
     })
   })
 
+  it('opens the People page of a linked channel from its row menu', async () => {
+    apiGet.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: 'support-telegram', namespace: 'default' },
+          spec: { hostRef: 'agent-alpha', telegramSettings: { botHandle: '@support_bot' } },
+        },
+      ],
+    })
+
+    render(<HostChannelsHarness hostName="agent-alpha" />)
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Actions for external channel support-telegram' })
+    )
+
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual([
+      'Edit channel',
+      'People',
+      'Delete channel',
+    ])
+    fireEvent.click(screen.getByRole('menuitem', { name: 'People' }))
+    expect(push.mock.calls).toEqual([['/external-channels/support-telegram/people']])
+  })
+
+  it('does not open the People page of a channel that is being deleted', async () => {
+    apiGet.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: 'support-telegram', namespace: 'default' },
+          spec: { hostRef: 'agent-alpha', telegramSettings: { botHandle: '@support_bot' } },
+        },
+      ],
+    })
+    confirm.mockResolvedValue(true)
+    apiSend.mockReturnValue(new Promise(() => {}))
+
+    render(<HostChannelsHarness hostName="agent-alpha" />)
+    const menu = await screen.findByRole('button', {
+      name: 'Actions for external channel support-telegram',
+    })
+    fireEvent.click(menu)
+    expect(screen.getByRole('menuitem', { name: 'People' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete channel' }))
+    await waitFor(() => expect(apiSend).toHaveBeenCalledTimes(1))
+
+    // The menu of a row is disabled only when all its actions are.
+    expect(menu).toBeDisabled()
+  })
+
   it('deletes a linked channel after confirmation', async () => {
     apiGet
       .mockResolvedValueOnce({

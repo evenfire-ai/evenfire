@@ -19,7 +19,7 @@ type LinkedPerson = {
   providerAccountId: string
   /** How the person was linked; null when no active identity records it. */
   linkedBy: 'email' | 'code' | null
-  /** ISO 8601 timestamp. */
+  /** ISO 8601 timestamp of the current link; for Telegram, see `listLinkedPeople`. */
   linkedSince: string
 }
 
@@ -43,10 +43,22 @@ export type TelegramConversationEntry = {
   channelId: string
   chatType: string
   confirmedByUserId?: string
+  confirmedAt?: string
 }
 
 function limitedList<T>(rows: T[]): LimitedList<T> {
   return { items: rows.slice(0, PEOPLE_LIMIT), more: rows.length > PEOPLE_LIMIT }
+}
+
+/**
+ * The date of a confirmation, or null when the entry has none. A saved channel
+ * may hold any text, and `Date.parse` alone reads "step 1" as a year.
+ */
+function confirmationDate(confirmedAt: string | undefined): Date | null {
+  const text = confirmedAt?.trim() ?? ''
+  if (!/^\d{4}-\d{2}-\d{2}(T|$)/.test(text)) return null
+  const date = new Date(text)
+  return Number.isNaN(date.getTime()) ? null : date
 }
 
 /**
@@ -58,6 +70,15 @@ function limitedList<T>(rows: T[]): LimitedList<T> {
  * so a person counts here when an entry of the channel's `spec.telegram[]` has
  * their conversation and names them as its confirmer. An entry without a
  * confirmer counts only for a private chat, which has one person.
+ *
+ * The date of a Telegram person is the newest recorded confirmation in this
+ * channel. The account row's `verified_at` is the last confirmation in any
+ * channel, so it counts when the row names this one. When the row names another
+ * channel, the date is the entry's `confirmedAt`, and `verified_at` stands in
+ * only for an entry without a date. A person who confirms again leaves the entry
+ * with its first `confirmedAt`, also after an administrator unlinked them: once
+ * they confirm the same conversation in another channel, this one shows that
+ * first date again.
  */
 export async function listLinkedPeople(
   communicationChannelRef: string,
@@ -68,6 +89,7 @@ export async function listLinkedPeople(
       channelId: entry.channelId.trim(),
       chatType: entry.chatType,
       confirmedByUserId: entry.confirmedByUserId?.trim() || null,
+      confirmedAt: confirmationDate(entry.confirmedAt),
     }))
     .filter(entry => entry.confirmedByUserId !== null || entry.chatType === 'private')
   // The confirmer is compared as text: the spec may hold a value that is no UUID.
@@ -82,17 +104,22 @@ export async function listLinkedPeople(
                 ELSE account.provider_user_id
               END AS provider_account_id,
               min(account.verified_at) AS oldest_verified_at,
-              max(account.verified_at) AS newest_verified_at
+              max(telegram.confirmed_at) AS telegram_confirmed_at
          FROM workflow_approval_medium_accounts account
+         LEFT JOIN LATERAL (
+           SELECT max(CASE
+                        WHEN account.communication_channel_ref = $1 THEN account.verified_at
+                        ELSE COALESCE(entry.confirmed_at, account.verified_at)
+                      END) AS confirmed_at
+             FROM unnest($2::text[], $3::text[], $4::timestamptz[])
+                    AS entry(channel_id, confirmed_by, confirmed_at)
+            WHERE account.medium = 'telegram'
+              AND entry.channel_id = account.provider_channel_id
+              AND (entry.confirmed_by IS NULL OR entry.confirmed_by = account.user_id::text)
+         ) telegram ON true
         WHERE account.disabled_at IS NULL
           AND ((account.medium IN ('slack', 'teams') AND account.communication_channel_ref = $1)
-               OR (account.medium = 'telegram'
-                   AND EXISTS (
-                     SELECT 1
-                       FROM unnest($2::text[], $3::text[]) AS entry(channel_id, confirmed_by)
-                      WHERE entry.channel_id = account.provider_channel_id
-                        AND (entry.confirmed_by IS NULL
-                             OR entry.confirmed_by = account.user_id::text))))
+               OR telegram.confirmed_at IS NOT NULL)
         GROUP BY 1, 2, 3, 4
      )
      SELECT users.id AS "userId",
@@ -103,7 +130,7 @@ export async function listLinkedPeople(
             linked.provider_account_id AS "providerAccountId",
             CASE linked.medium WHEN 'telegram' THEN 'code' ELSE identity.origin END AS "linkedBy",
             CASE linked.medium
-              WHEN 'telegram' THEN linked.newest_verified_at
+              WHEN 'telegram' THEN linked.telegram_confirmed_at
               ELSE COALESCE(identity.created_at, linked.oldest_verified_at)
             END AS "linkedSince"
        FROM linked
@@ -116,11 +143,12 @@ export async function listLinkedPeople(
         AND identity.disabled_at IS NULL
       ORDER BY users.name, users.email, users.id, linked.medium,
                linked.provider_workspace_id, linked.provider_account_id
-      LIMIT $4`,
+      LIMIT $5`,
     [
       communicationChannelRef,
       conversations.map(entry => entry.channelId),
       conversations.map(entry => entry.confirmedByUserId),
+      conversations.map(entry => entry.confirmedAt),
       PEOPLE_LIMIT + 1,
     ]
   )

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
 import request from 'supertest'
 import { config } from '../src/config.js'
@@ -11,6 +12,10 @@ import { createAdminExternalChannelPeopleRouter } from '../src/routes/admin/exte
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { insertIdentity } from '../src/services/externalChannelIdentityService.js'
 import { externalChannelMediumAdapterFor } from '../src/services/externalChannelMediumAdapters.js'
+import type {
+  listLinkedPeople,
+  listUnlinkedSenders,
+} from '../src/services/externalChannelPeopleService.js'
 import { ResourceService } from '../src/services/resourceService.js'
 import { upsertVerifiedTelegramAccount } from '../src/services/workflowApprovalMediumTelegramAccountService.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
@@ -54,10 +59,25 @@ const NAMESPACE = config.communicationChannelsNamespace
 const CHANNEL = 'support'
 const OTHER_CHANNEL = 'sales'
 const WORKSPACE = 'T0PEOPLE1'
+const OTHER_WORKSPACE = 'T0PEOPLE2'
 const TENANT = '3b1f6c20-0000-4000-8000-0000000000aa'
 const DAY_MS = 24 * 60 * 60 * 1000
 
 type Spec = Record<string, unknown>
+type LinkedPeople = Awaited<ReturnType<typeof listLinkedPeople>>
+type UnlinkedSenders = Awaited<ReturnType<typeof listUnlinkedSenders>>
+type LinkedPerson = LinkedPeople['items'][number]
+
+/** The answers of the two lists that the tests of Control UI's People page read. */
+const contract = JSON.parse(
+  readFileSync(
+    new URL('../../tests/contracts/external-channel-people.json', import.meta.url),
+    'utf8'
+  )
+) as {
+  linkedPeople: LinkedPeople
+  unlinkedSenders: UnlinkedSenders
+}
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -155,10 +175,19 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     return (await unlinkedSenders()).items.map(item => item.providerAccountId)
   }
 
-  async function insertUser(name: string, email: string): Promise<string> {
-    const id = randomUUID()
+  async function insertUser(
+    name: string,
+    email: string,
+    id: string = randomUUID()
+  ): Promise<string> {
     await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, $3)`, [id, email, name])
     return id
+  }
+
+  /** The server's clock, which dates the links: it may run on another machine. */
+  async function databaseNow(): Promise<number> {
+    const { rows } = await pool.query<{ now: Date }>(`SELECT clock_timestamp() AS now`)
+    return rows[0]!.now.getTime()
   }
 
   /** An account row with the columns the identity service writes for a sender. */
@@ -166,6 +195,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     userId: string
     medium: 'slack' | 'teams'
     account: string
+    workspace?: string
     directoryId?: string
     conversation?: string
     channel?: string
@@ -182,7 +212,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         params.medium,
         params.account,
         params.directoryId ?? null,
-        params.medium === 'slack' ? WORKSPACE : TENANT,
+        params.workspace ?? (params.medium === 'slack' ? WORKSPACE : TENANT),
         params.conversation ?? 'C0ONE',
         ref(params.channel ?? CHANNEL),
         params.verifiedAt ?? '2026-12-05T10:00:00.000Z',
@@ -195,26 +225,26 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     userId: string
     medium: 'slack' | 'teams'
     account: string
+    workspace?: string
     origin: 'email' | 'code'
     createdAt: string
   }): Promise<void> {
     const adapter = externalChannelMediumAdapterFor(params.medium)
     if (!adapter) throw new Error(`no adapter for ${params.medium}`)
+    const providerScopeId = params.workspace ?? (params.medium === 'slack' ? WORKSPACE : TENANT)
     const { inserted } = await insertIdentity(
       pool as unknown as DbClient,
       adapter,
-      {
-        providerScopeId: params.medium === 'slack' ? WORKSPACE : TENANT,
-        providerAccountId: params.account,
-      },
+      { providerScopeId, providerAccountId: params.account },
       params.userId,
       params.origin
     )
     expect(inserted).toBe(true)
     await pool.query(
       `UPDATE external_channel_identities SET created_at = $3
-        WHERE medium = $1 AND provider_account_id = $2 AND disabled_at IS NULL`,
-      [params.medium, params.account, params.createdAt]
+        WHERE medium = $1 AND provider_account_id = $2 AND provider_scope_id = $4
+          AND disabled_at IS NULL`,
+      [params.medium, params.account, params.createdAt, providerScopeId]
     )
   }
 
@@ -312,6 +342,37 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       ])
     })
 
+    it('keeps the links of one Slack account id in two workspaces apart', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const bob = await insertUser('Bob', 'bob@example.test')
+      const link = async (
+        userId: string,
+        account: string,
+        workspace: string,
+        origin: 'email' | 'code',
+        createdAt: string
+      ) => {
+        await insertAccount({ userId, medium: 'slack', account, workspace })
+        await linkIdentity({ userId, medium: 'slack', account, workspace, origin, createdAt })
+        return expect.objectContaining({
+          userId,
+          providerWorkspaceId: workspace,
+          providerAccountId: account,
+          linkedBy: origin,
+          linkedSince: createdAt,
+        })
+      }
+      // Two users share one account id, and Ana has another one in both workspaces.
+      const expected = [
+        await link(ana, 'U0BOTH', WORKSPACE, 'email', '2026-12-01T10:00:00.000Z'),
+        await link(ana, 'U0SHARED', WORKSPACE, 'code', '2026-12-02T10:00:00.000Z'),
+        await link(ana, 'U0BOTH', OTHER_WORKSPACE, 'code', '2026-12-03T10:00:00.000Z'),
+        await link(bob, 'U0SHARED', OTHER_WORKSPACE, 'email', '2026-12-04T10:00:00.000Z'),
+      ]
+
+      expect((await linkedPeople()).items).toEqual(expected)
+    })
+
     it('leaves out a disabled account and a person seen only in another channel', async () => {
       const ana = await insertUser('Ana', 'ana@example.test')
       const bob = await insertUser('Bob', 'bob@example.test')
@@ -336,18 +397,13 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
   describe('linked people, Telegram', () => {
     const GROUP = '-100200300'
 
-    /** What a code confirmation stores: the entry of the channel, then the account row. */
-    async function confirmTelegram(params: {
-      channel?: string
-      userId: string
-      account: string
-      /** The group's chat id; left out, the person's private chat, whose id is theirs. */
-      group?: string
-      verifiedAt?: string
-    }): Promise<string> {
-      const channel = params.channel ?? CHANNEL
-      const conversation = params.group ?? params.account
-      await addTelegramTargetAssociation(
+    function telegramEntries(channel: string): Spec[] {
+      return cluster.specs.get(channel)?.telegram as Spec[]
+    }
+
+    /** The entry that a code confirmation stores in the channel. */
+    function associate(channel: string, userId: string, account: string, group?: string) {
+      return addTelegramTargetAssociation(
         cluster.gateway,
         {
           id: ref(channel),
@@ -362,12 +418,30 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
           status: 'ready',
         },
         {
-          userId: params.userId,
-          providerUserId: params.account,
-          providerChannelId: conversation,
-          providerChannelType: params.group ? 'group' : 'private',
+          userId,
+          providerUserId: account,
+          providerChannelId: group ?? account,
+          providerChannelType: group ? 'group' : 'private',
         }
       )
+    }
+
+    /** What a code confirmation stores: the entry of the channel, then the account row. */
+    async function confirmTelegram(params: {
+      channel?: string
+      userId: string
+      account: string
+      /** The group's chat id; left out, the person's private chat, whose id is theirs. */
+      group?: string
+      /** The date of the confirmation, written to the entry and to the account row. */
+      confirmedAt?: string
+    }): Promise<string> {
+      const channel = params.channel ?? CHANNEL
+      const conversation = params.group ?? params.account
+      const confirmedAt = params.confirmedAt ?? '2026-12-01T10:00:00.000Z'
+      const association = await associate(channel, params.userId, params.account, params.group)
+      expect(association).toEqual({ changed: true, previousGroup: null })
+      telegramEntries(channel).at(-1)!.confirmedAt = confirmedAt
       const account = await upsertVerifiedTelegramAccount(
         pool as unknown as DbClient,
         params.userId,
@@ -377,7 +451,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       if (!account.ok) throw new Error(account.error)
       await pool.query(
         `UPDATE workflow_approval_medium_accounts SET verified_at = $2 WHERE id = $1`,
-        [account.accountId, params.verifiedAt ?? '2026-12-01T10:00:00.000Z']
+        [account.accountId, confirmedAt]
       )
       return account.accountId
     }
@@ -406,6 +480,37 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       expect(await linkedUserIds(OTHER_CHANNEL)).toEqual([bob])
     })
 
+    it('answers the linked people that the tests of the People page read', async () => {
+      const [slack, telegram, teams] = contract.linkedPeople.items as [
+        LinkedPerson,
+        LinkedPerson,
+        LinkedPerson,
+      ]
+      await insertUser(slack.name!, slack.email, slack.userId)
+      await insertUser(teams.name!, teams.email, teams.userId)
+      for (const person of [slack, teams]) {
+        const account = {
+          userId: person.userId,
+          medium: person.medium as 'slack' | 'teams',
+          account: person.providerAccountId,
+          workspace: person.providerWorkspaceId!,
+        }
+        await insertAccount(account)
+        await linkIdentity({
+          ...account,
+          origin: person.linkedBy!,
+          createdAt: person.linkedSince,
+        })
+      }
+      await confirmTelegram({
+        userId: telegram.userId,
+        account: telegram.providerAccountId,
+        confirmedAt: telegram.linkedSince,
+      })
+
+      expect(await linkedPeople()).toEqual(contract.linkedPeople)
+    })
+
     it('lists a private chat confirmed on two bots in both channels', async () => {
       const ana = await insertUser('Ana', 'ana@example.test')
       await confirmTelegram({ userId: ana, account: '7001' })
@@ -419,14 +524,98 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       expect(await linkedUserIds(OTHER_CHANNEL)).toEqual([ana])
     })
 
+    it('shows in each channel the date its own bot confirmed a private chat', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const person = { userId: ana, account: '7001' }
+      const here = '2026-12-02T10:00:00.000Z'
+      const there = '2026-12-08T10:00:00.000Z'
+      await confirmTelegram({ ...person, confirmedAt: here })
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: here }),
+      ])
+
+      await confirmTelegram({ ...person, channel: OTHER_CHANNEL, confirmedAt: there })
+
+      const { rows } = await pool.query<{ verified_at: Date }>(
+        `SELECT verified_at FROM workflow_approval_medium_accounts`
+      )
+      // Both bots share one account row, which holds the later date.
+      expect(rows.map(row => row.verified_at.toISOString())).toEqual([there])
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: here }),
+      ])
+      expect((await linkedPeople(OTHER_CHANNEL)).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: there }),
+      ])
+    })
+
+    it.each([
+      ['no date', undefined],
+      ['a text that is not a date', 'soon'],
+      ['a text that only ends like a year', 'step 1'],
+      ['a date that does not exist', '2026-13-45T10:00:00.000Z'],
+    ])('shows the date of the account for an entry with %s', async (_case, confirmedAt) => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      await confirmTelegram({ userId: ana, account: '7001' })
+      await confirmTelegram({
+        userId: ana,
+        account: '7001',
+        group: GROUP,
+        confirmedAt: '2026-12-04T10:00:00.000Z',
+      })
+      const group = telegramEntries(CHANNEL).at(-1)!
+      if (confirmedAt === undefined) delete group.confirmedAt
+      else group.confirmedAt = confirmedAt
+      // The account row now names the other channel, so the entry's own date is read.
+      await confirmTelegram({
+        channel: OTHER_CHANNEL,
+        userId: ana,
+        account: '7001',
+        group: GROUP,
+        confirmedAt: '2026-12-06T10:00:00.000Z',
+      })
+
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: '2026-12-06T10:00:00.000Z' }),
+      ])
+    })
+
     it('lists a person of two confirmed conversations once, with the newest confirmation', async () => {
       const ana = await insertUser('Ana', 'ana@example.test')
       const person = { userId: ana, account: '7001' }
-      await confirmTelegram({ ...person, verifiedAt: '2026-12-03T10:00:00.000Z' })
-      await confirmTelegram({ ...person, group: GROUP, verifiedAt: '2026-12-01T10:00:00.000Z' })
+      await confirmTelegram({ ...person, confirmedAt: '2026-12-03T10:00:00.000Z' })
+      await confirmTelegram({ ...person, group: GROUP, confirmedAt: '2026-12-01T10:00:00.000Z' })
+      // Another channel's bot confirms the group later; the date here is of this channel.
+      await confirmTelegram({
+        ...person,
+        channel: OTHER_CHANNEL,
+        group: GROUP,
+        confirmedAt: '2026-12-09T10:00:00.000Z',
+      })
 
       expect((await linkedPeople()).items).toEqual([
         expect.objectContaining({ userId: ana, linkedSince: '2026-12-03T10:00:00.000Z' }),
+      ])
+    })
+
+    it('shows the newest date of two entries for the same private chat', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      await confirmTelegram({ userId: ana, account: '7001' })
+      // An entry an administrator wrote names no confirmer; the confirmation adds its own.
+      telegramEntries(CHANNEL).unshift({
+        channelId: '7001',
+        chatType: 'private',
+        confirmedAt: '2026-11-20T10:00:00.000Z',
+      })
+      await confirmTelegram({
+        channel: OTHER_CHANNEL,
+        userId: ana,
+        account: '7001',
+        confirmedAt: '2026-12-09T10:00:00.000Z',
+      })
+
+      expect((await linkedPeople()).items).toEqual([
+        expect.objectContaining({ userId: ana, linkedSince: '2026-12-01T10:00:00.000Z' }),
       ])
     })
 
@@ -481,12 +670,40 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       ])
       expect(await linkedUserIds()).toEqual([ana])
     })
+
+    it('shows the new date of a person who confirms again after an administrator unlinked them', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const accountId = await confirmTelegram({ userId: ana, account: '7001' })
+      await request(app())
+        .delete(`/admin/users/${ana}/workflow-approval-mediums/${accountId}`)
+        .expect(204)
+      expect(await linkedUserIds()).toEqual([])
+
+      const before = await databaseNow()
+      // The channel kept the entry, so the new confirmation leaves it with its first date.
+      expect(await associate(CHANNEL, ana, '7001')).toEqual({ changed: false })
+      const again = await upsertVerifiedTelegramAccount(
+        pool as unknown as DbClient,
+        ana,
+        { providerUserId: '7001', providerChannelId: '7001' },
+        ref(CHANNEL)
+      )
+      expect(again).toEqual({ ok: true, accountId })
+      expect(telegramEntries(CHANNEL).map(entry => entry.confirmedAt)).toEqual([
+        '2026-12-01T10:00:00.000Z',
+      ])
+
+      const { items } = await linkedPeople()
+      expect(items.map(item => item.userId)).toEqual([ana])
+      expect(Date.parse(String(items[0]!.linkedSince))).toBeGreaterThanOrEqual(before)
+    })
   })
 
   describe('unlinked senders and the limit', () => {
     async function insertSender(params: {
       account: string
       medium?: 'slack' | 'teams'
+      workspace?: string
       channel?: string
       outcome?: 'provider_only' | 'no_user_match' | 'match_denied'
       matchedUserId?: string
@@ -502,7 +719,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         [
           ref(params.channel ?? CHANNEL),
           medium,
-          medium === 'slack' ? WORKSPACE : TENANT,
+          params.workspace ?? (medium === 'slack' ? WORKSPACE : TENANT),
           params.account,
           params.lastSeenAt,
           params.outcome ?? null,
@@ -616,6 +833,49 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         ],
         more: false,
       })
+    })
+
+    it('answers the senders that the tests of the People page read', async () => {
+      // The list ends 30 days ago, so the dates of the file move to the last days.
+      const items = contract.unlinkedSenders.items.map((item, index) => ({
+        ...item,
+        lastSeenAt: daysAgo(index + 1).toISOString(),
+      }))
+      for (const item of items) {
+        const user = item.matchedUser
+        if (user) await insertUser(user.name!, user.email, user.userId)
+        await insertSender({
+          account: item.providerAccountId,
+          medium: item.medium,
+          workspace: item.providerWorkspaceId,
+          outcome: item.outcome!,
+          matchedUserId: user?.userId,
+          lastSeenAt: new Date(item.lastSeenAt),
+        })
+      }
+
+      expect(await unlinkedSenders()).toEqual({ ...contract.unlinkedSenders, items })
+    })
+
+    it('keeps the senders of two workspaces with the same account id apart', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const account = 'U0SAME'
+      await insertSender({ account, lastSeenAt: daysAgo(1) })
+      await insertSender({ account, workspace: OTHER_WORKSPACE, lastSeenAt: daysAgo(2) })
+      const workspaces = async () =>
+        (await unlinkedSenders()).items.map(item => item.providerWorkspaceId)
+      expect(await workspaces()).toEqual([WORKSPACE, OTHER_WORKSPACE])
+
+      await linkIdentity({
+        userId: ana,
+        medium: 'slack',
+        account,
+        origin: 'code',
+        createdAt: '2026-12-01T10:00:00.000Z',
+      })
+
+      // The link in one workspace hides only the sender of that workspace.
+      expect(await workspaces()).toEqual([OTHER_WORKSPACE])
     })
 
     it('leaves out a sender not seen for 30 days and one linked since through another channel', async () => {

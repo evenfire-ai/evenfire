@@ -282,7 +282,7 @@ describe('EditCommunicationChannelPage', () => {
 })
 
 describe('EditCommunicationChannelPage without the Slack email permission', () => {
-  it('says that the channel cannot be set to everyone, and disables no option', async () => {
+  it('says that the channel cannot be opened to everyone, and disables no option', async () => {
     mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
     const answerOther = vi.mocked(api.apiGet).getMockImplementation()!
     vi.mocked(api.apiGet).mockImplementation(async path =>
@@ -293,7 +293,7 @@ describe('EditCommunicationChannelPage without the Slack email permission', () =
     await renderLoadedPage()
     const link = await screen.findByRole('link', { name: 'Turn on email linking' })
     expect(link.closest('[role="alert"]')).toHaveTextContent(
-      'Without it this channel cannot be set to "Everyone in Evenfire".'
+      'Without it this channel cannot be opened to "Everyone in Evenfire"; a channel that is already open stays open.'
     )
     fireEvent.click(screen.getByRole('button', { name: /Access/ }))
     expect(await screen.findByRole('radio', { name: 'Everyone in Evenfire' })).toBeEnabled()

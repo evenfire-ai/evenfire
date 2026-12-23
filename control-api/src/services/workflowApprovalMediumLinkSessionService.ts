@@ -347,12 +347,13 @@ async function confirmMediumLinkSessionInTransaction(
  * is either seen here or waits for the confirm. A user excluded from the key's
  * workspace or tenant is refused whatever the key holds. Another user's active
  * identity refuses the confirm; this user's email link becomes a code link in
- * place, and a code link is kept. With no active identity, the key of an
- * excluded or removed person is refused for everyone. Both of these refusals
- * answer as for a person without access to the channel. Otherwise this user's
- * `user_unlink` row is re-activated with `origin = 'code'`, or a
- * new `origin = 'code'` identity is inserted. `written` tells the caller that a
- * row changed: a refused account write then rolls the confirm back, and an
+ * place and keeps its date, and a code link is kept. With no active identity,
+ * the key of an excluded or removed person is refused for everyone. Both of
+ * these refusals answer as for a person without access to the channel. Otherwise
+ * this user's `user_unlink` row is re-activated with `origin = 'code'` and, as a
+ * new link, with `created_at` set to now, or a new `origin = 'code'` identity is
+ * inserted. `written` tells the caller that a row changed: a refused account
+ * write then rolls the confirm back, and an
  * accepted one is followed by the delete of the key's unmatched rows in every
  * channel.
  */
@@ -391,7 +392,7 @@ async function writeCodeIdentity(
   if (unlinked) {
     await db.query(
       `UPDATE external_channel_identities
-          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code'
+          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code', created_at = now()
         WHERE id = $1`,
       [unlinked.id]
     )

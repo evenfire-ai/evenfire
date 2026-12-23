@@ -51,10 +51,10 @@ export function SlackEmailPermissionNotice({ view }: { view: SlackEmailPermissio
         <p>
           This Slack app does not have the <code>{SLACK_EMAIL_SCOPE}</code> permission, which email
           linking requires. Without it the channel links nobody new by email; people already linked
-          keep working, and new people link with a code. Without it this channel cannot be set to
-          &quot;Everyone in Evenfire&quot;. To turn on email linking, add the scope, reinstall the
-          app, and save the bot token again. In a workspace your company does not administer, leave
-          the scope out: this message then stays.
+          keep working, and new people link with a code. Without it this channel cannot be opened to
+          &quot;Everyone in Evenfire&quot;; a channel that is already open stays open. To turn on
+          email linking, add the scope, reinstall the app, and save the bot token again. In a
+          workspace your company does not administer, leave the scope out: this message then stays.
         </p>
         <p>
           <a
