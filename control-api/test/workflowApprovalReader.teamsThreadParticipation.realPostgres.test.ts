@@ -259,7 +259,8 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
 
   async function accounts(person: TeamsPerson) {
     const result = await pool.query(
-      `SELECT provider_channel_id AS conversation, communication_channel_ref AS ref
+      `SELECT provider_user_id AS "providerUserId", provider_channel_id AS conversation,
+              communication_channel_ref AS ref
          FROM workflow_approval_medium_accounts
         WHERE medium = 'teams' AND provider_directory_user_id = $1 AND disabled_at IS NULL`,
       [person.directoryUserId]
@@ -372,7 +373,9 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
           )}/members/${person.directoryUserId}`,
         ])
         expect(await identities(person)).toEqual([{ userId: person.userId, disabledReason: null }])
-        expect(await accounts(person)).toEqual([{ conversation, ref: appA.ref }])
+        expect(await accounts(person)).toEqual([
+          { providerUserId: person.sender.providerUserId, conversation, ref: appA.ref },
+        ])
 
         expect(await stateOf(mention(nextMessageId(), { sender }))).toBe('sole')
         expect(microsoft.memberCalls).toHaveLength(1)
@@ -431,7 +434,13 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
 
     it('linked and no longer with access: none and no row', async () => {
       expect(await stateOf(mention(nextMessageId()))).toBe('sole')
-      expect(await accounts(member)).toEqual([{ conversation: TEAMS_CHANNEL, ref: appA.ref }])
+      expect(await accounts(member)).toEqual([
+        {
+          providerUserId: member.sender.providerUserId,
+          conversation: TEAMS_CHANNEL,
+          ref: appA.ref,
+        },
+      ])
       const channel = (await gateway.getResource(
         'communicationchannels',
         appA.name,
@@ -1156,7 +1165,13 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(await rows(root)).toEqual([])
       // Witness: the check ran to its end.
       expect(await identities(person)).toEqual([{ userId: person.userId, disabledReason: null }])
-      expect(await accounts(person)).toEqual([{ conversation: TEAMS_CHANNEL, ref: appA.ref }])
+      expect(await accounts(person)).toEqual([
+        {
+          providerUserId: person.sender.providerUserId,
+          conversation: TEAMS_CHANNEL,
+          ref: appA.ref,
+        },
+      ])
     })
 
     it('502 without a row when it ends before a sender is found to have no user', async () => {

@@ -379,7 +379,8 @@ type SenderLookup =
 
 /**
  * Step 3: the sender's row when its lookup is less than a day old, counting
- * this message on it; else null. A row with no outcome was written before
+ * this resolve on it; else null. Both callers can resolve the mention that opens
+ * a Teams thread, so it can count twice. A row with no outcome was written before
  * migration 0165_external_channel_remembered_senders and is not remembered. A
  * row whose lookup compared the email with the users is not remembered once a
  * user was added, or changed email, after that lookup: the sender may match
