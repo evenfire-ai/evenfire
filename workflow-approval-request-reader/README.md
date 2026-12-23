@@ -240,7 +240,7 @@ for it. An edit whose text did not change, or without `edited`, is dropped.
 
 ```bash
 npm install
-npm test   # vitest — 64 test cases across 8 files
+npm test   # vitest
 ```
 
 Covers provider auth, decision/enrollment/message normalization, rate
