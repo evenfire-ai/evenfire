@@ -89,8 +89,15 @@ export interface TeamsConversationEntries {
 export interface TeamsConversationReader {
   /** The adapter's own app id, lower case. */
   readonly appId: string
-  /** Pages the conversation until `maxEntries` entries are held or no next link is left. */
-  readEntries(target: TeamsReadTarget, maxEntries: number): Promise<TeamsConversationEntries>
+  /**
+   * Pages the conversation until `maxEntries` entries are held or no next link is
+   * left. The entry `questionId` does not count.
+   */
+  readEntries(
+    target: TeamsReadTarget,
+    maxEntries: number,
+    questionId: string
+  ): Promise<TeamsConversationEntries>
   /**
    * Which of `userIds` are full members of the organization and are in the
    * conversation. The ids are lower case, distinct and in the order to ask. A

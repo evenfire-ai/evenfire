@@ -340,7 +340,8 @@ export class TeamsConversationRead implements TeamsConversationReader {
 
   async readEntries(
     target: TeamsReadTarget,
-    maxEntries: number
+    maxEntries: number,
+    questionId: string
   ): Promise<TeamsConversationEntries> {
     this.requireTenantId()
     const urls = conversationUrls(target)
@@ -352,7 +353,7 @@ export class TeamsConversationRead implements TeamsConversationReader {
       if (!hasTurn || !(await this.waitForInterval('graph'))) {
         throw readError('rate_limited', 'turn_time_over')
       }
-      return await this.readPages(urls, maxEntries)
+      return await this.readPages(urls, maxEntries, questionId)
     } finally {
       if (hasTurn) endTurn(turns)
     }
@@ -456,20 +457,23 @@ export class TeamsConversationRead implements TeamsConversationReader {
 
   private async readPages(
     urls: { root: string | null; list: string },
-    maxEntries: number
+    maxEntries: number,
+    questionId: string
   ): Promise<TeamsConversationEntries> {
     const token = await this.graphToken()
     const root = urls.root === null ? null : graphMessage(await this.graphGet(urls.root, token))
     // By id: a message can be on two pages when somebody writes between the requests.
     const entries = new Map<string, TeamsGraphMessage>()
     let nextUrl: string | null = urls.list
+    let held = 0
     do {
       const page = graphPage(await this.graphGet(nextUrl, token))
       for (const message of page.messages) {
         if (!entries.has(message.id)) entries.set(message.id, message)
       }
       nextUrl = page.nextLink
-    } while (nextUrl !== null && entries.size < maxEntries)
+      held = entries.size - (entries.has(questionId) ? 1 : 0)
+    } while (nextUrl !== null && held < maxEntries)
     return { root, entries: [...entries.values()], hasMore: nextUrl !== null }
   }
 

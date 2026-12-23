@@ -103,8 +103,15 @@ async function connectedAdapter(appId?: string): Promise<TeamsAdapter> {
 
 const begin = (adapter: TeamsAdapter, conversationKey: string) =>
   adapter.beginConversationRead({ conversationKey, serviceUrl: SERVICE_URL })
-const read = (adapter: TeamsAdapter, key: string, target = chat(key), maxEntries = 200) =>
-  begin(adapter, key).readEntries(target, maxEntries)
+/** A question that Graph does not list. */
+const UNLISTED = '1'
+const read = (
+  adapter: TeamsAdapter,
+  key: string,
+  target = chat(key),
+  maxEntries = 200,
+  questionId = UNLISTED
+) => begin(adapter, key).readEntries(target, maxEntries, questionId)
 
 interface Outcome {
   entries?: TeamsConversationEntries
@@ -220,6 +227,24 @@ describe('the pages of a conversation', () => {
     expect(ids(whole)).toEqual([9, 8, 7, 6, 5])
     expect(whole?.entries?.hasMore).toBe(false)
   })
+
+  it.each([
+    ['is not listed', UNLISTED, 4],
+    ['is listed, so it does not take the place of a message', message(1).id, 5],
+  ])('200 messages in full pages, when the question %s', async (_, questionId, expected) => {
+    answerGraph = (_request, index) =>
+      json(
+        graphPage(
+          Array.from({ length: 50 }, (_entry, i) => message(index * 50 + i + 1)),
+          nextLink(String(index + 1))
+        )
+      )
+    const key = newKey()
+    const [outcome] = await finish(read(await connectedAdapter(), key, chat(key), 200, questionId))
+    expect(graphRequests()).toHaveLength(expected)
+    const others = outcome?.entries?.entries.filter(entry => entry.id !== questionId)
+    expect(others?.length).toBeGreaterThanOrEqual(200)
+  })
 })
 
 describe('refuses an answer it cannot trust', () => {
@@ -277,10 +302,10 @@ describe('refuses an answer it cannot trust', () => {
     const adapter = await connectedAdapter()
     const key = newKey()
     const reader = begin(adapter, key)
-    const [refused] = await finish(reader.readEntries(thread(key, id), 200))
+    const [refused] = await finish(reader.readEntries(thread(key, id), 200, UNLISTED))
     expect(refused).toMatchObject({ reason: 'teams_unavailable', detail: 'id_refused' })
     expect(requests).toEqual([])
-    const [accepted] = await finish(reader.readEntries(chat(key), 200))
+    const [accepted] = await finish(reader.readEntries(chat(key), 200, UNLISTED))
     expect(ids(accepted)).toEqual([1])
   })
 })
@@ -542,8 +567,8 @@ describe('one conversation, one read at a time', () => {
     const third = begin(adapter, key)
     const results = [
       holder,
-      third.readEntries(thread(key, '1700000000003'), 200),
-      second.readEntries(thread(key, '1700000000002'), 200),
+      third.readEntries(thread(key, '1700000000003'), 200, UNLISTED),
+      second.readEntries(thread(key, '1700000000002'), 200, UNLISTED),
     ]
     answerGraph = ({ url }) =>
       url.pathname.endsWith('/replies') ? json(graphPage([message(1)])) : json(message(0))
