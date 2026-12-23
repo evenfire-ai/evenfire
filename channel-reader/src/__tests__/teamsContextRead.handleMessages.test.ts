@@ -134,6 +134,48 @@ describe('reads the conversation of a question', () => {
     ])
     expect(h.forwarded()[0]!.channelContext).toMatchObject({ scope: 'chat', messages: SHOWN })
   })
+
+  it('checks the authors in the channel of the question', async () => {
+    const colleagueId = '00000000-0000-4000-8000-0000000000c4'
+    const colleague = graphUser(colleagueId, 'Bob')
+    const h = await teamsReadHarness({
+      graph: graphConversation(
+        [...ENTRIES, graphMessage('1700000000005', colleague, '<p>B is ready.</p>')],
+        ROOT
+      ),
+      member: aadObjectId =>
+        Response.json({ aadObjectId, tenantId: TEAMS_GRAPH.tenantId, userRole: 'user' }),
+    })
+    const handoff = teamsQuestion('thread')
+    await ask(h, handoff)
+
+    expect(h.of('senders').map(call => call.body)).toEqual([
+      {
+        providerTarget: handoff.providerTarget,
+        providerWorkspaceId: TEAMS_GRAPH.tenantId,
+        userIds: [TEAMS_GRAPH.personId, colleagueId],
+        applicationIds: [TEAMS_GRAPH.appId],
+      },
+    ])
+    expect(h.forwarded()).toHaveLength(1)
+    expect(h.forwarded()[0]!.channelContext).toEqual({
+      kind: 'teams.context.v1',
+      scope: 'thread',
+      messages: [
+        SHOWN_ROOT,
+        {
+          ts: '1700000000005',
+          author: 'workspace_member',
+          authorId: colleagueId,
+          authorName: 'Bob',
+          text: 'B is ready.',
+        },
+        ...SHOWN,
+      ],
+      omittedOutside: 0,
+      omittedEarlier: 0,
+    })
+  })
 })
 
 describe('reads only for a question that needs it', () => {
