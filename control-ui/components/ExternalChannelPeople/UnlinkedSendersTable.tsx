@@ -1,0 +1,111 @@
+import Link from 'next/link'
+import { DataTable, TableStateRow, TableViewport } from '@clerum/frontend-components'
+import { FormSection } from '@components/ui'
+import { CONTROL_ROUTES } from '@constants/routes'
+import { communicationChannelProviderLabel } from '@lib/communicationChannelProviders'
+import { formatCommunicationChannelConfirmedAt } from '@lib/communicationChannels'
+import type { ExternalChannelUnlinkedSender } from '@lib/externalChannelPeople'
+import { ProviderAccount, accountColumnLabel } from './ProviderAccount'
+import type { UnlinkedSendersTableProps } from './types'
+
+const COLUMN_COUNT = 4
+
+function lastLookupText({ medium, outcome }: ExternalChannelUnlinkedSender): string {
+  switch (outcome) {
+    case 'provider_only':
+      return `${communicationChannelProviderLabel(medium)} gave no email that can be used`
+    case 'no_user_match':
+      return 'No Evenfire user with this email'
+    case 'match_denied':
+      return 'Matches an Evenfire user who cannot use this channel'
+    case null:
+      return 'Not recorded'
+  }
+}
+
+function MatchedUser({ sender }: { sender: ExternalChannelUnlinkedSender }) {
+  const { matchedUser, outcome } = sender
+  if (matchedUser) {
+    return (
+      <Link
+        className="cu-link"
+        href={CONTROL_ROUTES.usersAndTeams.userTab(matchedUser.userId, 'linked-accounts')}
+      >
+        {matchedUser.name || matchedUser.email}
+      </Link>
+    )
+  }
+  return (
+    <span className="cu-table__cell-muted">
+      {outcome === 'match_denied' ? 'Deleted or not active' : 'None'}
+    </span>
+  )
+}
+
+export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
+  const senders = state.status === 'loaded' ? state.value.items : []
+
+  return (
+    <FormSection
+      title="Senders without a link"
+      description="Slack and Microsoft Teams accounts from the last 30 days that Evenfire could not link, with the result of the last lookup and the Evenfire user it matched, if any. Telegram accounts are not listed here."
+    >
+      <TableViewport className="cu-table-wrap">
+        <DataTable className="eft-table cu-table" aria-label="Senders without a link">
+          <thead>
+            <tr>
+              <th>{accountColumnLabel(senders)}</th>
+              <th>Last lookup</th>
+              <th>Evenfire user</th>
+              <th>Last seen</th>
+            </tr>
+          </thead>
+          <tbody>
+            {state.status === 'loading' ? (
+              <TableStateRow
+                colSpan={COLUMN_COUNT}
+                kind="loading"
+                message="Loading senders without a link…"
+              />
+            ) : state.status === 'failed' ? (
+              <TableStateRow
+                colSpan={COLUMN_COUNT}
+                kind="error"
+                message={`Could not load senders without a link: ${state.message}`}
+              />
+            ) : senders.length === 0 ? (
+              <TableStateRow
+                colSpan={COLUMN_COUNT}
+                message="No senders without a link in the last 30 days."
+              />
+            ) : (
+              senders.map(sender => (
+                <tr
+                  key={JSON.stringify([
+                    sender.medium,
+                    sender.providerWorkspaceId,
+                    sender.providerAccountId,
+                  ])}
+                >
+                  <td>
+                    <ProviderAccount row={sender} rows={senders} />
+                  </td>
+                  <td>{lastLookupText(sender)}</td>
+                  <td>
+                    <MatchedUser sender={sender} />
+                  </td>
+                  <td>{formatCommunicationChannelConfirmedAt(sender.lastSeenAt)}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </DataTable>
+      </TableViewport>
+      {state.status === 'loaded' && state.value.more ? (
+        <p className="cu-muted cu-muted-note--compact">
+          {`Only the first ${senders.length} senders are shown, newest first.`}
+        </p>
+      ) : null}
+    </FormSection>
+  )
+}
