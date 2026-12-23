@@ -623,7 +623,7 @@ describe('MCP authorization store Kubernetes 404 normalization', () => {
           uid: 'context-uid-a',
           resourceVersion: '12',
         },
-        spec: { mcpServers: ['server-a'] },
+        spec: { description: 'Runs the support desk.', mcpServers: ['server-a'] },
       },
       'mcpservers/server-a': {
         metadata: {
@@ -656,6 +656,7 @@ describe('MCP authorization store Kubernetes 404 normalization', () => {
       name: 'context-a',
       namespace: 'mcp-server',
       metadata: { uid: 'context-uid-a', resourceVersion: '12' },
+      description: 'Runs the support desk.',
       mcpServers: ['server-a'],
     })
     await expect(store.readMcpServer('server-a')).resolves.toEqual({

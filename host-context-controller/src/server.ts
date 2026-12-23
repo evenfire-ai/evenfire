@@ -449,9 +449,9 @@ export class ContextMapperServer {
     if (!principal || !this.mcpAuthorization) return
     if (!this.enforceMcpRateLimit(principal, 'inventory', res)) return
     try {
-      const servers = await this.mcpAuthorization.listServers(principal)
+      const inventory = await this.mcpAuthorization.readInventory(principal)
       mcpHostApiRequestsTotal.inc({ action: 'inventory', outcome: 'success', reason: 'ok' }, 1)
-      this.sendProtectedJson(res, 200, { servers, timestamp: new Date().toISOString() })
+      this.sendProtectedJson(res, 200, { ...inventory, timestamp: new Date().toISOString() })
     } catch (error) {
       this.sendMcpAuthorizationError(res, error, 'inventory')
     }
