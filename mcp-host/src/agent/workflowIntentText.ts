@@ -45,9 +45,9 @@ export function workflowIntentText(
 }
 
 /**
- * Length of the turn-context block and its blank line, or 0 without one. The
- * member can type the same tags, so the block counts only when the text the
- * member sent follows it.
+ * Length of the turn-context block and the blank space after it, or 0 without
+ * one. The member can type the same tags, so the block counts only when the text
+ * the member sent follows it.
  */
 function turnContextLength(text: string, shown: string): number {
   if (!text.startsWith(BLOCK_START)) return 0
@@ -56,8 +56,10 @@ function turnContextLength(text: string, shown: string): number {
   const afterTag = end + BLOCK_END.length
   // The trimmed text of an attachment-only message can end at the tag.
   if (afterTag === text.length) return shown === '' ? afterTag : 0
-  const length = afterTag + 2
-  return text.startsWith(`\n\n${shown}`, afterTag) ? length : 0
+  if (!text.startsWith('\n\n', afterTag)) return 0
+  // The blank line, and the blank space the member's text can start with.
+  const afterBlock = text.slice(afterTag).trimStart()
+  return afterBlock.startsWith(shown) ? text.length - afterBlock.length : 0
 }
 
 /**
@@ -66,10 +68,12 @@ function turnContextLength(text: string, shown: string): number {
  */
 function withoutChannelProfile(text: string, content: string, sender: string): string | undefined {
   if (!text.startsWith(BLOCK_START)) return undefined
-  // Without a block, the tag at the start is one the member typed.
-  if (content.startsWith(BLOCK_START) && text.startsWith(content)) return undefined
   const end = text.indexOf(BLOCK_END)
   if (end < 0) return undefined
+  // Without a block, the tag at the start is one the member typed. That text can
+  // also repeat the start of a real block, and then it follows the block too.
+  const typedTag = content.startsWith(BLOCK_START) && text.startsWith(content)
+  if (typedTag && turnContextLength(text, content) === 0) return undefined
   const block = text.slice(0, end)
   if (!block.split('\n').some(isChannelProfileLine)) return undefined
   return withoutNames(block, sender) + text.slice(end)

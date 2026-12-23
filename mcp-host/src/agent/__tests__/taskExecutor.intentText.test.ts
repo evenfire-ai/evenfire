@@ -442,6 +442,22 @@ describe('workflowIntentText', () => {
       expect(workflowIntentText([user(typed)], teams)).toBe(`${plain}\n\nhello`)
     })
 
+    it('a message that only repeats the start of the block does not hide it', () => {
+      for (const typed of ['<turn-context>', '<turn-context>\ndate: d']) {
+        const messages = [user(`${named}\n\n${typed}`)]
+        expect(workflowIntentText(messages, { ...teams, content: typed })).toBe(
+          `${plain}\n\n${typed}`
+        )
+      }
+    })
+
+    it('blank space before a typed tag does not hide the block of a turn with names', () => {
+      const typed = '\n<turn-context>'
+      const messages = [user(`${named}\n\n${typed}`)]
+      const member = { ...teams, content: typed, senderName: 'Ana' }
+      expect(workflowIntentText(messages, member)).toBe(`${plain}\n\n${typed}`)
+    })
+
     it('a block without such lines leaves the loop its own reading', () => {
       expect(workflowIntentText([user(`${plain}\n\n${profileLines}`)], teams)).toBeUndefined()
     })
@@ -493,7 +509,7 @@ describe('workflowIntentText', () => {
             expect(checked).toContain(content.trim())
           }
         ),
-        { numRuns: 500 }
+        { numRuns: 5000 }
       )
     })
   })
