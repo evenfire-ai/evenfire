@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Pool, PoolClient } from 'pg'
+import { Pool, type PoolClient } from 'pg'
 import type { DbClient } from '../src/db.js'
 import { lockExternalChannelIdentityKey } from '../src/services/externalChannelIdentityKeyLock.js'
 import {
   ACCESS_DENIED,
+  type ExclusionDatabase,
   type ExclusionScenario,
   NOT_FOUND,
   WORKSPACE,
@@ -11,6 +12,7 @@ import {
   excludeInTransaction,
   startExclusionScenario,
 } from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // An exclusion that commits while a message, a link code or the daily check of
@@ -44,7 +46,8 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const WAIT_TIMEOUT_MS = 5000
 const THIS_WORKSPACE = { kind: 'slack_workspace', providerScopeId: WORKSPACE } as const
@@ -58,20 +61,28 @@ type OpenTransaction = {
 
 describeRealPostgres('exclusions against concurrent links (real PostgreSQL)', () => {
   let pool: Pool
-  let closeDatabase: () => Promise<void>
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
   let scenario: ExclusionScenario
 
   beforeAll(async () => {
-    const database = await createExclusionDatabase('ecerace')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'ecerace')
     pool = database.pool
-    closeDatabase = database.close
     testState.databasePool = pool
     scenario = await startExclusionScenario(pool)
   }, 120_000)
 
   afterAll(async () => {
-    await scenario?.close()
-    await closeDatabase?.()
+    try {
+      await scenario?.close()
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   beforeEach(async () => {

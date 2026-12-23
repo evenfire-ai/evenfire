@@ -598,12 +598,16 @@ with a code is not checked.
 
 A link also ends when someone removes it. The person removes their
 own Slack link in the Profile UI, page **Social channels**, with **Delete
-connection**. An administrator removes it in the Control UI, under **Users &
-Teams**, on the user's page, tab **Linked accounts**, with **Revoke**. Either
-removal ends the link for every conversation of that Slack workspace. Retiring the user
-ends their links as well. Email linking does not link a Slack account again
-after its link ended in any of these ways; the person can link it again with a
-code.
+connection**, which ends the link for every conversation of that Slack
+workspace. Retiring the user ends their links as well. Email linking does not
+link a Slack account again after its link ended in either of these ways; it can
+be linked again with a code.
+
+An administrator removes it in the Control UI, under **Users & Teams**, on the
+user's page, tab **Linked accounts**, with **Revoke**. That ends every link the
+person has in the Slack workspace and excludes the person from it: neither the
+email nor a code links them again until an administrator
+[reverts the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
 Deleting a communication channel does not end a link. The link's conversations
 on that channel are removed, and the person's next message through another
@@ -667,7 +671,9 @@ every channel of that workspace that the user can use. For each link written by
 email, control-api logs `slack email link created` with the user (`userId`) and
 the workspace (`providerScopeId`), for as long as your logs are kept. Revoke
 each of those links in the Control UI, under **Users & Teams**, on the user's
-page, tab **Linked accounts**, with **Revoke**.
+page, tab **Linked accounts**, with **Revoke**. It also excludes the person from
+the workspace: to let them link again with a code,
+[revert the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
 A channel without the scope also behaves differently in these ways:
 
@@ -711,8 +717,9 @@ The release notes give the order for the rest of the upgrade:
 ## Confirm your Slack identity
 
 **Do this before trying to chat if email linking cannot link you**: your Slack
-email differs from your Evenfire email, your Slack account is a guest, or you or
-an administrator removed the link. Where email linking is off, because the Slack
+email differs from your Evenfire email, your Slack account is a guest, or you
+removed the link. If an administrator removed it, ask them to let you in again
+first. Where email linking is off, because the Slack
 app does not have the `users:read.email` scope, everyone does this. Anyone else
 just writes to the app: the first message links them. Until a sender
 is linked, the agent answers nothing. `channel-reader` calls

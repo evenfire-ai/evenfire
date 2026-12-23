@@ -943,7 +943,11 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       )
       expect(rows).toHaveLength(1)
       await expect(
-        disableVerifiedMediumAccount({ userId: bob, accountId: rows[0]!.id })
+        disableVerifiedMediumAccount({
+          userId: bob,
+          accountId: rows[0]!.id,
+          removedBy: 'admin-fixture',
+        })
       ).resolves.toBe(true)
       expect(await identities()).toEqual([
         { user_id: bob, origin: 'code', disabled_reason: 'admin_removal', active: false },

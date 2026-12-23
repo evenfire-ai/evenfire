@@ -47,7 +47,8 @@ export type ExternalChannelKeyLinkState = {
   emailLinkBlocked: boolean
 }
 
-const WORKSPACE_SCOPE_KIND = {
+/** The kind of the exclusion of one Slack workspace or one Teams tenant. */
+export const WORKSPACE_SCOPE_KIND = {
   slack: 'slack_workspace',
   teams: 'teams_tenant',
 } as const satisfies Record<ExternalChannelMedium, WorkspaceScopeKind>

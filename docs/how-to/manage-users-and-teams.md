@@ -237,9 +237,43 @@ there must also be linked to their Evenfire account. See how that works in
 [Teams](connect-teams.md#confirm-your-teams-identity) and
 [Telegram](connect-telegram.md#confirm-your-telegram-identity).
 
-**Keep one person out of an open channel.** Revoke the agent on the agent's
-**Access** tab. If the person also has the agent through a team, they keep it
-until they leave that team or you revoke the team's access.
+**Keep one person out of an open channel.** Exclude the person. An exclusion
+covers one Slack workspace, one Teams tenant, Telegram, or all of them, and it
+lasts until an administrator reverts it. While it lasts, the agents answer none
+of the person's messages there, a new link by email or with a code is refused,
+approval buttons do nothing and no notification is sent. Giving the person an
+agent, adding them to a list or opening a channel again does not let them in.
+They keep their agents in the Desktop App.
+
+- **From the Control UI:** open the person's page, tab **Linked accounts**, and
+  choose **Revoke** on an account, or **Remove** on an identity without a
+  conversation. This ends every link the person has in that Slack workspace or
+  Teams tenant, or in Telegram, and excludes them from it.
+- **Through the API,** also for a person who has no link yet:
+  `POST /api/v1/admin/users/<user id>/external-channel-exclusions`, with one of
+  these scopes in the body `{ "scope": ... }`:
+  - `{ "kind": "all_channels" }`
+  - `{ "kind": "slack_workspace", "providerScopeId": "<workspace id>" }`
+  - `{ "kind": "teams_tenant", "providerScopeId": "<tenant id>" }`
+  - `{ "kind": "telegram" }`
+
+While the exclusion lasts, two kinds of account are refused for other members
+too: the Slack and Teams accounts that were last linked to the person, and every
+Telegram account they have linked. A person who has never linked an account is
+recognized by the email that Slack or Teams reports. Telegram reports none, so a
+Telegram account the person never linked is answered as an account that is not
+linked.
+
+**Let the person in again.** The Control UI does not show the exclusions. List
+them with `GET /api/v1/admin/users/<user id>/external-channel-exclusions`, and
+revert each one that applies with `DELETE` on the same path followed by
+`/<exclusion id>`. Reverting restores no link. The person links again with a
+code, or with their next Slack or Teams message when email linking can link
+them.
+
+**Take one agent from a person.** Revoke the agent on the agent's **Access**
+tab. If the person also has the agent through a team, they keep it until they
+leave that team or you revoke the team's access.
 
 **Give the agent to few people again.** Restricting or deleting a channel takes
 the agent from nobody, and neither does removing a person from a channel's

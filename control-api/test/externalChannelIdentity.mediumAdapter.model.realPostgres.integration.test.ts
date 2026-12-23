@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
+import { listExclusions, revertExclusion } from '../src/services/externalChannelExclusionService.js'
 import {
   disableIdentityByIdForUser,
   listActiveIdentitiesWithoutAccount,
@@ -1094,6 +1095,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
         const removed = await disableVerifiedMediumAccount({
           userId: row.userId,
           accountId: row.id,
+          removedBy: 'admin-fixture',
         })
         return { kind: 'removed', removed, owner: row.userId }
       }
@@ -1230,7 +1232,8 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   // Teams object id is compared lower-case); every active row has an active
   // identity of its key held by the row's person; no active identity of a
   // person who is not active; no active email identity of a key that was
-  // unlinked or removed; no preference that points at a projected row.
+  // unlinked or removed; no active identity of a person who is excluded from its
+  // workspace or tenant; no preference that points at a projected row.
   async function invariantViolations(): Promise<string[]> {
     const rowKey = `CASE wama.medium WHEN 'teams' THEN lower(wama.provider_directory_user_id)
                      ELSE wama.provider_user_id END`
@@ -1267,6 +1270,16 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
             AND lower(d.provider_account_id) = lower(a.provider_account_id)
           WHERE a.disabled_at IS NULL AND a.origin = 'email'
             AND d.disabled_reason IN ('user_unlink', 'admin_removal', 'retire')`,
+      ],
+      [
+        'active identity of an excluded person',
+        `SELECT eci.id FROM external_channel_identities eci
+           JOIN external_channel_exclusions e
+             ON e.user_id = eci.user_id AND e.reverted_at IS NULL
+            AND e.scope_kind = CASE eci.medium WHEN 'teams' THEN 'teams_tenant'
+                                 ELSE 'slack_workspace' END
+            AND lower(e.provider_scope_id) = lower(eci.provider_scope_id)
+          WHERE eci.disabled_at IS NULL`,
       ],
       [
         'preference on a projected row',
@@ -1978,7 +1991,11 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
                       userId: row.userId,
                       accountId: row.id,
                     })
-                  : await disableVerifiedMediumAccount({ userId: row.userId, accountId: row.id })
+                  : await disableVerifiedMediumAccount({
+                      userId: row.userId,
+                      accountId: row.id,
+                      removedBy: 'admin-fixture',
+                    })
               return { linked, removed }
             })()
           )
@@ -2070,19 +2087,27 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       const linkedRow = await rowOfKey(acct, 'active')
       expect(linkedRow).not.toBeNull()
       await expect(
-        disableVerifiedMediumAccount({ userId: linkedRow!.userId, accountId: linkedRow!.id })
+        disableVerifiedMediumAccount({
+          userId: linkedRow!.userId,
+          accountId: linkedRow!.id,
+          removedBy: 'admin-fixture',
+        })
       ).resolves.toBe(true)
       const removed = await pool.query<{ id: string }>(
         `SELECT id FROM external_channel_identities WHERE disabled_reason = 'admin_removal'`
       )
       expect(removed.rows).toHaveLength(1)
       // The administrator lets the person in again, so that a code links the key.
-      await pool.query(
-        `INSERT INTO external_channel_exclusions
-           (user_id, scope_kind, created_by, reverted_at, reverted_by)
-         VALUES ($1, 'all_channels', 'fixture-admin', clock_timestamp(), 'fixture-admin')`,
-        [userIds[0]]
-      )
+      const userId = userIds[0]!
+      const [exclusion, ...others] = await listExclusions(userId)
+      expect(others).toEqual([])
+      expect(exclusion).toMatchObject({
+        scope: { providerScopeId: scopeOf(medium) },
+        revertedAt: null,
+      })
+      await expect(
+        revertExclusion({ userId, exclusionId: exclusion!.id, revertedBy: 'fixture-admin' })
+      ).resolves.toBe(true)
 
       // C: a second code confirm of person 0 locks the key and is
       // held before it inserts the new one.
