@@ -178,8 +178,11 @@ describe('resolve failures of a Slack app without the email scope', () => {
     return warnSpy.mock.calls.filter(call => call[1] === message).map(call => call[0])
   }
 
-  function expectOneResolveRequestForTheSender(): void {
+  function expectOneResolveRequestForTheSender(asked: { channelProfile: boolean }): void {
     expect(resolveRequests).toHaveLength(1)
+    expect(Object.keys(resolveRequests[0] as object).includes('includeChannelProfile')).toBe(
+      asked.channelProfile
+    )
     expect(resolveRequests[0]).toMatchObject({
       providerIdentity: {
         medium: 'slack',
@@ -260,7 +263,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
     ).resolves.toEqual({ authorized: false, reason: 'error' })
 
     // Witness: the recorded 403 reached the handler through one real request.
-    expectOneResolveRequestForTheSender()
+    expectOneResolveRequestForTheSender({ channelProfile: false })
     expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
     expect(warnLines('[Main] Provider message authorization failed closed ():')).toEqual([])
     expect(reconcile).not.toHaveBeenCalled()
@@ -272,7 +275,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
     await expect(
       handleProviderMessageAuthorization({ providerIdentity: identity })
     ).resolves.toEqual({ authorized: false, reason: 'unresolved', noticeReason: 'no_match' })
-    expectOneResolveRequestForTheSender()
+    expectOneResolveRequestForTheSender({ channelProfile: false })
     expect(reconcile).toHaveBeenCalledTimes(1)
     expect(scopeLines()).toHaveLength(1)
     // Any other class keeps the site's own warn.
@@ -329,7 +332,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
           success: false,
           error: { code: 'CHANNEL_IDENTITY_CHECK_UNAVAILABLE', retryable: true },
         })
-        expectOneResolveRequestForTheSender()
+        expectOneResolveRequestForTheSender({ channelProfile: false })
         expect(otherRequests).toEqual([])
         expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
         expect(
@@ -367,7 +370,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
 
         expect(body).toEqual({ success: true, status: 'pending' })
         expect(results.get(taskId)?.response).toBe('RESULT-HELD-FOR-THE-LINKED-USER')
-        expectOneResolveRequestForTheSender()
+        expectOneResolveRequestForTheSender({ channelProfile: false })
         expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
         expect(
           warnLines('[Main] Transient error verifying identity for task result poll:')
@@ -386,7 +389,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
         handleProviderMessageAuthorization({ providerIdentity: identity })
       ).resolves.toEqual({ authorized: false, reason: 'error' })
 
-      expectOneResolveRequestForTheSender()
+      expectOneResolveRequestForTheSender({ channelProfile: false })
       expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
       expect(warnLines('[Main] Provider message authorization failed closed ():')).toEqual([])
     })
@@ -428,7 +431,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
           },
         },
       })
-      expectOneResolveRequestForTheSender()
+      expectOneResolveRequestForTheSender({ channelProfile: false })
       expect(insertAttachment).not.toHaveBeenCalled()
       expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
       expect(
@@ -531,7 +534,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
         code: 'CHANNEL_IDENTITY_CHECK_UNAVAILABLE',
         retryable: true,
       })
-      expectOneResolveRequestForTheSender()
+      expectOneResolveRequestForTheSender({ channelProfile: true })
       expect(onComplete).not.toHaveBeenCalled()
       expect(llmCalls).toHaveLength(0)
       expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
@@ -568,7 +571,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
           success: false,
           error: { code: 'WORKFLOW_RESULT_UNAUTHORIZED' },
         })
-        expectOneResolveRequestForTheSender()
+        expectOneResolveRequestForTheSender({ channelProfile: false })
         expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
         expect(warnLines(siteWarn)).toEqual([])
 
@@ -579,7 +582,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
           success: false,
           error: { code: 'WORKFLOW_RESULT_UNAUTHORIZED' },
         })
-        expectOneResolveRequestForTheSender()
+        expectOneResolveRequestForTheSender({ channelProfile: false })
         expect(warnLines(siteWarn)).toEqual([{ err: expect.any(WorkflowBrokerRequestError) }])
         expect(scopeLines()).toHaveLength(1)
       } finally {
@@ -599,7 +602,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
 
       await expect(view.prepareChannelWorkflowCallerContext()).resolves.toBeNull()
 
-      expectOneResolveRequestForTheSender()
+      expectOneResolveRequestForTheSender({ channelProfile: false })
       expect(view.workflowAccessDeniedReason).toBe('unverified_provider_identity')
       expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
       expect(warnLines(siteWarn)).toEqual([])
@@ -612,7 +615,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
 
       await expect(secondView.prepareChannelWorkflowCallerContext()).resolves.toBeNull()
 
-      expectOneResolveRequestForTheSender()
+      expectOneResolveRequestForTheSender({ channelProfile: false })
       expect(secondView.workflowAccessDeniedReason).toBe('unverified_provider_identity')
       expect(warnLines(siteWarn)).toEqual([
         { taskId: second.task.id, err: expect.any(WorkflowBrokerRequestError) },
