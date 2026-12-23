@@ -2,12 +2,12 @@ import type { K8sGateway } from '../k8s.js'
 import { lookupSlackSenderEmail } from './externalChannelIdentityService.js'
 import { lookupTeamsMemberEmail } from './teamsMemberLookup.js'
 import {
+  readAccessibleSlackChannel,
   removeSlackAssociations,
-  userCanAccessSlackCommunicationChannel,
 } from './workflowApprovalMediumSlackVerificationService.js'
 import {
+  readAccessibleTeamsChannel,
   removeTeamsAssociations,
-  userCanAccessTeamsCommunicationChannel,
 } from './workflowApprovalMediumTeamsVerificationService.js'
 
 /** The neutral identity key `(medium, providerScopeId, providerAccountId)`. */
@@ -36,6 +36,24 @@ export type ExternalChannelChannelAccessParams = {
   hostRef: string
   channelName: string
   channelNamespace: string
+}
+
+/** The parts of a CommunicationChannel the shared external-channel functions use. */
+export type ChannelResource = {
+  metadata?: {
+    annotations?: Record<string, string>
+    name?: string
+    namespace?: string
+  }
+  spec?: {
+    access?: unknown
+    credentialsSecretRef?: { name?: string }
+    hostRef?: unknown
+    slack?: unknown
+    slackSettings?: unknown
+    teams?: unknown
+    teamsSettings?: unknown
+  }
 }
 
 /** The inputs of member 5 (`lookupSenderEmail`). */
@@ -79,7 +97,12 @@ export type ExternalChannelMediumAdapter = {
   medium: ExternalChannelMedium
   identityKey(input: ExternalChannelIdentityInput): ExternalChannelIdentityKey | null
   accountRowKey: ExternalChannelAccountRowKey
-  canAccessChannel(params: ExternalChannelChannelAccessParams): Promise<boolean>
+  /**
+   * The channel, read once, when the person may talk to its agent; `null` when
+   * the channel is missing, serves another medium or Host, or refuses the
+   * person. Every other read error propagates.
+   */
+  readAccessibleChannel(params: ExternalChannelChannelAccessParams): Promise<ChannelResource | null>
   lookupSenderEmail(ctx: ExternalChannelLookupContext): Promise<ExternalChannelLookupOutcome>
   removeChannelAssociations(params: ExternalChannelRemoveChannelAssociationsParams): Promise<void>
   claimsReflessBindingsByRow: boolean
@@ -106,8 +129,8 @@ export const slackChannelMediumAdapter: ExternalChannelMediumAdapter = {
       return input.providerUserId
     },
   },
-  canAccessChannel(params) {
-    return userCanAccessSlackCommunicationChannel(params)
+  readAccessibleChannel(params) {
+    return readAccessibleSlackChannel(params)
   },
   async lookupSenderEmail(ctx) {
     const scopeId = trimmed(ctx.providerWorkspaceId)
@@ -173,8 +196,8 @@ export const teamsChannelMediumAdapter: ExternalChannelMediumAdapter = {
       return objectId || null
     },
   },
-  canAccessChannel(params) {
-    return userCanAccessTeamsCommunicationChannel(params)
+  readAccessibleChannel(params) {
+    return readAccessibleTeamsChannel(params)
   },
   lookupSenderEmail(ctx) {
     return lookupTeamsMemberEmail(ctx)
