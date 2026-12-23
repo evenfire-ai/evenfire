@@ -24,7 +24,8 @@
 //     what it says each mention is and the channels whose name it asked for
 //     (expectNames), the Slack reads
 //     and account checks the fake served (expectSlackCalls), the failure
-//     reply as the only post in the scenario's channel (expectReadFailure), and
+//     reply as the only post in the scenario's channel (expectReadFailure) and
+//     whether it asks for the message again (expectReplyAsk), and
 //     that no context_read_failed reply was sent in the channel of a scenario
 //     that must forward. Every
 //     channel-reader users.info lookup (POST) must be an expected account check
@@ -226,6 +227,10 @@ function contextFailures(results, scenario, witness, fakeRecords) {
     if (posts.length !== 1 || posts[0].replyClass !== named) {
       failures.push(
         `expected one ${named} reply in ${scenario.channel}, saw ${JSON.stringify(posts.map(record => record.replyClass ?? null))}`
+      )
+    } else if (posts[0].replyAsk !== scenario.expectReplyAsk) {
+      failures.push(
+        `expected the reply in ${scenario.channel} to ask for the ${scenario.expectReplyAsk ?? 'mention'} again, saw ${posts[0].replyAsk ?? 'mention'}`
       )
     }
   } else {
