@@ -16,6 +16,7 @@ import {
   teamsCardPress,
   teamsChannelPost,
   teamsMessageEdit,
+  teamsOtherBotMention,
   teamsOwnMention,
   teamsPersonalMessage,
   teamsThreadReply,
@@ -135,6 +136,9 @@ const ACT_SITES: ActSite[] = [
 ]
 const TARGET_IGNORED = capturedTarget('ignored')
 const TARGET_THREAD_REPLIES = capturedTarget('thread-replies')
+const TARGET_OPENING_MENTION = capturedTarget('opening-mention')
+const TARGET_OPENING_EMPTY = capturedTarget('opening-empty')
+const TARGET_OPENING_FAILED = capturedTarget('opening-failed')
 const TARGET_FAILED_THREAD = capturedTarget('failed-thread')
 const TARGET_DECISION_TWICE = capturedTarget('decision-twice')
 
@@ -262,9 +266,14 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     authenticated: boolean,
     readerCfg: ReaderConfig = cfg
   ): Promise<WebhookAnswer> {
-    return post(readerCfg, `/webhooks/teams/${encodeURIComponent(target.targetId)}`, JSON.stringify(activity), {
-      authorization: authenticated ? AUTHENTICATED_TEAMS_HEADER : UNAUTHENTICATED_TEAMS_HEADER,
-    })
+    return post(
+      readerCfg,
+      `/webhooks/teams/${encodeURIComponent(target.targetId)}`,
+      JSON.stringify(activity),
+      {
+        authorization: authenticated ? AUTHENTICATED_TEAMS_HEADER : UNAUTHENTICATED_TEAMS_HEADER,
+      }
+    )
   }
 
   function deliverTelegram(
@@ -313,6 +322,9 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
         ...ACT_SITES.map(site => site.target),
         TARGET_IGNORED,
         TARGET_THREAD_REPLIES,
+        TARGET_OPENING_MENTION,
+        TARGET_OPENING_EMPTY,
+        TARGET_OPENING_FAILED,
         TARGET_FAILED_THREAD,
         TARGET_DECISION_TWICE,
       ],
@@ -376,9 +388,9 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
   // (1) R238, L-204.
   it('Teams: unauthenticated requests on a valid target spend no bucket', async () => {
     for (let request = 0; request < MAX + 2; request += 1) {
-      expect(await deliverTeams(TARGET_UNAUTHENTICATED, teamsMessage(nextActivityId()), false)).toEqual(
-        TEAMS_REFUSED
-      )
+      expect(
+        await deliverTeams(TARGET_UNAUTHENTICATED, teamsMessage(nextActivityId()), false)
+      ).toEqual(TEAMS_REFUSED)
     }
     expect(resolveCallsFor(TARGET_UNAUTHENTICATED)).toBe(MAX + 2)
 
@@ -460,9 +472,14 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     const oversize = 'x'.repeat(1024 * 1024 + 1)
     for (let request = 0; request < MAX; request += 1) {
       expect(
-        await post(cfg, `/webhooks/teams/${encodeURIComponent(TARGET_OVERSIZE.targetId)}`, oversize, {
-          authorization: AUTHENTICATED_TEAMS_HEADER,
-        })
+        await post(
+          cfg,
+          `/webhooks/teams/${encodeURIComponent(TARGET_OVERSIZE.targetId)}`,
+          oversize,
+          {
+            authorization: AUTHENTICATED_TEAMS_HEADER,
+          }
+        )
       ).toEqual({ status: 413, body: { error: 'payload_too_large' } })
     }
     expect(resolveCallsFor(TARGET_OVERSIZE)).toBe(0)
@@ -505,9 +522,7 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     for (let request = 0; request < MAX; request += 1) {
       expect(await deliverTeams(TARGET_A, teamsMessage(nextActivityId()), true)).toEqual(ACCEPTED)
     }
-    expect(await deliverTeams(TARGET_A, teamsMessage(nextActivityId()), true)).toEqual(
-      RATE_LIMITED
-    )
+    expect(await deliverTeams(TARGET_A, teamsMessage(nextActivityId()), true)).toEqual(RATE_LIMITED)
     expect(await deliverTeams(TARGET_B, teamsMessage(nextActivityId()), true)).toEqual(ACCEPTED)
     await waitForHandoffs(channelReader, MAX + 1)
     expect(handoffsTo(TARGET_A)).toHaveLength(MAX)
@@ -614,6 +629,54 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     }
     const past = teamsChannelPost({ id: nextActivityId() })
     expect(await deliverTeams(TARGET_THREAD_REPLIES, past, true)).toEqual(RATE_LIMITED)
+  })
+
+  it('Teams: a mention that opens a thread spends once, and past the budget starts no follow-up', async () => {
+    const opening = () => teamsChannelPost({ id: nextActivityId() })
+    for (let act = 0; act < MAX; act += 1) {
+      expect(await deliverTeams(TARGET_OPENING_MENTION, opening(), true)).toEqual(ACCEPTED)
+    }
+    // Witness: each accepted mention asked control-api to open its thread.
+    const asked = () => controlApi.teamsThreadRequests.map(request => request.body.opensThread)
+    expect(asked()).toEqual(Array(MAX).fill(true))
+
+    expect(await deliverTeams(TARGET_OPENING_MENTION, opening(), true)).toEqual(RATE_LIMITED)
+    expect(asked()).toHaveLength(MAX)
+  })
+
+  it('Teams: a mention with no other text that opens a thread spends', async () => {
+    const opening = () =>
+      teamsChannelPost({ id: nextActivityId(), text: `<at>${TEAMS_ACTIVITY.botName}</at>` })
+    for (let act = 0; act < MAX; act += 1) {
+      expect(await deliverTeams(TARGET_OPENING_EMPTY, opening(), true)).toEqual(IGNORED)
+    }
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
+
+    expect(await deliverTeams(TARGET_OPENING_EMPTY, opening(), true)).toEqual(RATE_LIMITED)
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
+  })
+
+  it('Teams: a mention that opens a thread spends when the thread call fails', async () => {
+    controlApi.setTeamsThreadResponse(TARGET_OPENING_FAILED.targetId, {
+      status: 502,
+      body: { error: 'fixture_refusal' },
+    })
+    const opening = () =>
+      teamsChannelPost({
+        id: nextActivityId(),
+        text: `<at>${TEAMS_ACTIVITY.botName}</at> <at>${TEAMS_ACTIVITY.otherBotName}</at> hello`,
+        entities: [teamsOwnMention(), teamsOtherBotMention()],
+      })
+    for (let act = 0; act < MAX; act += 1) {
+      expect(await deliverTeams(TARGET_OPENING_FAILED, opening(), true)).toEqual({
+        status: 502,
+        body: { error: 'teams_thread_participation_failed' },
+      })
+    }
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
+
+    expect(await deliverTeams(TARGET_OPENING_FAILED, opening(), true)).toEqual(RATE_LIMITED)
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
   })
 
   it('Teams: a reply whose thread state is unknown spends no budget', async () => {

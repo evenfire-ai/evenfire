@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import { isApprovalTextCommand } from './approvalTextCommand.js'
 import {
   type ChannelReaderHandoffResult,
   type SlackTargetHandoffContext,
@@ -10,7 +11,6 @@ import {
   handoffTeamsFileConsentToChannelReader,
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
-import { isApprovalTextCommand } from './approvalTextCommand.js'
 import {
   SLACK_ACK_BUDGET_MS,
   SLACK_HANDOFF_RESERVE_MS,
@@ -47,6 +47,8 @@ import {
   slackEventIsVerifyCommand,
   slackEventReadsBotUserId,
   teamsAction,
+  teamsActivityId,
+  teamsConversationMessageId,
   teamsSourceMessageId,
 } from './decisionHandler.js'
 import { readerLogger } from './logger.js'
@@ -60,8 +62,6 @@ import { mentionsOwnBot, scanSlackMentions, withoutOwnMentions } from './slackMe
 import {
   type TeamsThreadQuestion,
   planTeamsActivity,
-  teamsActivityId,
-  teamsConversationMessageId,
   teamsMessageIsForBot,
   teamsQuestionIsOptional,
 } from './teamsAddressing.js'
@@ -884,10 +884,15 @@ export function createServer(cfg = config): http.Server {
       }
       // A Teams request consumes its target's bucket once, and only where the reader acts
       // on it: right before a hand-off or a decision submission, and before the seen mark,
-      // so a refused activity is handled when it is delivered again. Activities the reader
-      // ignores spend nothing.
+      // so a refused activity is handled when it is delivered again. A mention that opens a
+      // thread consumes it earlier, before control-api is asked: the question records the
+      // follow-up, which a refused mention must not start. Activities the reader ignores
+      // spend nothing, except such a mention without any other content.
+      let teamsRateLimitCharged = false
       const teamsRateLimited = (): boolean => {
         if (!auth.teamsTarget) throw new Error('teams_rate_limit_without_authenticated_target')
+        if (teamsRateLimitCharged) return false
+        teamsRateLimitCharged = true
         if (rateLimitAllowed(cfg, `teams:${auth.teamsTarget.targetId}`)) return false
         writeJson(res, 429, { error: 'rate_limited' })
         return true
@@ -1005,6 +1010,7 @@ export function createServer(cfg = config): http.Server {
         if (plan.kind === 'message') {
           let threadState: ThreadState | null = null
           if (plan.thread !== null) {
+            if (plan.thread.opensThread && teamsRateLimited()) return
             stage = 'thread_participation'
             const read = await readTeamsThreadState(
               cfg,
@@ -1019,7 +1025,8 @@ export function createServer(cfg = config): http.Server {
             threadState = read.threadState
           }
           // No `await` from here to the start of the hand-off or the submission: the
-          // charge, the seen mark and the act are one step for overlapping deliveries.
+          // seen mark and the act, and the charge unless it was made above, are one step
+          // for overlapping deliveries.
           stage = 'normalize'
           if (!teamsMessageIsForBot(plan, threadState)) {
             writeJson(res, 200, { ok: true, ignored: true })

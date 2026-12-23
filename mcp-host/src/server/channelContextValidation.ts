@@ -1,4 +1,10 @@
-import type { ChannelContext, ChannelContextAuthor, ChannelContextNoticeKind } from './types'
+import type {
+  ChannelContext,
+  ChannelContextAuthor,
+  ChannelContextNoticeKind,
+  ChannelMention,
+  ChannelMentionKind,
+} from './types'
 
 /**
  * N_max (1000 read messages, channel-reader `MAX_SLACK_CONTEXT_MAX_MESSAGES`)
@@ -8,11 +14,12 @@ export const CHANNEL_CONTEXT_MAX_MESSAGES = 1_001
 /** Upper bound on the UTF-8 bytes of all message texts of one context. */
 export const CHANNEL_CONTEXT_MAX_TEXT_BYTES = 1_100_000
 
-// AUTHORS and NOTICE_KINDS are closed sets that mirror channel-reader's
-// `SlackContextAuthor` and `SLACK_NOTICE_KINDS` (channel-reader/src/slackContextRead.ts).
-// A value outside them fails validateChannelContext, and handleMessageRoute (routes.ts)
-// answers 400 for the whole message, so the turn does not run. A release that adds an
-// author or notice kind deploys mcp-host first, then channel-reader.
+// AUTHORS, NOTICE_KINDS and MENTION_KINDS are closed sets that mirror channel-reader's
+// `SlackContextAuthor` and `SLACK_NOTICE_KINDS` (channel-reader/src/slackContextRead.ts)
+// and `SlackMentionKind` (channel-reader/src/slackNames.ts). For a value outside them
+// handleMessageRoute (routes.ts) answers 400 for the whole message, so the turn does not
+// run. A release that adds an author, notice or mention kind deploys mcp-host first, then
+// channel-reader.
 const AUTHORS: ReadonlySet<ChannelContextAuthor> = new Set<ChannelContextAuthor>([
   'member',
   'workspace_member',
@@ -29,6 +36,24 @@ const NOTICE_KINDS: ReadonlySet<ChannelContextNoticeKind> = new Set<ChannelConte
   'workflow_run_completed',
   'plugin_notification',
 ])
+
+const MENTION_KINDS: ReadonlySet<ChannelMentionKind> = new Set<ChannelMentionKind>([
+  'person',
+  'bot',
+  'self',
+  'channel',
+  'user_group',
+  'unknown',
+])
+
+/** Most entries of one `mentions` list; channel-reader cuts its lists here. */
+export const CHANNEL_MENTIONS_MAX = 50
+
+/**
+ * Code points of a name channel-reader sends (`senderName`, `authorName`, and
+ * the `text` of a mention after its `@` or `#`).
+ */
+export const CHANNEL_NAME_MAX_CODE_POINTS = 80
 
 /** Characters that end a line of the rendered block (X8 renders one line per message). */
 export const CHANNEL_CONTEXT_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
@@ -55,13 +80,47 @@ function isCount(value: unknown): value is number {
 }
 
 /**
+ * A name of 1 to {@link CHANNEL_NAME_MAX_CODE_POINTS} code points. Its characters
+ * are not checked: every place that shows a name quotes it.
+ */
+export function isChannelName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    // A code point has at most two units, so a longer string needs no count.
+    value.length <= 2 * CHANNEL_NAME_MAX_CODE_POINTS &&
+    [...value].length <= CHANNEL_NAME_MAX_CODE_POINTS
+  )
+}
+
+/**
+ * A `mentions` list: at most {@link CHANNEL_MENTIONS_MAX} entries of a known
+ * kind, whose `text` is one character (`@` or `#`) and a name. Which character
+ * stands first is not checked: the text is shown quoted.
+ */
+export function isChannelMentions(value: unknown): value is ChannelMention[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= CHANNEL_MENTIONS_MAX &&
+    value.every(
+      entry =>
+        isRecord(entry) &&
+        MENTION_KINDS.has(entry.kind as ChannelMentionKind) &&
+        typeof entry.text === 'string' &&
+        isChannelName(entry.text.slice(1))
+    )
+  )
+}
+
+/**
  * Checks the shape of `IncomingMessage.channelContext` (the `slack.context.v1`
  * body channel-reader builds): kind, scope, author enum, field types, each
  * `ts` and `authorId` in Slack's id form (so neither can forge a line of the
- * rendered block), at most one `root` and only on thread scope (the renderer
+ * rendered block), the length of each `authorName`, at most one `root` and only on thread scope (the renderer
  * shows one root), at most {@link CHANNEL_CONTEXT_MAX_MESSAGES} messages and
- * {@link CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes of text. Pure: it imports
- * no configuration and no logger, so it can run on any built body.
+ * {@link CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes of text, and the
+ * `mentions` list ({@link isChannelMentions}). Pure: it imports no
+ * configuration and no logger, so it can run on any built body.
  */
 export function validateChannelContext(value: unknown): ChannelContextValidation {
   if (!isRecord(value)) return { ok: false, reason: 'channelContext must be an object' }
@@ -114,6 +173,12 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
     if (!SLACK_MESSAGE_TS.test(entry.ts) || !SLACK_USER_ID.test(entry.authorId)) {
       return { ok: false, reason: 'channelContext message ts and authorId must be Slack ids' }
     }
+    if (entry.authorName !== undefined && !isChannelName(entry.authorName)) {
+      return {
+        ok: false,
+        reason: `channelContext message authorName must have 1 to ${CHANNEL_NAME_MAX_CODE_POINTS} characters`,
+      }
+    }
     if (!AUTHORS.has(entry.author as ChannelContextAuthor)) {
       return { ok: false, reason: 'channelContext message author is not a known author' }
     }
@@ -138,6 +203,12 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
         ok: false,
         reason: `channelContext text must not exceed ${CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes`,
       }
+    }
+  }
+  if (value.mentions !== undefined && !isChannelMentions(value.mentions)) {
+    return {
+      ok: false,
+      reason: `channelContext.mentions must be at most ${CHANNEL_MENTIONS_MAX} mentions of a known kind`,
     }
   }
   return { ok: true, value: value as unknown as ChannelContext }

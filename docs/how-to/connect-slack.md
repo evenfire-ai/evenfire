@@ -21,17 +21,17 @@ send to link your account.
    **From scratch**, and pick the workspace.
 2. Under **OAuth & Permissions**, add these **Bot Token Scopes**:
 
-   | Scope                                                              | Used for                                                                                                                                                                                                                                                                                                          |
-   | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `app_mentions:read`                                                | receiving `app_mention` events                                                                                                                                                                                                                                                                                    |
-   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a mention (`conversations.history`, `conversations.replies`)                                                                                                                                             |
-   | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)                                                                                                                                                                                                                                                   |
-   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)                                                                                                                                                                                                                                               |
-   | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)                                                                                                                                                                                                                                                           |
-   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)                                                                                                                                                                                                                                                 |
-   | `users:read`                                                       | naming DM conversations at link time, telling full members from guests in the conversation read, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
-   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer)                                                                                                                                                              |
-   | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`)                                                                                                                                                                            |
+   | Scope                                                              | Used for                                                                                                                                                                                                                                                                                                                                                       |
+   | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `app_mentions:read`                                                | receiving `app_mention` events                                                                                                                                                                                                                                                                                                                                 |
+   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a mention (`conversations.history`, `conversations.replies`)                                                                                                                                                                                          |
+   | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)                                                                                                                                                                                                                                                                                                |
+   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)                                                                                                                                                                                                                                                                                            |
+   | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)                                                                                                                                                                                                                                                                                                        |
+   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time, and the name of a channel that a message mentions (`conversations.info`)                                                                                                                                                                                                                                           |
+   | `users:read`                                                       | naming DM conversations at link time, telling full members from guests in the conversation read, giving the agent names instead of Slack IDs, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
+   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer)                                                                                                                                                                                                           |
+   | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`)                                                                                                                                                                                                                         |
 
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
    the `groups` entries if only public channels are in play.
@@ -833,6 +833,63 @@ model along with the message, as context only.
   up to 10 minutes; an expired entry stays in `channel-reader`'s memory until the
   sender is looked up again, the 5,000-entry bound pushes out the oldest entry,
   or the Slack adapter connects or disconnects; all entries are lost on restart.
+- **Names instead of Slack IDs.** On every Slack message, in a DM too,
+  `channel-reader` gives the agent the name of the sender, and replaces each
+  person, app, channel and user group mentioned in the text with its name. In a
+  conversation read it does the same for the authors and the texts of the
+  messages it includes; messages left out are not named. A person or app is
+  shown with its Slack display name, else its full name, else as
+  `unnamed account`; when two of them share a name in one message, the second is
+  shown with ` (2)`. A private channel other than the one being read is shown as
+  `a private channel` unless Slack sent its name with the mention, and a channel
+  whose name Slack did not give as `a channel`. A user group is not looked up: it
+  is shown with the name Slack sent with the mention, else as `a group`. A
+  channel is looked up only when a mention of it came without a name.
+
+  **What each mention is.** Beside the texts, `channel-reader` tells the agent
+  what each mention shown by name is: a person, a bot, the agent's own app, a
+  channel or a user group. It lists the first 50 of the message and the first 50
+  of a conversation read. Person or bot comes from the same `users.info` answers
+  (`is_bot`), and the agent's own app from the `auth.test` call made when the app
+  connects, so no extra call is made. An account whose kind Slack did not give
+  is marked unknown, never a person. The list does not say whether a bot is another
+  Evenfire app. `<!here>`, `<!channel>` and `<!everyone>` stay as Slack sent them
+  and are not listed. In a channel or a thread, a mention of the app at the start
+  of a message is removed from the text the agent gets. When a conversation read
+  goes with that message and any mention is listed, the model is told that the
+  message mentions it.
+
+  The names come from `users.info` and `conversations.info`, with scopes the
+  manifest already requests. One message asks for at most 50 people, counted
+  together with the account checks above, and at most 10 channels, and waits at
+  most 3 seconds. A name that does not arrive never fails the message: the agent
+  gets the texts above instead, and `channel-reader` logs one warning
+  (`slack_name_lookup_incomplete`) with counts and error codes, without IDs or
+  names. The sender is asked for first, then the authors of the conversation read,
+  then the people mentioned, so in a channel with many authors a person the
+  message mentions can be left as `unnamed account`. A name is kept in memory for
+  up to 24 hours, so a person who changes their name can be shown with the old one
+  until then, and a public channel that becomes private can still be shown by
+  name.
+
+  The 50 people are counted per message. Many messages in the same minute that
+  name people not asked for before can use up Slack's rate limit for
+  `users.info`, which the account checks share. A sender those checks get no
+  answer about is left out of the read and counted. A person the read leaves out,
+  such as a guest, can still be shown by name when the message, or a message the
+  read includes, mentions them.
+
+  A name is not an identity: anyone can choose any display name. The model is
+  told so on every Slack turn. Access and approvals use the Slack ID, never a
+  name. Workflow checks read the original text, without the names
+  `channel-reader` puts in. That text can still hold a name Slack sent in it,
+  such as the author of a forwarded message. What a mention is serves the model
+  only: no check reads it.
+
+- **Threads are read only from inside.** A top-level mention does not read the
+  replies inside the channel's threads, except those also sent to the channel.
+  The model is told that replies inside threads are not included, and to ask to be
+  mentioned inside the thread when someone asks about one.
 - **Who is included.** A message is passed to the model only when its sender is
   one of:
   - a member: a Slack user of this workspace linked to an active Evenfire user
@@ -866,6 +923,8 @@ model along with the message, as context only.
   answer. The model sees
   one line that counts them:
   `(<n> messages from senders who are not full workspace members or listed bots, or were not checked, omitted)`.
+  The model is told to keep that line to itself and, when the gap matters to its
+  answer, to say in plain words that part of the conversation may not be visible.
   Posts of Evenfire apps that carry
   a notice marker (a Block Kit block whose `block_id` is
   `evenfire_notice:<kind>`: approval requests, approval decisions, workflow
@@ -987,8 +1046,10 @@ only when the Host card can store a lasting grant
 | **Deny**           | `tool:d:…` | Cancels the call and blocks that tool name until it is approved                                                                                                                                  |
 
 In auto, a `shell_exec` call that the shell classifier did not approve posts
-the shell card instead (`shellCardMessageOptions`). Its text ends with
-"/approve allows this command once." In a Telegram group or supergroup that
+the shell card instead (`shellCardMessageOptions`). In a one-to-one chat its
+text ends with "/approve allows this command once." In a Slack or Teams
+conversation with several people, where a typed command must mention the bot, no
+sentence is added and the buttons remain. In a Telegram group or supergroup that
 sentence names the bot: "/approve@<bot username> allows this command once.";
 when the bot's username is not known, no sentence is added and the buttons
 remain.
@@ -1150,10 +1211,20 @@ message to classify. An older `channel-reader` with a newer `mcp-host` runs
 turns as before, without the read. The release needs no reinstall of the Slack
 app.
 
-Any later release that adds an author kind or a notice kind to
-`slack.context.v1` deploys `mcp-host` before `channel-reader`: an `mcp-host`
-that does not know the kind refuses the whole message with 400, and the turn
-does not run.
+The release that adds names (see **Names instead of Slack IDs** in the same
+section) deploys `mcp-host` before `channel-reader`. An older `mcp-host` ignores
+the names a new `channel-reader` sends for the sender and the authors. It does
+show the names already placed in the texts of the conversation read, beside
+author IDs, and does not tell the model that a name proves nothing. It also
+ignores the lists that say what each mention is. Updating `mcp-host` first
+avoids this. The reader (`workflow-approval-request-reader`) goes after
+`channel-reader`: when a forwarded message carries its author's ID but no name, it
+writes the author as a mention, which an older `channel-reader` passes to the
+model as `<@U…>`. The release needs no reinstall of the Slack app either.
+
+Any later release that adds an author kind, a notice kind or a mention kind
+deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
+kind refuses the whole message with 400, and the turn does not run.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third
@@ -1303,7 +1374,7 @@ you catch a wrong Request URL.
 | Retrying in Slack changes nothing                                                                | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Nothing arrives at all                                                                           | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Slack cannot verify the Request URL                                                              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `Ignoring unauthorized slack message`                                                            | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, add them on the channel's page or, if it is open to everyone, give them the agent on the agent's page.                                                                                                                                                                                                                                                                                  |
+| `Ignoring unauthorized slack message`                                                            | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, add them on the channel's page or, if it is open to everyone, give them the agent on the agent's page.                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | The sender gets "Messages and button clicks sent here are not reaching the assistant right now." | `channel-reader` could not find out whether the sender is authorized, so it did not process the message; the sender has to send it again. Slack shows the notice only to the sender, at most once a minute in each conversation. The log has `provider_authorization_undecided`, with the cause in an earlier line: `provider_authorization_failed` (no usable answer from mcp-host), `provider_authorization_not_ok` (with the HTTP status), or `provider_authorization_body_undecided` (mcp-host answered without a decision: read the mcp-host log). When the sender is not linked yet, check the email lookup too: the channel lacks `users:read.email` (its edit page names the scope), or control-api logs `slack email lookup failed` with the reason in `providerError`                                                                                                                                                                                     |
 | App answers only when tagged                                                                     | In a channel or group DM the app answers a message that mentions it, or a reply in a thread it follows alone. In a thread another of our apps also follows, or in a message that names another bot, mention the app.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Missing message events                                                                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |

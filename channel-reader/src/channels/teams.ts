@@ -92,6 +92,8 @@ type TeamsActivityResponse = {
 export class TeamsActivityError extends Error {
   readonly status: number | null
   readonly providerCode: string | null
+  /** `providerCode` under the name `caughtErrorSummary` logs; absent without one. */
+  readonly code?: string
 
   constructor(
     message: string,
@@ -103,6 +105,7 @@ export class TeamsActivityError extends Error {
     this.name = 'TeamsActivityError'
     this.status = status
     this.providerCode = providerCode
+    if (providerCode !== null) this.code = providerCode
   }
 }
 

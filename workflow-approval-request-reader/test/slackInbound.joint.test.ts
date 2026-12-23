@@ -625,7 +625,7 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
             'R22.13',
             shareMessage!,
             shareAppMention!,
-            ', please check\n\nForwarded message from fixture-author (U0PERSON001):\nthe forwarded text',
+            ', please check\n\nForwarded message from fixture-author:\nthe forwarded text',
           ],
           ['R22.15', fileMessage!, fileAppMention!, ''],
         ]

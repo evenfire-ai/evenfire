@@ -225,7 +225,7 @@ export async function handoffTeamsMessageToChannelReader(
     providerChannelType?: string | null
   },
   mentionedTargetBot: boolean
-):Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
+): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
   const channelRef = splitCommunicationChannelRef(target.communicationChannelRef)
   if (!channelRef) return { ok: false, status: 400, error: 'invalid_communication_channel_ref' }
   const hasAttachments = Array.isArray(command.attachments) && command.attachments.length > 0

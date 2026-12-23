@@ -372,6 +372,15 @@ function slackApprovalDecisionNoticeBlock(text: string) {
 
 type ResolvedTeamsTarget = Extract<Awaited<ReturnType<typeof resolveTeamsTarget>>, { ok: true }>
 
+/**
+ * What Bot Framework says of a refused post. Its error is `{ code, message }`: only the
+ * code is passed on. An error that is a string is passed as it is.
+ */
+function teamsProviderError(error: unknown, status: number): string {
+  const code = typeof error === 'string' ? error : recordString(asRecord(error), 'code')
+  return code || `http_${status}`
+}
+
 /** The message a Teams channel thread hangs from: the `;messageid=` of its conversation id. */
 function teamsThreadRootId(conversationId: string): string | null {
   const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
@@ -586,6 +595,14 @@ function isBoundedString(value: unknown, maxChars: number): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= maxChars
 }
 
+/**
+ * A bounded id that can be one segment of a Graph path. `encodeURIComponent` leaves
+ * `.` and `..` as they are, and a URL drops them together with the segments around.
+ */
+function isGraphPathId(value: unknown, maxChars: number): value is string {
+  return isBoundedString(value, maxChars) && value !== '.' && value !== '..'
+}
+
 /** The value when it has exactly the fields of a `TeamsThreadSender`, else null. */
 function teamsThreadSender(value: unknown): TeamsThreadSender | null {
   const sender = recordWithFields(value, TEAMS_THREAD_SENDER_FIELDS)
@@ -608,8 +625,8 @@ function teamsThreadMessage(value: unknown): TeamsThreadMessage | null {
   const body = recordWithFields(value, TEAMS_THREAD_MESSAGE_FIELDS)
   if (!body) return null
   const { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, opensThread } = body
-  if (!isBoundedString(channelId, TEAMS_CHANNEL_ID_MAX_CHARS)) return null
-  if (!isBoundedString(rootId, TEAMS_THREAD_ROOT_ID_MAX_CHARS)) return null
+  if (!isGraphPathId(channelId, TEAMS_CHANNEL_ID_MAX_CHARS)) return null
+  if (!isGraphPathId(rootId, TEAMS_THREAD_ROOT_ID_MAX_CHARS)) return null
   if (teamGroupId !== null && !(typeof teamGroupId === 'string' && UUID_RE.test(teamGroupId))) {
     return null
   }
@@ -666,9 +683,10 @@ class TeamsThreadParticipationError extends Error {
  *
  * At most three statements run on the participation table; the access check's
  * reads and writes are its own. A failed statement, target read or author read,
- * an access check that could not be decided, and an expired deadline, throw
- * `TeamsThreadParticipationError`: never `none`, never `sole`. Rows already
- * committed stay.
+ * an access check that could not be decided, and a deadline that expired with a
+ * step still to do, throw `TeamsThreadParticipationError`: never `none`, never
+ * `sole`. Rows already committed stay. When every step finished, the state is
+ * answered, also past the deadline.
  */
 async function teamsThreadParticipation(input: {
   gateway: K8sGateway
@@ -821,7 +839,6 @@ async function teamsThreadParticipation(input: {
     await step('teams_thread_participation_failed', () => markThreadShared(pool, key))
     state = 'shared'
   }
-  checkDeadline()
   return state
 }
 
@@ -965,12 +982,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         )
         const body = (await response.json().catch(() => ({}))) as {
           id?: string
-          error?: string
+          error?: unknown
         }
         if (!response.ok) {
           res.status(502).json({
             error: 'teams_update_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: teamsProviderError(body.error, response.status),
           })
           return
         }
@@ -1047,12 +1064,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         })
         const body = (await response.json().catch(() => ({}))) as {
           id?: string
-          error?: string
+          error?: unknown
         }
         if (!response.ok) {
           res.status(502).json({
             error: 'teams_send_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: teamsProviderError(body.error, response.status),
           })
           return
         }

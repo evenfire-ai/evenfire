@@ -12,6 +12,7 @@ import { sourceMessageForResume } from '../../../../agent/sourceMessageForResume
 import { prepareStatements } from '../../../../db/statements'
 import type { PendingApprovalRow } from '../../../../db/worker/protocol'
 import { referencedFilePins } from '../../../../internalTools/gfs'
+import type { IncomingMessage } from '../../../../server'
 import type { ResumeSourceMessage } from '../../../types'
 import { ConversationManager } from '../../conversation'
 import { reconstructPendingApproval } from '../reconstruct'
@@ -172,6 +173,55 @@ describe('#666 R4-M2 — source message resume round-trip', () => {
     expect(file?.digest?.hex).toBe(admission.attachments?.[0]?.digest?.hex)
     expect(file?.detectedMediaType).toBe('text/plain')
     expect(file).not.toHaveProperty('dataBase64')
+  })
+
+  it('names: keeps senderName, readableContent and mentions, and a row without them gives none', async () => {
+    handle = makeSqliteStore()
+    const manager = new ConversationManager(handle.store)
+    const statements = prepareStatements(handle.worker.db)
+    const base = {
+      content: 'tell <@U0MEMBER002>',
+      channelType: 'slack',
+      channelId: 'C0CONTEXT',
+      sender: 'U0SENDER',
+      timestamp: '2026-12-06T10:00:15.000Z',
+      messageId: '1765000015.000400',
+      hostRef: 'ns/host-a',
+    } as const
+    const names: Partial<IncomingMessage> = {
+      senderName: 'Ana "A." López',
+      readableContent: 'tell @Bruno Díaz',
+      mentions: [{ kind: 'person', text: '@Bruno Díaz' }],
+    }
+
+    async function resumed(sessionKey: string, incoming: IncomingMessage) {
+      const conv = await manager.getOrCreate(sessionKey, { channelType: 'slack' })
+      await manager.startTurn(conv, incoming.content, `task-${sessionKey}`)
+      await handle!.store.persistSuspend(conv, {
+        request_id: `req-${sessionKey}`,
+        tool_name: 'internal__do',
+        parameters: {},
+        description: 'Approve internal__do',
+        tool_call_id: `call-${sessionKey}`,
+        context_snapshot: [],
+        sourceMessage: sourceMessageForResume(incoming),
+        task_budget: {
+          elapsedActiveMs: 0,
+          iterationsUsed: 1,
+          durationMs: 86400000,
+          maxIterations: 1000,
+        },
+      })
+      const row = statements.selectPendingApprovalBySession.get(conv.id) as PendingApprovalRow
+      return reconstructPendingApproval(row).sourceMessage
+    }
+
+    expect(await resumed('user-a:slack:C0CONTEXT:default', { ...base, ...names })).toEqual({
+      ...base,
+      ...names,
+    })
+    // The row an older Host wrote has none of the keys.
+    expect(await resumed('user-b:slack:C0CONTEXT:default', { ...base })).toEqual(base)
   })
 
   it('rebuilds the file version pins on the cold-start listing without the attachment bytes', async () => {
