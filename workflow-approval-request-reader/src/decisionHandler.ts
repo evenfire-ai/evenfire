@@ -781,9 +781,13 @@ const SLACK_USER_ID = /^[UW][A-Z0-9]+$/
  * The first line of a forwarded block. It names the author when the share carries a name.
  * With a user id alone it carries a mention of that user, which channel-reader replaces
  * with the name Slack gives. Any other author id says nothing to a reader and is left out.
+ *
+ * The author chose the name, so it loses its angle brackets: a name such as `<@U…>` would
+ * be replaced with another person's name, or count as a mention of this bot.
  */
 function slackShareHeader(share: SlackSharedMessage): string {
-  if (share.authorName) return `Forwarded message from ${share.authorName}:`
+  const authorName = share.authorName.replace(/[<>]/g, '').trim()
+  if (authorName) return `Forwarded message from ${authorName}:`
   if (SLACK_USER_ID.test(share.authorId)) return `Forwarded message from <@${share.authorId}>:`
   return 'Forwarded message:'
 }
