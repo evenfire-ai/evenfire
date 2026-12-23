@@ -345,6 +345,36 @@ open channel that you create with `kubectl` in another namespace admits the
 people who have the agent, but members who join later do not get the agent from
 it.
 
+### See who uses an external channel
+
+Choose **People** in the actions menu of a channel, under **External Channels** or
+on the agent's channels tab. The page has two lists. Each shows at most 200 rows
+and says when there are more.
+
+**Linked people** are the people whose account is linked, with how and since when.
+Open a person to see or revoke their linked accounts.
+
+- For Slack and Teams, the list has the people who linked their account in this
+  channel or who, with an account linked in another channel, used the agent here.
+  "Linked since" is the date of the link, not of their first message here.
+- For Telegram, it has the people who confirmed a conversation of this channel.
+  Other linked people can write in a confirmed group without being listed.
+- Being in the list does not mean that the person can still talk to the agent.
+  That depends on the [access](#agent-access-through-external-channels).
+
+**Senders without a link** are the Slack and Teams accounts of the last 30 days
+that an email lookup did not link, with its result.
+
+| Last email lookup | What you can do |
+|---|---|
+| "Not eligible for email linking: …" | The provider's answer cannot be used, for one of the reasons in the text. A person with an Evenfire account can link with a code. |
+| "No single active Evenfire user with this email" | Create the member, or correct the email of the member. When two members have the same email, change one of them. A member can also link with a code. |
+| "Matched an Evenfire user who could not use this channel" | Give that person the agent and, when the channel uses a list, add them to it. |
+
+This is not a list of everyone who was refused. It leaves out the senders of
+Telegram, the ones whose lookup failed or was paused, all of them when the Slack
+app does not have `users:read.email`, and the people whose link was removed.
+
 ## Removing people and teams
 
 There is no "deactivate" for members. The options are:

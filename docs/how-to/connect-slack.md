@@ -681,8 +681,9 @@ time you paste that manifest: when you create an app, and when you re-apply the
 manifest later, for example to add `files:read`. An app installed without the
 scope links nobody by email, and each person links with a code
 ([Confirm your Slack identity](#confirm-your-slack-identity)), which does not
-need the scope. A channel without the scope cannot be set to "Everyone in
-Evenfire": choose "Only selected members and teams" for it.
+need the scope. A channel without the scope cannot be opened to "Everyone in
+Evenfire": choose "Only selected members and teams" for it. A channel that is
+already open stays open.
 
 An app that was installed or reinstalled with the scope keeps it. Removing the
 scope under **OAuth & Permissions → Bot Token Scopes** and reinstalling does not

@@ -2,22 +2,33 @@ import Link from 'next/link'
 import { DataTable, TableStateRow, TableViewport } from '@clerum/frontend-components'
 import { FormSection } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { communicationChannelProviderLabel } from '@lib/communicationChannelProviders'
 import { formatCommunicationChannelConfirmedAt } from '@lib/communicationChannels'
 import type { ExternalChannelUnlinkedSender } from '@lib/externalChannelPeople'
-import { ProviderAccount, accountColumnLabel } from './ProviderAccount'
+import { ProviderAccount, accountColumnLabel, spanWorkspaces } from './ProviderAccount'
 import type { UnlinkedSendersTableProps } from './types'
 
+/** The columns of a table without rows: only rows can add the workspace column. */
 const COLUMN_COUNT = 4
+
+/**
+ * The server records one outcome for all the reasons a provider's answer cannot
+ * be used, so the text names every one of them.
+ */
+const NOT_ELIGIBLE_TEXTS: Record<ExternalChannelUnlinkedSender['medium'], string> = {
+  slack:
+    'Not eligible for email linking: not visible to the app, from another workspace, a guest, a bot, deactivated or without an email',
+  teams:
+    'Not eligible for email linking: from another tenant, a guest, without an email, or Teams gave incomplete or mismatched data',
+}
 
 function lastLookupText({ medium, outcome }: ExternalChannelUnlinkedSender): string {
   switch (outcome) {
     case 'provider_only':
-      return `${communicationChannelProviderLabel(medium)} gave no email that can be used`
+      return NOT_ELIGIBLE_TEXTS[medium]
     case 'no_user_match':
-      return 'No Evenfire user with this email'
+      return 'No single active Evenfire user with this email'
     case 'match_denied':
-      return 'Matches an Evenfire user who cannot use this channel'
+      return 'Matched an Evenfire user who could not use this channel'
     case null:
       return 'Not recorded'
   }
@@ -44,20 +55,22 @@ function MatchedUser({ sender }: { sender: ExternalChannelUnlinkedSender }) {
 
 export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
   const senders = state.status === 'loaded' ? state.value.items : []
+  const showWorkspace = spanWorkspaces(senders)
 
   return (
     <FormSection
       title="Senders without a link"
-      description="Slack and Microsoft Teams accounts seen in the last 30 days that an email lookup did not link, with its result and the Evenfire user it matched, if any. Some senders are not listed: for example, when the Slack app lacks users:read.email, when the lookup fails, or after a link is removed. Telegram accounts are not listed here."
+      description="Slack and Microsoft Teams accounts recorded in the last 30 days that an email lookup did not link, with its result and the Evenfire user it matched, if any. Some senders are not listed: for example, when the Slack app lacks users:read.email, when the lookup fails, or after a link is removed. Telegram accounts are not listed here."
     >
       <TableViewport className="cu-table-wrap">
         <DataTable className="eft-table cu-table" aria-label="Senders without a link">
           <thead>
             <tr>
               <th>{accountColumnLabel(senders)}</th>
-              <th>Last lookup</th>
+              {showWorkspace ? <th>Workspace or tenant</th> : null}
+              <th>Last email lookup</th>
               <th>Evenfire user</th>
-              <th>Last seen</th>
+              <th>Last recorded</th>
             </tr>
           </thead>
           <tbody>
@@ -90,6 +103,11 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
                   <td>
                     <ProviderAccount row={sender} rows={senders} />
                   </td>
+                  {showWorkspace ? (
+                    <td>
+                      <span className="cu-code-text">{sender.providerWorkspaceId}</span>
+                    </td>
+                  ) : null}
                   <td>{lastLookupText(sender)}</td>
                   <td>
                     <MatchedUser sender={sender} />

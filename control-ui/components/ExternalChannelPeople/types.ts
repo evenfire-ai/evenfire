@@ -21,5 +21,6 @@ export type UnlinkedSendersTableProps = {
 
 export type ProviderAccountRow = {
   medium: CommunicationChannelProvider
+  providerWorkspaceId: string | null
   providerAccountId: string
 }

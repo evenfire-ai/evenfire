@@ -8,6 +8,8 @@ import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import fc from 'fast-check'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import ExternalChannelPeoplePage from '../../app/communication-channels/[name]/people/page'
 
 const navigation = vi.hoisted(() => ({ name: '' }))
@@ -54,24 +56,20 @@ const allLoading = (): Reference['shown'] => ({
   'unlinked-senders': 'loading',
 })
 
+/** control-api's test of the two lists gets the same answers from the routes. */
+const contract = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../tests/contracts/external-channel-people.json'), 'utf8')
+) as Record<'linkedPeople' | 'unlinkedSenders', { items: Array<Record<string, unknown>> }>
+
 function body(part: Part, stamp: string) {
   if (part === 'header') {
-    return { spec: { hostRef: stamp, slackSettings: { workspaceId: 'T0EXAMPLE' } } }
+    return {
+      metadata: { name: stamp.split('#')[0], namespace: 'channels' },
+      spec: { hostRef: stamp, slackSettings: { workspaceId: 'T0EXAMPLE' } },
+    }
   }
-  const at = '2026-12-18T12:00:00.000Z'
-  const account = { medium: 'slack', providerWorkspaceId: 'T0EXAMPLE', providerAccountId: stamp }
-  const item =
-    part === 'linked-people'
-      ? {
-          ...account,
-          userId: 'user-1',
-          name: 'Person One',
-          email: 'one@example.com',
-          linkedBy: 'email',
-          linkedSince: at,
-        }
-      : { ...account, outcome: 'no_user_match', matchedUser: null, lastSeenAt: at }
-  return { items: [item], more: false }
+  const list = part === 'linked-people' ? contract.linkedPeople : contract.unlinkedSenders
+  return { ...list, items: [{ ...list.items[0], providerAccountId: stamp }] }
 }
 
 function installFetch(model: Reference, real: Real) {
