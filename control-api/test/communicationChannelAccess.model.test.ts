@@ -549,7 +549,12 @@ class World {
         const subject = await loadCommunicationChannelAccessSubject(intent.user)
         return {
           status: 200,
-          body: { refusal: checkCommunicationChannelAccess(channel.spec, subject) },
+          body: {
+            refusal: checkCommunicationChannelAccess(channel.spec, subject, {
+              medium: 'telegram',
+              providerScopeId: null,
+            }),
+          },
         }
       }
     }

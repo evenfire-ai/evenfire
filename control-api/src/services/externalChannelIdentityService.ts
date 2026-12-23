@@ -369,6 +369,7 @@ function canAccessReceivingChannel(
     hostRef: channel.hostRef,
     channelName: channel.name,
     channelNamespace: channel.namespace,
+    providerScopeId,
   })
 }
 
