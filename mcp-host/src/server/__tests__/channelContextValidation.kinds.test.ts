@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { renderChannelContextBlock } from '../../agent/channelContext'
-import { isChannelContextNoticeKind, validateChannelContext } from '../channelContextValidation'
+import {
+  CHANNEL_MENTIONS_MAX,
+  CHANNEL_NAME_MAX_CODE_POINTS,
+  isChannelContextNoticeKind,
+  validateChannelContext,
+} from '../channelContextValidation'
 import { slackChannelContext } from './fixtures/channelContextBody'
 
 // The producer's lists come from channel-reader's source, and mcp-host's closed sets from
@@ -108,6 +113,15 @@ describe("mcp-host's closed sets match channel-reader's kinds", () => {
 
   it('MENTION_KINDS holds exactly the mention kinds channel-reader emits', () => {
     expect([...HOST_MENTION_KINDS].sort()).toEqual([...READER_MENTION_KINDS].sort())
+  })
+
+  it('accepts as many mentions and as long a name as channel-reader sends at most', async () => {
+    const module = pathToFileURL(CHANNEL_READER_NAMES).href
+    const names = await import(/* @vite-ignore */ module)
+    expect(names.SLACK_MENTIONS_MAX).toBeGreaterThan(0)
+    expect(names.SLACK_NAME_MAX_CODE_POINTS).toBeGreaterThan(0)
+    expect(CHANNEL_MENTIONS_MAX).toBe(names.SLACK_MENTIONS_MAX)
+    expect(CHANNEL_NAME_MAX_CODE_POINTS).toBe(names.SLACK_NAME_MAX_CODE_POINTS)
   })
 
   it.each(READER_AUTHORS)('accepts the author kind %s', author => {

@@ -4,6 +4,7 @@
  * and its owner still finds it. Another channel's job shows them.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CHANNEL_ID, SENDER_ID, slackMessage } from '../../../agent/__tests__/channelTurnHarness'
 import { CronScheduler } from '../../../agent/cronScheduler'
 import type { CronJob } from '../../../agent/types'
 import { MessageQueue } from '../../../queue/messageQueue'
@@ -15,20 +16,27 @@ afterEach(() => {
   for (const scheduler of schedulers.splice(0)) scheduler.stop()
 })
 
-function sourceMessage(
-  channelType: 'slack' | 'telegram',
-  overrides: Partial<IncomingMessage> = {}
-): IncomingMessage {
+const PROVIDER_TARGET = {
+  hostRef: 'host-a',
+  communicationChannelNamespace: 'channels',
+  communicationChannelName: 'slack-bot-a',
+}
+
+/** A message as channel-reader forwards it from Slack: with the provider identity it always has. */
+function fromSlack(sender = SENDER_ID): IncomingMessage {
+  const message = slackMessage({ sender })
   return {
-    content: 'schedule it',
-    channelType,
-    channelId: 'C0CONTEXT',
-    sender: 'U0SENDER',
-    timestamp: '2026-12-06T10:00:15.000Z',
-    messageId: '1765000015.000400',
-    hostRef: 'ns/host-a',
-    ...overrides,
+    ...message,
+    providerIdentity: {
+      ...message.providerIdentity!,
+      providerUserId: sender,
+      providerTarget: PROVIDER_TARGET,
+    },
   }
+}
+
+function fromTelegram(): IncomingMessage {
+  return slackMessage({ channelType: 'telegram', providerIdentity: undefined })
 }
 
 function createScheduler(): CronScheduler {
@@ -67,32 +75,36 @@ async function outputs(message: IncomingMessage) {
   }
 }
 
-const ORIGIN = { channelId: 'C0CONTEXT', sender: 'U0SENDER' }
+const ORIGIN = { channelId: CHANNEL_ID, sender: SENDER_ID }
 
 describe('cron_manage origin', () => {
   it('a job from Slack shows its channel type and no Slack id', async () => {
-    const { texts, jobs, stored } = await outputs(sourceMessage('slack'))
+    const { texts, jobs, stored } = await outputs(fromSlack())
     for (const job of jobs) {
       expect(job.name).toBe('summary')
-      expect(job.origin).toEqual({ channelType: 'slack' })
+      expect(job.origin).toEqual({ channelType: 'slack', providerTarget: PROVIDER_TARGET })
     }
     for (const text of texts) {
       expect(text).not.toContain('U0SENDER')
       expect(text).not.toContain('C0CONTEXT')
     }
-    expect(stored.origin).toEqual({ channelType: 'slack', ...ORIGIN })
+    expect(stored.origin).toEqual({
+      channelType: 'slack',
+      ...ORIGIN,
+      providerTarget: PROVIDER_TARGET,
+    })
   })
 
   it('a job from Telegram shows them as before', async () => {
-    const { jobs, stored } = await outputs(sourceMessage('telegram'))
+    const { jobs, stored } = await outputs(fromTelegram())
     for (const job of jobs) expect(job.origin).toEqual({ channelType: 'telegram', ...ORIGIN })
     expect(stored.origin).toEqual({ channelType: 'telegram', ...ORIGIN })
   })
 
   it('only the owner finds a job from Slack', async () => {
-    const { scheduler, stored } = await outputs(sourceMessage('slack'))
+    const { scheduler, stored } = await outputs(fromSlack())
     const ask = (sender: string) =>
-      new CronManageTool(scheduler, sourceMessage('slack', { sender })).execute({
+      new CronManageTool(scheduler, fromSlack(sender)).execute({
         action: 'get',
         jobId: stored.id,
       })
