@@ -969,19 +969,25 @@ describe('one notice a minute for each kind, and for each person when a message 
     answerHandoffsWith(REFUSED)
     const user = OTHER_HUMAN_USER_ID
     for (const { text, answer } of SLACK_TEXTS) {
-      // Each person writes twice, and the second one in a thread.
-      for (const from of [{}, {}, { user, threadTs: '1810000000.000001' }, { user }]) {
+      // Each person writes twice, the other one the second time in a thread.
+      for (const from of [{}, {}, { user }, { user, threadTs: '1810000000.000001' }]) {
         expect(await postSlack(slackEvent({ text, ...from }))).toEqual(answer)
       }
     }
     expect(channelReader.handoffs).toHaveLength(8)
-    await expectSends([
+    const notices = [
       slackSend(LOST_TEXT),
-      slackSend(LOST_TEXT, { user, threadTs: '1810000000.000001' }),
+      slackSend(LOST_TEXT, { user }),
       slackSend(UNCONFIRMED_TEXT.slack),
-      slackSend(UNCONFIRMED_TEXT.slack, { user, threadTs: '1810000000.000001' }),
+      slackSend(UNCONFIRMED_TEXT.slack, { user }),
       slackSend(EMPTY_TEXT),
-    ])
+    ]
+    await expectSends(notices)
+    // The other person's mention alone is answered once the minute has passed; the waits
+    // above move the clock too.
+    atMs(120_000)
+    expect(await postSlack(slackEvent({ text: BOT, user }))).toEqual(IGNORED)
+    await expectSends([...notices, slackSend(EMPTY_TEXT, { user })])
   })
 
   it('Teams: the three kinds do not share a record, and each repeats after a minute', async () => {
@@ -1061,6 +1067,12 @@ describe('one notice a minute for each kind, and for each person when a message 
     }
     expect(channelReader.handoffs).toHaveLength(8)
     expect(controlApi.sends).toHaveLength(5)
+    // The other person's mention alone is answered once the minute has passed; the waits
+    // above move the clock too.
+    atMs(120_000)
+    const later = { ...GROUP.build(''), ...other }
+    expect(await postTeams(later)).toEqual(IGNORED)
+    await expectSends([...expected, teamsSend(EMPTY_TEXT, later, GROUP)])
   })
 })
 
