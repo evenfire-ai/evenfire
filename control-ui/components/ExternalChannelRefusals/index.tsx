@@ -170,7 +170,7 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
                 ? stateRow(dayColumns.length, 'Loading refused messages by day…')
                 : rows.map(row => (
                     <tr key={row.key}>
-                      <td>
+                      <td className="cu-refusals-days-table__day">
                         {row.day}
                         {row.limitReached && answer ? (
                           <span className="cu-refusals-limit">

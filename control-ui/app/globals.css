@@ -2229,9 +2229,9 @@ textarea.cu-input {
   min-width: 60rem;
 }
 
-.cu-refusals-days-table td,
-.cu-refusals-messages-table td {
-  vertical-align: top;
+/* Room for the limit notice under the day. */
+.cu-refusals-days-table__day {
+  min-width: 14rem;
 }
 
 .cu-refusals-messages-table__time {
