@@ -335,7 +335,8 @@ export interface Message {
   rawData?: Record<string, unknown>
   /**
    * Whether the message addresses the bot of the receiving CommunicationChannel.
-   * Slack: as reported by the approval reader's hand-off. Telegram groups and
+   * Slack and Teams: as reported by the approval reader's hand-off; absent when
+   * a Teams hand-off has no boolean for it. Telegram groups and
    * supergroups: set by `buildTelegramOperationalMessage` for approval commands.
    * Kept off providerIdentity, which is forwarded verbatim to mcp-host.
    */
@@ -535,7 +536,7 @@ export interface ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<void>
 
-  /** Slack only: post a message visible solely to `userId`. Rejects when it was not posted. */
+  /** Slack and Teams: post a message visible solely to `userId`. Rejects when it was not posted. */
   sendEphemeral?(channelId: string, userId: string, content: string): Promise<void>
 
   /**
