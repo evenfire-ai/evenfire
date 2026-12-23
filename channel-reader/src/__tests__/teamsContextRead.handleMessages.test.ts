@@ -317,22 +317,24 @@ describe('a failed read posts one text and runs no turn', () => {
   })
 
   it.each([
-    ['429', status(429), 'rate_limited'],
-    ['404', status(404), 'conversation_not_found'],
-    ['401', status(401), 'teams_unavailable'],
-    ['400', status(400), 'teams_unavailable'],
-    ['500', status(500), 'teams_unavailable'],
+    ['429', status(429), 'rate_limited', 'graph_http_429'],
+    ['404', status(404), 'conversation_not_found', 'graph_http_404'],
+    ['401', status(401), 'teams_unavailable', 'graph_http_401'],
+    ['400', status(400), 'teams_unavailable', 'graph_http_400'],
+    ['500', status(500), 'teams_unavailable', 'graph_http_500'],
     [
       'a network error',
       () => {
         throw new TypeError('fetch failed')
       },
       'teams_unavailable',
+      'network_error',
     ],
-  ])('%s is not asked again', async (_name, graph, reason) => {
+  ])('%s is not asked again, and the log says it', async (_name, graph, reason, detail) => {
     const mention = await teamsReadHarness({ graph })
     await expectRefused(mention, teamsQuestion('chat'), reason, mentionText(reason))
     expect(mention.of('graph')).toHaveLength(1)
+    expect(readFailures()).toEqual([expect.objectContaining({ detail })])
 
     log.mockClear()
     const followUp = await teamsReadHarness({ graph })
