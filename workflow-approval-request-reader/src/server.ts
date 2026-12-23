@@ -1169,7 +1169,8 @@ export function createServer(cfg = config): http.Server {
             return
           }
           stage = 'background_message'
-          void handoffTeamsFileConsentToChannelReader(cfg, auth.teamsTarget, fileConsent)
+          const teamsTarget = auth.teamsTarget
+          void handoffTeamsFileConsentToChannelReader(cfg, teamsTarget, fileConsent)
             .then(result => {
               if (!result.ok) {
                 log.warn('teams file consent handoff failed', {
@@ -1181,6 +1182,8 @@ export function createServer(cfg = config): http.Server {
             })
             .catch(err => {
               log.error('teams file consent handoff crashed', {
+                targetId: teamsTarget.targetId,
+                providerEventId: fileConsent.providerEventId,
                 error: err instanceof Error ? err.name : 'unknown_error',
               })
             })
@@ -1546,6 +1549,8 @@ export function createServer(cfg = config): http.Server {
               })
               .catch(async err => {
                 log.error('teams enrollment handoff crashed', {
+                  targetId: teamsTarget.targetId,
+                  providerEventId: enrollment.providerEventId,
                   error: err instanceof Error ? err.name : 'unknown_error',
                 })
                 if (teamsAddressedSender) {
@@ -1625,6 +1630,8 @@ export function createServer(cfg = config): http.Server {
               })
               .catch(async err => {
                 log.error('teams message handoff crashed', {
+                  targetId: teamsTarget.targetId,
+                  providerEventId: message.providerEventId,
                   error: err instanceof Error ? err.name : 'unknown_error',
                 })
                 if (teamsAddressedSender) {

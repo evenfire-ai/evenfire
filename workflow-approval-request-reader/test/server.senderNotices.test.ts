@@ -11,6 +11,7 @@ import {
   handoffSlackEnrollmentToChannelReader,
   handoffSlackMessageToChannelReader,
   handoffTeamsEnrollmentToChannelReader,
+  handoffTeamsFileConsentToChannelReader,
   handoffTeamsMessageToChannelReader,
 } from '../src/channelReaderClient.js'
 import type { ReaderConfig } from '../src/config.js'
@@ -71,6 +72,7 @@ vi.mock('../src/channelReaderClient.js', async importOriginal => {
     handoffSlackEnrollmentToChannelReader: vi.fn(actual.handoffSlackEnrollmentToChannelReader),
     handoffSlackMessageToChannelReader: vi.fn(actual.handoffSlackMessageToChannelReader),
     handoffTeamsEnrollmentToChannelReader: vi.fn(actual.handoffTeamsEnrollmentToChannelReader),
+    handoffTeamsFileConsentToChannelReader: vi.fn(actual.handoffTeamsFileConsentToChannelReader),
     handoffTeamsMessageToChannelReader: vi.fn(actual.handoffTeamsMessageToChannelReader),
   }
 })
@@ -741,6 +743,21 @@ const teamsFailedLog = (kind: Kind): string =>
 const teamsCrashedLog = (kind: Kind): string =>
   kind === 'message' ? 'teams message handoff crashed' : 'teams enrollment handoff crashed'
 
+/** The whole log line: the event and the error name, and no text or name of the person. */
+function crashedLogEntry(msg: string, activity: Json): Json {
+  const conversationId = (activity.conversation as Json).id
+  return {
+    ts: expect.any(String),
+    level: 'error',
+    svc: 'workflow-approval-request-reader',
+    module: 'server',
+    msg,
+    targetId: TEAMS.targetId,
+    providerEventId: `teams:${TEAMS_ACTIVITY.tenantId}:${conversationId}:${activity.id}`,
+    error: 'Error',
+  }
+}
+
 describe('a Teams hand-off that failed', () => {
   const KINDS: Kind[] = ['message', 'verify']
 
@@ -791,8 +808,33 @@ describe('a Teams hand-off that failed', () => {
     spies.teams[kind].mockRejectedValueOnce(new Error('fixture crash'))
     const activity = GROUP.build(teamsText(kind))
     expect(await postTeams(activity)).toEqual(ACCEPTED)
-    await waitForLog(teamsCrashedLog(kind))
+    expect(await waitForLog(teamsCrashedLog(kind))).toEqual([
+      crashedLogEntry(teamsCrashedLog(kind), activity),
+    ])
     await expectSends([teamsSend(teamsNoticeText(kind), activity, GROUP)])
+  })
+
+  it('a file answer whose hand-off crashed is logged with its event and gets no notice', async () => {
+    vi.mocked(handoffTeamsFileConsentToChannelReader).mockRejectedValueOnce(
+      new Error('fixture crash')
+    )
+    const activity = {
+      ...PERSONAL.build('hello'),
+      type: 'invoke',
+      name: 'fileConsent/invoke',
+      value: {
+        action: 'decline',
+        context: {
+          workflowRunId: '00000000-0000-4000-8000-0000000000e1',
+          artifactName: 'result-fixture.pdf',
+        },
+      },
+    }
+    expect(await postTeams(activity)).toEqual(ACCEPTED)
+    const message = 'teams file consent handoff crashed'
+    expect(await waitForLog(message)).toEqual([crashedLogEntry(message, activity)])
+    const next = PERSONAL.build(teamsText('message'))
+    await expectNextTeamsFailureNoticed('message', next, PERSONAL.conversationId)
   })
 
   it('a group message that quotes the bot without a mention', async () => {
