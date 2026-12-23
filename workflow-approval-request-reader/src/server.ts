@@ -66,7 +66,7 @@ import {
   teamsQuestionIsOptional,
 } from './teamsAddressing.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
-import { teamsNaming } from './teamsNaming.js'
+import { teamsNaming, teamsQuotes } from './teamsNaming.js'
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
@@ -966,6 +966,7 @@ export function createServer(cfg = config): http.Server {
         }
       }
       stage = 'normalize'
+      let teamsTeamGroupId: string | null = null
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
@@ -1007,6 +1008,7 @@ export function createServer(cfg = config): http.Server {
           writeJson(res, 400, { error: 'invalid_decision_payload' })
           return
         }
+        teamsTeamGroupId = plan.teamGroupId
         if (plan.kind === 'message') {
           let threadState: ThreadState | null = null
           if (plan.thread !== null) {
@@ -1352,7 +1354,11 @@ export function createServer(cfg = config): http.Server {
             void handoffTeamsMessageToChannelReader(
               cfg,
               teamsTarget,
-              message,
+              {
+                ...message,
+                providerTeamGroupId: teamsTeamGroupId,
+                providerQuotes: teamsQuotes(payload),
+              },
               teamsNaming(payload).named
             )
               .then(async result => {

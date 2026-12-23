@@ -77,6 +77,15 @@ export const teamsQuoteOfBot = (): Json => quotedReply(TEAMS_ACTIVITY.botId, TEA
 export const teamsQuoteOfPerson = (): Json =>
   quotedReply(TEAMS_ACTIVITY.personId, TEAMS_ACTIVITY.personName)
 
+/**
+ * A quote whose fields differ from the captured one: `fields` replaces them, and an
+ * `undefined` value is dropped by JSON. The default author is the bot.
+ */
+export function teamsQuote(fields: Json = {}): Json {
+  const quote = teamsQuoteOfBot()
+  return { ...quote, quotedReply: { ...(quote.quotedReply as Json), ...fields } }
+}
+
 const CLIENT_INFO: Json = {
   locale: 'en-US',
   country: 'US',
