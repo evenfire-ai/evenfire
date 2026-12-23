@@ -186,7 +186,7 @@ describe('splitMarkdownMessage with fences that the reader may not see', () => {
     expect(fenceLines(text)).toBeGreaterThanOrEqual(2)
     expect(markdownTokens(text)).toEqual([{ code: false, text }])
     expect(split(text)).toEqual(asProse(text))
-    // The first piece starts as the text does.
+    // The first piece can start with the first fence of the text.
     expect(split(text).slice(1).filter(startsWithFence)).toEqual([])
   }
 
@@ -396,13 +396,16 @@ describe('splitMarkdownMessage with fences that the reader may not see', () => {
 
           const pieces = splitMarkdownMessage(text, limit)
           const plain = splitMessage(text, limit)
-          if (all.length === 0) expect(pieces).toEqual(plain)
-          if (pieces.length === 1) return
+          if (found.length === 0) expect(pieces).toEqual(plain)
+          if (text.length <= limit) {
+            expect(pieces).toEqual([text])
+            return
+          }
           for (const piece of pieces) {
             expect(piece.length).toBeLessThanOrEqual(limit)
             expect(piece.trim()).not.toBe('')
           }
-          for (const code of required.filter(each => each.length <= limit)) {
+          for (const code of found.filter(each => each.length <= limit)) {
             expect(pieces.some(piece => `${piece}\n`.includes(code))).toBe(true)
           }
           if (firstUnseen !== -1 && all.length === 0) count.allProse += 1
