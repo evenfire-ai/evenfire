@@ -393,7 +393,11 @@ describe('a Telegram image with a long text', () => {
     await h.reader.sendReply(h.message, text, [PHOTO])
 
     const [photo, ...pieces] = provider.calls
-    expect(photo).toMatchObject({ kind: 'photo', text: 'a'.repeat(1_023) })
+    expect(photo).toMatchObject({
+      kind: 'photo',
+      text: 'a'.repeat(1_023),
+      message: QUESTION.telegram,
+    })
     expect(pieces[0]!.text.startsWith('😀 1 2 3')).toBe(true)
     expect(`${photo!.text}${words(texts(pieces))}`).toBe(text)
     expect(provider.maxOpenPosts).toBe(1)

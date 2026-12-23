@@ -96,10 +96,10 @@ function splitCodeBlock(block: string, maxLength: number): string[] {
 
 /**
  * Post the pieces of one text in order, each after the provider took the one
- * before it, and return the id of the first. A failure of the first piece rejects,
- * so the caller can try the text again; a provider that took that piece but answered
- * too late then shows it twice. A later failure does not reject: another try would
- * repeat the pieces already shown, so REST_NOT_SENT_NOTICE follows them.
+ * before it, and return the id of the first. A failure before any of the text was
+ * taken rejects, so the caller can try it again; a provider that took a piece but
+ * answered too late then shows it twice. A later failure does not reject: another
+ * try would repeat what is already shown, so REST_NOT_SENT_NOTICE follows it.
  *
  * `post` gets the position of the piece, and `pieces.length` for the notice.
  * `alreadySent` counts what the provider took of the same text before this call,
