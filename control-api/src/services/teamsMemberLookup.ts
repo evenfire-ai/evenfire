@@ -6,6 +6,7 @@ import type {
 } from './externalChannelMediumAdapters.js'
 import { extractK8sStatus } from './resourceServiceHelpers.js'
 import {
+  TEAMS_BOT_CONNECTOR_SCOPE,
   fetchTeamsBotAccessToken,
   readTeamsAppPassword,
   teamsBotConnectorHeaders,
@@ -187,7 +188,8 @@ export async function lookupTeamsMemberCause(
       appId: projection.appId,
       tenantId: projection.tenantId,
       appPassword,
-      signal,
+      scope: TEAMS_BOT_CONNECTOR_SCOPE,
+      signal: teamsBotConnectorSignal(signal),
     })
   } catch {
     // The lookup classifies a network error of the token exchange as `failed`; the

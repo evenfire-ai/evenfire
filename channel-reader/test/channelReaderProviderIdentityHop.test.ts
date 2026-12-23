@@ -547,6 +547,7 @@ describe('channel-reader provider identity hop', () => {
       reader.handleTeamsHandoff(
         teamsHandoff({
           content: '/approve fixture-recipe',
+          mentionedTargetBot: true,
           providerEventId: 'teams:fixture-tenant-id:fixture-decision-1',
         })
       )

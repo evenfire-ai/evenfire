@@ -2555,19 +2555,29 @@ function reaskNotice(reask: 'denied' | 'denials_active'): string {
  * Who a typed approval command must name. In a Telegram group or supergroup a
  * command decides only when it names the receiving bot (`/approve@<bot>`), so
  * the prompt teaches that form, or only the buttons when the bot username is
- * unknown. Every other conversation keeps the bare sentences.
+ * unknown. In a Teams conversation that is not personal a typed command must
+ * mention the bot, so the prompt names only the buttons. Every other
+ * conversation keeps the bare sentences.
  */
 export type ApprovalPromptAddressing =
   | { kind: 'default' }
   | { kind: 'telegram-group'; botUsername: string | null }
+  | { kind: 'buttons-only' }
 
 export const DEFAULT_APPROVAL_PROMPT_ADDRESSING: ApprovalPromptAddressing = { kind: 'default' }
 
-/** The addressing of the approval prompt for the message that started the task. */
+/**
+ * The addressing of the approval prompt for the message that started the task.
+ * A scheduled task's message has no provider identity and keeps the default.
+ */
 export function approvalPromptAddressing(msg: Task['sourceMessage']): ApprovalPromptAddressing {
   const identity = msg?.providerIdentity
-  if (msg?.channelType !== 'telegram' || !identity) return DEFAULT_APPROVAL_PROMPT_ADDRESSING
+  if (!identity) return DEFAULT_APPROVAL_PROMPT_ADDRESSING
   const chatType = identity.providerChannelType
+  if (msg.channelType === 'teams') {
+    return chatType === 'personal' ? DEFAULT_APPROVAL_PROMPT_ADDRESSING : { kind: 'buttons-only' }
+  }
+  if (msg.channelType !== 'telegram') return DEFAULT_APPROVAL_PROMPT_ADDRESSING
   if (chatType !== 'group' && chatType !== 'supergroup') return DEFAULT_APPROVAL_PROMPT_ADDRESSING
   const username = identity.providerTarget?.providerBotUsername?.trim()
   return { kind: 'telegram-group', botUsername: username ? username : null }
@@ -2613,8 +2623,8 @@ function approvalNotificationBody(
       `Approval needed to run workflow ${workflowName}.`,
       addressing.kind === 'telegram-group'
         ? telegramGroupWorkflowSentence(addressing.botUsername)
-        : channelType === 'slack'
-          ? 'Use the approval buttons to continue or cancel.'
+        : addressing.kind === 'buttons-only' || channelType === 'slack'
+          ? APPROVAL_BUTTONS_ONLY_SENTENCE
           : 'Reply /approve to continue or /deny to cancel.',
     ].join(' ')
   }
@@ -2636,9 +2646,11 @@ function approvalNotificationBody(
       (canApproveViaChannel
         ? addressing.kind === 'telegram-group'
           ? telegramGroupToolSentence(addressing.botUsername)
-          : channelType === 'slack'
-            ? 'Use the approval controls to continue or cancel.'
-            : 'Reply /approve or /deny to this message.'
+          : addressing.kind === 'buttons-only'
+            ? APPROVAL_BUTTONS_ONLY_SENTENCE
+            : channelType === 'slack'
+              ? 'Use the approval controls to continue or cancel.'
+              : 'Reply /approve or /deny to this message.'
         : `Request ID: ${approval.request_id}. Please approve via CLI: POST /v1/runtime/approvals/approve`)
     )
   }
@@ -2649,9 +2661,11 @@ function approvalNotificationBody(
       `Parameters: ${paramSummary}. ` +
       (addressing.kind === 'telegram-group'
         ? telegramGroupToolSentence(addressing.botUsername)
-        : channelType === 'slack'
-          ? `Use the approval controls to continue or cancel.`
-          : `Reply /approve or /deny to this message.`)
+        : addressing.kind === 'buttons-only'
+          ? APPROVAL_BUTTONS_ONLY_SENTENCE
+          : channelType === 'slack'
+            ? `Use the approval controls to continue or cancel.`
+            : `Reply /approve or /deny to this message.`)
     )
   }
 

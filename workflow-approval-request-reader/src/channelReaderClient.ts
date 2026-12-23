@@ -212,13 +212,19 @@ export async function handoffSlackEnrollmentToChannelReader(
   return postHandoff(cfg, target, '/internal/slack/handoff', body, waitMs)
 }
 
+/**
+ * `mentionedTargetBot` is true when the activity names the bot: its own mention, or in a
+ * group chat a quote of one of its messages. In a shared conversation channel-reader acts
+ * on a typed command or action only when it is true.
+ */
 export async function handoffTeamsMessageToChannelReader(
   cfg: ReaderConfig,
   target: TeamsTargetHandoffContext,
   command: ReaderMessageCommand & {
     serviceUrl?: string | null
     providerChannelType?: string | null
-  }
+  },
+  mentionedTargetBot: boolean
 ): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
   const channelRef = splitCommunicationChannelRef(target.communicationChannelRef)
   if (!channelRef) return { ok: false, status: 400, error: 'invalid_communication_channel_ref' }
@@ -247,6 +253,7 @@ export async function handoffTeamsMessageToChannelReader(
     serviceUrl: command.serviceUrl ?? '',
     ...(hasAttachments ? { attachments: command.attachments } : {}),
     ...(hasAttachmentErrors ? { attachmentIngestErrors: command.attachmentErrors } : {}),
+    mentionedTargetBot,
     providerTarget: {
       hostRef: target.hostRef,
       communicationChannelNamespace: channelRef.namespace,

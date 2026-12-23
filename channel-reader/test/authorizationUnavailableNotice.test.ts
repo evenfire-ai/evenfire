@@ -182,7 +182,7 @@ function buildReader(options: BuildReaderOptions = {}) {
 
   /** Every text the adapter was asked to send, by the path the medium uses. */
   const texts = (): string[] =>
-    medium === 'slack'
+    medium !== 'telegram'
       ? sendEphemeral.mock.calls.map(call => call[2])
       : sendMessage.mock.calls.map(call => call[1])
 
@@ -223,15 +223,11 @@ describe('authorization-unavailable notice', () => {
       // Liveness witness for "no create": the message reached authorization.
       expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(1)
       expect(h.texts()).toHaveLength(1)
-      if (medium === 'slack') {
+      if (medium !== 'telegram') {
         expect(h.sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
         expect(h.sendMessage).not.toHaveBeenCalled()
       } else {
-        expect(h.sendMessage.mock.calls).toEqual([
-          medium === 'teams'
-            ? ['C1', AUTHORIZATION_UNAVAILABLE_NOTICE, 'root-activity']
-            : ['C1', AUTHORIZATION_UNAVAILABLE_NOTICE],
-        ])
+        expect(h.sendMessage.mock.calls).toEqual([['C1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
         expect(h.sendEphemeral).not.toHaveBeenCalled()
       }
       expect(h.create).not.toHaveBeenCalled()
@@ -268,12 +264,12 @@ describe('authorization-unavailable notice', () => {
     expect(h.texts()).toEqual([AUTHORIZATION_UNAVAILABLE_NOTICE, AUTHORIZATION_UNAVAILABLE_NOTICE])
   })
 
-  // T3: the Slack notice is ephemeral, so each sender gets one. Teams and
-  // Telegram post it where others can read it, so senders in one conversation
-  // share one post per minute.
+  // T3: Slack and Teams shared conversations show the notice to the sender alone,
+  // so each sender gets one. Telegram posts it where others can read it, so
+  // senders in one conversation share one post per minute.
   it.each([
     ['slack', 2, ['attempted', 'attempted']],
-    ['teams', 1, ['attempted', 'suppressed_recent']],
+    ['teams', 2, ['attempted', 'attempted']],
     ['telegram', 1, ['attempted', 'suppressed_recent']],
   ] as const)(
     'two senders in one conversation inside a minute (%s: %i notices)',
@@ -287,7 +283,7 @@ describe('authorization-unavailable notice', () => {
       expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(2)
       expect(h.texts()).toHaveLength(notices)
       expect(outcomes()).toEqual(expectedOutcomes)
-      if (medium === 'slack') {
+      if (medium !== 'telegram') {
         expect(h.sendEphemeral.mock.calls.map(call => call[1])).toEqual(['U1', 'U2'])
       }
     }
