@@ -217,10 +217,10 @@ describe('POST /workflow-approval-mediums/channel-directory', () => {
       statuses.push((await send(body())).status)
     }
     expect(statuses).toEqual([200, 200, 429, 429])
-    expect(counts.get(`channel-directory:${HOST}`)).toBe(4)
 
     const sender = await send({ providerIdentity: body().providerIdentity }, RESOLVE_ROUTE)
     expect(sender.status).toBe(200)
+    expect(counts.get(`channel-directory:${HOST}`)).toBe(4)
     expect(counts.get(`medium-resolve:${HOST}`)).toBe(1)
   })
 
