@@ -1269,7 +1269,7 @@ before the reader when the reader sends a new notice kind: control-api refuses a
 kind it does not know, and that notice is not posted. The release that adds
 `sender_notice` is the exception, because an older control-api ignores the kind.
 A `channel-reader` that does not know a notice kind shows the post to the model
-as the app's own message.
+as an ordinary message of the Evenfire app that posted it.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third
