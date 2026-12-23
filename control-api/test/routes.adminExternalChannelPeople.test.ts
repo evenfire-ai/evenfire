@@ -72,6 +72,15 @@ describe.each(['linked-people', 'unlinked-senders'])(
       )
     })
 
+    it('answers 200 for a channel stored without a spec', async () => {
+      getNamespacedCustomObject.mockResolvedValue({
+        metadata: { name: 'support', namespace: config.communicationChannelsNamespace },
+      })
+
+      expect((await read(list)).status).toBe(200)
+      expect(mocks.query).toHaveBeenCalledOnce()
+    })
+
     it('answers 401 without an admin session and reads nothing', async () => {
       const refused = await read(list, null)
       expect(refused.status).toBe(401)
