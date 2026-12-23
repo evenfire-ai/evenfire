@@ -1257,11 +1257,19 @@ model as `<@U…>`. The release needs no reinstall of the Slack app either.
 
 Any later release that adds an author kind, a notice kind or a mention kind
 deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
-kind refuses the whole message with 400, and the turn does not run. A rollback
-goes the other way, `channel-reader` before `mcp-host`: posts keep their marker
-in Slack, so a newer `channel-reader` still sends the kind. control-api can go
-before or after either of them. A `channel-reader` that does not know a notice
-kind shows the post to the model as the app's own message.
+kind refuses the whole message with 400, and the turn does not run. The app
+answers "I couldn't confirm that this request started. Please wait a few minutes
+before sending it again.", and the message works when the person sends it again
+after `mcp-host` is updated. Wait until every `mcp-host` runs the new version
+before you update `channel-reader`: a deploy that applies all the images at once
+has this window until then. A rollback goes the other way, `channel-reader`
+before `mcp-host`: posts keep their marker in Slack, so a newer `channel-reader`
+still sends the kind. control-api can go before or after either of them, but
+before the reader when the reader sends a new notice kind: control-api refuses a
+kind it does not know, and that notice is not posted. The release that adds
+`sender_notice` is the exception, because an older control-api ignores the kind.
+A `channel-reader` that does not know a notice kind shows the post to the model
+as the app's own message.
 
 Each combination of versions in the list below leaves a window until the older
 service is updated. Of the list, the order above passes only through the third
