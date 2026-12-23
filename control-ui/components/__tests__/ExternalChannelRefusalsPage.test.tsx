@@ -122,7 +122,7 @@ describe('ExternalChannelRefusalsPage', () => {
     expect(screen.getByRole('heading', { name: 'Refusals: support-bot' })).toBeInTheDocument()
     expect(
       screen.getByText(
-        'Last 30 days (UTC). Each message is counted once. Days without refusals are not listed. Messages refused before this version are not listed.'
+        'Last 30 days (UTC). Each message is counted once; an edited Slack message counts again. Days without refusals are not listed. Messages refused before this version are not listed.'
       )
     ).toBeInTheDocument()
     expect(

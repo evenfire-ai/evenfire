@@ -11,7 +11,7 @@ export const REFUSAL_REASON_LABELS: ReadonlyMap<string, string> = new Map([
 ])
 
 export const REFUSALS_BY_DAY_SUBTITLE =
-  'Last 30 days (UTC). Each message is counted once. Days without refusals are not listed. Messages refused before this version are not listed.'
+  'Last 30 days (UTC). Each message is counted once; an edited Slack message counts again. Days without refusals are not listed. Messages refused before this version are not listed.'
 
 export const REFUSED_MESSAGES_SUBTITLE =
   'The newest 200. Kept for 30 days, then deleted. Only the first 300 characters of each message are stored. Button presses are not listed.'

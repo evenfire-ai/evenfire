@@ -162,7 +162,8 @@ The page has two tables:
 
 - **Refused messages by day**: how many messages the channel refused on each
   UTC day of the last 30, by reason. A channel that uses several providers has
-  one row per day and provider.
+  one row per day and provider. A Slack message that is edited and refused again
+  counts again, and has its own row in the other table.
 - **Refused messages**: the newest 200, with the time, the account in Slack,
   Teams or Telegram, the Evenfire user, the conversation, the reason and the
   text. **Evenfire user** is the person who has that account now, or the one
