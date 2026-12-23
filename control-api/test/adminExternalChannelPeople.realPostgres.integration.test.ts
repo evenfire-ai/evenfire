@@ -635,7 +635,10 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
 
       expect(await unlinkedAccountIds()).toEqual(['U0RECENT'])
 
-      // An ended link is no link: the sender is listed again.
+      // Only an active link hides a row. A real link also deletes the sender's
+      // rows, so a row beside an ended link comes only from a lookup that was in
+      // flight when the link was written. The usual end of a link is in
+      // `externalChannelIdentity.rememberedSenders`.
       await pool.query(
         `UPDATE external_channel_identities SET disabled_at = now(), disabled_reason = 'user_unlink'`
       )

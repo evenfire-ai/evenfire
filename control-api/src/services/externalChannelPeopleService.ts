@@ -136,7 +136,9 @@ export async function listLinkedPeople(
  *
  * This is not every sender without a link. A lookup that was paused, failed or
  * lacked the provider permission writes no row. Linking an account deletes its
- * rows, so a sender whose link ended later has none either.
+ * rows in every channel, and ending the link does not write them back: the next
+ * messages of that person are refused without a lookup until they link again
+ * with a code.
  */
 export async function listUnlinkedSenders(
   communicationChannelRef: string
