@@ -88,7 +88,24 @@ const slackAppCheckUnavailable = () =>
     code: 'slack_app_check_unavailable',
     error: SLACK_APP_CHECK_TEXT,
   })
-/** F-ASCII: `validateCommunicationChannelCredentials`, same file. */
+/** F-SCOPE: `sendSlackEmailPermissionRefusal`, control-api/src/routes/admin/resources.ts. */
+const SLACK_SCOPE_TEXT =
+  'The channel was not saved: its Slack app does not have the users:read.email permission, so it ' +
+  'cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot ' +
+  'token again. In a workspace your company does not administer, choose "Only selected members and teams".'
+const slackScopeRequired = () =>
+  answer(409, 'Conflict', { code: 'slack_email_permission_required', error: SLACK_SCOPE_TEXT })
+/** F-SCOPE-UNAVAILABLE: `sendSlackEmailPermissionRefusal`, same file. */
+const SLACK_SCOPE_CHECK_TEXT =
+  'control-api could not check that the Slack app of this channel has the users:read.email ' +
+  'permission: Slack gave no usable answer, or control-api could not read the credentials Secret of ' +
+  'this channel. This request saved nothing. Try again.'
+const slackScopeCheckUnavailable = () =>
+  answer(503, 'Service Unavailable', {
+    code: 'slack_email_permission_check_unavailable',
+    error: SLACK_SCOPE_CHECK_TEXT,
+  })
+/** F-ASCII: `validateCommunicationChannelCredentials`, communicationChannelCredentials.ts. */
 const SLACK_BOT_TOKEN_ASCII_TEXT =
   'credentials["slack-bot-token"] must contain only printable ASCII characters and no spaces'
 const slackBotTokenNotAscii = () =>
@@ -260,6 +277,26 @@ describe('EditCommunicationChannelPage', () => {
     expect(requestUrlValue?.textContent ?? '').toMatch(/\/webhooks\/teams\//)
     expect(screen.getByText('General')).toBeInTheDocument()
     expect(screen.getByRole('cell', { name: 'Channel' })).toBeInTheDocument()
+  })
+})
+
+describe('EditCommunicationChannelPage without the Slack email permission', () => {
+  it('says that the channel cannot be set to everyone, and disables no option', async () => {
+    mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
+    const answerOther = vi.mocked(api.apiGet).getMockImplementation()!
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === '/api/v1/admin/communication-channels/slack-channel/slack-email-permission'
+        ? { state: 'missing' }
+        : answerOther(path)
+    )
+    await renderLoadedPage()
+    const link = await screen.findByRole('link', { name: 'Turn on email linking' })
+    expect(link.closest('[role="alert"]')).toHaveTextContent(
+      'Without it this channel cannot be set to "Everyone in Evenfire".'
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Access/ }))
+    expect(await screen.findByRole('radio', { name: 'Everyone in Evenfire' })).toBeEnabled()
+    expect(screen.getByRole('radio', { name: 'Only selected members and teams' })).toBeEnabled()
   })
 })
 
@@ -3077,7 +3114,41 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(navigation.push).not.toHaveBeenCalled()
   })
 
-  it('a 503 of the spec PUT without the Slack app check code is an unknown outcome that says to reload', async () => {
+  it.each([
+    ['the missing permission', slackScopeRequired, `409 Conflict - ${SLACK_SCOPE_TEXT}`],
+    [
+      'a permission check without an answer',
+      slackScopeCheckUnavailable,
+      `503 Service Unavailable - ${SLACK_SCOPE_CHECK_TEXT}`,
+    ],
+  ])('a spec PUT refused for %s shows the server text', async (_case, refusal, text) => {
+    const server = await loadPage()
+    changeSetting()
+    server.faults.push({ request: 'PUT spec', error: refusal() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual(['PUT spec'])
+    expect(saveMessage()).toBe(text)
+    expect(navigation.push).not.toHaveBeenCalled()
+
+    // A token stored by the same Save stays stored, and the message says so.
+    cleanup()
+    vi.clearAllMocks()
+    const withToken = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    withToken.faults.push({ request: 'PUT spec', error: refusal() })
+    await save(withToken)
+
+    expect(requests(withToken, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: ${text}`
+    )
+    expect(saveMessage()).not.toContain('may not have been saved')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('a 503 of the spec PUT without a Slack check code is an unknown outcome that says to reload', async () => {
     const plain503 = () => answer(503, 'Service Unavailable', { error: 'Service Unavailable' })
     const { server, firstBody } = await unknownSpecOutcome('stored replacement', plain503)
     await expectUnknownOutcome(

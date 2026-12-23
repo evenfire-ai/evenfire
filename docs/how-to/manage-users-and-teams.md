@@ -298,7 +298,10 @@ list. It takes two separate steps:
 Evenfire" gives the agent to every active member again, including people you
 removed earlier. Creating another open channel for the agent does the same, and
 so does moving an open channel to that agent. Saving a channel that is already
-open, without changing its agent, gives the agent to nobody.
+open, without changing its agent, gives the agent to nobody. Opening a Slack
+channel, or moving an open one to another agent, is refused when its Slack app
+does not have the
+[`users:read.email` permission](connect-slack.md#the-email-permission-of-a-channel-open-to-everyone).
 
 **Who can bring in a new member.** An open channel gives its agent to new
 accounts, so check who can create one:
@@ -356,7 +359,10 @@ it, or when you open a channel after they joined.
 The channel's page shows how many there are. When a team has the agent, the number includes people who have it
 only through the team. To give the agent to all of them, restrict the channel and
 save, then change it back to "Everyone in Evenfire" and save. This also gives it
-back to people you removed. Do it when:
+back to people you removed. For a Slack channel, check first that its page shows
+no notice about `users:read.email`: without that permission the second save is
+[refused](connect-slack.md#the-email-permission-of-a-channel-open-to-everyone)
+and the channel stays restricted. Do it when:
 
 - You deleted the agent, left its channel open, and created the agent again.
   Members who joined in between do not have it. If you select people while you

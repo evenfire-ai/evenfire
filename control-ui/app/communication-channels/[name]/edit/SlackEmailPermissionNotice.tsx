@@ -37,8 +37,10 @@ export function readSlackEmailPermissionState(response: unknown): SlackEmailPerm
 /**
  * The Slack email permission notice on the channel edit page. It makes no
  * request: the page reads the permission once per load and passes the result.
- * It never blocks saving; when email linking is wanted, the fix is outside the
- * page (add the scope, reinstall the app, save the bot token).
+ * It disables nothing on the page: control-api refuses a save that opens the
+ * channel to everyone without the permission, and the page shows that answer.
+ * The fix is outside the page (add the scope, reinstall the app) and ends with
+ * saving the bot token.
  */
 export function SlackEmailPermissionNotice({ view }: { view: SlackEmailPermissionView }) {
   if (view.kind === 'none') return null
@@ -49,9 +51,10 @@ export function SlackEmailPermissionNotice({ view }: { view: SlackEmailPermissio
         <p>
           This Slack app does not have the <code>{SLACK_EMAIL_SCOPE}</code> permission, which email
           linking requires. Without it the channel links nobody new by email; people already linked
-          keep working, and new people link with a code. To turn on email linking, add the scope,
-          reinstall the app, and save the bot token again. In a workspace your company does not
-          administer, leave the scope out: this message then stays.
+          keep working, and new people link with a code. Without it this channel cannot be set to
+          &quot;Everyone in Evenfire&quot;. To turn on email linking, add the scope, reinstall the
+          app, and save the bot token again. In a workspace your company does not administer, leave
+          the scope out: this message then stays.
         </p>
         <p>
           <a

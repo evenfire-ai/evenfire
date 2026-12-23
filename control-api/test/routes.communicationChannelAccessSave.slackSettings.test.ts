@@ -37,7 +37,7 @@ vi.mock('../src/services/slackAuthTest.js', async importOriginal => ({
       ok: true,
       teamId: 'T00000001',
       userId: state.sharedApp ? 'shared app' : `app of ${botToken}`,
-      scopes: null,
+      scopes: ['users:read.email'],
     }
   },
 }))
@@ -50,6 +50,7 @@ const STORED = {
   access: ACCESS,
   slackSettings: { ...SETTINGS, readableExternalBots: ['U0STORED01'] },
 }
+const REF = { credentialsSecretRef: { name: 'cc-support-credentials' } }
 const NEXT_SETTINGS = { ...SETTINGS, readableExternalBots: ['U0ABCDEF12', 'W0ABCDEF12'] }
 const OPEN = { base: { hostRef: 'agent-a', ...ACCESS }, access: { mode: 'workspace' } }
 
@@ -68,6 +69,12 @@ const post = (name: string, token: string) =>
       credentials: { 'slack-bot-token': token, 'slack-signing-secret': 'fixture-signing' },
     })
 
+/** Stores STORED over a Secret with a bot token: opening the channel asks Slack about it. */
+async function storeWithToken(): Promise<void> {
+  expect((await post('support', 'fixture-one')).status).toBe(201)
+  cluster.setSpec('support', { ...STORED, ...REF })
+}
+
 beforeEach(() => {
   Object.assign(state, { steps: [], commitFails: false, sharedApp: false, botTokens: [] })
   cluster = channelSaveCluster()
@@ -84,11 +91,12 @@ describe('the Slack settings of a channel save', () => {
   })
 
   it('are written with an access change, and with the save of an older client', async () => {
-    cluster.addChannel('support', STORED)
+    await storeWithToken()
     expect((await put(OPEN)).status).toBe(200)
     expect(state.steps).toEqual(['BEGIN', 'COMMIT'])
     expect(cluster.spec('support')).toEqual({
       ...STORED,
+      ...REF,
       access: { ...ACCESS, mode: 'workspace' },
       slackSettings: NEXT_SETTINGS,
     })
@@ -96,13 +104,14 @@ describe('the Slack settings of a channel save', () => {
     expect((await put(undefined, { slackSettings: SETTINGS, access: {} })).status).toBe(200)
     expect(cluster.spec('support')).toEqual({
       hostRef: 'agent-a',
+      ...REF,
       access: { mode: 'workspace' },
       slackSettings: SETTINGS,
     })
   })
 
   it('go back to the stored ones when the grants of the save cannot be committed', async () => {
-    cluster.addChannel('support', STORED)
+    await storeWithToken()
     state.commitFails = true
     const written: unknown[] = []
     cluster.on('replace', 'after', () => {
@@ -110,7 +119,7 @@ describe('the Slack settings of a channel save', () => {
     })
     expect((await put(OPEN)).status).toBe(500)
     expect(written).toEqual([NEXT_SETTINGS])
-    expect(cluster.spec('support')).toEqual(STORED)
+    expect(cluster.spec('support')).toEqual({ ...STORED, ...REF })
   })
 
   it('are created with the channel', async () => {

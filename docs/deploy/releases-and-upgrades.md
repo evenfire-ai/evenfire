@@ -1901,7 +1901,11 @@ runs, an open channel behaves as a channel with a list: only the people and
 teams in its stored list can talk to the agent there, and nobody can when that
 list is empty. Nobody loses the agent, but users created meanwhile do not get
 it. After you roll forward, restrict each open channel and save, then open it
-again and save. This also gives the agent back to people you removed. Saving a
+again and save. This also gives the agent back to people you removed. For a Slack
+channel, check first that its page shows no notice about `users:read.email`:
+without that permission the second save is
+[refused](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone)
+and the channel stays restricted. Saving a
 channel that is already open does not repair it. An open channel that you save in
 the earlier Control UI while the earlier control-api runs becomes a channel with
 a list, and stays one after you roll forward: open it again.
