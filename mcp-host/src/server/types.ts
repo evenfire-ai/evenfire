@@ -168,8 +168,8 @@ export interface SlackChannelContext {
   unmentioned?: true
 }
 
-/** One message of a Teams context read. */
-export interface TeamsChannelContextMessage {
+/** A message that the Teams message quotes. */
+export interface TeamsChannelContextQuote {
   /** The Microsoft Graph id of the message: digits. */
   ts: string
   author: Exclude<ChannelContextAuthor, 'external_bot'>
@@ -178,6 +178,10 @@ export interface TeamsChannelContextMessage {
   /** The name Teams shows for `authorId`. Other people choose it: quote it. */
   authorName: string
   text: string
+}
+
+/** One message of a Teams context read. */
+export interface TeamsChannelContextMessage extends TeamsChannelContextQuote {
   /** The first post of the thread; scope `thread` only. */
   root?: true
 }
@@ -189,7 +193,9 @@ export interface TeamsChannelContextMessage {
  */
 export interface TeamsChannelContext {
   kind: 'teams.context.v1'
-  scope: 'thread' | 'channel' | 'chat'
+  /** `personal` is a 1:1 chat, sent only for the messages it quotes: nothing is read there. */
+  scope: 'thread' | 'channel' | 'chat' | 'personal'
+  /** Empty on scope `personal`. */
   messages: TeamsChannelContextMessage[]
   omittedOutside: number
   /** At least how many earlier messages are missing. */
@@ -197,6 +203,10 @@ export interface TeamsChannelContext {
   mentions?: ChannelMention[]
   /** The message does not name the bot: a reply in a thread it follows. */
   unmentioned?: true
+  /** The messages that the message quotes, in its order. */
+  quoted?: TeamsChannelContextQuote[]
+  /** How many quoted messages are not in `quoted`. Absent when none. */
+  omittedQuotes?: number
 }
 
 export type ChannelContext = SlackChannelContext | TeamsChannelContext

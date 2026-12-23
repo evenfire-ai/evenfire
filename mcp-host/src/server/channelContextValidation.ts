@@ -4,6 +4,7 @@ import type {
   ChannelContextNoticeKind,
   ChannelMention,
   ChannelMentionKind,
+  TeamsChannelContext,
 } from './types'
 
 /**
@@ -55,6 +56,9 @@ const MENTION_KINDS: ReadonlySet<ChannelMentionKind> = new Set<ChannelMentionKin
   'user_group',
   'unknown',
 ])
+
+/** Most quoted messages of one Teams context (channel-reader `TEAMS_CONTEXT_MAX_QUOTED`). */
+export const CHANNEL_CONTEXT_MAX_QUOTED = 50
 
 /** Most entries of one `mentions` list; channel-reader cuts its lists here. */
 export const CHANNEL_MENTIONS_MAX = 50
@@ -135,6 +139,8 @@ interface ContextRules {
   authorId: RegExp
   idsReason: string
   authors: ReadonlySet<ChannelContextAuthor>
+  /** Whether the context can hold the messages that the message quotes. */
+  quotes: boolean
 }
 
 const SLACK_RULES: ContextRules = {
@@ -145,16 +151,18 @@ const SLACK_RULES: ContextRules = {
   authorId: SLACK_USER_ID,
   idsReason: 'channelContext message ts and authorId must be Slack ids',
   authors: AUTHORS,
+  quotes: false,
 }
 
 const TEAMS_RULES: ContextRules = {
   kind: 'teams.context.v1',
-  scopes: ['thread', 'channel', 'chat'],
-  scopesReason: "channelContext.scope must be 'thread', 'channel' or 'chat'",
+  scopes: ['thread', 'channel', 'chat', 'personal'],
+  scopesReason: "channelContext.scope must be 'thread', 'channel', 'chat' or 'personal'",
   ts: TEAMS_MESSAGE_ID,
   authorId: TEAMS_AUTHOR_ID,
   idsReason: 'channelContext message ts and authorId must be Teams ids',
   authors: TEAMS_AUTHORS,
+  quotes: true,
 }
 
 /**
@@ -175,13 +183,14 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
 /**
  * Checks `IncomingMessage.channelContext` on a Teams message (the
  * `teams.context.v1` body): the rules of {@link validateChannelContext} with
- * Teams' ids, scopes and authors. Every message has a name and none has a
- * notice kind.
+ * Teams' ids, scopes and authors, and the quoted messages ({@link quotesReason}).
+ * Every message, quoted or not, has a name and none has a notice kind.
  */
 export function validateTeamsChannelContext(value: unknown): ChannelContextValidation {
   const checked = validateContext(value, TEAMS_RULES)
   if (!checked.ok) return checked
-  for (const entry of checked.value.messages) {
+  const { messages, quoted = [] } = checked.value as TeamsChannelContext
+  for (const entry of [...messages, ...quoted]) {
     if (entry.authorName === undefined) {
       return { ok: false, reason: 'channelContext message authorName is required' }
     }
@@ -215,66 +224,8 @@ function validateContext(value: unknown, rules: ContextRules): ChannelContextVal
       reason: `channelContext.messages must hold at most ${CHANNEL_CONTEXT_MAX_MESSAGES} messages`,
     }
   }
-  let textBytes = 0
-  let roots = 0
-  for (const entry of value.messages) {
-    if (!isRecord(entry)) {
-      return { ok: false, reason: 'channelContext.messages entries must be objects' }
-    }
-    if (
-      typeof entry.ts !== 'string' ||
-      typeof entry.authorId !== 'string' ||
-      typeof entry.text !== 'string'
-    ) {
-      return {
-        ok: false,
-        reason: 'channelContext message ts, authorId and text must be strings',
-      }
-    }
-    if (
-      CHANNEL_CONTEXT_LINE_BREAK.test(entry.ts) ||
-      CHANNEL_CONTEXT_LINE_BREAK.test(entry.authorId)
-    ) {
-      return {
-        ok: false,
-        reason: 'channelContext message ts and authorId must not contain line breaks',
-      }
-    }
-    if (!rules.ts.test(entry.ts) || !rules.authorId.test(entry.authorId)) {
-      return { ok: false, reason: rules.idsReason }
-    }
-    if (entry.authorName !== undefined && !isChannelName(entry.authorName)) {
-      return {
-        ok: false,
-        reason: `channelContext message authorName must have 1 to ${CHANNEL_NAME_MAX_CODE_POINTS} characters`,
-      }
-    }
-    if (!rules.authors.has(entry.author as ChannelContextAuthor)) {
-      return { ok: false, reason: 'channelContext message author is not a known author' }
-    }
-    if (entry.noticeKind !== undefined && !isChannelContextNoticeKind(entry.noticeKind)) {
-      return { ok: false, reason: 'channelContext message noticeKind is not a known notice kind' }
-    }
-    if (entry.root !== undefined && entry.root !== true) {
-      return { ok: false, reason: 'channelContext message root must be true when present' }
-    }
-    if (entry.root === true) {
-      roots += 1
-      if (roots > 1) {
-        return { ok: false, reason: 'channelContext must hold at most one root message' }
-      }
-      if (value.scope !== 'thread') {
-        return { ok: false, reason: 'channelContext root is only valid on thread scope' }
-      }
-    }
-    textBytes += Buffer.byteLength(entry.text, 'utf8')
-    if (textBytes > CHANNEL_CONTEXT_MAX_TEXT_BYTES) {
-      return {
-        ok: false,
-        reason: `channelContext text must not exceed ${CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes`,
-      }
-    }
-  }
+  const messages = checkEntries(value.messages, rules, value.scope, 0)
+  if ('reason' in messages) return { ok: false, reason: messages.reason }
   if (value.mentions !== undefined && !isChannelMentions(value.mentions)) {
     return {
       ok: false,
@@ -284,5 +235,121 @@ function validateContext(value: unknown, rules: ContextRules): ChannelContextVal
   if (value.unmentioned !== undefined && value.unmentioned !== true) {
     return { ok: false, reason: 'channelContext.unmentioned must be true when present' }
   }
+  const reason = quotesReason(value, value.messages.length, rules, messages.textBytes)
+  if (reason !== null) return { ok: false, reason }
   return { ok: true, value: value as unknown as ChannelContext }
+}
+
+/**
+ * Why the quoted messages of a context are refused, or null: they follow the
+ * rules of `messages`, none is a `root`, and their texts count in the same
+ * limit, of which the messages used `textBytes`. Scope `personal` holds only
+ * quotes, shown or counted.
+ */
+function quotesReason(
+  context: Record<string, unknown>,
+  messageCount: number,
+  rules: ContextRules,
+  textBytes: number
+): string | null {
+  const { quoted, omittedQuotes } = context
+  if (quoted === undefined && omittedQuotes === undefined) {
+    return context.scope === 'personal'
+      ? 'channelContext on personal scope must have a quoted message'
+      : null
+  }
+  if (!rules.quotes) return 'channelContext.quoted and omittedQuotes are only valid for Teams'
+  if (omittedQuotes !== undefined && (!isCount(omittedQuotes) || omittedQuotes === 0)) {
+    return 'channelContext.omittedQuotes must be a positive integer when present'
+  }
+  if (
+    quoted !== undefined &&
+    (!Array.isArray(quoted) || quoted.length > CHANNEL_CONTEXT_MAX_QUOTED)
+  ) {
+    return `channelContext.quoted must be an array of at most ${CHANNEL_CONTEXT_MAX_QUOTED} messages`
+  }
+  const entries: unknown[] = quoted ?? []
+  if (entries.some(entry => isRecord(entry) && entry.root !== undefined)) {
+    return 'channelContext quoted message must not be a root'
+  }
+  if (context.scope === 'personal') {
+    if (messageCount > 0) return 'channelContext on personal scope must hold no messages'
+    if (context.unmentioned !== undefined) {
+      return 'channelContext.unmentioned is not valid on personal scope'
+    }
+    if (entries.length === 0 && omittedQuotes === undefined) {
+      return 'channelContext on personal scope must have a quoted message'
+    }
+  }
+  const checked = checkEntries(entries, rules, context.scope, textBytes)
+  return 'reason' in checked ? checked.reason : null
+}
+
+/**
+ * Checks each entry of a list of messages. Returns why the list is refused, or
+ * `textBytes` plus the UTF-8 bytes of its texts.
+ */
+function checkEntries(
+  entries: readonly unknown[],
+  rules: ContextRules,
+  scope: unknown,
+  textBytes: number
+): { reason: string } | { textBytes: number } {
+  let total = textBytes
+  let roots = 0
+  for (const entry of entries) {
+    if (!isRecord(entry)) {
+      return { reason: 'channelContext.messages entries must be objects' }
+    }
+    if (
+      typeof entry.ts !== 'string' ||
+      typeof entry.authorId !== 'string' ||
+      typeof entry.text !== 'string'
+    ) {
+      return {
+        reason: 'channelContext message ts, authorId and text must be strings',
+      }
+    }
+    if (
+      CHANNEL_CONTEXT_LINE_BREAK.test(entry.ts) ||
+      CHANNEL_CONTEXT_LINE_BREAK.test(entry.authorId)
+    ) {
+      return {
+        reason: 'channelContext message ts and authorId must not contain line breaks',
+      }
+    }
+    if (!rules.ts.test(entry.ts) || !rules.authorId.test(entry.authorId)) {
+      return { reason: rules.idsReason }
+    }
+    if (entry.authorName !== undefined && !isChannelName(entry.authorName)) {
+      return {
+        reason: `channelContext message authorName must have 1 to ${CHANNEL_NAME_MAX_CODE_POINTS} characters`,
+      }
+    }
+    if (!rules.authors.has(entry.author as ChannelContextAuthor)) {
+      return { reason: 'channelContext message author is not a known author' }
+    }
+    if (entry.noticeKind !== undefined && !isChannelContextNoticeKind(entry.noticeKind)) {
+      return { reason: 'channelContext message noticeKind is not a known notice kind' }
+    }
+    if (entry.root !== undefined && entry.root !== true) {
+      return { reason: 'channelContext message root must be true when present' }
+    }
+    if (entry.root === true) {
+      roots += 1
+      if (roots > 1) {
+        return { reason: 'channelContext must hold at most one root message' }
+      }
+      if (scope !== 'thread') {
+        return { reason: 'channelContext root is only valid on thread scope' }
+      }
+    }
+    total += Buffer.byteLength(entry.text, 'utf8')
+    if (total > CHANNEL_CONTEXT_MAX_TEXT_BYTES) {
+      return {
+        reason: `channelContext text must not exceed ${CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes`,
+      }
+    }
+  }
+  return { textBytes: total }
 }

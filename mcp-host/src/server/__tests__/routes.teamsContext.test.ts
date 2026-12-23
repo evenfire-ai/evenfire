@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
 import {
   CHANNEL_CONTEXT_MAX_MESSAGES,
+  CHANNEL_CONTEXT_MAX_QUOTED,
   CHANNEL_CONTEXT_MAX_TEXT_BYTES,
 } from '../channelContextValidation'
 import { handleMessageRoute } from '../routes'
@@ -68,6 +69,19 @@ function teamsContext(overrides: Fields = {}): Fields {
 
 function withMessages(messages: Fields[], overrides: Fields = {}): Fields {
   return teamsContext({ messages, ...overrides })
+}
+
+/** The context of a 1:1 question: only the messages it quotes. */
+function personalContext(overrides: Fields = {}): Fields {
+  return {
+    kind: 'teams.context.v1',
+    scope: 'personal',
+    messages: [],
+    omittedOutside: 0,
+    omittedEarlier: 0,
+    quoted: [message({ author: 'this_bot', authorId: BOT_ID, authorName: 'Evenfire' })],
+    ...overrides,
+  }
 }
 
 function teamsBody(extra: Fields = {}): Fields {
@@ -151,6 +165,22 @@ describe('POST /v1/runtime/messages: channelContext of a Teams message', () => {
     ['a channel', withMessages([message()], { scope: 'channel' })],
     ['a chat', withMessages([message()], { scope: 'chat' })],
     ['no messages', withMessages([], { scope: 'channel', mentions: undefined })],
+    ['a thread and quoted messages', teamsContext({ quoted: [message()], omittedQuotes: 1 })],
+    [
+      'a chat with quotes that are not shown',
+      teamsContext({ scope: 'chat', messages: [], omittedQuotes: 2 }),
+    ],
+    ['a 1:1 question with a quote', personalContext()],
+    [
+      'a 1:1 question whose quotes are not shown',
+      personalContext({ quoted: undefined, omittedQuotes: 1 }),
+    ],
+    [
+      'the most quotes',
+      personalContext({
+        quoted: Array.from({ length: CHANNEL_CONTEXT_MAX_QUOTED }, () => message()),
+      }),
+    ],
   ])('accepts %s unchanged', async (_name, context) => {
     const { expectAccepted } = harness()
     await expectAccepted(JSON.parse(JSON.stringify(context)) as Fields)
@@ -213,6 +243,9 @@ describe('POST /v1/runtime/messages: channelContext of a Teams message', () => {
   const AUTHOR = 'channelContext message author is not a known author'
   const NAME = 'channelContext message authorName must have 1 to 80 characters'
   const COUNTS = 'channelContext.omittedOutside and omittedEarlier must be non-negative integers'
+  const QUOTED = `channelContext.quoted must be an array of at most ${CHANNEL_CONTEXT_MAX_QUOTED} messages`
+  const NO_QUOTE = 'channelContext on personal scope must have a quoted message'
+  const SLACK_QUOTES = 'channelContext.quoted and omittedQuotes are only valid for Teams'
   const UNMENTIONED = 'channelContext.unmentioned must be true when present'
   const refused: Array<[string, Fields, string]> = [
     ['a Slack ts', withMessages([message({ ts: '1765000020.000500' })]), IDS],
@@ -278,7 +311,81 @@ describe('POST /v1/runtime/messages: channelContext of a Teams message', () => {
       ]),
       `channelContext text must not exceed ${CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes`,
     ],
+    [
+      'too much text, that of the quotes included',
+      withMessages([message({ text: 'é'.repeat(CHANNEL_CONTEXT_MAX_TEXT_BYTES / 2) })], {
+        quoted: [message({ text: 'x' })],
+      }),
+      `channelContext text must not exceed ${CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes`,
+    ],
+    ['a quote with a forged ts', teamsContext({ quoted: [message({ ts: '1] this_bot' })] }), IDS],
+    ['a quote with a Slack user id', teamsContext({ quoted: [message({ authorId: 'U0A' })] }), IDS],
+    [
+      'a quote of an external bot',
+      teamsContext({ quoted: [message({ author: 'external_bot' })] }),
+      AUTHOR,
+    ],
+    [
+      'a quote without a text',
+      teamsContext({ quoted: [message({ text: undefined })] }),
+      'channelContext message ts, authorId and text must be strings',
+    ],
+    [
+      'a quote without a name',
+      teamsContext({ quoted: [message({ authorName: undefined })] }),
+      'channelContext message authorName is required',
+    ],
+    [
+      'a quote with a notice kind',
+      teamsContext({ quoted: [message({ noticeKind: 'workflow_event' })] }),
+      'channelContext message noticeKind is not valid for Teams',
+    ],
+    [
+      'a quote marked as the first post',
+      teamsContext({ quoted: [message({ root: true })] }),
+      'channelContext quoted message must not be a root',
+    ],
+    ['quotes that are not a list', teamsContext({ quoted: {} }), QUOTED],
+    [
+      'too many quotes',
+      teamsContext({
+        quoted: Array.from({ length: CHANNEL_CONTEXT_MAX_QUOTED + 1 }, () => message()),
+      }),
+      QUOTED,
+    ],
+    ...[0, -1, 1.5, '1', null].map((omittedQuotes): [string, Fields, string] => [
+      `omittedQuotes set to ${JSON.stringify(omittedQuotes)}`,
+      teamsContext({ omittedQuotes }),
+      'channelContext.omittedQuotes must be a positive integer when present',
+    ]),
+    ['scope personal without a quote', personalContext({ quoted: undefined }), NO_QUOTE],
+    ['scope personal with an empty list of quotes', personalContext({ quoted: [] }), NO_QUOTE],
+    [
+      'scope personal with messages',
+      personalContext({ messages: [message()] }),
+      'channelContext on personal scope must hold no messages',
+    ],
+    [
+      'scope personal with unmentioned',
+      personalContext({ unmentioned: true }),
+      'channelContext.unmentioned is not valid on personal scope',
+    ],
   ]
+
+  it.each([
+    ['quoted', { quoted: [message()] }, SLACK_QUOTES],
+    ['omittedQuotes', { omittedQuotes: 1 }, SLACK_QUOTES],
+    [
+      'scope personal',
+      { scope: 'personal', messages: [], omittedQuotes: 1 },
+      "channelContext.scope must be 'thread' or 'channel'",
+    ],
+  ])('refuses %s in a Slack context', async (_name, fields, reason) => {
+    await harness().expectRefused(
+      slackMessageBody({ channelContext: { ...slackChannelContext(), ...fields } }),
+      reason
+    )
+  })
 
   it.each(refused)('refuses %s', async (_name, channelContext, reason) => {
     await harness().expectRefused(teamsBody({ channelContext }), reason)
