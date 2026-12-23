@@ -5,7 +5,12 @@
  * request it gets.
  */
 import { vi } from 'vitest'
-import { type GraphJson, TEAMS_GRAPH, graphPage } from '../__tests__/fixtures/teamsGraph'
+import {
+  type GraphJson,
+  TEAMS_GRAPH,
+  graphError,
+  graphPage,
+} from '../__tests__/fixtures/teamsGraph'
 import type { TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
@@ -79,7 +84,8 @@ const editedTeamsChannel = (): CommunicationChannelCRD => ({
 export async function teamsReadHarness(overrides: Partial<TeamsReadAnswers> = {}) {
   const answers: TeamsReadAnswers = {
     graph: graphConversation([]),
-    member: () => new Response(null, { status: 404 }),
+    // As the Bot Connector answers for somebody who is not in the conversation.
+    member: () => Response.json(graphError('MemberNotFoundInConversation'), { status: 404 }),
     senders: sendersAnswer([TEAMS_GRAPH.senderId, TEAMS_GRAPH.personId]),
     authorize: () => Response.json({ authorized: true }),
     token: () => Response.json({ access_token: 'fake-test-token', expires_in: 3600 }),
