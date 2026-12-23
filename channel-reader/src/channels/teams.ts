@@ -85,8 +85,8 @@ type TeamsActivityResponse = {
  * answered, or null when no answer arrived (a timeout or a network error, kept
  * as `cause`): then Teams may have posted the activity. An error raised before
  * that request, such as a missing token or service URL, is never this class.
- * `providerCode` is the code of Teams' error answer, or null; its message is
- * never kept.
+ * `providerCode` is the code of Teams' error answer, or null. The message of an
+ * error object is not kept; an error that is a plain string is the message.
  */
 export class TeamsActivityError extends Error {
   readonly status: number | null
