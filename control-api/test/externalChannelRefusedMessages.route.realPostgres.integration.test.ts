@@ -2,7 +2,6 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
-import { resolveProviderWorkflowCallerContext } from '../../mcp-host/src/workflow/providerWorkflowCallerContextClient'
 import { initDb } from '../src/db.js'
 import { rootLogger } from '../src/observability/logger.js'
 import { capturePinoOutput } from './helpers/pinoOutputCapture.js'
@@ -36,11 +35,11 @@ vi.mock('../src/db.js', async importOriginal =>
   )
 )
 
-// The body channel-reader sends to mcp-host for one Slack message. Its test
-// main.refusedMessageCopy.test.ts compares it with the one the real code sends.
-const FIXTURE_NAME = 'refusedMessageAuthorizeBody.json'
+// The body mcp-host sends for one Slack message of channel-reader. Its test
+// routes.authorizeMessageCopy.test.ts compares it with the one the real code sends.
+const FIXTURE_NAME = 'refusedMessageResolveBody.json'
 const FIXTURE_TEXT = readFileSync(new URL(`./fixtures/${FIXTURE_NAME}`, import.meta.url), 'utf8')
-const AUTHORIZE_BODY = JSON.parse(FIXTURE_TEXT) as {
+const RESOLVE_BODY = JSON.parse(FIXTURE_TEXT) as {
   providerIdentity: {
     medium: 'slack'
     providerUserId: string
@@ -54,11 +53,9 @@ const AUTHORIZE_BODY = JSON.parse(FIXTURE_TEXT) as {
 const EMAIL = 'sender@example.test'
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 
-it('uses the same authorize body as channel-reader and mcp-host', () => {
-  for (const service of ['channel-reader', 'mcp-host']) {
-    const copy = new URL(`../../${service}/src/__tests__/fixtures/${FIXTURE_NAME}`, import.meta.url)
-    expect(readFileSync(copy, 'utf8'), service).toBe(FIXTURE_TEXT)
-  }
+it('uses the same resolve body as mcp-host', () => {
+  const copy = new URL(`../../mcp-host/src/__tests__/fixtures/${FIXTURE_NAME}`, import.meta.url)
+  expect(readFileSync(copy, 'utf8')).toBe(FIXTURE_TEXT)
 })
 
 describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreSQL)', () => {
@@ -107,41 +104,13 @@ describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreS
   }
 
   describe('stores each refused message', () => {
-    it('from the body that channel-reader sends and mcp-host passes on', async () => {
-      const { providerIdentity, message } = AUTHORIZE_BODY
+    it('from the body that mcp-host sends for a message of channel-reader', async () => {
+      const { providerIdentity, message } = RESOLVE_BODY
       const { communicationChannelName, hostRef } = providerIdentity.providerTarget
       const uid = harness.setChannel({ name: communicationChannelName, hostRef })
-      const providers = globalThis.fetch
-      const sent: Array<Record<string, unknown>> = []
-      vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
-        if (new URL(input).hostname !== 'mcp-host-gateway.example') return providers(input, init)
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>
-        sent.push(body)
-        const answer = await harness.resolveBody(body, [hostRef])
-        return new Response(answer.text, { status: answer.status })
-      })
-      const env: Record<string, string> = {
-        MCP_HOST_GATEWAY_URL: new URL('https://mcp-host-gateway.example').origin,
-        MCP_HOST_WORKFLOW_CONTROL_TOKEN: 'fixture-control-token',
-      }
 
-      await expect(
-        resolveProviderWorkflowCallerContext(
-          {
-            channelType: 'slack',
-            channelId: providerIdentity.providerChannelId,
-            sender: providerIdentity.providerUserId,
-            content: message.text,
-            messageId: message.id,
-            providerIdentity,
-          } as never,
-          name => env[name],
-          null,
-          message
-        )
-      ).rejects.toMatchObject({ status: 404, code: 'medium_account_not_found' })
+      expect(await harness.resolveBody(RESOLVE_BODY, [hostRef])).toEqual(NOT_LINKED)
 
-      expect(sent).toHaveLength(1)
       expect(await stored()).toEqual([
         {
           channel_uid: uid,

@@ -40,6 +40,14 @@ const AUTHORIZE_BODY = JSON.parse(FIXTURE_TEXT) as {
   message: { id: string; text: string }
 }
 
+/** The body control-api gets for it; the refused messages route test of control-api sends it. */
+const RESOLVE_BODY = JSON.parse(
+  readFileSync(
+    path.resolve(__dirname, '../../__tests__/fixtures/refusedMessageResolveBody.json'),
+    'utf8'
+  )
+) as unknown
+
 const RESOLVE_PATH = '/api/v1/workflow-approval-mediums/resolve'
 const NOT_LINKED_ANSWER =
   '{"authorized":false,"reason":"unresolved","noticeReason":"no_match"}' as const
@@ -146,23 +154,7 @@ describe('the message copy of a provider message authorization', () => {
       body: NOT_LINKED_ANSWER,
     })
 
-    const { medium, providerUserId, providerWorkspaceId, providerChannelId, providerTarget } =
-      AUTHORIZE_BODY.providerIdentity
-    expect(received).toEqual([
-      {
-        path: RESOLVE_PATH,
-        body: {
-          providerIdentity: {
-            medium,
-            providerUserId,
-            providerWorkspaceId,
-            providerChannelId,
-            providerTarget,
-          },
-          message: AUTHORIZE_BODY.message,
-        },
-      },
-    ])
+    expect(received).toEqual([{ path: RESOLVE_PATH, body: RESOLVE_BODY }])
   })
 
   it('sends no message to resolve when the request has none, as an older channel-reader does', async () => {

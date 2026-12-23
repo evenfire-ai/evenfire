@@ -4,7 +4,6 @@
     "providerUserId": "U0FIXTUREUSER",
     "providerWorkspaceId": "T0FIXTURE",
     "providerChannelId": "C0FIXTURE",
-    "providerEventId": "slack:T0FIXTURE:C0FIXTURE:fixture-event-1",
     "providerTarget": {
       "hostRef": "test-host",
       "communicationChannelNamespace": "channels",
