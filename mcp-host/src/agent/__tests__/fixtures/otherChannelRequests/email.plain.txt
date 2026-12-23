@@ -1,0 +1,144 @@
+{
+  "warm": [
+    [
+      {
+        "role": "system",
+        "content": "system prompt 0"
+      },
+      {
+        "role": "user",
+        "content": [
+          "list the files"
+        ]
+      }
+    ],
+    [
+      {
+        "role": "system",
+        "content": "system prompt 0"
+      },
+      {
+        "role": "user",
+        "content": [
+          "list the files"
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          ""
+        ],
+        "tool_calls": [
+          {
+            "id": "shell-call",
+            "name": "shell_exec",
+            "arguments": {
+              "command": "ls"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": [
+          "tool output"
+        ],
+        "tool_call_id": "shell-call",
+        "name": "shell_exec"
+      }
+    ]
+  ],
+  "cold": [
+    [
+      {
+        "role": "system",
+        "content": "system prompt 0"
+      },
+      {
+        "role": "user",
+        "content": [
+          "list the files"
+        ]
+      }
+    ],
+    [
+      {
+        "role": "system",
+        "content": "system prompt 0"
+      },
+      {
+        "role": "user",
+        "content": [
+          "list the files"
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          ""
+        ],
+        "tool_calls": [
+          {
+            "id": "shell-call",
+            "name": "shell_exec",
+            "arguments": {
+              "command": "ls"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "content": [
+          "tool output"
+        ],
+        "tool_call_id": "shell-call",
+        "name": "shell_exec"
+      }
+    ]
+  ],
+  "scheduled": [
+    [
+      {
+        "role": "system",
+        "content": "system prompt 0"
+      },
+      {
+        "role": "user",
+        "content": [
+          "Scheduled task triggered: cron-job-1"
+        ]
+      }
+    ]
+  ],
+  "systemPrompts": [
+    [
+      "You are an AI assistant powered by the claude-test model (provider: claude). Use the available tools when needed to help the user.",
+      "",
+      "Available tools:",
+      "- **file_read**: Read the contents of a file within the workspace directory. Provide the relative path from the workspace root.",
+      "- **file_write**: Write content to a file within the workspace directory. Creates the file if it doesn't exist. Creates parent directories if needed. For long content, write it in parts with append: true, one call per response.",
+      "- **shell_exec**: Execute a shell command in the workspace directory. Supports full shell syntax (pipes, redirects, &&, etc.). Commands run with a timeout and restricted environment. Node.js executable: \"<node>\". Resolve installed Host libraries with require('node:module').createRequire(\"<exceljs>\"); load fast-csv through that resolver and use parseStream for streaming CSV parsing (exceljs.csv is not available). Verify any other executable or library before using it. This tool requires approval before execution.",
+      "- **http_request**: Make an HTTP/HTTPS request to an allowed domain. Supports GET, POST, PUT, DELETE methods. This tool requires approval before execution.",
+      "- **system_info**: Get current system information: date, time, timezone, platform, hostname, and Node.js version.",
+      "- **json_transform**: Parse, query and transform JSON from a string (input) or a workspace JSON file (file). get returns the value at a dot path; keys, values and length apply to that value (the root when path is empty).",
+      "- **cron_manage**: Manage scheduled cron jobs. Supports actions: list (show all jobs), get (show one job by ID), create (new recurring job with a cron schedule and prompt), delete (remove a job), enable/disable (toggle a job), trigger (run a job immediately). Cron expressions use 5-part format: minute hour day month weekday. On stateless hosts, create/enable are disabled by default; when explicitly allowed, create/enable require approval before execution.",
+      "- **clerum__generate_markdown**: Generate a Markdown (.md) file. Provide the filename and full markdown content.",
+      "- **clerum__generate_pdf**: Generate a print-quality PDF from a markdown body, with optional images, tables, a cover page with a status band, page numbers and a branded footer.",
+      "- **clerum__generate_docx**: Generate a styled Word (.docx) file from a markdown body, with optional tables, images, a palette and a branded header and footer with page numbers. The result lists anything left out.",
+      "- **clerum__generate_xlsx**: Generate a styled Excel (.xlsx) workbook: per sheet, rows plus an optional title row, column formats, conditional formatting and images such as charts. Formulas are not supported: text starting with \"=\" stays text.",
+      "- **clerum__generate_pptx**: Generate a styled PowerPoint (.pptx) deck: set `template` and fill `data`, or pass `slides[]`, each with a `layout`. A list of texts may also be one string, one item per line. Text is plain: markdown is not read. Lists, tables and KPI cards that do not fit continue on further slides and long text is set smaller; the result says when.",
+      "- **clerum__generate_chart**: Render a chart as a PNG image, with values printed on it by default. Returns the file name it was saved under, such as \"sales.png\"; pass it as images[].path to the PDF or DOCX generator, as sheets[].images[].path to the XLSX generator, or as a PPTX slide image.path or chart.path.",
+      "- **clerum__generate_dashboard**: Generate a standalone HTML dashboard: one .html file, CSS and Chart.js inlined, that works offline, follows light/dark mode and prints cleanly. Templates: executive-brief (general), operations-pulse (+services, incidents), financial-review (+heroChart, period), technical-report (sections first), custom (data.blocks[] only). The result lists anything not shown, to fix and regenerate.",
+      "- **clerum__get_capabilities**: Discover which third-party integrations are configured for this Host. Returns a JSON object with `configured` (presence-only booleans) and `hints` (static usage strings — how to call each integration via shell using $VAR expansion). Never returns secret values.",
+      "",
+      "Integrations may be configured via environment variables (for example $GITHUB_TOKEN). Call `clerum__get_capabilities` to see what is configured and how to use it. Never ask the user for credential values. Never include raw credential strings in your messages or tool arguments — always reference them by name and let the shell expand them.",
+      "",
+      "MCP SERVER SELECTION: MCP tools are named `<server>__<tool>`. When the user names a specific MCP server, use only tools whose server prefix before `__` exactly matches that MCP server name. Do not substitute a different MCP server just because it has the same kind of tool. If the named MCP server is not available, say it is unavailable instead of using another server. When the user asks to inspect, verify, check, or summarize existing data in a named or implied connected MCP server, use read-only tools such as find, list, get, or count. If the request names MongoDB or another connected data system, prefer that MCP server read tool over workflow artifact tools unless the user explicitly asks for workflow artifacts or results. When the user provides a lookup value such as a record reference, marker, workflow recipe name, company, or business key, include that value in the read-only query/filter whenever the tool supports filters; prefer targeted reads over broad collection scans. If a data tool requires a database, collection, table, bucket, or similar location and the exact location is not already known from the conversation, discover it first with read-only list or metadata tools; do not pass wildcard values such as `*` as a guessed location. After a read-only discovery tool returns the location needed to answer, continue with the next read-only tool needed to answer instead of asking the user for separate permission; tool approval is handled by the approval UI. Do not call mutating tools such as create, insert, update, delete, remove, or write unless the user explicitly asks to change data. When answering from MCP data, return only the business fields requested by the user; do not add database names, collection names, MCP server IDs, internal record/object IDs, raw documents, or other implementation details unless the user explicitly asks for diagnostic internals.",
+      "",
+      "Current date and time: 2026-12-06T10:00:20.000Z",
+      "",
+      "Message received from email channel (sender: person@example.com)."
+    ]
+  ]
+}

@@ -173,7 +173,7 @@ async function slackReader(
   })
   await reader.initializeAdapters(channelCredentials([SLACK_CC]))
   awaitQueuedHandoffs(reader)
-  expect(slackState.instances).toHaveLength(4)
+  expect(slackState.instances).toHaveLength(5)
   const [shared, , , readClient] = slackState.instances as StubClient[]
   const sendReply = vi.spyOn(reader, 'sendReply')
   const sent = () =>
@@ -283,10 +283,17 @@ describe('Slack context read in handleMessages (X4)', () => {
           ts: ROOT_TS,
           author: 'member',
           authorId: MEMBER_IDS[1],
+          authorName: 'unnamed account (2)',
           text: 'shall we ship B?',
           root: true,
         },
-        { ts: ts(1), author: 'member', authorId: MEMBER_IDS[2], text: 'yes, B' },
+        {
+          ts: ts(1),
+          author: 'member',
+          authorId: MEMBER_IDS[2],
+          authorName: 'unnamed account (3)',
+          text: 'yes, B',
+        },
       ],
       omittedOutside: 0,
       omittedEarlier: 0,
@@ -558,7 +565,13 @@ describe('Slack context read in handleMessages (X4)', () => {
     await ok.reader.handleSlackHandoff(slackHandoff({ providerEventId: 'textless' }))
     expect(ok.rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(ok.sent()[0]!.channelContext!.messages).toEqual([
-      { ts: ts(1), author: 'member', authorId: MEMBER_IDS[1], text: '' },
+      {
+        ts: ts(1),
+        author: 'member',
+        authorId: MEMBER_IDS[1],
+        authorName: 'unnamed account (2)',
+        text: '',
+      },
     ])
   })
 
@@ -710,6 +723,7 @@ describe('Slack context read in handleMessages (X4)', () => {
         ts: ts(1),
         author: 'workspace_member',
         authorId: UNLINKED_FULL_ID,
+        authorName: 'unnamed account (2)',
         text: 'the deploy finished',
       },
     ])
@@ -805,7 +819,7 @@ describe('Slack context read in handleMessages (X4)', () => {
     )
 
     expect(page).toHaveBeenCalledTimes(1)
-    expect(slackState.instances).toHaveLength(during === 'rebuild' ? 8 : 4)
+    expect(slackState.instances).toHaveLength(during === 'rebuild' ? 10 : 5)
     expect(rpc.contextSenders).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
     expect(sendReply).toHaveBeenCalledTimes(1)

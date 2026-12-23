@@ -71,6 +71,12 @@ import {
   slackContextFailureReplyText,
   slackContextReadKind,
 } from './slackContextRead'
+import {
+  type SlackDeliveryNames,
+  type SlackNameLookup,
+  nameSlackDelivery,
+  newSlackUserLookupBudget,
+} from './slackNames'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -3109,6 +3115,14 @@ export class ChannelReader {
           continue
         }
 
+        // Called for Slack messages only. The Slack adapter always has the method:
+        // without it the message fails here, before any turn runs without names.
+        const lookUpSlackNames: SlackNameLookup = async (request, budget) => {
+          if (!adapter.lookUpNames) throw new Error('the Slack adapter cannot look up names')
+          return adapter.lookUpNames(request, budget)
+        }
+        let slackNames: SlackDeliveryNames | null = null
+
         // Slack context read (PR11): a mention outside a 1:1 DM reads its thread
         // or channel before the hand-off. A failed read ends the message here:
         // no turn runs without the context it asked for. The Slack hand-off
@@ -3137,13 +3151,16 @@ export class ChannelReader {
                 maxMessages: config.slackContextMaxMessages,
                 providerTarget: msg.providerIdentity.providerTarget,
                 providerWorkspaceId: msg.providerIdentity.providerWorkspaceId,
+                senderId: msg.sender,
+                text: runtimeMsg.content,
               },
               {
                 readThread: adapter?.readThread?.bind(adapter),
                 readHistory: adapter?.readHistory?.bind(adapter),
                 contextSenders: this.rpcClient.contextSenders?.bind(this.rpcClient),
                 userAccounts: adapter?.readUserAccounts?.bind(adapter),
-              }
+              },
+              lookUpSlackNames
             )
             if (!read.ok) {
               if (providerEventKey) {
@@ -3160,6 +3177,32 @@ export class ChannelReader {
               continue
             }
             runtimeMsg = { ...runtimeMsg, channelContext: read.channelContext }
+            slackNames = read.names
+          }
+        }
+
+        // Every other Slack message is named here, right before the forward.
+        // mcp-host takes the names and what each mention is only beside a provider
+        // identity, which every hand-off carries; only a hand-built message can
+        // lack it.
+        if (msg.channelType === 'slack' && msg.providerIdentity) {
+          slackNames ??= await nameSlackDelivery(
+            {
+              senderId: msg.sender,
+              authorIds: [],
+              texts: [runtimeMsg.content],
+              readChannelId: null,
+            },
+            lookUpSlackNames,
+            newSlackUserLookupBudget()
+          )
+          const readableContent = slackNames.replaceMentions(runtimeMsg.content)
+          const mentions = slackNames.mentionsIn([runtimeMsg.content])
+          runtimeMsg = {
+            ...runtimeMsg,
+            senderName: slackNames.labelOf(msg.sender),
+            ...(readableContent !== runtimeMsg.content ? { readableContent } : {}),
+            ...(mentions.length > 0 ? { mentions } : {}),
           }
         }
 

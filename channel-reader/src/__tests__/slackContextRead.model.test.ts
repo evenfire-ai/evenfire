@@ -47,6 +47,7 @@ import {
   type SlackContextReadSources,
   slackContextFailureReplyText,
 } from '../slackContextRead'
+import type { SlackNameLookup } from '../slackNames'
 import {
   adapterTestChannel,
   channelAdapterKey,
@@ -61,25 +62,46 @@ import {
   contextSendersAnswer,
 } from './fixtures/contextSendersAnswers'
 
+/** A message of the body without its name: names have a model of their own. */
+type UnnamedMessage = Omit<SlackChannelContextMessageV1, 'authorName'>
+
+function withoutNames(body: SlackChannelContextV1 | undefined) {
+  return (
+    body && {
+      ...body,
+      messages: body.messages.map(({ authorName, ...message }): UnnamedMessage => {
+        if (!authorName) throw new Error(`message ${message.ts} has no authorName`)
+        return message
+      }),
+    }
+  )
+}
+
 type RealReadSlackContext = (
   input: SlackContextReadInput,
-  sources: SlackContextReadSources
+  sources: SlackContextReadSources,
+  lookUpNames: SlackNameLookup
 ) => Promise<SlackContextReadResult>
 
 const observer = vi.hoisted(() => ({
   wrap: null as
     | null
-    | ((input: unknown, sources: unknown, real: (i: unknown, s: unknown) => unknown) => unknown),
+    | ((
+        input: unknown,
+        sources: unknown,
+        lookUpNames: unknown,
+        real: (i: unknown, s: unknown, l: unknown) => unknown
+      ) => unknown),
 }))
 
 vi.mock('../slackContextRead', async importOriginal => {
   const actual = await importOriginal<typeof import('../slackContextRead')>()
   return {
     ...actual,
-    // Observer only: the real read runs with its own input and sources.
-    readSlackContext: (input: unknown, sources: unknown) => {
+    // Observer only: the real read runs with its own arguments.
+    readSlackContext: (input: unknown, sources: unknown, lookUpNames: unknown) => {
       if (!observer.wrap) throw new Error('S25 observer is not installed')
-      return observer.wrap(input, sources, actual.readSlackContext as never)
+      return observer.wrap(input, sources, lookUpNames, actual.readSlackContext as never)
     },
   }
 })
@@ -118,7 +140,12 @@ vi.mock('@slack/web-api', () => ({
         replies: vi.fn(read('replies')),
         info: vi.fn().mockResolvedValue({ ok: true, channel: { id: 'C0MODELX', name: 'x' } }),
       },
-      users: { info: vi.fn(read('usersInfo')) },
+      // The fifth client of a connection asks for names, which this model is not
+      // about: its answers have none.
+      users: {
+        info:
+          instanceId % 5 === 4 ? async () => ({ ok: true, user: {} }) : vi.fn(read('usersInfo')),
+      },
       chat: {
         postMessage: vi.fn().mockResolvedValue({ ok: true, ts: '1700000000.000100' }),
         update: vi.fn().mockResolvedValue({ ok: true }),
@@ -343,7 +370,10 @@ interface ReadRecord {
 
 type Expected =
   | { kind: 'reply'; reason: SlackContextReadFailureReason }
-  | { kind: 'forward'; body: SlackChannelContextV1 }
+  | {
+      kind: 'forward'
+      body: Omit<SlackChannelContextV1, 'messages'> & { messages: UnnamedMessage[] }
+    }
 
 class Real {
   readonly als = new AsyncLocalStorage<ReadRecord>()
@@ -484,6 +514,7 @@ class Real {
   async observe(
     input: SlackContextReadInput,
     sources: SlackContextReadSources,
+    lookUpNames: SlackNameLookup,
     realRead: RealReadSlackContext
   ): Promise<SlackContextReadResult> {
     const jobMessageIds = this.job.getStore() ?? []
@@ -517,7 +548,7 @@ class Real {
       startedAt: this.tick(),
     }
     this.reads.push(read)
-    const result = await this.als.run(read, () => realRead(input, sources))
+    const result = await this.als.run(read, () => realRead(input, sources, lookUpNames))
     read.result = result
     read.endedAt = this.tick()
     return result
@@ -944,17 +975,14 @@ function reference(
     }
     return workspaceMembers.has(user) ? 'workspace_member' : null
   }
-  const entry = (
-    message: SlackContextRawMessage,
-    isRoot: boolean
-  ): SlackChannelContextMessageV1 => ({
+  const entry = (message: SlackContextRawMessage, isRoot: boolean): UnnamedMessage => ({
     ts: message.ts,
     author: authorOf(message)!,
     authorId: message.user as string,
     text: typeof message.text === 'string' ? message.text : '',
     ...(isRoot ? { root: true as const } : {}),
   })
-  const kept: SlackChannelContextMessageV1[] = []
+  const kept: UnnamedMessage[] = []
   let omittedOutside = 0
   const included = (message: SlackContextRawMessage) => authorOf(message) !== null
   if (root) {
@@ -1048,7 +1076,7 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       if (ownForwards.length !== 1) {
         violations.push(`L1 ${tag}: ${ownForwards.length} forwards`)
       } else {
-        if (!isDeepStrictEqual(ownForwards[0]!.channelContext, expected.body)) {
+        if (!isDeepStrictEqual(withoutNames(ownForwards[0]!.channelContext), expected.body)) {
           violations.push(
             `S-a ${tag}: body ${JSON.stringify(ownForwards[0]!.channelContext)} != ${JSON.stringify(expected.body)}`
           )
@@ -1715,10 +1743,11 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
             method === 'usersInfo'
               ? real.slackUser(instanceId, args)
               : real.slackRead(instanceId, method, args)
-          observer.wrap = (input, sources, realRead) =>
+          observer.wrap = (input, sources, lookUpNames, realRead) =>
             real.observe(
               input as SlackContextReadInput,
               sources as SlackContextReadSources,
+              lookUpNames as SlackNameLookup,
               realRead as RealReadSlackContext
             )
           vi.stubGlobal('fetch', (url: string, init: RequestInit) => real.hostFetch(url, init))

@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { noSlackNames } from '../src/__tests__/fixtures/noSlackNames'
 import type { SendMessageOptions } from '../src/types'
 import type { ChannelAdapter, Message } from '../src/types'
 import {
@@ -85,6 +86,7 @@ function capturingAdapter(channelType: ChannelAdapter['channelType']) {
     channelType,
     connect: vi.fn(),
     disconnect: vi.fn(),
+    lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
       sent.push({ content, options })
