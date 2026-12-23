@@ -158,6 +158,10 @@ With these answers the save is refused and gives the agent to nobody:
 | 422, `error: access_subject_not_found`          | A user in `grantUsers` is not an active member, or a team in `grantTeams` does not exist. `userIds` and `teamIds` list them.                                                                                                                                                               |
 | 422, `errors`                                   | The request breaks a rule of this section, or the agent to give does not exist. Each entry has `field` and `message`.                                                                                                                                                                      |
 
+A save that opens a Slack channel to everyone, or moves an open one to another
+agent, also needs a Slack app with `users:read.email`. Its refusals are in
+[The email permission of a channel open to everyone](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone).
+
 ### Telegram
 
 | Field                                    | Type                                | Required | Description                                                                                                                                                                                                                                                                                  |
