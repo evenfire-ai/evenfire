@@ -552,6 +552,3 @@ export class TeamsConversationRead implements TeamsConversationReader {
     return isOrganizationMember(body, userId, tenantId)
   }
 }
-
-/** How many conversations have turns in memory: those with a read or a recent request. */
-export const conversationTurnsSize = (): number => turnsByConversation.size

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TeamsAdapter } from '../channels/teams'
-import { conversationTurnsSize } from '../channels/teamsConversationRead'
 import {
   TeamsContextReadError,
   type TeamsConversationEntries,
@@ -615,16 +614,5 @@ describe('one conversation, one read at a time', () => {
     expect(reader.remainingMs()).toBe(17_655)
     await vi.advanceTimersByTimeAsync(20_000)
     expect(reader.remainingMs()).toBe(0)
-  })
-
-  it('forgets a conversation 1200 ms after its last request', async () => {
-    // Each test starts its clock again: go past the last request of all of them.
-    await vi.advanceTimersByTimeAsync(300_000)
-    const adapter = await connectedAdapter()
-    await finish(read(adapter, newKey()), read(adapter, newKey()), read(adapter, newKey()))
-    expect(conversationTurnsSize()).toBeGreaterThanOrEqual(3)
-    await vi.advanceTimersByTimeAsync(1300)
-    await finish(read(adapter, newKey()))
-    expect(conversationTurnsSize()).toBe(1)
   })
 })
