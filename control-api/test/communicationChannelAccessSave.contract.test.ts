@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import request from 'supertest'
+import type { SlackAuthTestResult } from '../src/services/slackAuthTest.js'
 import type { SlackAppPerChannelVerdict } from '../src/services/slackSharedWorkspaceCheck.js'
 import { channelSaveCluster } from './helpers/channelSaveCluster.js'
 
 /**
  * The Control UI reads the same file: each answer below comes from the real
- * route, and the page picks its text by these names and values. The database
- * and the verdict of the Slack app check are replaced.
+ * route, and the page picks its text by these names and values. The database,
+ * the verdict of the Slack app check and Slack's answer about the bot token are
+ * replaced.
  */
 type Answer = { status: number; body: Record<string, unknown> }
 const contract = JSON.parse(
@@ -20,6 +23,7 @@ const contract = JSON.parse(
 const state = vi.hoisted(() => ({
   missing: new Set<string>(),
   slackVerdict: { kind: 'unique' } as SlackAppPerChannelVerdict,
+  slackAnswer: null as SlackAuthTestResult | null,
 }))
 
 vi.mock('../src/db.js', async importOriginal => ({
@@ -40,6 +44,13 @@ vi.mock('../src/services/slackSharedWorkspaceCheck.js', async importOriginal => 
   ...(await importOriginal<typeof import('../src/services/slackSharedWorkspaceCheck.js')>()),
   checkAttachedSlackApp: async () => state.slackVerdict,
 }))
+vi.mock('../src/services/slackAuthTest.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/slackAuthTest.js')>()),
+  slackAuthTest: async () => {
+    if (!state.slackAnswer) throw new Error('this save must not ask Slack')
+    return state.slackAnswer
+  },
+}))
 
 const STORED = { hostRef: 'agent-a', access: { mode: 'members', users: [], teams: [] } }
 const BASE = { hostRef: 'agent-a', ...STORED.access }
@@ -51,6 +62,7 @@ let cluster: ReturnType<typeof channelSaveCluster>
 beforeEach(() => {
   state.missing = new Set()
   state.slackVerdict = { kind: 'unique' }
+  state.slackAnswer = null
   cluster = channelSaveCluster()
   cluster.addHost('agent-a')
   cluster.addChannel('support', STORED)
@@ -58,6 +70,26 @@ beforeEach(() => {
 
 const put = (body: object) =>
   request(cluster.app()).put('/admin/communication-channels/support').send(body)
+
+/** Opens a Slack channel whose stored bot token Slack answers with `answer`. */
+async function openSlackChannel(answer: SlackAuthTestResult): Promise<Answer> {
+  // Stored without Slack, so its token is not checked until the save opens it.
+  const created = await request(cluster.app())
+    .post('/admin/communication-channels')
+    .send({
+      metadata: { name: 'slack-support' },
+      spec: STORED,
+      credentials: {
+        'slack-bot-token': `fixture-${randomUUID()}`,
+        'slack-signing-secret': 'fixture-signing',
+      },
+    })
+  expect(created.status).toBe(201)
+  state.slackAnswer = answer
+  return request(cluster.app())
+    .put('/admin/communication-channels/slack-support')
+    .send({ ...OPEN, spec: { ...SPEC, slackSettings: { botHandle: 'Evenfire' } } })
+}
 
 const { userIds, teamIds } = contract.refusals.access_subject_not_found!.body as {
   userIds: string[]
@@ -88,6 +120,15 @@ const refusedSaves: Record<string, () => PromiseLike<Answer>> = {
     state.slackVerdict = { kind: 'slackUnavailable', unansweredChannels: [] }
     return put(OPEN)
   },
+  slack_email_permission_required: () =>
+    openSlackChannel({ ok: true, userId: 'U1', teamId: 'T1', scopes: ['chat:write'] }),
+  slack_email_permission_check_unavailable: () =>
+    openSlackChannel({
+      ok: false,
+      providerError: 'timeout',
+      httpStatus: null,
+      retryAfterSeconds: null,
+    }),
 }
 
 describe('the answers of a channel access save', () => {
