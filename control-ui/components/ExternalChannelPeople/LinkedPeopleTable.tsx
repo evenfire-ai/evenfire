@@ -9,15 +9,27 @@ import type { ExternalChannelLinkedPerson } from '@lib/externalChannelPeople'
 import { ProviderAccount, accountColumnLabel } from './ProviderAccount'
 import type { LinkedPeopleTableProps } from './types'
 
+/** The columns of a table without rows: only rows can add the workspace column. */
 const COLUMN_COUNT = 5
 const LINKED_BY_LABELS: Record<NonNullable<ExternalChannelLinkedPerson['linkedBy']>, string> = {
   email: 'Email',
   code: 'Code',
 }
 
+/** Whether the accounts of one provider come from more than one workspace or tenant. */
+function spanWorkspaces(people: ExternalChannelLinkedPerson[]): boolean {
+  return people.some(person =>
+    people.some(
+      other =>
+        other.medium === person.medium && other.providerWorkspaceId !== person.providerWorkspaceId
+    )
+  )
+}
+
 export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {
   const router = useRouter()
   const people = state.status === 'loaded' ? state.value.items : []
+  const showWorkspace = spanWorkspaces(people)
 
   return (
     <FormSection
@@ -31,6 +43,7 @@ export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {
               <th>Person</th>
               <th>Email</th>
               <th>{accountColumnLabel(people)}</th>
+              {showWorkspace ? <th>Workspace or tenant</th> : null}
               <th>Linked by</th>
               <th>Linked since</th>
             </tr>
@@ -72,6 +85,11 @@ export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {
                   <td>
                     <ProviderAccount row={person} rows={people} />
                   </td>
+                  {showWorkspace ? (
+                    <td>
+                      <span className="cu-code-text">{person.providerWorkspaceId}</span>
+                    </td>
+                  ) : null}
                   <td>{person.linkedBy ? LINKED_BY_LABELS[person.linkedBy] : 'Not recorded'}</td>
                   <td>{formatCommunicationChannelConfirmedAt(person.linkedSince)}</td>
                 </TableRow>

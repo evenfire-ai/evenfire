@@ -294,6 +294,82 @@ describe('ExternalChannelPeoplePage', () => {
     ])
   })
 
+  it('names the workspace or tenant when one provider has several', async () => {
+    await open(
+      [
+        person(),
+        person({ providerWorkspaceId: 'T0OTHER', providerAccountId: 'U0EXAMPLE2' }),
+        person({ medium: 'teams', providerWorkspaceId: 'tenant-1', providerAccountId: 'aad-1' }),
+        person({
+          medium: 'telegram',
+          providerWorkspaceId: null,
+          providerAccountId: '7001',
+          linkedBy: 'code',
+        }),
+      ],
+      [sender(), sender({ providerWorkspaceId: 'T0OTHER' })]
+    )
+
+    expect(headings(linkedTable())).toEqual([
+      'Person',
+      'Email',
+      'Account',
+      'Workspace or tenant',
+      'Linked by',
+      'Linked since',
+    ])
+    expect(cells(linkedTable()).map(row => row.slice(2, 5))).toEqual([
+      ['Slack U0EXAMPLE1', 'T0EXAMPLE', 'Email'],
+      ['Slack U0EXAMPLE2', 'T0OTHER', 'Email'],
+      ['Microsoft Teams aad-1', 'tenant-1', 'Email'],
+      ['Telegram 7001', '', 'Code'],
+    ])
+    expect(headings(sendersTable())).toHaveLength(4)
+  })
+
+  it.each<[string, Partial<ExternalChannelLinkedPerson>[]]>([
+    ['one workspace', [{}, { providerAccountId: 'U0EXAMPLE2' }]],
+    [
+      'two providers with one workspace each',
+      [{}, { medium: 'teams', providerWorkspaceId: 'tenant-1', providerAccountId: 'aad-1' }],
+    ],
+  ])('leaves the workspace out for %s', async (_case, people) => {
+    await open(people.map(person), [])
+
+    expect(cells(linkedTable()).map(row => row.length)).toEqual([5, 5])
+    expect(headings(linkedTable())).toHaveLength(5)
+    expect(headings(linkedTable())).not.toContain('Workspace or tenant')
+  })
+
+  it('spans the whole linked people table in every state without rows', async () => {
+    const page = render(<ExternalChannelPeoplePage />)
+    const spanned = () => {
+      const [cell, ...others] = within(linkedTable()).getAllByRole('cell')
+      expect(others).toEqual([])
+      return [cell.getAttribute('colspan'), String(headings(linkedTable()).length)]
+    }
+    await answer(read('linked-people'), 200, {
+      items: [person(), person({ providerWorkspaceId: 'T0OTHER' })],
+      more: false,
+    })
+    expect(headings(linkedTable())).toHaveLength(6)
+
+    // The wide table of the first channel gives way to the three states.
+    navigation.name = 'sales-bot'
+    page.rerender(<ExternalChannelPeoplePage />)
+    expect(within(linkedTable()).getByRole('status')).toBeInTheDocument()
+    expect(spanned()).toEqual(['5', '5'])
+    await answer(read('linked-people', 2), 500, { error: 'internal', message: 'The read failed' })
+    expect(within(linkedTable()).getByRole('alert')).toBeInTheDocument()
+    expect(spanned()).toEqual(['5', '5'])
+
+    navigation.name = 'support-bot'
+    page.rerender(<ExternalChannelPeoplePage />)
+    await answer(read('linked-people', 3), 200, { items: [], more: false })
+    expect(within(linkedTable()).getByText('No linked people in this channel.')).toBeInTheDocument()
+    expect(spanned()).toEqual(['5', '5'])
+  })
+
   it('says who the lists leave out', async () => {
     await open([person({ medium: 'telegram', providerWorkspaceId: null })], [])
 
