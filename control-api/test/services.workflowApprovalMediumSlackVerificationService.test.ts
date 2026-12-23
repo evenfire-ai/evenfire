@@ -4,6 +4,8 @@ import { ResourceService } from '../src/services/resourceService.js'
 import {
   type SlackApprovalTarget,
   addSlackTargetAssociation,
+  hasSlackProviderEnabled,
+  resolveSlackCommunicationChannelTarget,
   resolveSlackProviderEventTarget,
   userCanAccessSlackCommunicationChannel,
 } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
@@ -123,6 +125,86 @@ describe('userCanAccessSlackCommunicationChannel', () => {
 
     // No case reached the access lookup: each one ended at the channel read.
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
+  })
+})
+
+describe('the Slack target of a channel', () => {
+  // The list that earlier versions stored on every confirmation.
+  const oldList = [{ channelId: 'G000', workspaceId: 'T999', userIds: ['U000'] }]
+  const baseSpec = {
+    hostRef: 'agent-a',
+    access: { mode: 'members', users: ['user-a'], teams: [] },
+    credentialsSecretRef: { name: 'cc-a-credentials' },
+  }
+  const resolveTarget = (spec: Record<string, unknown>) =>
+    resolveSlackCommunicationChannelTarget({
+      gateway: gatewayOverCustomApi(async () => ({
+        metadata: { name: LINK_CHANNEL_NAME, namespace: LINK_CHANNEL_NAMESPACE },
+        spec,
+      })).gateway,
+      userId: 'user-a',
+      channelName: LINK_CHANNEL_NAME,
+      channelNamespace: LINK_CHANNEL_NAMESPACE,
+    })
+
+  beforeEach(() => {
+    vi.mocked(getUserAgents).mockResolvedValue({ userId: 'user-a', agentNames: ['agent-a'] })
+    vi.mocked(listTeams).mockResolvedValue({ currentTeamId: '', items: [] })
+  })
+
+  afterEach(() => {
+    vi.mocked(getUserAgents).mockReset()
+    vi.mocked(listTeams).mockReset()
+  })
+
+  it.each([
+    { name: 'its workspace', settings: { workspaceId: 'T123' }, workspace: 'T123' },
+    {
+      name: 'its workspace, not the one of an old list',
+      settings: { workspaceId: 'T123' },
+      slack: oldList,
+      workspace: 'T123',
+    },
+    {
+      name: 'no workspace when only an old list has one',
+      settings: { botHandle: 'Evenfire' },
+      slack: oldList,
+      workspace: null,
+    },
+  ])('has $name', async ({ settings, slack, workspace }) => {
+    const target = await resolveTarget({
+      ...baseSpec,
+      slackSettings: settings,
+      ...(slack ? { slack } : {}),
+    })
+
+    expect(target).toMatchObject({ channelName: LINK_CHANNEL_NAME, providerWorkspaceId: workspace })
+  })
+
+  it('does not exist on a channel that holds only an old list', async () => {
+    await expect(resolveTarget({ ...baseSpec, slack: oldList })).rejects.toThrow(
+      'slack_target_not_ready'
+    )
+
+    // Witness: one setting on the same channel gives it a target.
+    await expect(
+      resolveTarget({ ...baseSpec, slack: oldList, slackSettings: { botHandle: 'Evenfire' } })
+    ).resolves.toMatchObject({ channelName: LINK_CHANNEL_NAME })
+  })
+
+  it.each([
+    { name: 'the workspace', spec: { slackSettings: { workspaceId: 'T123' } }, serves: true },
+    { name: 'the bot handle', spec: { slackSettings: { botHandle: 'Evenfire' } }, serves: true },
+    {
+      name: 'the mention choice',
+      spec: { slackSettings: { replyOnlyWhenMentioned: false } },
+      serves: true,
+    },
+    { name: 'the thread choice', spec: { slackSettings: { replyInThreads: false } }, serves: true },
+    { name: 'empty settings', spec: { slackSettings: {} }, serves: false },
+    { name: 'only an old list', spec: { slack: oldList }, serves: false },
+  ])('a channel with $name serves Slack: $serves', ({ spec, serves }) => {
+    expect(hasSlackProviderEnabled({ spec })).toBe(serves)
   })
 })
 

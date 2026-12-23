@@ -96,25 +96,18 @@ function slackSettings(channel: CommunicationChannelResource): Record<string, un
 }
 
 function workspaceIdForChannel(channel: CommunicationChannelResource): string | null {
-  const settingsWorkspaceId = optionalString(slackSettings(channel).workspaceId)
-  if (settingsWorkspaceId) return settingsWorkspaceId
-  for (const group of normalizeSlackGroups(channel.spec?.slack)) {
-    const workspaceId = optionalString(group.workspaceId)
-    if (workspaceId) return workspaceId
-  }
-  return null
+  return optionalString(slackSettings(channel).workspaceId)
 }
 
 /**
- * Whether a channel serves Slack: a non-empty `spec.slack`, or any Slack
- * setting present. Wider than the admin route's provider test, which ignores a
- * channel holding only Slack settings, the deprecated `replyOnlyWhenMentioned`
- * included. The one-app-per-channel startup report
- * (`runSlackSharedWorkspaceStartupCheck`) uses this test, so a channel that
- * verification accepts is always counted.
+ * Whether a channel serves Slack: any Slack setting present. The conversation
+ * list that earlier versions stored in `spec.slack` does not count. Unlike the
+ * admin route's provider test, this one also counts a channel that holds only
+ * reply settings, the deprecated `replyOnlyWhenMentioned` included. The
+ * one-app-per-channel startup report (`runSlackSharedWorkspaceStartupCheck`)
+ * uses this test, so a channel that verification accepts is always counted.
  */
 export function hasSlackProviderEnabled(channel: CommunicationChannelResource): boolean {
-  if (normalizeSlackGroups(channel.spec?.slack).length > 0) return true
   const settings = slackSettings(channel)
   return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
     key => settings[key] !== undefined
