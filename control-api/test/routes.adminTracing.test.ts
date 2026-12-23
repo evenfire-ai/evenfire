@@ -148,6 +148,32 @@ describe('admin tracing read routes', () => {
     expect(reader.read).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['action', 'external_channel_link_ended'],
+    ['targetType', 'external_channel_identity'],
+  ])('filters administrative events by %s %s', async (filter, value) => {
+    const { app, reader } = appWithReader()
+
+    await request(app)
+      .get('/admin/tracing/events')
+      .query({
+        families: 'administrative',
+        occurredFrom: '2026-07-01T00:00:00.000Z',
+        occurredTo: '2026-07-02T00:00:00.000Z',
+        [filter]: value,
+      })
+      .expect(200)
+
+    expect(reader.read).toHaveBeenCalledOnce()
+    expect(reader.read).toHaveBeenCalledWith({
+      scope: { kind: 'stream' },
+      families: ['administrative'],
+      occurredFrom: '2026-07-01T00:00:00.000Z',
+      occurredTo: '2026-07-02T00:00:00.000Z',
+      filters: { [filter]: [value] },
+    })
+  })
+
   it('rejects arbitrary enum predicates before reaching the repository', async () => {
     const { app, reader } = appWithReader()
 

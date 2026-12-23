@@ -587,24 +587,33 @@ and deactivated accounts are never linked by email. In a workspace that another
 company administers, its Owners and Admins can do so without being
 administrators of your Evenfire.
 
-A link persists until it is removed. Evenfire does not check the email again,
-so a link stays when the Slack email changes later. The person removes their
+Evenfire checks a link made by email again when the person sends a message or
+decides an approval and a day has passed since the link was made or last
+checked. The link ends when Slack reports another email than the person's
+Evenfire email, or reports the account as a guest, a bot or deactivated. It
+stays otherwise. A check that could not be completed, for example because a
+request to Slack failed or the scope is missing, is repeated at the next message
+or decision, unless lookups through that channel are paused. A link confirmed
+with a code is not checked.
+
+A link also ends when someone removes it. The person removes their
 own Slack link in the Profile UI, page **Social channels**, with **Delete
 connection**. An administrator removes it in the Control UI, under **Users &
-Teams**, on the user's page, tab **Approval DMs**, with **Revoke**. Either removal ends
-the link for every conversation of that Slack workspace. Retiring the user
-ends their links as well. Email linking does not link a removed Slack account
-again; the person can link it again with a code.
+Teams**, on the user's page, tab **Linked accounts**, with **Revoke**. Either
+removal ends the link for every conversation of that Slack workspace. Retiring the user
+ends their links as well. Email linking does not link a Slack account again
+after its link ended in any of these ways; the person can link it again with a
+code.
 
 Deleting a communication channel does not end a link. The link's conversations
 on that channel are removed, and the person's next message through another
 communication channel of the same Slack workspace that they can access resolves
-to the same Evenfire user without a new email lookup. A link with no
+to the same Evenfire user. A link with no
 conversation is listed apart. The person sees it in the Profile UI, page
 **Social channels**, tab **Slack**, under **Linked identities without a
 conversation**, and removes it with **Remove**. An administrator sees it in the
-Control UI, on the user's page, tab **Approval DMs**, under **Identities without
-a conversation**, and removes it with **Remove**. If the link gained a
+Control UI, on the user's page, tab **Linked accounts**, under **Identities
+without a conversation**, and removes it with **Remove**. If the link gained a
 conversation after the list was loaded, **Remove** is refused and the list
 reloads; the link is then removed with the connection, as above. Retiring the
 user ends it as well.
@@ -658,7 +667,7 @@ every channel of that workspace that the user can use. For each link written by
 email, control-api logs `slack email link created` with the user (`userId`) and
 the workspace (`providerScopeId`), for as long as your logs are kept. Revoke
 each of those links in the Control UI, under **Users & Teams**, on the user's
-page, tab **Approval DMs**, with **Revoke**.
+page, tab **Linked accounts**, with **Revoke**.
 
 A channel without the scope also behaves differently in these ways:
 
@@ -689,7 +698,7 @@ HAVING count(DISTINCT user_id) > 1;
 ```
 
 For each row, decide which user keeps the Slack account, and remove it from the
-others: **Users and teams → the user → Approval DMs → Revoke** on that Slack
+others: **Users and teams → the user → Linked accounts → Revoke** on that Slack
 entry. Run the query again until it returns no rows.
 
 If the migration stops anyway (the migration Job fails and its log gives the

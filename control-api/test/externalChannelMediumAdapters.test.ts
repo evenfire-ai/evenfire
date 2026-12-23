@@ -27,6 +27,8 @@ vi.mock('../src/db.js', async importOriginal => ({
 vi.mock('../src/services/slackAuthTest.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/services/slackAuthTest.js')>()),
   slackAuthTest,
+  // The cache keeps the module's own `slackAuthTest`; without this the lookup calls Slack.
+  createSlackAuthTestCache: () => slackAuthTest,
   slackUsersInfoEmail,
 }))
 
@@ -204,9 +206,17 @@ describe('Slack adapter member 5 kind mapping', () => {
   })
 
   it.each([
-    [{ kind: 'failed' }, { kind: 'failed' }],
+    [
+      { kind: 'failed', retryAfterSeconds: 30 },
+      { kind: 'failed', retryAfterSeconds: 30 },
+    ],
+    [
+      { kind: 'failed', retryAfterSeconds: null },
+      { kind: 'failed', retryAfterSeconds: null },
+    ],
     [{ kind: 'permission_missing' }, { kind: 'permission_missing' }],
     [{ kind: 'workspace_mismatch' }, { kind: 'refused_unremembered' }],
+    [{ kind: 'sender_not_found' }, { kind: 'refused_remembered' }],
     [{ kind: 'external_team' }, { kind: 'refused_remembered' }],
     [{ kind: 'not_email_linkable' }, { kind: 'refused_remembered' }],
     [{ kind: 'no_email' }, { kind: 'refused_remembered' }],
@@ -230,7 +240,8 @@ describe('Slack adapter member 5 kind mapping', () => {
         ref: 'channels/slack-fixture',
       },
       'U0SENDER1',
-      'T0FIXTURE1'
+      'T0FIXTURE1',
+      null
     )
   })
 
@@ -385,13 +396,21 @@ describe('open channel sender resolution', () => {
     if (/^\s*UPDATE workflow_approval_medium_accounts/.test(sql)) return []
     if (sql.includes('FROM workflow_approval_medium_accounts')) return []
     if (sql.includes('bool_or')) {
-      return [{ hasActive: linked.has(key), hasUnlink: unlinkedKeys.has(key) }]
+      const blockingReasons = params[3] as string[]
+      return [
+        {
+          hasActive: linked.has(key),
+          hasBlockingEnd: unlinkedKeys.has(key) && blockingReasons.includes('user_unlink'),
+        },
+      ]
     }
     if (sql.includes('FROM external_channel_identities')) {
       const userId = linked.get(key)
       return userId ? [{ userId }] : []
     }
     if (sql.includes('external_channel_unmatched_senders')) return []
+    // No lookup of these channels is paused; a write of a pause still throws.
+    if (/^\s*SELECT cause, paused_until.*FROM external_channel_lookup_pauses/s.test(sql)) return []
     if (sql.includes('AS "userIds"')) {
       const userId = usersByEmail.get(String(params[0]))
       return [{ lookedUpAt: '2026-01-01 00:00:00+00', userIds: userId ? [userId] : [] }]
@@ -401,6 +420,10 @@ describe('open channel sender resolution', () => {
       return [{ agent_name: HOST }]
     }
     if (sql.includes('FROM team_members')) return []
+    if (/^\s*SELECT pg_advisory_xact_lock/.test(sql)) return []
+    if (/^\s*SELECT 1 FROM users/.test(sql)) {
+      return usersByEmail.get(String(params[1])) === params[0] ? [{}] : []
+    }
     throw new Error(`unexpected statement: ${sql.replace(/\s+/g, ' ').slice(0, 120)}`)
   }
 
@@ -513,7 +536,9 @@ describe('open channel sender resolution', () => {
 
     await expect(resolveSlack('U0SENDER1')).resolves.toEqual(DENIED_BY_IDENTITY)
 
-    expect(slackUsersInfoEmail).toHaveBeenCalledWith('xoxb-fixture-token', 'U0SENDER1')
+    expect(slackUsersInfoEmail).toHaveBeenCalledWith('xoxb-fixture-token', 'U0SENDER1', {
+      signal: null,
+    })
     expect(agentReads).toEqual([])
     expect(accountRows).toEqual([])
     await expectLinkedSenderEnters()
@@ -525,7 +550,7 @@ describe('open channel sender resolution', () => {
 
     await expect(resolveSlack('U0SENDER1', 'T0OTHER')).resolves.toEqual(DENIED_BY_IDENTITY)
 
-    expect(lookupSlackSenderEmail.mock.calls[0]?.slice(2)).toEqual(['U0SENDER1', 'T0OTHER'])
+    expect(lookupSlackSenderEmail.mock.calls[0]?.slice(2)).toEqual(['U0SENDER1', 'T0OTHER', null])
     expect(slackUsersInfoEmail).not.toHaveBeenCalled()
     expect(agentReads).toEqual([])
     expect(accountRows).toEqual([])
@@ -543,6 +568,7 @@ describe('open channel sender resolution', () => {
       'slack',
       WORKSPACE,
       'U0SENDER1',
+      expect.arrayContaining(['user_unlink', 'admin_removal']),
     ])
     expect(agentReads).toEqual([])
     expect(accountRows).toEqual([])
@@ -554,7 +580,9 @@ describe('open channel sender resolution', () => {
     slackUsersInfoEmail.mockResolvedValue(slackPerson({ isGuest: true }))
 
     await expect(resolveSlack('U0GUEST')).resolves.toEqual(DENIED_BY_IDENTITY)
-    expect(slackUsersInfoEmail).toHaveBeenCalledWith('xoxb-fixture-token', 'U0GUEST')
+    expect(slackUsersInfoEmail).toHaveBeenCalledWith('xoxb-fixture-token', 'U0GUEST', {
+      signal: null,
+    })
     expect(agentReads).toEqual([])
     expect(accountRows).toEqual([])
 

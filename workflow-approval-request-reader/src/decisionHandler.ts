@@ -20,6 +20,8 @@ export type ReaderDecisionCommand = {
   providerChannelId?: string | null
   providerChannelType?: string | null
   providerEventId: string
+  /** Teams: `serviceUrl` of the verified activity, as received. */
+  serviceUrl?: string
   decision?: ApprovalDecision
   note?: string | null
   // Figure D: 8-byte sha256 of communication_channel_ref, extracted from the
@@ -912,6 +914,7 @@ export function normalizeTeamsDecision(payload: unknown): ReaderDecisionCommand 
     providerChannelId: identity.channelId,
     providerChannelType: identity.conversationType ?? null,
     providerEventId: teamsProviderEventId(identity),
+    serviceUrl: identity.serviceUrl,
     decision: command.decision,
     ...(command.channelAlias ? { channelAlias: command.channelAlias } : {}),
   }

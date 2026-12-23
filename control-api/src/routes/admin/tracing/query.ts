@@ -41,6 +41,7 @@ const ADMIN_ACTIONS = new Set([
   'configuration_mutation',
   'service_maintenance',
   'control_admin_deleted',
+  'external_channel_link_ended',
 ])
 const ADMIN_TARGET_TYPES = new Set([
   'agent',
@@ -52,6 +53,7 @@ const ADMIN_TARGET_TYPES = new Set([
   'configuration',
   'service',
   'control_admin',
+  'external_channel_identity',
 ])
 const INFRA_WORKLOAD_KINDS = new Set([
   'Host',

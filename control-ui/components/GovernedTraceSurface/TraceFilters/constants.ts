@@ -119,6 +119,7 @@ export const ADMINISTRATIVE_FILTERS: readonly TraceColumnFilterDefinition[] = [
           { label: 'Configuration mutation', value: 'configuration_mutation' },
           { label: 'Service maintenance', value: 'service_maintenance' },
           { label: 'Control administrator deleted', value: 'control_admin_deleted' },
+          { label: 'External channel link ended', value: 'external_channel_link_ended' },
         ],
       },
     ],
@@ -164,6 +165,7 @@ export const ADMINISTRATIVE_FILTERS: readonly TraceColumnFilterDefinition[] = [
           { label: 'Configuration', value: 'configuration' },
           { label: 'Service', value: 'service' },
           { label: 'Control administrator', value: 'control_admin' },
+          { label: 'External channel identity', value: 'external_channel_identity' },
         ],
       },
       {

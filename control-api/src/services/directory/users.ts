@@ -3,9 +3,11 @@ import { config } from '../../config.js'
 import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
+import { lockExternalChannelIdentityKeys } from '../externalChannelIdentityKeyLock.js'
 import { disableExternalChannelIdentityKey } from '../externalChannelIdentityService.js'
 import {
   type ExternalChannelIdentityKey,
+  type ExternalChannelMediumAdapter,
   externalChannelMediumAdapterFor,
 } from '../externalChannelMediumAdapters.js'
 import {
@@ -427,36 +429,61 @@ function memberSignInConfigured(): boolean {
   }
 }
 
-/**
- * Approval canApprove reads an enabled medium account and ignores lifecycle
- * state, so both the hard-delete and the tombstone paths have to disable it.
- */
-async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Promise<void> {
-  // The user's active identities go first, with every row of their keys
-  // (`retire`), so no later email match resolves to the retired user.
+async function readActiveIdentityKeys(
+  db: DbClient,
+  userId: string,
+  options: { forUpdate: boolean }
+): Promise<Array<{ adapter: ExternalChannelMediumAdapter; key: ExternalChannelIdentityKey }>> {
   const identities = await db.query(
     `SELECT medium,
             provider_scope_id AS "providerScopeId",
             provider_account_id AS "providerAccountId"
        FROM external_channel_identities
       WHERE user_id = $1::uuid AND disabled_at IS NULL
-      FOR UPDATE`,
+      ${options.forUpdate ? 'FOR UPDATE' : ''}`,
     [userId]
   )
-  for (const identity of identities.rows as Array<
-    { medium: string } & ExternalChannelIdentityKey
-  >) {
-    const adapter = externalChannelMediumAdapterFor(identity.medium)
-    if (!adapter) throw new Error('external_channel_medium_adapter_mismatch')
-    await disableExternalChannelIdentityKey(
-      db,
-      adapter,
-      {
-        providerScopeId: identity.providerScopeId,
-        providerAccountId: identity.providerAccountId,
-      },
-      'retire'
-    )
+  return (identities.rows as Array<{ medium: string } & ExternalChannelIdentityKey>).map(
+    ({ medium, providerScopeId, providerAccountId }) => {
+      const adapter = externalChannelMediumAdapterFor(medium)
+      if (!adapter) throw new Error('external_channel_medium_adapter_mismatch')
+      return { adapter, key: { providerScopeId, providerAccountId } }
+    }
+  )
+}
+
+/**
+ * Approval canApprove reads an enabled medium account and ignores lifecycle
+ * state, so both the hard-delete and the tombstone paths have to disable it.
+ *
+ * The caller holds the member's row `FOR UPDATE`, so no link or code confirm
+ * can give the member another identity while this runs.
+ */
+async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Promise<void> {
+  // The keys are read without a row lock, because the key locks come before the
+  // identity rows. Another writer can end an identity while this waits for its
+  // key, so the identities are read again under the locks.
+  const keys = await readActiveIdentityKeys(db, userId, { forUpdate: false })
+  await lockExternalChannelIdentityKeys(
+    db,
+    keys.map(({ adapter, key }) => ({ medium: adapter.medium, key }))
+  )
+  const identities = await readActiveIdentityKeys(db, userId, { forUpdate: true })
+  // The updates below take the account rows one key at a time. Locking all of
+  // the member's rows here, by ascending id, keeps that from deadlocking with a
+  // channel deletion, which holds rows of several keys.
+  await db.query(
+    `SELECT id
+       FROM workflow_approval_medium_accounts
+      WHERE user_id = $1::uuid AND disabled_at IS NULL
+      ORDER BY id
+      FOR NO KEY UPDATE`,
+    [userId]
+  )
+  // The user's active identities go first, with every row of their keys
+  // (`retire`), so no later email match resolves to the retired user.
+  for (const { adapter, key } of identities) {
+    await disableExternalChannelIdentityKey(db, adapter, key, 'retire')
   }
   await db.query(
     `UPDATE workflow_approval_medium_accounts

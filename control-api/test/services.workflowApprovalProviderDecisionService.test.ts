@@ -164,6 +164,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -190,6 +191,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: '00000000-0000-0000-0000-000000000222',
       mediumIdentity: {
         medium: 'telegram',
@@ -220,6 +222,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -245,6 +248,7 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('requires Slack workspace identity before writing provider event state', async () => {
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: { medium: 'slack', providerUserId: 'U123' },
       providerEventId: 'slack:T123:C123:1700000001.000001',
@@ -260,6 +264,7 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('requires stable provider channel identity before writing provider event state', async () => {
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: { medium: 'telegram', providerUserId: '123456' },
       providerEventId: 'telegram:tg-chat-1:42',
@@ -275,6 +280,7 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('requires Slack provider event ids to include the verified workspace and channel binding', async () => {
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'slack',
@@ -299,6 +305,7 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('requires Telegram provider event ids to include the verified channel binding', async () => {
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -324,6 +331,7 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('does not accept future media on the current Telegram and Slack bridge', async () => {
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: { medium: 'discord', providerUserId: 'D123', providerChannelId: 'C123' },
       providerEventId: 'discord:guild:channel:42',
@@ -346,6 +354,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     )
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -370,6 +379,8 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('rejects verified Slack users from the wrong workspace before approval consumption', async () => {
     dbMock.query
+      // The read of the clicker's email link: there is none to check.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [{ id: 'event-1' }], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
     vi.mocked(mediumIdentityService.findVerifiedOperationalMediumAccount).mockResolvedValueOnce(
@@ -377,6 +388,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     )
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'slack',
@@ -428,6 +440,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -487,6 +500,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     )
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -527,6 +541,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -585,6 +600,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -639,6 +655,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -682,6 +699,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -718,6 +736,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -738,6 +757,8 @@ describe('workflowApprovalProviderDecisionService', () => {
 
   it('does not treat team membership as a trigger grant', async () => {
     dbMock.query
+      // The read of the clicker's email link: there is none to check.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [{ id: 'event-1' }], rowCount: 1 })
       .mockResolvedValueOnce({
         rows: [
@@ -763,6 +784,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'slack',
@@ -807,6 +829,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
@@ -863,6 +886,7 @@ describe('workflowApprovalProviderDecisionService', () => {
     })
 
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: APPROVAL_ID,
       mediumIdentity: {
         medium: 'telegram',
