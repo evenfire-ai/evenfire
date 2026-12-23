@@ -190,7 +190,7 @@ describe('splitMarkdownMessage with fences that the reader may not see', () => {
     expect(split(text).slice(1).filter(startsWithFence)).toEqual([])
   }
 
-  it.each(['1. ', '10. ', '- ', '* ', '+ ', '1) ', '> ', '\t', '    '])(
+  it.each(['1. ', '10. ', '- ', '* ', '+ ', '1) ', '> ', '> - ', '\t', '    '])(
     'does not take the closing line for an opening after an opening behind %j',
     marker => {
       for (const indent of ['', '   ']) {
@@ -203,6 +203,10 @@ describe('splitMarkdownMessage with fences that the reader may not see', () => {
     const step = (n: number) => `${n}. \`\`\`bash\n   npm ci\n   \`\`\`\n`
     // After an odd number of steps the closing line of the last one stays open.
     expectAllProse(`${step(1)}${step(2)}${step(3)}${prose(30_000)}`)
+  })
+
+  it('reads as text the blocks after one that it does not see end', () => {
+    expectAllProse(`- \`\`\`bash\n  npm ci\n${prose(24_000)}${block(6_000, '```yaml')}Done.`)
   })
 
   it('keeps the block before a step whose opening it cannot see', () => {
@@ -272,6 +276,7 @@ describe('splitMarkdownMessage with fences that the reader may not see', () => {
     ['a quoted block', '> ```\n> npm ci\n> ```\n'],
     ['a fence named in a sentence', 'Close it with ``` on its own line.\n'],
     ['a run of code in a sentence', 'use ```x``` here\n'],
+    ['a hyphen that is no list marker', '-```\n'],
   ])('keeps the block at the cut after %s', (_name, before) => {
     const code = block(6_000)
     const text = `${before}${prose(24_000)}${code}Done.`

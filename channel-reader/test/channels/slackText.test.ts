@@ -539,7 +539,7 @@ describe('planSlackReply with fences that the reader may not see', () => {
 
   it.each([
     ['opened behind a list marker', `${step(1)}${prose(20_000)}`],
-    ['opened behind a list marker, after prose', `${prose(5_000)}${step(1)}${prose(9_000)}`],
+    ['opened behind a list marker, after prose', `${prose(5_000)}${step(1)}${prose(20_000)}`],
     ['closed after 4 spaces', `   \`\`\`bash\n   npm ci\n    \`\`\`\n${prose(20_000)}`],
     ['opened after 2 spaces around another block', `${prose(3_000)}${nested('  ```', 14_400)}End.`],
     [
