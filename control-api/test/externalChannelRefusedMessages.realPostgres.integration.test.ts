@@ -1,4 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
+import { Pool } from 'pg'
 import { initDb } from '../src/db.js'
 import {
   pruneRefusedMessages,
@@ -33,11 +35,15 @@ const LIMIT = 1_000
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 
 describe.skipIf(!adminUrl)('refused message rows (real PostgreSQL)', () => {
+  const databaseName = `refused_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool
   let database: RefusedMessagesDatabase
   let harness: RefusedMessagesHarness
 
   beforeAll(async () => {
-    database = await openRefusedMessagesDatabase(adminUrl!, initDb)
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`)
+    database = await openRefusedMessagesDatabase(adminUrl!, databaseName, initDb)
   })
   beforeEach(async () => {
     await database.reset()
@@ -47,7 +53,12 @@ describe.skipIf(!adminUrl)('refused message rows (real PostgreSQL)', () => {
     vi.unstubAllGlobals()
   })
   afterAll(async () => {
-    await database?.close()
+    try {
+      await database?.close()
+      await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`)
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   const countRows = async (uid?: string) => (await database.rows(uid)).length

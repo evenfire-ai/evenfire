@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto'
 import { Pool } from 'pg'
 import { endPoolAndWaitForClients } from './realPostgresTeardown.js'
 
@@ -78,11 +77,15 @@ function databaseUrl(baseUrl: string, database: string): string {
   return url.toString()
 }
 
-/** A database of its own for one suite, with the schema of `initDb`. */
-export async function openRefusedMessagesDatabase(adminUrl: string, initDb: Db['initDb']) {
-  const database = `refused_${randomBytes(6).toString('hex')}`
-  const adminPool = new Pool({ connectionString: adminUrl })
-  await adminPool.query(`CREATE DATABASE "${database}"`)
+/**
+ * Puts the schema of `initDb` in the empty database of one suite. The suite
+ * creates that database, and drops it after `close`.
+ */
+export async function openRefusedMessagesDatabase(
+  adminUrl: string,
+  database: string,
+  initDb: Db['initDb']
+) {
   const suitePool = new Pool({ connectionString: databaseUrl(adminUrl, database) })
   pool = suitePool
   await initDb({ connect: () => suitePool.connect() })
@@ -172,18 +175,8 @@ export async function openRefusedMessagesDatabase(adminUrl: string, initDb: Db['
     },
 
     async close(): Promise<void> {
-      try {
-        pool = null
-        await endPoolAndWaitForClients(suitePool)
-        await adminPool.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-            WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [database]
-        )
-        await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
-      } finally {
-        await adminPool.end()
-      }
+      pool = null
+      await endPoolAndWaitForClients(suitePool)
     },
   }
 }

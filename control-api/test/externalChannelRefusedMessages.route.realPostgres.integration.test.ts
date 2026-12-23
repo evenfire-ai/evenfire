@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { Pool } from 'pg'
 import { resolveProviderWorkflowCallerContext } from '../../mcp-host/src/workflow/providerWorkflowCallerContextClient'
 import { initDb } from '../src/db.js'
 import { rootLogger } from '../src/observability/logger.js'
@@ -60,11 +62,15 @@ it('uses the same authorize body as channel-reader and mcp-host', () => {
 })
 
 describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreSQL)', () => {
+  const databaseName = `refused_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool
   let database: RefusedMessagesDatabase
   let harness: RefusedMessagesHarness
 
   beforeAll(async () => {
-    database = await openRefusedMessagesDatabase(adminUrl!, initDb)
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`)
+    database = await openRefusedMessagesDatabase(adminUrl!, databaseName, initDb)
   })
   beforeEach(async () => {
     await database.reset()
@@ -74,7 +80,12 @@ describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreS
     vi.unstubAllGlobals()
   })
   afterAll(async () => {
-    await database?.close()
+    try {
+      await database?.close()
+      await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`)
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   /** The parts of a stored row that a test compares. */

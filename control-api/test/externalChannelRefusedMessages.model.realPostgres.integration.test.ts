@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
+import { randomBytes } from 'node:crypto'
+import { Pool } from 'pg'
 import { initDb } from '../src/db.js'
 import { pruneRefusedMessages } from '../src/services/externalChannelRefusedMessages.js'
 import {
@@ -70,16 +72,25 @@ const coverage = new Map<string, number>()
 const cover = (branch: string) => coverage.set(branch, (coverage.get(branch) ?? 0) + 1)
 
 describe.skipIf(!adminUrl)('refused messages against a reference model (real PostgreSQL)', () => {
+  const databaseName = `refused_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool
   let database: RefusedMessagesDatabase
 
   beforeAll(async () => {
-    database = await openRefusedMessagesDatabase(adminUrl!, initDb)
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`)
+    database = await openRefusedMessagesDatabase(adminUrl!, databaseName, initDb)
   })
   afterEach(() => {
     vi.unstubAllGlobals()
   })
   afterAll(async () => {
-    await database?.close()
+    try {
+      await database?.close()
+      await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`)
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   /** One run: the real side, and the steps its requests wait at. */

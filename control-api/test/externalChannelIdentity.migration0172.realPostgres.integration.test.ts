@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { randomBytes } from 'node:crypto'
+import { Pool } from 'pg'
 import { initDb } from '../src/db.js'
 import { applyExternalChannelRefusedMessages } from '../src/migrations/externalChannelRefusedMessages.js'
 import {
@@ -19,16 +21,25 @@ const CHECK_VIOLATION = '23514'
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 
 describe.skipIf(!adminUrl)('migration 0172 refused messages schema (real PostgreSQL)', () => {
+  const databaseName = `refused_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool
   let database: RefusedMessagesDatabase
 
   beforeAll(async () => {
-    database = await openRefusedMessagesDatabase(adminUrl!, initDb)
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${databaseName}"`)
+    database = await openRefusedMessagesDatabase(adminUrl!, databaseName, initDb)
   })
   beforeEach(async () => {
     await database.reset()
   })
   afterAll(async () => {
-    await database?.close()
+    try {
+      await database?.close()
+      await adminPool.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`)
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   /** One statement as a role: the SQLSTATE that refused it, or null. */
