@@ -211,7 +211,9 @@ service is deployed:
 
 When the bot refuses someone's messages, open **Refusals** in the row menu of
 the channel in the Control UI. It lists them with their sender and the reason:
-see [Refused messages](../surfaces/control-ui.md#refused-messages).
+see [Refused messages](../surfaces/control-ui.md#refused-messages). It does not
+list what the bot ignores without an answer: messages in a conversation that is
+missing from the channel, or of a sender missing from its `userIds`.
 
 | Symptom                        | Check                                                                                                                                                                     |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
