@@ -324,13 +324,24 @@ The bot replies `Teams identity confirmed.` and the account shows as connected.
 The code expires, so if it lapses, start the connection again rather than
 resending the old one.
 
+When the bot cannot find out whether the code was accepted, it says so:
+
+> I could not confirm whether this Teams account was linked. On the profile UI, open Social channels > Teams to check. If it is not linked there, request a new code and send it again.
+
 If the bot cannot recognize or find a link for your account, it tells you that
 it cannot accept messages from that account and points you to **Connect Teams**.
 In a channel or a group chat only you see that notice, in the thread or chat
-where you wrote; in a 1:1 chat it is a normal message. You get it at most once
-per conversation per day. If your account is linked but you have no access to
-the bot in that conversation, the notice says to ask your admin for access, and
-it is private in the same way.
+where you wrote; in a 1:1 chat it is a normal message. If your account is linked
+but you have no access to the bot in that conversation, the notice says to ask
+your admin for access, and it is private in the same way.
+
+When your message addresses the bot (a 1:1 chat, a message that names the bot,
+or a button press), you get up to five of these notices in any 60 minutes in
+each conversation, whichever the reason. For any other message, such as a reply
+without a mention in a thread the bot follows, you get each notice at most once
+per conversation per day. The threads of a channel count as one conversation. If
+200 people and conversations already have such notices within the hour, the bot
+sends none to a new one until a place is free, and `channel-reader` logs it.
 
 If Teams refuses to deliver the private notice, the bot posts one public
 message in the same place instead:
@@ -340,8 +351,7 @@ message in the same place instead:
 It gives no reason and no profile link, and it is posted at most once per
 conversation per day, however many people it applies to. When Teams does not say
 whether the private notice was delivered (a timeout or a server error), the bot
-posts nothing in public, and you get no second notice in that conversation for a
-day.
+posts nothing in public, and the notice counts as sent.
 
 When the bot cannot check your access at that moment, it says so:
 
@@ -350,6 +360,12 @@ When the bot cannot check your access at that moment, it says so:
 In a channel or a group chat only you see it, at most once a minute; in a 1:1
 chat it is a normal message. If Teams refuses to deliver it in private, the bot
 posts the same text in public, at most once a minute per conversation.
+
+When your message addresses the bot but could not be handed to the agent, the
+bot answers in the same place, in a normal message, at most once a minute per
+conversation:
+
+> Your message may not have reached me. If I don't reply in a minute, send it again.
 
 ### Links without a conversation
 
@@ -390,7 +406,9 @@ The full error goes to the logs, not to chat.
 Only a mention of this bot counts. A message that mentions a person, a team or
 another bot does not address it. The agent reads those other names as `@Name`.
 When you quote a message, the agent gets what you typed, not the quoted text.
-A message that holds only the bot's mention gets no answer.
+A message that holds only the bot's mention does not reach the agent. The bot
+answers it with "Tell me what you need in the same message as the mention.", at
+most once a minute per conversation.
 
 **The bot follows a channel thread** once a person who has access to the bot
 mentions it there, or when people reply under a post the bot wrote. From then

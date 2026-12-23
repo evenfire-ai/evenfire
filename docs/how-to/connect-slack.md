@@ -723,6 +723,16 @@ finds no Evenfire user for the sender, the app answers with a notice that
 points to **Social channels > Slack** in the Evenfire profile. `verify` works
 for a sender who is not linked yet.
 
+Only the sender sees that notice, in the thread where they wrote or, for a
+top-level message, in the conversation. When the message addresses the app (a
+1:1 DM, a message that mentions the app, or a button click), the sender gets up
+to five such notices in any 60 minutes in each conversation, whichever the
+reason. For any other message, such as a reply without a mention in a thread the
+app follows, each notice comes at most once per conversation per day. The
+threads of a channel count as one conversation. If 200 people and conversations
+already have such notices within the hour, the app sends none to a new one until
+a place is free, and `channel-reader` logs it.
+
 Slack conversations are bound to a user rather than configured by hand. Each
 person does this once per Slack workspace: the link it writes covers every
 conversation of that workspace that the app serves.
@@ -772,6 +782,18 @@ Message the app in a DM, or in a channel where it is a member. In a 1:1 DM any m
 agent. In a channel, mention the app anywhere in the message. `workflow-approval-request-reader` verifies the Slack signature, hands the
 message to `channel-reader`, and `channel-reader` forwards it to `mcp-host` and
 posts the reply back with the bot token.
+
+The app also answers two messages that do not reach the agent. Each answer is a
+normal message in the same place, at most once a minute per conversation:
+
+- a message that addresses the app but could not be handed to `channel-reader`,
+  once Slack will not deliver it again: "Your message may not have reached me. If
+  I don't reply in a minute, send it again." For a `verify` code the answer says
+  that the link could not be confirmed and where to check it;
+- a message that holds only the mention: "Tell me what you need in the same
+  message as the mention." It needs the `message.*` events of
+  [the app's setup](#create-the-slack-app-the-long-way): with `app_mention`
+  alone, the app stays silent.
 
 **A thread the app follows alone needs no mention.** The gate
 (`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`) accepts

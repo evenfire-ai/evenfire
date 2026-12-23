@@ -102,7 +102,8 @@ Normalized payloads become one of:
   is ignored and never reaches the agent. A typed action value (`approve:<uuid>`,
   `tool:…`, `workflow_result_run:<uuid>`) acts only in a personal chat or when
   the message names the bot. A message that is only a mention is not handed
-  off; in a channel it can still make the bot follow the thread.
+  off; in a channel it can still make the bot follow the thread. The reader
+  answers it with a notice (see [Notices to the sender](#notices-to-the-sender)).
 
   For a channel message with the bot's own mention, and for every other reply in
   a channel thread except a button press and a typed approval command that does
@@ -158,6 +159,32 @@ any other click as a message; `outcome`
 `SLACK_ACK_BUDGET_MS - SLACK_HANDOFF_RESERVE_MS - waitMs` (verification) or
 `SLACK_ACK_BUDGET_MS - waitMs` (hand-off) is the time already spent before it.
 Neither record carries a token, a signature, a body or a Slack user or channel id.
+
+## Notices to the sender
+
+The reader itself tells the sender about three messages that do not reach the
+agent. It answers the webhook first, exactly as without a notice, and then sends
+the notice through control-api's target proxy endpoints, in the conversation or
+thread of the message:
+
+- **Lost message**: the hand-off of a message that addresses the bot failed or
+  crashed, and the provider will not deliver it again (Slack: a definitive
+  failure, a crash, or a retryable failure at the last retry; Teams: any failure,
+  because Teams already got its `200`).
+- **Unconfirmed code**: the same for a `verify` command. The text does not say
+  whether the account was linked, because the code may have been used.
+- **Only a mention**: a message that holds the bot's mention and nothing the
+  agent could read. In Slack it is sent for the `message` event only, never for
+  its `app_mention` copy.
+
+A message addresses the bot when it names the bot or is in a one-to-one chat. No
+notice is sent for a button press, for a message that does not address the bot,
+for `429 conversation_queue_saturated` (channel-reader tells the sender once), or for
+`400 unsupported_handoff_kind` (the attachment notice answers it).
+
+Each kind is sent at most once a minute per channel and conversation. The record
+is in memory, so a restart forgets it. A notice that fails is logged and not sent
+again.
 
 ## Slack message edits
 
