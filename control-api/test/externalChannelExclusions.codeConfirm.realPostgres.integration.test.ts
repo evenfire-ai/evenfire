@@ -253,7 +253,8 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
   })
 
   // The previous release runs again after a rollback. It does not know the
-  // exclusions table. These are its statements, as that release sends them.
+  // exclusions table. These are the statements v0.14.0 sends for a Slack account;
+  // it writes no identity for a Teams account.
   describe('rows the previous release writes or reads', () => {
     const previousRelease = {
       /** The end of a link, for a removal by an administrator. */
@@ -278,10 +279,10 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
       async link(userId: string, key: Key): Promise<void> {
         const linked = await pool.query(
           `INSERT INTO external_channel_identities
-       (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
-     VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END)
+       (user_id, medium, provider_scope_id, provider_account_id, origin)
+     VALUES ($1, 'slack', $2, $3, $4)
      ON CONFLICT DO NOTHING`,
-          [userId, key.medium, key.providerScopeId, key.providerAccountId, 'code']
+          [userId, key.providerScopeId, key.providerAccountId, 'code']
         )
         expect(linked.rowCount).toBe(1)
       },
