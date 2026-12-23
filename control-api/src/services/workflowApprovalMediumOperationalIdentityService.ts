@@ -392,13 +392,13 @@ export async function matchButtonDecisionIdentity(params: {
   if (params.allowedHostRefs && !params.allowedHostRefs.includes(hostRef)) {
     return { status: 'refused', reason: 'account_not_verified' }
   }
-  const canAccess = await params.adapter.canAccessChannel({
+  const accessibleChannel = await params.adapter.readAccessibleChannel({
     gateway: params.gateway,
     userId,
     hostRef,
     channelName,
     channelNamespace,
   })
-  if (!canAccess) return { status: 'refused', reason: 'account_not_verified' }
+  if (!accessibleChannel) return { status: 'refused', reason: 'account_not_verified' }
   return { status: 'accepted', userId }
 }
