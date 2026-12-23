@@ -349,7 +349,7 @@ export class SlackDeliveryNames {
 export interface SlackDeliveryNamesInput {
   /** The sender of the delivery. */
   senderId: string
-  /** The authors of the included messages, in the order their names are asked. */
+  /** The authors of the included messages, in the order they get their labels and are asked for. */
   authorIds: readonly string[]
   /** The delivery's own text, then the texts of the included messages in that order. */
   texts: readonly string[]
@@ -359,8 +359,12 @@ export interface SlackDeliveryNamesInput {
 
 /**
  * Look up the names one delivery shows and label its ids. Names are asked for
- * the sender first, then the authors, then the people the texts mention; the
- * conversation of the message, unless it is a 1:1 DM, before the channels they
+ * the sender first, then the people the delivery's own text mentions, then the
+ * authors, then the people only the other texts mention: when the calls run
+ * out, the people the sender asks about are the last to stay without a name.
+ * Labels are given to the authors before the mentions, so the order of the
+ * calls does not decide who is numbered ` (2)`. The conversation of the
+ * message, unless it is a 1:1 DM, is asked for before the channels the texts
  * mention.
  */
 export async function nameSlackDelivery(
@@ -369,15 +373,17 @@ export async function nameSlackDelivery(
   budget: SlackUserLookupBudget
 ): Promise<SlackDeliveryNames> {
   const mentioned = slackMentionedIds(input.texts)
-  const userIds = [...new Set([input.senderId, ...input.authorIds, ...mentioned.userIds])]
+  const labelled = [...new Set([input.senderId, ...input.authorIds, ...mentioned.userIds])]
+  const ownMentions = slackMentionedIds(input.texts.slice(0, 1)).userIds
+  const asked = new Set([input.senderId, ...ownMentions, ...labelled])
   const facts = await lookUpNames(
     {
-      userIds: userIds.filter(id => id !== SLACK_SLACKBOT_USER_ID),
+      userIds: [...asked].filter(id => id !== SLACK_SLACKBOT_USER_ID),
       channelIds: isSlackDirectMessageChannel(input.conversationId)
         ? mentioned.channelIds
         : [input.conversationId, ...mentioned.channelIds],
     },
     budget
   )
-  return new SlackDeliveryNames(userIds, facts, input.conversationId)
+  return new SlackDeliveryNames(labelled, facts, input.conversationId)
 }

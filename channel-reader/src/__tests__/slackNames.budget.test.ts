@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY, SlackAdapter } from '../channels/slack'
-import { MEMBER_IDS } from './fixtures/contextSendersAnswers'
+import { MEMBER_IDS, THIS_BOT_ID, contextSendersAnswer } from './fixtures/contextSendersAnswers'
 import { namesReader } from './fixtures/slackNamesReader'
 import {
   CHANNEL_ID,
@@ -87,18 +87,62 @@ describe('the calls of one delivery', () => {
     const message = (await deliver({ content: mention(mentioned) }))!
 
     expect(checks()).toHaveLength(20)
-    // The sender, the root's author, then the mentions in their order. The
-    // people the account checks answered are not asked again.
-    expect(nameCalls()).toEqual([SENDER_ID, MEMBER_IDS[1], ...mentioned.slice(0, 28)])
+    // The sender, then the mentions of the message in their order, which leave no
+    // call for the root's author. The people the account checks answered are not
+    // asked again.
+    expect(nameCalls()).toEqual([SENDER_ID, ...mentioned.slice(0, 29)])
     // An account that was not asked about is not called a person.
     expect(message.mentions!.map(entry => entry.kind)).toEqual([
-      ...Array.from({ length: 28 }, () => 'person'),
-      ...Array.from({ length: 22 }, () => 'unknown'),
+      ...Array.from({ length: 29 }, () => 'person'),
+      ...Array.from({ length: 21 }, () => 'unknown'),
     ])
-    expect(message.mentions![28]!.text).toBe('@unnamed account')
-    expect(message.channelContext!.messages.every(m => m.authorName.startsWith('Name of '))).toBe(
-      true
+    const [root, ...replies] = message.channelContext!.messages
+    expect(root!.authorName).toBe('unnamed account')
+    expect(message.mentions![29]!.text).toBe('@unnamed account (2)')
+    expect(replies).toHaveLength(20)
+    expect(replies.every(m => m.authorName.startsWith('Name of '))).toBe(true)
+  })
+
+  it('60 linked authors do not take the call of a person the message mentions', async () => {
+    const authors = ids('LINKED', 60)
+    threadOf(authors)
+    slackWorkspace.messages.at(-1)!.text = 'ask <@U0INREADTEXT>'
+    const { deliver } = await namesReader(senders =>
+      contextSendersAnswer(senders, {
+        members: [...MEMBER_IDS, ...authors],
+        thisBot: THIS_BOT_ID,
+        evenfireBots: [],
+        readableExternalBots: [],
+      })
     )
+
+    const message = (await deliver({ content: 'ask <@U0GUS00001> to check' }))!
+
+    expect(checks()).toEqual([])
+    // The sender, the message's mention, the root's author, then the newest
+    // authors. A person only a read text mentions comes after every author.
+    expect(nameCalls()).toEqual([
+      SENDER_ID,
+      'U0GUS00001',
+      MEMBER_IDS[1],
+      ...[...authors].reverse().slice(0, 47),
+    ])
+    expect(message.readableContent).toBe('ask @Name of U0GUS00001 to check')
+    expect(message.mentions).toEqual([{ kind: 'person', text: '@Name of U0GUS00001' }])
+    expect(message.channelContext!.messages.at(-1)!.text).toMatch(/^ask @unnamed account/)
+  })
+
+  it('the order of the calls does not decide who is numbered: authors come before mentions', async () => {
+    slackWorkspace.usersInfo = async id => user(id, 'Ana')
+    threadOf([MEMBER_IDS[2]])
+    const { deliver } = await namesReader()
+
+    const message = (await deliver({ content: 'ask <@U0GUS00001>' }))!
+
+    expect(nameCalls().slice(0, 2)).toEqual([SENDER_ID, 'U0GUS00001'])
+    expect(message.senderName).toBe('Ana')
+    expect(message.channelContext!.messages.map(m => m.authorName)).toEqual(['Ana (2)', 'Ana (3)'])
+    expect(message.readableContent).toBe('ask @Ana (4)')
   })
 
   it('50 people who are checked again on every read leave no call for names', async () => {
