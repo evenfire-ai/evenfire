@@ -97,6 +97,8 @@ describe.skipIf(!adminUrl)('refused messages against a reference model (real Pos
   class Run {
     readonly harness: RefusedMessagesHarness = refusedMessagesHarness(database)
     member = ''
+    /** Steps the model did not expect. The code under test catches an error of its insert. */
+    readonly unexpected: string[] = []
     private current: Operation | null = null
     private readonly inFlight: Array<Promise<void>> = []
     /** Requests that are neither answered nor waiting at a step. */
@@ -238,7 +240,10 @@ describe.skipIf(!adminUrl)('refused messages against a reference model (real Pos
             owned = ownedAtTheRead
             return cover(owned ? 'owned' : 'not owned')
           }
-          if (kind !== 'insert' || !owned) throw new Error(`${kind} was not expected`)
+          if (kind !== 'insert' || !owned) {
+            run.unexpected.push(`${kind} of ${operation.label}`)
+            return
+          }
           const key = [owned, this.conversation, this.id].join('|')
           if (model.rows.has(key)) return cover('repeat')
           if (![...model.channels.values()].some(({ uid }) => uid === owned)) cover('late row')
@@ -384,6 +389,7 @@ describe.skipIf(!adminUrl)('refused messages against a reference model (real Pos
         await run.prepare()
         await fc.asyncModelRun(() => ({ model, real: run }), sequence)
         await run.finish()
+        expect(run.unexpected).toEqual([])
 
         const rows = await database.rows()
         expect(
