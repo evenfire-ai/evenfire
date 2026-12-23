@@ -1370,7 +1370,6 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       'Graph read',
       'delivered again after a failure',
       ...AUTHORS.map(author => `access checked: ${author}`),
-      'access undecided by the pause',
       'the bot takes part',
       'no access check with a row',
     ]) {
@@ -1747,7 +1746,10 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       expect(answerOf(await s.alone(s.mention('first')))).toBe('sole')
       const followed = await s.alone(s.reply())
       expect(s.acts(followed.message)).toEqual(HANDED)
+      applied.clear()
       await checkAtRest(s.conversation)
+      // Too rare in the generated runs to be required there.
+      expect(applied.get('access undecided by the pause') ?? 0).toBe(author === 'undecided' ? 1 : 0)
     }
   )
 
