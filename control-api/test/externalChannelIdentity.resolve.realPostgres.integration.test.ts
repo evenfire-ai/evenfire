@@ -23,6 +23,7 @@ import {
   createMediumLinkSession,
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -449,7 +450,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
 
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
 
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
@@ -622,7 +623,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await pool.query(
       `UPDATE external_channel_unmatched_senders SET looked_up_at = now() - interval '25 hours'`
     )
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
   })
 
   it('a new user does not start a lookup of a sender Slack alone decided', async () => {
@@ -658,9 +659,9 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       expect(lines).toEqual([])
 
       slack.email = 'ana@example.test'
-      await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
-      await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
-      await expect(resolve('slack-b')).resolves.toMatchObject({ ok: true, userId: ana })
+      await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
+      await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
+      await expect(resolve('slack-b')).resolves.toEqual(admittedSender(ana, 'slack-b'))
     } finally {
       for (const spy of spies) spy.mockRestore()
     }
@@ -851,11 +852,11 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     addChannel('slack-a', [ana])
     slack.scopes = 'users:read'
     await insertAccount(ana, 'channels/slack-a')
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
 
     await pool.query('TRUNCATE workflow_approval_medium_accounts CASCADE')
     await insertIdentity(ana, 'code')
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
 
     expect(slack.authCalls).toBe(0)
   })
@@ -886,7 +887,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     // c: witness: the same sender resolves when the read works.
     gatewayReads.getResource = 0
     addChannel('slack-a', [ana])
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
   })
 
   it('a channel of another Host is refused before its credentials are read', async () => {
@@ -914,7 +915,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
 
     // c: control: the same sender links through a channel of the caller's Host.
     addChannel('slack-a', [ana])
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
     expect(slack.authCalls).toBe(1)
     expect(slack.usersInfoCalls).toBe(1)
 
@@ -942,7 +943,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([])
 
     // b: control: the bot's own workspace links the same sender.
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
     expect(slack.usersInfoCalls).toBe(1)
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
@@ -987,7 +988,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     )
     expect(order.rows).toEqual([{ after_lookup: true }])
 
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: late })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(late, 'slack-a'))
     expect(slack.usersInfoCalls).toBe(2)
     // The second lookup used the auth.test answer of the first one.
     expect(slack.authCalls).toBe(1)
@@ -1008,7 +1009,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await updateAdminUserContext(ana, 'ana@example.test', undefined, [])
 
     expect(await emailSetAt(ana)).not.toBe(before)
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
     expect(slack.usersInfoCalls).toBe(2)
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
@@ -1111,7 +1112,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     addChannel('slack-b', [ana])
     slack.email = 'ana@example.test'
     expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
-    await expect(resolve('slack-b')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-b')).resolves.toEqual(admittedSender(ana, 'slack-b'))
     const rows = await pool.query<{ id: string; projected: boolean }>(
       `SELECT id, projected FROM workflow_approval_medium_accounts ORDER BY communication_channel_ref`
     )
@@ -1171,7 +1172,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
 
     channels.set('channels/slack-a', { users: [ana], hostRef: HOST })
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
 
     expect(slack.usersInfoCalls).toBe(2)
     expect(await identities()).toEqual([
@@ -1192,7 +1193,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
 
     slack.email = 'bob@example.test'
     channels.set('channels/slack-a', { users: [ana, bob], hostRef: HOST })
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: bob })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(bob, 'slack-a'))
 
     expect(slack.usersInfoCalls).toBe(2)
     expect(await identities()).toEqual([
@@ -1339,7 +1340,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
 
     for (const name of ['slack-a', 'slack-b', 'slack-a', 'slack-b']) {
-      await expect(resolve(name)).resolves.toMatchObject({ ok: true, userId: ana })
+      await expect(resolve(name)).resolves.toEqual(admittedSender(ana, name))
     }
 
     expect(await accounts()).toEqual([
@@ -1515,7 +1516,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
 
     // Control: the same sender with no ended identity is looked up and linked.
     await pool.query(`DELETE FROM external_channel_identities WHERE id = $1`, [seeded.rows[0]!.id])
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
     expect(slack.usersInfoCalls).toBe(1)
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
@@ -1589,7 +1590,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
     const linked = await pool.query(`SELECT * FROM external_channel_identities`)
     expect(linked.rows).toHaveLength(1)
     await pool.query(
@@ -1628,7 +1629,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
     slack.email = 'ana@example.test'
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: true, userId: ana })
+    await expect(resolve('slack-a')).resolves.toEqual(admittedSender(ana, 'slack-a'))
     const linked = await pool.query(`SELECT id, origin FROM external_channel_identities`)
     expect(linked.rows).toEqual([{ id: expect.any(String), origin: 'email' }])
     await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(1)

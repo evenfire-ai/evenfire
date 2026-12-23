@@ -22,6 +22,7 @@ import {
   addTeamsTargetAssociation,
   resolveTeamsCommunicationChannelTarget,
 } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { type TeamsGatewayFake, createTeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import {
@@ -859,7 +860,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
 
       await grantUserHost(user, HOST)
 
-      await expect(sendMessage()).resolves.toMatchObject({ ok: true, userId: user })
+      await expect(sendMessage()).resolves.toEqual(admittedSender(user, channelName))
       expect(await accountUsers()).toEqual([user])
       await confirmConversation(user)
       expect(gatewayFake.mutateResourceCalls).toHaveLength(1)
@@ -883,7 +884,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       expect(gatewayFake.mutateResourceCalls).toEqual([])
 
       grantsFailure = null
-      await expect(sendMessage()).resolves.toMatchObject({ ok: true, userId: user })
+      await expect(sendMessage()).resolves.toEqual(admittedSender(user, channelName))
       expect(await accountUsers()).toEqual([user])
     })
   })
