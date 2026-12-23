@@ -8,6 +8,10 @@ import {
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getUserAgents } from './directory/index.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
+import {
+  type TargetAssociationRefusal,
+  targetAssociationRefusal,
+} from './workflowApprovalMediumTargetAssociationCheck.js'
 
 export type CommunicationChannelResource = {
   metadata?: {
@@ -298,20 +302,24 @@ export async function userCanAccessTeamsCommunicationChannel(params: {
  * Stores the confirmed conversation on the channel. `confirmedAt` is the date of
  * the first confirmation: a later one keeps it, and writes nothing when it would
  * change nothing else, because every write reaches the watchers of the channel.
+ * A channel that no longer takes this confirmation is not written, and the
+ * reason is returned.
  */
 export async function addTeamsTargetAssociation(
   gateway: K8sGateway,
   target: TeamsApprovalTarget,
   identity: TeamsIdentity & { userId: string }
-): Promise<void> {
+): Promise<TargetAssociationRefusal | null> {
   if (target.providerWorkspaceId && identity.providerWorkspaceId !== target.providerWorkspaceId) {
     throw new Error('teams_tenant_mismatch')
   }
   const confirmedAt = new Date().toISOString()
+  let refusal: TargetAssociationRefusal | null = null
   await gateway.mutateResource(
     'communicationchannels',
     target.channelName,
-    current => {
+    async current => {
+      refusal = null
       const spec = {
         ...(current.spec ?? {}),
       } as Record<string, unknown>
@@ -364,6 +372,14 @@ export async function addTeamsTargetAssociation(
       ) {
         return null
       }
+      refusal = await targetAssociationRefusal({
+        spec: current.spec,
+        target: projectTarget(current),
+        checkedTarget: target,
+        userId: identity.userId,
+        receiving: { medium: 'teams', providerScopeId: identity.providerWorkspaceId },
+      })
+      if (refusal) return null
       if (existingIndex >= 0) {
         nextGroups[existingIndex] = nextGroup
       } else {
@@ -379,6 +395,7 @@ export async function addTeamsTargetAssociation(
     },
     target.channelNamespace
   )
+  return refusal
 }
 
 export async function removeTeamsAssociations(params: {

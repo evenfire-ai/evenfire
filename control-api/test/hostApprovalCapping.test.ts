@@ -11,6 +11,7 @@ import {
 } from '../src/routes/admin/hostSpecValidation.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import type { TelegramApprovalTarget } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import { withPersonHoldingAgent } from './helpers/personWithAgent.js'
 import { MockGateway } from './mockGateway.js'
 
 // While a Host has an active Telegram, Slack or Teams channel, mcp-host
@@ -760,21 +761,30 @@ describe('hasActiveFixedModeChannel', () => {
     })
     await expect(active()).resolves.toBe(false)
 
-    // An Email-only CR: the list is non-empty, and still not active.
-    await seedChannel(gateway, 'agent-a-email', { hostRef: HOST, email: [emailEntry] })
+    // An Email CR that is ready for Telegram and has no confirmed conversation:
+    // the Email list is non-empty, and still not active.
+    await seedChannel(gateway, 'agent-a-email', {
+      hostRef: HOST,
+      access: { mode: 'members', users: ['user-1'], teams: [] },
+      credentialsSecretRef: { name: 'cc-agent-a-email-credentials' },
+      telegramSettings: { botHandle: '@release_bot' },
+      email: [emailEntry],
+    })
     // Three CRs in the channels namespace: agent-b's, and agent-a's empty and Email CRs.
     expect(await gateway.listResource('communicationchannels', channelsNamespace)).toHaveLength(3)
     await expect(active()).resolves.toBe(false)
 
     // The Telegram confirmation producer appends one entry to that same CR, and
     // the result flips: a Telegram-only Host is active.
-    await addTelegramTargetAssociation(gateway as never, telegramTarget('agent-a-email'), {
-      userId: 'user-1',
-      providerUserId: 'telegram-user-1',
-      providerChannelId: '-1001234567890',
-      providerChannelType: 'group',
-      providerChannelTitle: 'Release room',
-    })
+    await withPersonHoldingAgent(HOST, () =>
+      addTelegramTargetAssociation(gateway as never, telegramTarget('agent-a-email'), {
+        userId: 'user-1',
+        providerUserId: 'telegram-user-1',
+        providerChannelId: '-1001234567890',
+        providerChannelType: 'group',
+        providerChannelTitle: 'Release room',
+      })
+    )
     const confirmed = (await gateway.getResource(
       'communicationchannels',
       'agent-a-email',

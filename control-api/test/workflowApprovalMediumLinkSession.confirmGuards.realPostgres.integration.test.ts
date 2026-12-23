@@ -401,7 +401,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     const slackChannel = (workspaceId: string | null): ChannelSpec => ({
       hostRef: HOST,
       credentialsSecretRef: { name: 'cc-slack-credentials' },
-      slackSettings: workspaceId ? { workspaceId } : { replyOnlyWhenMentioned: false },
+      slackSettings: workspaceId ? { workspaceId } : { botHandle: 'evenfire-fixture' },
       access: { users: [USER_A] },
     })
     channels.clear()

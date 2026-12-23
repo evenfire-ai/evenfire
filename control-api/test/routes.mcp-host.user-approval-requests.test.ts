@@ -17,6 +17,7 @@ import * as workflowApprovalProviderDecisionService from '../src/services/workfl
 import * as workflowApprovalTelegramChannelGateService from '../src/services/workflowApprovalTelegramChannelGateService.js'
 import * as workflowTriggerApprovalService from '../src/services/workflows/workflowTriggerApprovalService.js'
 import * as mcpHostJwt from '../src/utils/auth/mcpHostJwtToken.js'
+import { withPersonHoldingAgent } from './helpers/personWithAgent.js'
 import { MockGateway } from './mockGateway.js'
 
 vi.mock('../src/services/userApprovalRequestService.js')
@@ -71,7 +72,7 @@ vi.mock('../src/services/workflowApprovalMediumTelegramVerificationService.js', 
   userCanAccessTelegramCommunicationChannel: vi.fn(),
 }))
 vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => ({
-  addTeamsTargetAssociation: vi.fn(),
+  addTeamsTargetAssociation: vi.fn(async () => null),
   resolveTeamsCommunicationChannelTarget: vi.fn(),
 }))
 vi.mock('../src/services/workflowApprovalTelegramChannelGateService.js', () => ({
@@ -3074,6 +3075,24 @@ describe('User Approval Request Routes', () => {
       >('../src/services/workflowApprovalMediumTeamsVerificationService.js')
       // The channel `teams-a` comes from this describe's beforeEach.
       const stored = () => gateway.getResource('communicationchannels', 'teams-a', 'channels')
+      const tenantId = '21e08d37-8d53-4144-87cb-557b8298aed3'
+      await gateway.mutateResource(
+        'communicationchannels',
+        'teams-a',
+        current => ({
+          spec: {
+            ...current.spec,
+            access: { mode: 'members', users: ['user-1'], teams: [] },
+            credentialsSecretRef: { name: 'cc-teams-a-credentials' },
+            teamsSettings: {
+              appName: 'Release bot',
+              appId: '41e08d37-8d53-4144-87cb-557b8298aed3',
+              tenantId,
+            },
+          },
+        }),
+        'channels'
+      )
       const mutateResource = vi.spyOn(gateway, 'mutateResource')
 
       const confirm = async () => {
@@ -3085,20 +3104,23 @@ describe('User Approval Request Routes', () => {
             id: 'account-1',
             userId: 'user-1',
             providerUserId: 'teams-user-1',
-            providerWorkspaceId: 'tenant-1',
+            providerWorkspaceId: tenantId,
             providerChannelId: 'conversation-1',
           } as never,
         })
         vi.mocked(
           workflowApprovalMediumTeamsVerificationService.resolveTeamsCommunicationChannelTarget
         ).mockResolvedValueOnce({
+          agentName: SANDBOX_CALLER,
           channelNamespace: 'channels',
           channelName: 'teams-a',
-          providerWorkspaceId: 'tenant-1',
+          providerWorkspaceId: tenantId,
         } as never)
         vi.mocked(
           workflowApprovalMediumTeamsVerificationService.addTeamsTargetAssociation
-        ).mockImplementationOnce(addTeamsTargetAssociation)
+        ).mockImplementationOnce((...args) =>
+          withPersonHoldingAgent(SANDBOX_CALLER, () => addTeamsTargetAssociation(...args))
+        )
         return request(app)
           .post('/api/v1/workflow-approval-mediums/link-sessions/confirm')
           .set('Authorization', `Bearer ${auth}`)
@@ -3106,7 +3128,7 @@ describe('User Approval Request Routes', () => {
             nonce: '123456',
             medium: 'teams',
             providerUserId: 'teams-user-1',
-            providerWorkspaceId: 'tenant-1',
+            providerWorkspaceId: tenantId,
             providerDirectoryUserId: '00000000-0000-4000-8000-0000000000a1',
             providerChannelId: 'conversation-1',
             providerChannelType: 'channel',

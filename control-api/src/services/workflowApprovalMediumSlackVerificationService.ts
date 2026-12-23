@@ -12,6 +12,10 @@ import { extractK8sStatus } from './resourceServiceHelpers.js'
 import { secretKeyNames } from './secretKeyNames.js'
 import { slackAuthTest } from './slackAuthTest.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
+import {
+  type TargetAssociationRefusal,
+  targetAssociationRefusal,
+} from './workflowApprovalMediumTargetAssociationCheck.js'
 
 const log = rootLogger.child({ service: 'workflow_approval_medium_slack' })
 
@@ -382,22 +386,34 @@ export async function resolveSlackCommunicationChannelTarget(params: {
 /**
  * Stores the confirmed workspace on a channel that has none in its Slack
  * settings. A channel that stores a workspace, this one or another, is not
- * written.
+ * written. Neither is one that no longer takes this confirmation, and the
+ * reason is returned: reply settings alone do not make a Slack channel, because
+ * the workspace written here would turn Slack back on.
  */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,
   target: SlackApprovalTarget,
   identity: SlackIdentity & { userId: string }
-): Promise<void> {
+): Promise<TargetAssociationRefusal | null> {
   if (target.providerWorkspaceId && identity.providerWorkspaceId !== target.providerWorkspaceId) {
     throw new Error('slack_workspace_mismatch')
   }
+  let refusal: TargetAssociationRefusal | null = null
   await gateway.mutateResource(
     'communicationchannels',
     target.channelName,
-    current => {
+    async current => {
+      refusal = null
       const settings = slackSettings(current)
       if (optionalString(settings.workspaceId)) return null
+      refusal = await targetAssociationRefusal({
+        spec: current.spec,
+        target: optionalString(settings.botHandle) ? projectTarget(current) : null,
+        checkedTarget: target,
+        userId: identity.userId,
+        receiving: { medium: 'slack', providerScopeId: identity.providerWorkspaceId },
+      })
+      if (refusal) return null
       return {
         spec: {
           ...current.spec,
@@ -407,6 +423,7 @@ export async function addSlackTargetAssociation(
     },
     target.channelNamespace
   )
+  return refusal
 }
 
 export async function removeSlackAssociations(params: {

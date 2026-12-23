@@ -142,7 +142,9 @@ function botUsernameForChannel(channel: CommunicationChannelResource): string | 
   return /^[A-Za-z0-9_]{5,32}$/.test(withoutAt) ? withoutAt : null
 }
 
-function projectTarget(channel: CommunicationChannelResource): TelegramApprovalTarget | null {
+export function projectTarget(
+  channel: CommunicationChannelResource
+): TelegramApprovalTarget | null {
   const name = optionalString(channel.metadata?.name)
   const namespace = optionalString(channel.metadata?.namespace)
   const hostRef = optionalString(channel.spec?.hostRef)
