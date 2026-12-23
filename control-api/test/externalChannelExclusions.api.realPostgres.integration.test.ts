@@ -11,6 +11,7 @@ import {
   readActiveExclusions,
   readKeyLinkState,
 } from '../src/services/externalChannelExclusions.js'
+import { lockExternalChannelIdentityKey } from '../src/services/externalChannelIdentityKeyLock.js'
 import {
   ADMIN,
   type EndReason,
@@ -163,6 +164,40 @@ describeRealPostgres('administrator API of the exclusions (real PostgreSQL)', ()
     expect(await db.exclusionsOf(ana)).toMatchObject([{ scope: IN_WORKSPACE, active: true }])
     expect(await db.identityState(linked.identityId)).toBe('admin_removal')
     expect(await db.activeAccounts([linked.accountId])).toEqual([])
+  })
+
+  it('a revert waits for an exclusion of the same member that is under way, and covers what it ended', async () => {
+    const ana = await db.member()
+    const key = newKey('slack', WORKSPACE)
+    await db.link(ana, key)
+    const first = await exclude(ana, IN_WORKSPACE).expect(201)
+    // A link that a process without the exclusions could still write.
+    const again = await db.link(ana, key)
+    const holder = await db.begin()
+    let revertBeforeTheExclusionEnds: string
+    let statuses: number[]
+    try {
+      // The second exclusion holds Ana's row and waits for this key.
+      await lockExternalChannelIdentityKey(holder, 'slack', key)
+      const excluded = exclude(ana, IN_WORKSPACE).then(response => response.status)
+      await db.waitForBlocked(1)
+      const reverted = revert(ana, first.body.id).then(response => response.status)
+      revertBeforeTheExclusionEnds = await Promise.race([
+        reverted.then(() => 'done'),
+        db.waitForBlocked(2).then(() => 'waiting'),
+      ])
+      await holder.query('COMMIT')
+      statuses = await Promise.all([excluded, reverted])
+    } finally {
+      holder.release()
+    }
+
+    expect(revertBeforeTheExclusionEnds).toBe('waiting')
+    // The exclusion kept the record that the revert then closed.
+    expect(statuses).toEqual([200, 204])
+    expect(await db.exclusionsOf(ana)).toMatchObject([{ id: first.body.id, active: false }])
+    expect(await db.identityState(again.identityId)).toBe('admin_removal')
+    expect(await readKeyLinkState(db.pool, key)).toEqual(FREE)
   })
 
   it('a revert frees the key for an email and a code, and links nobody again', async () => {
