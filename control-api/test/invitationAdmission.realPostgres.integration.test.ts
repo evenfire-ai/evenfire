@@ -8,6 +8,7 @@ import {
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const flow = vi.hoisted(() => ({
@@ -75,7 +76,7 @@ realPg('R2-H1 invitation admission identity on PostgreSQL', () => {
     })
     const api = express.Router()
     api.use('/external', requireInternalService('external-rest-api'))
-    api.use(createExternalInvitationsRouter())
+    api.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
     controlApp.use('/api/v1', api)
     controlServer = controlApp.listen(0, '127.0.0.1')
     await new Promise<void>(resolve => controlServer.once('listening', resolve))

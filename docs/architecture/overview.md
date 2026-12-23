@@ -137,7 +137,7 @@ path in depth. The other five — `LlmHook`, `WorkflowRecipe`,
 
 ### 2.1 CommunicationChannel
 
-Defines which external communication channels (Telegram, Email, Slack) are active and which users are authorized on each.
+Defines which external communication channels (Telegram, Email, Slack) are active and who can use each.
 
 ```yaml
 apiVersion: clerum.io/v1alpha1
@@ -166,6 +166,8 @@ spec:
 - `telegram[].userIds` - Telegram numeric user IDs allowed to interact
 - `email[].emails` - Email addresses allowed to send messages
 - `slack[].userNames` - Slack usernames allowed to interact
+
+On Telegram, Slack and Teams these lists do not admit anyone by themselves. The sender must also be linked to an Evenfire user who may use the channel, which `spec.access` and the agent's grants decide. See [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
 
 ---
 
@@ -412,7 +414,9 @@ interface ChannelAdapter {
 
 ### Sender Authorization
 
-All adapters use a whitelist model. Each channel group defines allowed senders; messages from unauthorized senders are silently dropped.
+On Telegram, Slack and Teams, channel-reader asks control-api, through mcp-host, about every message: the sender must be linked to an Evenfire user who may use the channel (see [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)). Other messages do not reach the agent.
+
+Email uses a whitelist instead: each `spec.email` entry lists the allowed addresses, and messages from other addresses are dropped. A Telegram entry that has `userIds` is filtered by the same check before control-api is asked.
 
 ```typescript
 // Normalization: case-insensitive, strips @ prefix
@@ -1333,7 +1337,7 @@ This ensures that:
 The platform runs three distinct token flows, all RS256-signed:
 
 - **External (session → RPC-token brokerage).** The desktop app and tenant
-  callers authenticate to `external-rest-api` (password or Google login → a
+  callers authenticate to `external-rest-api` (password or OIDC sign-in → a
   session JWT), then call `POST /api/v1/rpc/token`, which brokers a
   **short-lived, scope-narrowed RPC token** signed by `control-api` (dropped
   scopes are surfaced to the caller, never silently widened). `rpc-proxy`

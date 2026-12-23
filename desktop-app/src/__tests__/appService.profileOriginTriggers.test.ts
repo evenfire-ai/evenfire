@@ -40,7 +40,6 @@ type Service = {
   sessionToken: string | null
   authClient: {
     passwordLogin: (...args: unknown[]) => Promise<unknown>
-    googleLogin: (...args: unknown[]) => Promise<unknown>
   }
   memberRegistrationServiceClient: unknown
   tokenStore: { getSessionToken: ReturnType<typeof vi.fn> }
@@ -53,7 +52,6 @@ type Service = {
   selectRuntimeConfig: (id: string) => Promise<unknown>
   deleteRuntimeConfig: (id: string) => Promise<unknown>
   passwordLogin: (email: string, password: string) => Promise<unknown>
-  googleLogin: (token: string) => Promise<unknown>
   completeDesktopSetup: (email: string, token: string) => Promise<unknown>
   startDesktopSetup: (email: string) => Promise<{ profileUiUrl: string }>
   openForgotPassword: (email: string) => Promise<{ profileUiUrl: string }>
@@ -112,7 +110,6 @@ async function withGuard<T>(promise: Promise<T>, label: string): Promise<T> {
 function useLogin(service: Service): void {
   const result = { token: 'synthetic-login-session', me: USER }
   service.authClient.passwordLogin = vi.fn().mockResolvedValue(result)
-  service.authClient.googleLogin = vi.fn().mockResolvedValue(result)
 }
 
 describe('ESC-12: every trigger refreshes the active REST after its commit', () => {
@@ -157,15 +154,6 @@ describe('ESC-12: every trigger refreshes the active REST after its commit', () 
     useLogin(service)
     stubProfileOriginFetch({ [REST_A]: ORIGIN[REST_A] })
     await service.passwordLogin(USER.email, 'synthetic-password')
-    expect(service.sessionToken).toBe('synthetic-login-session')
-    await expectCopiedLinkEventually(service, ORIGIN[REST_A])
-  })
-
-  it('E8: Google login', async () => {
-    const { service } = await harnessFor()
-    useLogin(service)
-    stubProfileOriginFetch({ [REST_A]: ORIGIN[REST_A] })
-    await service.googleLogin('synthetic-google-token')
     expect(service.sessionToken).toBe('synthetic-login-session')
     await expectCopiedLinkEventually(service, ORIGIN[REST_A])
   })

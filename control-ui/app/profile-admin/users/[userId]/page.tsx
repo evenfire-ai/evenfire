@@ -19,8 +19,12 @@ import { CheckboxField } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { partitionVisibleAccess } from '@lib/accessVisibility'
 import {
+  AGENT_ACCESS_CHANNELS_NOTE,
   applyAgentAccessCompatibilityUpdate,
+  describeAgentSaveError,
   effectiveAgentNamesForAccess,
+  teamAccessNote,
+  teamsKeepingAgent,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
 import type { DeleteCandidateTeam } from '@lib/profileAdminDelete'
@@ -44,6 +48,7 @@ import {
   getAdminUserContext,
   getAdminUserContexts,
   getAdminUserTeams,
+  getAgentTeams,
   getContexts,
   getHosts,
   updateAdminMemberRole,
@@ -470,7 +475,13 @@ export default function UserDetailsPage() {
     }
   }
 
-  async function saveAgents(next: string[], message: string): Promise<boolean> {
+  // `next` holds direct grants only. An Agent shown because of a Context is not
+  // one: sending it would grant it, and add its holder to the Agent's channels.
+  async function saveAgents(
+    next: string[],
+    removedAgentNames: string[],
+    message: string
+  ): Promise<boolean> {
     setBusy(true)
     setError('')
     setAgentAccessDialogError('')
@@ -483,6 +494,7 @@ export default function UserDetailsPage() {
           return Array.isArray(current.contextIds) ? current.contextIds : []
         },
         nextGrantedAgentNames: normalized,
+        removedAgentNames,
         updateAgents: agentNames => updateAdminUserAgents(userId, agentNames, observedAgentNames),
         updateContexts: contextIds => updateAdminUserContexts(userId, contextIds),
       })
@@ -507,7 +519,7 @@ export default function UserDetailsPage() {
       showToast(message, { tone: 'success' })
       return true
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to update member agent access'
+      const message = describeAgentSaveError(e, 'Failed to update member agent access')
       setError(message)
       setAgentAccessDialogError(message)
       return false
@@ -526,23 +538,39 @@ export default function UserDetailsPage() {
 
   async function grantSelectedAgents() {
     const saved = await saveAgents(
-      [...effectiveAgentNames, ...selectedAgentNamesToAdd],
+      [...assignedAgentNames, ...selectedAgentNamesToAdd],
+      [],
       selectedAgentNamesToAdd.length === 1 ? 'Agent access updated.' : 'Agents access updated.'
     )
     if (saved) setShowAddAgent(false)
   }
 
   async function revokeAgentAccess(agentName: string) {
+    let keepingTeams = ''
+    setBusy(true)
+    setError('')
+    try {
+      const agentTeams = await getAgentTeams(agentName)
+      keepingTeams = teamsKeepingAgent(userTeams, agentTeams.items || [])
+    } catch (e) {
+      // Without the agent's teams the dialog could not say what revoking leaves.
+      setError(e instanceof Error ? e.message : 'Failed to load the teams with this agent')
+      return
+    } finally {
+      setBusy(false)
+    }
     const shouldRevoke = await confirm({
       title: 'Revoke Agent Access',
       message: `Revoke ${userName || emailDraft || 'this member'}'s access to ${agentName}?`,
+      details: teamAccessNote(userName || emailDraft || userId, keepingTeams),
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
     if (!shouldRevoke) return
 
     await saveAgents(
-      effectiveAgentNames.filter(name => name !== agentName),
+      assignedAgentNames.filter(name => name !== agentName),
+      [agentName],
       'Agent access updated.'
     )
   }
@@ -1040,6 +1068,7 @@ export default function UserDetailsPage() {
       {activeTab === 'agents' && (
         <>
           <p className="cu-muted cu-detail-section-copy">Agents this member may use.</p>
+          <p className="cu-field__hint">{AGENT_ACCESS_CHANNELS_NOTE}</p>
           {initialLoading ? (
             <TableViewport className="cu-table-wrap">
               <DataTable className="eft-table cu-table">

@@ -3,7 +3,6 @@ import { ControlApiError, isControlApiInvalidSession } from '../controlApiClient
 import { sendPasswordAuthorityError } from '../http/passwordAdmissionError.js'
 import { createRateLimiter } from '../middleware/rateLimit.js'
 import {
-  loginWithGoogle,
   loginWithPassword,
   logoutUserSession,
   renewUserSession,
@@ -29,15 +28,6 @@ const passwordResetRateLimit = createRateLimiter({
 
 function isControlApiStatus(error: unknown, status: number): error is ControlApiError {
   return error instanceof ControlApiError && error.status === status
-}
-
-// control-api answers 401 Unauthorized when it refuses the Google identity itself
-// (no email, or an unverified email).
-function isRejectedGoogleIdentity(error: unknown): error is ControlApiError {
-  if (!isControlApiStatus(error, 401) || !error.body || typeof error.body !== 'object') {
-    return false
-  }
-  return 'error' in error.body && error.body.error === 'Unauthorized'
 }
 
 type LoginResponse = {
@@ -71,36 +61,6 @@ function sendLoginResponse(req: Request, res: Response, result: LoginResponse): 
 
 export function createAuthRouter(): Router {
   const router = Router()
-
-  router.post('/auth/google', async (req, res, next) => {
-    try {
-      const idToken = String(req.body?.idToken || '')
-      if (!idToken) {
-        res.status(400).json({ error: 'idToken is required' })
-        return
-      }
-
-      const result = await loginWithGoogle({
-        idToken,
-        ...(requestedSessionContract(req) ? { sessionContract: 'v2' as const } : {}),
-      })
-      sendLoginResponse(req, res, result)
-    } catch (error) {
-      if (isControlApiStatus(error, 404)) {
-        res.status(404).json({ error: 'user_not_found' })
-        return
-      }
-      if (isControlApiStatus(error, 403)) {
-        res.status(403).json({ error: 'membership_not_found' })
-        return
-      }
-      if (isRejectedGoogleIdentity(error)) {
-        res.status(401).json({ error: 'Unauthorized' })
-        return
-      }
-      next(error)
-    }
-  })
 
   router.post('/auth/password-login', async (req, res, next) => {
     try {

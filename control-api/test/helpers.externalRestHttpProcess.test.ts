@@ -68,7 +68,6 @@ describe('bounded External REST HTTP process ownership', () => {
           'NODE_ENV',
           'LOG_LEVEL',
           'EXTERNAL_REST_API_CORS_ORIGIN',
-          'EXTERNAL_REST_API_GOOGLE_CLIENT_ID',
           'EXTERNAL_REST_API_CONTROL_API_BASE_URL',
           'EXTERNAL_REST_API_CONTROL_API_SERVICE_TOKEN',
           'EXTERNAL_REST_API_CONTROL_API_SERVICE_NAME',

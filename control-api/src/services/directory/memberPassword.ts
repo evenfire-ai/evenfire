@@ -152,9 +152,10 @@ export async function setInvitationPasswordForUser(
       // ensureInvitationUser can insert the invitee's users and profiles rows
       // when the invitation's address no longer names the caller's account. A
       // refusal decided after it rolls those rows back instead of committing
-      // them (the #1541 defect on this caller).
+      // them (the #1541 defect on this caller). A user inserted here is never
+      // the caller's, so it is always rolled back and gets no agents.
       await db.query(`SAVEPOINT ${PASSWORD_SETUP_USER_SAVEPOINT}`)
-      const user = await ensureInvitationUser(db, invitation.email, invitation.invitee_name)
+      const user = await ensureInvitationUser(db, [], invitation.email, invitation.invitee_name)
       const userRefusal: 'user_retired' | 'forbidden' | null = invitationUserIsRetired(user)
         ? 'user_retired'
         : user.id !== trimmedUserId

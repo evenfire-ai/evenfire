@@ -371,7 +371,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
     })
     if ('error' in completed) throw new Error(completed.error)
     // Same order as POST /admin/auth/control-admin-invitations/complete (auth.ts:486-510).
-    const accepted = await acceptInvitationById(clientEmail, clientDesktopInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, clientDesktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     const roles = await testPool.query(
@@ -484,7 +484,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       passwordHash: 'real-pg-replace-client',
     })
     if ('error' in completed) throw new Error(completed.error)
-    const accepted = await acceptInvitationById(clientEmail, clientDesktopInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, clientDesktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(await desktopLifecycle(linkedDesktopId)).toBe('retired')
@@ -523,7 +523,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
     })
     if ('error' in completed) throw new Error(completed.error)
     expect(await teamRole(heldTeam, clientDesktopId)).toBe('admin')
-    const accepted = await acceptInvitationById(clientEmail, desktopInvitation.id)
+    const accepted = await acceptInvitationById([], clientEmail, desktopInvitation.id)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(accepted.data.userId).toBe(clientDesktopId)
@@ -584,7 +584,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       passwordHash: 'real-pg-replace-client',
     })
     if ('error' in completed) throw new Error(completed.error)
-    const accepted = await acceptInvitationById(clientEmail, legacyInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, legacyInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(await teamRole(legacyTeam, accepted.data.userId)).toBe('admin')
@@ -620,7 +620,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       passwordHash: 'real-pg-replace-client',
     })
     if ('error' in completed) throw new Error(completed.error)
-    const accepted = await acceptInvitationById(clientEmail, clientDesktopInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, clientDesktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(await adminStatus(inviter.id)).toBe('disabled')
@@ -1211,7 +1211,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       passwordHash: 'real-pg-replace-client',
     })
     if ('error' in completed) throw new Error(completed.error)
-    const accepted = await acceptInvitationById(clientEmail, clientDesktopInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, clientDesktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(await adminStatus(inviter.id)).toBe('disabled')
@@ -1248,7 +1248,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       passwordHash: 'real-pg-replace-client',
     })
     if ('error' in completed) throw new Error(completed.error)
-    const accepted = await acceptInvitationById(clientEmail, clientDesktopInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, clientDesktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(await desktopLifecycle(linkedDesktopId)).toBe('retired')
@@ -1288,7 +1288,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       passwordHash: 'real-pg-replace-client',
     })
     if ('error' in completed) throw new Error(completed.error)
-    const accepted = await acceptInvitationById(clientEmail, clientDesktopInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, clientDesktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(await adminStatus(adminB.id)).toBe('disabled')
@@ -1340,7 +1340,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
       passwordHash: 'real-pg-replace-client',
     })
     if ('error' in completed) throw new Error(completed.error)
-    const accepted = await acceptInvitationById(clientEmail, clientDesktopInvitationId)
+    const accepted = await acceptInvitationById([], clientEmail, clientDesktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
 
     expect(await adminStatus(inviter.id)).toBe('disabled')

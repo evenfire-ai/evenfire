@@ -161,7 +161,7 @@ export function CommunicationChannelsTable({
 
     const ok = await confirm({
       title: 'Delete Communication Channel',
-      message: `Delete communication channel ${key}?`,
+      message: `Delete communication channel ${key}? Deleting it does not remove anyone's access to the agent.`,
       confirmLabel: 'Delete',
       tone: 'danger',
     })

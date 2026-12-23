@@ -6,6 +6,7 @@ import {
   MemberRegistrationUnavailableError,
   memberRegistrationErrorResponse,
 } from '../src/services/memberRegistrationErrors.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const flow = vi.hoisted(() => ({
   validateInvitationFlowToken: vi.fn(),
@@ -78,10 +79,12 @@ function callerAccount() {
 // The real app.ts middleware is covered separately in
 // test/app.memberRegistrationUnavailable.test.ts (Step 1b) — do not treat this
 // local mapper as evidence that app.ts is wired.
+const gateway = fakeChannelGateway({ channels: [] })
+
 function app(): express.Express {
   const a = express()
   a.use(express.json())
-  a.use(createExternalInvitationsRouter())
+  a.use(createExternalInvitationsRouter(gateway))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const mapped = memberRegistrationErrorResponse(err)
@@ -210,6 +213,7 @@ describe('external invitation routes when the hub is unavailable', () => {
       expect(database.query).not.toHaveBeenCalled()
       expect(directory.acceptInvitationForEmailInTransaction).toHaveBeenCalledWith(
         expect.anything(),
+        'not_read',
         'a@b.c',
         'database-capability'
       )

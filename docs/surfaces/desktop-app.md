@@ -23,8 +23,10 @@ platform, and the [Control UI](control-ui.md) for the admin side of that split.
    `evenfire://desktop-login` deep link, and the app redeems its code at
    `POST /api/v1/oidc/desktop-sign-in/redeem` (step 7 of [Profile UI's
    invitation flow](profile-ui.md#the-invitation-flow)). An environment
-   without the methods route gets the password form. (The main process also
-   exposes a Google `idToken` login IPC, but no screen uses it today.) Once a
+   without the methods route gets the password form. Sign-in
+   with a Google ID token
+   [is no longer available](../deploy/releases-and-upgrades.md#google-id-token-sign-in-removed);
+   sign-in with Google goes through OIDC. Once a
    session is established, it is restored from the OS keychain via `keytar`,
    with a local file fallback when no keychain is available.
 2. **Pick a team.** Team listing and switching read the access catalog:

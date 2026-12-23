@@ -94,7 +94,9 @@ const secretConflict = () =>
  */
 const resourceChanged = () =>
   answer(409, 'Conflict', { error: 'conflict', reason: 'resource_changed' })
-const CHANGED_ERROR = '409 Conflict - conflict'
+const CHANGED_API_ERROR = '409 Conflict - conflict'
+/** The page's own text for the `resource_changed` conflict. */
+const CHANGED_ERROR = 'This channel changed while it was being saved. Save again.'
 /** F-CRD: `sendPrunedProviderSettingError`, resources.ts, sent after the write. */
 const crdOutdated = () =>
   answer(409, 'Conflict', {
@@ -321,6 +323,9 @@ function asSentence(text: string) {
   return text.endsWith('.') ? text : `${text}.`
 }
 
+/** A 5xx or no answer: the operator reloads, so no "Retry Save" follows it. */
+const INCOMPLETE_SAVE =
+  "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
 const REFRESH_KEYS_ERROR = 'Could not refresh authoritative credential presence after saving.'
 
 type Submitted = NonNullable<Model['atSubmit']>
@@ -378,7 +383,8 @@ function expectedMessage(
   }
 
   if (outcome === 'refused' || outcome === 'unknown') {
-    const errorText = spec!.error!.message
+    const apiText = spec!.error!.message
+    const errorText = apiText === CHANGED_API_ERROR ? CHANGED_ERROR : apiText
     const sentence = asSentence(errorText)
     if (outcome === 'refused') {
       // M1, M2, M3: no Retry sentence.
@@ -388,6 +394,14 @@ function expectedMessage(
         )
       }
       return failures ? withFailures(`Channel settings were not saved: ${sentence}`) : errorText
+    }
+    if ((spec!.error as { status?: number }).status !== 409) {
+      // A 5xx or no answer: the text names the next step, so no Retry sentence.
+      return withFailures(
+        credentialsSaved
+          ? `Credential changes were saved, but channel settings may not have been saved: ${sentence} ${INCOMPLETE_SAVE}`
+          : `${sentence} ${INCOMPLETE_SAVE}`
+      )
     }
     // M4, M5.
     return withFailures(
@@ -541,9 +555,13 @@ async function settle(model: Model, real: Real) {
   if (failed.length && readFailed && (outcome === 'accepted' || outcome === 'notSent')) {
     count('failure with failed refresh')
   }
-  // C4 S-c: "Retry Save" only in M4, M5, M10 and M11.
+  // C4 S-c: "Retry Save" only in M4, M5, M10 and M11. Of the unknown outcomes only
+  // the 409 of an outdated CRD offers it: a 5xx or no answer says to reload.
+  const specStatus = (
+    entries.find(entry => entry.kind === 'spec')?.error as { status?: number } | undefined
+  )?.status
   const retryCell =
-    outcome === 'unknown' ||
+    (outcome === 'unknown' && specStatus === 409) ||
     (readFailed &&
       (outcome === 'accepted' ||
         (outcome === 'notSent' &&
@@ -554,7 +572,7 @@ async function settle(model: Model, real: Real) {
           ))))
   expect(message.includes('Retry Save'), 'Retry Save').toBe(retryCell)
   if (outcome === 'refused') count('refused spec without Retry')
-  if (outcome === 'unknown') count('unknown spec with Retry')
+  if (outcome === 'unknown') count('unknown spec outcome')
   // C4 S-d: the old credential sentence never comes back. The exact comparison
   // below is the witness that this message was read.
   expect(message).not.toContain('was not saved')
@@ -1003,7 +1021,7 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     'prelude',
     'credential failure sentence',
     'refused spec without Retry',
-    'unknown spec with Retry',
+    'unknown spec outcome',
     'failure with failed refresh',
     'second submit resends failed key',
   ]) {
@@ -1026,13 +1044,13 @@ it('R68: a failed token write and a refused spec name both, with no Retry Save',
       real
     )
     expect(saveMessage()).toBe(
-      `Channel settings were not saved: ${CHANGED_ERROR}. Telegram bot token save failed: ${SERVER_ERROR}.`
+      `Channel settings were not saved: ${CHANGED_ERROR} Telegram bot token save failed: ${SERVER_ERROR}.`
     )
     expect(saveMessage()).not.toContain('Retry Save')
   })
 })
 
-it('R69: a failed token write and an unknown spec outcome keep the Retry sentence and add the failure', async () => {
+it('R69: a failed token write and an unknown spec outcome say to reload and add the failure', async () => {
   await withFixedModel(async (model, real) => {
     await applyFixedCommands(
       [
@@ -1047,8 +1065,7 @@ it('R69: a failed token write and an unknown spec outcome keep the Retry sentenc
       real
     )
     expect(saveMessage()).toBe(
-      `Channel settings may not have been saved: ${asSentence(api.REQUEST_TIMED_OUT_MESSAGE)} ` +
-        'Retry Save to send them again. ' +
+      `${asSentence(api.REQUEST_TIMED_OUT_MESSAGE)} ${INCOMPLETE_SAVE} ` +
         `Telegram bot token save failed: ${SERVER_ERROR}.`
     )
   })
@@ -1090,7 +1107,7 @@ it('R72: saved credentials and a refused spec show the refusal without Retry Sav
       real
     )
     expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: ${CHANGED_ERROR}.`
+      `Credential changes were saved, but channel settings were not: ${CHANGED_ERROR}`
     )
     expect(saveMessage()).not.toContain('Retry Save')
   })
@@ -1111,7 +1128,7 @@ it('R73: a refused credential write and a refused spec show both, with no Retry 
       real
     )
     expect(saveMessage()).toBe(
-      `Channel settings were not saved: ${CHANGED_ERROR}. Telegram bot token save failed: 409 Conflict - ${SECRET_CONFLICT_TEXT}.`
+      `Channel settings were not saved: ${CHANGED_ERROR} Telegram bot token save failed: 409 Conflict - ${SECRET_CONFLICT_TEXT}.`
     )
     expect(saveMessage()).not.toContain('Retry Save')
   })

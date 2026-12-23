@@ -70,14 +70,14 @@ async function selectSiblingAfterIndexFailure() {
   const discovery = vi.spyOn(AuthClient.prototype, 'getDesktopEnvironment')
   discovery.mockRejectedValueOnce(new Error('initial optional discovery unavailable'))
   discovery.mockResolvedValue({ externalRestApiBaseUrl: rest, rpcProxyBaseUrl: rpc, appName: 'A' })
-  vi.spyOn(AuthClient.prototype, 'googleLogin').mockResolvedValue(testLoginResult())
+  vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue(testLoginResult())
   vi.spyOn(AuthClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
   const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
     // Native fetch rejects the relative /health URL when no transport is configured.
     new URL(String(input))
     return new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
   })
-  await service.googleLogin('synthetic-google-token')
+  await service.passwordLogin('user-a@example.test', 'synthetic-password')
   const key = config.getActiveEnvKey()
   const generation = service.getSessionGeneration()
   const chatGeneration = chat.getChatStoreBindingGeneration()
