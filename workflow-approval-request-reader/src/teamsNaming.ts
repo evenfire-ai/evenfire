@@ -100,6 +100,15 @@ function teamsMentions(payload: unknown): TeamsMention[] {
   })
 }
 
+/** A character that `tags` does not contain. */
+function characterOutside(tags: string): string {
+  const used = new Uint8Array(0x10000)
+  for (let i = 0; i < tags.length; i += 1) used[tags.charCodeAt(i)] = 1
+  const free = used.indexOf(0)
+  if (free === -1) throw new Error('teams_mention_tags_use_every_character')
+  return String.fromCharCode(free)
+}
+
 /**
  * The text with its quotes dropped and each mention replaced. A mention entity stands for
  * one occurrence of its tag, so a person who shares the bot's display name is told apart
@@ -113,10 +122,8 @@ function rewriteTeamsText(payload: unknown, replacement: MentionReplacement): st
 
   const taken: Array<{ start: number; end: number; content: string }> = []
   const mentions = teamsMentions(payload)
-  // A character no tag contains, so a blanked occurrence is never found again.
-  const tags = mentions.map(mention => mention.tag).join('')
-  let blank = 0
-  while (tags.includes(String.fromCharCode(blank))) blank += 1
+  // No tag contains it, so a blanked occurrence is never found again.
+  const blank = characterOutside(mentions.map(mention => mention.tag).join(''))
   let free = text
   let cursor = 0
   for (const mention of mentions) {
@@ -125,10 +132,7 @@ function rewriteTeamsText(payload: unknown, replacement: MentionReplacement): st
     if (start === -1) start = free.indexOf(mention.tag)
     if (start === -1) continue
     cursor = start + mention.tag.length
-    free =
-      free.slice(0, start) +
-      String.fromCharCode(blank).repeat(mention.tag.length) +
-      free.slice(cursor)
+    free = free.slice(0, start) + blank.repeat(mention.tag.length) + free.slice(cursor)
     taken.push({ start, end: cursor, content: replacement.mention(mention) })
   }
   taken.sort((a, b) => a.start - b.start)

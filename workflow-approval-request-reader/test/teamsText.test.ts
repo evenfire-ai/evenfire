@@ -148,6 +148,19 @@ describe('mentions by entity', () => {
     })
   })
 
+  it('refuses mention tags that together use every character', () => {
+    const everyCharacter = Array.from({ length: 0x10000 }, (_, code) => String.fromCharCode(code))
+    const activity = (text: string) =>
+      teamsChannelPost({
+        text: 'hello',
+        entities: [{ type: 'mention', mentioned: { id: TEAMS_ACTIVITY.personId }, text }],
+      })
+    expect(() => teamsCleanText(activity(everyCharacter.join('')))).toThrow(
+      'teams_mention_tags_use_every_character'
+    )
+    expect(teamsCleanText(activity(everyCharacter.slice(0, -1).join('')))).toBe('hello')
+  })
+
   // The searches are counted, not timed, so the load of the machine does not matter.
   describe('many mentions out of text order', () => {
     const TAGS = 1600
