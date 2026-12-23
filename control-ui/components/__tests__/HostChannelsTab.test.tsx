@@ -111,6 +111,30 @@ describe('HostChannelsTab', () => {
     })
   })
 
+  it('opens the People page of a linked channel from its row menu', async () => {
+    apiGet.mockResolvedValue({
+      items: [
+        {
+          metadata: { name: 'support-telegram', namespace: 'default' },
+          spec: { hostRef: 'agent-alpha', telegramSettings: { botHandle: '@support_bot' } },
+        },
+      ],
+    })
+
+    render(<HostChannelsHarness hostName="agent-alpha" />)
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Actions for external channel support-telegram' })
+    )
+
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual([
+      'Edit channel',
+      'People',
+      'Delete channel',
+    ])
+    fireEvent.click(screen.getByRole('menuitem', { name: 'People' }))
+    expect(push.mock.calls).toEqual([['/external-channels/support-telegram/people']])
+  })
+
   it('deletes a linked channel after confirmation', async () => {
     apiGet
       .mockResolvedValueOnce({
