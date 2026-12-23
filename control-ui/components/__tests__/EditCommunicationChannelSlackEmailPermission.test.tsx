@@ -51,7 +51,7 @@ afterEach(() => {
 const RUNBOOK_URL =
   'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/connect-slack.md#turn-on-email-linking'
 const SLACK_CONVERSATIONS_TEXT =
-  'Slack conversations are not listed: they do not decide who can use this channel. To stop a person, take away their access to the channel or its agent. Revoke (or Remove, when the account has no conversation), in the Linked accounts tab of their page under Users & Teams, unlinks their Slack account; someone who still has access can link it again.'
+  'Slack conversations are not listed: they do not decide who can use this channel. To stop a person, take away their access to the channel or its agent. Revoke (or Remove, when the account has no conversation), in the Linked accounts tab of their page under Users & Teams, unlinks their Slack account and keeps the person out of every channel of that workspace until an administrator lets them in again.'
 const TELEGRAM_SUBTITLE =
   "Chats where someone confirmed a code. Apart from link codes, the bot reads no other chat. Deleting one does not unlink anyone or take away their access: do that in the channel's access, or with Revoke in the person's Linked accounts tab."
 const TEAMS_SUBTITLE =

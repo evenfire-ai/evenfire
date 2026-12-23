@@ -120,7 +120,8 @@ const SLACK_CONVERSATIONS_TEXT = (
     person, take away their access to the channel or its agent. <strong>Revoke</strong> (or{' '}
     <strong>Remove</strong>, when the account has no conversation), in the{' '}
     <strong>Linked accounts</strong> tab of their page under Users &amp; Teams, unlinks their Slack
-    account; someone who still has access can link it again.
+    account and keeps the person out of every channel of that workspace until an administrator lets
+    them in again.
   </>
 )
 /** What the "Confirmed conversations" panel lists, and what deleting an entry does not do. */
