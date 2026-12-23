@@ -77,6 +77,14 @@ import {
   nameSlackDelivery,
   newSlackUserLookupBudget,
 } from './slackNames'
+import {
+  type TeamsContextReadResult,
+  readTeamsContext,
+  teamsContextFailureReplyText,
+  teamsPersonalContext,
+} from './teamsContextRead'
+import { TeamsContextReadError } from './teamsContextTypes'
+import { teamsQuestionScope, teamsQuotesFromHandoff, teamsReadTarget } from './teamsQuestion'
 import { type TraceContextV1, mintChannelTraceContext } from './traceContext'
 import {
   Attachment,
@@ -528,19 +536,14 @@ class TransferSlots {
   }
 }
 
-const PROVIDER_DIRECTORY_USER_ID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * Whether an optional provider directory object id from a hand-off is absent
  * or a GUID. Absent stays absent; any other value is refused at the hop.
  */
 function isValidOptionalProviderDirectoryUserId(value: unknown): boolean {
-  return (
-    value === undefined ||
-    value === null ||
-    (typeof value === 'string' && PROVIDER_DIRECTORY_USER_ID_RE.test(value))
-  )
+  return value === undefined || value === null || (typeof value === 'string' && GUID_RE.test(value))
 }
 
 /** The provider identity field of a present object id, omitted when absent. */
@@ -1016,6 +1019,7 @@ type ChannelReaderRpcClient = Pick<
   authorizeProviderMessage?: RPCClient['authorizeProviderMessage']
   ingestChannelAttachment?: RPCClient['ingestChannelAttachment']
   contextSenders?: RPCClient['contextSenders']
+  teamsContextSenders?: RPCClient['teamsContextSenders']
   downloadWorkflowResultByRun?: RPCClient['downloadWorkflowResultByRun']
   confirmSlackLinkSession?: RPCClient['confirmSlackLinkSession']
   confirmTeamsLinkSession?: RPCClient['confirmTeamsLinkSession']
@@ -1863,6 +1867,12 @@ export class ChannelReader {
       typeof handoff.providerSourceMessageId === 'string'
         ? handoff.providerSourceMessageId.trim()
         : ''
+    // Any other value leaves the team unknown, and a channel without it is not read.
+    const teamsTeamGroupId =
+      typeof handoff.providerTeamGroupId === 'string' && GUID_RE.test(handoff.providerTeamGroupId)
+        ? handoff.providerTeamGroupId
+        : null
+    const teamsQuotes = teamsQuotesFromHandoff(handoff.providerQuotes)
 
     return {
       channelType: 'teams',
@@ -1878,6 +1888,8 @@ export class ChannelReader {
       ...(typeof handoff.mentionedTargetBot === 'boolean'
         ? { mentionedTargetBot: handoff.mentionedTargetBot }
         : {}),
+      ...(teamsTeamGroupId ? { teamsTeamGroupId } : {}),
+      ...(teamsQuotes.length > 0 ? { teamsQuotes } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
       providerIdentity: {
@@ -1910,6 +1922,92 @@ export class ChannelReader {
     if (adapter instanceof TeamsAdapter) {
       adapter.rememberConversation(channelId, serviceUrl)
     }
+  }
+
+  /**
+   * What the model is shown of the conversation of a Teams question; null when the
+   * question goes without it.
+   *
+   * Outside a 1:1 chat, a question that names the bot reads its thread, channel or
+   * chat, and so does a reply without a mention inside a thread: the approval reader
+   * hands one off only where the bot follows the thread. A hand-off that does not say
+   * whether the bot is named comes from an older reader and is not read. A 1:1 chat is
+   * never read; the messages its question quotes go with it.
+   */
+  private async teamsQuestionContext(
+    msg: Message,
+    adapter: ChannelAdapter
+  ): Promise<TeamsContextReadResult | null> {
+    const identity = msg.providerIdentity
+    // Every Teams hand-off carries both; only a hand-built message can lack them.
+    if (!identity?.providerTarget || typeof identity.providerWorkspaceId !== 'string') return null
+    const quotes = msg.teamsQuotes ?? []
+    const senderDirectoryId = identity.providerDirectoryUserId ?? null
+
+    if (!isTeamsSharedConversation(msg)) {
+      const channelContext = teamsPersonalContext({
+        quotes,
+        appId: adapter.ownAppId?.() ?? null,
+        senderDirectoryId,
+      })
+      return channelContext ? { ok: true, channelContext } : null
+    }
+
+    const unmentioned = msg.mentionedTargetBot === false && teamsQuestionScope(msg) === 'thread'
+    if (msg.mentionedTargetBot !== true && !unmentioned) return null
+
+    const target = teamsReadTarget(msg)
+    if (!target) {
+      const error = new TeamsContextReadError(
+        'team_unknown',
+        'the hand-off does not say the team of the channel'
+      )
+      return { ok: false, reason: error.reason, error, detail: null }
+    }
+    // The Teams adapter and the client always have both: without them the message
+    // fails here, before any turn runs without its conversation.
+    if (!adapter.beginConversationRead || !this.rpcClient.teamsContextSenders) {
+      throw new Error('this channel-reader cannot read a Teams conversation')
+    }
+    const reader = adapter.beginConversationRead({
+      conversationKey: target.scope === 'chat' ? target.chatId : target.channelId,
+      serviceUrl: identity.serviceUrl ?? null,
+    })
+    return readTeamsContext(
+      {
+        target,
+        messageId: msg.messageId,
+        maxMessages: config.teamsContextMaxMessages,
+        providerTarget: identity.providerTarget,
+        providerWorkspaceId: identity.providerWorkspaceId,
+        unmentioned,
+        quotes,
+        senderDirectoryId,
+      },
+      reader,
+      this.rpcClient.teamsContextSenders.bind(this.rpcClient)
+    )
+  }
+
+  /**
+   * Post the text that tells a person why their Teams question was not answered. The
+   * failure can be the reconnection itself, so it waits for an adapter rebuild in
+   * progress, and it gives the adapter that serves the channel now the service URL of
+   * the question: that adapter only knows the conversations stored in the channel.
+   */
+  private async sendTeamsReadRefusal(msg: Message, text: string): Promise<void> {
+    if (this.adapterRebuild) await this.adapterRebuild
+    const { providerTarget, serviceUrl } = msg.providerIdentity ?? {}
+    if (providerTarget && serviceUrl) {
+      // The adapter looks a thread up under its channel too, so this one entry serves
+      // an answer in the thread and one at the top level.
+      this.rememberTeamsConversation(
+        providerTarget,
+        rootTeamsConversationId(msg.channelId),
+        serviceUrl
+      )
+    }
+    await this.sendReply(msg, text)
   }
 
   private async deliverProviderWorkflowResult(
@@ -3185,6 +3283,32 @@ export class ChannelReader {
             }
             slackNames = read.names
           }
+        }
+
+        // A failed read ends the message here: no turn runs without its context.
+        if (msg.channelType === 'teams') {
+          const read = await this.teamsQuestionContext(msg, adapter)
+          if (read && !read.ok) {
+            if (providerEventKey) {
+              this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
+            }
+            // Ids and the reason only: never message text.
+            logCaughtError('warn', 'teams_context_read_failed', read.error, {
+              reason: read.reason,
+              channelId: msg.channelId,
+              providerEventKey,
+              detail: read.detail,
+            })
+            await this.sendTeamsReadRefusal(
+              msg,
+              teamsContextFailureReplyText(read.reason, {
+                scope: teamsQuestionScope(msg),
+                unmentioned: msg.mentionedTargetBot !== true,
+              })
+            )
+            continue
+          }
+          if (read) runtimeMsg = { ...runtimeMsg, teamsContext: read.channelContext }
         }
 
         // Every other Slack message is named here, right before the forward.

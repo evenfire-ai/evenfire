@@ -11,7 +11,8 @@ import {
 } from '../../workflow-approval-request-reader/src/channelReaderClient.js'
 import type { ReaderConfig } from '../../workflow-approval-request-reader/src/config.js'
 import { normalizeTeamsMessage } from '../../workflow-approval-request-reader/src/decisionHandler.js'
-import { teamsNaming } from '../../workflow-approval-request-reader/src/teamsNaming.js'
+import { planTeamsActivity } from '../../workflow-approval-request-reader/src/teamsAddressing.js'
+import { teamsNaming, teamsQuotes } from '../../workflow-approval-request-reader/src/teamsNaming.js'
 import {
   TEAMS_ACTIVITY,
   TEAMS_QUOTE_TAG,
@@ -35,6 +36,7 @@ import {
   channelAdapterKey,
   channelCredentials,
 } from '../src/testSupport/channelAdapterBinding'
+import { emptyTeamsRead, noTeamsSenderCheck } from '../src/testSupport/emptyTeamsRead'
 import type { ChannelAdapter, SendMessageOptions } from '../src/types'
 
 vi.hoisted(() => {
@@ -92,10 +94,22 @@ afterEach(() => {
 /** The body the approval reader posts for `activity`. */
 async function handedBody(activity: Record<string, unknown>): Promise<TeamsMessageHandoff> {
   const command = normalizeTeamsMessage(activity)
-  if (!command) throw new Error('the approval reader dropped the activity')
+  const plan = planTeamsActivity(activity)
+  if (!command || !('teamGroupId' in plan)) {
+    throw new Error('the approval reader dropped the activity')
+  }
   const before = handedBodies.length
   await expect(
-    handoffTeamsMessageToChannelReader(READER_CONFIG, TARGET, command, teamsNaming(activity).named)
+    handoffTeamsMessageToChannelReader(
+      READER_CONFIG,
+      TARGET,
+      {
+        ...command,
+        providerTeamGroupId: plan.teamGroupId,
+        providerQuotes: teamsQuotes(activity),
+      },
+      teamsNaming(activity).named
+    )
   ).resolves.toEqual({ ok: true })
   expect(handedBodies).toHaveLength(before + 1)
   return handedBodies.at(-1)!
@@ -117,9 +131,11 @@ async function harness() {
     getCronResults: vi.fn(async () => []),
     acknowledgeCronResult: vi.fn(async () => undefined),
     authorizeProviderMessage: vi.fn(async () => ({ authorized: true })),
+    teamsContextSenders: noTeamsSenderCheck,
   }
   const posts: Array<{ content: string; options?: SendMessageOptions }> = []
   const adapter: ChannelAdapter = {
+    ...emptyTeamsRead,
     channelType: 'teams',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
