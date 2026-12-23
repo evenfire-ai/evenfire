@@ -116,6 +116,7 @@ describe('cron_manage origin', () => {
 
     const second = await outputs(task.sourceMessage!)
 
+    expect(second.stored.origin!.senderName).toBe('Ana López')
     expect(second.stored.origin).toEqual(first.stored.origin)
   })
 

@@ -97,13 +97,13 @@ describe.each([
   })
 
   it.each([
-    ['slack', 2],
-    ['teams', 1],
-    ['telegram', 1],
-    ['rpc', 1],
+    ['slack', 1],
+    ['teams', 0],
+    ['telegram', 0],
+    ['rpc', 0],
   ] as const)(
-    "on %s, what a name is stands in the helper's prompt %i - 1 times",
-    async (channelType, parts) => {
+    "on %s, the helper's prompt says what a name is %i time(s)",
+    async (channelType, times) => {
       harness = createSubAgentHarness({
         channelType,
         mode: 'allow_all',
@@ -116,7 +116,7 @@ describe.each([
 
       const helper = harness.modelCalls.find(c => c.key === 'HK-names' && c.index === 0)
       expect(systemText(helper)).toContain(HELPER_PROMPT_STATEMENTS[0])
-      expect(systemText(helper).split(NAMES_SENTENCE)).toHaveLength(parts)
+      expect(systemText(helper).split(NAMES_SENTENCE)).toHaveLength(times + 1)
       expect(harness.spawnResult().results[0]).toMatchObject({ status: 'completed' })
     }
   )
