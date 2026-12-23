@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
+import * as http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { DevMcpServerProvider, McpServerProvider } from './k8sClient'
@@ -538,6 +540,103 @@ describe('ContextMapperServer', () => {
     expect(response.headers['WWW-Authenticate']).toBe('Bearer realm="host-context-controller"')
     expect(response.headers['Cache-Control']).toBe('no-store, private')
     expect(response.headers.Pragma).toBe('no-cache')
+  })
+})
+
+describe('ContextMapperServer log lines', () => {
+  const started: ContextMapperServer[] = []
+
+  afterEach(async () => {
+    await Promise.all(started.splice(0).map(server => server.stop()))
+    vi.restoreAllMocks()
+  })
+
+  /** Every line printed from now on, parsed. A line that is not JSON is kept as `{ raw }`. */
+  function captureLines(): Array<Record<string, any>> {
+    const lines: Array<Record<string, any>> = []
+    for (const method of ['log', 'warn', 'error'] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        const line = String(args[0])
+        lines.push(line.startsWith('{') ? JSON.parse(line) : { raw: line })
+      })
+    }
+    return lines
+  }
+
+  function newServer(): ContextMapperServer {
+    const server = new ContextMapperServer(new FakeProvider(), 0, undefined, undefined, () => true)
+    started.push(server)
+    return server
+  }
+
+  function listenerOf(server: ContextMapperServer): http.Server {
+    return (server as unknown as { server: http.Server }).server
+  }
+
+  it('reports the start with its endpoints, the inventory request and the stop', async () => {
+    const lines = captureLines()
+    const server = newServer()
+    await server.start()
+    server.setReady(true)
+    expect((await invoke(server, '/api/v1/mcpservers')).statusCode).toBe(200)
+    await server.stop()
+
+    expect(lines.filter(line => 'raw' in line)).toEqual([])
+    const own = lines.filter(line => line.module === 'http-server')
+    expect(own.map(({ level, msg }) => [level, msg])).toEqual([
+      ['info', 'Context Mapper listening'],
+      ['info', 'GET /api/v1/mcpservers'],
+      ['info', 'Context Mapper stopped'],
+    ])
+    expect(own[0].port).toBe(0)
+    expect(own[0].endpoints).toHaveLength(7)
+    expect(own[0].endpoints).toContain('GET /ready - Readiness check')
+  })
+
+  it('reports a failed request handler without the requested address', async () => {
+    const lines = captureLines()
+    const server = newServer()
+    await server.start()
+    const { port } = listenerOf(server).address() as AddressInfo
+
+    // `//` names no host, so the address cannot be parsed and the handler rejects.
+    const statusCode = await new Promise<number | undefined>((resolve, reject) => {
+      http
+        .get({ host: '127.0.0.1', port, path: '//?q=ADDRESS-MARKER' }, response => {
+          response.resume()
+          response.on('end', () => resolve(response.statusCode))
+        })
+        .once('error', reject)
+    })
+
+    expect(statusCode).toBe(500)
+    expect(lines.filter(line => 'raw' in line)).toEqual([])
+    const errors = lines.filter(line => line.level === 'error')
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatchObject({
+      module: 'http-server',
+      msg: 'request handler failed',
+      err: { name: 'TypeError', message: 'Invalid URL', code: 'ERR_INVALID_URL' },
+    })
+    expect(JSON.stringify(errors[0])).not.toContain('ADDRESS-MARKER')
+  })
+
+  it('reports an error of the HTTP server', async () => {
+    const lines = captureLines()
+    const server = newServer()
+    await server.start()
+
+    const failure = Object.assign(new Error('listener failed'), { code: 'EMFILE' })
+    listenerOf(server).emit('error', failure)
+
+    expect(lines.filter(line => 'raw' in line)).toEqual([])
+    const errors = lines.filter(line => line.level === 'error')
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatchObject({
+      module: 'http-server',
+      msg: 'HTTP server error',
+      err: { name: 'Error', message: 'listener failed', code: 'EMFILE' },
+    })
   })
 })
 
