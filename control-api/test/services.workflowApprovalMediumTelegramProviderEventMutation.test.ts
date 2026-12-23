@@ -26,6 +26,10 @@ const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)
 const mockedListTeams = vi.mocked(listTeams)
 
+// The two reads each confirm transaction makes after it locks the challenge.
+const NO_EXCLUSIONS = { rows: [], rowCount: 0 }
+const ACCOUNT_NOT_EXCLUDED = { rows: [{ excluded: false }], rowCount: 1 }
+
 function telegramProviderTarget(hostRef = 'agent-a') {
   return {
     hostRef,
@@ -71,8 +75,12 @@ function seedChallengeMocks(targetId: string) {
   mockedWithTransaction.mockImplementation(async work => work({ query: txQuery } as never))
   txQuery
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [{ id: 'account-1' }], rowCount: 1 })
     .mockResolvedValueOnce({ rows: [], rowCount: 1 })
   return txQuery
@@ -88,6 +96,8 @@ function seedAlreadyVerifiedByAnotherUserMocks(targetId: string) {
   mockedWithTransaction.mockImplementation(async work => work({ query: txQuery } as never))
   txQuery
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [{ id: 'account-2' }], rowCount: 1 })
   return txQuery
 }
@@ -104,10 +114,16 @@ function seedAssociationRetryMocks(targetId: string) {
       rows: [row],
       rowCount: 1,
     })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [{ id: 'account-1' }], rowCount: 1 })
     .mockResolvedValueOnce({ rows: [], rowCount: 1 })
   return txQuery
@@ -378,7 +394,8 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     ).resolves.toEqual({ ok: false, error: 'telegram_identity_already_verified' })
 
     expect(mutateSpy).not.toHaveBeenCalled()
-    expect(txQuery).toHaveBeenCalledTimes(2)
+    // The challenge lock, the two exclusion reads and the conflicting row.
+    expect(txQuery).toHaveBeenCalledTimes(4)
   })
 
   it('keeps the provider-event challenge reusable when target association fails', async () => {

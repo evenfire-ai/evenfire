@@ -26,6 +26,10 @@ const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)
 const mockedListTeams = vi.mocked(listTeams)
 
+// The two reads each confirm transaction makes after it locks the challenge.
+const NO_EXCLUSIONS = { rows: [], rowCount: 0 }
+const ACCOUNT_NOT_EXCLUDED = { rows: [{ excluded: false }], rowCount: 1 }
+
 function telegramProviderTarget() {
   return {
     hostRef: 'agent-a',
@@ -64,6 +68,8 @@ function seedFinalChallengeExpiredMocks(targetId: string) {
   mockedWithTransaction.mockImplementation(async work => work({ query: txQuery } as never))
   txQuery
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [{ ...row, isExpired: true }], rowCount: 1 })
 }
@@ -85,6 +91,8 @@ function seedFinalChallengeConsumedMocks(targetId: string, verifiedAfterConsumpt
   mockedWithTransaction.mockImplementation(async work => work({ query: txQuery } as never))
   txQuery
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({
       rows: [{ ...row, consumedAt: new Date().toISOString() }],
@@ -106,8 +114,12 @@ function seedFinalIdentityAlreadyVerifiedBySameUserMocks(targetId: string) {
   mockedWithTransaction.mockImplementation(async work => work({ query: txQuery } as never))
   txQuery
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [{ id: 'account-1', user_id: 'user-1' }], rowCount: 1 })
     .mockResolvedValueOnce({ rows: [], rowCount: 1 })
