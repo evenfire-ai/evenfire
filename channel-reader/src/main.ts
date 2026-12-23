@@ -447,7 +447,8 @@ function privateTeamsNoticeOutcome(error: unknown): 'send_failed' | 'refused' | 
   // Raised before the request to post it: no token, or no service URL.
   if (!(error instanceof TeamsActivityError)) return 'send_failed'
   const { status } = error
-  if (status === 429) return 'send_failed'
+  // 401 is about the bot's own token, not about this person or conversation.
+  if (status === 429 || status === 401) return 'send_failed'
   if (status !== null && status >= 400 && status < 500 && status !== 408) return 'refused'
   return 'unknown'
 }
