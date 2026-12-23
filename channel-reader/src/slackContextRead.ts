@@ -21,6 +21,12 @@
  */
 import { slackErrorCode } from './channels/slackDelivery'
 import {
+  type IncludedMessages,
+  includeMessages,
+  keepNewestWithinTextLimit,
+  senderAskOrder,
+} from './contextShared'
+import {
   SLACK_READABLE_TEXT_MAX_CHARS,
   SLACK_SLACKBOT_USER_ID,
   type SlackDeliveryNames,
@@ -450,14 +456,10 @@ export function slackContextUnresolvedSenders(
     ...answer.readableExternalBots,
     ...(answer.thisBot === null ? [] : [answer.thisBot]),
   ])
-  const ordered = new Set<string>()
-  const rootSender = window.root ? senderOf(window.root) : null
-  if (rootSender) ordered.add(rootSender)
-  for (let index = window.messages.length - 1; index >= 0; index -= 1) {
-    const sender = senderOf(window.messages[index]!)
-    if (sender) ordered.add(sender)
-  }
-  return [...ordered].filter(id => !classified.has(id) && id !== SLACK_SLACKBOT_USER_ID)
+  return senderAskOrder(
+    window.root ? senderOf(window.root) : null,
+    window.messages.map(senderOf)
+  ).filter(id => !classified.has(id) && id !== SLACK_SLACKBOT_USER_ID)
 }
 
 type IncludedAuthor = Exclude<SlackContextAuthor, 'evenfire_notice'>
@@ -509,10 +511,7 @@ interface IncludedMessage {
 }
 
 /** The included messages of a window, newest first, and how many messages are left out. */
-export interface SlackContextIncluded {
-  root: IncludedMessage | null
-  newestFirst: IncludedMessage[]
-  omittedOutside: number
+export interface SlackContextIncluded extends IncludedMessages<IncludedMessage> {
   /** `omittedEarlier` of the window. */
   omittedEarlier: number
 }
@@ -529,21 +528,12 @@ export function slackContextIncluded(
   workspaceMembers: ReadonlySet<string>
 ): SlackContextIncluded {
   const classify = classifier(answer, workspaceMembers)
-  let omittedOutside = 0
-  const included = (message: SlackContextRawMessage): IncludedMessage | null => {
+  const included = includeMessages(window.root, window.messages, message => {
     const sender = senderOf(message)
     const author = classify(message, sender)
-    if (author && sender) return { message, author, sender }
-    omittedOutside += 1
-    return null
-  }
-  const root = window.root ? included(window.root) : null
-  const newestFirst: IncludedMessage[] = []
-  for (let index = window.messages.length - 1; index >= 0; index -= 1) {
-    const entry = included(window.messages[index]!)
-    if (entry) newestFirst.push(entry)
-  }
-  return { root, newestFirst, omittedOutside, omittedEarlier: window.omittedEarlier }
+    return author && sender ? { message, author, sender } : null
+  })
+  return { ...included, omittedEarlier: window.omittedEarlier }
 }
 
 function bodyMessage(
@@ -582,38 +572,35 @@ export function buildSlackChannelContext(
   names: SlackDeliveryNames
 ): SlackChannelContextV1 {
   const { root, newestFirst, omittedOutside } = included
-  let omittedEarlier = included.omittedEarlier
-  let keptChars = 0
   /** The kept texts as Slack sent them, in the order they are kept. */
   const originals: string[] = []
   let rootEntry: SlackChannelContextMessageV1 | null = null
   if (root) {
     const original = textOf(root.message)
     rootEntry = bodyMessage(root, names.replaceMentions(original), names, true)
-    keptChars += rootEntry.text.length
     originals.push(original)
   }
 
-  const keptNewestFirst: SlackChannelContextMessageV1[] = []
-  for (const [index, entry] of newestFirst.entries()) {
-    const original = textOf(entry.message)
-    const text = names.replaceMentions(original)
-    if (keptChars + text.length > SLACK_CONTEXT_MAX_TEXT_CHARS) {
-      omittedEarlier += newestFirst.length - index
-      break
+  const { keptNewestFirst, dropped } = keepNewestWithinTextLimit(
+    newestFirst,
+    rootEntry ? rootEntry.text.length : 0,
+    entry => {
+      const original = textOf(entry.message)
+      return { original, text: names.replaceMentions(original) }
     }
-    keptChars += text.length
-    originals.push(original)
-    keptNewestFirst.push(bodyMessage(entry, text, names, false))
-  }
+  )
+  originals.push(...keptNewestFirst.map(({ rendered }) => rendered.original))
+  const messages = keptNewestFirst.map(({ message, rendered }) =>
+    bodyMessage(message, rendered.text, names, false)
+  )
 
   const mentions = names.mentionsIn(originals)
   return {
     kind: SLACK_CONTEXT_KIND,
     scope,
-    messages: [...(rootEntry ? [rootEntry] : []), ...keptNewestFirst.reverse()],
+    messages: [...(rootEntry ? [rootEntry] : []), ...messages.reverse()],
     omittedOutside,
-    omittedEarlier,
+    omittedEarlier: included.omittedEarlier + dropped,
     ...(mentions.length > 0 ? { mentions } : {}),
   }
 }

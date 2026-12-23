@@ -90,8 +90,9 @@ export interface TeamsConversationReader {
   /** The adapter's own app id, lower case. */
   readonly appId: string
   /**
-   * Pages the conversation until `maxEntries` entries are held or no next link is
-   * left. The entry `questionId` does not count.
+   * Pages the conversation until `maxEntries` entries other than the question
+   * are held or no next link is left. The question stays in the answer when
+   * Graph lists it.
    */
   readEntries(
     target: TeamsReadTarget,
