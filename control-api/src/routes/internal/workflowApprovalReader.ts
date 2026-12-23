@@ -100,7 +100,6 @@ type CommunicationChannelResource = {
     credentialsSecretRef?: { name?: string }
     hostRef?: string
     telegram?: Array<{ channelId?: string }>
-    slack?: Array<{ workspaceId?: string }>
     slackSettings?: {
       replyInThreads?: boolean
       replyOnlyWhenMentioned?: boolean
@@ -189,13 +188,7 @@ function verifySlackSignature(params: {
 }
 
 function slackWorkspaceIdForChannel(channel: CommunicationChannelResource): string | null {
-  const settingsWorkspace = channel.spec?.slackSettings?.workspaceId?.trim()
-  if (settingsWorkspace) return settingsWorkspace
-  for (const group of channel.spec?.slack ?? []) {
-    const workspaceId = group.workspaceId?.trim()
-    if (workspaceId) return workspaceId
-  }
-  return null
+  return channel.spec?.slackSettings?.workspaceId?.trim() || null
 }
 
 function teamsTenantIdForChannel(channel: CommunicationChannelResource): string | null {
