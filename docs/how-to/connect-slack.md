@@ -1228,9 +1228,11 @@ model as `<@U…>`. The release needs no reinstall of the Slack app either.
 The release where a thread reply without a mention reads its thread deploys
 `mcp-host` before `channel-reader` too. An older `mcp-host` that has the
 conversation read uses the thread, but tells the model that the reply mentions
-the app when any mention is listed. One without the conversation read gets such a
-reply the `host_upgrading` text, as a mention does. An older `channel-reader`
-with a newer `mcp-host` runs as before.
+the app when any mention is listed. With an `mcp-host` that does not have the
+conversation read, a new `channel-reader` answers such a reply with the
+`host_upgrading` reply whenever the read finds an earlier message to classify,
+as it does for a mention. An older `channel-reader` with a newer `mcp-host` runs
+as before.
 
 Any later release that adds an author kind, a notice kind or a mention kind
 deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
