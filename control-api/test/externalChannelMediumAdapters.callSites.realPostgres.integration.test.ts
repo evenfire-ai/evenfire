@@ -506,7 +506,8 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
   beforeEach(async () => {
     await pool.query(
       `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, notification_deliveries, user_agents,
                 team_agents, team_members, teams, user_workflow_triggers,
                 workflow_approval_provider_events, workflow_approval_trigger_intents,
@@ -522,7 +523,11 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
     gatewayFake = createTeamsGatewayFake()
     recordedGateway = createRecordedGateway(gatewayFake)
     gatewayFake.setSecret(NS, TEAMS_FIXTURE.teamsSecretName, teamsFixtureSecretData())
-    gatewayFake.setSecret(NS, TEAMS_FIXTURE.slackSecretName, slackFixtureSecretData())
+    gatewayFake.setSecret(
+      NS,
+      TEAMS_FIXTURE.slackSecretName,
+      slackFixtureSecretData(`xoxb-fixture-${randomUUID()}`)
+    )
     gatewayFake.setChannel(teamsFixtureChannel({ accessUsers: [] }))
     gatewayFake.setChannel(slackFixtureChannel({ accessUsers: [] }))
     app = buildApp()
@@ -617,9 +622,10 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
     const disabledReason = options.disabledReason ?? null
     const { rows } = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at,
           disabled_at, disabled_reason)
-       VALUES ($1, $2, $3, $4, $5, CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $6)
+       VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END,
+               CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $6)
        RETURNING id`,
       [userId, medium, info.workspace, info.accountId, options.origin ?? 'code', disabledReason]
     )

@@ -64,10 +64,10 @@ import { formatTeamRole, permissionsForTeamRole } from '../../../../lib/teamRole
 
 type TeamRole = 'admin' | 'inviter' | 'member'
 
-type UserTab = 'contact' | 'approval-dms' | 'communication-channels' | 'teams' | 'agents'
+type UserTab = 'contact' | 'linked-accounts' | 'communication-channels' | 'teams' | 'agents'
 const USER_TABS: UserTab[] = [
   'contact',
-  'approval-dms',
+  'linked-accounts',
   'communication-channels',
   'teams',
   'agents',
@@ -75,7 +75,7 @@ const USER_TABS: UserTab[] = [
 
 const USER_TAB_LABELS: Record<UserTab, string> = {
   contact: 'Contact',
-  'approval-dms': 'Approval DMs',
+  'linked-accounts': 'Linked accounts',
   'communication-channels': 'Communication Channels',
   teams: 'Teams',
   agents: 'Agents',
@@ -99,8 +99,8 @@ export default function UserDetailsPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [initialLoading, setInitialLoading] = useState(true)
-  const [approvalDmsRefreshDisabled, setApprovalDmsRefreshDisabled] = useState(true)
-  const [refreshApprovalDms, setRefreshApprovalDms] = useState<(() => void) | null>(null)
+  const [linkedAccountsRefreshDisabled, setLinkedAccountsRefreshDisabled] = useState(true)
+  const [refreshLinkedAccounts, setRefreshLinkedAccounts] = useState<(() => void) | null>(null)
   const [editingContact, setEditingContact] = useState(false)
   const [contactDialogError, setContactDialogError] = useState('')
   const [showAddAgent, setShowAddAgent] = useState(false)
@@ -122,8 +122,8 @@ export default function UserDetailsPage() {
   const [slackHandlesDraft, setSlackHandlesDraft] = useState<string[]>([])
   const [telegramIdsDraft, setTelegramIdsDraft] = useState<string[]>([])
 
-  const registerApprovalDmsRefresh = useCallback((refresh: (() => void) | null) => {
-    setRefreshApprovalDms(() => refresh)
+  const registerLinkedAccountsRefresh = useCallback((refresh: (() => void) | null) => {
+    setRefreshLinkedAccounts(() => refresh)
   }, [])
   const [contactNameInput, setContactNameInput] = useState('')
   const [contactEmailInput, setContactEmailInput] = useState('')
@@ -217,7 +217,7 @@ export default function UserDetailsPage() {
   }, [params.tab])
 
   useEffect(() => {
-    if (activeTab === 'approval-dms') setApprovalDmsRefreshDisabled(true)
+    if (activeTab === 'linked-accounts') setLinkedAccountsRefreshDisabled(true)
   }, [activeTab])
 
   function userTabHref(tab: UserTab): string {
@@ -663,12 +663,12 @@ export default function UserDetailsPage() {
       >
         Edit
       </button>
-    ) : activeTab === 'approval-dms' ? (
+    ) : activeTab === 'linked-accounts' ? (
       <button
-        aria-label="Reload approval DMs"
+        aria-label="Reload linked accounts"
         className="cu-btn cu-btn--icon cu-btn--ghost"
-        disabled={approvalDmsRefreshDisabled || !refreshApprovalDms}
-        onClick={() => refreshApprovalDms?.()}
+        disabled={linkedAccountsRefreshDisabled || !refreshLinkedAccounts}
+        onClick={() => refreshLinkedAccounts?.()}
         title="Reload"
         type="button"
       >
@@ -788,7 +788,7 @@ export default function UserDetailsPage() {
       subtitle={
         initialLoading
           ? 'Loading member details...'
-          : 'Channels, approval DMs, connector access, teams, and agents.'
+          : 'Channels, linked accounts, connector access, teams, and agents.'
       }
       tabAriaLabel="Member sections"
       tabs={USER_TABS.map(tab => ({
@@ -864,11 +864,12 @@ export default function UserDetailsPage() {
         </>
       )}
 
-      {activeTab === 'approval-dms' && (
+      {activeTab === 'linked-accounts' && (
         <UserApprovalMediumsPanel
-          onRefreshDisabledChange={setApprovalDmsRefreshDisabled}
-          onRefreshHandlerChange={registerApprovalDmsRefresh}
+          onRefreshDisabledChange={setLinkedAccountsRefreshDisabled}
+          onRefreshHandlerChange={registerLinkedAccountsRefresh}
           userId={userId}
+          memberName={userName || emailDraft || 'Member'}
           legacySlackHandles={slackHandlesDraft}
           legacyTelegramIds={telegramIdsDraft}
         />

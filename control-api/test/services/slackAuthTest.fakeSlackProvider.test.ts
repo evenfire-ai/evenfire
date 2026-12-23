@@ -141,7 +141,12 @@ describe('the Slack client against the fake Slack provider', () => {
     await startProvider(fixture)
     const unknownToken = `xoxb-fake-unknown-${randomBytes(8).toString('hex')}`
 
-    const refused = { ok: false, providerError: 'invalid_auth' }
+    const refused = {
+      ok: false,
+      providerError: 'invalid_auth',
+      httpStatus: 200,
+      retryAfterSeconds: null,
+    }
     await expect(slackAuthTest(unknownToken)).resolves.toEqual(refused)
     await expect(slackUsersInfoEmail(unknownToken, HUMAN)).resolves.toEqual(refused)
   })
@@ -153,6 +158,8 @@ describe('the Slack client against the fake Slack provider', () => {
     await expect(slackAuthTest(refusedToken)).resolves.toEqual({
       ok: false,
       providerError: 'invalid_token_format',
+      httpStatus: null,
+      retryAfterSeconds: null,
     })
     // Negative: no request was sent for the refused token.
     expect(recordedCalls()).toEqual([])

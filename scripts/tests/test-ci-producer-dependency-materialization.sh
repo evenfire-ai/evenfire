@@ -74,7 +74,7 @@ assert_packages rpc-proxy control-api
 assert_packages workflow-recipes control-api rpc-proxy gfs-controller
 assert_packages external-rest-api control-api profile-ui
 assert_packages mcp-host channel-reader control-api rpc-proxy
-assert_packages control-api external-rest-api profile-ui rpc-proxy workflow-recipes gfs-controller
+assert_packages control-api channel-reader external-rest-api profile-ui rpc-proxy workflow-recipes gfs-controller
 assert_packages host-context-controller gfs-controller
 assert_packages workflow-approval-request-reader channel-reader control-api
 assert_packages channel-reader

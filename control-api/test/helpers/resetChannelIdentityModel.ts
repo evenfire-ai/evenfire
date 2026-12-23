@@ -12,6 +12,7 @@ export async function resetChannelIdentityModel(pool: Pool): Promise<void> {
     DELETE FROM workflow_approval_trigger_intents;
     DELETE FROM workflow_approval_requests;
     DELETE FROM external_channel_unmatched_senders;
+    DELETE FROM external_channel_lookup_pauses;
     DELETE FROM external_channel_identities;
     DELETE FROM workflow_approval_medium_challenges;
     DELETE FROM workflow_approval_medium_accounts;

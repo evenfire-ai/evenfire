@@ -162,11 +162,11 @@ export interface ProviderIdentity {
   providerEventId: string
   /**
    * Teams `serviceUrl` of the delivery. Optional on every hop. The Host
-   * forwards it to control-api on resolve and code-confirm calls and keeps it
-   * for result delivery: in a workflow trigger's `providerBinding.serviceUrl`,
-   * stored by control-api with the approval request, and in a cron job's
-   * in-memory `origin.serviceUrl`. The identity the Host keeps on approvals,
-   * tasks and pending results leaves it out.
+   * forwards it to control-api on resolve, code-confirm and workflow approval
+   * decision calls and keeps it for result delivery: in a workflow trigger's
+   * `providerBinding.serviceUrl`, stored by control-api with the approval
+   * request, and in a cron job's in-memory `origin.serviceUrl`. The identity
+   * the Host keeps on approvals, tasks and pending results leaves it out.
    */
   serviceUrl?: string | null
   providerTarget?: ProviderTargetIdentity

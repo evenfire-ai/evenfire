@@ -253,7 +253,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     ])
   })
 
-  it('a person with an email identity keeps it and an existing projected row becomes confirmed', async () => {
+  it('a person with an email identity keeps it as a code link and an existing projected row becomes confirmed', async () => {
     const user = await insertUser('r60@example.test')
     const identity = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
@@ -280,7 +280,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
       expect.objectContaining({
         id: identity.rows[0]!.id,
         user_id: user,
-        origin: 'email',
+        origin: 'code',
         active: true,
       }),
     ])

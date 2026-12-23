@@ -56,7 +56,8 @@ export type ExternalChannelLookupContext = {
 }
 
 export type ExternalChannelLookupOutcome =
-  | { kind: 'failed' }
+  /** `retryAfterSeconds`: the wait the provider asked for, when it named one. */
+  | { kind: 'failed'; retryAfterSeconds?: number | null }
   | { kind: 'permission_missing' }
   | { kind: 'refused_unremembered' }
   | { kind: 'refused_remembered' }
@@ -122,15 +123,17 @@ export const slackChannelMediumAdapter: ExternalChannelMediumAdapter = {
         ref: ctx.communicationChannelRef,
       },
       ctx.providerUserId,
-      scopeId
+      scopeId,
+      null
     )
     switch (outcome.kind) {
       case 'failed':
-        return { kind: 'failed' }
+        return { kind: 'failed', retryAfterSeconds: outcome.retryAfterSeconds }
       case 'permission_missing':
         return { kind: 'permission_missing' }
       case 'workspace_mismatch':
         return { kind: 'refused_unremembered' }
+      case 'sender_not_found':
       case 'external_team':
       case 'not_email_linkable':
       case 'no_email':

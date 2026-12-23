@@ -34,6 +34,7 @@ const mediumSvc = vi.hoisted(() => ({
 const revocationSvc = vi.hoisted(() => ({
   disableIdentityByIdForUser: vi.fn(),
   listActiveIdentitiesWithoutAccount: vi.fn(),
+  listEndedIdentities: vi.fn(),
 }))
 
 vi.mock('../src/services/directory/index.js', () => ({
@@ -268,6 +269,7 @@ describe('routes/admin users: user id and team id format', () => {
     mediumSvc.preferVerifiedMediumAccount.mockResolvedValue({ id: ACCOUNT_1 })
     mediumSvc.disableVerifiedMediumAccount.mockResolvedValue(true)
     revocationSvc.listActiveIdentitiesWithoutAccount.mockResolvedValue([])
+    revocationSvc.listEndedIdentities.mockResolvedValue([])
     revocationSvc.disableIdentityByIdForUser.mockResolvedValue(true)
   })
 

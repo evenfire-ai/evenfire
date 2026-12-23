@@ -15,6 +15,10 @@ import {
   applyDeliveryClaimedMedium,
 } from './migrations/deliveryClaimedMedium.js'
 import {
+  EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
+  applyExternalChannelLinkRevalidation,
+} from './migrations/externalChannelLinkRevalidation.js'
+import {
   EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
   applyExternalChannelRememberedSenders,
 } from './migrations/externalChannelRememberedSenders.js'
@@ -3549,15 +3553,17 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
  *
  * - `external_channel_identities` maps one provider key (medium, Slack team or
  *   Teams tenant, provider account) to exactly one user while active. `origin`
- *   records how the link was made; `disabled_reason` is set exactly when
- *   `disabled_at` is. `user_id` has no foreign key, as
+ *   records how the link was made, and a code confirm of the person's own email
+ *   link turns it into `code`; `disabled_reason` is set exactly when
+ *   `disabled_at` is. 0171 adds `email_checked_at` and the reason
+ *   `email_revalidation`. `user_id` has no foreign key, as
  *   `workflow_approval_medium_accounts.user_id` has none: a hard-deleted user's
  *   disabled identity stays as history. The runtime role cannot delete an
  *   identity; a link ends by disabling its row.
  * - `external_channel_unmatched_senders` records senders the email lookup did
  *   not match, or whose Slack team is not the bot's, per External channel ref
  *   and provider key. It stores no email address. 0165 adds what the lookup
- *   found.
+ *   found; 0171 gives `attempt_count` a default, and nothing writes it since.
  * - `workflow_approval_medium_accounts.projected` marks account rows the email
  *   link projects; code-confirmed rows keep the default `false`.
  * - The active-account unique index excludes Slack; Slack gets its own unique
@@ -7114,6 +7120,15 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
       await applyWorkflowApprovalMediumDirectoryUserId(db)
       await applyWorkflowRunCompletedNotificationTrigger(db)
     },
+    lockRetries: 2,
+  },
+  {
+    // Replacing its CHECK constraints needs exclusive locks on
+    // external_channel_identities, which every External channel message reads,
+    // and on administrative_events. The retries cover the schema transaction,
+    // not the validations that follow it.
+    version: EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
+    apply: applyExternalChannelLinkRevalidation,
     lockRetries: 2,
   },
 ]
