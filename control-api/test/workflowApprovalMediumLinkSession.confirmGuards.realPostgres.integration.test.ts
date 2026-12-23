@@ -952,7 +952,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect((await sessionRow(session.id)).consumed).toBe(true)
     })
 
-    it('keeps a stored Teams thread reply choice when a code links the conversation', async () => {
+    it('drops the reply setting stored on a Teams conversation when a code links it', async () => {
       const session = await createSession('teams')
 
       const linked = await confirm(confirmBody('teams', 'U0SENDER1', session.nonce))
@@ -963,7 +963,8 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect(groups).toHaveLength(1)
       // Witness: the association was written for the sender.
       expect(groups[0]!.userIds).toEqual(['29:U0SENDER1'])
-      expect(groups[0]!.replyInThreads).toBe(false)
+      expect(groups[0]).toMatchObject({ channelId: TEAMS_CONV, tenantId: TENANT })
+      expect(groups[0]).not.toHaveProperty('replyInThreads')
     })
 
     it('deletes only Slack and Teams sessions expired more than a day ago when a session is created', async () => {

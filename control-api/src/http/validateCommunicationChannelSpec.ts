@@ -152,6 +152,15 @@ export function validateCommunicationChannelSpec(spec: Record<string, unknown>):
       message: 'replyOnlyWhenMentioned must be a boolean',
     })
   }
+  if (
+    teamsSettings?.replyInThreads !== undefined &&
+    typeof teamsSettings.replyInThreads !== 'boolean'
+  ) {
+    errors.push({
+      field: 'spec.teamsSettings.replyInThreads',
+      message: 'replyInThreads must be a boolean',
+    })
+  }
   const telegram = spec.telegram
   const slack = spec.slack
   const teams = spec.teams

@@ -419,6 +419,82 @@ describe('routes/resources', () => {
     )
   })
 
+  describe('teams reply setting', () => {
+    const spec = {
+      hostRef: 'chatllm',
+      access: { users: ['user-1'], teams: [] },
+      teams: [],
+      teamsSettings: { appName: 'evenfire', replyOnlyWhenMentioned: true },
+      credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
+    }
+
+    /** A cluster whose CommunicationChannel CRD predates the field when `prunes` is set. */
+    async function savedChannel(prunes: boolean) {
+      const gateway = new MockGateway('channels')
+      await gateway.createResource(
+        'communicationchannels',
+        { metadata: { name: 'teams-channel' }, spec },
+        'channels'
+      )
+      const update = gateway.updateResource.bind(gateway)
+      const updates = vi.spyOn(gateway, 'updateResource')
+      if (prunes) {
+        updates.mockImplementation((plural, name, body, ...rest) => {
+          const sent = (body as { spec: typeof spec }).spec
+          const { replyInThreads: _pruned, ...teamsSettings } = sent.teamsSettings as Record<
+            string,
+            unknown
+          >
+          return update(plural, name, { ...body, spec: { ...sent, teamsSettings } }, ...rest)
+        })
+      }
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminResourcesRouter(gateway as never))
+      const save = (teamsSettings: Record<string, unknown>) =>
+        request(app)
+          .put('/admin/communication-channels/teams-channel')
+          .send({ spec: { ...spec, teamsSettings } })
+      const stored = async () =>
+        (
+          (await gateway.getResource('communicationchannels', 'teams-channel', 'channels')) as {
+            spec: typeof spec
+          }
+        ).spec.teamsSettings
+      return { save, stored, updates }
+    }
+
+    it.each([true, false])('is stored as sent: %s', async replyInThreads => {
+      const { save, stored } = await savedChannel(false)
+      const sent = { ...spec.teamsSettings, replyInThreads }
+      await save(sent).expect(200)
+      expect(await stored()).toEqual(sent)
+    })
+
+    it('is refused by name, and the channel restored, when the cluster prunes it', async () => {
+      const { save, stored, updates } = await savedChannel(true)
+      const res = await save({ ...spec.teamsSettings, replyInThreads: false }).expect(409)
+      expect(res.body.code).toBe('communication_channel_crd_outdated')
+      expect(res.body.error).toContain('spec.teamsSettings.replyInThreads')
+      expect(updates).toHaveBeenCalledTimes(2)
+      expect(await stored()).toEqual(spec.teamsSettings)
+
+      // The same cluster saves a body without the field.
+      await save(spec.teamsSettings).expect(200)
+      expect(updates).toHaveBeenCalledTimes(3)
+    })
+
+    it('is refused before any write when it is not a boolean', async () => {
+      const { save, updates } = await savedChannel(false)
+      const res = await save({ ...spec.teamsSettings, replyInThreads: 'false' }).expect(422)
+      expect(JSON.stringify(res.body)).toContain('spec.teamsSettings.replyInThreads')
+      expect(updates).not.toHaveBeenCalled()
+
+      await save({ ...spec.teamsSettings, replyInThreads: false }).expect(200)
+      expect(updates).toHaveBeenCalledTimes(1)
+    })
+  })
+
   it('does not delete a replacement credential during a failed CommunicationChannel create', async () => {
     const gateway = new ReplacingCredentialOnCommunicationChannelFailureGateway('channels')
     const app = express()

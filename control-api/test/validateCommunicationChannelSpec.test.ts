@@ -270,3 +270,32 @@ describe('communicationchannel.yaml slackSettings.readableExternalBots schema', 
     expect(crdAccepts(readableExternalBotsSchema(), value)).toBe(valid)
   })
 })
+
+// The same values go through the control-api validator and the CRD's own schema.
+describe.each([
+  { value: true, valid: true },
+  { value: false, valid: true },
+  { value: 'false', valid: false },
+  { value: 0, valid: false },
+  { value: null, valid: false },
+])('teamsSettings.replyInThreads $value (valid: $valid)', ({ value, valid }) => {
+  it('in the validator', () => {
+    expect(
+      validateCommunicationChannelSpec({ teamsSettings: { replyInThreads: value } }).map(
+        error => error.field
+      )
+    ).toEqual(valid ? [] : ['spec.teamsSettings.replyInThreads'])
+  })
+
+  it('in the CRD', () => {
+    const crd = parse(readFileSync(crdPath, 'utf8')) as {
+      spec: { versions: Array<{ storage?: boolean; schema: { openAPIV3Schema: JsonSchema } }> }
+    }
+    const stored = crd.spec.versions.find(version => version.storage === true)!
+    const spec = (stored.schema.openAPIV3Schema.properties as Record<string, JsonSchema>).spec
+    const settings = (spec.properties as Record<string, JsonSchema>).teamsSettings
+    const field = (settings.properties as Record<string, JsonSchema>).replyInThreads
+    expect(Object.keys(field).sort()).toEqual(['description', 'type'])
+    expect(typeof value === field.type).toBe(valid)
+  })
+})

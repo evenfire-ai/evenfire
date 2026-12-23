@@ -134,7 +134,7 @@ describe('workflow approval provider associations', () => {
     expect(ran).toBeGreaterThan(0)
   })
 
-  it('persists Teams conversation metadata captured during confirmation and replies in the thread in a new conversation', async () => {
+  it('persists Teams conversation metadata captured during confirmation', async () => {
     const { gateway, state } = mutationGateway({ spec: { teams: [] } })
 
     await addTeamsTargetAssociation(
@@ -178,14 +178,14 @@ describe('workflow approval provider associations', () => {
             teamsChannelId: '19:channel@thread.tacv2',
             userIds: ['29:user'],
             confirmedByUserId: 'user-a',
-            replyInThreads: true,
           },
         ],
       },
     })
+    expect(state.next).not.toHaveProperty('spec.teams[0].replyInThreads')
   })
 
-  it('preserves an existing Teams conversation thread reply preference', async () => {
+  it.each([true, false])('drops a reply setting of %s stored on the conversation', async stored => {
     const { gateway, state } = mutationGateway({
       spec: {
         teams: [
@@ -193,7 +193,7 @@ describe('workflow approval provider associations', () => {
             channelId: '19:channel@thread.tacv2',
             tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
             userIds: ['29:existing-user'],
-            replyInThreads: false,
+            replyInThreads: stored,
           },
         ],
       },
@@ -231,11 +231,11 @@ describe('workflow approval provider associations', () => {
             channelId: '19:channel@thread.tacv2',
             tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
             userIds: ['29:existing-user', '29:new-user'],
-            replyInThreads: false,
           },
         ],
       },
     })
+    expect(state.next).not.toHaveProperty('spec.teams[0].replyInThreads')
   })
 })
 
@@ -278,7 +278,6 @@ describe('confirming the same Teams conversation again', () => {
     userIds: ['29:user'],
     confirmedByUserId: 'user-a',
     confirmedAt: FIRST,
-    replyInThreads: true,
   }
   const linkedSpec = {
     hostRef: 'agent-a',
@@ -364,6 +363,25 @@ describe('confirming the same Teams conversation again', () => {
       teams: [{ ...storedGroup, ...changed, confirmedAt: FIRST }],
     })
   })
+
+  it.each([true, false])(
+    'writes once to drop a stored reply setting of %s and keeps the rest',
+    async replyInThreads => {
+      vi.setSystemTime(new Date(LATER))
+      const cluster = channelLinkCluster({
+        ...linkedSpec,
+        teams: [{ ...storedGroup, replyInThreads }],
+      })
+
+      await addTeamsTargetAssociation(cluster.gateway, target, identity)
+      expect(cluster.replaces).toHaveBeenCalledTimes(1)
+      expect(cluster.spec()).toEqual(linkedSpec)
+
+      await addTeamsTargetAssociation(cluster.gateway, target, identity)
+      expect(cluster.reads).toHaveBeenCalledTimes(2)
+      expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    }
+  )
 
   it('writes the missing tenant id of the settings and keeps the first date', async () => {
     vi.setSystemTime(new Date(LATER))
