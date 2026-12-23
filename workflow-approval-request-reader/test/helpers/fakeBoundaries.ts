@@ -232,6 +232,11 @@ export type FakeControlApi = {
   setSlackVerifyGate(gate: ((targetId: string) => Promise<unknown>) | null): void
   /** Sets the thread state answered for one target from now on. */
   setSlackThreadState(targetId: string, threadState: FakeThreadState): void
+  /**
+   * Replaces the send-message answer of both providers; a promise holds the answer until it
+   * settles, and `null` restores the 200.
+   */
+  setSendResponder(responder: (() => FakeResponse | Promise<FakeResponse>) | null): void
   /** Replaces the Teams resolve answer for one target. */
   setTeamsResolveResponse(targetId: string, response: FakeResponse): void
   close(): Promise<void>
@@ -257,6 +262,7 @@ export async function startFakeControlApi(params: {
   const slackVerifyRequests: RecordedSlackVerify[] = []
   const teamsResolveCalls: string[] = []
   const sends: RecordedSend[] = []
+  let sendResponder: (() => FakeResponse | Promise<FakeResponse>) | null = null
   let gate: ((targetId: string) => Promise<unknown>) | null = null
 
   const server = http.createServer(async (req, res) => {
@@ -357,7 +363,7 @@ export async function startFakeControlApi(params: {
         targetId: decodeURIComponent(sendMatch[2]),
         body: await readJson(req),
       })
-      return send(res, { status: 200, body: { ok: true } })
+      return send(res, sendResponder ? await sendResponder() : { status: 200, body: { ok: true } })
     }
     return send(res, { status: 404, body: { error: 'not_found' } })
   })
@@ -396,6 +402,9 @@ export async function startFakeControlApi(params: {
       const target = slackTargets.get(targetId)
       if (!target) throw new Error(`fake control-api has no Slack target ${targetId}`)
       target.threadState = threadState
+    },
+    setSendResponder(next) {
+      sendResponder = next
     },
     setTeamsResolveResponse(targetId, response) {
       teamsOverrides.set(targetId, response)
