@@ -350,7 +350,9 @@ Authorization: Bearer <mcp-host-runtime-token>
 The response contains only enabled McpServers granted by the authenticated
 Host's live Context. It omits `contextRef`, auth selectors, and Secret metadata.
 An authenticated server includes an opaque `credentialRevision` so mcp-host can
-retire a credential before admitting a changed revision.
+retire a credential before admitting a changed revision. `contextDescription` is
+the trimmed `spec.description` of that Context, absent when it is blank; it is
+descriptive text and grants nothing.
 
 The verifier accepts only RS256 tokens from the configured Control API issuer
 with an exact HCC audience set (HCC-only, or the bounded HCC + workflow
@@ -374,6 +376,7 @@ Context. HCC derives that authorization from the live Host and Context objects.
       "credentialRevision": "opaque-revision"
     }
   ],
+  "contextDescription": "Answers questions about orders and refunds.",
   "timestamp": "2026-02-14T15:11:12.000Z"
 }
 ```
