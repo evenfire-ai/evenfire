@@ -178,6 +178,8 @@ function withAuthorName(authorName: unknown): Record<string, unknown> {
 
 const only =
   'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity'
+const onlyTeams =
+  'on a Teams message, senderName is accepted only from channel-reader with providerIdentity and channelContext, and readableContent is not accepted'
 const senderNameShape = 'senderName must have 1 to 80 characters'
 const authorNameShape = 'channelContext message authorName must have 1 to 80 characters'
 const readableShape = 'readableContent must be a non-blank string beside a non-blank content'
@@ -240,14 +242,14 @@ const refusals: Array<[string, Record<string, unknown>, RuntimeCallerKind, strin
     only,
   ],
   [
-    'senderName on a Teams message',
+    'senderName on a Teams message without a channelContext',
     plainBody({
       senderName: 'Ana',
       channelType: 'teams',
       providerIdentity: { medium: 'teams', providerUserId: 'U0SENDER' },
     }),
     'channel-reader',
-    only,
+    onlyTeams,
   ],
   ['a numeric senderName', plainBody({ senderName: 7 }), 'channel-reader', senderNameShape],
   ['a null senderName', plainBody({ senderName: null }), 'channel-reader', senderNameShape],

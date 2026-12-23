@@ -723,10 +723,16 @@ export async function handleMessageRoute(
         }
       }
       if (message.senderName !== undefined || message.readableContent !== undefined) {
-        if (!fromSlackReader) {
+        const namesTeamsSender =
+          fromTeamsReader &&
+          message.channelContext !== undefined &&
+          message.readableContent === undefined
+        if (!fromSlackReader && !namesTeamsSender) {
           badRequest(
             res,
-            'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity'
+            message.channelType === 'teams'
+              ? 'on a Teams message, senderName is accepted only from channel-reader with providerIdentity and channelContext, and readableContent is not accepted'
+              : 'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity'
           )
           return
         }

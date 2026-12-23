@@ -231,7 +231,7 @@ export interface IncomingMessage {
   /**
    * The name channel-reader shows for `sender`, which stays the identity. The
    * person chooses it: quote it. Accepted under the same condition as
-   * `readableContent`.
+   * `readableContent`, and on a Teams message beside its `channelContext`.
    */
   senderName?: string
   timestamp: string

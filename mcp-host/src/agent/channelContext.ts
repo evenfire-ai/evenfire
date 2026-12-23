@@ -77,10 +77,11 @@ function mentionLines(mentions: readonly ChannelMention[]): string[] {
 }
 
 /**
- * The text about names and mentions of a Slack turn: the sentence about names
- * and, when the turn has mentions, what each one is: those of the member's own
- * text first, then those of the conversation read. `mentioned` says that the
- * message mentions this Host's app; the model is told so only beside a list.
+ * The text about names and mentions of a Slack turn, and of a Teams turn that
+ * shows only the name of its sender: the sentence about names and, when the turn
+ * has mentions, what each one is: those of the member's own text first, then
+ * those of the conversation read. `mentioned` says that the message mentions
+ * this Host's app; the model is told so only beside a list.
  */
 export function namesText(
   own: readonly ChannelMention[],

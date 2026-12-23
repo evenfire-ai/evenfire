@@ -1737,15 +1737,16 @@ export class TaskExecutor {
    * context the task holds in memory, budgeted against the smallest window the
    * task can be served with. Without a channel context (a direct message, a
    * scheduled turn, a cold resume) a Slack turn gets only the text about names
-   * and the mentions of the member's own message, and a Teams turn gets nothing.
-   * Other channels get nothing.
+   * and the mentions of the member's own message. A Teams turn gets that text
+   * when it shows the name of its sender (a cold resume), else nothing. Other
+   * channels get nothing.
    */
   private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
     const source = this.task.sourceMessage
     if (source?.channelType !== 'slack' && source?.channelType !== 'teams') return
     const ownMentions = source.mentions ?? []
     if (!source.channelContext) {
-      if (source.channelType === 'slack') {
+      if (source.channelType === 'slack' || source.senderName !== undefined) {
         loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
       }
       return

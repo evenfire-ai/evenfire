@@ -222,15 +222,39 @@ describe('POST /v1/runtime/messages: channelContext of a Teams message', () => {
     )
   })
 
+  const SENDER_NAME =
+    'on a Teams message, senderName is accepted only from channel-reader with providerIdentity and channelContext, and readableContent is not accepted'
+
   it.each([
-    [
-      { senderName: 'Ana Fixture' },
-      'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity',
-    ],
-    [
-      { readableContent: 'hello @Ana Fixture' },
-      'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity',
-    ],
+    ['a thread', teamsContext()],
+    ['a 1:1 question with a quote', personalContext()],
+  ])('accepts the name of the sender beside the context of %s', async (_name, channelContext) => {
+    const { send, messageHandler } = harness()
+    const longest = '💻'.repeat(80)
+    for (const senderName of ['A', longest]) {
+      expect((await send(teamsBody({ channelContext, senderName }))).status).toBe(200)
+      expect(messageHandler.mock.lastCall![0]).toMatchObject({ senderName, sender: SENDER })
+    }
+    expect(messageHandler).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses the name of the sender without a context', async () => {
+    await harness().expectRefused(teamsBody({ senderName: 'Ana Fixture' }), SENDER_NAME)
+  })
+
+  it.each([[''], ['a'.repeat(81)], [7], [null]])(
+    'refuses %j as the name of the sender',
+    async senderName => {
+      await harness().expectRefused(
+        teamsBody({ channelContext: teamsContext(), senderName }),
+        'senderName must have 1 to 80 characters'
+      )
+    }
+  )
+
+  it.each([
+    [{ readableContent: 'hello @Ana Fixture' }, SENDER_NAME],
+    [{ senderName: 'Ana Fixture', readableContent: 'hello @Ana Fixture' }, SENDER_NAME],
     [
       { mentions: [{ kind: 'person', text: '@Ana Fixture' }] },
       'mentions is accepted only from channel-reader on a Slack message with providerIdentity',
