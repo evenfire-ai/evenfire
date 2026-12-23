@@ -252,7 +252,7 @@ export function renderChannelContextBlock(
   const quotesCounting =
     quotesLeftOut > 0
       ? [
-          `(${quotesLeftOut} messages that this message quotes are not shown: their authors are left out, or they could not be read)`,
+          `(${quotesLeftOut} messages that this message quotes are not shown: their authors are left out, they could not be read, or they are too long)`,
         ]
       : []
   if (context.scope === 'personal') {

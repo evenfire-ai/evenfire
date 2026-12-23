@@ -390,7 +390,7 @@ describe('the messages that a Teams message quotes', () => {
   const quote = (ts: string, text: string) =>
     message(ts, text, { author: 'this_bot', authorId: BOT, authorName: 'Evenfire' })
   const notShown = (count: number) =>
-    `(${count} messages that this message quotes are not shown: their authors are left out, or they could not be read)`
+    `(${count} messages that this message quotes are not shown: their authors are left out, they could not be read, or they are too long)`
   const personal = (overrides: Partial<TeamsChannelContext> = {}): TeamsChannelContext => ({
     kind: 'teams.context.v1',
     scope: 'personal',
