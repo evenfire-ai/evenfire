@@ -67,6 +67,18 @@ const readings: Record<string, Reading> = {
     message:
       '503 Status - control-api could not check that no other External channel uses the same Slack app: Slack gave no usable answer, or control-api could not list the other External channels or read the credentials Secret of one of them. This request saved nothing. Try again.',
   },
+  slack_email_permission_required: {
+    failure: 'refused',
+    text: null,
+    message:
+      '409 Status - The channel was not saved: its Slack app does not have the users:read.email permission, so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+  },
+  slack_email_permission_check_unavailable: {
+    failure: 'refused',
+    text: null,
+    message:
+      '503 Status - control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
+  },
 }
 
 describe('what the page makes of the answers of a channel access save', () => {

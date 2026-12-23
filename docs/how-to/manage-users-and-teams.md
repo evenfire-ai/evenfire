@@ -321,7 +321,10 @@ list. It takes two separate steps:
 Evenfire" gives the agent to every active member again, including people you
 removed earlier. Creating another open channel for the agent does the same, and
 so does moving an open channel to that agent. Saving a channel that is already
-open, without changing its agent, gives the agent to nobody.
+open, without changing its agent, gives the agent to nobody. Opening a Slack
+channel, or moving an open one to another agent, is refused when its Slack app
+does not have the
+[`users:read.email` permission](connect-slack.md#the-email-permission-of-a-channel-open-to-everyone).
 
 **Who can bring in a new member.** An open channel gives its agent to new
 accounts, so check who can create one:
@@ -379,7 +382,10 @@ it, or when you open a channel after they joined.
 The channel's page shows how many there are. When a team has the agent, the number includes people who have it
 only through the team. To give the agent to all of them, restrict the channel and
 save, then change it back to "Everyone in Evenfire" and save. This also gives it
-back to people you removed. Do it when:
+back to people you removed. For a Slack channel, check first that its page shows
+no notice about `users:read.email`: without that permission the second save is
+[refused](connect-slack.md#the-email-permission-of-a-channel-open-to-everyone)
+and the channel stays restricted. Do it when:
 
 - You deleted the agent, left its channel open, and created the agent again.
   Members who joined in between do not have it. If you select people while you
@@ -402,6 +408,37 @@ Keep channels in the `channels` namespace, where the Control UI creates them. An
 open channel that you create with `kubectl` in another namespace admits the
 people who have the agent, but members who join later do not get the agent from
 it.
+
+### See who uses an external channel
+
+Choose **People** in the actions menu of a channel, under **External Channels** or
+on the agent's channels tab. The page has two lists. Each shows at most 200 rows
+and says when there are more.
+
+**Linked people** are the people whose account is linked, with how and since when.
+Open a person to see or revoke their linked accounts.
+
+- For Slack and Teams, the list has the people who linked their account in this
+  channel or who, with an account linked in another channel, used the agent here.
+  "Linked since" is the date of the link, not of their first message here.
+- For Telegram, it has the people who confirmed a conversation of this channel.
+  Other linked people can write in a confirmed group without being listed.
+- Being in the list does not mean that the person can still talk to the agent.
+  That depends on the [access](#agent-access-through-external-channels).
+
+**Senders without a link** are the Slack and Teams accounts of the last 30 days
+that an email lookup did not link, with its result.
+
+| Last email lookup | What you can do |
+|---|---|
+| "Not eligible for email linking: …" | The provider's answer cannot be used, for one of the reasons in the text. A person with an Evenfire account can link with a code. |
+| "No single active Evenfire user with this email" | Create the member, or correct the email of the member. When two members have the same email, change one of them. A member can also link with a code. |
+| "Matched an Evenfire user who could not use this channel" | Give that person the agent and, when the channel uses a list, add them to it. If an administrator excluded them, revert the exclusion. |
+
+This is not a list of everyone who was refused. It leaves out, for example, the
+senders of Telegram, the ones whose lookup failed or was paused, all of them when
+the Slack app does not have `users:read.email`, and the people whose link was
+removed.
 
 ## Removing people and teams
 

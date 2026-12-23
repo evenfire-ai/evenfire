@@ -9,7 +9,7 @@ export const ACCESS_MODE_MEMBERS = 'Only selected members and teams'
 /** Shown under "Everyone in Evenfire" while a channel is being created. */
 export const NEW_CHANNEL_EVERYONE_HINT: Record<CommunicationChannelProvider, string> = {
   slack:
-    'Every active Evenfire member gets access to this agent when you create the channel, and can talk to it here once their Slack account is linked.',
+    'Every active Evenfire member gets access to this agent when you create the channel, and can talk to it here once their Slack account is linked. The Slack app needs the users:read.email permission.',
   teams:
     'Every active Evenfire member gets access to this agent when you create the channel, and can talk to it here once their Teams account is linked.',
   telegram:
