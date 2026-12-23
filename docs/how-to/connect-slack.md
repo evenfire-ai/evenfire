@@ -792,6 +792,47 @@ the mention (see [Typed approval commands](#typed-approval-commands)). In a 1:1
 DM a typed approval command needs no mention; use the backslash form
 (`\approve`).
 
+### What the agent knows about itself and the channel
+
+On every channel the agent knows its name, which of its identity files have
+content, the connectors configured for it, and the description an administrator
+wrote on its Context. The description that Control UI fills in by itself when an
+agent is created is not passed. When `IDENTITY.md` has no content and someone
+asks who the agent is, it answers from the rest and then says that an
+administrator can complete its identity in Control UI, in the agent's
+**Identity** section. It does not bring this up otherwise. On Slack, Teams and
+Telegram it also knows which connectors run with each person's own account, and
+that people use those from Evenfire Desktop.
+
+On Slack the agent also knows:
+
+- **Who writes.** The Evenfire name of the person: the one in their profile or,
+  without it, the one of their account. An email address is never used as a name.
+- **Its name in Slack.** The name of the app of this channel.
+- **Who can use the channel.** Everyone in the organization who has this agent,
+  or selected people and teams only.
+
+control-api answers these together with the sender check. A value that is missing
+or does not arrive in time is left out, and the message is answered without it.
+
+**Who can use this channel.** When someone asks, the agent lists the people or
+the teams that can use the channel, or looks for one of them by name. The list
+holds only people who have this agent and whom the channel admits. It gives names
+and, for each person, up to 5 of their teams. Emails are given only when someone
+asks for an email. About anyone else the agent says that it has no information in
+this channel, and does not say whether that person exists. The person who asks
+needs an active link and access to the channel at that moment.
+
+**Everyone in the conversation can read the answer.** Slack shows a reply in a
+channel to all its members, guests and people without an Evenfire account
+included. A guest who is not linked cannot ask for the list, but reads it when
+someone else asks there. Ask in a 1:1 DM to keep the answer private.
+
+**Where the answer can be saved.** While a lookup is part of the conversation the
+agent works with, the agent cannot write to its shared memory. It can save to the
+private memory of the person who asks, and says so. Session search, the daily log
+and the summaries of the conversation do not change.
+
 ### What the app reads when it is mentioned
 
 When a person mentions the app in a channel or a group DM, `channel-reader`
