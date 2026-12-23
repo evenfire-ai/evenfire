@@ -82,6 +82,7 @@ import {
   Message,
   ProgressStep,
   type ProviderAttachmentDescriptorV1,
+  type ProviderMessageCopy,
   ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
@@ -407,6 +408,8 @@ export const AUTHORIZATION_UNAVAILABLE_NOTICE =
 const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
+const MESSAGE_COPY_MAX_ID_LENGTH = 256
+const MESSAGE_COPY_MAX_TEXT_LENGTH = 300
 const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
 const APPROVAL_COMMAND_MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
@@ -650,6 +653,34 @@ function parseToolApprovalAction(content: string): ParsedToolApproval | null {
     default:
       return { rejected: true }
   }
+}
+
+/**
+ * Whether the message is a button press on Slack, Teams or Telegram. Its content is
+ * then an action value, which can hold an approval token, and not something the
+ * person wrote.
+ */
+function isButtonPress(msg: Message): boolean {
+  return (
+    msg.slackEventKind === 'block_actions' ||
+    parseToolApprovalAction(msg.content) !== null ||
+    msg.rawData?.callback_query_id !== undefined
+  )
+}
+
+/**
+ * The copy of a message sent with its authorization request, or `null` when it has
+ * none: a button press, or a message whose id is empty or too long. Lengths are in
+ * UTF-16 units. A longer text is cut and ends in "…", which counts in the maximum.
+ */
+function messageCopyForAuthorization(msg: Message): ProviderMessageCopy | null {
+  if (isButtonPress(msg)) return null
+  if (msg.messageId.length === 0 || msg.messageId.length > MESSAGE_COPY_MAX_ID_LENGTH) return null
+  const text =
+    msg.content.length > MESSAGE_COPY_MAX_TEXT_LENGTH
+      ? `${msg.content.slice(0, MESSAGE_COPY_MAX_TEXT_LENGTH - 1)}…`
+      : msg.content
+  return { id: msg.messageId, text }
 }
 
 function readShellCard(value: unknown): ShellCardDescriptor | undefined {
@@ -2796,7 +2827,10 @@ export class ChannelReader {
 
       try {
         if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
-          const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
+          const authorization = await this.rpcClient.authorizeProviderMessage(
+            msg.providerIdentity,
+            messageCopyForAuthorization(msg)
+          )
           if (!authorization.authorized) {
             if (authorization.reason === 'unresolved') {
               if (providerEventKey) {
