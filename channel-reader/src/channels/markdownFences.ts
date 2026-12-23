@@ -67,7 +67,9 @@ function fenceSpans(text: string, anyDepth: boolean): Array<{ start: number; end
 }
 
 export function fenceOpens(line: string): Fence | null {
-  const match = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line)
+  // The lookaheads take the whole run at once. Without them a long run that ends in
+  // a character `.` does not match (CR) is tried again at every shorter length.
+  const match = /^( {0,3})(`{3,}(?!`)|~{3,}(?!~))(.*)$/.exec(line)
   if (!match) return null
   const token = match[2]!
   const info = match[3] ?? ''

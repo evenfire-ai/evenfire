@@ -426,6 +426,14 @@ describe('markdownTokens', () => {
     const text = '1. ```bash\n   npm ci\n   ```\nDone.'
     expect(splitMarkdownMessage(text, 26_000)).toEqual([text])
   })
+
+  it.each(['`', '~'].flatMap(char => ['', '> ', '    '].map(before => [char, before] as const)))(
+    'reads a line of 400,000 %j after %j that ends in CR in linear time',
+    (char, before) => {
+      const text = `${before}${char.repeat(400_000)}\r\nend`
+      expect(markdownTokens(text)).toEqual([{ code: false, text }])
+    }
+  )
 })
 
 describe('sendPieces', () => {
