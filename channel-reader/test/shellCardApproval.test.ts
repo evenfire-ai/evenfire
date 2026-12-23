@@ -248,7 +248,7 @@ describe('shell card approval handler', () => {
     await reader.handleMessages([source])
 
     // Liveness: the message reached the provider gate, upstream of the code parse.
-    expect(authorizeProviderMessage).toHaveBeenCalledWith(source.providerIdentity)
+    expect(authorizeProviderMessage).toHaveBeenCalledWith(source.providerIdentity, null)
     expect(sent.map(message => message.content)).toEqual(['That approval choice is not supported.'])
     expect(rpc.sendDenial).not.toHaveBeenCalled()
     expect(rpc.sendApproval).not.toHaveBeenCalled()

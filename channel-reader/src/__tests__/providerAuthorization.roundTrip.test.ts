@@ -151,6 +151,7 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
         providerChannelId: 'C_ROUND_TRIP',
         providerEventId: eventId,
       },
+      message: { id: `msg-${eventId}`, text: 'hello' },
     })
   }
 

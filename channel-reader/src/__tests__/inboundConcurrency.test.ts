@@ -1120,11 +1120,11 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     }
 
     // Case A (HTTP 503) & Case B (ECONNRESET) both return explicit reason: 'error'
-    expect(await client.authorizeProviderMessage(identity)).toEqual({
+    expect(await client.authorizeProviderMessage(identity, null)).toEqual({
       authorized: false,
       reason: 'error',
     })
-    expect(await client.authorizeProviderMessage(identity)).toEqual({
+    expect(await client.authorizeProviderMessage(identity, null)).toEqual({
       authorized: false,
       reason: 'error',
     })
