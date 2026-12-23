@@ -32,14 +32,15 @@ export function forwardSlackContextSenders(
   input: SlackContextSendersRequest,
   getEnv: EnvGetter = defaultEnv
 ): Promise<SlackContextSendersResult> {
-  return relay(
-    SLACK_CONTEXT_SENDERS_CONTROL_PATH,
-    {
-      providerTarget: input.providerTarget,
-      providerWorkspaceId: input.providerWorkspaceId,
-      senderIds: input.senderIds,
-    },
-    getEnv
+  return relay(getEnv, client =>
+    client.request(SLACK_CONTEXT_SENDERS_CONTROL_PATH, {
+      method: 'POST',
+      body: JSON.stringify({
+        providerTarget: input.providerTarget,
+        providerWorkspaceId: input.providerWorkspaceId,
+        senderIds: input.senderIds,
+      }),
+    })
   )
 }
 
@@ -48,27 +49,27 @@ export function forwardTeamsContextSenders(
   input: TeamsContextSendersRequest,
   getEnv: EnvGetter = defaultEnv
 ): Promise<TeamsContextSendersResult> {
-  return relay(
-    TEAMS_CONTEXT_SENDERS_CONTROL_PATH,
-    {
-      providerTarget: input.providerTarget,
-      providerWorkspaceId: input.providerWorkspaceId,
-      userIds: input.userIds,
-      applicationIds: input.applicationIds,
-    },
-    getEnv
+  return relay(getEnv, client =>
+    client.request(TEAMS_CONTEXT_SENDERS_CONTROL_PATH, {
+      method: 'POST',
+      body: JSON.stringify({
+        providerTarget: input.providerTarget,
+        providerWorkspaceId: input.providerWorkspaceId,
+        userIds: input.userIds,
+        applicationIds: input.applicationIds,
+      }),
+    })
   )
 }
 
+/** Each caller names its own path: control-api's gateway test reads the paths from the calls. */
 async function relay(
-  path: string,
-  payload: Record<string, unknown>,
-  getEnv: EnvGetter
+  getEnv: EnvGetter,
+  send: (client: WorkflowBrokerClient) => Promise<unknown>
 ): Promise<{ status: number; body: unknown }> {
   const client = new WorkflowBrokerClient(getEnv, createWorkflowControlTokenProvider(getEnv))
   try {
-    const body = await client.request(path, { method: 'POST', body: JSON.stringify(payload) })
-    return { status: 200, body }
+    return { status: 200, body: await send(client) }
   } catch (error) {
     if (!(error instanceof WorkflowBrokerRequestError)) throw error
     return {

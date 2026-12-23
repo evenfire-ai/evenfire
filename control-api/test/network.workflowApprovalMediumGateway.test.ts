@@ -265,6 +265,7 @@ describe('workflow approval medium gateway routes', () => {
         '/api/v1/workflow-approval-mediums/resolve',
         '/api/v1/workflows/effective-targets/resolve',
         '/api/v1/workflow-approval-mediums/slack/context-senders',
+        '/api/v1/workflow-approval-mediums/teams/context-senders',
         '/api/v1/workflows',
       ])
     )
