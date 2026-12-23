@@ -398,10 +398,11 @@ describe('open channel sender resolution', () => {
     if (/^\s*UPDATE workflow_approval_medium_accounts/.test(sql)) return []
     if (sql.includes('FROM workflow_approval_medium_accounts')) return []
     if (sql.includes('bool_or')) {
-      const blockingReasons = params[3] as string[]
+      const blockingReasons = params[5] as string[]
       return [
         {
           hasActive: linked.has(key),
+          lastHolderExcluded: false,
           hasBlockingEnd: unlinkedKeys.has(key) && blockingReasons.includes('user_unlink'),
         },
       ]
@@ -571,7 +572,9 @@ describe('open channel sender resolution', () => {
       'slack',
       WORKSPACE,
       'U0SENDER1',
-      expect.arrayContaining(['user_unlink', 'admin_removal']),
+      'slack_workspace',
+      WORKSPACE,
+      expect.arrayContaining(['user_unlink', 'retire', 'email_revalidation']),
     ])
     expect(agentReads).toEqual([])
     expect(accountRows).toEqual([])
