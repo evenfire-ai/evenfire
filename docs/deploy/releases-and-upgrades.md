@@ -2033,8 +2033,9 @@ kubectl --context "$KCTX" -n '<namespace>' patch communicationchannels.clerum.io
 work with the earlier version of each other, so this change needs no order. The
 CRD keeps the `slack` field and loses the "Slack Groups" column of `kubectl get`.
 A migration drops the column `reply_in_threads` of
-`workflow_approval_medium_challenges`. No earlier control-api statement names it,
-so the earlier image also runs on the new schema.
+`workflow_approval_medium_challenges`. control-api 0.14.0 does not use it and also
+runs on the new schema. control-api 0.13.0 does: on the new schema it cannot
+create or confirm link codes, during the rollout or after a rollback to it.
 Reload the channel pages that were open during the upgrade: until then, a save
 from one of them can still undo a conversation that someone confirmed meanwhile.
 
