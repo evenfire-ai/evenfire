@@ -1158,9 +1158,10 @@ it because no approval is pending.
 An upgrade that skips this release and goes straight to one with the
 [Slack conversation read](../how-to/connect-slack.md#upgrade-order) rolls
 mcp-host before channel-reader instead. With a new channel-reader and an old
-mcp-host, a Slack mention gets a `host_upgrading` reply whenever the read finds
-an earlier message to classify. The dropped approval described above can then
-happen until channel-reader has rolled, so keep the time between the two short.
+mcp-host, a Slack mention or a thread reply without one gets a `host_upgrading`
+reply whenever the read finds an earlier message to classify. The dropped
+approval described above can then happen until channel-reader has rolled, so
+keep the time between the two short.
 
 The order above still has a window. From the control-api rollout until mcp-host
 has rolled, every Slack notification that channel-reader claims stops: workflow

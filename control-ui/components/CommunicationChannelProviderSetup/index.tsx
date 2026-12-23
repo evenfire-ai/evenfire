@@ -321,7 +321,7 @@ export function CommunicationChannelProviderSetup({
             />
           </Field>
           <Field
-            description="One member ID per line (U... or W..., from the bot's Slack profile: Copy member ID). When the app is mentioned, it may read these bots' posts in the thread or channel as context. Their posts never trigger the app. Posts of any other bot that is not an Evenfire app are left out."
+            description="One member ID per line (U... or W..., from the bot's Slack profile: Copy member ID). The app may read these bots' posts in the thread or channel as context. Their posts never trigger the app. Posts of any other bot that is not an Evenfire app are left out."
             error={slackReadableBotsError}
             errorId="slack-readable-external-bots-error"
             htmlFor="slack-readable-external-bots"
