@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { randomBytes } from 'node:crypto'
 import { Pool } from 'pg'
 import { initDb } from '../src/db.js'
+import { disableIdentityByIdForUser } from '../src/services/externalChannelIdentityRevocationService.js'
 import { pruneRefusedMessages } from '../src/services/externalChannelRefusedMessages.js'
 import {
   DELETE_REFUSED_MESSAGES,
@@ -194,6 +195,42 @@ describe.skipIf(!adminUrl)('refused messages of a channel for Control UI (real P
           [channel, user],
         ])
       }
+    })
+
+    it('slack: a person whose link ended is not shown', async () => {
+      harness.setChannel()
+      const user = await harness.addUser()
+      await harness.link('slack', user)
+      await harness.send('slack', { id: '1', text: 'Hello' })
+      expect(await listedUsers()).toEqual([user])
+
+      const identities = await database.pool.query<{ id: string }>(
+        'SELECT id FROM external_channel_identities WHERE user_id = $1',
+        [user]
+      )
+      await expect(
+        disableIdentityByIdForUser({
+          userId: user,
+          identityId: identities.rows[0]!.id,
+          reason: 'admin_removal',
+        })
+      ).resolves.toBe(true)
+      expect(await listedUsers()).toEqual([null])
+    })
+
+    it('telegram: a person whose link ended is not shown', async () => {
+      harness.setChannel()
+      const user = await harness.addUser()
+      await harness.link('telegram', user)
+      await harness.send('telegram', { id: '1', text: 'Hello' })
+      expect(await listedUsers()).toEqual([user])
+
+      const ended = await database.pool.query(
+        'UPDATE workflow_approval_medium_accounts SET disabled_at = now() WHERE user_id = $1',
+        [user]
+      )
+      expect(ended.rowCount).toBe(1)
+      expect(await listedUsers()).toEqual([null])
     })
 
     it.each([
