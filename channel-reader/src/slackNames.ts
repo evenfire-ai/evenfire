@@ -11,7 +11,6 @@ import {
   CONTEXT_MENTIONS_MAX,
   CONTEXT_NAME_MAX_CODE_POINTS,
   CONTEXT_TEXT_MAX_CHARS,
-  CONTEXT_UNNAMED_LABEL,
   UniqueLabels,
   distinctMentions,
   normalizeContextName,
@@ -19,9 +18,6 @@ import {
 
 /** Longest name or label, in code points. */
 export const SLACK_NAME_MAX_CODE_POINTS = CONTEXT_NAME_MAX_CODE_POINTS
-
-/** The label of a person or app whose name is not known. */
-export const SLACK_UNNAMED_LABEL = CONTEXT_UNNAMED_LABEL
 
 /** Most UTF-16 code units a text may grow to when its mentions are replaced. */
 export const SLACK_READABLE_TEXT_MAX_CHARS = CONTEXT_TEXT_MAX_CHARS
