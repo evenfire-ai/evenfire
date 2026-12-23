@@ -279,6 +279,14 @@ describe('refuses an answer it cannot trust', () => {
     expect(requests.map(r => r.url.origin)).toEqual(['https://login.microsoftonline.com', GRAPH])
   })
 
+  it('a redirect of the login service, so the app password goes nowhere else', async () => {
+    answerLogin = () =>
+      new Response(null, { status: 307, headers: { location: 'https://example.com/' } })
+    const [outcome] = await finish(read(await connectedAdapter(), newKey()))
+    expect(outcome).toMatchObject({ reason: 'teams_unavailable', detail: 'token_http_307' })
+    expect(requests.map(r => r.url.origin)).toEqual(['https://login.microsoftonline.com'])
+  })
+
   it('an answer over 8 MiB, without reading the rest', async () => {
     let sent = 0
     answerGraph = () =>
