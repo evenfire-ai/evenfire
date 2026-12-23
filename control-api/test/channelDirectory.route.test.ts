@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
@@ -28,6 +29,12 @@ const RESOLVE_ROUTE = '/api/v1/workflow-approval-mediums/resolve'
 const HOST = TEAMS_FIXTURE.hostRef
 const ASKER = '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01'
 const PERSON = { name: 'Zoe Fixture', email: 'zoe@example.test' }
+const contract = JSON.parse(
+  readFileSync(
+    new URL('../../tests/contracts/channel-directory-responses.json', import.meta.url),
+    'utf8'
+  )
+) as { cases: Array<{ case: string; status: number; body: unknown }> }
 const REFUSED = { status: 403, body: { error: 'communication_channel_access_denied' } }
 
 function token(hostRefs: string[] = [HOST]): string {
@@ -240,6 +247,55 @@ describe('POST /workflow-approval-mediums/channel-directory', () => {
     const sender = await send({ providerIdentity: body().providerIdentity }, RESOLVE_ROUTE)
     expect(sender.status).toBe(200)
     expect(pool.query).toHaveBeenCalled()
+  })
+
+  it('gives the recorded error answers through the whole app', async () => {
+    const recorded = (name: string) => {
+      const found = contract.cases.find(entry => entry.case === name)
+      if (!found) throw new Error(`no recorded answer: ${name}`)
+      return { status: found.status, body: found.body }
+    }
+    const answer = ({ status, body: json }: { status: number; body: unknown }) => ({
+      status,
+      body: json,
+    })
+
+    expect(answer(await request(app).post(ROUTE).send(body()))).toEqual(recorded('no token'))
+    const unscoped = issueMcpHostControlJwt('sandbox-recipes', 'fixture', [HOST], {
+      scopes: ['workflow:approval:decide'],
+    }).token
+    expect(answer(await send(body(), ROUTE, unscoped))).toEqual(recorded('token without the scope'))
+    expect(answer(await send(body({ list: 'agents' })))).toEqual(recorded('body that is not valid'))
+    expect(answer(await send(body(), ROUTE, token(['another-host'])))).toEqual(
+      recorded('no access to the channel')
+    )
+
+    const count = { remaining: 0, resetMs: Date.now() + 30_000, windowStartMs: Date.now() }
+    vi.mocked(rateLimiterService.checkAndIncrement).mockResolvedValueOnce({
+      ...count,
+      allowed: false,
+      count: 61,
+      backendAvailable: true,
+    })
+    const limited = await send(body())
+    const seconds = String(limited.body.retryAfterSeconds)
+    expect(
+      answer({
+        status: limited.status,
+        body: {
+          ...limited.body,
+          retryAfterSeconds: 30,
+          message: limited.body.message.replace(` ${seconds} `, ' 30 '),
+        },
+      })
+    ).toEqual(recorded('limit reached'))
+    vi.mocked(rateLimiterService.checkAndIncrement).mockResolvedValueOnce({
+      ...count,
+      allowed: true,
+      count: 0,
+      backendAvailable: false,
+    })
+    expect(answer(await send(body()))).toEqual(recorded('limit cannot be counted'))
   })
 
   it('logs no name, email, search text or token', async () => {

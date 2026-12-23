@@ -467,6 +467,21 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
         { cause: 'Host outside the token', reads: 'none', hostRefs: [OTHER_HOST] },
         { cause: 'no Host named', reads: 'none', body: target({ hostRef: '' }) },
         {
+          cause: 'no channel named',
+          reads: 'none',
+          body: target({ communicationChannelName: undefined }),
+        },
+        {
+          cause: 'no namespace named',
+          reads: 'none',
+          body: target({ communicationChannelNamespace: undefined }),
+        },
+        {
+          cause: 'channel name that is no name',
+          reads: 'none',
+          body: target({ communicationChannelName: 'two words/more' }),
+        },
+        {
           cause: 'Telegram',
           reads: 'none',
           body: { providerIdentity: slackIdentity({ medium: 'telegram' }) },
