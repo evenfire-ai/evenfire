@@ -356,7 +356,7 @@ const CONTEXT_READ_METHODS = new Set(['conversations.history', 'conversations.re
 // The fixed failure replies of channel-reader's context read
 // (`slackContextFailureReplyText`, channel-reader/src/slackContextRead.ts).
 // The chat log names the class only, never the text.
-const READ_FAILURE_REPLY_RE = /^I could not read this conversation \(([a-z_]+)\)\. Mention me again\.$/
+const READ_FAILURE_REPLY_RE = /^I could not read this conversation \(([a-z_]+)\)\. (?:Mention me|Send your message) again\.$/
 const THREAD_TOO_LONG_REPLY = 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
 
 function replyClass(text) {

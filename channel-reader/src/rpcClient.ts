@@ -46,7 +46,7 @@ export interface OutgoingMessage {
   replyThreadId?: string | null
   channelAttachmentIds?: string[]
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
-  /** Slack mention hand-offs only: the context read's body (PR11). */
+  /** Slack only, when the hand-off read its thread or channel: the read's body (PR11). */
   channelContext?: SlackChannelContextV1
   /** Slack only: the sender's label (`Message.senderName`). */
   senderName?: string

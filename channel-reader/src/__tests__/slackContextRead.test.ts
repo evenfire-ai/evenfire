@@ -967,7 +967,7 @@ describe('slackContextRead', () => {
     expect(slackContextReadFailureReason(new SlackContextReadError('host_upgrading'))).toBe(
       'host_upgrading'
     )
-    expect(slackContextFailureReplyText('rate_limited')).toBe(
+    expect(slackContextFailureReplyText('rate_limited', true)).toBe(
       'I could not read this conversation (rate_limited). Mention me again.'
     )
   })
@@ -1040,14 +1040,20 @@ describe('slackContextRead', () => {
   })
 
   it('thread_too_long has its own reply text; the other reasons keep theirs (Z-M5)', () => {
-    expect(slackContextFailureReplyText('thread_too_long')).toBe(
-      'This thread is too long for me to read. Mention me in a new thread or in the channel.'
-    )
-    // The page cap is not a reply count (pages can hold fewer than the limit),
-    // so the reply names no number (R2-L5).
-    expect(slackContextFailureReplyText('thread_too_long')).not.toMatch(/[0-9]/)
-    expect(slackContextFailureReplyText('rate_limited')).toBe(
+    for (const mentioned of [true, false]) {
+      const tooLong = slackContextFailureReplyText('thread_too_long', mentioned)
+      expect(tooLong).toBe(
+        'This thread is too long for me to read. Mention me in a new thread or in the channel.'
+      )
+      // The page cap is not a reply count (pages can hold fewer than the limit),
+      // so the reply names no number (R2-L5).
+      expect(tooLong).not.toMatch(/[0-9]/)
+    }
+    expect(slackContextFailureReplyText('rate_limited', true)).toBe(
       'I could not read this conversation (rate_limited). Mention me again.'
+    )
+    expect(slackContextFailureReplyText('rate_limited', false)).toBe(
+      'I could not read this conversation (rate_limited). Send your message again.'
     )
   })
 

@@ -1324,8 +1324,11 @@ test('the fake serves conversations.* to the Slack SDK through the preload and l
 // reasons in channel-reader's source, so a change there turns this red.
 test('replyClass names the context-read failure replies channel-reader sends', () => {
   const source = fs.readFileSync(path.resolve(here, '../../channel-reader/src/slackContextRead.ts'), 'utf8')
-  const template = 'return `I could not read this conversation (${reason}). Mention me again.`'
-  assert.ok(source.includes(template), 'slackContextFailureReplyText keeps its text')
+  const requests = ['Mention me again.', 'Send your message again.']
+  for (const request of requests) {
+    const template = 'return `I could not read this conversation (${reason}). ' + request + '`'
+    assert.ok(source.includes(template), `slackContextFailureReplyText keeps its text: ${request}`)
+  }
   const tooLong = 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
   assert.ok(source.includes(`return '${tooLong}'`), 'the thread_too_long reply keeps its text')
   const list = /export const SLACK_CONTEXT_READ_FAILURE_REASONS = \[([^\]]*)\] as const/.exec(source)
@@ -1334,8 +1337,10 @@ test('replyClass names the context-read failure replies channel-reader sends', (
   assert.equal(reasons.length, 8)
   assert.ok(reasons.includes('missing_scope') && reasons.includes('thread_too_long'))
   for (const reason of reasons.filter(reason => reason !== 'thread_too_long')) {
-    const text = `I could not read this conversation (${reason}). Mention me again.`
-    assert.equal(server.replyClass(text), `context_read_failed:${reason}`)
+    for (const request of requests) {
+      const text = `I could not read this conversation (${reason}). ${request}`
+      assert.equal(server.replyClass(text), `context_read_failed:${reason}`)
+    }
   }
   assert.equal(server.replyClass(tooLong), 'context_read_failed:thread_too_long')
   assert.equal(server.replyClass(tooLong + ' More'), 'other')

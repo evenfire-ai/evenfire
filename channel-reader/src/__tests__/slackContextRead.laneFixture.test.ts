@@ -351,7 +351,7 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
         expect(failures).toEqual([scenario.expectReadFailure])
         // The reply channel-reader posts (main.ts sendReply), as the fake's chat
         // log classifies it.
-        expect(provider.replyClass(slackContextFailureReplyText(failures[0]!))).toBe(
+        expect(provider.replyClass(slackContextFailureReplyText(failures[0]!, true))).toBe(
           `context_read_failed:${scenario.expectReadFailure}`
         )
         expect(reads.flatMap(read => read.senderCalls)).toEqual([])

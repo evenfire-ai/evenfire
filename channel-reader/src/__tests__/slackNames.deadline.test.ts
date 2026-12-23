@@ -21,6 +21,7 @@ const SENDER_ID = 'U0MEMBER001'
 const MENTIONED = Array.from({ length: 20 }, (_, index) => `U0MENTION${10 + index}`)
 const PLAIN = {
   mentionedTargetBot: false,
+  threadTs: null,
   content: MENTIONED.map(id => `<@${id}>`).join(' '),
 }
 

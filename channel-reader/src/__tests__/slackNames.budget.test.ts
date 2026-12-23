@@ -28,7 +28,8 @@ vi.hoisted(() => {
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const SENDER_ID = MEMBER_IDS[0]
-const PLAIN = { mentionedTargetBot: false }
+/** A top-level message without a mention: no read. */
+const PLAIN = { mentionedTargetBot: false, threadTs: null }
 
 function ids(prefix: string, count: number): string[] {
   return Array.from({ length: count }, (_, index) => `U0${prefix}${1000 + index}`)
