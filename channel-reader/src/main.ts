@@ -4031,8 +4031,8 @@ export class ChannelReader {
       // it, or that edit fails, it is posted instead, and on Teams and Telegram
       // the status message then points to it. A native run and a run without a
       // status message have no status message: the text is posted as a new message
-      // (in the thread, for a native run), below a prompt still being posted. A
-      // rejected send posted nothing of the text.
+      // (in the thread, for a native run), below a prompt still being posted. After
+      // a rejected send the next poll posts the whole text again.
       const writeTerminalText = async (text: string): Promise<void> => {
         if (nativeStatus || statusMessageId === undefined) {
           await nativeThreadSettled()

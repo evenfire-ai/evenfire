@@ -324,8 +324,8 @@ export interface Message {
   replyToMessageId?: string | null
   /**
    * Teams only: the message this one acts on, which is the pressed card for a
-   * press and the message itself for typed text. Compared with `threadId` to tell
-   * a message inside a thread from a top-level one. Absent means `messageId`.
+   * press and the message itself for typed text. Equal to `messageId` means typed
+   * text; absent means a press that names no card.
    * channel-reader-local, never sent to mcp-host.
    */
   sourceMessageId?: string

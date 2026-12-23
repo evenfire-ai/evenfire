@@ -1669,9 +1669,10 @@ shared session. Threads and chats keep their sessions.
 longer than 4,096 characters was cut and ended in `...`. Now it is sent whole,
 in messages of up to 4,096 characters in Telegram and 26,000 in Teams. The
 status message of the run then says
-`The answer is in the following message.` If one of the messages cannot be sent,
-the ones already sent stay, nothing is sent twice, and the bot ends with
-`⚠️ The rest of this message could not be sent.` channel-reader logs
+`The answer is in the following message.` If a later message cannot be sent, the
+ones already sent stay and are not sent again, and the bot ends with
+`⚠️ The rest of this message could not be sent.` If the first one fails, the
+answer is tried again from the start. channel-reader logs
 `message_incomplete` with the number of messages sent. Scheduled results and
 notifications follow the same rule, except a Teams notification shown as a card,
 which stays one message.

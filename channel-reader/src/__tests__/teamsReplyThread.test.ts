@@ -2,7 +2,8 @@
  * Issue #1640 D16, X707 (D16-T1; C3 rows R134, R135, R738, R740, R742): Teams
  * personal and group chats have no session thread, so channel-reader sends their
  * reply target to mcp-host as `replyThreadId` (`replyThreadIdField`). A Teams
- * channel keeps replying in its session thread and sends no key. Each case runs
+ * channel message is answered in its session thread, or at the top level when it
+ * has none, and sends no key. Each case runs
  * the real `teamsMessageFromHandoff` and the real `RPCClient` against a fetch
  * stub, and asserts the body mcp-host receives.
  *

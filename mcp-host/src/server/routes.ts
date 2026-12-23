@@ -1522,7 +1522,7 @@ const TEAMS_MESSAGE_ID_PARAM_RE = /[;?&]messageid=/i
 /**
  * True when the source conversation is the one the identity was resolved for.
  * Slack, Telegram and Teams chats use one id for both. A Teams channel identity
- * names the channel, and its source names a thread of that channel.
+ * names the channel, and its source names that channel or a thread of it.
  */
 function sourceIsIdentityConversation(
   identity: ProviderWorkflowResultRequest['providerIdentity'],
