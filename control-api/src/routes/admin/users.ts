@@ -117,8 +117,13 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
 
   router.delete(
     '/admin/users/:userId/workflow-approval-mediums/identities/:identityId',
-    async (req, res, next) => {
+    async (req: UiAuthedRequest, res, next) => {
       try {
+        const removedBy = req.adminAuth?.sub
+        if (!removedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
         const userId = req.params.userId
         const identityId = String(req.params.identityId || '').trim()
         if (!UUID_RE.test(identityId)) {
@@ -129,6 +134,7 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
           userId,
           identityId,
           reason: 'admin_removal',
+          removedBy,
         })
         res.status(disabled ? 204 : 404).send()
       } catch (error) {
@@ -164,8 +170,13 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
 
   router.delete(
     '/admin/users/:userId/workflow-approval-mediums/:accountId',
-    async (req, res, next) => {
+    async (req: UiAuthedRequest, res, next) => {
       try {
+        const removedBy = req.adminAuth?.sub
+        if (!removedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
         const accountId = String(req.params.accountId || '').trim()
         if (!UUID_RE.test(accountId)) {
           res.status(400).json({ error: 'Invalid account id format' })
@@ -174,6 +185,7 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         const disabled = await disableVerifiedMediumAccount({
           userId: req.params.userId,
           accountId,
+          removedBy,
         })
         res.status(disabled ? 204 : 404).send()
       } catch (error) {
