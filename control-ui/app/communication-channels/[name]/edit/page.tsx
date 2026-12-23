@@ -135,13 +135,16 @@ function extractCredentialKeys(response: unknown): string[] | undefined {
   return keys.filter((key): key is string => typeof key === 'string')
 }
 
-/** The provider types a channel's settings configure, as the credential plan reads them. */
+/**
+ * The provider types a channel's settings configure, as the credential plan
+ * reads them. A stored Slack list without `slackSettings` configures none.
+ */
 function credentialChannelTypesOfSettings(
   spec: ReturnType<typeof buildCommunicationChannelSettings>
 ): ChannelType[] {
   return [
     ...(spec.telegram || spec.telegramSettings ? (['telegram'] as const) : []),
-    ...(spec.slack || spec.slackSettings ? (['slack'] as const) : []),
+    ...(spec.slackSettings ? (['slack'] as const) : []),
     ...(spec.teams || spec.teamsSettings ? (['teams'] as const) : []),
     ...(spec.email ? (['email'] as const) : []),
   ]
@@ -461,7 +464,7 @@ export default function EditCommunicationChannelPage() {
     // count, so a stale Slack label on a spec without Slack settings is not one.
     const hasProvider = (value: DraftState) => {
       const providerSpec = buildCommunicationChannelSettings(value)
-      return Boolean(providerSpec.telegram || providerSpec.slack || providerSpec.teams)
+      return Boolean(providerSpec.telegram || providerSpec.slackSettings || providerSpec.teams)
     }
     return savedDraft && hasProvider(savedDraft) && !hasProvider(nextDraft)
       ? 'Keep at least one channel provider configured before saving.'
