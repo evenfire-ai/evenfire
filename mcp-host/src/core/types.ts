@@ -91,6 +91,17 @@ export interface ChatMessage {
    * format never breaks. The resolver swaps in the full body at resume time.
    */
   spillover_ref?: string
+  /**
+   * Host-only, never sent to a provider: the message belongs to a turn that
+   * looked up the channel directory.
+   */
+  directoryTurn?: true
+  /**
+   * Host-only, never sent to a provider: on the last message of an approval's
+   * snapshot, why shared memory is closed for the suspended turn. Absent when
+   * it is open.
+   */
+  directoryState?: 'closed' | 'marked'
 }
 
 /**

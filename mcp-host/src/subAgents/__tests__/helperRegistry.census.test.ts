@@ -116,7 +116,20 @@ async function build(
     undefined,
     undefined,
     undefined,
-    options.filter
+    options.filter,
+    {
+      providerIdentity: {
+        medium: 'slack',
+        providerUserId: 'U0CENSUS',
+        providerWorkspaceId: 'T0CENSUS',
+        providerChannelId: 'C0CENSUS',
+      },
+      admittedUserId: 'user-1',
+      onLookup: () => {
+        throw new Error('the census runs no lookup')
+      },
+    },
+    () => false
   )
   await registerDesktopTools(registry)
   return { registry, names: registry.listDefinitions().map(d => d.name) }
@@ -156,6 +169,7 @@ describe('helper tool census', () => {
       'clerum__gfs_list',
       'clerum__session_search',
       'clerum__attachment_read',
+      'clerum__channel_directory',
       'clerum__document_read',
       'clerum__spillover_read',
       'workflow_trigger',
@@ -195,7 +209,12 @@ describe('helper tool census', () => {
     expect(helper.names.length).toBeGreaterThan(0)
     expect(helper.names.every(isHelperToolAllowed)).toBe(true)
     expect(helper.names).toContain('shell_exec')
-    for (const removed of ['memory_write', 'cron_manage', 'workflow_trigger']) {
+    for (const removed of [
+      'memory_write',
+      'cron_manage',
+      'workflow_trigger',
+      'clerum__channel_directory',
+    ]) {
       expect(full.names).toContain(removed)
       expect(helper.names).not.toContain(removed)
       expect(helper.registry.get(removed)).toBeNull()

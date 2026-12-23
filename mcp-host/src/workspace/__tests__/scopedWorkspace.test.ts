@@ -22,6 +22,33 @@ afterEach(async () => {
 
 const today = new Date().toISOString().slice(0, 10)
 
+/** The native tools of a person's turn, with shared memory open. */
+function registryFor(
+  config: ReturnType<typeof makeNativeConfig>,
+  user: string
+): NativeToolRegistry {
+  return new NativeToolRegistry(
+    config,
+    'conv-1',
+    undefined,
+    undefined,
+    provider.forUser(user),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => false
+  )
+}
+
 function makeNativeConfig(workspacePath: string) {
   return {
     workspacePath,
@@ -164,13 +191,7 @@ describe('per-user root for file tools (F1c)', () => {
 
   it('scopes file_write through the registry to the per-user root', async () => {
     const config = makeNativeConfig(baseRoot)
-    const registry = new NativeToolRegistry(
-      config,
-      'conv-1',
-      undefined,
-      undefined,
-      provider.forUser('alice')
-    )
+    const registry = registryFor(config, 'alice')
     const fileWrite = registry.get('file_write')
     expect(fileWrite).not.toBeNull()
     await fileWrite!.execute({ path: 'note.txt', content: 'scoped' })
@@ -184,13 +205,7 @@ describe('per-user root for file tools (F1c)', () => {
 
   it('scopes file_read through the registry to the per-user root', async () => {
     const config = makeNativeConfig(baseRoot)
-    const registry = new NativeToolRegistry(
-      config,
-      'conv-1',
-      undefined,
-      undefined,
-      provider.forUser('alice')
-    )
+    const registry = registryFor(config, 'alice')
     await registry.get('file_write')!.execute({ path: 'r.txt', content: 'scoped-read' })
     const result = await registry.get('file_read')!.execute({ path: 'r.txt' })
     expect(result.is_error).toBeFalsy()
@@ -261,7 +276,7 @@ describe('private memory (F5)', () => {
 
   it('memory_write target:memory_private + memory_read scope:private via the registry', async () => {
     const config = makeNativeConfig(baseRoot)
-    const reg = new NativeToolRegistry(config, 'c', undefined, undefined, provider.forUser('alice'))
+    const reg = registryFor(config, 'alice')
     const w = await reg
       .get('memory_write')!
       .execute({ content: 'alice is the PM', target: 'memory_private' })
@@ -279,7 +294,7 @@ describe('private memory (F5)', () => {
 
   it('memory_write target:memory_private returns is_error (not throw) on scanner rejection', async () => {
     const config = makeNativeConfig(baseRoot)
-    const reg = new NativeToolRegistry(config, 'c', undefined, undefined, provider.forUser('alice'))
+    const reg = registryFor(config, 'alice')
     const res = await reg
       .get('memory_write')!
       .execute({ content: 'see .env for the key', target: 'memory_private' })

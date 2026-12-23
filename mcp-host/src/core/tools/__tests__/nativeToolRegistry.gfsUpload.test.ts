@@ -156,7 +156,10 @@ function registryFor({
           callerWorkspacePath: root,
         }
       : undefined,
-    generatedOutputsRoot(sourceMessage, root)
+    generatedOutputsRoot(sourceMessage, root),
+    undefined,
+    undefined,
+    () => false
   )
   return { registry, root }
 }

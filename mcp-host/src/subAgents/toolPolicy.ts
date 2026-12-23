@@ -5,12 +5,16 @@ import type { ToolOutput } from '../core/types'
 import { GFS_TOOL_NAMES } from '../internalTools/gfs'
 import { normalizeWorkspacePath } from '../workspace/protectedPaths'
 
-/** Tools a helper never has: they act for the person or change the agent's memory. */
+/**
+ * Tools a helper never has: they act for the person, change the agent's memory
+ * or list the people of the channel.
+ */
 export const HELPER_REMOVED_TOOLS: readonly string[] = [
   'clerum__spawn_agent',
   'workflow_trigger',
   'cron_manage',
   'memory_write',
+  'clerum__channel_directory',
 ]
 
 export const HELPER_REMOVED_PREFIXES: readonly string[] = ['desktop_', 'browser_']
