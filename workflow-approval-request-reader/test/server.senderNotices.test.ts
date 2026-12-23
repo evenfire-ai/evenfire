@@ -855,6 +855,15 @@ describe('a Teams hand-off that failed', () => {
     ])
   })
 
+  it('a reply without a mention gets the attachment notice too', async () => {
+    controlApi.setTeamsThreadState(TEAMS.targetId, 'sole')
+    answerHandoffsWith(UNSUPPORTED_KIND)
+    const activity = teamsThreadReply({ id: nextActivityId() })
+    expect(await postTeams(activity)).toEqual(ACCEPTED)
+    await waitForLog(teamsFailedLog('message'))
+    await expectSends([teamsSend(ATTACHMENTS_TEXT, activity, TEAMS_PLACES[3]!)])
+  })
+
   it('a verify of an unsupported kind gets no notice', async () => {
     answerHandoffsWith(UNSUPPORTED_KIND)
     expect(await postTeams(GROUP.build(teamsText('verify')))).toEqual(ACCEPTED)
