@@ -30,7 +30,7 @@ export type ExternalChannelIdentityWithoutAccount = {
   medium: ExternalChannelMedium
   /** The scope of the identity's key: the Slack workspace or the Teams tenant. */
   providerWorkspaceId: string
-  /** ISO 8601 timestamp of the identity's creation. */
+  /** ISO 8601 timestamp of the current link: a code confirm after an unlink sets it again. */
   createdAt: string
 }
 

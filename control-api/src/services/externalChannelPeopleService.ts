@@ -19,7 +19,7 @@ type LinkedPerson = {
   providerAccountId: string
   /** How the person was linked; null when no active identity records it. */
   linkedBy: 'email' | 'code' | null
-  /** ISO 8601 timestamp; for Telegram, the newest confirmation in this channel. */
+  /** ISO 8601 timestamp of the current link; for Telegram, see `listLinkedPeople`. */
   linkedSince: string
 }
 
@@ -71,12 +71,14 @@ function confirmationDate(confirmedAt: string | undefined): Date | null {
  * their conversation and names them as its confirmer. An entry without a
  * confirmer counts only for a private chat, which has one person.
  *
- * The date of a Telegram person is the newest confirmation in this channel. The
- * account row's `verified_at` is the last confirmation in any channel, so it
- * counts when the row names this one. An entry whose person confirms again
- * unchanged keeps its first `confirmedAt`, also after an administrator unlinked
- * them. When the row names another channel, the date is the entry's
- * `confirmedAt`, and `verified_at` stands in only for an entry without a date.
+ * The date of a Telegram person is the newest recorded confirmation in this
+ * channel. The account row's `verified_at` is the last confirmation in any
+ * channel, so it counts when the row names this one. When the row names another
+ * channel, the date is the entry's `confirmedAt`, and `verified_at` stands in
+ * only for an entry without a date. A person who confirms again leaves the entry
+ * with its first `confirmedAt`, also after an administrator unlinked them: once
+ * they confirm the same conversation in another channel, this one shows that
+ * first date again.
  */
 export async function listLinkedPeople(
   communicationChannelRef: string,
