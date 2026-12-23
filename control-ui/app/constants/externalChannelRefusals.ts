@@ -1,0 +1,17 @@
+/**
+ * Labels of the refusal reasons, in the order of their columns. A reason
+ * without a label is shown as its code, after these.
+ */
+export const REFUSAL_REASON_LABELS: ReadonlyMap<string, string> = new Map([
+  ['medium_account_not_found', 'Sender not linked'],
+  ['agent_missing', 'Agent not assigned'],
+  ['channel_missing', "Not in the channel's list"],
+  ['communication_channel_access_denied', 'No access'],
+  ['email_lookup_failed', 'Email lookup failed'],
+])
+
+export const REFUSALS_BY_DAY_SUBTITLE =
+  'Last 30 days (UTC). Each message is counted once. Days without refusals are not listed. Messages refused before this version are not listed.'
+
+export const REFUSED_MESSAGES_SUBTITLE =
+  'The newest 200. Kept for 30 days, then deleted. Only the first 300 characters of each message are stored. Button presses are not listed.'
