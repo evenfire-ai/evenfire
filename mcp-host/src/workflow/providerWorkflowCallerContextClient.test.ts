@@ -387,25 +387,36 @@ describe('the channel profile of a resolve answer', () => {
     expect(resolution).not.toHaveProperty('channelProfile')
   })
 
-  it('reads the answer control-api recorded', async () => {
+  it.each([
+    {
+      caseName: 'linked sender with the channel profile requested',
+      channelProfile: {
+        personName: 'Member U Fixture',
+        appName: 'scout',
+        audience: 'selected',
+      },
+    },
+    {
+      caseName: 'linked sender on an open channel with the channel profile requested',
+      channelProfile: {
+        personName: 'resolve route fixture',
+        appName: 'scout',
+        audience: 'organization',
+      },
+    },
+  ])('reads the answer control-api recorded: $caseName', async ({ caseName, channelProfile }) => {
     const { cases } = JSON.parse(
       readFileSync(
         resolve(__dirname, '../../../tests/contracts/control-api-resolve-response-bodies.json'),
         'utf8'
       )
     ) as { cases: { case: string; status: number; body: Record<string, unknown> }[] }
-    const recorded = cases.find(
-      entry => entry.case === 'linked sender with the channel profile requested'
-    )
-    if (!recorded) throw new Error('control-api recorded no answer with a channel profile')
+    const recorded = cases.find(entry => entry.case === caseName)
+    if (!recorded) throw new Error(`control-api recorded no answer named "${caseName}"`)
     expect(recorded.status).toBe(200)
 
     const { resolution } = await resolveWith(recorded.body, true)
-    expect(resolution.channelProfile).toEqual({
-      personName: 'Member U Fixture',
-      appName: 'scout',
-      audience: 'selected',
-    })
+    expect(resolution.channelProfile).toEqual(channelProfile)
     // No field of the recorded profile is dropped.
     expect(resolution.channelProfile).toEqual(recorded.body.channelProfile)
     expect(resolution.callerContext?.targetUserId).toBe(recorded.body.userId)

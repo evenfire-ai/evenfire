@@ -102,6 +102,7 @@ type SlackFake = {
 }
 
 type ChannelFixture = {
+  mode?: 'workspace'
   users: string[]
   hostRef: string
   botHandle?: string
@@ -182,7 +183,10 @@ describeRealPostgres(
               workspaceId: WORKSPACE,
               ...(channel.botHandle ? { botHandle: channel.botHandle } : {}),
             },
-            access: { users: channel.users },
+            access: {
+              ...(channel.mode ? { mode: channel.mode } : {}),
+              users: channel.users,
+            },
             ...(channel.telegram ? { telegram: channel.telegram } : {}),
           },
         }
@@ -1318,11 +1322,40 @@ describeRealPostgres(
       ).resolves.toEqual({ status: 200, body: { userId: MEMBER_U } })
     })
 
+    it('gives the organization as the audience of a channel open to everyone who has the agent', async () => {
+      // Nobody is listed, so the mode alone admits the sender.
+      channels.set(`${NS}/slack-a`, {
+        mode: 'workspace',
+        users: [],
+        hostRef: HOST,
+        botHandle: '@scout',
+      })
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      await linkMemberUByEmail()
+
+      const answer = await resolveThroughRoute([HOST], {
+        providerIdentity: slackIdentity('slack-a'),
+        includeChannelProfile: true,
+      })
+      expect(answer).toEqual({
+        status: 200,
+        body: {
+          userId: MEMBER_U,
+          channelProfile: {
+            personName: 'resolve route fixture',
+            appName: 'scout',
+            audience: 'organization',
+          },
+        },
+      })
+      record('linked sender on an open channel with the channel profile requested', answer)
+    })
+
     it('matches every answer of this run with the shared fixture file', async () => {
       const cases = [...recorded.entries()]
         .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([name, answer]) => ({ case: name, status: answer.status, body: answer.body }))
-      expect(cases).toHaveLength(15)
+      expect(cases).toHaveLength(16)
       await expect(
         `${JSON.stringify({ description: FIXTURE_DESCRIPTION, cases }, null, 2)}\n`
       ).toMatchFileSnapshot(FIXTURE_FILE)
