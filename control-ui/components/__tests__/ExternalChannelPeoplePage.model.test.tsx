@@ -6,7 +6,7 @@
  */
 import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, within } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import fc from 'fast-check'
 import ExternalChannelPeoplePage from '../../app/communication-channels/[name]/people/page'
 
@@ -102,6 +102,11 @@ async function flush() {
   })
 }
 
+/**
+ * Reads the page with selectors: a query by role computes the accessibility of
+ * the whole page, and this runs about a thousand times. The page test queries
+ * by role.
+ */
 function shownBy(part: Part): Shown {
   if (part === 'header') {
     const agent = screen.queryByText(/^Agent: /)
@@ -111,22 +116,24 @@ function shownBy(part: Part): Shown {
     expect(agent && error).toBeNull()
     return (agent ?? error)?.textContent!.replace(/^[^:]+: /, '') ?? 'loading'
   }
-  const table = screen.getByRole('table', {
-    name: part === 'linked-people' ? 'Linked people' : 'Senders without a link',
-  })
-  if (within(table).queryByRole('status')) return 'loading'
-  const alert = within(table).queryByRole('alert')
+  const label = part === 'linked-people' ? 'Linked people' : 'Senders without a link'
+  const tables = document.querySelectorAll(`table[aria-label="${label}"]`)
+  expect(tables).toHaveLength(1)
+  const [table] = tables
+  if (table.querySelector('[role="status"]')) return 'loading'
+  const alert = table.querySelector('[role="alert"]')
   if (alert) return alert.textContent!.replace(/^Could not load [^:]+: /, '')
-  const rows = within(table).getAllByRole('row').slice(1)
+  const rows = table.querySelectorAll('tbody tr')
   expect(rows).toHaveLength(1)
-  return within(rows[0]).getAllByRole('cell')[part === 'linked-people' ? 2 : 0].textContent!
+  return rows[0].querySelectorAll('td')[part === 'linked-people' ? 2 : 0].textContent!
 }
 
-/** F6: the header and both tables hold what the reads of the last opening answered, and nothing else. */
+/** The header and both tables hold what the reads of the last opening answered, and nothing else. */
 async function check(model: Reference) {
   await flush()
   if (!model.channel) return
-  expect(screen.getByRole('heading', { name: model.channel })).toBeInTheDocument()
+  const headings = [...document.querySelectorAll('h1, h2')].map(heading => heading.textContent)
+  expect(headings).toContain(model.channel)
   for (const part of PARTS) expect(shownBy(part)).toBe(model.shown[part])
 }
 
