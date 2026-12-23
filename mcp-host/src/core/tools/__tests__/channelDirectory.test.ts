@@ -18,8 +18,10 @@ import {
 import {
   DIRECTORY_TOOL,
   type DirectoryAnswer,
+  answers,
   calls,
   lookUp,
+  recorded,
   script,
   timedOut,
   toolResults,
@@ -28,6 +30,7 @@ import {
 import { logger } from '../../../logger'
 import type { Task } from '../../../queue/types'
 import type { IncomingMessage } from '../../../server/types'
+import { SpilloverStorage } from '../../spillover'
 import { ChannelDirectoryTool } from '../channelDirectory'
 import { WorkflowBrokerClient, WorkflowBrokerRequestError } from '../workflowBrokerClient'
 
@@ -165,6 +168,63 @@ describe('what the Host sends', () => {
   })
 })
 
+/** The page inside the frame that every tool result has, when nothing in it was changed. */
+function pageRead(result: string): unknown {
+  const frame =
+    /^<tool_output name="clerum__channel_directory" sanitized="false">\n(.*)\n<\/tool_output>$/s
+  const body = frame.exec(result)?.[1]
+  if (body === undefined) throw new Error(`not an unchanged page: ${result.slice(0, 200)}`)
+  return JSON.parse(body)
+}
+
+describe('what the model reads of a page', () => {
+  it.each([
+    ['people without emails', 'people'],
+    ['people with emails and a next page', 'people'],
+    ['search that finds nobody', 'people'],
+    ['teams', 'teams'],
+  ])('the whole answer: %s', async (name, list) => {
+    host.answer = answers(name)
+    const run = await runTurn(
+      channelTask(slackMessage()),
+      script(calls(lookUp({ list })), DONE),
+      host.deps(SENDER_ID)
+    )
+    expect(pageRead(toolResults(run.requests)[0])).toEqual(recorded(name).body)
+  })
+
+  it('a large page stays in the turn and is not copied to disk', async () => {
+    const { list, people } = recorded('people with emails and a next page').body as {
+      list: string
+      people: unknown[]
+    }
+    const page = { list, people: Array.from({ length: 20 }, () => people).flat() }
+    expect(JSON.stringify(page).length).toBeGreaterThan(8_192)
+    host.answer = () => Response.json(page)
+    const persist = vi.spyOn(SpilloverStorage.prototype, 'maybePersist')
+    const notes = 'a line of notes\n'.repeat(1_000)
+    const deps = host.deps(SENDER_ID)
+    await deps.workspaceService!.write('notes.md', notes)
+    const run = await runTurn(
+      channelTask(slackMessage()),
+      script(calls(lookUp(), ['memory_read', { path: 'notes.md' }]), DONE),
+      {
+        ...deps,
+        spilloverStorage: new SpilloverStorage({
+          workspacePath: host.root,
+          thresholdBytes: 8_192,
+          ttlMs: 60_000,
+          gcIntervalMs: 0,
+        }),
+      }
+    )
+    expect(pageRead(toolResults(run.requests)[0])).toEqual(page)
+    // Witness: the other large result of the same turn did go to disk.
+    expect(persist.mock.calls.map(([args]) => args.toolName)).toEqual(['memory_read'])
+    await expect(persist.mock.results[0].value).resolves.not.toBeNull()
+  })
+})
+
 const refusal =
   (status: number, code?: string): DirectoryAnswer =>
   () =>
@@ -186,18 +246,19 @@ describe('what the model reads when there is no page', () => {
     })
 
   const table: Array<[string, DirectoryAnswer, string]> = [
-    ['a denial', refusal(403, 'communication_channel_access_denied'), NO_ACCESS],
+    ['a denial', answers('no access to the channel'), NO_ACCESS],
     ['a gateway without the route', refusal(403), NOT_AVAILABLE],
     ['a control-api without the route', refusal(404), NOT_AVAILABLE],
-    ['a channel with too many people', refusal(503, 'directory_too_large'), TOO_MANY],
-    ['a rate limit', refusal(429, 'rate_limited'), TRY_LATER],
+    ['a channel with too many people', answers('too many people'), TOO_MANY],
+    ['a rate limit', answers('limit reached'), TRY_LATER],
+    ['a rate limit that cannot be counted', answers('limit cannot be counted'), TRY_LATER],
     ['a server error', refusal(500, 'internal_error'), TRY_LATER],
     ['a timeout', timedOut, TRY_LATER],
     ['a lost connection', () => Promise.reject(new TypeError('fetch failed')), TRY_LATER],
     ['a body that is not JSON', () => new Response('<html>', { status: 200 }), TRY_LATER],
     ['a body of another shape', () => Response.json({ list: 'people', people: 3 }), TRY_LATER],
-    ['a request that is not valid', refusal(400, 'invalid_directory_query'), NOT_DONE],
-    ['another refusal', refusal(403, 'insufficient_scope'), NOT_DONE],
+    ['a request that is not valid', answers('body that is not valid'), NOT_DONE],
+    ['another refusal', answers('token without the scope'), NOT_DONE],
   ]
   it.each(table)('%s', async (_title, answer, text) => {
     host.answer = answer
@@ -219,9 +280,9 @@ describe('what the model reads when there is no page', () => {
 
   it('says to start again without the cursor only when the query is not valid', async () => {
     const hint = 'Start again without the cursor'
-    host.answer = refusal(400, 'invalid_directory_query')
+    host.answer = answers('body that is not valid')
     expect((await tool().execute({ list: 'people', cursor: 'old' })).content).toContain(hint)
-    host.answer = refusal(403, 'insufficient_scope')
+    host.answer = answers('token without the scope')
     expect((await tool().execute({ list: 'people', cursor: 'old' })).content).not.toContain(hint)
   })
 
@@ -260,6 +321,27 @@ function captureLog(): string[] {
 }
 
 describe('what the log keeps', () => {
+  it('has the outcome of a listed page, and no name, email or search text', async () => {
+    host.answer = answers('people with emails and a next page')
+    const lines = captureLog()
+    const run = await runTurn(
+      channelTask(slackMessage()),
+      script(calls(lookUp({ list: 'people', search: 'Planted', include_email: true })), DONE),
+      host.deps(SENDER_ID)
+    )
+    const { people } = recorded('people with emails and a next page').body as {
+      people: Array<{ name: string; email: string }>
+    }
+    const answer = toolResults(run.requests)[0]
+    const text = lines.join('\n')
+    for (const planted of people.flatMap(person => [person.name, person.email])) {
+      expect(answer).toContain(planted)
+      expect(text).not.toContain(planted)
+    }
+    expect(text).not.toContain('Planted')
+    expect(lines.filter(line => line.includes('"outcome":"listed"'))).toHaveLength(1)
+  })
+
   it('has the outcome of a refused lookup, and not its search text or its body', async () => {
     host.answer = () =>
       Response.json({ error: 'insufficient_scope', message: 'Planted Body' }, { status: 403 })

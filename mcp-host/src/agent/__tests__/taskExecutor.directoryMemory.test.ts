@@ -7,18 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { config as appConfig } from '../../config'
 import { ConversationManager } from '../../core/conversation/conversation'
 import { SHARED_MEMORY_CLOSED_TEXT } from '../../core/tools/memory'
-import {
-  type Respond,
-  SENDER_ID,
-  type TurnRun,
-  channelTask,
-  requestText,
-  runTurn,
-  slackMessage,
-} from './channelTurnHarness'
+import { type Respond, SENDER_ID, type TurnRun, requestText } from './channelTurnHarness'
 import {
   DIRECTORY_TOOL,
   type DirectoryAnswer,
+  OTHER_SENDER,
+  type TurnOptions,
+  answers,
   calls,
   lookUp,
   remember,
@@ -30,35 +25,16 @@ import {
 } from './directoryTurnHarness'
 
 const DONE = { content: 'done' }
-const OTHER_SENDER = 'U0OTHER'
 
 const host = useDirectoryHost()
 
 let manager: ConversationManager
-let turns = 0
 beforeEach(() => {
   manager = new ConversationManager()
 })
 
-/** One turn of a person in the conversation of the test. */
-function turn(
-  respond: Respond,
-  options: { sender?: string; content?: string; contextWindowTokens?: number } = {}
-): Promise<TurnRun> {
-  const sender = options.sender ?? SENDER_ID
-  turns += 1
-  const message = slackMessage({
-    sender,
-    content: options.content ?? 'hello',
-    messageId: `17650000${turns}.000400`,
-    providerIdentity: { ...slackMessage().providerIdentity!, providerUserId: sender },
-  })
-  return runTurn(channelTask(message, `directory-turn-${turns}`), respond, {
-    ...host.deps(sender),
-    conversationManager: manager,
-    ...(options.contextWindowTokens ? { contextWindowTokens: options.contextWindowTokens } : {}),
-  })
-}
+/** One turn in the conversation of the test. */
+const turn = (respond: Respond, options?: TurnOptions) => host.turn(manager, respond, options)
 
 /** The tool calls stored on each turn of the conversation, by name. */
 function storedCalls(run: TurnRun): string[][] {
@@ -81,12 +57,10 @@ describe('inside one turn', () => {
   })
 
   const outcomes: Array<[string, DirectoryAnswer]> = [
+    ['the list came back', answers('people without emails')],
     ['control-api is busy', unavailable],
     ['the request times out', timedOut],
-    [
-      'the person has no access now',
-      () => Response.json({ error: 'communication_channel_access_denied' }, { status: 403 }),
-    ],
+    ['the person has no access now', answers('no access to the channel')],
     ['the route is missing', () => new Response('forbidden', { status: 403 })],
   ]
   it.each(outcomes)('refuses the shared write after a lookup when %s', async (_title, answer) => {
