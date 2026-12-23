@@ -124,22 +124,22 @@ caveat to the heading: the `GlobalFileSystem` CRD itself is applied out of band
 (kustomize), and the Global File System screen only manages the brokered gfs
 resources and grants inside it — it never writes that CR.
 
-| Sidebar label         | Route                                                                                    | CRD / control-api resource                            |
-| --------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Users & Teams         | `/users-and-teams/users`                                                                 | users/teams (non-CRD)                                 |
-| Agents                | `/agents`                                                                                | `Host` (plus a private `Context` created per agent)   |
-| Marketplace           | `/marketplace/connectors`; your org's entries and credentials under `/marketplace/org/*` | registry (non-CRD)                                    |
-| Installed Connectors  | `/connectors`                                                                            | `McpServer`                                           |
-| Installed Plugins     | `/plugins`                                                                               | `WorkflowRecipe`                                      |
-| Installed Guardrails  | `/guardrails`                                                                            | `LlmHook`                                             |
-| Files                 | `/agent-files`                                                                           | `SharedFileSystem`                                    |
-| Files › EvenDrive     | `/global-file-system`                                                                    | gfs resources & grants (non-CRD)                      |
-| Files › Agent Outputs | `/agent-outputs/recipe-artifacts`                                                        | outputs (non-CRD)                                     |
-| External Channels     | `/external-channels`                                                                     | `CommunicationChannel`                                |
-| LLM Models            | `/llm-models`, `/llm-models/discovery`                                                   | tabbed model allowlist and discovery review (non-CRD) |
-| Secrets               | `/secrets/llm`                                                                           | secrets (non-CRD)                                     |
-| Cost & Usage          | `/cost-and-usage/usage`, `/cost-and-usage/llm-prices`, `/cost-and-usage/token-budgets`   | cost (non-CRD)                                        |
-| Settings              | `/settings/ui`                                                                           | settings (non-CRD)                                    |
+| Sidebar label         | Route                                                                                          | CRD / control-api resource                                       |
+| --------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Users & Teams         | `/users-and-teams/users`                                                                       | users/teams (non-CRD)                                            |
+| Agents                | `/agents`                                                                                      | `Host` (plus a private `Context` created per agent)              |
+| Marketplace           | `/marketplace/connectors`; your org's entries and credentials under `/marketplace/org/*`       | registry (non-CRD)                                               |
+| Installed Connectors  | `/connectors`                                                                                  | `McpServer`                                                      |
+| Installed Plugins     | `/plugins`                                                                                     | `WorkflowRecipe`                                                 |
+| Installed Guardrails  | `/guardrails`                                                                                  | `LlmHook`                                                        |
+| Files                 | `/agent-files`                                                                                 | `SharedFileSystem`                                               |
+| Files › EvenDrive     | `/global-file-system`                                                                          | gfs resources & grants (non-CRD)                                 |
+| Files › Agent Outputs | `/agent-outputs/recipe-artifacts`                                                              | outputs (non-CRD)                                                |
+| External Channels     | `/external-channels`, `/external-channels/<name>/people`, `/external-channels/<name>/refusals` | `CommunicationChannel`; People and Refusals page data is non-CRD |
+| LLM Models            | `/llm-models`, `/llm-models/discovery`                                                         | tabbed model allowlist and discovery review (non-CRD)            |
+| Secrets               | `/secrets/llm`                                                                                 | secrets (non-CRD)                                                |
+| Cost & Usage          | `/cost-and-usage/usage`, `/cost-and-usage/llm-prices`, `/cost-and-usage/token-budgets`         | cost (non-CRD)                                                   |
+| Settings              | `/settings/ui`                                                                                 | settings (non-CRD)                                               |
 
 Contexts no longer have their own screen: the agent wizard creates a private
 `Context` per agent, connector installs create their own private access scope,

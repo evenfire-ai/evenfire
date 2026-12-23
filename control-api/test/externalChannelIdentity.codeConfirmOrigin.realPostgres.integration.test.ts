@@ -6,8 +6,10 @@ import request from 'supertest'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { listLinkedPeople } from '../src/services/externalChannelPeopleService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { createMediumLinkSession } from '../src/services/workflowApprovalMediumLinkSessionService.js'
+import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
@@ -28,9 +30,10 @@ import {
 import './realPostgres.requirement.ts'
 
 // A person whose link came from the email match confirms a code for the same
-// External channel identity. Links are created by the resolve route and
-// confirmed by the confirm route, on real PostgreSQL; Slack and Teams are
-// replaced at `fetch`, the Kubernetes API at the gateway.
+// External channel identity, and the date the channel's People list shows for
+// the link. Links are created by the resolve route and confirmed by the confirm
+// route, on real PostgreSQL; Slack and Teams are replaced at `fetch`, the
+// Kubernetes API at the gateway.
 
 const testState = vi.hoisted(() => ({ databasePool: null as unknown }))
 
@@ -97,6 +100,8 @@ const SENDERS: Record<Medium, { confirmed: Sender; unconfirmed: Sender }> = {
     },
   },
 }
+
+const FIRST_LINK_DATE = '2026-01-15T10:00:00.000Z'
 
 const SCOPE_ID: Record<Medium, string> = {
   slack: TEAMS_FIXTURE.slackWorkspaceId,
@@ -314,6 +319,25 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
     return rows[0]!.id
   }
 
+  /** The server's clock, which dates the links: it may run on another machine. */
+  async function databaseNow(): Promise<number> {
+    const { rows } = await pool.query<{ now: Date }>(`SELECT clock_timestamp() AS now`)
+    return rows[0]!.now.getTime()
+  }
+
+  /** Moves the date of the user's one identity to the past, as if it were an old link. */
+  async function backdateLink(userId: string): Promise<void> {
+    const moved = await pool.query(
+      `UPDATE external_channel_identities SET created_at = $2 WHERE user_id = $1`,
+      [userId, FIRST_LINK_DATE]
+    )
+    expect(moved.rowCount).toBe(1)
+  }
+
+  async function linkedPeople(medium: Medium, channelName = CHANNEL[medium]) {
+    return (await listLinkedPeople(refOf(channelName), [])).items
+  }
+
   beforeAll(async () => {
     adminPool = new Pool({ connectionString: adminUrl })
     database = `eciconfirmorigin_${randomBytes(6).toString('hex')}`
@@ -390,6 +414,91 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
       expect(answer).toMatchObject({ status: 200, body: { ok: true } })
       expect(await sessionConsumed(session.id)).toBe(true)
       expect(await identitiesOf(userId)).toEqual([{ id: identityId, origin: 'code', active: true }])
+    })
+
+    it('the People list shows a real link by email, then by code in a second channel', async () => {
+      const userId = await insertUser(confirmed.email)
+      setChannels(medium, [userId])
+      const linkedFrom = await databaseNow()
+      await linkByEmail(medium, confirmed, userId)
+      const linkedUntil = await databaseNow()
+
+      const person = {
+        userId,
+        name: 'confirm origin user',
+        email: confirmed.email,
+        medium,
+        providerWorkspaceId: SCOPE_ID[medium],
+        providerAccountId: confirmed.accountId,
+        linkedBy: 'email',
+        linkedSince: expect.any(String),
+      }
+      const people = await linkedPeople(medium)
+      expect(people).toEqual([person])
+      const { linkedSince } = people[0]!
+      expect(Date.parse(linkedSince)).toBeGreaterThanOrEqual(linkedFrom)
+      expect(Date.parse(linkedSince)).toBeLessThanOrEqual(linkedUntil)
+      expect(await linkedPeople(medium, OTHER_CHANNEL[medium])).toEqual([])
+
+      const session = await createSession(medium, userId, OTHER_CHANNEL[medium])
+      const answer = await confirmCode(medium, confirmed, session.nonce, OTHER_CHANNEL[medium])
+      expect(answer).toMatchObject({ status: 200, body: { ok: true } })
+
+      // One link stands for both channels, so both show its method and date.
+      const confirmedPerson = { ...person, linkedBy: 'code', linkedSince }
+      expect(await linkedPeople(medium)).toEqual([confirmedPerson])
+      expect(await linkedPeople(medium, OTHER_CHANNEL[medium])).toEqual([confirmedPerson])
+    })
+
+    it('a new link by code after an unlink shows its own date', async () => {
+      const userId = await insertUser(confirmed.email)
+      setChannels(medium, [userId])
+      const identityId = await linkByEmail(medium, confirmed, userId)
+      await backdateLink(userId)
+      expect(await linkedPeople(medium)).toEqual([
+        expect.objectContaining({ userId, linkedBy: 'email', linkedSince: FIRST_LINK_DATE }),
+      ])
+
+      const accounts = await pool.query<{ id: string }>(
+        `SELECT id FROM workflow_approval_medium_accounts WHERE user_id = $1 AND disabled_at IS NULL`,
+        [userId]
+      )
+      expect(accounts.rows).toHaveLength(1)
+      expect(
+        await disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway: gatewayFake.gateway,
+          userId,
+          accountId: accounts.rows[0]!.id,
+        })
+      ).toBe(true)
+      expect(await linkedPeople(medium)).toEqual([])
+
+      const session = await createSession(medium, userId, CHANNEL[medium])
+      const relinkedFrom = await databaseNow()
+      const answer = await confirmCode(medium, confirmed, session.nonce, CHANNEL[medium])
+      expect(answer).toMatchObject({ status: 200, body: { ok: true } })
+
+      // The confirm took the ended link up again; it did not write a second one.
+      expect(await identitiesOf(userId)).toEqual([{ id: identityId, origin: 'code', active: true }])
+      const people = await linkedPeople(medium)
+      expect(people).toEqual([expect.objectContaining({ userId, linkedBy: 'code' })])
+      expect(Date.parse(people[0]!.linkedSince)).toBeGreaterThanOrEqual(relinkedFrom)
+      expect(Date.parse(people[0]!.linkedSince)).toBeLessThanOrEqual(await databaseNow())
+    })
+
+    it('a code confirm of an email link keeps the date of the link', async () => {
+      const userId = await insertUser(confirmed.email)
+      setChannels(medium, [userId])
+      await linkByEmail(medium, confirmed, userId)
+      await backdateLink(userId)
+      const session = await createSession(medium, userId, CHANNEL[medium])
+
+      const answer = await confirmCode(medium, confirmed, session.nonce, CHANNEL[medium])
+
+      expect(answer).toMatchObject({ status: 200, body: { ok: true } })
+      expect(await linkedPeople(medium)).toEqual([
+        expect.objectContaining({ userId, linkedBy: 'code', linkedSince: FIRST_LINK_DATE }),
+      ])
     })
 
     it('a refused account write leaves the email link as it was', async () => {

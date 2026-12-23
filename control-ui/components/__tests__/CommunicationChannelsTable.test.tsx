@@ -13,10 +13,10 @@ import { CommunicationChannelsContent } from '../CommunicationChannelsContent'
 import { CommunicationChannelsTable } from '../CommunicationChannelsTable'
 import { ToastProvider } from '../Toast'
 
-const navigation = vi.hoisted(() => ({ push: vi.fn() }))
+const push = vi.hoisted(() => vi.fn())
 
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: navigation.push }),
+  useRouter: () => ({ push }),
 }))
 
 vi.mock('@components/AuthGate', () => ({
@@ -263,7 +263,26 @@ describe('CommunicationChannelsTable — row actions kebab', () => {
     expect(screen.getAllByRole('menuitem')[1]).toHaveTextContent('Refusals')
     fireEvent.click(screen.getByRole('menuitem', { name: 'Refusals' }))
 
-    expect(navigation.push.mock.calls).toEqual([['/external-channels/teams-channel/refusals']])
+    expect(push.mock.calls).toEqual([['/external-channels/teams-channel/refusals']])
+  })
+
+  it('opens the People page of the channel from its row menu', () => {
+    const onOpenChannel = vi.fn()
+    render(
+      <ToastProvider>
+        <CommunicationChannelsTable
+          items={[teamsChannelItem()]}
+          onChanged={vi.fn().mockResolvedValue(undefined)}
+          onOpenChannel={onOpenChannel}
+        />
+      </ToastProvider>
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for channel teams-channel' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'People' }))
+
+    expect(push.mock.calls).toEqual([['/external-channels/teams-channel/people']])
+    expect(onOpenChannel).not.toHaveBeenCalled()
   })
 
   it('opens the confirm dialog when Delete is clicked on the kebab', () => {
