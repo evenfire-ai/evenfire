@@ -1,8 +1,9 @@
 /**
  * `senderName`, `readableContent`, `channelContext.messages[].authorName` and the
- * two `mentions` lists on POST /v1/runtime/messages: accepted only from channel-reader on a Slack
- * message with `providerIdentity`, with the names channel-reader builds, and
- * absent from the body of a channel-reader that does not send them.
+ * two `mentions` lists of a Slack message on POST /v1/runtime/messages: accepted only from
+ * channel-reader with `providerIdentity`, with the names channel-reader builds, and
+ * absent from the body of a channel-reader that does not send them. What a Teams
+ * message may bring is in routes.teamsContext.test.ts.
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'

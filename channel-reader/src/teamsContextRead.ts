@@ -640,10 +640,8 @@ async function buildContext(
     ...(included.root ? [included.root.sender] : []),
     ...included.newestFirst.map(message => message.sender),
     ...shownQuotes.map(quote => quote.sender),
-    // Last, so it changes no other label, and only when it is the person who asks.
-    ...(window.questionSender?.key === `${USER_KEY}${asGuid(input.senderDirectoryId)}`
-      ? [window.questionSender]
-      : []),
+    // Last: the name of a message that is shown comes first.
+    ...(window.questionSender ? [window.questionSender] : []),
   ])
   const render = (message: IncludedMessage): { text: string; mentions: TeamsMention[] } =>
     renderMessage(message, authors, names, reader.appId)
