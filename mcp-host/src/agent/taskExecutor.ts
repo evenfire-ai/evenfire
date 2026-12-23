@@ -219,7 +219,7 @@ import {
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
-import { renderChannelContextBlock } from './channelContext'
+import { namesText, renderChannelContextBlock } from './channelContext'
 import type { CronScheduler } from './cronScheduler'
 import {
   referencedFilesForTurnContext,
@@ -250,6 +250,7 @@ import { sourceMessageForResume } from './sourceMessageForResume'
 import { TaskExecutionBudget, TaskLimitError } from './taskExecutionBudget'
 import { TurnTimingRecorder } from './turnTiming'
 import type { AgentConfig, ExecutorFailoverSupport } from './types'
+import { workflowIntentText } from './workflowIntentText'
 
 // The tools that take a referenced folder as `parentResourceId`.
 // clerum__gfs_copy needs gfs.write too, which always registers create_file.
@@ -750,6 +751,11 @@ export class TaskExecutor {
       const hasChannelAttachmentIds = (msg?.channelAttachmentIds?.length ?? 0) > 0
       const hasAttachmentIngestErrors = (msg?.attachmentIngestErrors?.length ?? 0) > 0
       const rawUserInput = msg?.content || this.task.conversationHistory[0]?.content || ''
+      // What people and the model read: the stored turn and the session title.
+      // Decisions about the text read `rawUserInput`, the text before
+      // channel-reader put names in it. It can still hold a name Slack sent,
+      // such as the author of a forwarded message.
+      const shownUserInput = msg?.readableContent ?? rawUserInput
 
       if (isExternalChannelMsg && (msg.providerIdentity || hasChannelAttachmentIds)) {
         const preSessionOutcome = await withAbort(
@@ -825,7 +831,7 @@ export class TaskExecutor {
       const currentReceived = this.hydratedChannelAttachments.filter(item => item.isCurrentTurn)
       const persistedUserInput = isChannelAttachmentOnly
         ? attachmentOnlyUserInputMarker(currentReceived.length)
-        : rawUserInput
+        : shownUserInput
 
       // Auto-title (spec 15): derive the title from the first turn's non-empty
       // text. #1640 R32 / X114: on external channels only, where attachment-only
@@ -833,12 +839,12 @@ export class TaskExecutor {
       // `conversation.title == null`. Attachment-only turns never derive a title.
       const shouldDeriveTitle =
         !isChannelAttachmentOnly &&
-        rawUserInput.trim().length > 0 &&
+        shownUserInput.trim().length > 0 &&
         (this.conversation.turns.length === 0 ||
           (isExternalChannelMsg && this.conversation.title == null))
       const derivedTitle = shouldDeriveTitle
         ? deriveAutoTitle(
-            this.responseSafety.sanitizeFreeformContent(rawUserInput, {
+            this.responseSafety.sanitizeFreeformContent(shownUserInput, {
               secretWarning: 'Potential secret detected in session title',
             }).content
           )
@@ -1159,7 +1165,8 @@ export class TaskExecutor {
       )
       // Warm resume: the task still holds the message it received, so the
       // resumed loop projects a freshly rendered block. A cold resume (task
-      // rebuilt from the durable row) has no channelContext and assigns none.
+      // rebuilt from the durable row) has no channelContext and gets only the
+      // text about names and the mentions of the member's own message.
       this.assignModelOnlyChannelContext(loopConfig)
       const suspendedCall = {
         id: approval.tool_call_id,
@@ -1270,6 +1277,7 @@ export class TaskExecutor {
         ...(approval.attachments || []),
         ...this.collectAttachments([...(approval.completed_results || []), toolResult]),
       ]
+      loopConfig.workflowIntentText = workflowIntentText(messages, this.task.sourceMessage)
       // A15 U1 — the approved tool ended the turn: no further model call.
       const result: LoopResult = toolResult.stopTurn
         ? turnStopResult(loopConfig, 0, toolResult.stopTurn.message, [])
@@ -1720,29 +1728,48 @@ export class TaskExecutor {
       }
       this.turnTiming.setInputCharsApprox(inputChars)
     }
+    loopConfig.workflowIntentText = workflowIntentText(messages, this.task.sourceMessage)
     return runToolUseLoop(loopConfig, messages)
   }
 
   /**
-   * Sets `loopConfig.modelOnlyContext` from the Slack channel context the task
-   * holds in memory (X8 rendering), budgeted against the smallest window the
-   * task can be served with. Nothing is assigned when the message carries no
-   * channel context or the rendering is empty.
+   * Sets `loopConfig.modelOnlyContext` on a Slack turn: the channel context the
+   * task holds in memory, budgeted against the smallest window the task can be
+   * served with, or only the text about names and the mentions of the member's
+   * own message when it carries no channel context (a direct message, a
+   * scheduled turn, a cold resume). Other channels get nothing.
    */
   private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
-    const channelContext = this.task.sourceMessage?.channelContext
-    if (!channelContext) return
-    const block = renderChannelContextBlock(
-      channelContext,
+    const source = this.task.sourceMessage
+    if (source?.channelType !== 'slack') return
+    const ownMentions = source.mentions ?? []
+    if (!source.channelContext) {
+      loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
+      return
+    }
+    loopConfig.modelOnlyContext = renderChannelContextBlock(
+      source.channelContext,
       attachmentContextWindow(
         this.contextMaxTokens(),
         this.deps.llmProvider.getProviderType(),
         this.deps.failover?.policy.fallbacks ?? [],
         this.deps.failover?.contextWindowForPair,
         appConfig.contextMaxTokens
-      )
+      ),
+      ownMentions
     )
-    if (block !== null) loopConfig.modelOnlyContext = block
+  }
+
+  /**
+   * The sender as the model reads it. A name is chosen by the person, so it is
+   * shown as one quoted literal. A scheduled turn created from Slack has no
+   * `providerIdentity`: nobody sent it, and its `sender` is only a Slack id.
+   */
+  private modelSender(): string | null {
+    const source = this.task.sourceMessage
+    if (source?.senderName !== undefined) return quotePromptValue(source.senderName)
+    if (source?.channelType === 'slack' && !source.providerIdentity) return null
+    return source?.sender ?? null
   }
 
   /**
@@ -1770,7 +1797,7 @@ export class TaskExecutor {
         date: new Date(),
         channel: {
           type: this.task.sourceMessage?.channelType ?? 'internal',
-          sender: this.task.sourceMessage?.sender ?? null,
+          sender: this.modelSender(),
         },
         cron: this.task.cronJobId
           ? {
@@ -2662,7 +2689,8 @@ export class TaskExecutor {
         metadata.channelType = 'desktop'
       } else {
         metadata.channelType = this.task.sourceMessage.channelType
-        metadata.sender = this.task.sourceMessage.sender
+        const sender = this.modelSender()
+        if (sender !== null) metadata.sender = sender
       }
     }
     return metadata

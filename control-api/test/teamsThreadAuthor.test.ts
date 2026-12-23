@@ -207,6 +207,23 @@ describe('author of a thread', () => {
     expect(reader.isRememberedAsNotOurs(root(5001))).toBe(true)
   })
 
+  it('a thread that is remembered again is no longer the oldest', async () => {
+    const reader = createTeamsThreadAuthorReader()
+    const root = (n: number) => ({ ...THREAD, rootId: `root-${n}` })
+    for (let n = 1; n <= 4999; n += 1) {
+      await reader.readTeamsThreadAuthor(query({ rootId: `root-${n}` }))
+    }
+    // Before the memory is full: storing in a full one drops the oldest thread first.
+    await reader.readTeamsThreadAuthor(query({ rootId: 'root-1' }))
+
+    await reader.readTeamsThreadAuthor(query({ rootId: 'root-5000' }))
+    await reader.readTeamsThreadAuthor(query({ rootId: 'root-5001' }))
+
+    expect(reader.isRememberedAsNotOurs(root(1))).toBe(true)
+    expect(reader.isRememberedAsNotOurs(root(2))).toBe(false)
+    expect(reader.isRememberedAsNotOurs(root(3))).toBe(true)
+  })
+
   it('answers unreadable on a 403, logs the channel ref once per read and remembers nothing', async () => {
     nextMessage = () => json(403, { error: { code: 'Forbidden', message: MESSAGE_TEXT } })
     const reader = createTeamsThreadAuthorReader()

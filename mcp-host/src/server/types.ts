@@ -118,6 +118,8 @@ export interface ChannelContextMessage {
   ts: string
   author: ChannelContextAuthor
   authorId: string
+  /** The name channel-reader shows for `authorId`. Other people choose it: quote it. */
+  authorName?: string
   text: string
   /**
    * The notice kind channel-reader read from an Evenfire notice marker; it
@@ -126,6 +128,21 @@ export interface ChannelContextMessage {
   noticeKind?: ChannelContextNoticeKind
   /** The thread root, kept only when its sender is included. */
   root?: true
+}
+
+/**
+ * What a mention in a channel message is, as the provider reports it. `self` is
+ * the account this Host answers as.
+ */
+export type ChannelMentionKind = 'person' | 'bot' | 'self' | 'channel' | 'user_group' | 'unknown'
+
+/**
+ * One mention channel-reader replaced: `text` is what the model reads in its
+ * place, such as `@Ana` or `#general`. Other people choose it: quote it.
+ */
+export interface ChannelMention {
+  kind: ChannelMentionKind
+  text: string
 }
 
 /**
@@ -141,13 +158,32 @@ export interface ChannelContext {
   omittedOutside: number
   /** Included messages left out at the character stop or the read bound. */
   omittedEarlier: number
+  /** What the mentions in the texts of `messages` are. */
+  mentions?: ChannelMention[]
 }
 
 export interface IncomingMessage {
   content: string
+  /**
+   * `content` with Slack mentions replaced by names, for people and the model to
+   * read. Commands, access checks and workflow targets read `content`. Accepted
+   * under the same condition as `channelContext`.
+   */
+  readableContent?: string
+  /**
+   * What the mentions in `readableContent` are, for the model only: no check
+   * reads it. Accepted under the same condition as `channelContext`.
+   */
+  mentions?: ChannelMention[]
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
   channelId: string
   sender: string
+  /**
+   * The name channel-reader shows for `sender`, which stays the identity. The
+   * person chooses it: quote it. Accepted under the same condition as
+   * `channelContext`.
+   */
+  senderName?: string
   timestamp: string
   messageId: string
   hostRef: string

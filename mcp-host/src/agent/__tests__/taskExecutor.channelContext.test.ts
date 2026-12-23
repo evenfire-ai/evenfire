@@ -10,7 +10,9 @@
  * - approval resume warm and cold: one case per suspension kind (approval gate,
  *   guardrail ask, connect_required). Warm resumes the same executor, whose
  *   task still holds `channelContext`; cold rebuilds the task from the
- *   persisted approval the way `AgentStateMachine.bootstrap` does.
+ *   persisted approval the way `AgentStateMachine.bootstrap` does. A resume
+ *   without a channel context (cold, or warm on a direct message) carries only
+ *   the text about names and the mentions of the member's own message.
  * - approved call without saved context: the branch of `resumeAfterApproval`
  *   that re-runs the agent loop when the approval has no context snapshot.
  */
@@ -26,8 +28,13 @@ import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import type { SingleTurnProvider } from '../../llm/types'
 import { MessageQueue } from '../../queue'
 import type { Task } from '../../queue/types'
-import type { ChannelContext } from '../../server/types'
-import { CHANNEL_CONTEXT_FRAMING_SENTENCE } from '../channelContext'
+import type { ChannelContext, ChannelMention } from '../../server/types'
+import {
+  CHANNEL_CONTEXT_FRAMING_SENTENCE,
+  MENTIONED_SENTENCE,
+  MENTION_KINDS_SENTENCE,
+  NAMES_SENTENCE,
+} from '../channelContext'
 import { CronScheduler } from '../cronScheduler'
 import { TaskExecutor, type TaskExecutorDeps } from '../taskExecutor'
 
@@ -111,11 +118,40 @@ function blocksIn(messages: ChatMessage[]): string[] {
   return fences
 }
 
+/** How often the sentence about names is in the messages one reasoning call received. */
+function namesSentencesIn(messages: ChatMessage[]): number {
+  return messages.map(messageText).join('\n').split(NAMES_SENTENCE).length - 1
+}
+
+/** The mention lines one reasoning call received, after the sentence that introduces them. */
+function mentionLinesIn(messages: ChatMessage[]): string[] {
+  const lines = messages.map(messageText).join('\n').split('\n')
+  const start = lines.indexOf(MENTION_KINDS_SENTENCE)
+  if (start === -1) return []
+  expect(lines.lastIndexOf(MENTION_KINDS_SENTENCE)).toBe(start)
+  const rest = lines.slice(start + 1)
+  const end = rest.findIndex(
+    line => !/^"[@#].*": (person|bot|you|channel|user group|unknown)$/.test(line)
+  )
+  return end === -1 ? rest : rest.slice(0, end)
+}
+
+const OWN_MENTIONS: ChannelMention[] = [
+  { kind: 'person', text: '@Gus' },
+  { kind: 'self', text: '@Evenfire' },
+]
+const OWN_LINES = ['"@Gus": person', '"@Evenfire": you']
+
 function serialized(value: unknown): string {
   return JSON.stringify(value) ?? ''
 }
 
-async function startSuspended(kind: SuspensionKind) {
+/** `context` is null for a message that never had one, such as a direct message. */
+async function startSuspended(
+  kind: SuspensionKind,
+  context: ChannelContext | null = channelContext(),
+  mentions?: ChannelMention[]
+) {
   const manager = new ConversationManager()
   const lifecycle = new TaskLifecycle()
   const scheduler = new CronScheduler(new MessageQueue(), {
@@ -143,7 +179,8 @@ async function startSuspended(kind: SuspensionKind) {
         providerWorkspaceId: 'slack-workspace-1',
         providerChannelId: 'slack-channel',
       },
-      channelContext: channelContext(),
+      ...(context ? { channelContext: context } : {}),
+      ...(mentions ? { mentions } : {}),
     },
     conversationHistory: [{ role: 'user', content: 'list the files', timestamp: new Date() }],
     responseCallback: vi.fn(async () => undefined),
@@ -402,8 +439,94 @@ describe('Slack channel context in TaskExecutor', () => {
         expect(blocksIn(messages)).toHaveLength(0)
         expect(serialized(messages)).not.toContain(CHANNEL_CONTEXT_FRAMING_SENTENCE)
         expect(serialized(messages)).not.toContain(CONTEXT_MARKER)
+        expect(namesSentencesIn(messages)).toBe(1)
         // The resumed call still carries the user's request.
         expect(serialized(messages)).toContain('list the files')
+      }
+    })
+
+    it.each(kinds)('warm, a direct message: only the sentence about names: %s', async kind => {
+      const run = await startSuspended(kind, null)
+      expect(run.task.sourceMessage?.channelContext).toBeUndefined()
+      expect(namesSentencesIn(run.seen[0])).toBe(1)
+      // The resume replays a saved snapshot, which does not hold the sentence.
+      expect(run.pending.context_snapshot?.length).toBeGreaterThan(0)
+      expect(serialized(run.pending.context_snapshot)).toContain('list the files')
+      expect(serialized(run.pending.context_snapshot)).not.toContain(NAMES_SENTENCE)
+      const seenBeforeResume = run.seen.length
+
+      await run.executor.resumeAfterApproval(false, 'slack-user-1', resumeShell(kind))
+
+      expect(run.executor.executorState).toBe('completed')
+      expect(run.deps.onFail).not.toHaveBeenCalled()
+      const resumed = run.seen.slice(seenBeforeResume)
+      // Witness: the resumed loop called reasoning.
+      expect(resumed.length).toBeGreaterThanOrEqual(1)
+      for (const messages of resumed) {
+        expect(namesSentencesIn(messages)).toBe(1)
+        expect(blocksIn(messages)).toHaveLength(0)
+        expect(serialized(messages)).toContain('list the files')
+      }
+    })
+  })
+
+  describe('mentions', () => {
+    const resume = async (run: SuspendedRun, executor: TaskExecutor): Promise<ChatMessage[][]> => {
+      const before = run.seen.length
+      await executor.resumeAfterApproval(false, 'slack-user-1', resumeShell(run.kind))
+      expect(executor.executorState).toBe('completed')
+      const resumed = run.seen.slice(before)
+      // Witness: the resumed loop called reasoning.
+      expect(resumed.length).toBeGreaterThanOrEqual(1)
+      return resumed
+    }
+    const withReadMention = (): ChannelContext => ({
+      ...channelContext(),
+      mentions: [{ kind: 'bot', text: '@Status Bot' }],
+    })
+
+    it('warm: the resume lists the mentions of the message and of the read again', async () => {
+      const run = await startSuspended('approval gate', withReadMention(), OWN_MENTIONS)
+      const lines = [...OWN_LINES, '"@Status Bot": bot']
+      expect(mentionLinesIn(run.seen[0])).toEqual(lines)
+      expect(serialized(run.seen[0])).toContain(MENTIONED_SENTENCE)
+      expect(serialized(run.pending.context_snapshot)).not.toContain(OWN_MENTIONS[0].text)
+      for (const messages of await resume(run, run.executor)) {
+        expect(blocksIn(messages)).toHaveLength(1)
+        expect(mentionLinesIn(messages)).toEqual(lines)
+        expect(serialized(messages)).toContain(MENTIONED_SENTENCE)
+      }
+    })
+
+    it('cold: the resume lists only the mentions of the message', async () => {
+      const run = await startSuspended('approval gate', withReadMention(), OWN_MENTIONS)
+      const { executor, approval } = await coldExecutor(run)
+      expectApprovalMessageWithoutContext(run, approval)
+      for (const messages of await resume(run, executor)) {
+        expect(blocksIn(messages)).toHaveLength(0)
+        expect(namesSentencesIn(messages)).toBe(1)
+        expect(mentionLinesIn(messages)).toEqual(OWN_LINES)
+        expect(serialized(messages)).not.toContain(MENTIONED_SENTENCE)
+      }
+    })
+
+    it('a direct message: the list without the sentence about being mentioned', async () => {
+      const run = await startSuspended('approval gate', null, OWN_MENTIONS)
+      for (const messages of [run.seen[0], ...(await resume(run, run.executor))]) {
+        expect(namesSentencesIn(messages)).toBe(1)
+        expect(mentionLinesIn(messages)).toEqual(OWN_LINES)
+        expect(serialized(messages)).not.toContain(MENTIONED_SENTENCE)
+      }
+    })
+
+    it('a row saved without mentions gives no list', async () => {
+      const run = await startSuspended('approval gate', withReadMention())
+      expect(mentionLinesIn(run.seen[0])).toEqual(['"@Status Bot": bot'])
+      const { executor, approval } = await coldExecutor(run)
+      expect(approval.sourceMessage).not.toHaveProperty('mentions')
+      for (const messages of await resume(run, executor)) {
+        expect(namesSentencesIn(messages)).toBe(1)
+        expect(serialized(messages)).not.toContain('What each mention is')
       }
     })
   })

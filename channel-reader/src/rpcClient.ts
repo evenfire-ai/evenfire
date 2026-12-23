@@ -13,6 +13,7 @@ import type {
   SlackContextSendersRequest,
   SlackContextSendersResult,
 } from './slackContextRead'
+import type { SlackMention } from './slackNames'
 import type { TraceContextV1 } from './traceContext'
 import { Message, ProviderIdentity } from './types'
 import type {
@@ -47,6 +48,12 @@ export interface OutgoingMessage {
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
   /** Slack mention hand-offs only: the context read's body (PR11). */
   channelContext?: SlackChannelContextV1
+  /** Slack only: the sender's label (`Message.senderName`). */
+  senderName?: string
+  /** Slack only: `content` with its mentions as names, when it differs (`Message.readableContent`). */
+  readableContent?: string
+  /** Slack only: what the mentions of `readableContent` are, when it has any by name (`Message.mentions`). */
+  mentions?: SlackMention[]
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
   traceContext?: TraceContextV1
@@ -600,6 +607,9 @@ export class RPCClient {
         ? { attachmentIngestErrors: message.attachmentIngestErrors }
         : {}),
       ...(message.channelContext ? { channelContext: message.channelContext } : {}),
+      ...(message.senderName ? { senderName: message.senderName } : {}),
+      ...(message.readableContent ? { readableContent: message.readableContent } : {}),
+      ...(message.mentions && message.mentions.length > 0 ? { mentions: message.mentions } : {}),
       metadata: message.rawData,
       ...(message.providerIdentity ? { providerIdentity: message.providerIdentity } : {}),
       ...(options?.traceContext ? { traceContext: options.traceContext } : {}),

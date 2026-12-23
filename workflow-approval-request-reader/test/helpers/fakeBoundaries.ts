@@ -108,6 +108,11 @@ function isBoundedString(value: unknown, maxChars: number): boolean {
   return typeof value === 'string' && value.length >= 1 && value.length <= maxChars
 }
 
+/** `.` and `..` would move the path of the Graph request control-api builds from the id. */
+function isPathId(value: unknown, maxChars: number): boolean {
+  return isBoundedString(value, maxChars) && value !== '.' && value !== '..'
+}
+
 function isTeamsSender(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false
   const sender = value as Record<string, unknown>
@@ -126,8 +131,8 @@ function isTeamsSender(value: unknown): boolean {
 function isTeamsThreadBody(body: Record<string, unknown>): boolean {
   return (
     Object.keys(body).sort().join() === TEAMS_THREAD_KEYS.join() &&
-    isBoundedString(body.channelId, 256) &&
-    isBoundedString(body.rootId, 128) &&
+    isPathId(body.channelId, 256) &&
+    isPathId(body.rootId, 128) &&
     (body.teamGroupId === null ||
       (typeof body.teamGroupId === 'string' && GUID_RE.test(body.teamGroupId))) &&
     typeof body.namesThisBot === 'boolean' &&

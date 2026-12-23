@@ -185,13 +185,15 @@ function teamsConversationId(payload: unknown): string {
   return asString(asRecord(asRecord(payload).conversation).id)
 }
 
-function teamsConversationMessageId(payload: unknown): string {
+/** The `;messageid=` value of the conversation id: the root of the message's thread. */
+export function teamsConversationMessageId(payload: unknown): string {
   const conversationId = teamsConversationId(payload)
   const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
   if (!match?.[1]) return ''
   try {
     return decodeURIComponent(match[1])
   } catch {
+    // Not percent-encoded: the value is the id itself.
     return match[1]
   }
 }
@@ -233,7 +235,7 @@ function teamsUserId(payload: unknown): string {
   return asString(asRecord(asRecord(payload).from).id)
 }
 
-function teamsActivityId(payload: unknown): string {
+export function teamsActivityId(payload: unknown): string {
   return asString(asRecord(payload).id)
 }
 
@@ -773,13 +775,17 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   }
 }
 
-/** The first line of a forwarded block: the author label when the share carries one. */
+const SLACK_USER_ID = /^[UW][A-Z0-9]+$/
+
+/**
+ * The first line of a forwarded block. It names the author when the share carries a name.
+ * With a user id alone it carries a mention of that user, which channel-reader replaces
+ * with the name Slack gives. Any other author id says nothing to a reader and is left out.
+ */
 function slackShareHeader(share: SlackSharedMessage): string {
-  const label =
-    share.authorName && share.authorId
-      ? `${share.authorName} (${share.authorId})`
-      : share.authorName || share.authorId
-  return label ? `Forwarded message from ${label}:` : 'Forwarded message:'
+  if (share.authorName) return `Forwarded message from ${share.authorName}:`
+  if (SLACK_USER_ID.test(share.authorId)) return `Forwarded message from <@${share.authorId}>:`
+  return 'Forwarded message:'
 }
 
 /**
@@ -805,8 +811,7 @@ function slackConversationKind(channelId: string): SlackConversationKind {
  * The content handed off for a Slack message: the comment (the top-level text), then a
  * blank line and one block per forwarded message with text, in order, separated by blank
  * lines. Without a comment the content is the blocks alone. A block's header names the
- * author as `name (id)`, or whichever of the two the share carries, and drops the label
- * when it carries neither.
+ * author by name, by a mention when the share carries only a user id, or not at all.
  *
  * The comment is the text without the target's leading mention, whatever follows the
  * mention, so the `message` and the `app_mention` copy of one post hand off the same

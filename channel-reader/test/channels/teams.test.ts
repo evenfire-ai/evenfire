@@ -5,6 +5,7 @@ import {
   isAllowedTeamsFileUploadUrl,
   isAllowedTeamsServiceUrl,
 } from '../../src/channels/teams.js'
+import { caughtErrorSummary } from '../../src/safeLog.js'
 
 vi.mock('../../src/config.js', () => ({
   config: {
@@ -284,6 +285,11 @@ describe('TeamsAdapter private message', () => {
 
       expect(error).toBeInstanceOf(TeamsActivityError)
       expect(error).toMatchObject({ status, message, providerCode })
+      expect(caughtErrorSummary(error)).toEqual({
+        name: 'TeamsActivityError',
+        code: providerCode ?? 'TeamsActivityError',
+        message,
+      })
       expect(posts).toHaveLength(1)
     }
   )

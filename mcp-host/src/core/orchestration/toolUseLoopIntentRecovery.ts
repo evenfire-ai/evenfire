@@ -33,15 +33,19 @@ export function isRetryableLlmTransportError(error: Error): boolean {
   )
 }
 
-export function latestUserText(messages: ChatMessage[]): string {
+/** The latest user message whose text is not blank. */
+export function latestUserMessage(messages: ChatMessage[]): ChatMessage | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
-    if (message.role === 'user' && typeof message.content === 'string') {
-      const content = message.content.trim()
-      if (content) return content
+    if (message.role === 'user' && typeof message.content === 'string' && message.content.trim()) {
+      return message
     }
   }
-  return ''
+  return undefined
+}
+
+export function latestUserText(messages: ChatMessage[]): string {
+  return latestUserMessage(messages)?.content.trim() ?? ''
 }
 
 export function isWorkflowArtifactIntent(text: string): boolean {

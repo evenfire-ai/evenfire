@@ -3,6 +3,8 @@ import type { ThreadState } from './controlApiClient.js'
 import {
   type TeamsSenderIdentity,
   isTeamsActionText,
+  teamsActivityId,
+  teamsConversationMessageId,
   teamsPressAction,
   teamsSenderIdentity,
 } from './decisionHandler.js'
@@ -66,23 +68,6 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function asString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
-}
-
-export function teamsActivityId(payload: unknown): string {
-  return asString(asRecord(payload).id)
-}
-
-/** The `;messageid=` value of the conversation id: the root of the message's thread. */
-export function teamsConversationMessageId(payload: unknown): string {
-  const conversationId = asString(asRecord(asRecord(payload).conversation).id)
-  const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
-  if (!match?.[1]) return ''
-  try {
-    return decodeURIComponent(match[1])
-  } catch {
-    // Not percent-encoded: the value is the id itself.
-    return match[1]
-  }
 }
 
 /**

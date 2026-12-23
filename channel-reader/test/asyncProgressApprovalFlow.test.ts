@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { noSlackNames } from '../src/__tests__/fixtures/noSlackNames'
 import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../src/types'
 
 interface StreamCall {
@@ -348,6 +349,7 @@ describe('async progress flow — SSE-driven approval', () => {
       channelType: 'slack',
       connect: vi.fn(),
       disconnect: vi.fn(),
+      lookUpNames: noSlackNames,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async () => 'slack-status-1'),
       editMessage: vi.fn(async (_channelId, _messageId, content) => {
@@ -484,6 +486,7 @@ describe('async progress flow — SSE-driven approval', () => {
       channelType: 'slack',
       connect: vi.fn(),
       disconnect: vi.fn(),
+      lookUpNames: noSlackNames,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async () => 'slack-status-reask-1'),
       editMessage,
@@ -929,6 +932,7 @@ describe('async progress flow — SSE-driven approval', () => {
       channelType: 'slack',
       connect: vi.fn(),
       disconnect: vi.fn(),
+      lookUpNames: noSlackNames,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async () => 'slack-status-approval-1'),
       editMessage,
