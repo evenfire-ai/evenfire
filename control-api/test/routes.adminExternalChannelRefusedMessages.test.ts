@@ -5,6 +5,8 @@ import { createApp } from '../src/app.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { signAdminToken } from '../src/utils/auth/adminAuthToken.js'
+import { CONTROL_UI_ADMIN_SESSION_COOKIE } from '../src/utils/auth/sessionCookies.js'
 import { MockGateway } from './mockGateway.js'
 
 const query = vi.hoisted(() => vi.fn())
@@ -74,13 +76,30 @@ describe('GET /admin/communication-channels/:name/refused-messages', () => {
     expect(query).toHaveBeenCalledTimes(1)
   })
 
-  it('answers 401 without an admin session, before it reads the channel', async () => {
+  it('the application answers an administrator, and 401 without a session before it reads the channel', async () => {
     const gateway = new MockGateway('channels')
-    const channelRead = vi.spyOn(gateway, 'getResource')
+    const channelRead = vi
+      .spyOn(gateway, 'getResource')
+      .mockResolvedValue({ metadata: { uid: 'uid-1' }, spec: {} } as never)
+    const app = createApp(gateway as never)
 
-    const response = await request(createApp(gateway as never)).get(`/api/v1${PATH}`)
-
-    expect(response.status).toBe(401)
+    expect((await request(app).get(`/api/v1${PATH}`)).status).toBe(401)
     expect(channelRead).not.toHaveBeenCalled()
+
+    const adminId = '00000000-0000-4000-8000-000000000001'
+    query.mockReset().mockImplementation(async (sql: string) => {
+      if (sql.includes('control_admin_revoked_tokens')) return { rows: [], rowCount: 0 }
+      if (sql.includes('control_admin_users')) {
+        const admin = { id: adminId, role: 'admin', status: 'active', session_version: 0 }
+        return { rows: [admin], rowCount: 1 }
+      }
+      return { rows: sql.includes('listed') ? [] : [{ today: '2026-12-23', days: [] }] }
+    })
+    const response = await request(app)
+      .get(`/api/v1${PATH}`)
+      .set('Cookie', `${CONTROL_UI_ADMIN_SESSION_COOKIE}=${signAdminToken(adminId)}`)
+    expect(response.status).toBe(200)
+    expect(response.body.messages).toEqual([])
+    expect(channelRead).toHaveBeenCalledTimes(1)
   })
 })
