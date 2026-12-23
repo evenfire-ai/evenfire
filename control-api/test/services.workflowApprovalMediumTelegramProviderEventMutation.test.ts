@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { pool, withTransaction } from '../src/db.js'
+import { withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { confirmTelegramProviderEventChallenge } from '../src/services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
@@ -9,8 +9,17 @@ import {
 import { listTelegramApprovalTargets } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
+const mockedQuery = vi.hoisted(() => vi.fn())
+
+// The access check reads the member's exclusions on the pool: nobody is
+// excluded here. Every other pool statement takes the next queued answer.
 vi.mock('../src/db.js', () => ({
-  pool: { query: vi.fn() },
+  pool: {
+    query: (text: string, params?: unknown[]) =>
+      /FROM external_channel_exclusions\s+WHERE user_id = \$1 AND reverted_at IS NULL/.test(text)
+        ? Promise.resolve({ rows: [], rowCount: 0 })
+        : mockedQuery(text, params),
+  },
   withTransaction: vi.fn(),
 }))
 
@@ -20,7 +29,6 @@ vi.mock('../src/services/directory/index.js', () => ({
   listTeams: vi.fn(),
 }))
 
-const mockedQuery = vi.mocked(pool.query) as ReturnType<typeof vi.fn>
 const mockedWithTransaction = vi.mocked(withTransaction)
 const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)

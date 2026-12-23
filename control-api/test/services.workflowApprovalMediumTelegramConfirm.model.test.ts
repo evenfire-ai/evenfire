@@ -230,9 +230,9 @@ function classify(text: string): string {
     return 'lookup'
   if (text.includes('FROM workflow_approval_medium_challenges c') && text.includes('FOR UPDATE'))
     return 'challenge_lock'
-  // The account read joins the exclusions, so it is recognised first.
   if (text.includes('JOIN external_channel_exclusions')) return 'account_exclusion'
-  if (text.includes('FROM external_channel_exclusions')) return 'member_exclusions'
+  if (/FROM external_channel_exclusions\s+WHERE user_id = \$1 AND reverted_at IS NULL/.test(text))
+    return 'member_exclusions'
   if (text.includes('FROM workflow_approval_medium_accounts') && text.includes('user_id <> $3'))
     return 'account_conflict'
   if (text.includes('SET consumed_at = NOW()')) return 'consume'
