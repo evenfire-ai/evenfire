@@ -71,7 +71,10 @@ export async function applyExternalChannelExclusions(db: Pick<DbClient, 'query'>
   if (backfilled) return
 
   // Identities of one key that ended at the same time are all its last ones, as
-  // in readKeyLinkState (services/externalChannelExclusions.ts).
+  // in readKeyLinkState (services/externalChannelExclusions.ts). Like that read,
+  // the window takes `provider_scope_id` as stored, not the normalized
+  // `scope_id`: a Teams tenant stored in two letter cases is two keys here. The
+  // exclusions and the checks for a current link use `scope_id`.
   const inserted = await db.query(`
     WITH identities AS (
       SELECT user_id,
