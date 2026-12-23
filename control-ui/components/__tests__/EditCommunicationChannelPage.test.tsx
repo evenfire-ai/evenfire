@@ -4788,6 +4788,25 @@ describe('settings base', () => {
       expect(server.spec.telegram).toEqual([ALPHA])
     })
 
+    it('leaves a current base for the next save when the read back failed', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      fireEvent.change(botHandle(), { target: { value: '@next_bot' } })
+      server.readFailures = 1
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(screen.queryByText('Beta')).not.toBeInTheDocument())
+      expect(server.readFailures).toBe(0)
+      expect(server.bodies).toHaveLength(1)
+
+      await saveHandle('@third_bot')
+
+      expect(server.bodies).toHaveLength(2)
+      expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@third_bot')
+      expect(server.spec.telegram).toEqual([ALPHA])
+    })
+
     it('saves the unsaved settings of the form too', async () => {
       const server = serveSettings()
       await renderLoadedPage()
