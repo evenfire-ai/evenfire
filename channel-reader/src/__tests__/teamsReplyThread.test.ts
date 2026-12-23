@@ -77,6 +77,7 @@ function chatHandoff(
     providerWorkspaceId: 'tenant-1',
     providerChannelId: conversationId,
     providerConversationId: conversationId,
+    providerThreadRootId: 'activity-1',
     providerReplyToMessageId: 'chat-reply-1',
     ...(providerChannelType === undefined ? {} : { providerChannelType }),
     providerEventId: `teams:tenant-1:${conversationId}:activity-1`,
