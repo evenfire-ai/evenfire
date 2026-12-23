@@ -410,6 +410,40 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
       expect(await identitiesOf(userId)).toEqual([{ id: identityId, origin: 'code', active: true }])
     })
 
+    it('the People list shows a real link by email, then by code in a second channel', async () => {
+      const userId = await insertUser(confirmed.email)
+      setChannels(medium, [userId])
+      const linkedFrom = Date.now()
+      await linkByEmail(medium, confirmed, userId)
+      const linkedUntil = Date.now()
+
+      const person = {
+        userId,
+        name: 'confirm origin user',
+        email: confirmed.email,
+        medium,
+        providerWorkspaceId: SCOPE_ID[medium],
+        providerAccountId: confirmed.accountId,
+        linkedBy: 'email',
+        linkedSince: expect.any(String),
+      }
+      const people = await linkedPeople(medium)
+      expect(people).toEqual([person])
+      const { linkedSince } = people[0]!
+      expect(Date.parse(linkedSince)).toBeGreaterThanOrEqual(linkedFrom)
+      expect(Date.parse(linkedSince)).toBeLessThanOrEqual(linkedUntil)
+      expect(await linkedPeople(medium, OTHER_CHANNEL[medium])).toEqual([])
+
+      const session = await createSession(medium, userId, OTHER_CHANNEL[medium])
+      const answer = await confirmCode(medium, confirmed, session.nonce, OTHER_CHANNEL[medium])
+      expect(answer).toMatchObject({ status: 200, body: { ok: true } })
+
+      // One link stands for both channels, so both show its method and date.
+      const confirmedPerson = { ...person, linkedBy: 'code', linkedSince }
+      expect(await linkedPeople(medium)).toEqual([confirmedPerson])
+      expect(await linkedPeople(medium, OTHER_CHANNEL[medium])).toEqual([confirmedPerson])
+    })
+
     it('a new link by code after an unlink shows its own date', async () => {
       const userId = await insertUser(confirmed.email)
       setChannels(medium, [userId])
