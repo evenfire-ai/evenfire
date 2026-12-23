@@ -118,6 +118,7 @@ function agentPort(primary: SingleTurnProvider, fallback: SingleTurnProvider) {
     mcpManager: null,
     workspaceService: undefined,
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,

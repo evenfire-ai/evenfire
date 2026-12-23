@@ -322,6 +322,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     const mcpCallTool =
       opts.mcpCallTool ?? vi.fn(async () => ({ content: [{ type: 'text', text: 'mcp-tool-ran' }] }))
     agent.setMcpManager({
+      configuredConnectors: () => [],
       getAllTools: () => [
         {
           name: 'srv__gated_action',
@@ -2393,7 +2394,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       } as never,
       'gpt-4o'
     )
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     const sessionProcessor = new SessionProcessor({
       maxConcurrent: 4,
       lifecycle,
@@ -2849,6 +2854,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       'gpt-4o'
     )
     agent.setMcpManager({
+      configuredConnectors: () => [],
       getAllTools: () => [
         {
           name: 'srv__gated_action',

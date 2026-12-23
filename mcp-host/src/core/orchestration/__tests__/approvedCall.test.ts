@@ -393,6 +393,7 @@ describe('the parent resume runs the approved-call sequence', () => {
       workspaceService: undefined,
       modelName: 'claude-test',
       approvalConfig: policy,
+      agentNameProvider: () => undefined,
       approvalConfigProvider: () => ({ effective: policy, hostSpec: policy, hostLoaded: true }),
       coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
       cronScheduler: scheduler,

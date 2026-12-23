@@ -169,7 +169,11 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       } as never,
       'gpt-4o'
     )
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
 
     const sessionProcessor = new SessionProcessor({
       maxConcurrent: 4,
@@ -1120,7 +1124,11 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       } as never,
       'gpt-4o'
     )
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     const sessionProcessor = new SessionProcessor({
       maxConcurrent: 4,
       lifecycle,

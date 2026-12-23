@@ -84,7 +84,11 @@ describe('Approval Flow -- end-to-end integration', () => {
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start() // Required for getState() to aggregate executor states
   })
 

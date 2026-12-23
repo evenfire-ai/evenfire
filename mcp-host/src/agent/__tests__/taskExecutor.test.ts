@@ -53,6 +53,7 @@ import { authorityBindingFromTrustedEdge } from '../../runtime/actionAuthority'
 import { resolveOfficialVisualDeliveryLimits } from '../../visualInput/deliveryLimits'
 import { VisualInputBudget } from '../../visualInput/policy'
 import { resolveProviderWorkflowCallerContext } from '../../workflow/providerWorkflowCallerContextClient'
+import { identityFileReads } from '../../workspace/__tests__/identityFileReads'
 import { TaskExecutor, type TaskExecutorDeps, executionModeForSource } from '../taskExecutor'
 
 vi.mock('../../config', () => ({
@@ -188,6 +189,7 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     } as any,
     mcpManager: {
       getAllTools: () => [],
+      configuredConnectors: () => [],
       callTool: vi.fn(),
       bootstrapUserCatalog: vi.fn(async () => ({
         candidates: 0,
@@ -209,6 +211,7 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     },
     modelName: 'test-model',
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,
@@ -3003,7 +3006,7 @@ describe('TaskExecutor Codex presentation wiring', () => {
       const { executor, deps } = makeExecutor('openai')
       deps.promptCache = new PromptCache()
       deps.workspaceService = {
-        readIdentityFiles: vi.fn(async () => ({ identity: '', soul: '', agents: '', user: '' })),
+        readIdentityFiles: vi.fn(async () => identityFileReads()),
         snapshotDailyLogs: vi.fn(async () => 'daily snapshot'),
       } as any
       executor.conversation.session_key = 'presentation-session'
@@ -4008,7 +4011,10 @@ describe('TaskExecutor hands the system prompt to the loop (R9-14)', () => {
 
   it('T-R9-14f the legacy path builds the prompt over the presented tools, daily logs included', async () => {
     const workspaceService = {
-      assembleSystemPrompt: vi.fn(async () => 'IDENTITY\n\n## Daily Log\nDAILY-LOG-ENTRY'),
+      assembleSystemPrompt: vi.fn(async () => ({
+        prompt: 'IDENTITY\n\n## Daily Log\nDAILY-LOG-ENTRY',
+        identityFiles: identityFileReads({ identity: 'IDENTITY' }),
+      })),
     } as any
     const systemPromptFor = await loopSystemPromptFor(createDeps({ workspaceService }))
 
@@ -4030,12 +4036,7 @@ describe('TaskExecutor hands the system prompt to the loop (R9-14)', () => {
     appConfig.promptCacheEnabled = true
     try {
       const workspaceService = {
-        readIdentityFiles: vi.fn(async () => ({
-          identity: 'IDENTITY-FILE',
-          soul: '',
-          agents: '',
-          user: '',
-        })),
+        readIdentityFiles: vi.fn(async () => identityFileReads({ identity: 'IDENTITY-FILE' })),
         snapshotDailyLogs: vi.fn(async () => 'DAILY-SNAPSHOT-ENTRY'),
       } as any
       const systemPromptFor = await loopSystemPromptFor(

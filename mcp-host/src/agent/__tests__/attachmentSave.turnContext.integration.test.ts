@@ -97,6 +97,7 @@ async function runTask() {
       capability: { state: 'supported', evidence: EVIDENCE },
     })),
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,

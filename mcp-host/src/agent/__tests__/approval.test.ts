@@ -106,7 +106,11 @@ describe('AgentStateMachine -- approval handling', () => {
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start() // Required for getState() to aggregate executor states
   })
 
@@ -656,7 +660,11 @@ describe('AgentStateMachine -- approval handling', () => {
       getProviderType: () => 'openai' as const,
     }
     shortTimeoutAgent.setLLMProvider(mockProvider as any)
-    shortTimeoutAgent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    shortTimeoutAgent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     shortTimeoutAgent.start() // Required for getState() to aggregate executor states
     ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       type: 'need_approval',

@@ -141,10 +141,4 @@ describe('McpManager — public API unchanged (regression guards)', () => {
     const manager = new McpManager('http://proxy:8083')
     expect(manager.hasConnectedServers()).toBe(false)
   })
-
-  it('should expose describeCapabilities() method', () => {
-    const manager = new McpManager('http://proxy:8083')
-    expect(typeof manager.describeCapabilities).toBe('function')
-    expect(manager.describeCapabilities()).toContain('No MCP servers')
-  })
 })

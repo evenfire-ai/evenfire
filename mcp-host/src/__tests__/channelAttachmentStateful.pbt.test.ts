@@ -257,6 +257,7 @@ async function createRealSystem(scheduler: fc.Scheduler): Promise<RealSystem> {
       },
     }))
     agent.setMcpManager({
+      configuredConnectors: () => [],
       getAllTools: () => [
         {
           name: 'srv__pbt_gate',

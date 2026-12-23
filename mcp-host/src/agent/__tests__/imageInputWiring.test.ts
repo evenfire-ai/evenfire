@@ -193,7 +193,11 @@ describe('#654 image-input guard wiring', () => {
     agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
     provider = stubProvider('openai')
     agent.setLLMProvider(provider as never, 'gpt-4o')
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     agent.start()
   })
 
@@ -526,7 +530,11 @@ describe('#654 image-input denial is a structured task error', () => {
     agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
     provider = stubProvider('openai')
     agent.setLLMProvider(provider as never, 'gpt-4o')
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     agent.start()
   })
 

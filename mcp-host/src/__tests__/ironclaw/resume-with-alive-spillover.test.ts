@@ -81,7 +81,7 @@ function makeDeps(
       completeSingleTurnWithTools: vi.fn(),
       getProviderType: () => 'openai' as const,
     } as any,
-    mcpManager: { getAllTools: () => [], callTool: vi.fn() } as any,
+    mcpManager: { getAllTools: () => [], configuredConnectors: () => [], callTool: vi.fn() } as any,
     workspaceService: undefined,
     config: {
       maxTaskDuration: 300000,
@@ -92,6 +92,7 @@ function makeDeps(
     },
     modelName: 'test-model',
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,

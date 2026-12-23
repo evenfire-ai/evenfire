@@ -327,7 +327,8 @@ export class DefaultPromptBuilder implements PromptBuilder {
    * same hashes, which is the invariant the prompt cache relies on.
    *
    * Tier ordering matches `T2.2-prompt-cache.md` §4.1:
-   *   stable  = identity files + daily-log snapshot + runtime metadata
+   *   stable  = identity files + agent facts + daily-log snapshot +
+   *             runtime metadata
    *   context = capabilities contract + workflow-recipe guidance +
    *             MCP server-selection guidance + memory guidance +
    *             helpers guidance
@@ -360,6 +361,9 @@ export class DefaultPromptBuilder implements PromptBuilder {
     }
     if (input.identityFiles.user.trim()) {
       parts.push(`## User Context\n\n${input.identityFiles.user.trim()}`)
+    }
+    if (input.agentFacts.trim()) {
+      parts.push(input.agentFacts.trim())
     }
     if (input.dailyLogSnapshot.trim()) {
       parts.push(`## Daily Log (frozen at session start)\n\n${input.dailyLogSnapshot.trim()}`)

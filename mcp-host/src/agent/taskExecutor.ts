@@ -111,6 +111,11 @@ import {
 } from '../core/orchestration/turnContext'
 import { DefaultReasoningFactory } from '../core/reasoning'
 import {
+  type AgentFactParts,
+  renderAgentFactParts,
+  renderAgentFacts,
+} from '../core/reasoning/agentFacts'
+import {
   CAPABILITY_CONTRACT_TEXT,
   DESKTOP_ENVIRONMENT_HINT,
   DefaultPromptBuilder,
@@ -395,6 +400,8 @@ export interface TaskExecutorDeps {
    * ceiling and the channel cap (switch and approver policy) through this.
    */
   approvalConfigProvider: () => ApprovalConfigSnapshot
+  /** Live name of the Host, for the prompt. Undefined while there is no Host. */
+  agentNameProvider: () => string | undefined
   /** Live helper sub-agents switch. A getter, so a Host edit reaches running executors. Absent means disabled. */
   subAgentsProvider?: () => SubAgentsConfig
   /** Host-wide running-helper counter, shared by every executor of this process. */
@@ -3040,7 +3047,7 @@ export class TaskExecutor {
   /**
    * T2.2 — get-or-build the tiered `SystemPromptParts` for this session.
    * Returns `undefined` when the cache flag is OFF or when no `PromptCache`
-   * / `WorkspaceService` is wired (legacy path stays bit-identical). When
+   * / `WorkspaceService` is wired (`buildSystemIdentity` runs then). When
    * present the parts are looked up by sessionKey; a miss reads the four
    * identity files + a fresh `snapshotDailyLogs(2)` (frozen for the life of
    * this session) and runs the parts through `DefaultPromptBuilder.buildParts`.
@@ -3074,6 +3081,10 @@ export class TaskExecutor {
       // Spawn comes and goes with the Host helper switch between turns.
       tools.some(t => t.name === SPAWN_AGENT_TOOL_NAME),
     ])
+    // Taken before the first await: the key stored with the parts is the key of
+    // the text in them, even when the Host changes during the build.
+    const agentFactParts = this.agentFactParts()
+    const agentFactsKey = JSON.stringify(agentFactParts)
     // R2 — the system prompt embeds the model name, so a cache entry built for a
     // different (e.g. just-swapped) model is a miss: rebuild, but keep the frozen
     // dailyLogSnapshot so the daily-freeze invariant holds.
@@ -3081,7 +3092,8 @@ export class TaskExecutor {
       cached?.parts &&
       cached.model === this.deps.modelName &&
       cached.provider === provider &&
-      cached.toolGuidanceKey === toolGuidanceKey
+      cached.toolGuidanceKey === toolGuidanceKey &&
+      cached.agentFactsKey === agentFactsKey
     )
       return cached.parts
 
@@ -3122,7 +3134,13 @@ export class TaskExecutor {
     }
 
     const parts = builder.buildParts({
-      identityFiles,
+      identityFiles: {
+        identity: identityFiles.identity.content,
+        soul: identityFiles.soul.content,
+        agents: identityFiles.agents.content,
+        user: identityFiles.user.content,
+      },
+      agentFacts: renderAgentFacts(agentFactParts, identityFiles),
       dailyLogSnapshot,
       model: this.deps.modelName,
       provider: this.deps.llmProvider.getProviderType(),
@@ -3140,12 +3158,17 @@ export class TaskExecutor {
     if (this.identityAbortReason !== null) {
       return parts
     }
+    // Not stored, so the next turn reads the files again.
+    if (Object.values(identityFiles).some(file => file.state === 'unreadable')) {
+      return parts
+    }
     this.deps.promptCache.set(sessionKey, {
       parts,
       dailyLogSnapshot,
       model: this.deps.modelName,
       provider,
       toolGuidanceKey,
+      agentFactsKey,
     })
     // P1-005: persist the stable_hash for auditability and so post-eviction
     // rebuilds in the same session can verify identity-files didn't drift.
@@ -3165,11 +3188,20 @@ export class TaskExecutor {
       `You are an AI assistant powered by the ${this.deps.modelName} model (provider: ${providerType}). ` +
       'Use the available tools when needed to help the user.'
 
-    if (this.deps.workspaceService) {
-      const workspaceIdentity = await this.deps.workspaceService.assembleSystemPrompt()
-      return workspaceIdentity ? `${workspaceIdentity}\n\n---\n\n${modelLine}` : modelLine
-    }
-    return modelLine
+    const agentFactParts = this.agentFactParts()
+    const workspace = await this.deps.workspaceService?.assembleSystemPrompt()
+    const agentFacts = renderAgentFacts(agentFactParts, workspace?.identityFiles)
+    return [workspace?.prompt, agentFacts, modelLine].filter(Boolean).join('\n\n---\n\n')
+  }
+
+  /** What this turn tells the agent about itself, read from the live Host and connectors. */
+  private agentFactParts(): AgentFactParts {
+    return renderAgentFactParts({
+      agentName: this.deps.agentNameProvider(),
+      contextDescription: this.deps.mcpManager?.contextDescription,
+      connectors: this.deps.mcpManager?.configuredConnectors() ?? [],
+      externalChannel: isExternalChannelType(this.task.sourceMessage?.channelType),
+    })
   }
 
   /**
