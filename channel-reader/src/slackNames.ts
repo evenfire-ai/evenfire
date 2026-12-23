@@ -62,8 +62,9 @@ export type SlackUserKind = 'person' | 'bot'
 export type SlackMentionKind = SlackUserKind | 'self' | 'channel' | 'user_group' | 'unknown'
 
 /**
- * One replaced mention. `text` is exactly what its token is shown as, with the
- * `@` or `#`. `self` is the account the adapter posts as; `unknown` is an
+ * One replaced mention. `text` is exactly what its token is shown as: a name
+ * with its `@` or `#`, or the text for a channel or group without a name, such
+ * as `a private channel`. `self` is the account the adapter posts as; `unknown` is an
  * account Slack did not say the kind of, which is never called a person.
  * mcp-host refuses a kind it does not know, so a release that adds one deploys
  * mcp-host first.
@@ -254,22 +255,18 @@ export class SlackDeliveryNames {
   }
 
   /**
-   * What one mention token is shown as, and its kind. An account always has a
-   * kind; a channel or a user group has none when it is shown without a name.
+   * What one mention token is shown as, and its kind. The token says that it is
+   * a channel or a user group, so one without a name has its kind too.
    */
   private shown(
     userId: string | undefined,
     channelId: string | undefined,
     tokenLabel: string | undefined
-  ): { text: string; kind: SlackMentionKind | null } {
+  ): SlackMention {
     if (userId) return { text: `@${this.labelOf(userId)}`, kind: this.kindOf(userId) }
-    if (channelId) {
-      const text = this.channelText(channelId, tokenLabel)
-      // `#name`, or `a channel` or `a private channel`, which have no name.
-      return { text, kind: text.startsWith('#') ? 'channel' : null }
-    }
+    if (channelId) return { text: this.channelText(channelId, tokenLabel), kind: 'channel' }
     const group = tokenLabel ? normalizeSlackName(tokenLabel.replace(/^@/, '')) : null
-    return group ? { text: `@${group}`, kind: 'user_group' } : { text: 'a group', kind: null }
+    return { text: group ? `@${group}` : 'a group', kind: 'user_group' }
   }
 
   /**
@@ -295,8 +292,8 @@ export class SlackDeliveryNames {
 
   /**
    * What each mention of `texts` is, given the texts as Slack sent them: the
-   * mentions `replaceMentions` shows by name, each kind and text once, in the
-   * order they appear, the first SLACK_MENTIONS_MAX.
+   * mentions `replaceMentions` replaces, each kind and text once, in the order
+   * they appear, the first SLACK_MENTIONS_MAX.
    */
   mentionsIn(texts: Iterable<string>): SlackMention[] {
     const found = new Map<string, SlackMention>()
@@ -304,7 +301,7 @@ export class SlackDeliveryNames {
       for (const [, userId, channelId, tokenLabel] of original.matchAll(MENTION_TOKEN)) {
         const { text, kind } = this.shown(userId, channelId, tokenLabel)
         const key = `${kind} ${text}`
-        if (kind && !found.has(key) && found.size < SLACK_MENTIONS_MAX) {
+        if (!found.has(key) && found.size < SLACK_MENTIONS_MAX) {
           found.set(key, { kind, text })
         }
       }

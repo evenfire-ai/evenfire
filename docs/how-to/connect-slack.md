@@ -893,8 +893,8 @@ model along with the message, as context only.
   channel is looked up only when a mention of it came without a name.
 
   **What each mention is.** Beside the texts, `channel-reader` tells the agent
-  what each mention shown by name is: a person, a bot, the agent's own app, a
-  channel or a user group. It lists the first 50 of the message and the first 50
+  what each mention is: a person, a bot, the agent's own app, a channel or a user
+  group, also when the channel or group is shown without its name. It lists the first 50 of the message and the first 50
   of a conversation read. Person or bot comes from the same `users.info` answers
   (`is_bot`), and the agent's own app from the `auth.test` call made when the app
   connects, so no extra call is made. An account whose kind Slack did not give

@@ -110,6 +110,7 @@ export const RECORDED_NAMED_DELIVERY = {
     mentions: [
       { kind: 'person', text: '@Bo' },
       { kind: 'channel', text: '#general' },
+      { kind: 'channel', text: 'a private channel' },
       { kind: 'user_group', text: '@ops' },
       { kind: 'unknown', text: '@unnamed account' },
     ],

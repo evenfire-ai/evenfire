@@ -356,8 +356,8 @@ export interface Message {
   channelContext?: SlackChannelContextV1
   /**
    * Slack only: the sender's label; when it differs from `content`, that text
-   * with its mentions replaced by names; and what each mention shown by name
-   * is, when there is one. Sent to mcp-host beside `sender` and `content`,
+   * with its mentions replaced by names; and what each replaced mention is,
+   * when there is one. Sent to mcp-host beside `sender` and `content`,
    * which stay as Slack sent them.
    */
   senderName?: string

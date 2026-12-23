@@ -138,7 +138,8 @@ export type ChannelMentionKind = 'person' | 'bot' | 'self' | 'channel' | 'user_g
 
 /**
  * One mention channel-reader replaced: `text` is what the model reads in its
- * place, such as `@Ana` or `#general`. Other people choose it: quote it.
+ * place, such as `@Ana`, `#general` or, for a channel without a name, `a private
+ * channel`. Other people choose the names: quote it.
  */
 export interface ChannelMention {
   kind: ChannelMentionKind

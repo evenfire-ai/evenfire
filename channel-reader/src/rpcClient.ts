@@ -52,7 +52,7 @@ export interface OutgoingMessage {
   senderName?: string
   /** Slack only: `content` with its mentions as names, when it differs (`Message.readableContent`). */
   readableContent?: string
-  /** Slack only: what the mentions of `readableContent` are, when it has any by name (`Message.mentions`). */
+  /** Slack only: what the mentions of `readableContent` are, when it has any (`Message.mentions`). */
   mentions?: SlackMention[]
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity

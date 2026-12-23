@@ -393,7 +393,12 @@ describe('what each replaced mention is', () => {
       '@ops',
       [{ kind: 'user_group', text: '@ops' }],
     ],
-    ['a user group without a label', '<!subteam^S0GROUP0001>', 'a group', []],
+    [
+      'a user group without a label',
+      '<!subteam^S0GROUP0001>',
+      'a group',
+      [{ kind: 'user_group', text: 'a group' }],
+    ],
     ['a name typed as plain text', 'ask @Ana in #general', 'ask @Ana in #general', []],
     [
       'the same person twice, in the order of the text',
@@ -446,17 +451,17 @@ describe('what each replaced mention is', () => {
   it.each([
     ['a private channel', { name: 'board-only', is_private: true }, 'a private channel'],
     ['a public channel without a name', { is_private: false }, 'a channel'],
-  ])('%s has no entry, and one in its own read when it has a name', async (_name, info, shown) => {
+  ])('%s is a channel, listed with its name in its own read', async (_name, info, shown) => {
     slack.channel = info
     const text = '<#C0PUBLIC001>'
     const elsewhere = await namesOf([text])
     expect(slack.asked).toEqual(['C0PUBLIC001'])
     expect(elsewhere.replaceMentions(text)).toBe(shown)
-    expect(elsewhere.mentionsIn([text])).toEqual([])
+    expect(elsewhere.mentionsIn([text])).toEqual([{ kind: 'channel', text: shown }])
     const own = await namesOf([text], 'C0PUBLIC001')
-    expect(own.mentionsIn([text])).toEqual(
-      'name' in info ? [{ kind: 'channel', text: '#board-only' }] : []
-    )
+    expect(own.mentionsIn([text])).toEqual([
+      { kind: 'channel', text: 'name' in info ? '#board-only' : shown },
+    ])
   })
 
   it('an auth.test answer without a user id leaves this bot a bot', async () => {

@@ -97,7 +97,7 @@ describe('POST /v1/runtime/messages: names built by channel-reader are accepted'
     expect(received.readableContent).toBe(RECORDED_NAMED_DELIVERY.readableContent)
     expect(received.mentions).toEqual(RECORDED_NAMED_DELIVERY.mentions)
     expect(received.channelContext).toEqual(namedSlackChannelContext())
-    expect(received.channelContext?.mentions).toHaveLength(4)
+    expect(received.channelContext?.mentions).toHaveLength(5)
   })
 
   it('both bodies are the ones channel-reader records on the wire', async () => {

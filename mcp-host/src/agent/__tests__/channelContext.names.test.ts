@@ -121,7 +121,7 @@ describe('mention kinds', () => {
     const before = beforeFence(block)
     expect(before[0]).toBe(CHANNEL_CONTEXT_FRAMING_SENTENCE)
     const names = before.indexOf(NAMES_SENTENCE)
-    expect(before.slice(names, names + 10)).toEqual([
+    expect(before.slice(names, names + 11)).toEqual([
       NAMES_SENTENCE,
       MENTIONED_SENTENCE,
       MENTION_KINDS_SENTENCE,
@@ -130,6 +130,7 @@ describe('mention kinds', () => {
       '"#deploys": channel',
       '"@Bo": person',
       '"#general": channel',
+      '"a private channel": channel',
       '"@ops": user group',
       '"@unnamed account": unknown',
     ])

@@ -51,7 +51,7 @@ export const CHANNEL_MENTIONS_MAX = 50
 
 /**
  * Code points of a name channel-reader sends (`senderName`, `authorName`, and
- * the `text` of a mention after its `@` or `#`).
+ * the `text` of a mention after its first character, the `@` or `#` of a name).
  */
 export const CHANNEL_NAME_MAX_CODE_POINTS = 80
 
@@ -95,8 +95,9 @@ export function isChannelName(value: unknown): value is string {
 
 /**
  * A `mentions` list: at most {@link CHANNEL_MENTIONS_MAX} entries of a known
- * kind, whose `text` is one character (`@` or `#`) and a name. Which character
- * stands first is not checked: the text is shown quoted.
+ * kind, whose `text` is one character (`@` or `#`) and a name, or a text without
+ * a name such as `a private channel`. Which character stands first is not
+ * checked: the text is shown quoted.
  */
 export function isChannelMentions(value: unknown): value is ChannelMention[] {
   return (

@@ -83,7 +83,7 @@ describe('the names of a forwarded Slack message', () => {
     }))!
     expect(message.senderName).toBe('Ana López')
     expect(message.readableContent).toBe('see a private channel')
-    expect(message).not.toHaveProperty('mentions')
+    expect(message.mentions).toEqual([{ kind: 'channel', text: 'a private channel' }])
     expect(message).not.toHaveProperty('channelContext')
   })
 
