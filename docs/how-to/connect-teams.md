@@ -404,7 +404,8 @@ mention. This holds whoever writes the message, with or without access to the
 bot. A first message that mentions this bot and another bot starts the thread
 already shared. The thread stays shared for good. A thread is also shared when
 two bots that are both connected to this Evenfire installation follow it.
-Another bot that was named before this bot joined the thread does not count. If
+Another bot that was named before this bot joined the thread, or while Evenfire
+was still checking the mention that makes it join, does not count. If
 the message that names the other bot could not be processed and Teams does not
 deliver it again, the thread is not shared, and the bot goes on answering
 replies there until another bot is named again.
