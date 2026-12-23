@@ -47,11 +47,15 @@ const PROVIDER_TARGET = {
   communicationChannelName: 'teams-cc',
 }
 
-function teamsMessage(handoff: TeamsMessageHandoff): Message {
+function teamsMessage(
+  handoff: TeamsMessageHandoff,
+  channels: CommunicationChannelCRD[] = []
+): Message {
   const reader = new ChannelReader({
     rpcClient: {} as NonNullable<ChannelReaderOptions['rpcClient']>,
     notificationDeliveryClient: null,
     adapters: new Map(),
+    channels,
   })
   const message = (
     reader as unknown as {
@@ -206,6 +210,32 @@ const TEAMS_CHANNEL_THREAD: Record<string, unknown> = {
   },
 }
 
+/** A top-level post of the channel, answered at the top level: neither thread field. */
+const TEAMS_CHANNEL_TOP_LEVEL_MESSAGE: Record<string, unknown> = {
+  content: 'run the report',
+  channelType: 'teams',
+  channelId: '19:channel-1@thread.tacv2',
+  sender: 'teams-user-1',
+  timestamp: '2026-11-30T10:00:00.000Z',
+  messageId: 'activity-3',
+  hostRef: 'test-host',
+  metadata: { serviceUrl: 'https://smba.trafficmanager.net/amer/' },
+  providerIdentity: {
+    medium: 'teams',
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:activity-3',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-cc',
+    },
+  },
+}
+
 const CASES: Array<[string, TeamsMessageHandoff, Record<string, unknown>]> = [
   [
     'a personal chat',
@@ -307,6 +337,31 @@ describe('Teams reply target on the mcp-host payloads (X707)', () => {
       })
     }
   )
+
+  it('a top-level channel post with threads off sends the channel and no thread', async () => {
+    const fetchStub = stubFetch({ success: true, status: 'completed', response: 'ok' })
+    const threadsOff: CommunicationChannelCRD = {
+      name: PROVIDER_TARGET.communicationChannelName,
+      namespace: PROVIDER_TARGET.communicationChannelNamespace,
+      spec: { hostRef: PROVIDER_TARGET.hostRef, teamsSettings: { replyInThreads: false } },
+    }
+
+    await new RPCClient('http://mcp-host.test').sendMessage(
+      teamsMessage(
+        {
+          ...CHANNEL_HANDOFF,
+          providerConversationId: '19:channel-1@thread.tacv2;messageid=activity-3',
+          providerThreadRootId: 'activity-3',
+          providerReplyToMessageId: 'activity-3',
+          providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:activity-3',
+          providerMessageId: 'activity-3',
+        },
+        [threadsOff]
+      )
+    )
+
+    expect(onlyRequest(fetchStub)[1]).toEqual(TEAMS_CHANNEL_TOP_LEVEL_MESSAGE)
+  })
 
   it('D16-T1 (R740): a Teams chat without a reply id sends replyThreadId null', () => {
     const message = teamsMessage(chatHandoff('personal-conversation-1', 'personal'))
@@ -502,9 +557,20 @@ describe('download request for a Teams channel press', () => {
 })
 
 /** Where one Teams request went: the conversation and the message it replies to or edits. */
-type TeamsCall = { method: string; conversation: string; message?: string; text?: string }
+type TeamsCall = {
+  method: string
+  conversation: string
+  message?: string
+  text?: string
+  /** The values of the buttons of a card. */
+  buttons?: string[]
+}
 
-/** A reader over a real TeamsAdapter. `replyInThreads` undefined stores no group. */
+/**
+ * A reader over a real TeamsAdapter. `replyInThreads` is the setting of the
+ * CommunicationChannel; undefined leaves it out. Every linked conversation stores
+ * the opposite in the per-conversation field, which nothing reads.
+ */
 async function placementReader(options: {
   replyInThreads?: boolean
   conversationId?: string
@@ -519,32 +585,38 @@ async function placementReader(options: {
         return Response.json({ access_token: 'fake-test-token', expires_in: 3600 })
       }
       const [, conversation, message] = /conversations\/([^/]+)\/activities(?:\/(.+))?$/.exec(path)!
+      const activity = JSON.parse(String(init?.body)) as {
+        text?: string
+        attachments?: Array<{ content?: { actions?: Array<{ data: { action: string } }> } }>
+      }
+      const actions = activity.attachments?.[0]?.content?.actions
       calls.push({
         method: String(init?.method),
         conversation: decodeURIComponent(conversation!),
         ...(message ? { message: decodeURIComponent(message) } : {}),
-        text: (JSON.parse(String(init?.body)) as { text?: string }).text,
+        text: activity.text,
+        ...(actions ? { buttons: actions.map(action => action.data.action) } : {}),
       })
       return Response.json({ id: `posted-${calls.length}` })
     })
   )
+  const linkedConversation = {
+    channelId: options.conversationId ?? PLACEMENT_CHANNEL,
+    tenantId: 'tenant-1',
+    replyInThreads: options.replyInThreads === false,
+  }
   const channel: CommunicationChannelCRD = {
     name: PROVIDER_TARGET.communicationChannelName,
     namespace: PROVIDER_TARGET.communicationChannelNamespace,
     spec: {
       hostRef: PROVIDER_TARGET.hostRef,
       credentialsSecretRef: { name: 'cc-teams-cc-credentials' },
-      teamsSettings: { appId: 'fixture-teams-app', tenantId: 'tenant-1' },
-      teams:
-        options.replyInThreads === undefined
-          ? []
-          : [
-              {
-                channelId: options.conversationId ?? PLACEMENT_CHANNEL,
-                tenantId: 'tenant-1',
-                replyInThreads: options.replyInThreads,
-              },
-            ],
+      teamsSettings: {
+        appId: 'fixture-teams-app',
+        tenantId: 'tenant-1',
+        ...(options.replyInThreads === undefined ? {} : { replyInThreads: options.replyInThreads }),
+      },
+      teams: [linkedConversation],
     },
   }
   const rpc = {
@@ -565,7 +637,7 @@ async function placementReader(options: {
   await reader.initializeAdapters(
     new Map([[channel.name, { teamsAppPassword: 'fixture-password' }]])
   )
-  return { reader, calls, rpc }
+  return { reader, calls, rpc, channel }
 }
 
 /** Send `handoff` as a chat message and wait for its bubble and its answer. */
@@ -621,21 +693,42 @@ describe('Teams placement of a chat answer', () => {
       replyInThreads: true,
       target: { conversation: inThread('1764500001001'), replyTo: '1764500001001' },
     },
+    {
+      name: 'a message typed at the top level with no setting goes under it',
+      handoff: TYPED_TOP_LEVEL,
+      replyInThreads: undefined,
+      target: { conversation: inThread('1764500001001'), replyTo: '1764500001001' },
+    },
+    {
+      name: 'a message whose root is null with threads off goes to the top level',
+      handoff: { ...TYPED_TOP_LEVEL, providerThreadRootId: null },
+      replyInThreads: false,
+      target: { conversation: PLACEMENT_CHANNEL, replyTo: undefined },
+    },
   ])('$name', async ({ handoff, replyInThreads, target }) => {
     const h = await placementReader({ replyInThreads })
     const run = await chat(h, handoff)
 
     expect(run.bubble).toEqual(target)
     expect(run.answer).toEqual({ conversation: target.conversation, text: 'The answer.' })
-    // The session does not follow the placement.
-    expect(run.session).toMatchObject({
-      channelId: handoff.providerConversationId,
-      threadId: handoff.providerThreadRootId,
+    // The session follows the place: the thread, or the channel without one.
+    expect(run.session.channelId).toBe(target.conversation)
+    expect(run.session.threadId).toBe(
+      target.replyTo === undefined ? undefined : handoff.providerThreadRootId
+    )
+  })
+
+  it('a CommunicationChannel that is not loaded counts as threads on', () => {
+    // `teamsMessage` runs a reader with no channels.
+    expect(teamsMessage(TYPED_TOP_LEVEL)).toMatchObject({
+      channelId: inThread('1764500001001'),
+      threadId: '1764500001001',
+      replyToMessageId: '1764500001001',
     })
   })
 
   it.each(['personal', 'groupChat'])(
-    'a %s chat with threads off keeps its conversation and gets no reply id',
+    'a %s chat with threads off keeps its conversation and its reply id',
     async providerChannelType => {
       const conversationId = 'chat-conversation-1'
       const h = await placementReader({ replyInThreads: false, conversationId })
@@ -644,7 +737,7 @@ describe('Teams placement of a chat answer', () => {
         providerSourceMessageId: 'activity-1',
       })
 
-      expect(run.bubble).toEqual({ conversation: conversationId, replyTo: undefined })
+      expect(run.bubble).toEqual({ conversation: conversationId, replyTo: 'chat-reply-1' })
       expect(run.answer.conversation).toBe(conversationId)
       expect(run.session.threadId).toBeUndefined()
     }
@@ -790,8 +883,9 @@ describe('Teams placement of a workflow result', () => {
       })
 
       expect(sendFileConsent).toHaveBeenCalledTimes(1)
-      expect(h.calls).toMatchObject([{ method: 'POST', conversation: conversationId }])
-      expect(h.calls[0]).not.toHaveProperty('message')
+      expect(h.calls).toMatchObject([
+        { method: 'POST', conversation: conversationId, message: 'chat-reply-1' },
+      ])
     } finally {
       sendFileConsent.mockRestore()
     }
@@ -841,16 +935,16 @@ describe('Teams placement of an enrollment reply', () => {
     message: handoff.providerReplyToMessageId,
   })
 
-  // The confirm answer carries no reply setting: both outcomes read the stored group.
+  // The confirm answer carries no reply setting: both outcomes read the channel's.
   it.each([
-    ['confirmed, stored threads off, top level', confirmed, false, TOP_LEVEL, topLevel],
-    ['confirmed, stored threads off, in a thread', confirmed, false, IN_THREAD, under(IN_THREAD)],
-    ['confirmed, stored threads on, top level', confirmed, true, TOP_LEVEL, under(TOP_LEVEL)],
-    ['confirmed, no stored group, top level', confirmed, undefined, TOP_LEVEL, under(TOP_LEVEL)],
-    ['refused, stored threads off, top level', refused, false, TOP_LEVEL, topLevel],
-    ['refused, stored threads off, in a thread', refused, false, IN_THREAD, under(IN_THREAD)],
-    ['refused, stored threads on, top level', refused, true, TOP_LEVEL, under(TOP_LEVEL)],
-    ['refused, no stored group, top level', refused, undefined, TOP_LEVEL, under(TOP_LEVEL)],
+    ['confirmed, threads off, top level', confirmed, false, TOP_LEVEL, topLevel],
+    ['confirmed, threads off, in a thread', confirmed, false, IN_THREAD, under(IN_THREAD)],
+    ['confirmed, threads on, top level', confirmed, true, TOP_LEVEL, under(TOP_LEVEL)],
+    ['confirmed, no setting, top level', confirmed, undefined, TOP_LEVEL, under(TOP_LEVEL)],
+    ['refused, threads off, top level', refused, false, TOP_LEVEL, topLevel],
+    ['refused, threads off, in a thread', refused, false, IN_THREAD, under(IN_THREAD)],
+    ['refused, threads on, top level', refused, true, TOP_LEVEL, under(TOP_LEVEL)],
+    ['refused, no setting, top level', refused, undefined, TOP_LEVEL, under(TOP_LEVEL)],
   ])('%s', async (name, rpc, replyInThreads, handoff, target) => {
     const h = await placementReader({ replyInThreads, rpc })
     expect(await h.reader.handleTeamsHandoff(handoff)).toEqual({ ok: true })
@@ -875,5 +969,287 @@ describe('Teams placement of an enrollment reply', () => {
     expect(failed.calls).toMatchObject([
       { conversation: handoff.providerConversationId, message: 'activity-1' },
     ])
+  })
+})
+
+/** A typed top-level post of the placement channel, as the approval reader hands it off. */
+function typedAtTopLevel(
+  id: string,
+  content = 'status please',
+  extra: Partial<TeamsMessageHandoff> = {}
+): TeamsMessageHandoff {
+  return { ...producedHandoff({ id, root: id, replyTo: id, source: id }), content, ...extra }
+}
+
+describe('Teams session of a top-level post with threads off', () => {
+  beforeEach(() => {
+    streams.length = 0
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  const inThread = (root: string) => `${PLACEMENT_CHANNEL};messageid=${root}`
+
+  /** Deliver `handoff` and return once its run opened its progress stream. */
+  async function startRun(
+    h: Awaited<ReturnType<typeof placementReader>>,
+    handoff: TeamsMessageHandoff
+  ): Promise<ProgressStreamOptions> {
+    const before = streams.length
+    expect(await h.reader.handleTeamsHandoff(handoff)).toEqual({ ok: true })
+    await h.reader.flushConversationQueues()
+    expect(streams).toHaveLength(before + 1)
+    return streams[before]!
+  }
+
+  function approvingRpc() {
+    let tasks = 0
+    return {
+      sendMessage: vi.fn(async (_message: Message) => ({
+        success: true,
+        status: 'pending',
+        taskId: `task-${++tasks}`,
+      })),
+      getTaskResult: vi.fn(
+        async (_taskId: string): Promise<Record<string, unknown>> => ({
+          success: true,
+          status: 'pending',
+        })
+      ),
+      sendApproval: vi.fn(async (_userId: string, _requestId: string) => ({ success: true })),
+    }
+  }
+
+  const sessionsSent = (rpc: ReturnType<typeof approvingRpc>) =>
+    rpc.sendMessage.mock.calls.map(([message]) => [message.channelId, message.threadId])
+
+  it('is that of the channel for every one of them, and a thread keeps its own', async () => {
+    const rpc = approvingRpc()
+    const h = await placementReader({ replyInThreads: false, rpc })
+    await startRun(h, typedAtTopLevel('1764500002001'))
+    await startRun(h, typedAtTopLevel('1764500002002'))
+    // A reply in the thread of the bot's own top-level answer.
+    await startRun(
+      h,
+      producedHandoff({
+        id: '1764500002003',
+        root: 'posted-1',
+        replyTo: 'posted-1',
+        source: '1764500002003',
+      })
+    )
+
+    expect(sessionsSent(rpc)).toEqual([
+      [PLACEMENT_CHANNEL, undefined],
+      [PLACEMENT_CHANNEL, undefined],
+      [inThread('posted-1'), 'posted-1'],
+    ])
+  })
+
+  it('follows the setting at the time each post arrives', async () => {
+    const rpc = approvingRpc()
+    const h = await placementReader({ replyInThreads: false, rpc })
+    await startRun(h, typedAtTopLevel('1764500002001'))
+    h.channel.spec.teamsSettings!.replyInThreads = true
+    await startRun(h, typedAtTopLevel('1764500002002'))
+    h.channel.spec.teamsSettings!.replyInThreads = false
+    await startRun(h, typedAtTopLevel('1764500002003'))
+
+    expect(sessionsSent(rpc)).toEqual([
+      [PLACEMENT_CHANNEL, undefined],
+      [inThread('1764500002002'), '1764500002002'],
+      [PLACEMENT_CHANNEL, undefined],
+    ])
+  })
+
+  it('its attachments are ingested under the session its run uses', async () => {
+    const download = vi.spyOn(TeamsAdapter.prototype, 'downloadAttachment').mockResolvedValue({
+      ok: true,
+      bytes: Buffer.from('file contents'),
+      filename: 'notes.txt',
+      declaredMediaType: 'text/plain',
+    })
+    const rpc = {
+      ...approvingRpc(),
+      ingestChannelAttachment: vi.fn(async (_meta: Record<string, unknown>) => ({
+        ok: true,
+        attachmentId: 'attachment-1',
+      })),
+    }
+    const h = await placementReader({ replyInThreads: false, rpc })
+    await startRun(
+      h,
+      typedAtTopLevel('1764500002001', 'read this', {
+        kind: 'teams.attachment-message.v1',
+        attachments: [
+          {
+            providerAttachmentId: 'file-1',
+            filename: 'notes.txt',
+            declaredMediaType: 'text/plain',
+            reportedSizeBytes: 13,
+            downloadRef: {
+              provider: 'teams',
+              mode: 'file_download_info',
+              downloadUrl: 'https://contoso.sharepoint.com/sites/docs/notes.txt',
+              uniqueId: 'file-1',
+            },
+          },
+        ],
+      })
+    )
+
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
+    const meta = rpc.ingestChannelAttachment.mock.calls[0]![0]
+    expect(meta.channelId).toBe(PLACEMENT_CHANNEL)
+    expect(meta).not.toHaveProperty('sessionThreadId')
+    expect(sessionsSent(rpc)).toEqual([[PLACEMENT_CHANNEL, undefined]])
+  })
+
+  const suspend = async (stream: ProgressStreamOptions, taskId: string): Promise<void> => {
+    await stream.onSuspended({
+      taskId,
+      requestId: `approval-${taskId}`,
+      displayName: 'Shell',
+      reason: 'approval_required',
+    })
+  }
+
+  it('a bare /approve typed at the top level decides the prompt of an earlier post', async () => {
+    const rpc = approvingRpc()
+    const h = await placementReader({ replyInThreads: false, rpc })
+    await suspend(await startRun(h, typedAtTopLevel('1764500002001', 'run the tool')), 'task-1')
+    await startRun(h, typedAtTopLevel('1764500002002', 'and the weather?'))
+
+    await h.reader.handleTeamsHandoff(
+      typedAtTopLevel('1764500002003', '/approve', { mentionedTargetBot: true })
+    )
+    await h.reader.flushConversationQueues()
+
+    expect(rpc.sendApproval.mock.calls.map(call => call[1])).toEqual(['approval-task-1'])
+    expect(h.calls.at(-1)).toMatchObject({ method: 'POST', conversation: PLACEMENT_CHANNEL })
+    expect(h.calls.at(-1)).not.toHaveProperty('message')
+  })
+
+  it('a run keeps its place when threads are turned on, and a press on its card is answered under it', async () => {
+    const rpc = approvingRpc()
+    const h = await placementReader({ replyInThreads: false, rpc })
+    const stream = await startRun(h, typedAtTopLevel('1764500002001', 'run the tool'))
+    await suspend(stream, 'task-1')
+    const prompt = h.calls.at(-1)!
+    expect(prompt).toMatchObject({
+      method: 'PUT',
+      conversation: PLACEMENT_CHANNEL,
+      message: 'posted-1',
+    })
+    const approve = prompt.buttons!.find(value => value.startsWith('tool:a:'))!
+
+    h.channel.spec.teamsSettings!.replyInThreads = true
+    await h.reader.handleTeamsHandoff({
+      ...producedHandoff({
+        id: 'f:press-approve',
+        root: 'posted-1',
+        replyTo: 'posted-1',
+        source: 'posted-1',
+      }),
+      content: approve,
+    })
+    await h.reader.flushConversationQueues()
+    expect(rpc.sendApproval.mock.calls.map(call => call[1])).toEqual(['approval-task-1'])
+    expect(h.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      conversation: inThread('posted-1'),
+      message: 'posted-1',
+    })
+
+    rpc.getTaskResult.mockResolvedValue({
+      success: true,
+      status: 'completed',
+      response: 'The answer.',
+    })
+    await stream.onTerminal({ taskId: 'task-1', status: 'completed' })
+    expect(h.calls.at(-1)).toEqual({
+      method: 'PUT',
+      conversation: PLACEMENT_CHANNEL,
+      message: 'posted-1',
+      text: 'The answer.',
+    })
+  })
+
+  it.each([
+    [
+      'at the top level is a new top-level message',
+      typedAtTopLevel('1764500002001'),
+      { conversation: PLACEMENT_CHANNEL },
+    ],
+    ['inside a thread is posted in it', TYPED_IN_THREAD, { conversation: inThread(ROOT_ID) }],
+  ])('the result of a task scheduled %s', async (_name, handoff, target) => {
+    const rpc = {
+      ...approvingRpc(),
+      getCronResults: vi.fn(async (): Promise<unknown[]> => []),
+      acknowledgeCronResult: vi.fn(async (_id: string) => undefined),
+    }
+    const h = await placementReader({ replyInThreads: false, rpc })
+    await startRun(h, handoff)
+    const source = rpc.sendMessage.mock.calls[0]![0]
+    // The origin mcp-host's cronManage stores, pinned by
+    // `mcp-host/src/session/__tests__/cronSessionKey.test.ts`.
+    rpc.getCronResults.mockResolvedValue([
+      {
+        id: 'result-1',
+        origin: {
+          channelType: source.channelType,
+          channelId: source.channelId,
+          sender: source.sender,
+          providerTarget: source.providerIdentity!.providerTarget,
+          serviceUrl: source.providerIdentity!.serviceUrl,
+        },
+        response: 'The nightly report.',
+        cronJobId: 'job-1',
+        cronJobName: 'Nightly report',
+        timestamp: new Date().toISOString(),
+      },
+    ])
+    const before = h.calls.length
+    await (h.reader as unknown as { pollCronResults(): Promise<void> }).pollCronResults()
+
+    expect(h.calls.slice(before)).toEqual([
+      { method: 'POST', ...target, text: 'The nightly report.' },
+    ])
+    expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+  })
+
+  // Known gap, the same as in Slack with threads off, in a chat and inside one
+  // thread: a post that waits in the shared session longer than the result poll
+  // never gets its answer. The change that fixes the poll turns this test around.
+  it('known gap: a post that waits more than 30 minutes in the session gets no answer', async () => {
+    vi.useFakeTimers()
+    const rpc = approvingRpc()
+    const h = await placementReader({ replyInThreads: false, rpc })
+    await suspend(await startRun(h, typedAtTopLevel('1764500002001', 'run the tool')), 'task-1')
+    const waiting = await startRun(h, typedAtTopLevel('1764500002002', 'and the weather?'))
+    await waiting.onError('task_not_found_or_expired')
+    expect(h.calls.at(-1)!.text).toBe('Still processing — taking longer than usual…')
+
+    await vi.advanceTimersByTimeAsync(31 * 60 * 1000)
+    const deadlines = vi
+      .mocked(console.warn)
+      .mock.calls.map(call => String(call[0]))
+      .filter(line => line.includes('"result_poll_deadline_reached"'))
+    expect(deadlines.some(line => line.includes('"taskId":"task-2"'))).toBe(true)
+
+    rpc.getTaskResult.mockResolvedValue({
+      success: true,
+      status: 'completed',
+      response: 'The answer.',
+    })
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    expect(h.calls.filter(call => call.text === 'The answer.')).toEqual([])
   })
 })

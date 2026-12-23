@@ -80,8 +80,6 @@ export interface TeamsConfig {
   confirmedAt?: string
   title?: string
   replyOnlyWhenMentioned?: boolean
-  /** Defaults to true. False answers a top-level post at the conversation root; a message in a thread stays in it. */
-  replyInThreads?: boolean
 }
 
 /**
@@ -111,6 +109,11 @@ export interface CommunicationChannelSpec {
     appId?: string
     tenantId?: string
     replyOnlyWhenMentioned?: boolean
+    /**
+     * Whether a top-level post in a Teams channel is answered in its thread. Only
+     * `false` turns it off. A message inside a thread always stays in it.
+     */
+    replyInThreads?: boolean
   }
   teams?: TeamsConfig[]
 }

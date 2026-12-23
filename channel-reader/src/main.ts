@@ -1716,6 +1716,20 @@ export class ChannelReader {
     return Boolean(responseThreadTs)
   }
 
+  /**
+   * Whether a top-level post in a Teams channel is answered in its thread. Only a
+   * stored `false` turns that off; a CommunicationChannel that is not loaded counts
+   * as on.
+   */
+  private teamsRepliesInThreads(providerTarget: ProviderTargetIdentity): boolean {
+    const channel = this.channels.find(
+      item =>
+        item.namespace === providerTarget.communicationChannelNamespace &&
+        item.name === providerTarget.communicationChannelName
+    )
+    return channel?.spec.teamsSettings?.replyInThreads !== false
+  }
+
   private slackMessageFromHandoff(handoff: SlackMessageHandoff): Message | null {
     const providerTarget = handoff.providerTarget
     const { descriptors: attachments, errors: invalidDescriptorErrors } =
@@ -1807,6 +1821,13 @@ export class ChannelReader {
     }
   }
 
+  /**
+   * Decides, once, the session and the place of every reply to this message. A
+   * top-level channel post or press that is not answered in a thread has the
+   * channel as its conversation, no thread and no reply target, so the posts of one
+   * person in the channel share a session. Any other channel message belongs to its
+   * thread, and a chat has no threads.
+   */
   private teamsMessageFromHandoff(handoff: TeamsMessageHandoff): Message | null {
     const providerTarget = handoff.providerTarget
     const { descriptors: attachments, errors: invalidDescriptorErrors } =
@@ -1845,23 +1866,30 @@ export class ChannelReader {
             handoff.providerMessageId.trim() ||
             undefined
         : undefined
-    const replyToMessageId =
-      handoff.providerReplyToMessageId?.trim() || handoff.providerMessageId.trim() || null
     // The hand-off body is parsed JSON, so the declared type is not checked.
     const sourceMessageId =
       typeof handoff.providerSourceMessageId === 'string'
         ? handoff.providerSourceMessageId.trim()
         : ''
+    const insideThread =
+      sessionThreadId !== undefined &&
+      sessionThreadId !== (sourceMessageId || handoff.providerMessageId.trim())
+    const answeredAtTopLevel =
+      handoff.providerChannelType === 'channel' &&
+      !insideThread &&
+      !this.teamsRepliesInThreads(providerTarget)
 
     return {
       channelType: 'teams',
-      channelId: handoff.providerConversationId,
+      channelId: answeredAtTopLevel ? handoff.providerChannelId : handoff.providerConversationId,
       sender: handoff.providerUserId,
       content: handoff.content ?? '',
       timestamp: new Date(),
       messageId: handoff.providerMessageId,
-      ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
-      replyToMessageId,
+      ...(sessionThreadId && !answeredAtTopLevel ? { threadId: sessionThreadId } : {}),
+      replyToMessageId: answeredAtTopLevel
+        ? null
+        : handoff.providerReplyToMessageId?.trim() || handoff.providerMessageId.trim(),
       ...(sourceMessageId ? { sourceMessageId } : {}),
       // Not validated either: without a boolean the message counts as not naming the bot.
       ...(typeof handoff.mentionedTargetBot === 'boolean'
@@ -1907,11 +1935,11 @@ export class ChannelReader {
   ): Promise<void> {
     const adapter = this.adapterForMessage(message)
     if (!adapter) return
-    const replyChannelId = this.replyChannelId(message)
+    const { channelId } = message
     const replyTarget = this.replyTargetMessageId(message)
     if (!this.rpcClient.downloadWorkflowResultByRun) {
       await adapter.sendMessage(
-        replyChannelId,
+        channelId,
         'Workflow result download is not available from this channel.',
         replyTarget
       )
@@ -1923,7 +1951,7 @@ export class ChannelReader {
         channelType: message.channelType,
         workflowRunId,
       })
-      await adapter.sendMessage(replyChannelId, WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT, replyTarget)
+      await adapter.sendMessage(channelId, WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT, replyTarget)
       return
     }
 
@@ -1932,7 +1960,7 @@ export class ChannelReader {
       const attachment = attachments[0]!
       if (message.providerIdentity?.providerChannelType === 'personal') {
         await adapter.sendFileConsent(
-          replyChannelId,
+          channelId,
           attachment,
           {
             workflowRunId,
@@ -1944,7 +1972,7 @@ export class ChannelReader {
       }
       if (attachment.mimeType.split(';', 1)[0]?.toLowerCase() !== 'text/plain') {
         await adapter.sendMessage(
-          replyChannelId,
+          channelId,
           'Open a direct chat with this bot to download the workflow result file.',
           replyTarget
         )
@@ -1955,7 +1983,7 @@ export class ChannelReader {
     const text =
       attachments.length > 0 ? '' : result.response || 'No workflow result file is available.'
     await adapter.sendMessage(
-      replyChannelId,
+      channelId,
       // Slack reads mention markup in plain text: a result must not notify anyone.
       message.channelType === 'slack' ? escapeSlackText(text) : text,
       replyTarget,
@@ -2226,9 +2254,12 @@ export class ChannelReader {
       )
       // An answer at the top level goes to the id without `;messageid=`, and the
       // adapter does not find its service URL under the id with it.
-      const replyChannelId = this.replyChannelId(message)
-      if (replyChannelId !== request.providerConversationId) {
-        this.rememberTeamsConversation(request.providerTarget, replyChannelId, request.serviceUrl)
+      if (message.channelId !== request.providerConversationId) {
+        this.rememberTeamsConversation(
+          request.providerTarget,
+          message.channelId,
+          request.serviceUrl
+        )
       }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
@@ -2522,21 +2553,14 @@ export class ChannelReader {
     const threadRootId = teamsConversationRootId(handoff.providerConversationId)
     const insideThread =
       threadRootId !== undefined && threadRootId !== handoff.providerMessageId?.trim()
-    const inChannel = handoff.providerChannelType === 'channel'
-    // The confirm answer carries no reply setting: a linked conversation keeps
-    // its stored one, and one that is not stored replies in threads.
-    const repliesInThreads =
-      !inChannel ||
-      this.teamsGroupRepliesInThreads(
-        providerTarget,
-        handoff.providerWorkspaceId,
-        handoff.providerChannelId
-      )
     // Only a channel has threads: any other chat is answered in its conversation.
-    const replyChannelId =
-      inChannel && !repliesInThreads && !insideThread
-        ? handoff.providerChannelId
-        : handoff.providerConversationId
+    const answeredAtTopLevel =
+      handoff.providerChannelType === 'channel' &&
+      !insideThread &&
+      !this.teamsRepliesInThreads(providerTarget)
+    const replyChannelId = answeredAtTopLevel
+      ? handoff.providerChannelId
+      : handoff.providerConversationId
     if (replyAdapter instanceof TeamsAdapter) {
       replyAdapter.rememberConversation(handoff.providerConversationId, handoff.serviceUrl)
       if (replyChannelId !== handoff.providerConversationId) {
@@ -2550,9 +2574,9 @@ export class ChannelReader {
         : result.refused && result.error === 'teams_directory_id_missing'
           ? TEAMS_DIRECTORY_ID_MISSING_TEXT
           : 'Teams verification failed. Check that the code is active and try again.',
-      repliesInThreads || (inChannel && insideThread)
-        ? handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
-        : undefined
+      answeredAtTopLevel
+        ? undefined
+        : handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
     )
     return { ok: true }
   }
@@ -3290,9 +3314,9 @@ export class ChannelReader {
     // sender.
     if (msg.channelType !== 'telegram' && !workspaceId) return null
 
-    // The SEND targets msg.channelId, which is what replyChannelId hands every
-    // other outbound Slack call (teamsNoticeConversationId adds the thread in a
-    // Teams channel); only the limiter identity is provider-scoped.
+    // The SEND targets msg.channelId, as every other reply does
+    // (teamsNoticeConversationId adds the thread in a Teams channel); only the
+    // limiter identity is provider-scoped.
     const conversationId = identity?.providerChannelId?.trim() || channelId
     return {
       scope: workspaceId ?? UNRESOLVED_NOTICE_NO_WORKSPACE_KEY,
@@ -3730,50 +3754,10 @@ export class ChannelReader {
       return msg.replyToMessageId !== undefined ? msg.replyToMessageId || undefined : msg.threadId
     }
     if (msg.channelType === 'teams') {
-      if (!this.teamsReplyInThreads(msg)) return undefined
+      if (msg.replyToMessageId === null) return undefined
       return msg.replyToMessageId || msg.threadId || msg.messageId
     }
     return msg.messageId
-  }
-
-  /**
-   * Whether the replies to a Teams message go under a message. A channel message
-   * or press inside a thread is always answered in that thread; the setting of
-   * the channel decides for a top-level one.
-   */
-  private teamsReplyInThreads(msg: Message): boolean {
-    if (msg.channelType !== 'teams') return false
-    const sourceMessageId = msg.sourceMessageId || msg.messageId.trim()
-    if (msg.threadId && msg.threadId !== sourceMessageId) return true
-    return this.teamsGroupRepliesInThreads(
-      msg.providerIdentity?.providerTarget,
-      msg.providerIdentity?.providerWorkspaceId,
-      msg.providerIdentity?.providerChannelId
-    )
-  }
-
-  /** The stored `replyInThreads` of a Teams conversation. One that is not stored replies in threads. */
-  private teamsGroupRepliesInThreads(
-    target: ProviderTargetIdentity | null | undefined,
-    workspaceId: string | null | undefined,
-    providerChannelId: string | null | undefined
-  ): boolean {
-    const channel = this.channels.find(
-      item =>
-        item.namespace === target?.communicationChannelNamespace &&
-        item.name === target?.communicationChannelName
-    )
-    const group = channel?.spec.teams?.find(
-      item => item.channelId === providerChannelId && item.tenantId === workspaceId
-    )
-    return group?.replyInThreads !== false
-  }
-
-  private replyChannelId(msg: Message): string {
-    if (msg.channelType === 'teams' && !this.teamsReplyInThreads(msg)) {
-      return msg.providerIdentity?.providerChannelId || msg.channelId
-    }
-    return msg.channelId
   }
 
   /**
@@ -3868,7 +3852,7 @@ export class ChannelReader {
 
     const taskId = response.taskId
     console.log(`[Main] Async task created: ${taskId}`)
-    const responseChannelId = this.replyChannelId(msg)
+    const responseChannelId = msg.channelId
     const replyTarget = this.replyTargetMessageId(msg)
 
     // The mode is chosen once per run. A Slack run answered in a thread shows
@@ -5014,7 +4998,7 @@ export class ChannelReader {
     try {
       console.log(`[Main] Sending reply to ${originalMessage.channelType}...`)
       const sentMessageId = await adapter.sendMessage(
-        this.replyChannelId(originalMessage),
+        originalMessage.channelId,
         replyContent,
         this.replyTargetMessageId(originalMessage),
         attachments,
@@ -5080,7 +5064,7 @@ export class ChannelReader {
       {
         ...this.slackAnswerPosts({
           adapter,
-          channelId: this.replyChannelId(msg),
+          channelId: msg.channelId,
           replyToMessageId: this.replyTargetMessageId(msg),
           logFields: { messageId: msg.messageId },
         }),

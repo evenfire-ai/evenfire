@@ -2119,11 +2119,13 @@ function sessionFieldsOf(msg: Message): SessionFields {
   }
 }
 
-/** The one Teams pair of the shared vectors; fails loud unless there is exactly one. */
+/** The Teams pair of one thread in the shared vectors; fails loud unless there is exactly one. */
 function theTeamsPair(): SessionKeyVectors['pairs'][number] {
-  const teamsPairs = SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams')
+  const teamsPairs = SESSION_KEY_VECTORS.pairs.filter(
+    pair => pair.a.channelType === 'teams' && pair.a.threadId && pair.b.threadId
+  )
   if (teamsPairs.length !== 1) {
-    throw new Error(`expected one Teams pair in the vectors, found ${teamsPairs.length}`)
+    throw new Error(`expected one Teams thread pair in the vectors, found ${teamsPairs.length}`)
   }
   return teamsPairs[0]
 }
@@ -2131,7 +2133,7 @@ function theTeamsPair(): SessionKeyVectors['pairs'][number] {
 describe('a new prompt retires the entries of its mcp-host session, as the shared vectors group them', () => {
   it('has the pairs to check', () => {
     expect(SESSION_KEY_VECTORS.pairs.length).toBeGreaterThanOrEqual(6)
-    expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams').length).toBe(1)
+    expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.channelType === 'teams').length).toBe(3)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => pair.sameSession)).toBe(true)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => !pair.sameSession)).toBe(true)
   })

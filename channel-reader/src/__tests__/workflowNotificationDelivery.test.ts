@@ -43,6 +43,7 @@ function coordinatorFor(params: {
   delivery: NotificationDelivery
   medium: 'telegram' | 'slack' | 'teams'
   adapter: ChannelAdapter
+  /** The setting of the channel. The linked conversation stores the opposite. */
   teamsReplyInThreads?: boolean
 }) {
   const notificationDeliveryClient = {
@@ -77,12 +78,19 @@ function coordinatorFor(params: {
                   tenantId: params.delivery.providerWorkspaceId || 'tenant-1',
                   ...(params.teamsReplyInThreads === undefined
                     ? {}
-                    : { replyInThreads: params.teamsReplyInThreads }),
+                    : { replyInThreads: !params.teamsReplyInThreads }),
                 },
               ]
             : [],
         ...(params.medium === 'teams'
-          ? { teamsSettings: { tenantId: params.delivery.providerWorkspaceId || 'tenant-1' } }
+          ? {
+              teamsSettings: {
+                tenantId: params.delivery.providerWorkspaceId || 'tenant-1',
+                ...(params.teamsReplyInThreads === undefined
+                  ? {}
+                  : { replyInThreads: params.teamsReplyInThreads }),
+              },
+            }
           : {}),
       },
     },
@@ -561,43 +569,78 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(1)
   })
 
-  it('posts Teams workflow approvals at the root when thread replies are disabled', async () => {
-    const teams = adapter('teams')
-    const providerChannelId = '19:channel-1@thread.tacv2'
-    const { coordinator } = coordinatorFor({
-      delivery: approvalDelivery({
-        medium: 'teams',
-        providerUserId: 'teams-user-1',
-        providerWorkspaceId: 'tenant-1',
-        providerChannelId,
-        payload: {
-          metadata: {
-            workflowTrigger: {
-              conversationId: `${providerChannelId};messageid=root-post-1`,
-              providerBinding: {
-                medium: 'teams',
-                providerChannelId,
-                providerWorkspaceId: 'tenant-1',
-                providerThreadId: 'root-post-1',
-              },
-            },
+  // The `workflowTrigger` of the approval request that mcp-host's trigger tool emits
+  // for a Teams channel message, pinned by
+  // `mcp-host/src/workflow/__tests__/callerContextReplyThread.test.ts`: a message
+  // answered at the top level carries no `providerThreadId`.
+  const TEAMS_CHANNEL_ID = '19:channel-1@thread.tacv2'
+  const teamsChannelTrigger = (root?: string) => ({
+    namespace: 'sandbox-recipes',
+    name: 'due-diligence',
+    caller: 'sandbox-recipes/source-recipe',
+    requesterUserId: '00000000-0000-4000-8000-000000000001',
+    conversationId: root ? `${TEAMS_CHANNEL_ID};messageid=${root}` : TEAMS_CHANNEL_ID,
+    providerBinding: {
+      medium: 'teams' as const,
+      providerChannelId: TEAMS_CHANNEL_ID,
+      providerWorkspaceId: 'tenant-1',
+      ...(root ? { providerThreadId: root } : {}),
+      communicationChannelRef: 'channels/test-channel',
+    },
+  })
+
+  describe.each([
+    ['a thread', 'root-post-1', `${TEAMS_CHANNEL_ID};messageid=root-post-1`, 'root-post-1'],
+    ['the top level', undefined, TEAMS_CHANNEL_ID, undefined],
+  ])('teams place: a run answered in %s', (_place, root, conversation, replyTo) => {
+    const identity = {
+      medium: 'teams' as const,
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: TEAMS_CHANNEL_ID,
+    }
+    const trigger = teamsChannelTrigger(root)
+    const deliveries: Array<[string, NotificationDelivery]> = [
+      [
+        'approval request',
+        approvalDelivery({ ...identity, payload: { metadata: { workflowTrigger: trigger } } }),
+      ],
+      [
+        'result',
+        completedDelivery({
+          ...identity,
+          // Built as control-api/src/db.ts builds it from the approval's workflowTrigger.
+          payload: {
+            providerMedium: 'teams',
+            providerChannelId: TEAMS_CHANNEL_ID,
+            providerWorkspaceId: 'tenant-1',
+            providerConversationId: trigger.conversationId,
+            ...(root ? { providerThreadId: root } : {}),
           },
-        },
-      }),
-      medium: 'teams',
-      adapter: teams,
-      teamsReplyInThreads: false,
+        }),
+      ],
+    ]
+
+    it.each(
+      deliveries.flatMap(([name, delivery]) =>
+        [true, false, undefined].map(setting => [name, setting, delivery] as const)
+      )
+    )('gets its %s there with the setting at %s', async (_name, setting, delivery) => {
+      const teams = adapter('teams')
+      const { coordinator, notificationDeliveryClient } = coordinatorFor({
+        delivery,
+        medium: 'teams',
+        adapter: teams,
+        ...(setting === undefined ? {} : { teamsReplyInThreads: setting }),
+      })
+
+      await coordinator.pollNotifications()
+
+      expect(teams.sendMessage.mock.calls.map(call => [call[0], call[2]])).toEqual([
+        [conversation, replyTo],
+      ])
+      expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(1)
     })
-
-    await coordinator.pollNotifications()
-
-    expect(teams.sendMessage).toHaveBeenCalledWith(
-      providerChannelId,
-      expect.any(String),
-      undefined,
-      undefined,
-      expect.any(Object)
-    )
   })
 
   it('routes notifications through the adapter for the owning CommunicationChannel', async () => {
