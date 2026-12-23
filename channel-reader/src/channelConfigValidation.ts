@@ -1,5 +1,9 @@
 import type { CommunicationChannelCRD } from './types'
 
+/**
+ * Throws on the first invalid Telegram, email or Teams entry. The stored Slack
+ * entries (`spec.slack[]`) are not checked: they cannot stop a channel.
+ */
 export function validateCommunicationChannelConfig(channelCRD: CommunicationChannelCRD): void {
   const { spec, name } = channelCRD
 
@@ -40,42 +44,6 @@ export function validateCommunicationChannelConfig(channelCRD: CommunicationChan
       const emptyEmails = group.emails.filter(e => !e || e.trim() === '')
       if (emptyEmails.length > 0) {
         throw new Error(`Invalid ${label}: emails contains empty values.`)
-      }
-    }
-  }
-
-  if (spec.slack) {
-    for (let i = 0; i < spec.slack.length; i++) {
-      const group = spec.slack[i]
-      const label = `Slack group[${i}] in channel "${name}"`
-
-      if (!group.channelId || group.channelId.trim() === '') {
-        throw new Error(`Invalid ${label}: channelId cannot be empty.`)
-      }
-      const userIds = group.userIds ?? []
-      const userNames = group.userNames ?? []
-      if (userIds.length === 0 && userNames.length === 0) {
-        throw new Error(`Invalid ${label}: userIds or userNames cannot be empty.`)
-      }
-      if (userIds.length > 0) {
-        if (!/^[CDG][A-Z0-9]+$/.test(group.channelId.trim())) {
-          throw new Error(
-            `Invalid ${label}: channelId must be a stable Slack channel ID (C..., D..., or G...) when userIds are configured.`
-          )
-        }
-        if (!group.workspaceId || !/^T[A-Z0-9]+$/.test(group.workspaceId.trim())) {
-          throw new Error(
-            `Invalid ${label}: workspaceId must be a stable Slack team ID (T...) when userIds are configured.`
-          )
-        }
-      }
-      const emptyUserIds = userIds.filter(u => !u || u.trim() === '')
-      if (emptyUserIds.length > 0) {
-        throw new Error(`Invalid ${label}: userIds contains empty values.`)
-      }
-      const emptyUserNames = userNames.filter(u => !u || u.trim() === '')
-      if (emptyUserNames.length > 0) {
-        throw new Error(`Invalid ${label}: userNames contains empty values.`)
       }
     }
   }

@@ -212,6 +212,10 @@ describe('a channel change that needs no other connection', () => {
       ],
     ],
     [
+      'a stored Slack entry has no stable channel id',
+      ([tg, mail, sl, ms]) => [tg!, mail!, withSpec(sl!, { slack: [slackGroup('#general')] }), ms!],
+    ],
+    [
       'the Slack thread setting changes',
       ([tg, mail, sl, ms]) => [
         tg!,
@@ -516,8 +520,8 @@ describe('a channel change that needs other connections', () => {
 
   it('fails on a channel that does not validate, and retries', async () => {
     const world = await running([TG, SL])
-    const invalid = withSpec(SL, { slack: [{ channelId: '', userIds: ['U1'] }] })
-    fireWatch([TG, invalid])
+    const invalid = withSpec(TG, { telegram: [telegramChat('')] })
+    fireWatch([invalid, SL])
     await world.loop.cycle()
 
     const [failed] = world.loop.outcomes
@@ -534,6 +538,24 @@ describe('a channel change that needs other connections', () => {
     await world.loop.cycle()
     expect(world.loop.outcomes[1]).toEqual({ ok: true })
     expectSwapped(world)
+    await world.loop.end()
+  })
+})
+
+describe('a stored list of Slack conversations', () => {
+  it('does not stop a channel with Slack settings when an entry is invalid', async () => {
+    const invalid = withSpec(SL, { slack: [slackGroup('#general'), { channelId: '' }] })
+    const world = await running([TG, invalid])
+
+    expect([...world.before.keys()]).toEqual(['telegram:channels/tg', 'slack:channels/sl'])
+    await expect(world.reader.handleSlackHandoff(slackHandoff('sl', 'C0ANY'))).resolves.toEqual({
+      ok: true,
+    })
+    await world.reader.flushConversationQueues()
+    const slack = world.before.get('slack:channels/sl')!
+    expect(slack.sendMessage.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['C0ANY', 'fixture reply'],
+    ])
     await world.loop.end()
   })
 })
