@@ -313,6 +313,7 @@ test('the fixture carries only generic Slack ids', () => {
     'T00000001',
     'C00000001',
     'U00000001',
+    'U00000002',
     'A0000000A',
     'A0000000B',
     'U0000000A',
@@ -323,8 +324,9 @@ test('the fixture carries only generic Slack ids', () => {
     'T00000002',
     ...CONTEXT_CHANNELS,
   ])
-  const contexts = allDeliveries().map(delivery => {
-    const raw = delivery.payload.event_context.slice(2)
+  const payloads = [...allDeliveries().map(delivery => delivery.payload), fixture.admission.payload]
+  const contexts = payloads.map(payload => {
+    const raw = payload.event_context.slice(2)
     return Buffer.from(raw, 'base64url').toString('utf8')
   })
   const text = [JSON.stringify(fixture), ...contexts].join('\n')
@@ -537,7 +539,8 @@ test("channel-reader's Slack SDK reaches the fake provider through the preload",
       const auth = await client.auth.test()
       const posted = await client.chat.postMessage({ channel: 'C00000009', text: 'working' })
       const updated = await client.chat.update({ channel: posted.channel, ts: posted.ts, text: 'done' })
-      console.log(JSON.stringify({ auth, posted, updated }))
+      const notice = await client.chat.postEphemeral({ channel: posted.channel, user: 'U00000002', text: 'no' })
+      console.log(JSON.stringify({ auth, posted, updated, notice }))
     })().catch(error => { console.error(error); process.exit(1) })`,
     { token: apps.apps.A.token }
   )
@@ -548,6 +551,9 @@ test("channel-reader's Slack SDK reaches the fake provider through the preload",
   assert.match(result.posted.ts, /^\d{10}\.\d{6}$/)
   assert.equal(result.updated.ok, true)
   assert.equal(result.updated.ts, result.posted.ts)
+  // Slack answers chat.postEphemeral with message_ts and no ts.
+  assert.equal(result.notice.ok, true)
+  assert.match(result.notice.message_ts, /^\d{10}\.\d{6}$/)
   // The chat lines name the channel and, for a post, the reply class of its
   // text ('other': not a context-read failure reply), never the text.
   const expectedLines = [
@@ -559,6 +565,8 @@ test("channel-reader's Slack SDK reaches the fake provider through the preload",
     assert.ok(fake.log().includes(`${JSON.stringify(line)}\n`), `${line.event}\n${fake.log()}`)
   }
   assert.equal(fake.log().includes('working'), false, 'no log line holds a message text')
+  assert.equal(evaluator.countNotices('U00000002', fake.log()), 1, fake.log())
+  assert.equal(evaluator.countNotices('U00000001', fake.log()), 0)
 })
 
 test('the preload redirects requests for exactly slack.com and no other', async t => {
@@ -860,6 +868,254 @@ test('zero Provider Event lines is a harness failure, not a red scenario', async
   assert.equal(verdict.exitCode, 2)
   assert.ok(verdict.lines.some(line => /no Provider Event line/.test(line)))
   assert.equal(verdict.lines.some(line => line.startsWith('SCENARIO')), false)
+})
+
+// ---------------------------------------------------------------------------
+// The access checks: the second person's messages, the reading of channel-reader's
+// answer to one of them, and the admin API calls.
+// ---------------------------------------------------------------------------
+
+test('the second person is not the first one, and each message is a new event for app A', async () => {
+  const { userId, payload } = fixture.admission
+  assert.notEqual(userId, HUMAN)
+  assert.notEqual(fixture.workspace.users[userId].email, HUMAN_EMAIL)
+  const apps = fakeAppsConfig()
+  const scenarioIds = (await headRun()).results.deliveries.map(delivery => delivery.providerEventId)
+  const ids = []
+  for (const number of [1, 2, 3, 4]) {
+    let posted
+    const post = async (url, secret, rawBody) => {
+      posted = { url, secret, body: JSON.parse(rawBody.toString('utf8')) }
+      return { status: 200, body: { ok: true } }
+    }
+    const record = await server.sendAdmissionMessage(fixture, apps, RUN_EPOCH, number, post)
+    assert.equal(posted.url, server.webhookUrl(apps, 'A'))
+    assert.equal(posted.secret, apps.apps.A.signingSecret)
+    assert.equal(posted.body.event.user, userId)
+    assert.equal(posted.body.event.text, payload.event.text)
+    assert.equal(posted.body.event.ts, posted.body.event.event_ts)
+    assert.ok(Number(posted.body.event.ts) < RUN_EPOCH)
+    assert.equal(record.providerEventId, server.slackProviderEventId(posted.body))
+    assert.equal(record.verdict, 'handoff')
+    ids.push(record.providerEventId, posted.body.event_id, posted.body.event.ts)
+  }
+  assert.equal(new Set(ids).size, 12, 'every message has its own ids and time')
+  assert.equal(ids.some(id => scenarioIds.includes(id)), false)
+  await assert.rejects(server.sendAdmissionMessage(fixture, apps, RUN_EPOCH, 0), /message number/)
+})
+
+test('the outcome of a message is read only from the lines after its own Provider Event line', () => {
+  const id = 'slack:T00000001:C00000001:own'
+  const own = `[Main]   Provider Event: ${id}`
+  const other = '[Main]   Provider Event: slack:T00000001:C00000001:other'
+  const admitted = '[Main] Forwarding message to mcp-host...'
+  const refused = '[Main] Ignoring unauthorized slack message from U00000002 in C00000001'
+  // The line logCaughtError writes for it (channel-reader/src/safeLog.ts).
+  const readFailed = JSON.stringify({ level: 'warn', msg: 'slack_context_read_failed', reason: 'slack_unavailable' })
+  const noise = `[Main] Duplicate provider message ignored: accepted:channels/lane-slack-a:${id}`
+  const cases = [
+    [[own, noise, admitted], 'admitted'],
+    [[own, noise, refused], 'refused'],
+    [[other, admitted, own, refused], 'refused'],
+    [[other, refused, own, admitted], 'admitted'],
+    [[own, readFailed], 'read-failed'],
+    [[other, readFailed, own, admitted], 'admitted'],
+    [[own], 'none'],
+    [[other, admitted], 'none'],
+    [[admitted, own], 'none'],
+    [[own, other, admitted], 'none'],
+    [[noise, admitted], 'none'],
+    [[own, '[Main] Ignoring unauthorized teams message from x in y'], 'none'],
+    [[], 'none'],
+  ]
+  for (const [lines, outcome] of cases) {
+    assert.equal(evaluator.admissionOutcome({ providerEventId: id }, lines.join('\n')), outcome, lines.join(' | '))
+  }
+  assert.equal(cases.length, 13)
+  assert.throws(() => evaluator.admissionOutcome({}, own), /no providerEventId/)
+})
+
+// runAdminOperation: the program the lane pipes into `node -` of the control-api
+// pod, run the same way against `answer(request)`, an HTTP stand-in for
+// control-api. Returns the requests, the output and the status.
+async function runAdminOperation(operation, input, secret, answer) {
+  const requests = []
+  const api = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      const request = { method: req.method, path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null }
+      requests.push(request)
+      const { status = 200, headers = {}, json } = answer(request)
+      res.writeHead(status, { 'content-type': 'application/json', ...headers })
+      res.end(JSON.stringify(json))
+    })
+  })
+  await new Promise(resolve => api.listen(0, 'localhost', resolve))
+  const args = [path.join(laneDir, 'admin-operations.cjs'), 'program', operation, String(api.address().port)]
+  if (input) args.push(JSON.stringify(input))
+  try {
+    const program = spawnSync(process.execPath, args, { input: secret, encoding: 'utf8' })
+    assert.equal(program.status, 0, program.stderr)
+    const child = spawn(process.execPath, ['-'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => (stdout += chunk))
+    child.stderr.on('data', chunk => (stderr += chunk))
+    child.stdin.end(program.stdout)
+    const status = await new Promise(resolve => child.on('close', resolve))
+    return { requests, stdout, stderr, status }
+  } finally {
+    api.closeAllConnections()
+    await new Promise(resolve => api.close(resolve))
+  }
+}
+
+const SESSION = 'fixture-admin-session'
+const MEMBER_ID = '00000000-0000-4000-8000-000000000002'
+const callsOf = requests => requests.map(({ method, path: url }) => `${method} ${url.replace('/api/v1/admin', '')}`)
+
+test('the admin login sends the credentials in the body and prints the session cookie', async () => {
+  const secret = 'fixture-admin "password" \\ with $signs'
+  const ok = await runAdminOperation('login', null, `admin\0${secret}`, () => ({
+    headers: { 'set-cookie': `control_ui_admin_session=${SESSION}; Path=/; HttpOnly` },
+    json: { me: {} },
+  }))
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.equal(ok.stdout, `${SESSION}\n`)
+  assert.deepEqual(callsOf(ok.requests), ['POST /auth/login'])
+  assert.deepEqual(ok.requests[0].body, { username: 'admin', password: secret })
+  const refused = await runAdminOperation('login', null, `admin\0${secret}`, () => ({
+    status: 401,
+    json: { error: 'Unauthorized' },
+  }))
+  assert.equal(refused.status, 1)
+  assert.equal(refused.stdout, '')
+  assert.equal(refused.stderr, 'admin-operations: POST /api/v1/admin/auth/login: HTTP 401 Unauthorized\n')
+})
+
+// channelApi: a stand-in for the channel routes that stores what the PUT asks for,
+// by the server's rules: `members` replaces the list, `workspace` keeps it.
+function channelApi(access, { applied = true } = {}) {
+  let spec = { hostRef: 'chatllm', access, slack: [{ channelId: 'C00000001' }], credentialsSecretRef: { name: 'x' } }
+  return ({ method, body }) => {
+    if (method === 'GET') return { json: { metadata: { name: 'lane-slack-a' }, spec } }
+    const next = body.accessChange.access
+    spec = { ...body.spec, access: next.mode === 'workspace' ? { ...spec.access, mode: 'workspace' } : next }
+    return { json: { spec, ...(applied ? { accessChangeApplied: true } : {}) } }
+  }
+}
+
+test('set-access saves the channel as the edit page does after an access edit', async () => {
+  const channelPath = '/communication-channels/lane-slack-a'
+  const closing = await runAdminOperation(
+    'set-access',
+    { channel: 'lane-slack-a', mode: 'members' },
+    SESSION,
+    channelApi({ users: ['u1'] })
+  )
+  assert.equal(closing.status, 0, closing.stderr)
+  assert.deepEqual(callsOf(closing.requests), [`GET ${channelPath}`, `PUT ${channelPath}`, `GET ${channelPath}`])
+  for (const request of closing.requests) assert.equal(request.headers.cookie, `control_ui_admin_session=${SESSION}`)
+  assert.deepEqual(closing.requests[1].body, {
+    spec: {
+      hostRef: 'chatllm',
+      access: { mode: 'members', users: [], teams: [] },
+      slack: [{ channelId: 'C00000001' }],
+      credentialsSecretRef: { name: 'x' },
+    },
+    accessChange: {
+      base: { hostRef: 'chatllm', mode: 'members', users: ['u1'], teams: [] },
+      access: { mode: 'members', users: [], teams: [] },
+    },
+  })
+  const opening = await runAdminOperation(
+    'set-access',
+    { channel: 'lane-slack-a', mode: 'workspace' },
+    SESSION,
+    channelApi({ mode: 'members', users: [], teams: [] })
+  )
+  assert.equal(opening.status, 0, opening.stderr)
+  // The list is not sent with `workspace`: the server refuses it.
+  assert.deepEqual(opening.requests[1].body.accessChange, {
+    base: { hostRef: 'chatllm', mode: 'members', users: [], teams: [] },
+    access: { mode: 'workspace' },
+  })
+})
+
+test('set-access fails when the server ignores accessChange, keeps a list or refuses the save', async () => {
+  const input = { channel: 'lane-slack-a', mode: 'workspace' }
+  const ignored = await runAdminOperation('set-access', input, SESSION, channelApi({ users: [] }, { applied: false }))
+  assert.match(ignored.stderr, /did not process accessChange/)
+  const keeps = await runAdminOperation('set-access', input, SESSION, channelApi({ users: ['u1'] }))
+  assert.match(keeps.stderr, /mode workspace, 1 user\(s\) and 0 team\(s\), not workspace with an empty list/)
+  const api = channelApi({ users: [] })
+  const refused = await runAdminOperation('set-access', input, SESSION, request =>
+    request.method === 'PUT'
+      ? { status: 409, json: { error: 'conflict', reason: 'access_base_changed', detail: 'body text' } }
+      : api(request)
+  )
+  assert.equal(
+    refused.stderr,
+    'admin-operations: PUT /api/v1/admin/communication-channels/lane-slack-a: HTTP 409 conflict access_base_changed\n'
+  )
+  for (const result of [ignored, keeps, refused]) {
+    assert.equal(result.status, 1)
+    assert.ok(result.requests.some(request => request.method === 'PUT'), 'witness: the save was sent')
+    assert.equal(result.stdout, '')
+    assert.equal(result.stderr.includes(SESSION), false)
+  }
+})
+
+test('revoke-agent takes one agent and keeps the others, on the state it read', async () => {
+  const input = { userId: MEMBER_ID, agent: 'chatllm' }
+  const revoked = await runAdminOperation('revoke-agent', input, SESSION, ({ method, body }) => ({
+    json:
+      method === 'GET'
+        ? { agentNames: ['chatllm', 'other'], deletedAgentNames: ['gone'] }
+        : { agentNames: body.agentNames },
+  }))
+  assert.equal(revoked.status, 0, revoked.stderr)
+  assert.deepEqual(callsOf(revoked.requests), [`GET /users/${MEMBER_ID}/agents`, `PUT /users/${MEMBER_ID}/agents`])
+  assert.deepEqual(revoked.requests[1].body, {
+    agentNames: ['other'],
+    expectedCurrentAgentNames: ['chatllm', 'other', 'gone'],
+  })
+  const missing = await runAdminOperation('revoke-agent', input, SESSION, () => ({ json: { agentNames: ['other'] } }))
+  assert.equal(missing.status, 1)
+  assert.match(missing.stderr, /does not hold chatllm/)
+  assert.equal(missing.requests.length, 1)
+})
+
+test('create-user prints the id, and retire-user retires only the active user with that email', async () => {
+  const email = 'slack-lane-member-1800000000@evenfire.local'
+  const created = await runAdminOperation('create-user', { email, name: 'Slack lane member' }, SESSION, () => ({
+    status: 201,
+    json: { id: MEMBER_ID, email, name: 'Slack lane member', picture: null },
+  }))
+  assert.equal(created.status, 0, created.stderr)
+  assert.equal(created.stdout, `{"id":"${MEMBER_ID}"}\n`)
+  assert.deepEqual(callsOf(created.requests), ['POST /users'])
+  assert.deepEqual(created.requests[0].body, { email, name: 'Slack lane member' })
+
+  const input = { email, idempotencyKey: 'slack-lane-1800000000' }
+  const near = { id: 'other', email: `x${email}`, lifecycleState: 'active' }
+  const retire = lifecycleState =>
+    runAdminOperation('retire-user', input, SESSION, ({ method }) => ({
+      json:
+        method === 'GET'
+          ? { items: [near, { id: MEMBER_ID, email, lifecycleState }] }
+          : { deleted: true, id: MEMBER_ID },
+    }))
+  const retired = await retire('active')
+  assert.equal(retired.status, 0, retired.stderr)
+  assert.deepEqual(callsOf(retired.requests), [`GET /users?q=${encodeURIComponent(email)}`, `DELETE /users/${MEMBER_ID}`])
+  assert.equal(retired.requests[1].headers['idempotency-key'], input.idempotencyKey)
+  assert.ok(retired.requests[1].body.reason)
+  const none = await retire('retired')
+  assert.equal(none.status, 0, none.stderr)
+  assert.equal(none.stdout, '{"retired":null}\n')
+  assert.equal(none.requests.length, 1, 'witness: the users were read, and nothing was deleted')
 })
 
 // ---------------------------------------------------------------------------
@@ -1708,29 +1964,36 @@ function processAlive(pid) {
   }
 }
 
-// runLane: one lane run in stub mode A. `during(run)` drives the case while the
+// runLane: one lane run in stub mode A, or in `mode` with `files` in the stub
+// directory. `during(run)` drives the case while the
 // lane runs: run.waitMarker(n), run.signal(name), run.closeOutput(), run.exited().
-async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false, during }) {
+async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false, mode = 'A', files = {}, during }) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-lane-signal-'))
   const bin = path.join(work, 'bin')
   const stubDir = path.join(work, 'stub')
   const evidence = path.join(work, 'evidence')
-  for (const dir of [bin, stubDir, evidence]) fs.mkdirSync(dir)
+  const tmp = path.join(work, 'tmp')
+  for (const dir of [bin, stubDir, evidence, tmp]) fs.mkdirSync(dir)
   fs.copyFileSync(stubSource, path.join(bin, 'kubectl'))
   fs.chmodSync(path.join(bin, 'kubectl'), 0o755)
   fs.writeFileSync(path.join(stubDir, 'state.json'), JSON.stringify(state))
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(stubDir, name), text)
   fs.writeFileSync(path.join(stubDir, 'actions'), actions.map(line => `${line}\n`).join(''))
   const env = {
     HOME: process.env.HOME,
     PATH: `${bin}:${process.env.PATH}`,
     SLACK_LANE_STUB_DIR: stubDir,
     SLACK_LANE_STUB_TABLE: probeTablePath,
-    SLACK_LANE_STUB_MODE: 'A',
+    SLACK_LANE_STUB_MODE: mode,
     SLACK_LANE_STUB_IMAGE: fakeImage,
     KUBECONTEXT: LANE_CONTEXT,
     MINIKUBE_PROFILE: LANE_CONTEXT,
     T2_HEALTHCHECK_KILL_GRACE_SECONDS: '300',
     SLACK_LANE_EVIDENCE_DIR: evidence,
+    // A fixture password, and the developer's .env is not read.
+    E2E_DISABLE_CANONICAL_DOTENV: 'true',
+    ADMIN_PASSWORD: 'fixture-admin-password',
+    TMPDIR: `${tmp}/`,
   }
   const outFd = fs.openSync(path.join(work, 'out.txt'), 'w')
   const child = spawn(shell, [lanePath], {
@@ -1758,9 +2021,9 @@ async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false
       child.stdout.destroy()
       child.stderr.destroy()
     },
-    async waitMarker(n) {
+    async waitMarker(n, limit = 30_000) {
       const marker = path.join(stubDir, `marker-${n}`)
-      for (let waited = 0; waited < 30_000; waited += 50) {
+      for (let waited = 0; waited < limit; waited += 50) {
         if (fs.existsSync(marker)) {
           const pid = Number(fs.readFileSync(marker, 'utf8').trim())
           if (pid > 0) return pid
@@ -1768,7 +2031,7 @@ async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false
         if (exit !== null) throw new Error(`the lane exited before marker-${n}`)
         await sleep(50)
       }
-      throw new Error(`no marker-${n} after 30 s`)
+      throw new Error(`no marker-${n} after ${limit} ms`)
     },
   }
   let timer
@@ -1793,8 +2056,9 @@ async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false
     const finalState = JSON.parse(fs.readFileSync(path.join(stubDir, 'state.json'), 'utf8'))
     fs.closeSync(outFd)
     const output = fs.readFileSync(path.join(work, 'out.txt'), 'utf8')
+    const temporary = fs.readdirSync(tmp)
     fs.rmSync(work, { recursive: true, force: true })
-    return { ...result, calls, cleanupLog, state: finalState, output }
+    return { ...result, calls, cleanupLog, state: finalState, output, temporary }
   } catch (error) {
     clearTimeout(timer)
     if (exit === null) process.kill(-child.pid, 'SIGKILL')
@@ -1981,5 +2245,54 @@ test('S22t, S22b, S22p: signals in both attempts, during setup, and with closed 
     }
   }
   assert.equal(subtests.length, shells.length * 7)
+  await Promise.all(subtests)
+})
+
+test('a signal during the access checks still removes the person, the grants and the session', { concurrency: 4 }, async t => {
+  const { results, log, accepted, witness, fake } = await headRun()
+  const files = {
+    'replay.json': `${JSON.stringify(results)}\n`,
+    'channel-reader.log': `${[...log, ...accepted, ...witness].join('\n')}\n`,
+    'fake-slack-provider.log': fake,
+  }
+  const adminLine = '-n control-plane exec deployment/control-api -i -c control-api -- node -'
+  // The user create is the fourth admin call; the second message comes after it.
+  const points = [
+    ['TERM during the user create', 'SIGTERM', `block=3 4 ${adminLine}`],
+    ['INT during the second message', 'SIGINT', 'block=3 2 node /app/server.cjs admission'],
+  ]
+  const subtests = shells.flatMap(shell =>
+    points.map(([name, signal, action]) =>
+      t.test(`${shell}: ${name}`, async () => {
+        const result = await runLane({
+          shell,
+          mode: 'C',
+          files,
+          state: { ...EMPTY_STATE, slackConnected: ['fake_bot_a', 'fake_bot_b'] },
+          actions: [
+            action,
+            `revision=rev-lane 3 ${LINES.crRevisionRead}`,
+            `revision=rev-before 5 ${LINES.crRevisionRead}`,
+          ],
+          async during(run) {
+            await run.waitMarker(1, 60_000)
+            run.signal(signal)
+          },
+        })
+        const why = explain(result)
+        assertEndedByCode(result, EXIT_BY_SIGNAL[signal])
+        assert.equal(result.output.includes('LANE_EXIT='), false, `the lane was stopped\n${why}`)
+        const { admission } = result.state
+        assert.ok(admission.operations.includes('set-access workspace'), `witness: the channel was opened\n${why}`)
+        assert.equal(admission.operations.at(-1), 'retire-user', why)
+        assert.equal(admission.member, undefined, `the person is retired\n${why}`)
+        assert.equal(admission.openedAt, undefined, `the grants are deleted\n${why}`)
+        assert.deepEqual(result.temporary, [], `no session is left on disk\n${why}`)
+        assertRestored(result)
+        assertNoFailLine(result)
+      })
+    )
+  )
+  assert.equal(subtests.length, shells.length * 2)
   await Promise.all(subtests)
 })

@@ -41,11 +41,9 @@ export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabPr
     const id = ++listRequestId.current
     listReadsPending.current += 1
     try {
-      const response = (await apiGet(
-        '/api/v1/admin/communication-channels',
-        {},
-        { signal }
-      )) as { items?: CommunicationChannelItem[] }
+      const response = (await apiGet('/api/v1/admin/communication-channels', {}, { signal })) as {
+        items?: CommunicationChannelItem[]
+      }
       if (!mountedRef.current || id !== listRequestId.current) return
       setChannels(Array.isArray(response.items) ? response.items : [])
       setError('')
@@ -58,9 +56,7 @@ export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabPr
       ) {
         return
       }
-      setError(
-        nextError instanceof Error ? nextError.message : 'Failed to load external channels'
-      )
+      setError(nextError instanceof Error ? nextError.message : 'Failed to load external channels')
     } finally {
       listReadsPending.current -= 1
     }
@@ -128,7 +124,8 @@ export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabPr
   async function deleteChannel(name: string) {
     const ok = await confirm({
       title: `Delete external channel "${name}"?`,
-      message: 'Messages from this channel will no longer be routed to this agent.',
+      message:
+        "Messages from this channel will no longer be routed to this agent. Deleting it does not remove anyone's access to the agent.",
       confirmLabel: 'Delete channel',
       tone: 'danger',
     })
@@ -233,9 +230,7 @@ export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabPr
                       )}
                     </td>
                     <td>
-                      <CommunicationChannelCredentialsBadge
-                        conditions={item.status?.conditions}
-                      />
+                      <CommunicationChannelCredentialsBadge conditions={item.status?.conditions} />
                     </td>
                     <td className="cu-table__cell-actions">
                       <div className="cu-table-actions">

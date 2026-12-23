@@ -47,24 +47,14 @@ function expectProjection(state: unknown, probe: Probe, expectedService: object)
 }
 
 describe('editor session projection', () => {
-  it.each(['googleLogin', 'passwordLogin'] as const)(
-    'projects the active lifetime and exact configured service from %s',
-    async method => {
-      const { service, probe, expectedService } = await harness()
-      const login = vi.fn().mockResolvedValue(testLoginResult('fixture-session', testSessionMe()))
-      probe.authClient = { [method]: login }
-      const state =
-        method === 'googleLogin'
-          ? await service.googleLogin('synthetic-google-token')
-          : await (
-              service as unknown as {
-                passwordLogin(email: string, password: string): Promise<unknown>
-              }
-            ).passwordLogin('user-a@example.test', 'synthetic-password')
-      expect(login).toHaveBeenCalledOnce()
-      expectProjection(state, probe, expectedService)
-    }
-  )
+  it('projects the active lifetime and exact configured service from passwordLogin', async () => {
+    const { service, probe, expectedService } = await harness()
+    const login = vi.fn().mockResolvedValue(testLoginResult('fixture-session', testSessionMe()))
+    probe.authClient = { passwordLogin: login }
+    const state = await service.passwordLogin('user-a@example.test', 'synthetic-password')
+    expect(login).toHaveBeenCalledOnce()
+    expectProjection(state, probe, expectedService)
+  })
 
   it('projects the saved-session restore', async () => {
     const { probe, expectedService } = await harness()
@@ -96,11 +86,11 @@ describe('editor session projection', () => {
     const teamA = testSessionMe()
     const teamB = testSessionMe({ teamId: 'team-b', teamName: 'Team B' })
     probe.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-team-a', teamA)),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-team-a', teamA)),
       switchTeam: vi.fn().mockResolvedValue(testTeamSwitchResult('team-b', 'fixture-team-b')),
       getMe: vi.fn().mockResolvedValue(teamB),
     }
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const epoch = probe.sandboxUiSessionEpoch
     const state = await (
       service as unknown as { switchTeam(teamId: string): Promise<unknown> }

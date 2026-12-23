@@ -1,0 +1,50 @@
+{
+  "description": "Answers of PUT /admin/communication-channels/:name to a save of the channel's access. Read by control-api/test/communicationChannelAccessSave.contract.test.ts, which gets each answer from the route, and by control-ui/lib/__tests__/communicationChannelSave.contract.test.ts, which gives each answer to the code that picks the text of the page. `accepted.body` holds the fields that the route adds to the stored channel.",
+  "accepted": {
+    "status": 200,
+    "body": {
+      "accessChangeApplied": true,
+      "grantedEveryone": { "agent": "agent-a", "users": 7 }
+    }
+  },
+  "refusals": {
+    "access_base_changed": {
+      "status": 409,
+      "body": { "error": "conflict", "reason": "access_base_changed" }
+    },
+    "access_change_required": {
+      "status": 409,
+      "body": {
+        "error": "conflict",
+        "reason": "access_change_required",
+        "message": "This save would give the agent to every active member. Reload the page and save again."
+      }
+    },
+    "resource_changed": {
+      "status": 409,
+      "body": { "error": "conflict", "reason": "resource_changed" }
+    },
+    "access_subject_not_found": {
+      "status": 422,
+      "body": {
+        "error": "access_subject_not_found",
+        "userIds": ["00000000-0000-4000-8000-000000000001"],
+        "teamIds": ["00000000-0000-4000-8000-000000000002"]
+      }
+    },
+    "communication_channel_crd_outdated": {
+      "status": 409,
+      "body": {
+        "code": "communication_channel_crd_outdated",
+        "error": "CommunicationChannel spec.access.mode was not persisted by Kubernetes. Apply the latest clerum-crds before creating or updating this provider."
+      }
+    },
+    "slack_app_check_unavailable": {
+      "status": 503,
+      "body": {
+        "code": "slack_app_check_unavailable",
+        "error": "control-api could not check that no other External channel uses the same Slack app: Slack gave no usable answer, or control-api could not list the other External channels or read the credentials Secret of one of them. This request saved nothing. Try again."
+      }
+    }
+  }
+}

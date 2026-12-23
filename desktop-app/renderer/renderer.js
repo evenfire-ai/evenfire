@@ -9,10 +9,6 @@ const leftViewContentEl = document.getElementById('left-view-content')
 const passwordEmailInput = document.getElementById('password-email')
 const passwordInput = document.getElementById('password-password')
 const passwordLoginBtn = document.getElementById('password-login-btn')
-const passwordLoginSection = document.getElementById('password-login-section')
-const googleTokenInput = document.getElementById('google-id-token')
-const googleLoginBtn = document.getElementById('google-login-btn')
-const googleLoginSection = document.getElementById('google-login-section')
 
 const userLabel = document.getElementById('user-label')
 const teamLabel = document.getElementById('team-label')
@@ -36,17 +32,6 @@ let accessCatalog = null
 let isAuthenticated = false
 let leftNavTab = 'agents'
 let availableConnectors = []
-
-function updateAuthMode() {
-  const hasGoogleToken = String(googleTokenInput.value || '').trim().length > 0
-  if (hasGoogleToken) {
-    passwordLoginSection.classList.add('hidden')
-    googleLoginSection.classList.remove('hidden')
-  } else {
-    passwordLoginSection.classList.remove('hidden')
-    googleLoginSection.classList.add('hidden')
-  }
-}
 
 function setStatus(message, payload) {
   statusEl.textContent = payload ? `${message}\n${JSON.stringify(payload, null, 2)}` : message
@@ -274,20 +259,6 @@ passwordLoginBtn.addEventListener('click', async () => {
   }
 })
 
-googleLoginBtn.addEventListener('click', async () => {
-  try {
-    const idToken = String(googleTokenInput.value || '').trim()
-    if (!idToken) throw new Error('Google ID token is required')
-    await window.clerum.auth.googleLogin(idToken)
-    setStatus('Signed in via Google token.')
-    await refreshSessionUi()
-  } catch (error) {
-    setStatus(`Google login failed: ${error instanceof Error ? error.message : String(error)}`)
-  }
-})
-
-googleTokenInput.addEventListener('input', updateAuthMode)
-
 logoutBtn.addEventListener('click', async () => {
   try {
     await window.clerum.auth.logout()
@@ -380,5 +351,4 @@ refreshSessionUi().catch(error => {
   setStatus(`Startup failed: ${error instanceof Error ? error.message : String(error)}`)
 })
 
-updateAuthMode()
 setLeftNavTab('agents')

@@ -14,7 +14,6 @@ export const CHANNEL_STEP_DETAILS = [
   {
     description: 'Members and teams',
     title: 'Communication access',
-    subtitle:
-      'Choose which members and teams with existing access to this agent can chat through this channel.',
+    subtitle: 'Choose who can talk to this agent through this channel.',
   },
 ] as const

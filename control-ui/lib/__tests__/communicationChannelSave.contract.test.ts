@@ -1,0 +1,94 @@
+import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import {
+  ACCESS_BASE_CHANGED,
+  CHANNEL_CHANGED_WHILE_SAVING,
+  EVERYONE_CHANGE_NOT_PROCESSED,
+  accessSubjectsNotFoundText,
+  grantedEveryoneText,
+} from '@constants/communicationChannelAccess'
+import { formatApiError } from '../api'
+import { type ChannelSaveAnswer, NEW_CHANNEL_ACCESS } from '../communicationChannelAccess'
+import {
+  channelWriteErrorText,
+  channelWriteFailure,
+  unprocessedAccessText,
+} from '../communicationChannelSave'
+
+/** control-api's contract test gets the same answers from the route. */
+type Answer = { status: number; body: Record<string, unknown> }
+const contract = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../tests/contracts/communication-channel-access-save.json'),
+    'utf8'
+  )
+) as {
+  accepted: { status: number; body: ChannelSaveAnswer }
+  refusals: Record<string, Answer>
+}
+
+const UNKNOWN_OUTCOME = 'Reload the page.'
+
+/** The error that the page catches, built by the client's own code. */
+function caught({ status, body }: Answer): Error {
+  const text = JSON.stringify(body)
+  return formatApiError(new Response(text, { status, statusText: 'Status' }), text)
+}
+
+/** What the page shows: its own `text`, or the message of the error when `text` is null. */
+type Reading = { failure: 'refused' | 'unknown'; text: string | null; message?: string }
+const readings: Record<string, Reading> = {
+  access_base_changed: { failure: 'refused', text: ACCESS_BASE_CHANGED },
+  access_change_required: {
+    failure: 'refused',
+    text: null,
+    message:
+      '409 Status - This save would give the agent to every active member. Reload the page and save again.',
+  },
+  resource_changed: { failure: 'refused', text: CHANNEL_CHANGED_WHILE_SAVING },
+  access_subject_not_found: {
+    failure: 'refused',
+    text: accessSubjectsNotFoundText([
+      'user 00000000-0000-4000-8000-000000000001',
+      'team 00000000-0000-4000-8000-000000000002',
+    ]),
+  },
+  // Sent after the write, so the page cannot say that nothing was stored.
+  communication_channel_crd_outdated: {
+    failure: 'unknown',
+    text: null,
+    message:
+      '409 Status - CommunicationChannel spec.access.mode was not persisted by Kubernetes. Apply the latest clerum-crds before creating or updating this provider.',
+  },
+  slack_app_check_unavailable: {
+    failure: 'refused',
+    text: null,
+    message:
+      '503 Status - control-api could not check that no other External channel uses the same Slack app: Slack gave no usable answer, or control-api could not list the other External channels or read the credentials Secret of one of them. This request saved nothing. Try again.',
+  },
+}
+
+describe('what the page makes of the answers of a channel access save', () => {
+  it('has a reading for every refusal of the contract', () => {
+    expect(Object.keys(contract.refusals).length).toBeGreaterThan(0)
+    expect(Object.keys(readings).sort()).toEqual(Object.keys(contract.refusals).sort())
+  })
+
+  it.each(Object.entries(contract.refusals))('reads the refusal %s', (name, answer) => {
+    const error = caught(answer)
+    const { failure, text, message } = readings[name]!
+    expect(channelWriteFailure(error)).toBe(failure)
+    expect(channelWriteErrorText(error, (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME)).toBe(text)
+    if (text === null) expect(error.message).toBe(message)
+  })
+
+  it('reads that the access change was processed and who got the agent', () => {
+    const answer = contract.accepted.body
+    const opened = { ...NEW_CHANNEL_ACCESS, hostRef: 'agent-a' }
+    expect(unprocessedAccessText(opened, answer)).toBeNull()
+    expect(grantedEveryoneText(answer.grantedEveryone!)).toBe('7 members got the agent agent-a.')
+    // An answer without the field is the one the page warns about.
+    expect(unprocessedAccessText(opened, {})).toBe(EVERYONE_CHANGE_NOT_PROCESSED)
+  })
+})

@@ -1,6 +1,6 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -35,6 +35,8 @@ vi.mock('../../lib/api', async () => {
     apiSend: vi.fn().mockResolvedValue({}),
     getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
     getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminTeams: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminUsers: vi.fn().mockResolvedValue({ items: [] }),
   }
 })
 
@@ -118,12 +120,12 @@ const providerRequired = (key: string, provider: string) =>
   answer(400, 'Bad Request', { error: providerRequiredText(key, provider) })
 /**
  * F-CHANGED: the `K8sConflictError` branch of the CommunicationChannel PUT in
- * resources.ts, sent before anything is stored. `formatApiError` keeps the
- * body's `error` as the detail.
+ * resources.ts, sent before anything is stored. The page shows its own text for
+ * the `resource_changed` reason.
  */
 const resourceChanged = () =>
   answer(409, 'Conflict', { error: 'conflict', reason: 'resource_changed' })
-const CHANGED_ERROR = '409 Conflict - conflict'
+const CHANGED_ERROR = 'This channel changed while it was being saved. Save again.'
 /** F-CRD: `sendPrunedProviderSettingError`, resources.ts, sent after the write. */
 const CRD_OUTDATED_TEXT =
   'CommunicationChannel spec.slackSettings.replyInThreads was not persisted by Kubernetes. ' +
@@ -1393,8 +1395,13 @@ describe('prevent removing the last supported channel provider', () => {
     fireEvent.submit(screen.getByRole('button', { name: 'Saving...' }).closest('form')!)
     expect(api.apiSend).toHaveBeenCalledTimes(1)
 
-    failWrite(new Error('fixture write failed'))
-    expect(await screen.findByText('fixture write failed')).toBeVisible()
+    failWrite(
+      api.formatApiError(
+        new Response(null, { status: 400, statusText: 'Bad Request' }),
+        JSON.stringify({ error: 'fixture write failed' })
+      )
+    )
+    expect(await screen.findByText(/fixture write failed/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Actions for Fixture chat' })).toBeEnabled()
     fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value: '' } })
     await user.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
@@ -1494,6 +1501,12 @@ describe('prevent removing the last supported channel provider', () => {
     fireEvent.click(screen.getByRole('button', { name: /Channel.*Name and assign/ }))
     fireEvent.click(screen.getByRole('button', { name: /^Agent\b/i }))
     fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    // Another agent needs another list: this press opens it, the next sends it.
+    await screen.findByRole('tab', { name: /^Members/ })
+    expect(api.apiSend).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled())
+    vi.mocked(api.apiSend).mockResolvedValueOnce({ accessChangeApplied: true })
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
@@ -2561,7 +2574,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
     expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: ${CHANGED_ERROR}.`
+      `Credential changes were saved, but channel settings were not: ${CHANGED_ERROR}`
     )
     expect(saveMessage()).not.toContain('Retry Save')
     expect(navigation.push).not.toHaveBeenCalled()
@@ -2605,7 +2618,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
     expect(saveMessage()).toBe(
-      `Channel settings were not saved: ${CHANGED_ERROR}. Slack Bot User OAuth Token save failed: write failed.`
+      `Channel settings were not saved: ${CHANGED_ERROR} Slack Bot User OAuth Token save failed: write failed.`
     )
     expect(saveMessage()).not.toContain('Retry Save')
     expect(server.keys.has('slack-signing-secret')).toBe(true)
@@ -2623,7 +2636,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(server, 1)).toEqual(['PUT key telegram-bot-token', 'PUT spec'])
     expect(saveMessage()).toBe(
-      `Channel settings were not saved: ${CHANGED_ERROR}. Telegram bot token save failed: ${SERVER_ERROR}.`
+      `Channel settings were not saved: ${CHANGED_ERROR} Telegram bot token save failed: ${SERVER_ERROR}.`
     )
     expect(saveMessage()).not.toContain('Retry Save')
     // Nothing was saved: the stored spec keeps its handle and the page stays.
@@ -2903,7 +2916,18 @@ describe('EditCommunicationChannelPage combined save order', () => {
     return { server, firstBody: lastSpecPutBody() }
   }
 
+  const INCOMPLETE_SAVE =
+    "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+
   function expectedUnknownMessage(variant: UnknownVariant, errorSentence: string): string {
+    if (errorSentence.endsWith(INCOMPLETE_SAVE)) {
+      // Its own next step is to reload, so no "Retry Save" follows it.
+      return variant === 'failed replacement'
+        ? `${errorSentence} Telegram bot token save failed: write failed.`
+        : variant === 'stored replacement'
+          ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}`
+          : errorSentence
+    }
     if (variant === 'failed replacement') {
       return `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again. Telegram bot token save failed: write failed.`
     }
@@ -2945,13 +2969,18 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
   it.each(VARIANTS)('case 15: no answer to the spec PUT, %s', async variant => {
     const { server, firstBody } = await unknownSpecOutcome(variant, noAnswer)
-    await expectUnknownOutcome(server, variant, firstBody, api.REQUEST_TIMED_OUT_MESSAGE)
+    await expectUnknownOutcome(
+      server,
+      variant,
+      firstBody,
+      `Request timed out. Check that Control API is reachable. ${INCOMPLETE_SAVE}`
+    )
   })
 
   /** The two 500 bodies of control-api's error handler (`control-api/src/http/errorHandler.ts`,
    *  unhandled error): production sends no `message`, other environments send the
-   *  error's message. The second body's `message` is synthetic: the status text
-   *  with a final period, to pin the single period before "Retry Save". */
+   *  error's message. The page shows the message as one sentence, so
+   *  both give the same text with one final period. */
   const SERVER_ERROR_BODIES: [string, Record<string, unknown>][] = [
     ['production body', { error: 'Internal Server Error', correlationId: 'fixture-correlation' }],
     [
@@ -2974,7 +3003,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
       server,
       variant as UnknownVariant,
       firstBody,
-      '500 Internal Server Error - Internal Server Error.'
+      `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`
     )
   })
 
@@ -3048,14 +3077,14 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(navigation.push).not.toHaveBeenCalled()
   })
 
-  it('a 503 of the spec PUT without the Slack app check code is an unknown outcome that offers Retry Save', async () => {
+  it('a 503 of the spec PUT without the Slack app check code is an unknown outcome that says to reload', async () => {
     const plain503 = () => answer(503, 'Service Unavailable', { error: 'Service Unavailable' })
     const { server, firstBody } = await unknownSpecOutcome('stored replacement', plain503)
     await expectUnknownOutcome(
       server,
       'stored replacement',
       firstBody,
-      '503 Service Unavailable - Service Unavailable.'
+      `503 Service Unavailable - Service Unavailable. ${INCOMPLETE_SAVE}`
     )
   })
 
@@ -3502,7 +3531,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(saveMessage()).not.toContain('Retry Save')
   })
 
-  it('an unknown spec outcome keeps its Retry sentence and adds the failure sentence', async () => {
+  it('an unknown spec outcome says to reload and adds the failure sentence', async () => {
     const server = await loadPage()
     changeSetting()
     replaceSlackToken()
@@ -3514,7 +3543,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
     expect(saveMessage()).toBe(
-      `Channel settings may not have been saved: ${SERVER_ERROR}. Retry Save to send them again. ` +
+      `${SERVER_ERROR}. ${INCOMPLETE_SAVE} ` +
         `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`
     )
   })
@@ -3590,5 +3619,733 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(saveMessage()).toBe(
       `Telegram bot token save failed: 409 Conflict - ${foreignSecretRefText(CHANNEL, 'shared-credentials')}`
     )
+  })
+})
+
+describe('EditCommunicationChannelPage — who can talk to the agent', () => {
+  const NAME = 'access-channel'
+  const PATH = `/api/v1/admin/communication-channels/${NAME}`
+  const EVERYONE = 'Everyone in Evenfire'
+  const SELECTED = 'Only selected members and teams'
+  const CONFIRM = 'Save and give access'
+  const holdersFailed = (agent: string) =>
+    `Could not load who has the agent ${agent}. Reload the page.`
+  const INCOMPLETE_SAVE =
+    "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+
+  type Access = { mode?: string; users: string[]; teams: string[] }
+  type Base = { hostRef: string; mode: string; users: string[]; teams: string[] }
+  type AccessChange = {
+    base?: Base
+    access?: { mode: string; users?: string[]; teams?: string[] }
+    grantUsers?: string[]
+    grantTeams?: string[]
+  }
+  type PutBody = {
+    spec: ChannelSpec & { hostRef: string; access: Access }
+    accessChange: AccessChange
+  }
+
+  function person(id: string) {
+    return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
+  }
+  function failure(status: number, body: Record<string, unknown>, statusText = '') {
+    return api.formatApiError(new Response(null, { status, statusText }), JSON.stringify(body))
+  }
+
+  /**
+   * The channel route as the save contract states it: without `access` the
+   * stored agent, mode and list stay; with it they are replaced after `base`
+   * matched. `holders` receives the people of `grantUsers`.
+   */
+  function serveChannel(hostRef: string, access: Access) {
+    const server = {
+      hostRef,
+      access,
+      holders: { 'agent-a': ['a1', 'a2'], 'agent-b': ['b1'] } as Record<string, string[]>,
+      settings: {
+        telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+        telegram: [{ channelId: 'chat-1', title: 'Fixture chat', chatType: 'private' }],
+      } as ChannelSpec,
+      readFailures: 0,
+      putFailure: null as Error | null,
+      processesAccess: true,
+    }
+    navigation.params = { name: NAME }
+    vi.mocked(api.apiGet).mockImplementation(async (path, _query, options) => {
+      if (path === '/api/v1/admin/hosts') {
+        return { items: ['agent-a', 'agent-b'].map(name => ({ metadata: { name } })) }
+      }
+      if (path === `${PATH}/credentials`) return { keys: ['telegram-bot-token'] }
+      if (path !== PATH) return { items: [] }
+      if (!options?.signal && server.readFailures > 0) {
+        server.readFailures -= 1
+        throw new Error('read failed')
+      }
+      return {
+        item: {
+          metadata: { name: NAME, namespace: 'channels' },
+          spec: structuredClone({
+            ...server.settings,
+            hostRef: server.hostRef,
+            access: server.access,
+          }),
+        },
+      }
+    })
+    vi.mocked(api.apiSend).mockImplementation(async (method, path, body) => {
+      if (method !== 'PUT' || path !== PATH) return {}
+      if (server.putFailure) throw server.putFailure
+      const { spec, accessChange } = structuredClone(body as PutBody)
+      const { hostRef: nextHost, access: nextAccess, ...settings } = spec
+      if (!server.processesAccess) {
+        server.settings = settings
+        server.hostRef = nextHost
+        server.access = nextAccess
+        return {}
+      }
+      const { base, access: chosen, grantUsers = [] } = accessChange
+      let grantedEveryone: { agent: string; users: number } | undefined
+      if (chosen) {
+        const stored = {
+          hostRef: server.hostRef,
+          mode: server.access.mode ?? 'members',
+          users: [...server.access.users].sort(),
+          teams: [...server.access.teams].sort(),
+        }
+        const seen = { ...base!, users: [...base!.users].sort(), teams: [...base!.teams].sort() }
+        if (JSON.stringify(stored) !== JSON.stringify(seen)) {
+          throw failure(409, { error: 'conflict', reason: 'access_base_changed' })
+        }
+        if (chosen.mode === 'workspace') {
+          if (stored.mode !== 'workspace' || stored.hostRef !== nextHost) {
+            grantedEveryone = { agent: nextHost, users: 5 }
+          }
+          const kept = stored.hostRef === nextHost ? server.access : { users: [], teams: [] }
+          server.access = { mode: 'workspace', users: kept.users, teams: kept.teams }
+        } else {
+          server.access = { mode: 'members', users: chosen.users!, teams: chosen.teams! }
+        }
+        server.hostRef = nextHost
+        server.holders[nextHost] = [...new Set([...server.holders[nextHost], ...grantUsers])]
+      }
+      server.settings = settings
+      return { accessChangeApplied: true, ...(grantedEveryone ? { grantedEveryone } : {}) }
+    })
+    vi.mocked(api.getAgentUsers).mockImplementation(async agent => ({
+      items: server.holders[agent].map(person),
+      activeMembersWithoutAgent: 5,
+    }))
+    vi.mocked(api.getAgentTeams).mockResolvedValue({ items: [] })
+    vi.mocked(api.getAdminUsers).mockResolvedValue({
+      items: ['a1', 'a2', 'b1', 'x1'].map(id => ({
+        ...person(id),
+        picture: null,
+        activeTeamCount: 0,
+      })),
+    })
+    vi.mocked(api.getAdminTeams).mockResolvedValue({ items: [] })
+    return server
+  }
+
+  afterEach(() => {
+    vi.mocked(api.apiSend).mockReset().mockResolvedValue({})
+    vi.mocked(api.getAgentUsers).mockReset().mockResolvedValue({ items: [] })
+    vi.mocked(api.getAgentTeams).mockReset().mockResolvedValue({ items: [] })
+    vi.mocked(api.getAdminUsers).mockReset().mockResolvedValue({ items: [] })
+    vi.mocked(api.getAdminTeams).mockReset().mockResolvedValue({ items: [] })
+  })
+
+  function puts(): PutBody[] {
+    return vi
+      .mocked(api.apiSend)
+      .mock.calls.filter(([method, path]) => method === 'PUT' && path === PATH)
+      .map(call => call[2] as PutBody)
+  }
+  const saveButton = () => screen.getByRole('button', { name: 'Save changes' })
+  const openStep = (name: RegExp) => fireEvent.click(screen.getByRole('button', { name }))
+  const AGENT_STEP = /Name and assign/
+  const PROVIDER_STEP = /Connection and credentials/
+  const ACCESS_STEP = /Members and teams/
+  async function openAccessStep() {
+    await renderLoadedPage()
+    openStep(ACCESS_STEP)
+    await screen.findByRole('radiogroup', { name: 'Who can talk to this agent' })
+    await waitFor(() => expect(screen.queryByText('Loading members...')).not.toBeInTheDocument())
+  }
+  function chooseAgent(name: string) {
+    openStep(AGENT_STEP)
+    fireEvent.click(screen.getByRole('button', { name: /^Agent\b/i }))
+    fireEvent.click(screen.getByRole('option', { name }))
+  }
+  function changeSetting(value = '@other_bot') {
+    openStep(PROVIDER_STEP)
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value } })
+  }
+  async function pressSave() {
+    await waitFor(() => expect(saveButton()).toBeEnabled())
+    fireEvent.click(saveButton())
+  }
+  async function deleteFixtureConversation() {
+    openStep(PROVIDER_STEP)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
+  }
+  const left = () => waitFor(() => expect(navigation.push).toHaveBeenCalledTimes(1))
+
+  it('sends the shown access, the loaded one and the marks after a list edit', async () => {
+    serveChannel('agent-a', { users: ['a1'], teams: ['team-x'] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person x1' }))
+    await pressSave()
+    await left()
+    expect(puts()).toHaveLength(1)
+    expect(puts()[0].accessChange).toEqual({
+      base: { hostRef: 'agent-a', mode: 'members', users: ['a1'], teams: ['team-x'] },
+      access: { mode: 'members', users: ['a1', 'x1'], teams: ['team-x'] },
+      grantUsers: ['x1'],
+      grantTeams: [],
+    })
+    // An older server stores the list from the spec.
+    expect(puts()[0].spec.access).toEqual({
+      mode: 'members',
+      users: ['a1', 'x1'],
+      teams: ['team-x'],
+    })
+  })
+
+  it('does not save with Enter in the search of members', async () => {
+    const user = userEvent.setup()
+    serveChannel('agent-a', { users: ['x1'], teams: [] })
+    await openAccessStep()
+    await user.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+    await waitFor(() => expect(saveButton()).toBeEnabled())
+    await user.type(screen.getByRole('textbox', { name: 'Search members...' }), 'a1{Enter}')
+    expect(puts()).toHaveLength(0)
+
+    // The same form saves with its button.
+    await user.click(saveButton())
+    await left()
+    expect(puts()).toHaveLength(1)
+  })
+
+  it('can save when "Give access" is the only change', async () => {
+    const server = serveChannel('agent-a', { users: ['x1'], teams: [] })
+    await openAccessStep()
+    expect(saveButton()).toBeDisabled()
+    fireEvent.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+    await pressSave()
+    await left()
+    expect(puts()[0].accessChange).toMatchObject({
+      access: { mode: 'members', users: ['x1'], teams: [] },
+      grantUsers: ['x1'],
+    })
+    expect(server.holders['agent-a']).toContain('x1')
+  })
+
+  it('keeps the access another writer stored when only settings were edited', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await renderLoadedPage()
+    server.access = { mode: 'members', users: ['a1', 'a2'], teams: ['team-x'] }
+    changeSetting()
+    await pressSave()
+    await left()
+    expect(puts()[0].accessChange).toEqual({})
+    // The loaded access travels in the spec for an older server only.
+    expect(puts()[0].spec).toMatchObject({
+      hostRef: 'agent-a',
+      access: { mode: 'members', users: ['a1'], teams: [] },
+      telegramSettings: { botHandle: '@other_bot' },
+    })
+    expect(server.access.users).toEqual(['a1', 'a2'])
+  })
+
+  it('asks to reload when the stored access changed under an access edit', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    server.access = { mode: 'members', users: ['x1'], teams: [] }
+    await pressSave()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved."
+    )
+    expect(puts()).toHaveLength(1)
+    expect(server.access.users).toEqual(['x1'])
+    // The edit stays on the page.
+    expect(screen.getByRole('button', { name: 'Remove Person a2' })).toBeVisible()
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [
+      'the channel changed while saving',
+      () => failure(409, { error: 'conflict', reason: 'resource_changed' }),
+      'This channel changed while it was being saved. Save again.',
+    ],
+    [
+      'a person was deleted',
+      () => failure(422, { error: 'access_subject_not_found', userIds: ['a2'], teamIds: [] }),
+      'The channel was not saved: Person a2 is no longer active or was deleted. Remove them from the list and save again.',
+    ],
+    [
+      'the server failed',
+      () => failure(500, { error: 'Internal Server Error' }, 'Internal Server Error'),
+      `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`,
+    ],
+    [
+      'no answer came',
+      () => new Error(api.REQUEST_TIMED_OUT_MESSAGE),
+      `Request timed out. Check that Control API is reachable. ${INCOMPLETE_SAVE}`,
+    ],
+  ])('keeps the edits and says what to do when %s', async (_label, error, text) => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    server.putFailure = error()
+    await pressSave()
+    expect((await screen.findByRole('alert')).textContent).toBe(text)
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+
+    server.putFailure = null
+    await pressSave()
+    await left()
+    expect(puts()[1]).toEqual(puts()[0])
+  })
+
+  it('says that credentials were saved when the channel was not', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    openStep(PROVIDER_STEP)
+    fireEvent.change(screen.getByLabelText('Telegram bot token'), {
+      target: { value: 'fake-token' },
+    })
+    server.putFailure = failure(409, { error: 'conflict', reason: 'access_base_changed' })
+    await pressSave()
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      "Credential changes were saved, but channel settings were not: This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved."
+    )
+    expect(puts()).toHaveLength(1)
+  })
+
+  describe('deleting a conversation', () => {
+    it('leaves the access edits unsaved, and the next Save sends them', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+      await deleteFixtureConversation()
+      await waitFor(() => expect(screen.queryByText('Fixture chat')).not.toBeInTheDocument())
+      expect(puts()[0]).toMatchObject({
+        spec: { access: { mode: 'members', users: ['a1'], teams: [] } },
+        accessChange: {},
+      })
+      expect(server.access.users).toEqual(['a1'])
+
+      await pressSave()
+      await left()
+      expect(puts()[1].accessChange).toMatchObject({
+        base: { users: ['a1'] },
+        access: { users: ['a1', 'a2'] },
+      })
+    })
+
+    it('shows the cause and to reload when nothing says whether it was stored', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      server.putFailure = failure(500, { error: 'Internal Server Error' }, 'Internal Server Error')
+      await deleteFixtureConversation()
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`
+      )
+      expect(puts()).toHaveLength(1)
+      expect(screen.getByText('Fixture chat')).toBeInTheDocument()
+    })
+
+    it('does not learn the access another writer stored, so a later edit is refused', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      server.access = { mode: 'members', users: ['x1'], teams: [] }
+      await deleteFixtureConversation()
+      await waitFor(() => expect(screen.queryByText('Fixture chat')).not.toBeInTheDocument())
+      expect(server.access.users).toEqual(['x1'])
+
+      openStep(ACCESS_STEP)
+      fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+      await pressSave()
+      expect(await screen.findByRole('alert')).toHaveTextContent(/Reload the page/)
+      expect(server.access.users).toEqual(['x1'])
+    })
+
+    it.each([true, false])(
+      'keeps the access state when its read-back fails (access edited: %s)',
+      async edited => {
+        const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+        await openAccessStep()
+        if (edited) fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+        server.readFailures = 1
+        // The page falls back to the channel list only on its first load.
+        await deleteFixtureConversation()
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+          /the authoritative refresh failed/
+        )
+        await pressSave()
+        await left()
+        expect(
+          puts()
+            .slice(1)
+            .map(put => put.accessChange.access)
+        ).toEqual(edited ? [{ mode: 'members', users: ['a1', 'a2'], teams: [] }] : [])
+      }
+    )
+  })
+
+  describe('opening to everyone', () => {
+    it('asks first, grants, and reports the number of the answer', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      await pressSave()
+      const dialog = await screen.findByRole('alertdialog', { name: 'Give agent-a to everyone?' })
+      expect(dialog).toHaveAccessibleDescription(/^5 members who do not have the agent agent-a/)
+      expect(puts()).toHaveLength(0)
+      expect(screen.getByRole('radio', { name: SELECTED, hidden: true })).toBeDisabled()
+
+      fireEvent.click(within(dialog).getByRole('button', { name: CONFIRM }))
+      await left()
+      expect(puts()).toHaveLength(1)
+      expect(puts()[0].accessChange).toEqual({
+        base: { hostRef: 'agent-a', mode: 'members', users: ['a1'], teams: [] },
+        access: { mode: 'workspace' },
+      })
+      expect(server.access).toEqual({ mode: 'workspace', users: ['a1'], teams: [] })
+      expect(screen.getByRole('status')).toHaveTextContent('5 members got the agent agent-a.')
+    })
+
+    it('drops the failed load of the holders once the question could read them', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('500 Internal Server Error'))
+      await openAccessStep()
+      expect(await screen.findByText(holdersFailed('agent-a'))).toBeVisible()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      await pressSave()
+      fireEvent.click(
+        within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+      )
+      await waitFor(() =>
+        expect(screen.queryByText(holdersFailed('agent-a'))).not.toBeInTheDocument()
+      )
+      expect(saveButton()).toHaveFocus()
+    })
+
+    it('does not load the holders again when they arrived while the question was open', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('500 Internal Server Error'))
+      await openAccessStep()
+      expect(await screen.findByText(holdersFailed('agent-a'))).toBeVisible()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      const holderLoads = () =>
+        vi.mocked(api.getAgentUsers).mock.calls.filter(([, options]) => options?.signal)
+      const cancel = async () =>
+        fireEvent.click(
+          within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+        )
+
+      // The first question starts a retry, held until the second one is open.
+      const answer = await vi.mocked(api.getAgentUsers)('agent-a')
+      let arrive!: (value: typeof answer) => void
+      await pressSave()
+      await screen.findByRole('alertdialog')
+      vi.mocked(api.getAgentUsers).mockReturnValueOnce(
+        new Promise(resolve => {
+          arrive = resolve
+        })
+      )
+      await cancel()
+      await waitFor(() => expect(holderLoads()).toHaveLength(2))
+      await pressSave()
+      await screen.findByRole('alertdialog')
+      expect(screen.getByText(holdersFailed('agent-a'))).toBeInTheDocument()
+      await act(async () => arrive(answer))
+      expect(screen.queryByText(holdersFailed('agent-a'))).not.toBeInTheDocument()
+
+      await cancel()
+      await waitFor(() => expect(saveButton()).toHaveFocus())
+      expect(holderLoads()).toHaveLength(2)
+    })
+
+    it('sends nothing when cancelled or when the count is missing', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      await pressSave()
+      fireEvent.click(
+        within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+      )
+      await waitFor(() => expect(saveButton()).toHaveFocus())
+      expect(screen.getByRole('radio', { name: EVERYONE })).toBeChecked()
+
+      vi.mocked(api.getAgentUsers).mockResolvedValueOnce({ items: [] })
+      await pressSave()
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Could not load how many members would get this agent. Try again.'
+      )
+      expect(puts()).toHaveLength(0)
+    })
+
+    it('names the agent an open channel leaves', async () => {
+      const server = serveChannel('agent-a', { mode: 'workspace', users: ['old'], teams: [] })
+      await renderLoadedPage()
+      chooseAgent('agent-b')
+      await pressSave()
+      const dialog = await screen.findByRole('alertdialog', { name: 'Give agent-b to everyone?' })
+      expect(dialog).toHaveAccessibleDescription(/Members keep the access they have to agent-a\.$/)
+      fireEvent.click(within(dialog).getByRole('button', { name: CONFIRM }))
+      await left()
+      expect(puts()[0].spec).toMatchObject({
+        hostRef: 'agent-b',
+        access: { mode: 'workspace', users: [], teams: [] },
+      })
+      expect(server.access.users).toEqual([])
+    })
+
+    it('says who can talk in a channel that is already open, and does not ask again', async () => {
+      serveChannel('agent-a', { mode: 'workspace', users: [], teams: [] })
+      await openAccessStep()
+      expect(
+        screen.getByText(/^Everyone who has the agent agent-a can talk to it here/)
+      ).toBeVisible()
+      expect(
+        screen.getByText('5 active members do not have this agent and cannot talk here.')
+      ).toBeVisible()
+      changeSetting()
+      await pressSave()
+      await left()
+      expect(puts()[0].accessChange).toEqual({})
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    })
+  })
+
+  it('opens the access step instead of saving a list nobody has seen', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await renderLoadedPage()
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
+    chooseAgent('agent-b')
+    await pressSave()
+
+    expect(
+      await screen.findByRole('radiogroup', { name: 'Who can talk to this agent' })
+    ).toBeVisible()
+    expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Remove Person b1' })).toBeVisible()
+    expect(puts()).toHaveLength(0)
+
+    await pressSave()
+    await left()
+    expect(puts()[0].accessChange).toEqual({
+      base: { hostRef: 'agent-a', mode: 'members', users: ['a1'], teams: [] },
+      access: { mode: 'members', users: ['b1'], teams: [] },
+    })
+    expect(server.hostRef).toBe('agent-b')
+  })
+
+  it('cannot save a list that could not be started', async () => {
+    serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await renderLoadedPage()
+    chooseAgent('agent-b')
+    vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('holders failed'))
+    await pressSave()
+    expect(await screen.findByText(holdersFailed('agent-b'))).toBeVisible()
+    expect(saveButton()).toBeDisabled()
+    fireEvent.submit(saveButton().closest('form')!)
+    expect(puts()).toHaveLength(0)
+  })
+
+  describe('after an accepted save whose read-back failed', () => {
+    it('grants nobody again on the second Save', async () => {
+      const server = serveChannel('agent-a', { users: ['x1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+      vi.mocked(api.getAgentUsers).mockClear()
+      server.readFailures = 1
+      await pressSave()
+      expect(await screen.findByRole('alert')).toHaveTextContent(/authoritative refresh failed/)
+      expect(server.holders['agent-a']).toContain('x1')
+      await waitFor(() => expect(api.getAgentUsers).toHaveBeenCalledTimes(1))
+
+      // Another administrator takes the agent from that person meanwhile.
+      server.holders['agent-a'] = ['a1']
+      await pressSave()
+      await left()
+      expect(puts()).toHaveLength(1)
+      expect(server.holders['agent-a']).toEqual(['a1'])
+    })
+
+    it('starts a restriction with the people the opening gave the agent to', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      server.readFailures = 1
+      await pressSave()
+      server.holders['agent-a'] = ['a1', 'a2', 'x1']
+      fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/authoritative refresh failed/)
+
+      fireEvent.click(await screen.findByRole('radio', { name: SELECTED }))
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      await pressSave()
+      await left()
+      expect(puts()[1].accessChange).toEqual({
+        base: { hostRef: 'agent-a', mode: 'workspace', users: ['a1'], teams: [] },
+        access: { mode: 'members', users: ['a1', 'a2', 'x1'], teams: [] },
+      })
+    })
+  })
+
+  it.each([
+    [
+      SELECTED,
+      { mode: 'workspace', users: [], teams: [] },
+      'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.',
+    ],
+    [
+      EVERYONE,
+      { users: ['a1'], teams: [] },
+      'The server saved the channel but did not give the agent to anyone. Set the channel to selected members, save, then set it to Everyone again.',
+    ],
+  ])('warns when an older server did not process a change to "%s"', async (mode, stored, text) => {
+    const server = serveChannel('agent-a', stored)
+    server.processesAccess = false
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: mode }))
+    await pressSave()
+    if (mode === EVERYONE) {
+      fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
+    }
+    expect((await screen.findByRole('alert')).textContent).toBe(text)
+    expect(puts()).toHaveLength(1)
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  describe('a channel with email', () => {
+    const EMAIL = [{ channelId: 'INBOX', emails: ['someone@example.com'] }]
+    /** The rule of the server: an email channel cannot be open to everyone. */
+    function refuseOpenEmail(server: ReturnType<typeof serveChannel>) {
+      const accept = vi.mocked(api.apiSend).getMockImplementation()!
+      vi.mocked(api.apiSend).mockImplementation(async (method, path, body, ...rest) => {
+        const { spec, accessChange } = body as PutBody
+        const mode = accessChange.access?.mode ?? server.access.mode
+        if (spec.email && mode === 'workspace') throw failure(422, { error: 'open email channel' })
+        return accept(method, path, body, ...rest)
+      })
+    }
+
+    it('works as a list, with no mode to choose', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      server.settings.email = EMAIL
+      refuseOpenEmail(server)
+      await renderLoadedPage()
+      openStep(ACCESS_STEP)
+      fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+      expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+      await pressSave()
+      await left()
+      expect(puts()[0].accessChange.access).toEqual({
+        mode: 'members',
+        users: ['a1', 'a2'],
+        teams: [],
+      })
+      expect(puts()[0].spec.email).toEqual(EMAIL)
+    })
+
+    it('is saved as a list when it was stored open, and keeps the other edits', async () => {
+      const server = serveChannel('agent-a', { mode: 'workspace', users: ['old'], teams: [] })
+      server.settings.email = EMAIL
+      refuseOpenEmail(server)
+      await renderLoadedPage()
+      changeSetting()
+
+      // Neither action may send the open access the server refuses.
+      await pressSave()
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+      openStep(PROVIDER_STEP)
+      fireEvent.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'A channel with email cannot be open to everyone. Review the members and teams, save, and then delete the conversation.'
+      )
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      expect(puts()).toHaveLength(0)
+
+      await pressSave()
+      await left()
+      expect(puts()).toHaveLength(1)
+      expect(puts()[0]).toMatchObject({
+        spec: { email: EMAIL, telegramSettings: { botHandle: '@other_bot' } },
+        accessChange: {
+          base: { mode: 'workspace', users: ['old'] },
+          access: { mode: 'members', users: ['a1', 'a2'], teams: [] },
+        },
+      })
+
+      // The channel is a list now, so the deletion goes through.
+      await deleteFixtureConversation()
+      await waitFor(() => expect(puts()).toHaveLength(2))
+      expect(puts()[1].accessChange).toEqual({})
+      expect(server.settings.telegram).toEqual([])
+    })
+  })
+
+  it('shows the holders of after a save when an earlier read is still pending', async () => {
+    const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    const server = serveChannel('agent-a', { mode: 'workspace', users: [], teams: [] })
+    // The real reads, with only the network replaced: the reuse of a pending
+    // read happens inside them.
+    const requests: Array<{ users: string[]; signal?: AbortSignal | null; answer: () => void }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!String(input).includes('/users')) return Response.json({ items: [] })
+        const users = [...server.holders['agent-a']]
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('cancelled', 'AbortError'))
+          )
+          requests.push({
+            users,
+            signal: init?.signal,
+            answer: () =>
+              resolve(Response.json({ items: users.map(person), activeMembersWithoutAgent: 3 })),
+          })
+        })
+      })
+    )
+    vi.mocked(api.getAgentUsers).mockImplementation(actual.getAgentUsers)
+    vi.mocked(api.getAgentTeams).mockImplementation(actual.getAgentTeams)
+    try {
+      await renderLoadedPage()
+      openStep(ACCESS_STEP)
+      await waitFor(() => expect(requests).toHaveLength(1))
+      changeSetting()
+      server.holders['agent-a'] = ['a1', 'a2', 'x1']
+      await pressSave()
+      await left()
+
+      openStep(ACCESS_STEP)
+      await waitFor(() => expect(requests).toHaveLength(2))
+      expect(requests[0].signal?.aborted).toBe(true)
+      await act(async () => {
+        requests[0].answer()
+        requests[1].answer()
+      })
+      fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+      expect(await screen.findByRole('button', { name: 'Remove Person x1' })).toBeVisible()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

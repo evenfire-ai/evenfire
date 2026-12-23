@@ -15,6 +15,7 @@ import {
   signExternalSessionToken,
   verifyExternalSessionToken,
 } from '../src/utils/auth/externalSessionAuthToken.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 // Session paths lock the user row FOR NO KEY UPDATE (owner Q-B): an FK
@@ -111,7 +112,7 @@ function quoteIdentifier(value: string): string {
 function app(): express.Express {
   const a = express()
   a.use(express.json())
-  a.use(createExternalInvitationsRouter())
+  a.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const message = err instanceof Error ? err.message : 'unknown route failure'
@@ -665,8 +666,8 @@ describeRealPostgres('session user-row lock mode on real PostgreSQL', () => {
   )
 
   // Users before invitations: a replay waits on the user row without holding
-  // the accepted invitation that a user delete (ON DELETE SET NULL) or a
-  // Google login (accepted_user_id backfill) writes after locking the user.
+  // the accepted invitation that a user delete (ON DELETE SET NULL) or a first
+  // password setup (accepted_user_id backfill) writes after locking the user.
   // After the delete commits, the replay's locked email read finds no row, so
   // ensureInvitationUser creates a new user with the same email and the replay
   // backfills accepted_user_id with it: the same result as a delete followed by
@@ -718,36 +719,39 @@ describeRealPostgres('session user-row lock mode on real PostgreSQL', () => {
   )
 
   it(
-    'a replayed acceptance and a Google login do not deadlock',
+    'a replayed acceptance and a first password setup do not deadlock',
     async () => {
-      const user = await seedUser('replay-login')
-      const { flowToken, invitationId } = await seedAcceptedInvitation(user, 'replay-login')
+      const user = await seedUser('replay-setup')
+      const { flowToken, invitationId } = await seedAcceptedInvitation(user, 'replay-setup')
+      // An older accepted row, whose accepted_user_id both transactions fill.
+      await databasePool.query(`UPDATE invitations SET accepted_user_id = NULL WHERE id = $1`, [
+        invitationId,
+      ])
 
       const gate = await databasePool.connect()
       const pending: Promise<unknown>[] = []
       try {
         await gate.query('BEGIN')
-        // The literal statements of googleLoginData (login.ts) and of
-        // linkAcceptedInvitationsToUser, in their order.
+        // The two writes of setInvitationPasswordForUser (memberPassword.ts),
+        // in their order.
         await gate.query(
           `UPDATE users
-              SET name = COALESCE($2, name),
-                  picture = COALESCE($3, picture),
+              SET password_hash = $2,
+                  lifecycle_version = lifecycle_version + 1,
+                  password_set_at = NOW(),
                   updated_at = NOW()
-            WHERE email = $1
-          RETURNING id, email, name, picture, lifecycle_version`,
-          [user.email, 'replay-login', null]
+            WHERE id = $1
+              AND lifecycle_state = 'active'
+            RETURNING lifecycle_version`,
+          [user.userId, 'synthetic-unusable-hash']
         )
         const gatePid = await backendPid(gate)
         const acceptance = track(pending, accept(flowToken, user.email))
         await waitForWaitingStatement(USER_EMAIL_LOCK, gatePid)
-        await gate.query(
-          `UPDATE invitations
-              SET accepted_user_id = COALESCE(accepted_user_id, $2)
-            WHERE LOWER(email) = LOWER($1)
-              AND status = 'accepted'`,
-          [user.email, user.userId]
-        )
+        await gate.query(`UPDATE invitations SET accepted_user_id = $2 WHERE id = $1`, [
+          invitationId,
+          user.userId,
+        ])
         await gate.query('COMMIT')
 
         const settled = await acceptance
@@ -771,17 +775,19 @@ describeRealPostgres('session user-row lock mode on real PostgreSQL', () => {
     CASE_TIMEOUT_MS
   )
 
-  // Users before profiles: an existing user may have no profile row. Google
-  // login locks the user (UPDATE users) and then inserts the profile; an
-  // acceptance that inserted the profile before locking the user would hold
-  // the uncommitted profiles(user_id) key that login waits on while it waits
-  // on the user row login holds.
+  // Users before profiles: an existing user may have no profile row. An
+  // admin's member provisioning locks the user and then inserts the profile;
+  // an acceptance that inserted the profile before locking the user would hold
+  // the uncommitted profiles(user_id) key that provisioning waits on while it
+  // waits on the user row provisioning holds.
   it(
-    'an acceptance for an existing user without a profile and a Google login do not deadlock',
+    'an acceptance for an existing user without a profile and an admin provisioning of that user do not deadlock',
     async () => {
-      const user = await seedUser('profile-login')
+      const user = await seedUser('profile-provision')
       const teamId = randomUUID()
-      await databasePool.query(`INSERT INTO teams(id, name) VALUES ($1, 'profile-login')`, [teamId])
+      await databasePool.query(`INSERT INTO teams(id, name) VALUES ($1, 'profile-provision')`, [
+        teamId,
+      ])
       const { flowToken, invitationId } = await seedInvitation(user.email, teamId, 'member')
       const profilesBefore = await databasePool.query<{ count: number }>(
         `SELECT count(*)::int AS count FROM profiles WHERE user_id = $1`,
@@ -793,15 +799,15 @@ describeRealPostgres('session user-row lock mode on real PostgreSQL', () => {
       const pending: Promise<unknown>[] = []
       try {
         await gate.query('BEGIN')
-        // The literal statements of googleLoginData (login.ts), in their order.
+        // The literal statements of provisionMemberFromAdmin
+        // (adminProvisioning.ts), in their order.
         await gate.query(
-          `UPDATE users
-              SET name = COALESCE($2, name),
-                  picture = COALESCE($3, picture),
-                  updated_at = NOW()
-            WHERE email = $1
-          RETURNING id, email, name, picture, lifecycle_version`,
-          [user.email, 'profile-login', null]
+          `SELECT id, email, name
+             FROM users
+            WHERE lower(email) = lower($1)
+            LIMIT 1
+            FOR NO KEY UPDATE`,
+          [user.email]
         )
         const gatePid = await backendPid(gate)
         const acceptance = track(pending, accept(flowToken, user.email))
@@ -812,8 +818,10 @@ describeRealPostgres('session user-row lock mode on real PostgreSQL', () => {
         await gate.query(
           `INSERT INTO profiles(user_id, display_name)
            VALUES($1, $2)
-           ON CONFLICT (user_id) DO NOTHING`,
-          [user.userId, 'profile-login']
+           ON CONFLICT (user_id) DO UPDATE
+              SET display_name = COALESCE(profiles.display_name, EXCLUDED.display_name),
+                  updated_at = NOW()`,
+          [user.userId, 'profile-provision']
         )
         await gate.query('COMMIT')
 

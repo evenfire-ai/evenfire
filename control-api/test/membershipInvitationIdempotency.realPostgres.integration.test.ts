@@ -214,6 +214,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
     const invitation = await createInvitation({ label: 'first-accept' })
 
     const accepted = await acceptInvitationForEmail(
+      [],
       invitation.email,
       invitation.token,
       invitation.id
@@ -243,7 +244,12 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
 
   it('replays the same result for a repeated acceptance without a second membership', async () => {
     const invitation = await createInvitation({ label: 'replay' })
-    const first = await acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+    const first = await acceptInvitationForEmail(
+      [],
+      invitation.email,
+      invitation.token,
+      invitation.id
+    )
     if (!('data' in first)) throw new Error('first acceptance did not return a result')
     const userId = String(first.data.userId)
     const firstState = await invitationState(invitation.id)
@@ -257,7 +263,12 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       [teamId, userId]
     )
 
-    const replay = await acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+    const replay = await acceptInvitationForEmail(
+      [],
+      invitation.email,
+      invitation.token,
+      invitation.id
+    )
 
     // The replay returns the user row it locked first (AUTH-5), which is still active.
     expect(replay).toEqual({
@@ -279,6 +290,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
   it('refuses to replay an accepted invitation for a different email', async () => {
     const invitation = await createInvitation({ label: 'accepted-other-email' })
     const accepted = await acceptInvitationForEmail(
+      [],
       invitation.email,
       invitation.token,
       invitation.id
@@ -288,7 +300,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
     const acceptedState = await invitationState(invitation.id)
 
     await expect(
-      acceptInvitationForEmail('intruder@example.test', invitation.token, invitation.id)
+      acceptInvitationForEmail([], 'intruder@example.test', invitation.token, invitation.id)
     ).resolves.toEqual({ error: 'forbidden' })
 
     await expect(memberships(userId)).resolves.toEqual([
@@ -329,7 +341,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
     )
 
     await expect(
-      acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+      acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id)
     ).resolves.toEqual({ error: 'forbidden' })
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
       status: 'accepted',
@@ -345,7 +357,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       email: invitation.email,
     })
     await expect(
-      acceptInvitationForEmail(invitation.email, witnessInvitation.token, witnessInvitation.id)
+      acceptInvitationForEmail([], invitation.email, witnessInvitation.token, witnessInvitation.id)
     ).resolves.toMatchObject({ data: { accepted: true, userId: ownerId } })
     await expect(memberships(ownerId)).resolves.toEqual([
       { team_id: teamId, role: 'member', status: 'active' },
@@ -358,7 +370,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       status: 'accepted',
       accepted_user_id: null,
     })
-    await expect(acceptInvitationById(invitation.email, invitation.id)).resolves.toMatchObject({
+    await expect(acceptInvitationById([], invitation.email, invitation.id)).resolves.toMatchObject({
       data: { accepted: true, userId: ownerId, replay: true },
     })
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
@@ -373,7 +385,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
     })
 
     await expect(
-      acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+      acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id)
     ).resolves.toEqual({ error: 'expired' })
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
       status: 'pending',
@@ -386,6 +398,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       [invitation.id]
     )
     const accepted = await acceptInvitationForEmail(
+      [],
       invitation.email,
       invitation.token,
       invitation.id
@@ -399,7 +412,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
     const invitation = await createInvitation({ label: 'revoked', status: 'revoked' })
 
     await expect(
-      acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+      acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id)
     ).resolves.toEqual({ error: 'not_pending' })
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
       status: 'revoked',
@@ -411,6 +424,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       invitation.id,
     ])
     const accepted = await acceptInvitationForEmail(
+      [],
       invitation.email,
       invitation.token,
       invitation.id
@@ -427,12 +441,12 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
   it.each([
     [
       'by id (control-admin completion)',
-      (fixture: InvitationFixture) => acceptInvitationById(fixture.email, fixture.id),
+      (fixture: InvitationFixture) => acceptInvitationById([], fixture.email, fixture.id),
     ],
     [
       'by token (member Accept)',
       (fixture: InvitationFixture) =>
-        acceptInvitationForEmail(fixture.email, fixture.token, fixture.id),
+        acceptInvitationForEmail([], fixture.email, fixture.token, fixture.id),
     ],
   ])(
     'a revocation that wins the invitation lock leaves no invitee user behind, %s',
@@ -491,7 +505,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
     })
 
     await expect(
-      acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+      acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id)
     ).resolves.toEqual({ error: 'not_pending' })
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
       status: 'pending',
@@ -503,6 +517,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       invitation.id,
     ])
     const accepted = await acceptInvitationForEmail(
+      [],
       invitation.email,
       invitation.token,
       invitation.id
@@ -518,7 +533,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       purpose: 'password_reset',
     })
 
-    await expect(acceptInvitationById(invitation.email, invitation.id)).resolves.toEqual({
+    await expect(acceptInvitationById([], invitation.email, invitation.id)).resolves.toEqual({
       error: 'not_pending',
     })
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
@@ -531,7 +546,7 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       `UPDATE invitations SET purpose = 'admin_desktop_access' WHERE id = $1`,
       [invitation.id]
     )
-    const accepted = await acceptInvitationById(invitation.email, invitation.id)
+    const accepted = await acceptInvitationById([], invitation.email, invitation.id)
     expect(accepted).toMatchObject({ data: { accepted: true, status: 'accepted' } })
     if (!('data' in accepted)) throw new Error('witness acceptance did not return a result')
     await expect(memberships(String(accepted.data.userId))).resolves.toEqual([
@@ -541,11 +556,12 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
 
   it('refuses an unknown invitation and still accepts a real one', async () => {
     await expect(
-      acceptInvitationForEmail('unknown@example.test', `missing-${randomUUID()}`, randomUUID())
+      acceptInvitationForEmail([], 'unknown@example.test', `missing-${randomUUID()}`, randomUUID())
     ).resolves.toEqual({ error: 'not_found' })
 
     const invitation = await createInvitation({ label: 'unknown-witness' })
     const accepted = await acceptInvitationForEmail(
+      [],
       invitation.email,
       invitation.token,
       invitation.id
@@ -676,8 +692,8 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       // Start both acceptances only after the barrier owns the row, so both
       // necessarily queue behind it.
       accepting = [
-        acceptInvitationForEmail(invitation.email, invitation.token, invitation.id),
-        acceptInvitationForEmail(invitation.email, invitation.token, invitation.id),
+        acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id),
+        acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id),
       ]
       await waitForQueuedAcceptances()
       await barrier.query('COMMIT')
