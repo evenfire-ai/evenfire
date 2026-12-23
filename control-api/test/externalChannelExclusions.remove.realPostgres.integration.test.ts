@@ -8,6 +8,7 @@ import {
   isExcludedTelegramAccount,
   readKeyLinkState,
 } from '../src/services/externalChannelExclusions.js'
+import { lockExternalChannelIdentityKey } from '../src/services/externalChannelIdentityKeyLock.js'
 import {
   ADMIN,
   type ExclusionFixtures,
@@ -365,5 +366,48 @@ describeRealPostgres('administrator removals exclude the member (real PostgreSQL
     )
     expect(rows).toEqual([{ disabled_reason: 'admin_removal' }])
     expect(await readKeyLinkState(db.pool, key)).toEqual(CLOSED)
+  })
+
+  it('an exclusion that waited keeps the link another member made of the same account meanwhile', async () => {
+    const ana = await db.member()
+    const bob = await db.member()
+    const passedOn = newKey('slack', WORKSPACE)
+    const anaPassedOn = await db.link(ana, passedOn)
+    const anaKept = await db.link(ana, newKey('slack', WORKSPACE))
+    const writer = await db.begin()
+    let excluded: ReturnType<typeof excludeMember>
+    let bobLink: string
+    try {
+      // The exclusion has read both links of Ana when it waits for this key.
+      await lockExternalChannelIdentityKey(writer, 'slack', passedOn)
+      excluded = excludeMember({
+        userId: ana,
+        scope: { kind: 'slack_workspace', providerScopeId: WORKSPACE },
+        createdBy: ADMIN,
+      })
+      await db.waitForBlocked(1)
+      await writer.query(
+        `UPDATE external_channel_identities
+            SET disabled_at = clock_timestamp(), disabled_reason = 'user_unlink'
+          WHERE id = $1`,
+        [anaPassedOn.identityId]
+      )
+      const { rows } = await writer.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'slack', $2, $3, 'code')
+         RETURNING id`,
+        [bob, passedOn.providerScopeId, passedOn.providerAccountId]
+      )
+      bobLink = rows[0].id
+      await writer.query('COMMIT')
+    } finally {
+      writer.release()
+    }
+
+    expect(await excluded).toMatchObject({ kind: 'excluded', created: true })
+    expect(await db.identityState(anaKept.identityId)).toBe('admin_removal')
+    expect(await db.identityState(anaPassedOn.identityId)).toBe('user_unlink')
+    expect(await db.identityState(bobLink)).toBe('active')
   })
 })
