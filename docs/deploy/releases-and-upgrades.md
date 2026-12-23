@@ -1920,6 +1920,43 @@ Rolling back only one of the two has more effects:
   [`409 access_change_required`](../crds/communicationchannel.md#change-the-access-through-control-api)
   and changes nothing.
 
+### Refused messages of external channels
+
+The release that adds the
+[Refusals page](../surfaces/control-ui.md#refused-messages) stores the messages
+that a Slack, Teams or Telegram channel refuses because of their sender. It
+includes the control-api migration `0172_external_channel_refused_messages`,
+which creates one table and changes no existing one.
+
+The text of those messages, up to 300 characters of each, is kept for 30 days,
+and every Control UI administrator can read it. Read
+[What is stored, and who can read it](../surfaces/control-ui.md#what-is-stored-and-who-can-read-it)
+before you upgrade.
+
+Deploy in this order:
+
+1. control-api, with the migration. It stores the refused messages and answers
+   the page.
+2. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE`). It passes the text of a message from
+   channel-reader to control-api.
+3. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`). It sends the text to
+   mcp-host.
+4. control-ui. It adds the page.
+
+Another order is safe too: a service of the earlier release ignores the new
+field, and people get the same answers in the channels with every mix of
+versions. What is missing until each one is deployed:
+
+- Until control-api, the Host's mcp-host and its channel-reader all run this
+  release, the refused messages of that Host's channels are not stored. The page
+  never lists them later.
+- A new control-ui with an earlier control-api shows an error on the Refusals
+  page. The other pages do not change.
+
+If you roll control-api back after the migration, the stored messages stay in
+the database, and the expired ones are deleted only when this release runs
+again.
+
 ### Google ID token sign-in removed
 
 `POST /api/v1/auth/google` of external-rest-api no longer exists. Evenfire no

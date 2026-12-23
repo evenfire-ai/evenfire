@@ -150,6 +150,76 @@ section (`/traces/*`) exists but is hidden from the sidebar.
 Secret **values are write-only from the UI**: the Secrets screen lets an
 admin create or replace a value, but never displays one back.
 
+## Refused messages
+
+When a Slack, Teams or Telegram channel refuses a message because of its
+sender, Evenfire stores the message for the operator. To see the refused
+messages of a channel, open **External Channels**, then the row menu of the
+channel, then **Refusals** (`/external-channels/<name>/refusals`). The person
+gets the same answer as before: the page changes nothing for them.
+
+The page has two tables:
+
+- **Refused messages by day**: how many messages the channel refused on each
+  UTC day of the last 30, by reason. A channel that uses several providers has
+  one row per day and provider.
+- **Refused messages**: the newest 200, with the time, the account in Slack,
+  Teams or Telegram, the Evenfire user, the conversation, the reason and the
+  text. **Evenfire user** is the person who has that account now, or the one
+  that the last lookup by email matched. It is not a record of who had the
+  account when the message was refused.
+
+### What is stored, and who can read it
+
+Every Control UI administrator can read the refused messages of every channel.
+The text can contain personal data:
+
+- Messages of guests, of external people and of private chats with the bot are
+  included.
+- Only the first 300 characters of each message are stored, as Evenfire
+  received them. A Teams message arrives without its mentions and in one line.
+  Nothing is filtered: a password that someone types in those characters is
+  stored too. The text is not written to the logs.
+- A message that does not name the bot is stored when the bot would have
+  answered it. This covers every message of a person without access in a
+  Telegram group whose **Reply behavior** is **All messages**, and every reply
+  of such a person in a Slack or Teams thread that the bot follows alone.
+- Attachments and their names are not stored. A message with attachments and no
+  text is listed as **No text**.
+
+Messages are kept for 30 days and then deleted. Control API deletes the expired
+ones when it starts and then every `USAGE_RETENTION_INTERVAL_MS`, 24 hours by
+default.
+Deleting the channel in Control UI deletes its refused messages too. When a
+channel is deleted with `kubectl`, or that cleanup fails, they stay in the
+database until they expire, but no page shows them: a new channel with the same
+name starts with an empty list.
+
+These are not listed:
+
+- Button presses.
+- Messages refused before the release that added the page.
+- Messages above the daily limit. A channel stores 1,000 refused messages per
+  UTC day, over all its providers. The page marks a day that reached the limit.
+- A message that could not be stored, for example because the database did not
+  answer. Control API logs a warning without the text.
+
+### What each reason means and where to fix it
+
+| Reason                                 | What it means                                                                                                                                                      | Where to fix it                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sender not linked                      | The account is not linked to an Evenfire user.                                                                                                                     | The person links it with a code in the Profile UI, page **Social channels**: [Slack](../how-to/connect-slack.md#confirm-your-slack-identity), [Teams](../how-to/connect-teams.md#confirm-your-teams-identity), [Telegram](../how-to/connect-telegram.md#confirm-your-telegram-identity). Slack and Teams also link by email: compare **Primary email** in **Users & Teams**, on the person's page, with the email of the account. |
+| Agent not assigned                     | The person does not have the agent of the channel, directly or through a team.                                                                                     | **Users & Teams**: on the person's page, tab **Agents**, **Grant agent**; or on a team's page, tab **Agents**, **Add agent**.                                                                                                                                                                                                                                                                                                     |
+| Not in the channel's list              | The person has the agent, but the channel is for **Only selected members and teams** and its list names neither the person nor one of their teams.                 | **External Channels**: open the channel, step **Access**, and add the person or a team of theirs.                                                                                                                                                                                                                                                                                                                                 |
+| No access                              | The person may not use the channel, and Evenfire could not tell which of the two reasons above applies.                                                            | Check both places above.                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Email lookup failed                    | Evenfire could not read the sender's email from Slack or Teams, or lookups through the channel are paused after a failure.                                         | If it repeats, check the credentials of the channel: **External Channels**, open the channel, step **Provider**.                                                                                                                                                                                                                                                                                                                  |
+| `lookup_permission_missing`            | The Slack app does not have the `users:read.email` scope, so nobody new is linked by email.                                                                        | [Turn on email linking](../how-to/connect-slack.md#turn-on-email-linking), or leave the scope out and let people link with a code. The page of the channel shows an error while the scope is missing.                                                                                                                                                                                                                 |
+| `communication_channel_not_allowed`    | The person has a linked Telegram account, but the conversation is not confirmed in the channel.                                                                    | Someone who can use the channel sends a `/verify` code in that conversation. The confirmed ones are listed on the page of the channel, step **Provider**, under **Confirmed conversations**.                                                                                                                                                                                                                                      |
+| `communication_channel_binding_mismatch` | The message came through a Telegram bot whose username is not the one set in the channel.                                                                        | **External Channels**: open the channel, step **Provider**, and set **Telegram bot handle** to the bot whose token is saved.                                                                                                                                                                                                                                                                                                                |
+| `unsupported_chat_type`                | The Telegram chat is not a private chat, a group or a supergroup.                                                                                                  | Nowhere: use one of those chats.                                                                                                                                                                                                                                                                                                                                                                                                  |
+
+A reason that has no label is shown as its code.
+
 ## How it is wired
 
 The browser only ever calls same-origin `/control-api/*`. A Next.js route
