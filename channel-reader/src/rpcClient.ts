@@ -217,7 +217,9 @@ export type SlackLinkSessionConfirmResponse =
  * each one through as a 409. Any other non-ok answer (any other control-api 5xx, a
  * dynamic error text, mcp-host's own texts and statuses) leaves the outcome
  * unknown. Codes the chain returns only for another medium are not here:
- * channel-reader always confirms with `medium: 'slack'`.
+ * channel-reader always confirms with `medium: 'slack'`. The tests of
+ * control-api and channel-reader compare this set and the Teams one with
+ * `tests/contracts/link-session-refusal-codes.json`.
  */
 export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
   new Set([

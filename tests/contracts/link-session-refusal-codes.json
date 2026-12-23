@@ -1,0 +1,51 @@
+{
+  "description": "Error codes of control-api's link-session confirm, for a Slack or Teams account linked with a code. `slack` and `teams` hold the codes that refuse the confirm of that medium before the code is used: channel-reader tells the person that the link failed. `neither` holds the codes in the same code path that channel-reader never gets as a refusal: checks of another medium, and internal errors that end in a 500. Read by control-api's linkSessionRefusalCodes.contract.test.ts, which compares them with the codes in its source, and by channel-reader's rpcClient.test.ts, which compares them with its own sets.",
+  "slack": [
+    "slack_workspace_id_required",
+    "provider_channel_id_required",
+    "communication_channel_ref_required",
+    "invalid_nonce",
+    "link_session_not_found",
+    "link_session_consumed",
+    "link_session_expired",
+    "link_session_workspace_mismatch",
+    "link_session_channel_mismatch",
+    "medium_identity_already_bound",
+    "invalid_communication_channel_ref",
+    "slack_target_not_ready",
+    "slack_target_not_found",
+    "communication_channel_not_found",
+    "channel_host_not_allowed",
+    "link_session_rate_limited",
+    "rate_limit_unavailable",
+    "Too Many Requests"
+  ],
+  "teams": [
+    "teams_tenant_id_required",
+    "invalid_provider_directory_user_id",
+    "teams_directory_id_missing",
+    "provider_channel_id_required",
+    "communication_channel_ref_required",
+    "invalid_nonce",
+    "link_session_not_found",
+    "link_session_consumed",
+    "link_session_expired",
+    "link_session_workspace_mismatch",
+    "link_session_channel_mismatch",
+    "medium_identity_already_bound",
+    "invalid_communication_channel_ref",
+    "teams_target_not_ready",
+    "teams_target_not_found",
+    "communication_channel_not_found",
+    "channel_host_not_allowed",
+    "link_session_rate_limited",
+    "rate_limit_unavailable",
+    "Too Many Requests"
+  ],
+  "neither": [
+    "unsupported_medium",
+    "telegram_target_required",
+    "external_channel_medium_adapter_mismatch",
+    "external_channel_identity_key_missing"
+  ]
+}
