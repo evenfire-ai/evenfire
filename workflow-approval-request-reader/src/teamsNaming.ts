@@ -131,14 +131,19 @@ function rewriteTeamsText(payload: unknown, replacement: MentionReplacement): st
   const mentions = teamsMentions(payload)
   // No tag contains it, so a blanked occurrence is never found again.
   const blank = characterOutside(mentions.map(mention => mention.tag).join(''))
-  const unplacedOwn: TeamsMention[] = []
+  const unplacedOwn = new Map<string, TeamsMention[]>()
   let free = text
   let cursor = 0
   for (const mention of mentions) {
     let start = mention.tag ? free.indexOf(mention.tag, cursor) : -1
     if (start === -1 && mention.tag) start = free.indexOf(mention.tag)
     if (start === -1) {
-      if (mention.own && mention.name) unplacedOwn.push(mention)
+      if (mention.own && mention.name) {
+        const name = comparableName(mention.name)
+        const sameName = unplacedOwn.get(name)
+        if (sameName) sameName.push(mention)
+        else unplacedOwn.set(name, [mention])
+      }
       continue
     }
     cursor = start + mention.tag.length
@@ -148,12 +153,8 @@ function rewriteTeamsText(payload: unknown, replacement: MentionReplacement): st
   taken.sort((a, b) => a.start - b.start)
 
   const leftoverTag = (name: string): string => {
-    const index = unplacedOwn.findIndex(
-      mention => comparableName(mention.name) === comparableName(name)
-    )
-    if (index === -1) return replacement.tagWithoutEntity(name)
-    const [mention] = unplacedOwn.splice(index, 1)
-    return replacement.mention(mention!)
+    const mention = unplacedOwn.get(comparableName(name))?.pop()
+    return mention ? replacement.mention(mention) : replacement.tagWithoutEntity(name)
   }
   const untaken = (start: number, end?: number): string =>
     text.slice(start, end).replace(AT_TAG_RE, (_tag, name: string) => leftoverTag(name))
