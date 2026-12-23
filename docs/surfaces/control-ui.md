@@ -135,7 +135,7 @@ resources and grants inside it — it never writes that CR.
 | Files                 | `/agent-files`                                                                           | `SharedFileSystem`                                    |
 | Files › EvenDrive     | `/global-file-system`                                                                    | gfs resources & grants (non-CRD)                      |
 | Files › Agent Outputs | `/agent-outputs/recipe-artifacts`                                                        | outputs (non-CRD)                                     |
-| External Channels     | `/external-channels`                                                                     | `CommunicationChannel`                                |
+| External Channels     | `/external-channels`, `/external-channels/<name>/people`                                 | `CommunicationChannel`; linked people (non-CRD)       |
 | LLM Models            | `/llm-models`, `/llm-models/discovery`                                                   | tabbed model allowlist and discovery review (non-CRD) |
 | Secrets               | `/secrets/llm`                                                                           | secrets (non-CRD)                                     |
 | Cost & Usage          | `/cost-and-usage/usage`, `/cost-and-usage/llm-prices`, `/cost-and-usage/token-budgets`   | cost (non-CRD)                                        |
