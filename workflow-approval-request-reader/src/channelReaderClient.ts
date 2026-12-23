@@ -6,6 +6,7 @@ import type {
 } from './decisionHandler.js'
 import { fetchAndReadWithTimeout, timeoutErrorName } from './httpTimeout.js'
 import { readerLogger } from './logger.js'
+import type { TeamsQuote } from './teamsNaming.js'
 
 const log = readerLogger.child({ module: 'channel-reader-client' })
 const AGENT_HOST_REF_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
@@ -225,6 +226,8 @@ export async function handoffTeamsMessageToChannelReader(
     providerChannelType?: string | null
     /** The Microsoft 365 group id of the team the message was sent in; a GUID. */
     providerTeamGroupId?: string | null
+    /** The messages it quotes. `content` never holds their text. */
+    providerQuotes?: TeamsQuote[]
   },
   mentionedTargetBot: boolean
 ): Promise<{ ok: true } | { ok: false; status?: number; error: string }> {
@@ -250,6 +253,7 @@ export async function handoffTeamsMessageToChannelReader(
       ? { providerSourceMessageId: command.providerSourceMessageId }
       : {}),
     ...(command.providerTeamGroupId ? { providerTeamGroupId: command.providerTeamGroupId } : {}),
+    ...(command.providerQuotes?.length ? { providerQuotes: command.providerQuotes } : {}),
     providerChannelType: command.providerChannelType ?? null,
     providerEventId: command.providerEventId,
     providerMessageId: command.providerMessageTs,

@@ -16,6 +16,17 @@ export interface TeamsNaming {
   named: boolean
 }
 
+/** A message that the activity quotes. */
+export type TeamsQuote = {
+  /** As Teams sent it, not checked; '' when the entity carries none. */
+  messageId: string
+  author: 'this_bot' | 'sender' | 'other'
+  /** Never set for `other`: whether that author may be shown is not known here. */
+  name?: string
+  /** Never set for `other`; absent too when Teams sent none or it does not fit the limit. */
+  text?: string
+}
+
 type TeamsMention = {
   /** The literal tag the text carries for this mention, for example `<at>Ana</at>`. */
   tag: string
@@ -31,6 +42,11 @@ type MentionReplacement = {
 
 /** Microsoft gives a bot the id `28:<app id>`; a person's id starts with `29:`. */
 const TEAMS_BOT_ID_PREFIX = '28:'
+/**
+ * Most bytes the quoted texts of one activity take, each as a JSON string. channel-reader
+ * refuses a hand-off over 256 KiB, and the message itself would be lost with it.
+ */
+const QUOTED_TEXTS_MAX_BYTES = 64 * 1024
 const QUOTED_MESSAGE_RE = /<quoted\b[^<>]*\/>/gi
 const AT_TAG_RE = /<at>([^<]*)<\/at>/gi
 
@@ -84,6 +100,46 @@ export function teamsNaming(payload: unknown): TeamsNaming {
       isRecipient(asString(asRecord(entity.quotedReply).senderId), recipientId)
     )
   return { kind, ownMention, namesAnotherBot, quotesThisBot, named: ownMention || quotesThisBot }
+}
+
+/**
+ * The messages the activity quotes, one per message id, in the order of its entities; the
+ * first entity of an id counts. An entity without an id cannot be compared with another,
+ * so each stays an entry of its own and channel-reader counts it as a quote not shown.
+ */
+export function teamsQuotes(payload: unknown): TeamsQuote[] {
+  const recipientId = teamsRecipientId(payload)
+  const fromId = asString(asRecord(asRecord(payload).from).id)
+  const seen = new Set<string>()
+  const quotes: TeamsQuote[] = []
+  let textBytes = 0
+  for (const entity of teamsEntities(payload, 'quotedReply')) {
+    const { messageId, senderId, senderName, preview } = asRecord(entity.quotedReply)
+    if (typeof messageId !== 'string' || messageId === '') {
+      quotes.push({ messageId: '', author: 'other' })
+      continue
+    }
+    if (seen.has(messageId)) continue
+    seen.add(messageId)
+    const authorId = asString(senderId)
+    const ownQuote = isRecipient(authorId, recipientId)
+    if (!ownQuote && (fromId === '' || authorId !== fromId)) {
+      quotes.push({ messageId, author: 'other' })
+      continue
+    }
+    const quote: TeamsQuote = { messageId, author: ownQuote ? 'this_bot' : 'sender' }
+    const name = asString(senderName)
+    if (name) quote.name = name
+    if (typeof preview === 'string' && preview.trim()) {
+      const bytes = Buffer.byteLength(JSON.stringify(preview), 'utf8')
+      if (textBytes + bytes <= QUOTED_TEXTS_MAX_BYTES) {
+        textBytes += bytes
+        quote.text = preview
+      }
+    }
+    quotes.push(quote)
+  }
+  return quotes
 }
 
 function teamsMentions(payload: unknown): TeamsMention[] {
