@@ -335,7 +335,7 @@ describeRealPostgres('an exclusion from the external channels outlives new grant
       await expect(remove(person, true)).resolves.toMatchObject({ outcome: 'retired' })
       expect(await exclusionStates(person)).toEqual(person === excluded ? ['active'] : [])
 
-      // Nothing in the product takes a retirement back; an operator does it so.
+      // The row is set back by hand, and the person gets a link and the agent again.
       await pool.query(
         `UPDATE users
             SET lifecycle_state = 'active', retired_at = NULL, retirement_reason = NULL,
@@ -365,9 +365,7 @@ describeRealPostgres('an exclusion from the external channels outlives new grant
     await expect(remove(excluded, false)).resolves.toMatchObject({ outcome: 'deleted' })
     expect(await exclusionStates(excluded)).toEqual([])
 
-    await pool.query(`DELETE FROM external_channel_identities WHERE provider_account_id = $1`, [
-      excluded.slackId,
-    ])
+    // The removal ended the links of this account, so a new member can link it.
     const next = await createLinkedMember('next', excluded.slackId)
     await setUserAgents(next.userId, [HOST], controlAdminId)
     await expect(message(next, COVERED)).resolves.toEqual({ ok: true, userId: next.userId })

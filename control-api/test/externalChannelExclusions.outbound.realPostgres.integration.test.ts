@@ -197,7 +197,7 @@ describeRealPostgres('approvals of a person excluded from the external channels'
     )
   }
 
-  /** What the removal of a person does to their links, beside the exclusion. */
+  /** Ends the person's link by hand, with the reason of an administrator's removal. */
   async function endLinks({ userId }: Person): Promise<void> {
     const ended = await pool.query(
       `UPDATE external_channel_identities
@@ -274,8 +274,7 @@ describeRealPostgres('approvals of a person excluded from the external channels'
     })
   })
 
-  // The claim reads links only: the removal ends them together with the
-  // exclusion, and that is what stops the notifications.
+  // The claim reads links and no exclusion, so the ended link is what stops it.
   it('no notification of an excluded person whose link ended is delivered', async () => {
     const before = await createApproval(excluded)
     expect((await claim()).map(row => row.id)).toEqual([before.deliveryId])
