@@ -534,6 +534,20 @@ async function shareThread(key: ThreadKey): Promise<ThreadParticipationAnswer> {
 const TEAMS_THREAD_PARTICIPATION_DEADLINE_MS = 3500
 const TEAMS_CHANNEL_ID_MAX_CHARS = 256
 const TEAMS_THREAD_ROOT_ID_MAX_CHARS = 128
+/** The limit the mcp-host resolve route puts on the ids of a sender. */
+const TEAMS_SENDER_ID_MAX_CHARS = 256
+const TEAMS_SERVICE_URL_MAX_CHARS = 2048
+
+/** The author of an activity, with the values the reader hands off for the same message. */
+type TeamsThreadSender = {
+  /** `from.id` */
+  providerUserId: string
+  /** `from.aadObjectId`, or null when the activity has none. */
+  providerDirectoryUserId: string | null
+  /** `channelData.channel.id`, else the conversation id as Teams sent it. */
+  providerChannelId: string
+  serviceUrl: string
+}
 
 type TeamsThreadMessage = {
   /** The Teams channel, without the thread's `;messageid=`. */
@@ -545,6 +559,7 @@ type TeamsThreadMessage = {
   namesThisBot: boolean
   namesAnotherBot: boolean
   opensThread: boolean
+  sender: TeamsThreadSender
 }
 
 const TEAMS_THREAD_MESSAGE_FIELDS = [
@@ -553,17 +568,47 @@ const TEAMS_THREAD_MESSAGE_FIELDS = [
   'namesThisBot',
   'opensThread',
   'rootId',
+  'sender',
   'teamGroupId',
 ]
+const TEAMS_THREAD_SENDER_FIELDS = [
+  'providerChannelId',
+  'providerDirectoryUserId',
+  'providerUserId',
+  'serviceUrl',
+]
+
+/** The value as a record when its keys are exactly `fields` (sorted), else null. */
+function recordWithFields(value: unknown, fields: string[]): Record<string, unknown> | null {
+  const record = asRecord(value)
+  return record && Object.keys(record).sort().join() === fields.join() ? record : null
+}
 
 function isBoundedString(value: unknown, maxChars: number): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= maxChars
 }
 
+/** The value when it has exactly the fields of a `TeamsThreadSender`, else null. */
+function teamsThreadSender(value: unknown): TeamsThreadSender | null {
+  const sender = recordWithFields(value, TEAMS_THREAD_SENDER_FIELDS)
+  if (!sender) return null
+  const { providerUserId, providerDirectoryUserId, providerChannelId, serviceUrl } = sender
+  if (!isBoundedString(providerUserId, TEAMS_SENDER_ID_MAX_CHARS)) return null
+  if (
+    providerDirectoryUserId !== null &&
+    !(typeof providerDirectoryUserId === 'string' && UUID_RE.test(providerDirectoryUserId))
+  ) {
+    return null
+  }
+  if (!isBoundedString(providerChannelId, TEAMS_SENDER_ID_MAX_CHARS)) return null
+  if (!isBoundedString(serviceUrl, TEAMS_SERVICE_URL_MAX_CHARS)) return null
+  return { providerUserId, providerDirectoryUserId, providerChannelId, serviceUrl }
+}
+
 /** The request body when it has exactly the fields of a `TeamsThreadMessage`, else null. */
 function teamsThreadMessage(value: unknown): TeamsThreadMessage | null {
-  const body = asRecord(value)
-  if (!body || Object.keys(body).sort().join() !== TEAMS_THREAD_MESSAGE_FIELDS.join()) return null
+  const body = recordWithFields(value, TEAMS_THREAD_MESSAGE_FIELDS)
+  if (!body) return null
   const { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, opensThread } = body
   if (!isBoundedString(channelId, TEAMS_CHANNEL_ID_MAX_CHARS)) return null
   if (!isBoundedString(rootId, TEAMS_THREAD_ROOT_ID_MAX_CHARS)) return null
@@ -577,7 +622,9 @@ function teamsThreadMessage(value: unknown): TeamsThreadMessage | null {
   ) {
     return null
   }
-  return { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, opensThread }
+  const sender = teamsThreadSender(body.sender)
+  if (!sender) return null
+  return { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, opensThread, sender }
 }
 
 /**

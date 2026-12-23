@@ -14,12 +14,16 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
   FakeMicrosoft,
   Gate,
+  type PersonWithUser,
   READER_TOKEN,
   TEAMS_CHANNEL,
   TEAM_GROUP_ID,
   type TeamsApp,
   type ThreadMessage,
+  grantDirectAccess,
+  linkPerson,
   participationPath,
+  personWithUser,
   postParticipation,
   seedTeamsApp,
 } from './helpers/teamsThreadParticipationHarness.js'
@@ -107,6 +111,8 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
   let app: ReturnType<typeof createApp>
   let appA: TeamsApp
   let appB: TeamsApp
+  /** A linked person with access to both apps: the author of a message unless a test names another. */
+  let member: PersonWithUser
   const database = `teams_thread_route_${randomBytes(6).toString('hex')}`
 
   beforeAll(async () => {
@@ -133,8 +139,14 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
     vi.stubGlobal('fetch', microsoft.fetch)
     gateway = new MockGateway('channels')
     app = createApp(gateway as never)
-    appA = await seedTeamsApp(gateway, 'teams-a')
-    appB = await seedTeamsApp(gateway, 'teams-b')
+    // The database outlives a case, so each case has its own channels and people.
+    const suffix = randomBytes(4).toString('hex')
+    appA = await seedTeamsApp(gateway, `teams-a-${suffix}`)
+    appB = await seedTeamsApp(gateway, `teams-b-${suffix}`)
+    member = await personWithUser(pool)
+    await linkPerson(pool, member)
+    await grantDirectAccess(pool, gateway, appA, member.userId)
+    await grantDirectAccess(pool, gateway, appB, member.userId)
     pg.statements.length = 0
   })
 
@@ -165,6 +177,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       namesThisBot: false,
       namesAnotherBot: false,
       opensThread: false,
+      sender: member.sender,
       ...fields,
     }
   }
@@ -387,11 +400,26 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       namesThisBot: true,
       namesAnotherBot: false,
       opensThread: true,
+      sender: {
+        providerUserId: '29:fixture-person',
+        providerDirectoryUserId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+        providerChannelId: TEAMS_CHANNEL,
+        serviceUrl: 'https://smba.trafficmanager.net/fixture/',
+      },
     }
     const without = (field: keyof typeof valid) => {
       const body: Record<string, unknown> = { ...valid }
       delete body[field]
       return body
+    }
+    const withSender = (fields: Record<string, unknown>) => ({
+      ...valid,
+      sender: { ...valid.sender, ...fields },
+    })
+    const withoutInSender = (field: keyof typeof valid.sender) => {
+      const sender: Record<string, unknown> = { ...valid.sender }
+      delete sender[field]
+      return { ...valid, sender }
     }
     it.each<[string, unknown]>([
       ['an empty body', {}],
@@ -413,19 +441,53 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       ['no opensThread', without('opensThread')],
       ['an opensThread that is not a boolean', { ...valid, opensThread: null }],
       ['an unknown field', { ...valid, extra: true }],
+      ['no sender', without('sender')],
+      ['a sender that is null', { ...valid, sender: null }],
+      ['a sender that is a list', { ...valid, sender: [valid.sender] }],
+      ['an unknown field of the sender', withSender({ extra: true })],
+      ['no user id', withoutInSender('providerUserId')],
+      ['an empty user id', withSender({ providerUserId: '' })],
+      ['a user id of 257 characters', withSender({ providerUserId: 'u'.repeat(257) })],
+      ['no directory id field', withoutInSender('providerDirectoryUserId')],
+      ['a directory id that is not a GUID', withSender({ providerDirectoryUserId: 'person' })],
+      ['an empty directory id', withSender({ providerDirectoryUserId: '' })],
+      ['no conversation id of the sender', withoutInSender('providerChannelId')],
+      ['an empty conversation id of the sender', withSender({ providerChannelId: '' })],
+      [
+        'a conversation id of the sender of 257 characters',
+        withSender({ providerChannelId: 'c'.repeat(257) }),
+      ],
+      ['no service URL', withoutInSender('serviceUrl')],
+      ['an empty service URL', withSender({ serviceUrl: '' })],
+      ['a service URL of 2049 characters', withSender({ serviceUrl: 'u'.repeat(2049) })],
+      ['a service URL that is not text', withSender({ serviceUrl: 7 })],
     ])('400 and no statement for %s', async (_name, body) => {
       const { response, statements } = await post(body)
       expect(response.status).toBe(400)
       expect(response.body).toEqual({ error: 'invalid_teams_thread_message' })
       expect(statements).toEqual([])
       // Witness: the valid body these are built from runs its statements.
-      const accepted = await post({ ...valid, rootId: nextMessageId() })
+      const accepted = await post({
+        ...valid,
+        rootId: nextMessageId(),
+        sender: member.sender,
+      })
       expect(accepted.response.status).toBe(200)
       expect(accepted.statements).toEqual(['INSERT', 'SELECT'])
     })
 
     it('accepts ids of the longest length', async () => {
-      const longest = { ...valid, channelId: 'c'.repeat(256), rootId: nextMessageId().padEnd(128) }
+      const longest = {
+        ...valid,
+        channelId: 'c'.repeat(256),
+        rootId: nextMessageId().padEnd(128),
+        sender: {
+          providerUserId: 'u'.repeat(256),
+          providerDirectoryUserId: member.directoryUserId,
+          providerChannelId: 'c'.repeat(256),
+          serviceUrl: 'https://smba.trafficmanager.net/'.padEnd(2048, 'u'),
+        },
+      }
       const { response } = await post(longest)
       expect(response.body).toEqual({ ok: true, threadState: 'sole' })
     })
@@ -438,7 +500,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(response.status).toBe(400)
       expect(response.body).toEqual({ error: 'invalid_target_id' })
       expect(statements).toEqual([])
-      const accepted = await post({ ...valid, rootId: nextMessageId() })
+      const accepted = await post({ ...valid, rootId: nextMessageId(), sender: member.sender })
       expect(accepted.statements).toEqual(['INSERT', 'SELECT'])
     })
 
@@ -456,7 +518,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
         },
       ],
     ])('401 and no statement for %s', async (_name, headers) => {
-      const body = { ...valid, rootId: nextMessageId() }
+      const body = { ...valid, rootId: nextMessageId(), sender: member.sender }
       const refused = await request(app)
         .post(participationPath(appA.targetId))
         .set(headers)
@@ -634,12 +696,12 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
     it('502 when the channel has no app password', async () => {
       const root = nextMessageId()
       microsoft.postedByApp(root, appA)
-      gateway.seedSecret('teams-a-credentials', 'channels', { data: {} })
+      gateway.seedSecret(`${appA.name}-credentials`, 'channels', { data: {} })
       const { response } = await post(reply(root))
       expect(response.status).toBe(502)
       expect(response.body).toEqual({ error: 'teams_app_password_missing' })
       expect(microsoft.tokenCalls).toHaveLength(0)
-      gateway.seedSecret('teams-a-credentials', 'channels', {
+      gateway.seedSecret(`${appA.name}-credentials`, 'channels', {
         data: { 'teams-app-password': Buffer.from(appA.appPassword).toString('base64') },
       })
       expect(await stateOf(reply(root))).toBe('sole')
@@ -650,7 +712,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       const root = nextMessageId()
       const { spec } = (await gateway.getResource(
         'communicationchannels',
-        'teams-a',
+        appA.name,
         'channels'
       )) as { spec: { hostRef?: string } }
       delete spec.hostRef
