@@ -1130,6 +1130,47 @@ describe('a Slack message that is only the mention', () => {
     },
     { name: 'a message without text', build: () => slackEvent({ text: '' }) },
     {
+      name: 'the line Slack writes when the bot joins a channel',
+      build: () =>
+        slackEvent({
+          text: `${BOT} has joined the channel`,
+          user: BOT_A_USER_ID,
+          fields: { subtype: 'channel_join' },
+        }),
+    },
+    {
+      name: 'the line Slack writes when a person joins, naming the bot',
+      build: () =>
+        slackEvent({
+          text: `${mention(HUMAN_USER_ID)} was added to the channel by ${BOT}`,
+          fields: { subtype: 'channel_join' },
+        }),
+    },
+    {
+      name: 'a system line that is only the mention',
+      build: () => slackEvent({ text: BOT, fields: { subtype: 'channel_leave' } }),
+    },
+    {
+      name: 'the deletion of a mention',
+      build: () => {
+        const payload = slackEvent({ text: BOT })
+        const { channel, channel_type, ...message } = payload.event as Json
+        return {
+          ...payload,
+          event: {
+            type: 'message',
+            subtype: 'message_deleted',
+            hidden: true,
+            channel,
+            channel_type,
+            ts: nextTs(),
+            deleted_ts: message.ts,
+            previous_message: message,
+          },
+        }
+      },
+    },
+    {
       name: 'the app_mention event alone',
       build: () => slackEvent({ text: BOT, eventType: 'app_mention' }),
     },
