@@ -6,6 +6,7 @@ import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import ExternalChannelPeoplePage from '../../app/communication-channels/[name]/people/page'
+import { setGlobalAuthErrorHandler } from '../../lib/api'
 import type { CommunicationChannelItem } from '../../lib/communicationChannels'
 import type {
   ExternalChannelLinkedPerson,
@@ -84,6 +85,15 @@ function person(overrides: Partial<ExternalChannelLinkedPerson> = {}): ExternalC
     ...overrides,
   }
 }
+
+/** Telegram has no workspace, and only a code links its accounts. */
+const telegramPerson = () =>
+  person({
+    medium: 'telegram',
+    providerWorkspaceId: null,
+    providerAccountId: '7001',
+    linkedBy: 'code',
+  })
 
 function sender(
   overrides: Partial<ExternalChannelUnlinkedSender> = {}
@@ -278,10 +288,7 @@ describe('ExternalChannelPeoplePage', () => {
 
   it('names the provider of each account when a channel has several', async () => {
     await open(
-      [
-        person(),
-        person({ medium: 'telegram', providerWorkspaceId: null, providerAccountId: '7001' }),
-      ],
+      [person(), telegramPerson()],
       [sender({ medium: 'teams', providerAccountId: 'aad-1', outcome: 'provider_only' })]
     )
 
@@ -300,12 +307,7 @@ describe('ExternalChannelPeoplePage', () => {
         person(),
         person({ providerWorkspaceId: 'T0OTHER', providerAccountId: 'U0EXAMPLE2' }),
         person({ medium: 'teams', providerWorkspaceId: 'tenant-1', providerAccountId: 'aad-1' }),
-        person({
-          medium: 'telegram',
-          providerWorkspaceId: null,
-          providerAccountId: '7001',
-          linkedBy: 'code',
-        }),
+        telegramPerson(),
       ],
       [sender(), sender({ providerWorkspaceId: 'T0OTHER' })]
     )
@@ -371,7 +373,7 @@ describe('ExternalChannelPeoplePage', () => {
   })
 
   it('says who the lists leave out', async () => {
-    await open([person({ medium: 'telegram', providerWorkspaceId: null })], [])
+    await open([telegramPerson()], [])
 
     expect(
       screen.getByText(
@@ -479,6 +481,40 @@ describe('ExternalChannelPeoplePage', () => {
     )
     expect(screen.queryByText(/^No /)).not.toBeInTheDocument()
   })
+
+  it('refuses a list that does not say whether it was cut', async () => {
+    render(<ExternalChannelPeoplePage />)
+    await answer(read('linked-people'), 200, { items: [person()] })
+    await answer(read('unlinked-senders'), 200, { items: [sender()] })
+
+    expect(within(linkedTable()).getByRole('alert')).toHaveTextContent(
+      'Could not load linked people: The answer is incomplete'
+    )
+    expect(within(sendersTable()).getByRole('alert')).toHaveTextContent(
+      'Could not load senders without a link: The answer is incomplete'
+    )
+  })
+
+  it.each<HeldRead['kind']>(['details', 'linked-people', 'unlinked-senders'])(
+    'shows no error when the session expired during the read of %s',
+    async kind => {
+      const sessionExpired = vi.fn()
+      setGlobalAuthErrorHandler(sessionExpired)
+      try {
+        render(<ExternalChannelPeoplePage />)
+        await answer(read(kind), 401, { error: 'unauthorized' })
+
+        // The read was refused, and the app was told to sign in again.
+        expect(sessionExpired).toHaveBeenCalledTimes(1)
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+        expect(header()).toEqual(EMPTY_HEADER)
+        expect(within(linkedTable()).getByRole('status')).toBeInTheDocument()
+        expect(within(sendersTable()).getByRole('status')).toBeInTheDocument()
+      } finally {
+        setGlobalAuthErrorHandler(() => {})
+      }
+    }
+  )
 
   it('never shows the rows or the errors of a channel under another one', async () => {
     const page = render(<ExternalChannelPeoplePage />)
