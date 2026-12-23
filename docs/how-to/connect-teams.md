@@ -375,6 +375,20 @@ A removal by an administrator also excludes the person from the tenant: neither
 the email nor a code links them again until an administrator
 [reverts the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
+### Conversations on the channel page
+
+The channel's page in the Control UI lists the conversations where someone
+confirmed a code. Deleting one does not stop the people in it, unlink anyone or
+take away their access. It removes the conversation's reply setting and its
+stored address, and a notice may not reach it until someone writes there again.
+
+To stop a person, take away their access to the channel or its agent, or remove
+their account as described above.
+
+Someone can confirm a conversation while you edit the channel. A save keeps it,
+except when the save turns Teams off: then the save is refused, and you reload
+the page and delete that conversation too.
+
 ## Talk to the agent
 
 Message the bot in a 1:1 chat, or mention it in a channel or a group chat. In a

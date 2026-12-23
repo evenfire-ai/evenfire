@@ -8,7 +8,7 @@
 
 ## Purpose
 
-CommunicationChannel defines one or more communication channel groups (Telegram,
+CommunicationChannel defines the communication channels of an agent (Telegram,
 Email, Slack, Microsoft Teams) and who can talk to the agent there: `spec.access` for
 Telegram, Slack and Teams, and the address list of each group for Email. The channel-reader service
 watches these CRDs, receives the new messages of each configured channel, and
@@ -118,7 +118,8 @@ new one:
 ```
 
 `spec` is the whole spec of the channel, shortened here. An update replaces the
-stored spec with it.
+stored spec with it, except the conversation lists when the request has
+[`settingsBase`](#change-the-settings-through-control-api).
 
 | Field        | `PUT` | `POST` | Description                                                                                                                                                                                         |
 | ------------ | ----- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -162,6 +163,54 @@ A save that opens a Slack channel to everyone, or moves an open one to another
 agent, also needs a Slack app with `users:read.email`. Its refusals are in
 [The email permission of a channel open to everyone](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone).
 
+#### Change the settings through control-api
+
+People confirm conversations while an operator edits the channel. So that a save
+does not undo what changed meanwhile,
+`PUT /api/v1/admin/communication-channels/<name>` accepts two more fields next to
+`spec`. Like `accessChange`, they are not stored. The Control UI sends
+`settingsBase` with every save of a channel.
+
+```json
+{
+  "spec": {
+    "hostRef": "chatllm",
+    "telegramSettings": { "botHandle": "@new_support_bot" }
+  },
+  "settingsBase": {
+    "telegramSettings": { "botHandle": "@support_bot" }
+  },
+  "conversationRemoval": { "provider": "telegram", "channelId": "-1001234567890" }
+}
+```
+
+| Field                 | Description                                                                                                                                                                                                                                                                                                                             |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `settingsBase`        | The stored settings as the client read them: `telegramSettings`, `slackSettings`, `teamsSettings` and `email`, each copied whole. Leave out a block that the stored channel does not have: a missing block and an empty one are different. The order of the keys in an object does not matter; the order of the entries in a list does. |
+| `conversationRemoval` | The one conversation to delete: `provider` is `telegram` or `teams`, and `channelId` is its exact id. Accepted only with `settingsBase`. A conversation that is no longer there is not an error.                                                                                                                                        |
+
+With `settingsBase`:
+
+- The save is refused when the stored settings are not the ones in it.
+- control-api keeps the stored `telegram`, `teams` and `slack` lists and does not
+  read the lists in `spec`. It removes only the conversation that
+  `conversationRemoval` names.
+- To turn off Telegram or Teams, send `spec` without `telegramSettings` or
+  `teamsSettings`. The save is refused while the channel still has a conversation
+  of that provider.
+
+A `PUT` without `settingsBase` replaces the settings and the conversation lists
+with the ones in `spec`, whatever changed since the client read them.
+
+With these answers nothing is written:
+
+| Status and value                          | Meaning                                                                                                                                                                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 409, `reason: settings_base_changed`      | The stored settings are not the ones in `settingsBase`. Read the channel again and apply your changes to it. When the access changed too, the answer is `access_base_changed`.                                     |
+| 409, `reason: provider_has_conversations` | The save turns off Telegram or Teams, and the channel has a conversation of that provider, for example one confirmed a moment ago. Read the channel again. To turn the provider off, delete that conversation too. |
+| 404                                       | The channel does not exist.                                                                                                                                                                                        |
+| 422, `errors`                             | `settingsBase` or `conversationRemoval` has another shape than the one above, or `conversationRemoval` came without `settingsBase`. Each entry has `field` and `message`.                                          |
+
 ### Telegram
 
 | Field                                    | Type                                | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -194,29 +243,34 @@ agent, also needs a Slack app with `users:read.email`. Its refusals are in
 
 ### Slack
 
-| Field                                 | Type     | Required                   | Description                                                                                                                                                                                                                                       |
-| ------------------------------------- | -------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec.slack`                          | object[] | no                         | List of Slack channel groups.                                                                                                                                                                                                                     |
-| `spec.slack[].channelId`              | string   | yes                        | Slack channel identifier. When `userIds` are configured, must be a stable Slack channel ID, not a display name (e.g. `C0123456789`, `D0123456789`, or `G0123456789`). Legacy `userNames`-only groups may retain an existing channel display name. |
-| `spec.slack[].workspaceId`            | string   | with userIds               | Slack workspace/team ID (e.g. `T0123456789`). Required when `userIds` are configured so provider-originated workflow approval decisions bind to stable workspace identity; not required for legacy `userNames`-only groups.                       |
-| `spec.slack[].conversationType`       | string   | no                         | Slack conversation type captured at setup.                                                                                                                                                                                                        |
-| `spec.slack[].title`                  | string   | no                         | Slack conversation title captured at setup.                                                                                                                                                                                                       |
-| `spec.slack[].userIds`                | string[] | yes for workflow approvals | Allowed Slack user IDs for this group (e.g. `U0123456789`). Workflow approval decisions use this stable identity.                                                                                                                                 |
-| `spec.slack[].userNames`              | string[] | legacy                     | Legacy allowed Slack usernames for non-workflow chat filtering. Usernames are not accepted as workflow approval identity.                                                                                                                         |
-| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no                         | Deprecated and not read. Slack messages arrive through `workflow-approval-request-reader`, which decides whether to answer from the mentions and the thread, not from this setting or from `spec.slackSettings.replyOnlyWhenMentioned`.           |
+`spec.slackSettings` configures Slack: it is on for the channel when
+`workspaceId` or `botHandle` is set. Slack conversations are not listed: they do
+not decide who can use the channel, which `spec.access` and the agent's grants
+do. A `spec.slack` list alone does not turn Slack on. The list stays in the
+schema for the channels that already store one, and for a rollback.
 
-> **Schema constraint (`anyOf`).** `channelId` alone is not a valid Slack group.
-> Every `slack[]` entry must additionally supply **either** `userIds` **and**
-> `workspaceId` (the modern form — required for workflow approvals), **or**
-> `userNames` (the legacy chat-allowlist form). An entry with only `channelId` is
-> rejected at admission.
+| Field                                 | Type     | Required       | Description                                                                                                                                                                                                                             |
+| ------------------------------------- | -------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec.slack`                          | object[] | no             | Slack conversations that earlier releases stored. No longer read, except to find the Slack app of a scheduled job that was stored without its channel. A confirmation adds no entry.                                                    |
+| `spec.slack[].channelId`              | string   | yes            | Slack conversation ID (e.g. `C0123456789`, `D0123456789`, or `G0123456789`), or the channel name in an entry that has only `userNames`.                                                                                                 |
+| `spec.slack[].workspaceId`            | string   | with `userIds` | Slack workspace/team ID of the conversation (e.g. `T0123456789`). Not read: the workspace of the channel is `spec.slackSettings.workspaceId`.                                                                                           |
+| `spec.slack[].conversationType`       | string   | no             | Slack conversation type. A confirmation no longer writes it.                                                                                                                                                                            |
+| `spec.slack[].title`                  | string   | no             | Slack conversation title. A confirmation no longer writes it.                                                                                                                                                                           |
+| `spec.slack[].userIds`                | string[] | see below      | Slack user IDs that confirmed the conversation (e.g. `U0123456789`). They admit no one and approve nothing.                                                                                                                             |
+| `spec.slack[].userNames`              | string[] | see below      | Slack usernames of an old allowlist. They admit no one and approve nothing.                                                                                                                                                             |
+| `spec.slack[].replyOnlyWhenMentioned` | boolean  | no             | Deprecated and not read. Slack messages arrive through `workflow-approval-request-reader`, which decides whether to answer from the mentions and the thread, not from this setting or from `spec.slackSettings.replyOnlyWhenMentioned`. |
+
+> **Schema constraint (`anyOf`).** `channelId` alone is not a valid entry. Every
+> `slack[]` entry must additionally supply **either** `userIds` **and**
+> `workspaceId`, **or** `userNames`. An entry with only `channelId` is rejected at
+> admission.
 
 #### Slack global settings
 
 | Field                                       | Type             | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ------------------------------------------- | ---------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec.slackSettings`                        | object           | no       | Public Slack app metadata and global bot behavior for conversations confirmed later. App secrets stay in `credentialsSecretRef`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `spec.slackSettings.workspaceId`            | string           | no       | Slack workspace/team ID (pattern `^T[A-Z0-9]+$`) used while conversations are confirmed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `spec.slackSettings`                        | object           | no       | Public Slack app metadata and bot behavior. App secrets stay in `credentialsSecretRef`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `spec.slackSettings.workspaceId`            | string           | no       | Slack workspace/team ID of this channel (pattern `^T[A-Z0-9]+$`). When it is missing, the first Slack confirmation stores it. A confirmation never replaces a stored workspace.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `spec.slackSettings.botHandle`              | string           | no       | Slack App name shown to users during setup.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `spec.slackSettings.replyOnlyWhenMentioned` | boolean          | no       | Deprecated: no longer decides whether a message is answered, and the Slack reader does not read it. A stored value is kept for a previous release, which still reads it. A message in a channel or group DM is processed when it mentions the app, or when it is a follow-up in a thread this app follows alone and names no other bot; a message in a 1:1 DM needs no mention. Typed approval commands (`/approve`, `/deny`) need a mention of this bot in channels, group DMs and threads. In a 1:1 DM they need no mention; type them there with a backslash (`\approve`, `\deny`), because Slack takes a message that starts with `/` for a slash command. `@bot /approve` works everywhere.                                                                                                                                                                                               |
 | `spec.slackSettings.replyInThreads`         | boolean          | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. If `false` or unset, responses are posted at the top level, except that a message sent inside a thread is answered in that thread, in a direct message too.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -250,8 +304,8 @@ recorded here as users confirm them.
 | `spec.teamsSettings.appId`                  | string (UUID) | no       | Microsoft app (client) ID for the bot. The client secret stays in `credentialsSecretRef` as `teams-app-password`.                                                                                                                       |
 | `spec.teamsSettings.replyOnlyWhenMentioned` | boolean       | no       | Deprecated: no longer decides whether a message is answered. The Teams reader does not read it; see [Who is answered](../how-to/connect-teams.md#who-is-answered). A stored value is kept for a previous release, which still reads it. |
 
-At least one channel group (`telegram`, `email`, `slack`, or `teams`) should be defined for the
-CRD to be useful, though the schema does not enforce this.
+At least one provider should be configured for the CRD to be useful, though the
+schema does not enforce this.
 
 ### Telegram Upgrade Note
 
@@ -307,7 +361,7 @@ Host does not exist.
 
 ## Additional Printer Columns
 
-`kubectl get channels` displays: Host, Telegram Groups, Email Groups, Slack Groups, Teams Groups.
+`kubectl get channels` displays: Host, Telegram Groups, Email Groups, Teams Groups.
 
 ## Example
 
@@ -337,12 +391,9 @@ spec:
       emails:
         - alice@example.com
         - bob@example.com
-  slack:
-    - channelId: C0123456789
-      workspaceId: T0123456789
-      userIds:
-        - U0123456789
-        - U0987654321
+  slackSettings:
+    workspaceId: T0123456789
+    botHandle: Evenfire
 ```
 
 ## Related
