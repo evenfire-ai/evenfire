@@ -167,6 +167,7 @@ describe('a failed name lookup', () => {
         unanswered: 8,
         notAsked: IDS_TO_ASK - 8,
         deadline: false,
+        usersPaused: false,
         errorCodes: code,
       },
     ])

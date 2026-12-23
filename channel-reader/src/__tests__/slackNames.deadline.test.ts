@@ -86,6 +86,7 @@ it('a message is forwarded at 3,000 ms with the names it has, and no call starts
       unanswered: 8,
       notAsked: 12,
       deadline: true,
+      usersPaused: false,
       errorCodes: '',
     },
   ])
@@ -117,6 +118,32 @@ it('a message is forwarded at 3,000 ms with the names it has, and no call starts
   expect(forwarded[1]!.mentions).toEqual(
     MENTIONED.slice(0, 7).map(id => ({ kind: 'person', text: `@Name of ${id}` }))
   )
+})
+
+it('a call refused after the deadline still makes the next names wait', async () => {
+  const { handOff, forwarded } = await namesReader()
+  await handOff({ ...PLAIN, content: 'hello' })
+  await settle()
+  await vi.advanceTimersByTimeAsync(3_000)
+  await settle()
+  expect(forwarded).toHaveLength(1)
+  held[0]!.fail(
+    Object.assign(new Error('A rate-limit has been reached'), {
+      code: 'slack_webapi_rate_limited_error',
+      retryAfter: 30,
+    })
+  )
+  await settle()
+
+  await handOff({ ...PLAIN, content: 'hello again' })
+  await settle()
+  expect(forwarded).toHaveLength(2)
+  expect(held).toHaveLength(1)
+
+  await vi.advanceTimersByTimeAsync(30_000)
+  await handOff({ ...PLAIN, content: 'and again' })
+  await settle()
+  expect(held).toHaveLength(2)
 })
 
 it('a channel Slack does not answer about in time is not said', async () => {
