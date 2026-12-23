@@ -929,18 +929,22 @@ describe('Teams update-message route refusals', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  it('answers 502 when Bot Framework refuses the update', async () => {
+  it.each([
+    [{}, 'http_403'],
+    [{ error: { code: 'BotNotInConversationRoster', message: 'x' } }, 'BotNotInConversationRoster'],
+    [{ error: { message: 'x' } }, 'http_403'],
+  ])('answers 502 when Bot Framework refuses the update with %j', async (answer, providerError) => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(teamsTokenAnswer())
-      .mockResolvedValueOnce(teamsProviderAnswer(403, {}))
+      .mockResolvedValueOnce(teamsProviderAnswer(403, answer))
     vi.stubGlobal('fetch', fetchMock)
     const { app, targetId } = await teamsTargetApp()
 
     const res = await authedPost(app, updatePath(targetId), updateBody)
 
     expect(res.status).toBe(502)
-    expect(res.body).toEqual({ error: 'teams_update_failed', providerError: 'http_403' })
+    expect(res.body).toEqual({ error: 'teams_update_failed', providerError })
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })
@@ -1299,23 +1303,26 @@ describe('Teams send-message route', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  it('answers 502 when Bot Framework refuses the message', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(teamsTokenAnswer())
-      .mockResolvedValueOnce(teamsProviderAnswer(403, { error: 'BotNotInConversationRoster' }))
-    vi.stubGlobal('fetch', fetchMock)
-    const { app, targetId } = await teamsTargetApp()
+  it.each([['BotNotInConversationRoster'], [{ code: 'BotNotInConversationRoster', message: 'x' }]])(
+    'answers 502 when Bot Framework refuses the message with %j',
+    async error => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(teamsTokenAnswer())
+        .mockResolvedValueOnce(teamsProviderAnswer(403, { error }))
+      vi.stubGlobal('fetch', fetchMock)
+      const { app, targetId } = await teamsTargetApp()
 
-    const res = await authedPost(app, sendPath(targetId), sendBody)
+      const res = await authedPost(app, sendPath(targetId), sendBody)
 
-    expect(res.status).toBe(502)
-    expect(res.body).toEqual({
-      error: 'teams_send_failed',
-      providerError: 'BotNotInConversationRoster',
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-  })
+      expect(res.status).toBe(502)
+      expect(res.body).toEqual({
+        error: 'teams_send_failed',
+        providerError: 'BotNotInConversationRoster',
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    }
+  )
 })
 
 describe('Teams service URL check on the update and send routes', () => {

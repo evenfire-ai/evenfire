@@ -769,9 +769,12 @@ describe('Teams member lookup: acceptance conditions', () => {
   it('returns email for a 200 that passes all five conditions and sends the provider requests as specified', async () => {
     const gateway = createLookupGateway()
     const connector = installBotConnectorFake()
+    const timeouts = vi.spyOn(AbortSignal, 'timeout')
 
     const result = await lookupTeamsMemberEmail(lookupCtx(gateway.gateway))
 
+    expect(timeouts.mock.calls).toEqual([[3000], [3000]])
+    timeouts.mockRestore()
     expect(result).toEqual({ kind: 'email', email: ANSWER_EMAIL })
     expect(gateway.getResourceCalls).toEqual([`communicationchannels/${NAMESPACE}/${CHANNEL}`])
     expect(gateway.getSecretCalls).toEqual([`${NAMESPACE}/${SECRET_NAME}`])

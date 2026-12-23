@@ -80,6 +80,56 @@ type TeamsActivityResponse = {
   id?: string
 }
 
+/**
+ * The request that posts an activity failed. `status` is the HTTP status Teams
+ * answered, or null when no answer arrived (a timeout or a network error, kept
+ * as `cause`): then Teams may have posted the activity. An error raised before
+ * that request, such as a missing token or service URL, is never this class.
+ * `providerCode` is the code of Teams' error answer, or null. The message of an
+ * error object is not kept; an error that is a plain string is the message.
+ */
+export class TeamsActivityError extends Error {
+  readonly status: number | null
+  readonly providerCode: string | null
+  /** `providerCode` under the name `caughtErrorSummary` logs; absent without one. */
+  readonly code?: string
+
+  constructor(
+    message: string,
+    status: number | null,
+    providerCode: string | null,
+    options?: ErrorOptions
+  ) {
+    super(message, options)
+    this.name = 'TeamsActivityError'
+    this.status = status
+    this.providerCode = providerCode
+    if (providerCode !== null) this.code = providerCode
+  }
+}
+
+/** Log fields of a failed Teams post: its HTTP status and provider code. None for any other error. */
+export function teamsActivityErrorLogFields(
+  error: unknown
+): Record<string, string | number | null> {
+  return error instanceof TeamsActivityError
+    ? { httpStatus: error.status, providerCode: error.providerCode }
+    : {}
+}
+
+/** Bot Connector's error codes are short identifiers such as `BotNotInConversationRoster`. */
+const TEAMS_PROVIDER_ERROR_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/
+
+/**
+ * The `error.code` of Bot Connector's error answer, `{ error: { code, message } }`, or null
+ * when the answer has no code of that form. The answer's message is never read.
+ */
+function teamsProviderErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' && TEAMS_PROVIDER_ERROR_CODE_RE.test(code) ? code : null
+}
+
 export type TeamsFileConsentContext = {
   workflowRunId: string
   artifactName: string
@@ -400,26 +450,61 @@ export class TeamsAdapter implements ChannelAdapter {
     activity: Record<string, unknown>,
     replyToActivityId?: string
   ): Promise<string | undefined> {
+    return this.postToActivities(
+      channelId,
+      activity,
+      replyToActivityId ? `/${encodeURIComponent(replyToActivityId)}` : ''
+    )
+  }
+
+  /** `suffix` is what follows `/activities` in the URL: a reply's activity id, or a query. */
+  private async postToActivities(
+    channelId: string,
+    activity: Record<string, unknown>,
+    suffix: string
+  ): Promise<string | undefined> {
     const token = await this.accessToken()
     const serviceUrl = this.serviceUrlForConversation(channelId)
-    const base = `${serviceUrl}/v3/conversations/${encodeURIComponent(channelId)}/activities`
-    const url = replyToActivityId ? `${base}/${encodeURIComponent(replyToActivityId)}` : base
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify(activity),
-      signal: AbortSignal.timeout(MICROSOFT_REQUEST_TIMEOUT_MS),
-    })
+    const url = `${serviceUrl}/v3/conversations/${encodeURIComponent(channelId)}/activities${suffix}`
+    let response: Response
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(activity),
+        signal: AbortSignal.timeout(MICROSOFT_REQUEST_TIMEOUT_MS),
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new TeamsActivityError(message, null, null, { cause: error })
+    }
     const payload = (await response.json().catch(() => ({}))) as TeamsActivityResponse & {
-      error?: string
+      error?: unknown
     }
     if (!response.ok) {
-      throw new Error(payload.error || `teams_activity_failed_${response.status}`)
+      const { error } = payload
+      throw new TeamsActivityError(
+        typeof error === 'string' && error ? error : `teams_activity_failed_${response.status}`,
+        response.status,
+        teamsProviderErrorCode(error)
+      )
     }
     return payload.id
+  }
+
+  /**
+   * Post a text only `userId` sees, in a channel, a channel thread (`channelId`
+   * with `;messageid=`) or a group chat. Rejects when it was not posted.
+   */
+  async sendEphemeral(channelId: string, userId: string, content: string): Promise<void> {
+    await this.postToActivities(
+      channelId,
+      { type: 'message', text: content, recipient: { id: userId } },
+      '?isTargetedActivity=true'
+    )
   }
 
   async sendMessage(

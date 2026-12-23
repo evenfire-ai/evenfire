@@ -260,16 +260,17 @@ a private range ([McpServer reference](../crds/mcpserver.md#egress-bindings)).
 
 If you run a perimeter firewall, these are the destinations the platform uses:
 
-| Destination                                     | Used by                       | When                                                                                                                            |
-| ----------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Your LLM provider's API                         | `mcp-host`, workflow pods     | Always. Each provider has a fixed endpoint; see [LLM providers](../llm-providers/README.md).                                    |
-| `ghcr.io`                                       | Nodes (image pulls)           | When you run release images                                                                                                     |
-| Telegram Bot API                                | `channel-reader-<host>`       | Telegram channels. The reader polls outbound; no inbound webhook is needed.                                                     |
-| `login.microsoftonline.com`, Bot Framework APIs | `channel-reader-<host>`       | Teams channels (plus inbound to `webhook-proxy`)                                                                                |
-| Slack API                                       | `channel-reader-<host>`       | Slack channels (plus inbound to `webhook-proxy`)                                                                                |
-| OAuth providers                                 | control-api                   | [OAuth connectors](../how-to/connect-oauth-connector.md)                                                                        |
-| `registry.evenfire.ai`                          | control-api, workflow-recipes | Optional. Only if you set `CLERUM_REGISTRY_URL`; see [connect to the registry](../how-to/connect-to-registry.md).               |
-| `registration.evenfire.ai`                      | control-api                   | Only with `CONTROL_API_MEMBER_REGISTRATION_MODE=hosted`. See [member invitations](../how-to/member-invitations-self-hosted.md). |
+| Destination                                     | Used by                              | When                                                                                                                                                                          |
+| ----------------------------------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Your LLM provider's API                         | `mcp-host`, workflow pods            | Always. Each provider has a fixed endpoint; see [LLM providers](../llm-providers/README.md).                                                                                  |
+| `ghcr.io`                                       | Nodes (image pulls)                  | When you run release images                                                                                                                                                   |
+| Telegram Bot API                                | `channel-reader-<host>`              | Telegram channels. The reader polls outbound; no inbound webhook is needed.                                                                                                   |
+| `login.microsoftonline.com`, Bot Framework APIs | `channel-reader-<host>`, control-api | Teams channels (plus inbound to `webhook-proxy`)                                                                                                                              |
+| `graph.microsoft.com`                           | control-api                          | Teams channels whose app has the permission `ChannelMessage.Read.Group`; see [Connect Teams](../how-to/connect-teams.md#let-the-bot-receive-messages-that-do-not-mention-it). |
+| Slack API                                       | `channel-reader-<host>`              | Slack channels (plus inbound to `webhook-proxy`)                                                                                                                              |
+| OAuth providers                                 | control-api                          | [OAuth connectors](../how-to/connect-oauth-connector.md)                                                                                                                      |
+| `registry.evenfire.ai`                          | control-api, workflow-recipes        | Optional. Only if you set `CLERUM_REGISTRY_URL`; see [connect to the registry](../how-to/connect-to-registry.md).                                                             |
+| `registration.evenfire.ai`                      | control-api                          | Only with `CONTROL_API_MEMBER_REGISTRATION_MODE=hosted`. See [member invitations](../how-to/member-invitations-self-hosted.md).                                               |
 
 ## Write your overlay
 
