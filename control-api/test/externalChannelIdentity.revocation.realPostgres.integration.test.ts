@@ -923,7 +923,11 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
 
         if (reason === 'user_unlink') {
           await expect(
-            disableIdentityByIdForUser({ userId: ana, identityId, reason })
+            disableIdentityByIdForUser(
+              reason === 'admin_removal'
+                ? { userId: ana, identityId, reason, removedBy: 'admin-fixture' }
+                : { userId: ana, identityId, reason }
+            )
           ).resolves.toBe(true)
         } else {
           await request(adminApp())
@@ -1120,6 +1124,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
             userId: ana,
             identityId,
             reason: 'admin_removal',
+            removedBy: 'admin-fixture',
           })
           // Witness: the delete read the identity and stopped at the key lock.
           await vi.waitFor(
@@ -1367,9 +1372,9 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       addChannel('slack-a', [ana])
       expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
       const anaRow = await accountIdOn(ana, `${NS}/slack-a`)
-      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: anaRow })).resolves.toBe(
-        true
-      )
+      await expect(
+        disableVerifiedMediumAccount({ userId: ana, accountId: anaRow, removedBy: 'admin-fixture' })
+      ).resolves.toBe(true)
 
       // Another person links the key once the exclusion that the removal left is
       // reverted, and that person's channel is then deleted, so no active row of
@@ -1710,9 +1715,9 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       const rowId = await accountIdOn(ana, ref)
       await rememberUserPreferredAccount(ana, rowId)
 
-      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
-        true
-      )
+      await expect(
+        disableVerifiedMediumAccount({ userId: ana, accountId: rowId, removedBy: 'admin-fixture' })
+      ).resolves.toBe(true)
 
       expect(await fullIdentityRows()).toEqual([
         expect.objectContaining({
@@ -1833,9 +1838,9 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       })
       await rememberUserPreferredAccount(ana, rowId)
 
-      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
-        true
-      )
+      await expect(
+        disableVerifiedMediumAccount({ userId: ana, accountId: rowId, removedBy: 'admin-fixture' })
+      ).resolves.toBe(true)
 
       expect(await fullIdentityRows()).toEqual([
         expect.objectContaining({
@@ -1977,9 +1982,13 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
           [ana, rowId]
         )
 
-        await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
-          true
-        )
+        await expect(
+          disableVerifiedMediumAccount({
+            userId: ana,
+            accountId: rowId,
+            removedBy: 'admin-fixture',
+          })
+        ).resolves.toBe(true)
 
         const row = await pool.query<{ disabled_at: Date | null }>(
           `SELECT disabled_at FROM workflow_approval_medium_accounts WHERE id = $1`,
