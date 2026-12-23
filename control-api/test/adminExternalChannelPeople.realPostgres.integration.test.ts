@@ -54,6 +54,7 @@ const NAMESPACE = config.communicationChannelsNamespace
 const CHANNEL = 'support'
 const OTHER_CHANNEL = 'sales'
 const WORKSPACE = 'T0PEOPLE1'
+const OTHER_WORKSPACE = 'T0PEOPLE2'
 const TENANT = '3b1f6c20-0000-4000-8000-0000000000aa'
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -166,6 +167,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     userId: string
     medium: 'slack' | 'teams'
     account: string
+    workspace?: string
     directoryId?: string
     conversation?: string
     channel?: string
@@ -182,7 +184,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         params.medium,
         params.account,
         params.directoryId ?? null,
-        params.medium === 'slack' ? WORKSPACE : TENANT,
+        params.workspace ?? (params.medium === 'slack' ? WORKSPACE : TENANT),
         params.conversation ?? 'C0ONE',
         ref(params.channel ?? CHANNEL),
         params.verifiedAt ?? '2026-12-05T10:00:00.000Z',
@@ -195,26 +197,26 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     userId: string
     medium: 'slack' | 'teams'
     account: string
+    workspace?: string
     origin: 'email' | 'code'
     createdAt: string
   }): Promise<void> {
     const adapter = externalChannelMediumAdapterFor(params.medium)
     if (!adapter) throw new Error(`no adapter for ${params.medium}`)
+    const providerScopeId = params.workspace ?? (params.medium === 'slack' ? WORKSPACE : TENANT)
     const { inserted } = await insertIdentity(
       pool as unknown as DbClient,
       adapter,
-      {
-        providerScopeId: params.medium === 'slack' ? WORKSPACE : TENANT,
-        providerAccountId: params.account,
-      },
+      { providerScopeId, providerAccountId: params.account },
       params.userId,
       params.origin
     )
     expect(inserted).toBe(true)
     await pool.query(
       `UPDATE external_channel_identities SET created_at = $3
-        WHERE medium = $1 AND provider_account_id = $2 AND disabled_at IS NULL`,
-      [params.medium, params.account, params.createdAt]
+        WHERE medium = $1 AND provider_account_id = $2 AND provider_scope_id = $4
+          AND disabled_at IS NULL`,
+      [params.medium, params.account, params.createdAt, providerScopeId]
     )
   }
 
@@ -310,6 +312,37 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
           linkedSince: '2026-12-08T10:00:00.000Z',
         }),
       ])
+    })
+
+    it('keeps the links of one Slack account id in two workspaces apart', async () => {
+      const ana = await insertUser('Ana', 'ana@example.test')
+      const bob = await insertUser('Bob', 'bob@example.test')
+      const link = async (
+        userId: string,
+        account: string,
+        workspace: string,
+        origin: 'email' | 'code',
+        createdAt: string
+      ) => {
+        await insertAccount({ userId, medium: 'slack', account, workspace })
+        await linkIdentity({ userId, medium: 'slack', account, workspace, origin, createdAt })
+        return expect.objectContaining({
+          userId,
+          providerWorkspaceId: workspace,
+          providerAccountId: account,
+          linkedBy: origin,
+          linkedSince: createdAt,
+        })
+      }
+      // Two users share one account id, and Ana has another one in both workspaces.
+      const expected = [
+        await link(ana, 'U0BOTH', WORKSPACE, 'email', '2026-12-01T10:00:00.000Z'),
+        await link(ana, 'U0SHARED', WORKSPACE, 'code', '2026-12-02T10:00:00.000Z'),
+        await link(ana, 'U0BOTH', OTHER_WORKSPACE, 'code', '2026-12-03T10:00:00.000Z'),
+        await link(bob, 'U0SHARED', OTHER_WORKSPACE, 'email', '2026-12-04T10:00:00.000Z'),
+      ]
+
+      expect((await linkedPeople()).items).toEqual(expected)
     })
 
     it('leaves out a disabled account and a person seen only in another channel', async () => {
