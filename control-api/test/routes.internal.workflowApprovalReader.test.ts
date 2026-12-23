@@ -322,7 +322,7 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
     await gateway.createResource(
       'communicationchannels',
       {
-        metadata: { name: 'slack-a' },
+        metadata: { name: 'channel-a' },
         spec: {
           slack: [{ workspaceId: 'T123', channelId: 'D123', userIds: ['U123'] }],
           telegram: [{ channelId: '456', chatType: 'private', userIds: ['123'] }],
@@ -333,13 +333,13 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
     app = createApp(gateway as never)
   })
 
-  it('resolves Slack provider workspace/channel to the CommunicationChannel ref', async () => {
+  it('does not resolve a Slack conversation, not even one in a stored Slack list', async () => {
     const res = await authedGet(
       app,
       '/api/v1/internal/workflow-approval-reader/channel-ref?medium=slack&providerWorkspaceId=T123&providerChannelId=D123'
     )
-    expect(res.status).toBe(200)
-    expect(res.body).toEqual({ communicationChannelRef: 'channels/slack-a' })
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({ error: 'unsupported_medium' })
   })
 
   it('resolves Telegram provider channel to the CommunicationChannel ref', async () => {
@@ -348,16 +348,16 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
       '/api/v1/internal/workflow-approval-reader/channel-ref?medium=telegram&providerChannelId=456'
     )
     expect(res.status).toBe(200)
-    expect(res.body).toEqual({ communicationChannelRef: 'channels/slack-a' })
+    expect(res.body).toEqual({ communicationChannelRef: 'channels/channel-a' })
   })
 
-  it('fails closed when Slack channel resolution is ambiguous', async () => {
+  it('fails closed when Telegram channel resolution is ambiguous', async () => {
     await gateway.createResource(
       'communicationchannels',
       {
-        metadata: { name: 'slack-b' },
+        metadata: { name: 'channel-b' },
         spec: {
-          slack: [{ workspaceId: 'T123', channelId: 'D123', userIds: ['U456'] }],
+          telegram: [{ channelId: '456', chatType: 'private', userIds: ['456'] }],
         },
       },
       'channels'
@@ -365,7 +365,7 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
 
     const res = await authedGet(
       app,
-      '/api/v1/internal/workflow-approval-reader/channel-ref?medium=slack&providerWorkspaceId=T123&providerChannelId=D123'
+      '/api/v1/internal/workflow-approval-reader/channel-ref?medium=telegram&providerChannelId=456'
     )
     expect(res.status).toBe(409)
     expect(res.body).toEqual({ error: 'communication_channel_ambiguous' })
