@@ -711,7 +711,7 @@ export function teamsContextFailureReplyText(
       question.scope === 'chat'
         ? ['chat', 'someone in the chat']
         : ['team', 'someone who manages the team']
-    return `I cannot read this conversation: this ${place} has not accepted the latest update of my app. Ask ${who} to accept it in Teams, then send your question again and mention me.`
+    return `I cannot read this conversation: I do not have permission to read messages in this ${place}. Ask ${who} to accept the update of my app in Teams. If Teams shows no update, ask your administrator. Then send your question again and mention me.`
   }
   const next = question.unmentioned
     ? 'Send your message again.'

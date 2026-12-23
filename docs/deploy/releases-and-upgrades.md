@@ -1560,8 +1560,8 @@ It comes after the release of
 not deployed together. Finish that one first, with its last step: someone in each
 team and group chat accepts the app permissions `ChannelMessage.Read.Group` and
 `ChatMessage.Read.Chat`. From this release on, a mention in a team or chat that has
-not accepted them gets a text that asks for it, and no answer. 1:1 chats are not
-affected.
+not accepted them gets a text that says the permission is missing, and no answer.
+1:1 chats are not affected.
 
 Roll the parts in this order, and wait for each step to finish before the next:
 

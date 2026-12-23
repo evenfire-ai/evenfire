@@ -271,11 +271,13 @@ describe('reads only for a question that needs it', () => {
 describe('a failed read posts one text and runs no turn', () => {
   const PERMISSION = {
     channel:
-      'I cannot read this conversation: this team has not accepted the latest update of my app. ' +
-      'Ask someone who manages the team to accept it in Teams, then send your question again and mention me.',
+      'I cannot read this conversation: I do not have permission to read messages in this team. ' +
+      'Ask someone who manages the team to accept the update of my app in Teams. ' +
+      'If Teams shows no update, ask your administrator. Then send your question again and mention me.',
     chat:
-      'I cannot read this conversation: this chat has not accepted the latest update of my app. ' +
-      'Ask someone in the chat to accept it in Teams, then send your question again and mention me.',
+      'I cannot read this conversation: I do not have permission to read messages in this chat. ' +
+      'Ask someone in the chat to accept the update of my app in Teams. ' +
+      'If Teams shows no update, ask your administrator. Then send your question again and mention me.',
   }
   const mentionText = (reason: string) =>
     `I could not read this conversation (${reason}). Send your question again and mention me.`
@@ -304,13 +306,13 @@ describe('a failed read posts one text and runs no turn', () => {
   it.each([
     ['channel', PERMISSION.channel],
     ['chat', PERMISSION.chat],
-  ] as const)('403 in a %s asks for the app update', async (place, text) => {
+  ] as const)('403 in a %s says that the permission is missing', async (place, text) => {
     const h = await teamsReadHarness({ graph: status(403) })
     await expectRefused(h, teamsQuestion(place), 'permission_missing', text)
     expect(h.of('graph')).toHaveLength(1)
   })
 
-  it('403 on a reply without a mention asks for the app update too', async () => {
+  it('403 on a reply without a mention says it too', async () => {
     const h = await teamsReadHarness({ graph: status(403) })
     const handoff = teamsQuestion('thread', { mentionedTargetBot: false })
     await expectRefused(h, handoff, 'permission_missing', PERMISSION.channel)

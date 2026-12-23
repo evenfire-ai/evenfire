@@ -480,21 +480,21 @@ The read stores nothing. Slack has its own rules; see
 **When the conversation cannot be read, the agent does not run.** The bot answers
 with a text that says why:
 
-| The text says                                    | What to do                                                                                                                                                     |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The team or chat has not accepted the app update | Accept it in Teams; see [the section below](#let-the-bot-receive-messages-that-do-not-mention-it).                                                             |
-| `rate_limited`                                   | Microsoft limits reads to about one per second for each conversation. Send the question again a little later.                                                  |
-| `conversation_not_found`                         | Microsoft Graph does not find the thread, channel or chat. It may have been deleted.                                                                           |
-| `team_unknown`                                   | Teams did not say which team the channel is in, or `workflow-approval-request-reader` is older than `channel-reader`; see [Upgrade order](#upgrade-order).     |
-| `teams_unavailable`                              | Microsoft did not answer as expected, or the bot reconnected during the read. The reason is in the log of `channel-reader`, event `teams_context_read_failed`. |
-| `sender_check_unavailable`, `host_upgrading`     | Evenfire could not check who may be included. If it lasts, check `mcp-host` and control-api, and the [upgrade order](#upgrade-order).                          |
+| The text says                                     | What to do                                                                                                                                                     |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The bot does not have permission to read messages | Accept the app's update in Teams. If there is none, publish a version that has [the permissions](#let-the-bot-receive-messages-that-do-not-mention-it).        |
+| `rate_limited`                                    | Microsoft limits reads to about one per second for each conversation. Send the question again a little later.                                                  |
+| `conversation_not_found`                          | Microsoft Graph does not find the thread, channel or chat. It may have been deleted.                                                                           |
+| `team_unknown`                                    | Teams did not say which team the channel is in, or `workflow-approval-request-reader` is older than `channel-reader`; see [Upgrade order](#upgrade-order).     |
+| `teams_unavailable`                               | Microsoft did not answer as expected, or the bot reconnected during the read. The reason is in the log of `channel-reader`, event `teams_context_read_failed`. |
+| `sender_check_unavailable`, `host_upgrading`      | Evenfire could not check who may be included. If it lasts, check `mcp-host` and control-api, and the [upgrade order](#upgrade-order).                          |
 
 ### Let the bot receive messages that do not mention it
 
 Two resource-specific application permissions make Teams deliver the messages
 that do not mention the bot, and let the bot read the conversation it is asked
 in. **In a channel or a group chat the bot needs them to answer**: without them it
-answers a mention with a text that asks for the update to be accepted. A 1:1 chat
+answers a mention with a text that says the permission is missing. A 1:1 chat
 does not need them. Each one applies only to a team or chat where the app is
 installed and where someone accepted it:
 
@@ -549,8 +549,7 @@ messages meant for others.
    Microsoft lets a team owner or member accept for a team and a chat member
    accept for a chat, unless a policy of your organization restricts it. Until
    someone accepts, only messages that mention the bot arrive from that team or
-   chat, and the bot answers them with a text that asks for the update to be
-   accepted.
+   chat, and the bot answers them with a text that says the permission is missing.
 
 After that, `webhook-proxy` receives every message of those teams and chats, and
 its limits count them all. For busy teams, read

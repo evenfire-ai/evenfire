@@ -323,13 +323,13 @@ describe('the text of a failed read', () => {
     for (const unmentioned of [true, false]) {
       for (const scope of ['thread', 'channel'] as const) {
         expect(teamsContextFailureReplyText('permission_missing', { scope, unmentioned })).toBe(
-          'I cannot read this conversation: this team has not accepted the latest update of my app. Ask someone who manages the team to accept it in Teams, then send your question again and mention me.'
+          'I cannot read this conversation: I do not have permission to read messages in this team. Ask someone who manages the team to accept the update of my app in Teams. If Teams shows no update, ask your administrator. Then send your question again and mention me.'
         )
       }
       expect(
         teamsContextFailureReplyText('permission_missing', { scope: 'chat', unmentioned })
       ).toBe(
-        'I cannot read this conversation: this chat has not accepted the latest update of my app. Ask someone in the chat to accept it in Teams, then send your question again and mention me.'
+        'I cannot read this conversation: I do not have permission to read messages in this chat. Ask someone in the chat to accept the update of my app in Teams. If Teams shows no update, ask your administrator. Then send your question again and mention me.'
       )
     }
   })
