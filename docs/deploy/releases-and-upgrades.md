@@ -1849,9 +1849,8 @@ and Telegram channels changes who gets an agent:
   [cases and answers](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone).
   A channel that is already open stays open. When control-api cannot check the
   permission, it answers `503 slack_email_permission_check_unavailable` and that
-  request saves nothing. An earlier Control UI does not know this answer: after
-  its message it adds that the channel may have been created, or that the save
-  may not have completed.
+  request saves nothing. An earlier Control UI does not know this answer, so its
+  message leaves open whether the channel was saved.
 - **Adding to a list gives the agent.** Adding a person or team to a channel's
   list in the Control UI also gives them the agent. Giving someone an agent on
   the agent's, member's or team's page also adds them to the agent's channels that
