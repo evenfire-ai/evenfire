@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
@@ -61,8 +60,6 @@ export type SlackIdentity = {
   providerUserId: string
   providerWorkspaceId: string
   providerChannelId: string
-  providerChannelType?: string | null
-  providerChannelTitle?: string | null
 }
 
 const SLACK_WORKSPACE_ID_RE = /^T[A-Z0-9]+$/
@@ -81,19 +78,6 @@ function optionalString(value: unknown): string | null {
   if (value === undefined || value === null) return null
   const normalized = String(value).trim()
   return normalized ? normalized : null
-}
-
-function normalizeStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  const seen = new Set<string>()
-  const items: string[] = []
-  for (const raw of value) {
-    const normalized = String(raw ?? '').trim()
-    if (!normalized || seen.has(normalized)) continue
-    seen.add(normalized)
-    items.push(normalized)
-  }
-  return items
 }
 
 function normalizeSlackGroups(value: unknown): SlackGroup[] {
@@ -370,16 +354,9 @@ export async function resolveSlackCommunicationChannelTarget(params: {
 }
 
 /**
- * Stores the confirmed conversation on the channel. The item built here keeps the
- * `confirmedAt` of the stored item when it has one. The function returns no
- * mutation when the built item equals the stored one apart from `confirmedAt` and
- * the settings are equal. That skip never applies to an item read from a cluster:
- * the `spec.slack[]` item schema (charts/clerum-crds/crds/communicationchannel.yaml)
- * does not declare `confirmedByUserId` or `confirmedAt`, so the API server prunes
- * both. The stored item never carries `confirmedByUserId`, never equals the item
- * built here, and a replace is sent on every confirmation. When those two fields
- * are the only difference from the stored spec, that replace leaves the stored
- * spec unchanged once pruned.
+ * Stores the confirmed workspace on a channel that has none in its Slack
+ * settings. A channel that stores a workspace, this one or another, is not
+ * written.
  */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,
@@ -389,64 +366,16 @@ export async function addSlackTargetAssociation(
   if (target.providerWorkspaceId && identity.providerWorkspaceId !== target.providerWorkspaceId) {
     throw new Error('slack_workspace_mismatch')
   }
-  const confirmedAt = new Date().toISOString()
   await gateway.mutateResource(
     'communicationchannels',
     target.channelName,
     current => {
-      const spec = {
-        ...(current.spec ?? {}),
-      } as Record<string, unknown>
-      const settings =
-        spec.slackSettings &&
-        typeof spec.slackSettings === 'object' &&
-        !Array.isArray(spec.slackSettings)
-          ? (spec.slackSettings as Record<string, unknown>)
-          : {}
-      const groups = normalizeSlackGroups(spec.slack)
-      const nextGroups = [...groups]
-      const existingIndex = nextGroups.findIndex(
-        group =>
-          group.channelId === identity.providerChannelId &&
-          group.workspaceId === identity.providerWorkspaceId
-      )
-      const existing = existingIndex >= 0 ? nextGroups[existingIndex]! : null
-      const userIds = new Set(normalizeStringArray(existing?.userIds))
-      userIds.add(identity.providerUserId)
-      const nextGroup: SlackGroup = {
-        ...(existing ?? {}),
-        channelId: identity.providerChannelId,
-        workspaceId: identity.providerWorkspaceId,
-        ...(identity.providerChannelType ? { conversationType: identity.providerChannelType } : {}),
-        ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
-        userIds: [...userIds],
-        confirmedByUserId: identity.userId,
-        confirmedAt: existing?.confirmedAt ?? confirmedAt,
-      }
-      const nextSettings = {
-        ...settings,
-        workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
-      }
-      if (
-        existing &&
-        isDeepStrictEqual(
-          { ...nextGroup, confirmedAt: undefined },
-          { ...existing, confirmedAt: undefined }
-        ) &&
-        isDeepStrictEqual(nextSettings, settings)
-      ) {
-        return null
-      }
-      if (existingIndex >= 0) {
-        nextGroups[existingIndex] = nextGroup
-      } else {
-        nextGroups.push(nextGroup)
-      }
+      const settings = slackSettings(current)
+      if (optionalString(settings.workspaceId)) return null
       return {
         spec: {
-          ...spec,
-          slackSettings: nextSettings,
-          slack: nextGroups,
+          ...current.spec,
+          slackSettings: { ...settings, workspaceId: identity.providerWorkspaceId },
         },
       }
     },

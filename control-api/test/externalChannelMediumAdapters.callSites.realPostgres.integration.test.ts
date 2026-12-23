@@ -1291,14 +1291,22 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
 
   describe('link and unlink on an open channel', () => {
     it.each(['teams', 'slack'] as const)(
-      'a %s link and its unlink write the conversation and keep the access mode',
+      'a %s link and its unlink leave the right senders and keep the access mode',
       async medium => {
         const info = mediumInfo(medium)
         const user = await insertUser(`open-${medium}`)
         await grantHost(user.id)
         const access = { mode: 'workspace', users: [], teams: [] }
         const channel = medium === 'teams' ? teamsFixtureChannel() : slackFixtureChannel()
-        gatewayFake.setChannel({ ...channel, spec: { ...channel.spec, access } })
+        // A Slack link adds no sender. The unlink still removes one an earlier
+        // version stored.
+        const storedSenders =
+          medium === 'slack'
+            ? {
+                slack: [{ channelId: SLACK_CONV, workspaceId: WORKSPACE, userIds: [SLACK_SENDER] }],
+              }
+            : {}
+        gatewayFake.setChannel({ ...channel, spec: { ...channel.spec, access, ...storedSenders } })
         const storedSpec = () =>
           gatewayFake.getChannel(NS, info.channelName)?.spec as Record<string, unknown>
         const linkedSenders = () =>
@@ -1331,6 +1339,7 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
             communicationChannelRef: info.ref,
           })
         expect(linked.status).toBe(200)
+        expect(gatewayFake.channelWrites).toHaveLength(medium === 'slack' ? 0 : 1)
         expect(linkedSenders()).toEqual([sender.providerUserId])
         expect(storedSpec().access).toEqual(access)
 

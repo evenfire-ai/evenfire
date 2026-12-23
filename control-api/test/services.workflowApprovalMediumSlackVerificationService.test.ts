@@ -120,10 +120,7 @@ describe('userCanAccessSlackCommunicationChannel', () => {
   })
 })
 
-describe('confirming the same Slack conversation again', () => {
-  const FIRST = '2026-12-01T10:00:00.000Z'
-  const LATER = '2026-12-02T10:00:00.000Z'
-
+describe('confirming a Slack conversation', () => {
   const target: SlackApprovalTarget = {
     id: 'target-1',
     medium: 'slack',
@@ -131,9 +128,9 @@ describe('confirming the same Slack conversation again', () => {
     channelName: LINK_CHANNEL_NAME,
     channelNamespace: LINK_CHANNEL_NAMESPACE,
     botLabel: 'Evenfire',
-    botUsername: null,
+    botUsername: 'Evenfire',
     botDeepLink: null,
-    providerWorkspaceId: 'T123',
+    providerWorkspaceId: null,
     replyOnlyWhenMentioned: true,
     status: 'ready',
   }
@@ -142,154 +139,74 @@ describe('confirming the same Slack conversation again', () => {
     providerUserId: 'U123',
     providerWorkspaceId: 'T123',
     providerChannelId: 'G123',
-    providerChannelType: 'private_channel',
-    providerChannelTitle: '#leadership',
   }
-  const storedGroup = {
-    channelId: 'G123',
-    workspaceId: 'T123',
-    conversationType: 'private_channel',
-    title: '#leadership',
-    userIds: ['U123'],
-    confirmedByUserId: 'user-a',
-    confirmedAt: FIRST,
-  }
-  const linkedSpec = {
+  // An entry of the list that earlier versions wrote on every confirmation.
+  const oldEntry = { channelId: 'G000', workspaceId: 'T123', userIds: ['U000'] }
+  const settings = { botHandle: 'Evenfire', replyOnlyWhenMentioned: true }
+  const firstSpec = {
     hostRef: 'agent-a',
-    slackSettings: { workspaceId: 'T123', replyOnlyWhenMentioned: true },
-    slack: [storedGroup],
+    access: { mode: 'members', users: ['user-a'], teams: [] },
+    credentialsSecretRef: { name: 'cc-a-credentials' },
+    slackSettings: settings,
   }
+  const withWorkspace = (workspaceId: string, spec: Record<string, unknown> = firstSpec) => ({
+    ...spec,
+    slackSettings: { ...(spec.slackSettings as Record<string, unknown>), workspaceId },
+  })
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(new Date(FIRST))
+    vi.mocked(getUserAgents).mockResolvedValue({ userId: 'user-a', agentNames: ['agent-a'] })
+    vi.mocked(listTeams).mockResolvedValue({ currentTeamId: '', items: [] })
   })
 
   afterEach(() => {
-    vi.useRealTimers()
+    vi.mocked(getUserAgents).mockReset()
+    vi.mocked(listTeams).mockReset()
   })
 
-  it('writes the first confirmation and nothing for the second', async () => {
-    const cluster = channelLinkCluster({
-      hostRef: 'agent-a',
-      slackSettings: { replyOnlyWhenMentioned: true },
-      slack: [],
-    })
-
-    const first = await addSlackTargetAssociation(cluster.gateway, target, identity)
-    expect(cluster.replaces).toHaveBeenCalledTimes(1)
-    expect(cluster.spec()).toEqual(linkedSpec)
-
-    vi.setSystemTime(new Date(LATER))
-    const second = await addSlackTargetAssociation(cluster.gateway, target, identity)
-
-    // Witness: the second confirmation read the channel and ended as the first.
-    expect(cluster.reads).toHaveBeenCalledTimes(2)
-    expect(second).toEqual(first)
-    expect(cluster.replaces).toHaveBeenCalledTimes(1)
-    expect(cluster.spec()).toEqual(linkedSpec)
-  })
-
-  it('writes nothing for an equal stored group that has no confirmation date', async () => {
-    const { confirmedAt: _confirmedAt, ...undated } = storedGroup
-    const spec = { ...linkedSpec, slack: [undated] }
+  it.each([
+    { name: 'no list', spec: firstSpec },
+    { name: 'an empty list', spec: { ...firstSpec, slack: [] } },
+    { name: 'an old list', spec: { ...firstSpec, slack: [oldEntry] } },
+  ])('stores only the missing workspace on a channel with $name', async ({ spec }) => {
     const cluster = channelLinkCluster(spec)
 
     await addSlackTargetAssociation(cluster.gateway, target, identity)
 
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    expect(cluster.spec()).toEqual(withWorkspace('T123', spec))
+  })
+
+  it.each([
+    { name: 'the same workspace', stored: 'T123' },
+    { name: 'another workspace', stored: 'T999' },
+  ])('writes nothing on a channel that stores $name', async ({ stored }) => {
+    const spec = withWorkspace(stored, { ...firstSpec, slack: [oldEntry] })
+    const cluster = channelLinkCluster(spec)
+
+    await addSlackTargetAssociation(cluster.gateway, target, identity)
+
+    // Witness: the confirmation read the channel.
     expect(cluster.reads).toHaveBeenCalledTimes(1)
     expect(cluster.replaces).not.toHaveBeenCalled()
     expect(cluster.spec()).toEqual(spec)
   })
 
-  it.each([
-    {
-      name: 'another person confirms',
-      confirmation: { userId: 'user-b' },
-      changed: { confirmedByUserId: 'user-b' },
-    },
-    {
-      name: 'a new user confirms',
-      confirmation: { providerUserId: 'U456' },
-      changed: { userIds: ['U123', 'U456'] },
-    },
-    {
-      name: 'the title changed',
-      confirmation: { providerChannelTitle: '#board' },
-      changed: { title: '#board' },
-    },
-    {
-      name: 'the conversation type changed',
-      confirmation: { providerChannelType: 'public_channel' },
-      changed: { conversationType: 'public_channel' },
-    },
-  ])('writes once and keeps the first date when $name', async ({ confirmation, changed }) => {
-    vi.setSystemTime(new Date(LATER))
-    const cluster = channelLinkCluster(linkedSpec)
+  it('writes the first confirmation and nothing for the second', async () => {
+    const cluster = channelLinkCluster(firstSpec)
 
-    await addSlackTargetAssociation(cluster.gateway, target, { ...identity, ...confirmation })
-
-    expect(cluster.replaces).toHaveBeenCalledTimes(1)
-    expect(cluster.spec()).toEqual({
-      ...linkedSpec,
-      slack: [{ ...storedGroup, ...changed, confirmedAt: FIRST }],
-    })
-  })
-
-  it('writes the missing workspace id of the settings and keeps the first date', async () => {
-    vi.setSystemTime(new Date(LATER))
-    const cluster = channelLinkCluster({
-      ...linkedSpec,
-      slackSettings: { replyOnlyWhenMentioned: true },
-    })
-
-    await addSlackTargetAssociation(cluster.gateway, target, identity)
-
-    expect(cluster.replaces).toHaveBeenCalledTimes(1)
-    expect(cluster.spec()).toEqual(linkedSpec)
-  })
-
-  it('dates a new conversation with its own confirmation', async () => {
-    vi.setSystemTime(new Date(LATER))
-    const cluster = channelLinkCluster(linkedSpec)
-
-    await addSlackTargetAssociation(cluster.gateway, target, {
-      ...identity,
-      providerChannelId: 'G456',
-    })
-
-    expect(cluster.replaces).toHaveBeenCalledTimes(1)
-    expect(cluster.spec()).toEqual({
-      ...linkedSpec,
-      slack: [storedGroup, { ...storedGroup, channelId: 'G456', confirmedAt: LATER }],
-    })
-  })
-
-  it('keeps the change another writer stored between the read and the write', async () => {
-    vi.setSystemTime(new Date(LATER))
-    const cluster = channelLinkCluster(linkedSpec)
-    cluster.writeBeforeNextReplace(spec => ({
-      ...spec,
-      slack: [{ ...storedGroup, userIds: ['U123', 'U456'] }],
-    }))
-
-    await addSlackTargetAssociation(cluster.gateway, target, {
-      ...identity,
-      providerUserId: 'U789',
-    })
+    const first = await addSlackTargetAssociation(cluster.gateway, target, identity)
+    const second = await addSlackTargetAssociation(cluster.gateway, target, identity)
 
     expect(cluster.reads).toHaveBeenCalledTimes(2)
-    expect(cluster.replaces).toHaveBeenCalledTimes(2)
-    expect(cluster.spec()).toEqual({
-      ...linkedSpec,
-      slack: [{ ...storedGroup, userIds: ['U123', 'U456', 'U789'] }],
-    })
+    expect(second).toEqual(first)
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    expect(cluster.spec()).toEqual(withWorkspace('T123'))
   })
 
-  it('does not write again when the other writer stored the same conversation', async () => {
-    vi.setSystemTime(new Date(LATER))
-    const cluster = channelLinkCluster({ ...linkedSpec, slack: [] })
-    cluster.writeBeforeNextReplace(() => linkedSpec)
+  it('keeps the workspace that another first confirmation stored before its write', async () => {
+    const cluster = channelLinkCluster(firstSpec)
+    cluster.writeBeforeNextReplace(() => withWorkspace('T999'))
 
     await addSlackTargetAssociation(cluster.gateway, target, identity)
 
@@ -297,31 +214,34 @@ describe('confirming the same Slack conversation again', () => {
     expect(cluster.reads).toHaveBeenCalledTimes(2)
     expect(cluster.replaces).toHaveBeenCalledTimes(1)
     await expect(cluster.replaces.mock.results[0]?.value).rejects.toMatchObject({ code: 409 })
-    expect(cluster.spec()).toEqual(linkedSpec)
+    expect(cluster.spec()).toEqual(withWorkspace('T999'))
   })
 
-  it('writes the conversation back when the other writer removed it', async () => {
-    vi.setSystemTime(new Date(LATER))
-    const cluster = channelLinkCluster(linkedSpec)
-    cluster.writeBeforeNextReplace(spec => ({ ...spec, slack: [] }))
+  it('keeps the change another writer stored between the read and the write', async () => {
+    const cluster = channelLinkCluster(firstSpec)
+    const changed = {
+      ...firstSpec,
+      slackSettings: { ...settings, replyOnlyWhenMentioned: false },
+      slack: [oldEntry],
+    }
+    cluster.writeBeforeNextReplace(() => changed)
 
-    await addSlackTargetAssociation(cluster.gateway, target, { ...identity, userId: 'user-b' })
+    await addSlackTargetAssociation(cluster.gateway, target, identity)
 
+    expect(cluster.reads).toHaveBeenCalledTimes(2)
     expect(cluster.replaces).toHaveBeenCalledTimes(2)
-    expect(cluster.spec()).toEqual({
-      ...linkedSpec,
-      slack: [{ ...storedGroup, confirmedByUserId: 'user-b', confirmedAt: LATER }],
-    })
+    expect(cluster.spec()).toEqual(withWorkspace('T123', changed))
   })
 
-  it('refuses another workspace before it reads the channel', async () => {
-    const cluster = channelLinkCluster(linkedSpec)
+  it('refuses another workspace than the checked one before it reads the channel', async () => {
+    const cluster = channelLinkCluster(withWorkspace('T123'))
 
     await expect(
-      addSlackTargetAssociation(cluster.gateway, target, {
-        ...identity,
-        providerWorkspaceId: 'T999',
-      })
+      addSlackTargetAssociation(
+        cluster.gateway,
+        { ...target, providerWorkspaceId: 'T123' },
+        { ...identity, providerWorkspaceId: 'T999' }
+      )
     ).rejects.toThrow('slack_workspace_mismatch')
 
     expect(cluster.mutateResource).not.toHaveBeenCalled()

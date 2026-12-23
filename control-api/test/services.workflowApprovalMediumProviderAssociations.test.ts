@@ -22,7 +22,7 @@ function mutationGateway(current: Record<string, unknown>) {
           mutate: (resource: Record<string, unknown>) => unknown,
           _namespace?: string
         ) => {
-          state.next = mutate(current)
+          state.next = await mutate(current)
         }
       ),
     },
@@ -30,50 +30,6 @@ function mutationGateway(current: Record<string, unknown>) {
 }
 
 describe('workflow approval provider associations', () => {
-  it('persists Slack conversation metadata captured during confirmation', async () => {
-    const { gateway, state } = mutationGateway({ spec: { slack: [] } })
-
-    await addSlackTargetAssociation(
-      gateway as never,
-      {
-        id: 'target-1',
-        medium: 'slack',
-        agentName: 'agent-a',
-        channelName: 'cc-a',
-        channelNamespace: 'channels',
-        botLabel: 'Evenfire',
-        botUsername: null,
-        botDeepLink: null,
-        providerWorkspaceId: 'T123',
-        replyOnlyWhenMentioned: true,
-        status: 'ready',
-      },
-      {
-        userId: 'user-a',
-        providerUserId: 'U123',
-        providerWorkspaceId: 'T123',
-        providerChannelId: 'G123',
-        providerChannelType: 'private_channel',
-        providerChannelTitle: '#leadership',
-      }
-    )
-
-    expect(state.next).toMatchObject({
-      spec: {
-        slack: [
-          {
-            channelId: 'G123',
-            workspaceId: 'T123',
-            conversationType: 'private_channel',
-            title: '#leadership',
-            userIds: ['U123'],
-            confirmedByUserId: 'user-a',
-          },
-        ],
-      },
-    })
-  })
-
   it('confirm keeps the flag and the token', async () => {
     const rows = [
       { stored: false, targetReports: true },
@@ -116,16 +72,17 @@ describe('workflow approval provider associations', () => {
           providerUserId: 'U123',
           providerWorkspaceId: 'T123',
           providerChannelId: 'C123',
-          providerChannelType: 'public_channel',
-          providerChannelTitle: '#general',
         }
       )
 
-      // Witness: the confirmation wrote the channel, with the new conversation.
+      // Witness: the confirmation wrote the channel, with its workspace.
       expect(gateway.mutateResource).toHaveBeenCalledTimes(1)
       const next = state.next as { spec: Record<string, unknown> }
-      expect(next.spec.slack).toEqual([expect.objectContaining({ channelId: 'C123' })])
-      expect(next.spec.slackSettings).toMatchObject({ replyOnlyWhenMentioned: row.stored })
+      expect(next.spec.slackSettings).toEqual({
+        replyOnlyWhenMentioned: row.stored,
+        workspaceId: 'T123',
+      })
+      expect(next.spec.slack).toEqual([])
       expect(next.spec.credentialsSecretRef).toEqual(credentialsSecretRef)
       for (const write of Object.values(secretWrites)) expect(write).not.toHaveBeenCalled()
       ran += 1

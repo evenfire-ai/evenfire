@@ -466,4 +466,80 @@ describeRealPostgres('code confirm of an email link (real PostgreSQL)', () => {
       expect(providerCalls(medium).lookups).toEqual([...before.lookups, unconfirmed.accountId])
     })
   })
+
+  describe('what a Slack code confirm stores on the channel', () => {
+    const { confirmed } = SENDERS.slack
+    const channelName = CHANNEL.slack
+    // An entry of the list that earlier versions wrote on every confirm.
+    const oldEntry = {
+      channelId: 'D0OLDENTRY',
+      workspaceId: SCOPE_ID.slack,
+      userIds: ['U0OLDENTRY'],
+    }
+    const storedSpec = () =>
+      gatewayFake.getChannel(TEAMS_FIXTURE.namespace, channelName)?.spec as Record<string, unknown>
+
+    /** The channel with these Slack settings and the old list, open to the user. */
+    function setSlackChannel(userId: string, slackSettings: Record<string, unknown>) {
+      const channel = slackFixtureChannel({ name: channelName, accessUsers: [userId] })
+      const spec = { ...channel.spec, slackSettings, slack: [oldEntry] }
+      gatewayFake.setChannel({ ...channel, spec })
+      return spec
+    }
+
+    it('stores the workspace of the code on a channel that has none, and nothing else', async () => {
+      const userId = await insertUser(confirmed.email)
+      const spec = setSlackChannel(userId, { botHandle: 'evenfire-fixture' })
+      const session = await createSession('slack', userId, channelName)
+
+      const answer = await confirmCode('slack', confirmed, session.nonce, channelName)
+
+      expect(answer).toMatchObject({ status: 200, body: { ok: true } })
+      expect(await identitiesOf(userId)).toEqual([
+        { id: expect.any(String), origin: 'code', active: true },
+      ])
+      expect(gatewayFake.channelWrites).toEqual([channelName])
+      expect(storedSpec()).toEqual({
+        ...spec,
+        slackSettings: { botHandle: 'evenfire-fixture', workspaceId: SCOPE_ID.slack },
+      })
+    })
+
+    it('writes nothing on a channel that stores the workspace', async () => {
+      const userId = await insertUser(confirmed.email)
+      const spec = setSlackChannel(userId, { workspaceId: SCOPE_ID.slack })
+      const session = await createSession('slack', userId, channelName)
+
+      const answer = await confirmCode('slack', confirmed, session.nonce, channelName)
+
+      expect(answer).toMatchObject({ status: 200, body: { ok: true } })
+      expect(await identitiesOf(userId)).toEqual([
+        { id: expect.any(String), origin: 'code', active: true },
+      ])
+      expect(gatewayFake.channelWrites).toEqual([])
+      expect(storedSpec()).toEqual(spec)
+    })
+
+    it('refuses a code from another workspace than the stored one and links nobody', async () => {
+      const userId = await insertUser(confirmed.email)
+      const spec = setSlackChannel(userId, { workspaceId: 'T0OTHERSTORED' })
+      const session = await createSession('slack', userId, channelName)
+
+      const answer = await confirmCode('slack', confirmed, session.nonce, channelName)
+
+      expect(answer).toMatchObject({ status: 403, body: { ok: false } })
+      expect(await sessionConsumed(session.id)).toBe(false)
+      expect(await identitiesOf(userId)).toEqual([])
+      expect(gatewayFake.channelWrites).toEqual([])
+      expect(storedSpec()).toEqual(spec)
+
+      // Witness: with its own workspace stored, the same code links the person.
+      setSlackChannel(userId, { workspaceId: SCOPE_ID.slack })
+      expect(await confirmCode('slack', confirmed, session.nonce, channelName)).toMatchObject({
+        status: 200,
+        body: { ok: true },
+      })
+      expect(await identitiesOf(userId)).toHaveLength(1)
+    })
+  })
 })

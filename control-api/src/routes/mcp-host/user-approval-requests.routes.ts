@@ -1520,8 +1520,6 @@ export function createUserApprovalRequestsRoutes(
                 providerUserId: account.providerUserId,
                 providerWorkspaceId: account.providerWorkspaceId,
                 providerChannelId: account.providerChannelId,
-                providerChannelType: nullableString(body.providerChannelType),
-                providerChannelTitle: nullableString(body.providerChannelTitle),
               })
             }
           }

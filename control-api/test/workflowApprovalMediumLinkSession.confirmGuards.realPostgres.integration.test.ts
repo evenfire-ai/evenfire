@@ -185,13 +185,16 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     async mutateResource(
       plural: string,
       name: string,
-      mutate: (current: { metadata: unknown; spec: ChannelSpec }) => { spec?: ChannelSpec },
+      mutate: (current: {
+        metadata: unknown
+        spec: ChannelSpec
+      }) => Promise<{ spec?: ChannelSpec } | null>,
       namespace: string
     ) {
       const spec = channels.get(`${namespace}/${name}`)
       if (plural !== 'communicationchannels' || !spec) throw notFound()
-      const next = mutate(structuredClone({ metadata: { name, namespace }, spec }))
-      channels.set(`${namespace}/${name}`, structuredClone(next.spec ?? spec))
+      const next = await mutate(structuredClone({ metadata: { name, namespace }, spec }))
+      channels.set(`${namespace}/${name}`, structuredClone(next?.spec ?? spec))
       return next
     },
   } as unknown as K8sGateway
