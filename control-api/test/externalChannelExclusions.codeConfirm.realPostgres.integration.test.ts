@@ -5,10 +5,12 @@ import { Pool } from 'pg'
 import request from 'supertest'
 import type { DbClient } from '../src/db.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { excludeMember, revertExclusion } from '../src/services/externalChannelExclusionService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { createMediumLinkSession } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import {
+  ACCESS_DENIED,
   type ExclusionDatabase,
   type ExclusionScenario,
   type Key,
@@ -247,6 +249,130 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
       await expectLinks(userId, key)
       await expectLinks(userId, key)
       expect(await scenario.identities()).toHaveLength(1)
+    })
+  })
+
+  // The previous release runs again after a rollback. It does not know the
+  // exclusions table. These are its statements, as that release sends them.
+  describe('rows the previous release writes or reads', () => {
+    const previousRelease = {
+      /** The end of a link, for a removal by an administrator. */
+      async remove(key: Key): Promise<void> {
+        const ended = await pool.query(
+          `UPDATE external_channel_identities
+        SET disabled_at = now(), disabled_reason = $4
+      WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3
+        AND disabled_at IS NULL`,
+          [key.medium, key.providerScopeId, key.providerAccountId, 'admin_removal']
+        )
+        const rows = await pool.query(
+          `UPDATE workflow_approval_medium_accounts
+        SET disabled_at = now(), updated_at = now()
+      WHERE medium = $1 AND provider_workspace_id = $2 AND provider_user_id = $3
+        AND disabled_at IS NULL`,
+          [key.medium, key.providerScopeId, key.providerAccountId]
+        )
+        expect([ended.rowCount, rows.rowCount]).toEqual([1, 1])
+      },
+      /** The identity of a link by code. */
+      async link(userId: string, key: Key): Promise<void> {
+        const linked = await pool.query(
+          `INSERT INTO external_channel_identities
+       (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+     VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END)
+     ON CONFLICT DO NOTHING`,
+          [userId, key.medium, key.providerScopeId, key.providerAccountId, 'code']
+        )
+        expect(linked.rowCount).toBe(1)
+      },
+      /** Whether an email match may not link the account. */
+      async blocksEmail(key: Key): Promise<boolean> {
+        const { rows } = await pool.query(
+          `SELECT bool_or(disabled_at IS NULL) AS "hasActive",
+            bool_or(disabled_reason = ANY($4::text[])) AS "hasBlockingEnd"
+       FROM external_channel_identities
+      WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3`,
+          [
+            key.medium,
+            key.providerScopeId,
+            key.providerAccountId,
+            ['user_unlink', 'admin_removal', 'retire', 'email_revalidation'],
+          ]
+        )
+        return rows[0].hasActive !== true && rows[0].hasBlockingEnd === true
+      },
+    }
+
+    it('a removal it writes blocks the email and the code, until an exclusion is added and reverted', async () => {
+      scenario.addChannel('open')
+      const removed = await scenario.member()
+      const key = scenario.slackKey(removed.account)
+      await expect(scenario.message(removed.account, 'open')).resolves.toEqual({
+        ok: true,
+        userId: removed.userId,
+      })
+      await previousRelease.remove(key)
+
+      await expect(scenario.message(removed.account, 'open')).resolves.toEqual(ACCESS_DENIED)
+      await expectRefused(removed.userId, key)
+      const { rows } = await pool.query('SELECT 1 FROM external_channel_exclusions')
+      expect(rows).toEqual([])
+
+      const excluded = await excludeMember({
+        userId: removed.userId,
+        scope: SCOPE.slack,
+        createdBy: 'fixture-admin',
+      })
+      if (excluded.kind !== 'excluded') throw new Error(`not excluded: ${excluded.kind}`)
+      await expectRefused(removed.userId, key)
+      await revertExclusion({
+        userId: removed.userId,
+        exclusionId: excluded.exclusion.id,
+        revertedBy: 'fixture-admin',
+      })
+      await expectLinks(removed.userId, key)
+    })
+
+    // Known limit: the link stays until an administrator excludes the member again.
+    it('a link it writes for an excluded member is refused for messages, and ends with the next exclusion', async () => {
+      scenario.addChannel('open')
+      const excluded = await scenario.member()
+      const other = await scenario.member()
+      const key = scenario.slackKey(excluded.account)
+      await scenario.exclude(excluded.userId, SCOPE.slack)
+      await previousRelease.link(excluded.userId, key)
+
+      await expect(scenario.message(excluded.account, 'open')).resolves.toEqual(ACCESS_DENIED)
+      await expect(scenario.message(other.account, 'open')).resolves.toEqual({
+        ok: true,
+        userId: other.userId,
+      })
+      const link = { userId: excluded.userId, account: excluded.account, origin: 'code' }
+      expect(await scenario.identities()).toContainEqual({ ...link, ended: null })
+
+      await excludeMember({
+        userId: excluded.userId,
+        scope: SCOPE.slack,
+        createdBy: 'fixture-admin',
+      })
+      expect(await scenario.identities()).toContainEqual({ ...link, ended: 'admin_removal' })
+      await expect(scenario.message(excluded.account, 'open')).resolves.toEqual(ACCESS_DENIED)
+    })
+
+    it('it still blocks the email of an account whose holder was excluded, and not of another account', async () => {
+      const excluded = await scenario.member()
+      const [linked, neverLinked] = [newKey('slack'), newKey('slack')]
+      await expectLinks(excluded.userId, linked)
+      expect(await previousRelease.blocksEmail(linked)).toBe(false)
+      await excludeMember({
+        userId: excluded.userId,
+        scope: SCOPE.slack,
+        createdBy: 'fixture-admin',
+      })
+
+      expect(await previousRelease.blocksEmail(linked)).toBe(true)
+      // It ignores the exclusion itself: an account with no ended link can link.
+      expect(await previousRelease.blocksEmail(neverLinked)).toBe(false)
     })
   })
 
