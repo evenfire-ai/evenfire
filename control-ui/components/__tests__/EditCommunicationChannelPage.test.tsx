@@ -1604,10 +1604,63 @@ describe('EditCommunicationChannelPage stored reply option (S11)', () => {
         appName: 'evenfire-two',
         appId: TEAMS_APP_ID,
         tenantId: TEAMS_TENANT_ID,
+        replyInThreads: true,
         ...storedOption(stored),
       })
     }
   )
+
+  it.each([
+    { stored: undefined, shown: 'In threads', saved: true },
+    { stored: true, shown: 'In threads', saved: true },
+    { stored: false, shown: 'In the conversation', saved: false },
+  ])(
+    'Teams: a stored reply location of $stored is shown as "$shown" and saved as $saved',
+    async ({ stored, shown, saved }) => {
+      mockChannel('teams-channel', {
+        credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
+        teamsSettings: {
+          appName: 'evenfire',
+          appId: TEAMS_APP_ID,
+          tenantId: TEAMS_TENANT_ID,
+          ...(stored === undefined ? {} : { replyInThreads: stored }),
+        },
+        // What an older release stored on the conversation decides nothing.
+        teams: [
+          { channelId: '19:c@thread.tacv2', tenantId: TEAMS_TENANT_ID, replyInThreads: !saved },
+        ],
+      } as ChannelSpec)
+      await renderLoadedPage()
+      expect(screen.getByRole('button', { name: 'Teams reply location' })).toHaveTextContent(shown)
+
+      fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'evenfire-two' } })
+      const spec = await savedSpec('teams-channel')
+      expect(spec.teamsSettings).toEqual({
+        appName: 'evenfire-two',
+        appId: TEAMS_APP_ID,
+        tenantId: TEAMS_TENANT_ID,
+        replyInThreads: saved,
+      })
+    }
+  )
+
+  it('Teams: a changed reply location is saved', async () => {
+    mockChannel('teams-channel', {
+      credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
+      teamsSettings: { appName: 'evenfire', appId: TEAMS_APP_ID, tenantId: TEAMS_TENANT_ID },
+    })
+    await renderLoadedPage()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Teams reply location' }))
+    fireEvent.click(screen.getByRole('option', { name: 'In the conversation' }))
+    const spec = await savedSpec('teams-channel')
+    expect(spec.teamsSettings).toEqual({
+      appName: 'evenfire',
+      appId: TEAMS_APP_ID,
+      tenantId: TEAMS_TENANT_ID,
+      replyInThreads: false,
+    })
+  })
 })
 
 describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () => {

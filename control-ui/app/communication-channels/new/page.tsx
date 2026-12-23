@@ -122,6 +122,7 @@ function providerSettings(provider: ChannelProvider, draft: ProviderDraft) {
       appName: draft.teamsAppName.trim(),
       appId: draft.teamsAppId.trim(),
       tenantId: draft.teamsTenantId.trim(),
+      replyInThreads: draft.teamsReplyInThreads,
     },
   }
 }
@@ -174,6 +175,7 @@ export default function CreateCommunicationChannelPage() {
     teamsAppName: '',
     teamsAppId: '',
     teamsTenantId: '',
+    teamsReplyInThreads: true,
     telegramBotHandle: '',
     telegramReplyOnlyWhenMentioned: true,
   })

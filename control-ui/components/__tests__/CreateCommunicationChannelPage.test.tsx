@@ -504,7 +504,10 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     expect(api.apiSend).not.toHaveBeenCalled()
   })
 
-  it('submits Teams settings and credentials with UUID values', async () => {
+  it.each([
+    { choice: null, replyInThreads: true },
+    { choice: 'In the conversation', replyInThreads: false },
+  ])('submits Teams settings with reply location $choice', async ({ choice, replyInThreads }) => {
     render(
       <ToastProvider>
         <CreateCommunicationChannelPage />
@@ -513,6 +516,12 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 
     await fillStep1AndContinue()
     selectProvider('Microsoft Teams')
+    const location = screen.getByRole('button', { name: 'Teams reply location' })
+    expect(location).toHaveTextContent('In threads')
+    if (choice) {
+      fireEvent.click(location)
+      fireEvent.click(screen.getByRole('option', { name: choice }))
+    }
     fireEvent.change(screen.getByLabelText(/^Name/), {
       target: { value: 'Evenfire Bot' },
     })
@@ -535,12 +544,13 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
         metadata: { name: 'my-channel' },
         spec: expect.objectContaining({
           hostRef: 'agent-a',
-          // Exact object: a new Teams channel stores no reply option.
+          // Exact object: a new Teams channel stores no mention option.
           teamsSettings: {
             // Persisted exactly as typed: no kebab-casing on the way to the spec.
             appName: 'Evenfire Bot',
             appId: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82',
             tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+            replyInThreads,
           },
         }),
         credentials: { 'teams-app-password': 'secret' },

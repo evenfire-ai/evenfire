@@ -55,6 +55,7 @@ const BASE_DRAFT: ProviderDraft = {
   teamsAppName: '',
   teamsAppId: '',
   teamsTenantId: '',
+  teamsReplyInThreads: true,
   telegramBotHandle: '@support_bot',
   telegramReplyOnlyWhenMentioned: true,
 }
