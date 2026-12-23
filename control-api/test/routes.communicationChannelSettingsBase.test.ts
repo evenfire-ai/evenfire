@@ -4,12 +4,24 @@ import request from 'supertest'
 import {
   addSlackTargetAssociation,
   listSlackApprovalTargets,
+  removeSlackAssociations,
 } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
-import { channelSaveCluster } from './helpers/channelSaveCluster.js'
+import {
+  addTeamsTargetAssociation,
+  listTeamsApprovalTargets,
+  removeTeamsAssociations,
+} from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
+import {
+  addTelegramTargetAssociation,
+  removeTelegramAssociations,
+} from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
+import { listTelegramApprovalTargets } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import { channelSaveCluster, kubernetesError } from './helpers/channelSaveCluster.js'
 
 /**
- * A page sends with its save the settings it loaded. The saves go through the
- * real route, and the code confirmations through the real services, over one
+ * A page sends with its save the settings it loaded, and leaves the
+ * conversation lists to the server. The saves go through the real route, and
+ * the code confirmations and unlinks through the real services, over one
  * in-memory apiserver. The database, the write of the grants and Slack's answer
  * about the bot token are replaced.
  */
@@ -120,6 +132,8 @@ let cluster: ReturnType<typeof channelSaveCluster>
 const put = (body: object, name = CHANNEL): PromiseLike<Answer> =>
   request(cluster.app()).put(`/admin/communication-channels/${name}`).send(body)
 const stored = () => cluster.spec(CHANNEL)!
+const idsOf = (key: 'telegram' | 'teams' | 'slack') =>
+  (stored()[key] as Array<{ channelId: string }> | undefined)?.map(entry => entry.channelId)
 const writes = () => cluster.calls.filter(call => /^(create|replace|delete)/.test(call))
 
 function expectRefusal(res: Answer, reason: string): void {
@@ -158,6 +172,29 @@ async function openPage() {
 
 /** A person confirms a code: the write of the real confirmation. */
 const confirm = {
+  async telegram(channelId: string) {
+    const person = { gateway: cluster.gateway, userId: PERSON }
+    const { items } = await listTelegramApprovalTargets(person)
+    const added = await addTelegramTargetAssociation(cluster.gateway, items[0]!, {
+      userId: PERSON,
+      providerUserId: '777',
+      providerChannelId: channelId,
+      providerChannelType: 'group',
+    })
+    expect(added).toMatchObject({ changed: true })
+    expect(idsOf('telegram')).toContain(channelId)
+  },
+  async teams(channelId: string) {
+    const { items } = await listTeamsApprovalTargets({ gateway: cluster.gateway, userId: PERSON })
+    const refused = await addTeamsTargetAssociation(cluster.gateway, items[0]!, {
+      userId: PERSON,
+      providerUserId: '29:person',
+      providerWorkspaceId: TENANT,
+      providerChannelId: channelId,
+    })
+    expect(refused).toBeNull()
+    expect(idsOf('teams')).toContain(channelId)
+  },
   async slackWorkspace() {
     const { items } = await listSlackApprovalTargets({ gateway: cluster.gateway, userId: PERSON })
     const refused = await addSlackTargetAssociation(cluster.gateway, items[0]!, {
@@ -169,6 +206,28 @@ const confirm = {
     expect(refused).toBeNull()
     expect(stored().slackSettings).toMatchObject({ workspaceId: WORKSPACE })
   },
+}
+
+/** The person unlinks from their profile: the write of the real unlink. */
+const unlink = {
+  telegram: (providerChannelId: string) =>
+    removeTelegramAssociations({ gateway: cluster.gateway, userId: PERSON, providerChannelId }),
+  teams: (providerChannelId: string) =>
+    removeTeamsAssociations({
+      gateway: cluster.gateway,
+      userId: PERSON,
+      providerUserId: '29:person',
+      providerWorkspaceId: TENANT,
+      providerChannelId,
+    }),
+  slack: (providerChannelId: string) =>
+    removeSlackAssociations({
+      gateway: cluster.gateway,
+      userId: PERSON,
+      providerUserId: 'U0PERSON01',
+      providerWorkspaceId: WORKSPACE,
+      providerChannelId,
+    }),
 }
 
 beforeEach(async () => {
@@ -288,6 +347,7 @@ describe('settings base', () => {
 
   it.each<[string, Spec]>([
     ['nothing in the spec, as a status write', STORED],
+    ['a conversation list', { ...STORED, telegram: [chat('-1'), chat('-2')] }],
     ['the Secret reference', without(STORED, 'credentialsSecretRef')],
   ])('accepts a save after a write that changed %s', async (_what, written) => {
     cluster.addChannel(CHANNEL, STORED)
@@ -298,7 +358,7 @@ describe('settings base', () => {
 
     const { telegramSettings } = edited
     expect((await page.save({ telegramSettings })).status).toBe(200)
-    expect(stored()).toEqual({ ...STORED, telegramSettings })
+    expect(stored()).toEqual({ ...STORED, telegram: written.telegram, telegramSettings })
   })
 
   it('accepts a save when the settings changed and came back to the same values', async () => {
@@ -406,6 +466,8 @@ describe('settings base', () => {
     expect(withoutBase).toEqual([`get ${CHANNEL}`, `get ${CHANNEL}`, `replace ${CHANNEL}`])
     const settingsBase = settingsOf(STORED)
     expect(await calls({ settingsBase })).toEqual(withoutBase)
+    const conversationRemoval = { provider: 'telegram', channelId: '-1' }
+    expect(await calls({ settingsBase, conversationRemoval })).toEqual(withoutBase)
   })
 })
 
@@ -430,6 +492,26 @@ describe('a write between the read and the save', () => {
     expect(stored()).toEqual({ ...STORED, slackSettings })
   })
 
+  it.each([
+    { provider: 'telegram', id: '-2', ids: ['-1', '-2'] },
+    { provider: 'teams', id: '19:two', ids: ['19:one', '19:two'] },
+  ] as const)(
+    'keeps a $provider conversation confirmed meanwhile and accepts the retry',
+    async ({ provider, id, ids }) => {
+      cluster.addChannel(CHANNEL, STORED)
+      const page = await openPage()
+      afterTheRead(() => confirm[provider](id))
+
+      expectRefusal(await page.save(edit), 'resource_changed')
+      expect(cluster.pendingHooks()).toEqual([])
+      expect(idsOf(provider)).toEqual(ids)
+
+      expect((await page.save(edit)).status).toBe(200)
+      expect(idsOf(provider)).toEqual(ids)
+      expect(stored()).toMatchObject(edit)
+    }
+  )
+
   it('refuses the retry when the confirmation stored a Slack workspace', async () => {
     const { workspaceId: _workspace, ...slackSettings } = SLACK.slackSettings
     cluster.addChannel(CHANNEL, { ...STORED, slackSettings })
@@ -443,9 +525,228 @@ describe('a write between the read and the save', () => {
   })
 })
 
+describe('lists belong to the server', () => {
+  const edit = { slackSettings: { ...SLACK.slackSettings, replyInThreads: false } }
+  const PROVIDERS = [
+    {
+      provider: 'telegram',
+      settings: 'telegramSettings',
+      entry: chat,
+      ids: ['-1', '-2', '-3'],
+    },
+    {
+      provider: 'teams',
+      settings: 'teamsSettings',
+      entry: conversation,
+      ids: ['19:one', '19:two', '19:three'],
+    },
+  ] as const
+
+  describe.each(PROVIDERS)('$provider', ({ provider, settings, entry, ids }) => {
+    const [first, second, third] = ids
+    const remove = (channelId: string) => ({ conversationRemoval: { provider, channelId } })
+    const list = (...channelIds: string[]) => ({ [provider]: channelIds.map(id => entry(id)) })
+
+    it('keeps a conversation confirmed after the load', async () => {
+      cluster.addChannel(CHANNEL, STORED)
+      const page = await openPage()
+      await confirm[provider](second)
+
+      expect((await page.save(edit)).status).toBe(200)
+      expect(idsOf(provider)).toEqual([first, second])
+      expect(stored()).toMatchObject(edit)
+    })
+
+    it('does not put back a conversation unlinked after the load', async () => {
+      cluster.addChannel(CHANNEL, STORED)
+      await confirm[provider](second)
+      const page = await openPage()
+      await unlink[provider](second)
+      expect(idsOf(provider)).toEqual([first])
+
+      expect((await page.save(edit)).status).toBe(200)
+      expect(idsOf(provider)).toEqual([first])
+      expect(stored()).toMatchObject(edit)
+    })
+
+    it('removes only the named conversation when another one was confirmed', async () => {
+      cluster.addChannel(CHANNEL, STORED)
+      const page = await openPage()
+      await confirm[provider](second)
+
+      expect((await page.save(edit, remove(first))).status).toBe(200)
+      expect(idsOf(provider)).toEqual([second])
+      expect(stored()).toMatchObject(edit)
+    })
+
+    it('accepts the removal of a conversation that is gone', async () => {
+      cluster.addChannel(CHANNEL, STORED)
+      const page = await openPage()
+      expect((await (await openPage()).save({}, remove(first))).status).toBe(200)
+      expect(stored()).toEqual(without(STORED, provider))
+
+      expect((await page.save(edit, remove(first))).status).toBe(200)
+      expect(stored()).toEqual({ ...without(STORED, provider), ...edit })
+    })
+
+    it('removes every entry of the named conversation and compares the id exactly', async () => {
+      const spaced = `${first} `
+      cluster.addChannel(CHANNEL, { ...STORED, ...list(first, spaced, second, first) })
+      const page = await openPage()
+      expect((await page.save(edit, remove(first))).status).toBe(200)
+      expect(idsOf(provider)).toEqual([spaced, second])
+    })
+
+    it('does not read the list of the body', async () => {
+      cluster.addChannel(CHANNEL, { ...STORED, ...list(first, second) })
+      const page = await openPage()
+      expect((await page.save({ ...edit, ...list(third) })).status).toBe(200)
+      expect((await page.save({ [provider]: [{ channelId: 7 }] })).status).toBe(200)
+      expect((await page.save({}, { drop: [provider] })).status).toBe(200)
+      expect(stored()).toEqual({ ...STORED, ...edit, ...list(first, second) })
+    })
+
+    it.each([
+      ['an empty id', '', entry('')],
+      ['a missing field', second, { channelId: second }],
+    ])('lets the operator delete a stored conversation with %s', async (_what, id, invalid) => {
+      const spec = { ...STORED, [provider]: [entry(first), invalid] }
+      cluster.addChannel(CHANNEL, spec)
+      const page = await openPage()
+      const refused = await page.save(edit)
+      expect(refused.status).toBe(422)
+      expect(JSON.stringify(refused.body.errors)).toContain(`spec.${provider}[1]`)
+      expect(stored()).toEqual(spec)
+
+      expect((await page.save(edit, remove(id))).status).toBe(200)
+      expect(idsOf(provider)).toEqual([first])
+    })
+
+    it('refuses to turn the provider off over a conversation confirmed after the load', async () => {
+      cluster.addChannel(CHANNEL, without(STORED, provider))
+      const page = await openPage()
+      await confirm[provider](first)
+      const confirmed = stored()
+      cluster.calls.length = 0
+
+      const off = { drop: [provider, settings] }
+      expectRefusal(await page.save(edit, off), 'provider_has_conversations')
+      expect(cluster.calls).toEqual([`get ${CHANNEL}`])
+      expect(stored()).toEqual(confirmed)
+
+      // After a reload the operator deletes that conversation with the provider.
+      const reloaded = await openPage()
+      expect((await reloaded.save(edit, { ...off, ...remove(first) })).status).toBe(200)
+      expect(stored()).toEqual({ ...without(STORED, provider, settings), ...edit })
+    })
+
+    it('deletes nothing when the last conversation of the page is not the last one', async () => {
+      // No bot handle and no app: with no conversation the page turns it off.
+      const spec = { ...STORED, [settings]: { replyOnlyWhenMentioned: true } }
+      cluster.addChannel(CHANNEL, spec)
+      const page = await openPage()
+      // Written directly: a Teams channel in this state confirms no code.
+      const both = { ...spec, ...list(first, second) }
+      cluster.setSpec(CHANNEL, both)
+
+      const off = { drop: [provider, settings], ...remove(first) }
+      expectRefusal(await page.save(edit, off), 'provider_has_conversations')
+      expect(stored()).toEqual(both)
+
+      cluster.setSpec(CHANNEL, spec)
+      expect((await page.save(edit, off)).status).toBe(200)
+      expect(stored()).toEqual({ ...without(STORED, provider, settings), ...edit })
+    })
+
+    it('answers for the conversations before it validates the rest of the body', async () => {
+      cluster.addChannel(CHANNEL, STORED)
+      const page = await openPage()
+      const invalid = { slackSettings: { ...SLACK.slackSettings, botHandle: '' } }
+      const off = { drop: [provider, settings] }
+      expectRefusal(await page.save(invalid, off), 'provider_has_conversations')
+      expect((await page.save(invalid)).status).toBe(422)
+      expect(stored()).toEqual(STORED)
+    })
+  })
+
+  it('refuses an access save of a page that loaded a Telegram channel with no chat', async () => {
+    // Only a reply flag is stored, so the page takes the provider for off.
+    const telegramSettings = { replyOnlyWhenMentioned: false }
+    cluster.addChannel(CHANNEL, { ...COMMON, ...TEAMS, telegramSettings })
+    const page = await openPage()
+    await confirm.telegram('-1')
+    const confirmed = stored()
+    const access = { ...LIST, users: [PERSON, 'user-b'] }
+    const accessChange = { base: { hostRef: 'agent-a', ...LIST }, access }
+
+    const res = await page.save({}, { accessChange, drop: ['telegramSettings'] })
+    expectRefusal(res, 'provider_has_conversations')
+    expect(stored()).toEqual(confirmed)
+
+    // After a reload the page sees the chat and sends the block.
+    expect((await (await openPage()).save({}, { accessChange })).status).toBe(200)
+    expect(stored()).toEqual({ ...confirmed, access })
+  })
+
+  it('removes from the named provider only', async () => {
+    const teams = [conversation('same')]
+    cluster.addChannel(CHANNEL, { ...STORED, telegram: [chat('same')], teams })
+    const page = await openPage()
+    const conversationRemoval = { provider: 'telegram', channelId: 'same' }
+    expect((await page.save(edit, { conversationRemoval })).status).toBe(200)
+    expect(stored()).toEqual({ ...without(STORED, 'telegram'), ...edit, teams })
+  })
+
+  it('does not put back a Slack entry unlinked after the load', async () => {
+    const mine = slackEntry('C0FIXTURE2', ['U0PERSON01'])
+    cluster.addChannel(CHANNEL, { ...STORED, slack: [slackEntry('C0FIXTURE1'), mine] })
+    const page = await openPage()
+    await unlink.slack('C0FIXTURE2')
+    expect(idsOf('slack')).toEqual(['C0FIXTURE1'])
+
+    expect((await page.save(edit)).status).toBe(200)
+    expect(stored()).toEqual({ ...STORED, ...edit })
+  })
+
+  it('keeps a stored Slack entry that is not valid and does not validate it', async () => {
+    const spec = { ...STORED, slack: [{ channelId: 'general', userIds: ['U0OTHER001'] }] }
+    cluster.addChannel(CHANNEL, spec)
+    const page = await openPage()
+    // The same body without a base is refused for that entry.
+    const refused = await put({ spec: { ...spec, ...edit }, accessChange: {} })
+    expect(refused.status).toBe(422)
+
+    expect((await page.save(edit)).status).toBe(200)
+    expect(stored()).toEqual({ ...spec, ...edit })
+  })
+
+  it('turns Slack off over a stored Slack list, which it keeps', async () => {
+    cluster.addChannel(CHANNEL, STORED)
+    const page = await openPage()
+    expect((await page.save({}, { drop: ['slack', 'slackSettings'] })).status).toBe(200)
+    expect(stored()).toEqual(without(STORED, 'slackSettings'))
+  })
+
+  it('does not take a list of the body for a new provider', async () => {
+    const spec = without(STORED, 'teams', 'teamsSettings')
+    cluster.addChannel(CHANNEL, spec)
+    const page = await openPage()
+    const body = { ...edit, teams: [conversation('19:one')] }
+    // Without a base that list turns Teams on, and its key is missing.
+    const refused = await put({ spec: { ...spec, ...body }, accessChange: {} })
+    expect(refused.status).toBe(400)
+    expect(refused.body.error).toContain('credentials["teams-app-password"] is required')
+
+    expect((await page.save(body)).status).toBe(200)
+    expect(stored()).toEqual({ ...spec, ...edit })
+  })
+})
+
 describe('malformed requests', () => {
   const settingsBase = settingsOf(STORED)
+  const conversationRemoval = { provider: 'telegram', channelId: '-1' }
   const withBase = (block: Spec) => ({ settingsBase: { ...settingsBase, ...block } })
+  const withRemoval = (removal: unknown) => ({ settingsBase, conversationRemoval: removal })
 
   it.each<[string, Spec, string]>([
     ['a null base', { settingsBase: null }, 'settingsBase'],
@@ -461,6 +762,26 @@ describe('malformed requests', () => {
     ['a list as Teams settings', withBase({ teamsSettings: [] }), 'settingsBase.teamsSettings'],
     ['an object as email', withBase({ email: {} }), 'settingsBase.email'],
     ['a null email', withBase({ email: null }), 'settingsBase.email'],
+    ['a removal without a base', { conversationRemoval }, 'conversationRemoval'],
+    ['a null removal', withRemoval(null), 'conversationRemoval'],
+    ['a list as removal', withRemoval([]), 'conversationRemoval'],
+    [
+      'a Slack removal',
+      withRemoval({ provider: 'slack', channelId: 'C0FIXTURE1' }),
+      'conversationRemoval.provider',
+    ],
+    ['no provider', withRemoval({ channelId: '-1' }), 'conversationRemoval.provider'],
+    [
+      'a numeric id',
+      withRemoval({ provider: 'telegram', channelId: -1 }),
+      'conversationRemoval.channelId',
+    ],
+    ['no id', withRemoval({ provider: 'telegram' }), 'conversationRemoval.channelId'],
+    [
+      'an unknown removal key',
+      withRemoval({ ...conversationRemoval, all: true }),
+      'conversationRemoval.all',
+    ],
   ])('refuses %s before any read', async (_what, fields, field) => {
     cluster.addChannel(CHANNEL, STORED)
     const body = { spec: STORED, accessChange: {} }
@@ -473,9 +794,9 @@ describe('malformed requests', () => {
     expect(stored()).toEqual(STORED)
 
     // The corrected request is read and stored.
-    expect((await put({ ...body, settingsBase })).status).toBe(200)
+    expect((await put({ ...body, settingsBase, conversationRemoval })).status).toBe(200)
     expect(cluster.calls).toContain(`get ${CHANNEL}`)
-    expect(writes()).toEqual([`replace ${CHANNEL}`])
+    expect(stored()).toEqual(without(STORED, 'telegram'))
   })
 
   it('names every malformed field in one answer', async () => {
@@ -483,11 +804,14 @@ describe('malformed requests', () => {
     const res = await put({
       spec: STORED,
       settingsBase: { access: {}, email: 'x' },
+      conversationRemoval: { provider: 'email' },
     })
     expect(res.status).toBe(422)
     expect((res.body.errors as Array<{ field: string }>).map(({ field }) => field)).toEqual([
       'settingsBase.access',
       'settingsBase.email',
+      'conversationRemoval.provider',
+      'conversationRemoval.channelId',
     ])
   })
 
@@ -496,5 +820,107 @@ describe('malformed requests', () => {
     const res = await put({ spec: STORED, accessChange: {}, settingsBase, note: 'x' })
     expect(res.status).toBe(200)
     expect(stored()).toEqual(STORED)
+  })
+})
+
+describe('a client without a base', () => {
+  it('stores the lists and the settings of its body', async () => {
+    cluster.addChannel(CHANNEL, STORED)
+    const spec = {
+      ...COMMON,
+      ...TEAMS,
+      telegram: [chat('-9')],
+      slackSettings: { botHandle: 'Renamed' },
+      slack: [slackEntry('C0FIXTURE9')],
+    }
+    expect((await put({ spec })).status).toBe(200)
+    expect(writes()).toEqual([`replace ${CHANNEL}`])
+    expect(stored()).toEqual(spec)
+  })
+
+  const valid = { hostRef: 'agent-a', access: LIST, ...TELEGRAM }
+  const invalidList = { ...valid, telegram: [{ channelId: '' }] }
+
+  it.each<[string, Spec]>([
+    ['with a base', { settingsBase: {} }],
+    ['without a base', {}],
+  ])('gets 404 for a channel that does not exist, %s', async (_what, extra) => {
+    for (const spec of [valid, invalidList]) {
+      expect((await put({ spec, accessChange: {}, ...extra }, 'missing')).status).toBe(404)
+    }
+    expect(cluster.calls).toEqual(['get missing', 'get missing'])
+  })
+
+  it('gets the 404 before the validation only with a base when the route reads no channel', async () => {
+    // A gateway that passes on the error of the Kubernetes client: the route
+    // takes it for a channel that does not exist and goes on.
+    const read = vi
+      .spyOn(cluster.gateway, 'getResource')
+      .mockRejectedValue(kubernetesError(404, 'not found'))
+
+    expect((await put({ spec: invalidList, settingsBase: {} }, 'missing')).status).toBe(404)
+    expect((await put({ spec: invalidList }, 'missing')).status).toBe(422)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(writes()).toEqual([])
+  })
+
+  it.each<[string, (spec: Spec) => Spec]>([
+    ['with a base', spec => ({ settingsBase: settingsOf(spec) })],
+    ['without a base', () => ({})],
+  ])('is asked for the credentials of a new provider, %s', async (_what, extra) => {
+    const spec = without(STORED, 'teams', 'teamsSettings')
+    cluster.addChannel(CHANNEL, spec)
+    const res = await put({ spec: { ...spec, ...TEAMS }, accessChange: {}, ...extra(spec) })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toContain('credentials["teams-app-password"] is required')
+    expect(stored()).toEqual(spec)
+  })
+
+  describe.each<[string, Spec]>([
+    [
+      'with a base',
+      {
+        settingsBase: settingsOf(STORED),
+        conversationRemoval: { provider: 'telegram', channelId: '-1' },
+      },
+    ],
+    ['without a base', {}],
+  ])('gets the stored channel back, lists included, %s', (_what, extra) => {
+    const telegramSettings = { botHandle: '@renamed_bot' }
+    const open = {
+      spec: { ...without(STORED, 'telegram'), telegramSettings },
+      accessChange: { base: { hostRef: 'agent-a', ...LIST }, access: { mode: 'workspace' } },
+      ...extra,
+    }
+    let written: Spec[]
+
+    beforeEach(() => {
+      cluster.addChannel(CHANNEL, STORED)
+      written = []
+      cluster.on('replace', 'after', () => void written.push(stored()))
+    })
+
+    function expectWritten(): void {
+      expect(written).toHaveLength(1)
+      expect(written[0]).toMatchObject({ telegramSettings })
+      expect(written[0]).not.toHaveProperty('telegram')
+    }
+
+    it('when the CRD drops a field of the write', async () => {
+      cluster.useCrdWithoutAccessMode()
+      const res = await put(open)
+      expect(res.status).toBe(409)
+      expect(res.body.code).toBe('communication_channel_crd_outdated')
+      expectWritten()
+      // This CRD drops the mode of the restored channel too.
+      expect(stored()).toEqual({ ...STORED, access: without(LIST, 'mode') })
+    })
+
+    it('when the grants cannot be committed', async () => {
+      state.commitFails = true
+      expect((await put(open)).status).toBe(500)
+      expectWritten()
+      expect(stored()).toEqual(STORED)
+    })
   })
 })

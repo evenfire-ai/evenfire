@@ -63,6 +63,10 @@
     "settings_base_changed": {
       "status": 409,
       "body": { "error": "conflict", "reason": "settings_base_changed" }
+    },
+    "provider_has_conversations": {
+      "status": 409,
+      "body": { "error": "conflict", "reason": "provider_has_conversations" }
     }
   }
 }
