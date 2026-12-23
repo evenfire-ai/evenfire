@@ -809,7 +809,9 @@ class Reference {
    */
   private checkConversationWrite(entry: WriteEntry, user: string, index: number): void {
     const { request, channel, before, after } = entry
-    const read = this.entries(request, 'read').findLast(item => item.index < index)!
+    const read = this.entries(request, 'read')
+      .filter(item => item.index < index)
+      .at(-1)!
     const attempt = this.states.slice(read.index, index)
     this.same(
       'who a conversation is written for',
