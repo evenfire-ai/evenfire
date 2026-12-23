@@ -56,7 +56,10 @@ const allLoading = (): Reference['shown'] => ({
 
 function body(part: Part, stamp: string) {
   if (part === 'header') {
-    return { spec: { hostRef: stamp, slackSettings: { workspaceId: 'T0EXAMPLE' } } }
+    return {
+      metadata: { name: stamp.split('#')[0], namespace: 'channels' },
+      spec: { hostRef: stamp, slackSettings: { workspaceId: 'T0EXAMPLE' } },
+    }
   }
   const at = '2026-12-18T12:00:00.000Z'
   const account = { medium: 'slack', providerWorkspaceId: 'T0EXAMPLE', providerAccountId: stamp }

@@ -6,6 +6,7 @@ import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import ExternalChannelPeoplePage from '../../app/communication-channels/[name]/people/page'
+import { setGlobalAuthErrorHandler } from '../../lib/api'
 import type { CommunicationChannelItem } from '../../lib/communicationChannels'
 import type {
   ExternalChannelLinkedPerson,
@@ -84,6 +85,15 @@ function person(overrides: Partial<ExternalChannelLinkedPerson> = {}): ExternalC
     ...overrides,
   }
 }
+
+/** Telegram has no workspace, and only a code links its accounts. */
+const telegramPerson = () =>
+  person({
+    medium: 'telegram',
+    providerWorkspaceId: null,
+    providerAccountId: '7001',
+    linkedBy: 'code',
+  })
 
 function sender(
   overrides: Partial<ExternalChannelUnlinkedSender> = {}
@@ -244,9 +254,19 @@ describe('ExternalChannelPeoplePage', () => {
     expect(within(sendersTable()).getByRole('status')).toBeInTheDocument()
   })
 
+  it('shows a stored channel without a spec as one with no provider and no agent', async () => {
+    render(<ExternalChannelPeoplePage />)
+    await answer(read('details'), 200, { metadata: { name: 'support-bot', namespace: 'channels' } })
+
+    expect(header()).toEqual({ providers: [], agent: 'Agent: -', error: null })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it.each([
     [500, { error: 'internal', message: 'The read failed' }, 'The read failed'],
     [200, {}, 'The answer is incomplete'],
+    // No body at all.
+    [200, undefined, 'The answer is incomplete'],
   ])(
     'shows the failure of the header read (%i) next to two loaded tables',
     async (status, body, reason) => {
@@ -268,10 +288,7 @@ describe('ExternalChannelPeoplePage', () => {
 
   it('names the provider of each account when a channel has several', async () => {
     await open(
-      [
-        person(),
-        person({ medium: 'telegram', providerWorkspaceId: null, providerAccountId: '7001' }),
-      ],
+      [person(), telegramPerson()],
       [sender({ medium: 'teams', providerAccountId: 'aad-1', outcome: 'provider_only' })]
     )
 
@@ -284,8 +301,79 @@ describe('ExternalChannelPeoplePage', () => {
     ])
   })
 
+  it('names the workspace or tenant when one provider has several', async () => {
+    await open(
+      [
+        person(),
+        person({ providerWorkspaceId: 'T0OTHER', providerAccountId: 'U0EXAMPLE2' }),
+        person({ medium: 'teams', providerWorkspaceId: 'tenant-1', providerAccountId: 'aad-1' }),
+        telegramPerson(),
+      ],
+      [sender(), sender({ providerWorkspaceId: 'T0OTHER' })]
+    )
+
+    expect(headings(linkedTable())).toEqual([
+      'Person',
+      'Email',
+      'Account',
+      'Workspace or tenant',
+      'Linked by',
+      'Linked since',
+    ])
+    expect(cells(linkedTable()).map(row => row.slice(2, 5))).toEqual([
+      ['Slack U0EXAMPLE1', 'T0EXAMPLE', 'Email'],
+      ['Slack U0EXAMPLE2', 'T0OTHER', 'Email'],
+      ['Microsoft Teams aad-1', 'tenant-1', 'Email'],
+      ['Telegram 7001', '', 'Code'],
+    ])
+    expect(headings(sendersTable())).toHaveLength(4)
+  })
+
+  it.each<[string, Partial<ExternalChannelLinkedPerson>[]]>([
+    ['one workspace', [{}, { providerAccountId: 'U0EXAMPLE2' }]],
+    [
+      'two providers with one workspace each',
+      [{}, { medium: 'teams', providerWorkspaceId: 'tenant-1', providerAccountId: 'aad-1' }],
+    ],
+  ])('leaves the workspace out for %s', async (_case, people) => {
+    await open(people.map(person), [])
+
+    expect(cells(linkedTable()).map(row => row.length)).toEqual([5, 5])
+    expect(headings(linkedTable())).toHaveLength(5)
+    expect(headings(linkedTable())).not.toContain('Workspace or tenant')
+  })
+
+  it('spans the whole linked people table in every state without rows', async () => {
+    const page = render(<ExternalChannelPeoplePage />)
+    const spanned = () => {
+      const [cell, ...others] = within(linkedTable()).getAllByRole('cell')
+      expect(others).toEqual([])
+      return [cell.getAttribute('colspan'), String(headings(linkedTable()).length)]
+    }
+    await answer(read('linked-people'), 200, {
+      items: [person(), person({ providerWorkspaceId: 'T0OTHER' })],
+      more: false,
+    })
+    expect(headings(linkedTable())).toHaveLength(6)
+
+    // The wide table of the first channel gives way to the three states.
+    navigation.name = 'sales-bot'
+    page.rerender(<ExternalChannelPeoplePage />)
+    expect(within(linkedTable()).getByRole('status')).toBeInTheDocument()
+    expect(spanned()).toEqual(['5', '5'])
+    await answer(read('linked-people', 2), 500, { error: 'internal', message: 'The read failed' })
+    expect(within(linkedTable()).getByRole('alert')).toBeInTheDocument()
+    expect(spanned()).toEqual(['5', '5'])
+
+    navigation.name = 'support-bot'
+    page.rerender(<ExternalChannelPeoplePage />)
+    await answer(read('linked-people', 3), 200, { items: [], more: false })
+    expect(within(linkedTable()).getByText('No linked people in this channel.')).toBeInTheDocument()
+    expect(spanned()).toEqual(['5', '5'])
+  })
+
   it('says who the lists leave out', async () => {
-    await open([person({ medium: 'telegram', providerWorkspaceId: null })], [])
+    await open([telegramPerson()], [])
 
     expect(
       screen.getByText(
@@ -393,6 +481,40 @@ describe('ExternalChannelPeoplePage', () => {
     )
     expect(screen.queryByText(/^No /)).not.toBeInTheDocument()
   })
+
+  it('refuses a list that does not say whether it was cut', async () => {
+    render(<ExternalChannelPeoplePage />)
+    await answer(read('linked-people'), 200, { items: [person()] })
+    await answer(read('unlinked-senders'), 200, { items: [sender()] })
+
+    expect(within(linkedTable()).getByRole('alert')).toHaveTextContent(
+      'Could not load linked people: The answer is incomplete'
+    )
+    expect(within(sendersTable()).getByRole('alert')).toHaveTextContent(
+      'Could not load senders without a link: The answer is incomplete'
+    )
+  })
+
+  it.each<HeldRead['kind']>(['details', 'linked-people', 'unlinked-senders'])(
+    'shows no error when the session expired during the read of %s',
+    async kind => {
+      const sessionExpired = vi.fn()
+      setGlobalAuthErrorHandler(sessionExpired)
+      try {
+        render(<ExternalChannelPeoplePage />)
+        await answer(read(kind), 401, { error: 'unauthorized' })
+
+        // The read was refused, and the app was told to sign in again.
+        expect(sessionExpired).toHaveBeenCalledTimes(1)
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+        expect(header()).toEqual(EMPTY_HEADER)
+        expect(within(linkedTable()).getByRole('status')).toBeInTheDocument()
+        expect(within(sendersTable()).getByRole('status')).toBeInTheDocument()
+      } finally {
+        setGlobalAuthErrorHandler(() => {})
+      }
+    }
+  )
 
   it('never shows the rows or the errors of a channel under another one', async () => {
     const page = render(<ExternalChannelPeoplePage />)

@@ -57,7 +57,10 @@ async function readList<T>(
   return { items: response.items, more: response.more }
 }
 
-/** Reads the channel itself, for its providers and its agent. */
+/**
+ * Reads the channel itself, for its providers and its agent. A stored channel
+ * may have no `spec`; its metadata is what tells it from an empty answer.
+ */
 export async function getExternalChannel(
   channelName: string,
   signal: AbortSignal
@@ -65,7 +68,7 @@ export async function getExternalChannel(
   const response = (await apiGet(channelPath(channelName), {}, { signal })) as
     | CommunicationChannelItem
     | undefined
-  if (!response?.spec) throw new Error(INCOMPLETE_ANSWER)
+  if (!response?.metadata) throw new Error(INCOMPLETE_ANSWER)
   return response
 }
 
