@@ -185,6 +185,27 @@ describe('profile-admin agent compatibility access', () => {
     )
   })
 
+  it('says that Slack handles and Telegram IDs link no account and give no access', async () => {
+    const contactOnly = 'Contact information only: it links no account and gives no access.'
+    navigationState.params = { userId: 'user-1', tab: 'contact' }
+    render(<UserDetailsPage />)
+
+    expect(await screen.findByText('Primary email and contact details.')).toBeInTheDocument()
+    expect(screen.queryByText(/used for routing/)).toBeNull()
+    for (const label of ['Slack handles', 'Telegram IDs']) {
+      const field = screen.getByText(label).parentElement as HTMLElement
+      expect(within(field).getByText(contactOnly)).toBeInTheDocument()
+    }
+
+    const editButton = screen.getByRole('button', { name: 'Edit' })
+    await waitFor(() => expect(editButton).toBeEnabled())
+    fireEvent.click(editButton)
+    const dialog = await screen.findByRole('dialog', { name: 'Edit contact' })
+    expect(within(dialog).getByLabelText('Slack handles')).toHaveAccessibleDescription(contactOnly)
+    expect(within(dialog).getByLabelText('Telegram IDs')).toHaveAccessibleDescription(contactOnly)
+    expect(within(dialog).getByLabelText('Contact emails')).not.toHaveAccessibleDescription()
+  })
+
   it('adds existing team members with the shared searchable chip picker and dialog', async () => {
     vi.mocked(api.getAdminTeamContexts).mockResolvedValue({ teamId: 'team-1', contextIds: [] })
     vi.mocked(api.getAdminTeamAgents).mockResolvedValue({
