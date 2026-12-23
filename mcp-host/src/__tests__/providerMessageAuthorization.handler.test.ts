@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { AgentStateMachine } from '../agent/stateMachine'
 import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
-import { handleProviderMessageAuthorization } from '../main'
+import { handleProviderMessageAuthorization, mainRpcTestSeams } from '../main'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 
 vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
@@ -69,6 +70,56 @@ describe('handleProviderMessageAuthorization', () => {
     await expect(handleProviderMessageAuthorization({ providerIdentity })).resolves.toEqual({
       authorized: false,
       reason: 'error',
+    })
+  })
+
+  // A person removed from one Slack workspace keeps their link elsewhere, so an
+  // access refusal ends the records of this conversation only. A sender who is
+  // not linked at all loses them everywhere.
+  describe('records ended by a refusal', () => {
+    const reconcileChannelIdentity = vi.fn(async () => undefined)
+
+    beforeEach(() => {
+      reconcileChannelIdentity.mockClear()
+      mainRpcTestSeams.setAgent({ reconcileChannelIdentity } as unknown as AgentStateMachine)
+    })
+
+    afterEach(() => {
+      mainRpcTestSeams.setAgent(null)
+    })
+
+    it.each([
+      {
+        status: 403,
+        code: 'communication_channel_access_denied',
+        noticeReason: 'missing_channel_grant',
+        scope: { channelScope: 'C123', communicationChannelRef: 'channels/agent-a-slack' },
+      },
+      {
+        status: 404,
+        code: 'medium_account_not_found',
+        noticeReason: 'no_match',
+        scope: { channelScope: null },
+      },
+    ])('a $status $code ends them for $scope', async ({ status, code, noticeReason, scope }) => {
+      vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+        new WorkflowBrokerRequestError(status, code, 'refused')
+      )
+
+      await expect(handleProviderMessageAuthorization({ providerIdentity })).resolves.toEqual({
+        authorized: false,
+        reason: 'unresolved',
+        noticeReason,
+      })
+      expect(reconcileChannelIdentity).toHaveBeenCalledTimes(1)
+      const [filter] = reconcileChannelIdentity.mock.calls[0] as unknown as [object]
+      expect(filter).toEqual({
+        medium: 'slack',
+        workspaceOrTargetKey: expect.any(String),
+        providerUserId: 'U123',
+        liveLinkedUserId: null,
+        ...scope,
+      })
     })
   })
 })

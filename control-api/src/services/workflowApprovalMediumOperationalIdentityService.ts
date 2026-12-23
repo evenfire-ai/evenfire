@@ -398,6 +398,7 @@ export async function matchButtonDecisionIdentity(params: {
     hostRef,
     channelName,
     channelNamespace,
+    providerScopeId: key.providerScopeId,
   })
   if (!canAccess) return { status: 'refused', reason: 'account_not_verified' }
   return { status: 'accepted', userId }
