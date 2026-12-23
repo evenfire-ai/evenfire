@@ -329,7 +329,8 @@ spec:
                         description: >
                           Deprecated and not read: spec.teamsSettings.replyInThreads decides for
                           every Teams channel of this CommunicationChannel. A stored value is kept
-                          for a previous release, which still reads it.
+                          for a previous release, which still reads it, until the conversation is
+                          confirmed again.
                 teamsSettings:
                   type: object
                   description: >

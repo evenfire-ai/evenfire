@@ -1640,18 +1640,20 @@ Telegram and Teams.
 Roll it in this order:
 
 1. The CRDs (`clerum-crds`). On an older CRD, control-api refuses a save that
-   carries the field with `409 communication_channel_crd_outdated` and restores
-   the channel.
+   carries the field with `409 communication_channel_crd_outdated` and undoes
+   the write.
 2. control-api.
 3. channel-reader. Wait until every `channel-reader-<host>` Deployment has
    rolled.
 4. control-ui. It sends the setting with every save of a Teams channel, so it
-   goes after the CRDs and control-api.
+   goes after the CRDs and control-api. Until it runs this release, saving a
+   Teams channel in the Control UI removes a value that you set on the resource.
 
 **A stored `spec.teams[].replyInThreads` is no longer read.** Before this
 release it decided per conversation. A channel that answered at the top level
-because a conversation stored `false` answers in threads again from the
-channel-reader rollout, until you set the new field. Before you upgrade, look for
+because a conversation stored `false` answers in threads again, until you set the
+new field: notices about an approval decision from the control-api rollout, and
+everything else from the channel-reader rollout. Before you upgrade, look for
 `replyInThreads: false` under `spec.teams` of each Teams CommunicationChannel.
 
 Then set **Reply location** to "In the conversation" in the Control UI, or
