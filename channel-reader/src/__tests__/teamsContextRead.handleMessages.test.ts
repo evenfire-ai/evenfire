@@ -157,6 +157,10 @@ describe('reads the conversation of a question', () => {
         applicationIds: [TEAMS_GRAPH.appId],
       },
     ])
+    // The conversation is the channel, not the thread: its threads share one pace.
+    expect(h.of('member').map(call => call.path)).toEqual([
+      `/amer/v3/conversations/${handoff.providerChannelId}/members/${colleagueId}`,
+    ])
     expect(h.forwarded()).toHaveLength(1)
     expect(h.forwarded()[0]!.channelContext).toEqual({
       kind: 'teams.context.v1',
