@@ -862,7 +862,7 @@ describeRealPostgres(
       record('key disabled by a user unlink of an account row', answer)
     })
 
-    it('answers 404 without a lookup for a key an admin removed', async () => {
+    it('answers 403 without a lookup for a key an admin removed', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       await linkMemberUByEmail()
       const [row] = await accounts()
@@ -874,7 +874,10 @@ describeRealPostgres(
         providerIdentity: slackIdentity('slack-a'),
       })
 
-      expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+      expect(answer).toEqual({
+        status: 403,
+        body: { error: 'communication_channel_access_denied' },
+      })
       expect(slack.usersInfoCalls).toBe(1)
       expect((await identities()).map(identity => identity.disabled_reason)).toEqual([
         'admin_removal',

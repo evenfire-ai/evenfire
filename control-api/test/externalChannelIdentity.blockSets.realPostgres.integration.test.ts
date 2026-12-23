@@ -152,6 +152,11 @@ const OTHER_CONVERSATION = { slack: 'D0OTHER', teams: '19:other-fixture@thread.t
 const ANA = 'ana@example.test'
 const BEA = 'bea@example.test'
 const NOT_FOUND = { status: 404, body: { error: 'medium_account_not_found' } }
+const ACCESS_DENIED = { status: 403, body: { error: 'communication_channel_access_denied' } }
+
+/** What a message is answered when the key's last link ended with `reason`. */
+const answerAfter = (reason: (typeof END_REASONS)[number]) =>
+  reason === 'admin_removal' ? ACCESS_DENIED : NOT_FOUND
 
 const BLOCKED_KEY_READ = /"hasBlockingEnd"/
 const LOCKED_IDENTITY_READ = /FROM external_channel_identities[\s\S]*FOR UPDATE/
@@ -579,7 +584,7 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
       for (const email of [ANA, BEA]) {
         providerEmail = email
         resetRecords()
-        expect(await sendMessage(medium)).toEqual(NOT_FOUND)
+        expect(await sendMessage(medium)).toEqual(answerAfter(reason))
         expect(countStatements(BLOCKED_KEY_READ)).toBe(1)
         expect(providerCalls(medium)).toEqual({ lookups: 0, total: 0 })
         expect(await identities()).toEqual(ended)
@@ -626,7 +631,7 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
       expect(await sendMessage(medium)).toEqual(resolved(ana))
       expect(providerCalls(medium).lookups).toBe(1)
 
-      await endLink(medium, ana, 'admin_removal')
+      await endLink(medium, ana, 'user_unlink')
       expect(await confirmCode(medium, bea)).toMatchObject({ status: 200, consumed: true })
       expect(await checkTimes()).toEqual([
         { user_id: bea, origin: 'code', checked_at_creation: null },
@@ -651,7 +656,7 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
               logs.messages.length = 0
             },
           }
-          expect(await sendMessage(medium)).toEqual(NOT_FOUND)
+          expect(await sendMessage(medium)).toEqual(answerAfter(reason))
         } finally {
           logs.restore()
         }
@@ -719,13 +724,12 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
     )
   })
 
-  describe('a code confirm links again after each reason', () => {
+  describe('a code confirm after each reason', () => {
     // A retired member can confirm nothing, and a member's own unlink is made
     // active again (next test), so another member confirms in those two cases.
     const newLinkCases = [
       { reason: 'retire', confirmer: 'another member' },
       { reason: 'user_unlink', confirmer: 'another member' },
-      { reason: 'admin_removal', confirmer: 'the same member' },
       { reason: 'email_revalidation', confirmer: 'the same member' },
     ] as const
 
@@ -749,6 +753,23 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
         resetRecords()
         expect(await sendMessage(medium)).toEqual(resolved(confirmedBy))
         expect(providerCalls(medium)).toEqual({ lookups: 0, total: 0 })
+      }
+    )
+
+    it.each(MEDIUMS)(
+      '%s link ended with admin_removal: every code is refused and stays unused',
+      async medium => {
+        const { ana, bea } = await insertMembers()
+        await linkByEmail(medium, ANA, ana)
+        await endLink(medium, ana, 'admin_removal')
+        const ended = await identities()
+
+        for (const member of [ana, bea]) {
+          expect(await confirmCode(medium, member)).toMatchObject({ status: 404, consumed: false })
+        }
+
+        expect(await identities()).toEqual(ended)
+        expect(await sendMessage(medium)).toEqual(answerAfter('admin_removal'))
       }
     )
 

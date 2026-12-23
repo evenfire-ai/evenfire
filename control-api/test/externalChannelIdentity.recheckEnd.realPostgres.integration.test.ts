@@ -62,6 +62,7 @@ const MEMBER_EMAIL = 'member@example.test'
 const NEW_EMAIL = 'new-address@example.test'
 const KEY = { providerScopeId: WORKSPACE, providerAccountId: SENDER }
 const REFUSED = { status: 404, body: { error: 'medium_account_not_found' } }
+const DENIED = { status: 403, body: { error: 'communication_channel_access_denied' } }
 
 /** The part of the `users.info` answer a test chooses. */
 type SlackUser = { email: string; is_restricted?: boolean }
@@ -363,23 +364,23 @@ describeRealPostgres('end of an email link beside other writers (real PostgreSQL
 
     type Change = {
       write: (link: Link) => Promise<void>
-      admitted: boolean
+      refused: typeof REFUSED | null
       left: { origin: string; reason: string | null; checked?: string }
     }
     const changes: Array<[string, Change]> = [
       [
         'a code confirm',
-        { write: confirmCode, admitted: true, left: { origin: 'code', reason: null } },
+        { write: confirmCode, refused: null, left: { origin: 'code', reason: null } },
       ],
       [
         'an unlink by the member',
-        { write: userUnlink, admitted: false, left: { origin: 'email', reason: 'user_unlink' } },
+        { write: userUnlink, refused: REFUSED, left: { origin: 'email', reason: 'user_unlink' } },
       ],
       [
         'a removal by an administrator',
         {
           write: adminRemoval,
-          admitted: false,
+          refused: DENIED,
           left: { origin: 'email', reason: 'admin_removal' },
         },
       ],
@@ -390,7 +391,7 @@ describeRealPostgres('end of an email link beside other writers (real PostgreSQL
             await userUnlink(link)
             await confirmCode(link)
           },
-          admitted: true,
+          refused: null,
           left: { origin: 'code', reason: null },
         },
       ],
@@ -403,7 +404,7 @@ describeRealPostgres('end of an email link beside other writers (real PostgreSQL
     ])('the lookup answers %s', (_name, user) => {
       it.each(changes)(
         'after %s, nothing is written',
-        async (_change, { write, admitted, left }) => {
+        async (_change, { write, refused, left }) => {
           const link = await dueEmailLink()
           const [answer] = await messagesInLookup(1)
           await write(link)
@@ -412,9 +413,7 @@ describeRealPostgres('end of an email link beside other writers (real PostgreSQL
 
           heldLookups[0]!(user)
 
-          expect(await answer).toEqual(
-            admitted ? { status: 200, body: { userId: link.userId } } : REFUSED
-          )
+          expect(await answer).toEqual(refused ?? { status: 200, body: { userId: link.userId } })
           expect(usersInfoCalls).toBe(1)
           // Same row, same origin and reason, and no new check time.
           expect(await identities()).toEqual(before)
