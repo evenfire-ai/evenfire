@@ -1956,14 +1956,19 @@ the people you want back. The upgrade records nothing for:
 **Rolling out.** Only control-api changes, so the other components need no order.
 While the previous control-api serves the migrated schema, from the end of the
 migration Job until the rollout replaces its pod, a removal ends the link and
-records no exclusion. The removed Slack or Teams account is refused afterwards,
-but the person can link another one, and any Telegram account. Exclude the person
-through the API.
+records no exclusion. The removed Slack account is refused afterwards, but the
+person can link another one, and any Teams or Telegram account, the removed one
+included. In the same period, a person whom the migration excluded can still
+link with a code. Exclude both through the API once the rollout is complete.
 
 **Rolling back.** The previous control-api ignores the exclusions, and there is
-no down migration. Excluded people can link with a code and are answered again;
-an account that an administrator removed is still not linked by email. The
-records stay and apply when you upgrade again. The upgrade does not end a link
+no down migration. Excluded people can link with a code and are answered again.
+An excluded person who never linked an account in a Slack workspace can be
+linked there by email with their next message; a Slack account that an administrator
+removed is still not linked by email. The records stay and apply when you upgrade
+again. The upgrade does not run the migration a second time, so it excludes
+nobody whom you removed while the previous release was running: exclude those
+people through the API. It does not end a link
 that an excluded person made in between: their messages are refused, but
 notifications can still reach the conversation, and some approval buttons still
 work. Exclude the person again through the API, which keeps the record and ends
