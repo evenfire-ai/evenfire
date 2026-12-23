@@ -371,6 +371,15 @@ function slackApprovalDecisionNoticeBlock(text: string) {
 
 type ResolvedTeamsTarget = Extract<Awaited<ReturnType<typeof resolveTeamsTarget>>, { ok: true }>
 
+/**
+ * What Bot Framework says of a refused post. Its error is `{ code, message }`: only the
+ * code is passed on. An error that is a string is passed as it is.
+ */
+function teamsProviderError(error: unknown, status: number): string {
+  const code = typeof error === 'string' ? error : recordString(asRecord(error), 'code')
+  return code || `http_${status}`
+}
+
 /** The message a Teams channel thread hangs from: the `;messageid=` of its conversation id. */
 function teamsThreadRootId(conversationId: string): string | null {
   const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
@@ -979,12 +988,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         )
         const body = (await response.json().catch(() => ({}))) as {
           id?: string
-          error?: string
+          error?: unknown
         }
         if (!response.ok) {
           res.status(502).json({
             error: 'teams_update_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: teamsProviderError(body.error, response.status),
           })
           return
         }
@@ -1060,12 +1069,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         })
         const body = (await response.json().catch(() => ({}))) as {
           id?: string
-          error?: string
+          error?: unknown
         }
         if (!response.ok) {
           res.status(502).json({
             error: 'teams_send_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: teamsProviderError(body.error, response.status),
           })
           return
         }

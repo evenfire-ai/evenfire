@@ -11,9 +11,9 @@ import {
   SLACK_NOTICE_KINDS,
   type SlackContextRawMessage,
   type SlackContextSendersAnswer,
-  buildSlackChannelContext,
 } from '../slackContextRead'
 import { formatNotificationDelivery } from '../workflowApprovalNotificationFormatter'
+import { buildUnnamedSlackContext } from './fixtures/unnamedContextRead'
 
 // J-M2a (S5): every notice kind a producer writes is read back as that kind.
 // The kinds are written out on purpose: a list derived from SLACK_NOTICE_KINDS
@@ -155,7 +155,7 @@ describe('Slack context read of every notice kind (J-M2a, S5)', () => {
         blocks: [{ type: 'section', block_id: marker, text: { type: 'mrkdwn', text } }],
       }
 
-      const context = buildSlackChannelContext(
+      const context = buildUnnamedSlackContext(
         'channel',
         { root: null, messages: [message], omittedEarlier: 0 },
         answer,
@@ -163,7 +163,14 @@ describe('Slack context read of every notice kind (J-M2a, S5)', () => {
       )
 
       expect(context.messages).toEqual([
-        { ts: message.ts, author: 'evenfire_notice', authorId: THIS_BOT, text, noticeKind: kind },
+        {
+          ts: message.ts,
+          author: 'evenfire_notice',
+          authorId: THIS_BOT,
+          authorName: 'unnamed account',
+          text,
+          noticeKind: kind,
+        },
       ])
       expect(context.omittedOutside).toBe(0)
     }

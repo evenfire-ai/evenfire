@@ -28,6 +28,7 @@ import {
 } from '../testSupport/channelAdapterBinding'
 import { createEndedProgressStream } from '../testSupport/endedProgressStream'
 import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 vi.mock('../progressClient', () => ({
   createProgressStream: vi.fn(),
@@ -114,6 +115,7 @@ function stubAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
     fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
     sendMessage: vi.fn(async () => undefined),
     editMessage: vi.fn(async () => undefined),
@@ -464,6 +466,7 @@ describe('ChannelReader Slack polling', () => {
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => true,
+      lookUpNames: noSlackNames,
       fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
       sendMessage: vi.fn(async () => undefined),
       editMessage: vi.fn(async () => undefined),
@@ -2000,6 +2003,7 @@ describe('ChannelReader shell card choices', () => {
       connect: vi.fn(),
       disconnect: vi.fn(),
       canDeliver: () => true,
+      lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
         sent.push({ content, options })
@@ -2189,6 +2193,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => true,
+      lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
       fetchMessages: vi.fn(async () => []),
       sendMessage: statusSend,
       editMessage: vi.fn(async () => undefined),
@@ -2335,6 +2340,7 @@ describe('ChannelReader handoff for a CC with no adapter of its own', () => {
       channelType,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
       fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
       sendMessage: vi.fn(async () => 'sent-1'),
       editMessage: vi.fn(async () => undefined),
@@ -2478,6 +2484,7 @@ describe('ChannelReader workflow approval poll targets', () => {
       channelType,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async () => 'sent-1'),
       editMessage: vi.fn(),
@@ -2838,6 +2845,7 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => true,
+      lookUpNames: noSlackNames,
       fetchMessages: vi.fn(async () => []),
       // The Slack context read (PR11) of a mention finds an empty conversation.
       readHistory: vi.fn(async () => []),

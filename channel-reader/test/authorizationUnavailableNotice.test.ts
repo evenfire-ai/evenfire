@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { noSlackNames } from '../src/__tests__/fixtures/noSlackNames'
 import {
   AUTHORIZATION_UNAVAILABLE_NOTICE,
   AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP,
@@ -114,6 +115,7 @@ function buildReader(options: BuildReaderOptions = {}) {
     channelType: medium,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    lookUpNames: medium === 'slack' ? noSlackNames : undefined,
     fetchMessages: vi.fn(async () => []),
     sendMessage,
     editMessage,

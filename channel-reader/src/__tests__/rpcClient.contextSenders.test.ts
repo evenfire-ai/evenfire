@@ -114,7 +114,13 @@ describe('RPCClient.sendMessage carries channelContext (X5)', () => {
       kind: 'slack.context.v1',
       scope: 'channel',
       messages: [
-        { ts: '1764499999.000100', author: 'member', authorId: MEMBER_IDS[1], text: 'we chose B' },
+        {
+          ts: '1764499999.000100',
+          author: 'member',
+          authorId: MEMBER_IDS[1],
+          authorName: 'Bo',
+          text: 'we chose B',
+        },
       ],
       omittedOutside: 2,
       omittedEarlier: 0,
