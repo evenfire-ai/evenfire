@@ -371,9 +371,10 @@ that an email lookup did not link, with its result.
 | "No single active Evenfire user with this email" | Create the member, or correct the email of the member. When two members have the same email, change one of them. A member can also link with a code. |
 | "Matched an Evenfire user who could not use this channel" | Give that person the agent and, when the channel uses a list, add them to it. |
 
-This is not a list of everyone who was refused. It leaves out the senders of
-Telegram, the ones whose lookup failed or was paused, all of them when the Slack
-app does not have `users:read.email`, and the people whose link was removed.
+This is not a list of everyone who was refused. It leaves out, for example, the
+senders of Telegram, the ones whose lookup failed or was paused, all of them when
+the Slack app does not have `users:read.email`, and the people whose link was
+removed.
 
 ## Removing people and teams
 
