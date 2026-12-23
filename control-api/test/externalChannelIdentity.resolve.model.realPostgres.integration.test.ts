@@ -105,7 +105,7 @@ const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const NUM_RUNS = 200
-const SCENARIO_RUNS = 300
+const SCENARIO_RUNS = 400
 const WORKSPACE = 'T0MODELWS'
 const HOST = 'host-model'
 const NS = 'channels'
@@ -1511,7 +1511,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     fc.record({ kind: fc.constant('deleteChannel' as const), bot: botArb }),
     // Applies only after a delete of the same channel.
     {
-      weight: 4,
+      weight: 8,
       arbitrary: fc.record({ kind: fc.constant('recreateChannel' as const), bot: botArb }),
     },
     fc.record({ kind: fc.constant('createUser' as const), slot: slotArb }),
