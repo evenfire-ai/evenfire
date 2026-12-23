@@ -508,7 +508,11 @@ describeRealPostgres('exclusions on Telegram (real PostgreSQL)', () => {
     ])(
       'removes the association when an exclusion of %s commits after it was written',
       async (_excluded, confirming) => {
-        await unlinkOrDelete(EXCLUDED, await link(EXCLUDED, ACCOUNT))
+        // The member themself has no stored row here, so only the read of their
+        // own exclusions can refuse; the other member is refused by the account.
+        if (confirming !== EXCLUDED) {
+          await unlinkOrDelete(EXCLUDED, await link(EXCLUDED, ACCOUNT))
+        }
         const code = await issueCode(confirming)
         const rows = await storedRows(ACCOUNT)
         const writeAssociation = MockGateway.prototype.mutateResource.bind(gateway)
