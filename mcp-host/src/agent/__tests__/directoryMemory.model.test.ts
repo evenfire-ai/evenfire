@@ -4,7 +4,7 @@
  * Two people hold three conversations with one agent. Commands start turns,
  * two at once when the draw says so, resume suspended ones, evict conversations
  * and restart the Host. A scheduler orders the directory answers, the database
- * writes, the summary calls and the start of each turn. The executor, the
+ * writes, the summary calls, the approvals and the start of each turn. The executor, the
  * conversations, the database and the memory files are real; the model,
  * control-api and the order of events are not.
  *
@@ -81,6 +81,7 @@ interface Turn {
   used: string[]
   /** Reference state: whether shared memory must refuse a write now. */
   closed: boolean
+  resumedBy?: Resume
 }
 
 interface Conversation {
@@ -130,7 +131,6 @@ class World {
   private readonly started = new Map<string, string[]>()
   private readonly dir = fs.mkdtempSync(path.join(os.tmpdir(), 'directory-model-'))
   private pod: Pod
-  private resumedBy: Resume | null = null
 
   constructor(private readonly s: fc.Scheduler) {
     this.pod = this.open()
@@ -246,7 +246,7 @@ class World {
         seen.refusedByHistory += 1
         if (!tokensOf(messages).some(token => this.marked.has(token))) seen.refusedAfterCut += 1
       }
-      if (turn.closed && this.resumedBy) seen.refusedAfterResume[this.resumedBy] += 1
+      if (turn.closed && turn.resumedBy) seen.refusedAfterResume[turn.resumedBy] += 1
     }
   }
 
@@ -283,10 +283,21 @@ class World {
     this.keep(conversation, run, turn)
   }
 
-  async resume(conversation: Conversation, how: Resume): Promise<void> {
+  /** Decides a pending approval, next to a turn of another conversation when one is drawn. */
+  async decide(how: Resume, beside: Ask | null): Promise<void> {
     if (how === 'restart') await this.restart()
+    const waiting = resumable(this.conversations, how)!
+    const free = this.conversations.find(({ suspended }) => !suspended)
+    await Promise.all([
+      this.resume(waiting, how),
+      ...(beside && free ? [this.ask(free, beside)] : []),
+    ])
+  }
+
+  private async resume(conversation: Conversation, how: Resume): Promise<void> {
     const { run, turn, sameProcess } = conversation.suspended!
-    this.resumedBy = how
+    await this.scheduled('approval')
+    turn.resumedBy = how
     if (how === 'same') {
       expect(sameProcess).toBe(true)
       await approve(run)
@@ -298,7 +309,6 @@ class World {
       await approve(here, here.executor)
       this.keep(conversation, here, turn)
     }
-    this.resumedBy = null
   }
 
   /** Fills the cache with other conversations; only a suspended one stays in it. */
@@ -420,11 +430,11 @@ const commands = [
     )
   ),
   ...(['same', 'cold', 'restart'] as const).map(how =>
-    fc.constant(
+    fc.option(ask).map(beside =>
       command(
-        `resume(${how})`,
+        `decide(${how}, ${JSON.stringify(beside)})`,
         all => !!resumable(all, how),
-        world => world.resume(resumable(world.conversations, how)!, how)
+        world => world.decide(how, beside)
       )
     )
   ),
