@@ -117,6 +117,12 @@ export function accessSubjectsNotFoundText(names: string[]): string {
 export const CHANNEL_CHANGED_WHILE_SAVING =
   'This channel changed while it was being saved. Save again.'
 
+export const SETTINGS_BASE_CHANGED =
+  "This channel's settings changed while you were editing, so your version of them was not saved. Reload the page and apply your changes again."
+
+export const PROVIDER_HAS_CONVERSATIONS =
+  'Someone confirmed a new conversation while you were editing, so the channel was not saved. Reload the page to see it and make your changes again. To turn the provider off, delete that conversation too.'
+
 export const SAVE_MAY_BE_INCOMPLETE =
   "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
 

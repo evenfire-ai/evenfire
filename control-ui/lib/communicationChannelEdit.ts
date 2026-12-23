@@ -16,6 +16,10 @@ export type CommunicationChannelDraftState = {
    * unrelated change silently stopped the inbox being polled (#386).
    */
   email: CommunicationChannelGroup[]
+  /**
+   * The stored `spec.slack`, carried through untouched like `email`: the page
+   * does not show it, and it does not make the channel a Slack channel.
+   */
   slack: CommunicationChannelGroup[]
   slackBotHandle: string
   /**
@@ -116,17 +120,14 @@ export function slackReadableExternalBotsError(lines: string[]): string | null {
   return null
 }
 
+/** Slack is on when its settings hold a workspace or a bot handle. The stored list does not count. */
 export function hasSlackConfig(
   draft: Pick<
     CommunicationChannelDraftState,
-    'slack' | 'slackBotHandle' | 'slackReplyInThreads' | 'slackWorkspaceId'
+    'slackBotHandle' | 'slackReplyInThreads' | 'slackWorkspaceId'
   >
 ): boolean {
-  return (
-    draft.slack.length > 0 ||
-    Boolean(draft.slackBotHandle.trim()) ||
-    Boolean(draft.slackWorkspaceId.trim())
-  )
+  return Boolean(draft.slackBotHandle.trim()) || Boolean(draft.slackWorkspaceId.trim())
 }
 
 /**
@@ -138,20 +139,16 @@ export function hasSlackConfig(
  * a Slack app that does not exist. An annotation is a leftover label, not a
  * declaration that this channel has a Slack provider, so this gate ignores it
  * even when the spec carries Slack settings: the URL and the manifest wait for
- * Slack conversations, a workspace id, or a handle from the spec or typed into
- * the open draft.
+ * a workspace id, or a handle from the spec or typed into the open draft.
  *
- * The Slack settings a save writes read `hasSlackSpecConfig` instead. The annotation still fills the visible App Name
- * field and still decides which tab the edit page opens on.
+ * The Slack settings a save writes read `hasSlackSpecConfig` instead. The
+ * annotation still fills the visible App Name field and still decides which tab
+ * the edit page opens on.
  */
 export function hasSlackProviderConfig(
   draft: Pick<
     CommunicationChannelDraftState,
-    | 'slack'
-    | 'slackBotHandle'
-    | 'slackBotHandleFromAnnotation'
-    | 'slackReplyInThreads'
-    | 'slackWorkspaceId'
+    'slackBotHandle' | 'slackBotHandleFromAnnotation' | 'slackReplyInThreads' | 'slackWorkspaceId'
   >
 ): boolean {
   return hasSlackConfig({
@@ -161,9 +158,9 @@ export function hasSlackProviderConfig(
 }
 
 /**
- * Gate for the Slack provider the saved spec carries: the `slack` and
- * `slackSettings` a save writes. The page's last-provider guard and its valid credential types derive from the
- * spec this gate shapes.
+ * Gate for the Slack provider the saved spec carries: the `slackSettings` a
+ * save writes. The page's last-provider guard and its valid credential types
+ * derive from the spec this gate shapes.
  *
  * It differs from `hasSlackProviderConfig` in one case: a handle seeded from the
  * `clerum.io/slack-bot-label` annotation counts when the loaded spec already
@@ -176,7 +173,6 @@ export function hasSlackProviderConfig(
 export function hasSlackSpecConfig(
   draft: Pick<
     CommunicationChannelDraftState,
-    | 'slack'
     | 'slackBotHandle'
     | 'slackBotHandleFromAnnotation'
     | 'slackSettingsPersisted'
@@ -311,7 +307,7 @@ export const COMMUNICATION_CHANNEL_SPEC_FIELD_HANDLING = {
   credentialsSecretRef: 'carried',
   email: 'carried',
   hostRef: 'edited',
-  slack: 'edited',
+  slack: 'carried',
   slackSettings: 'edited',
   teams: 'edited',
   teamsSettings: 'edited',
@@ -331,6 +327,7 @@ export function buildCommunicationChannelSettings(draft: CommunicationChannelDra
     // arrays onto every channel is the defect that made a Teams channel look
     // like a misconfigured Telegram one.
     ...(draft.email.length ? { email: draft.email } : {}),
+    ...(draft.slack.length ? { slack: draft.slack } : {}),
     ...(draft.credentialsSecretRef?.name
       ? { credentialsSecretRef: { name: draft.credentialsSecretRef.name } }
       : {}),
@@ -347,7 +344,6 @@ export function buildCommunicationChannelSettings(draft: CommunicationChannelDra
       : {}),
     ...(slackEnabled
       ? {
-          slack: draft.slack,
           slackSettings: {
             ...(draft.slackBotHandle.trim() ? { botHandle: draft.slackBotHandle.trim() } : {}),
             ...(draft.slackReplyOnlyWhenMentioned !== undefined
