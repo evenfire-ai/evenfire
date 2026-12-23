@@ -4,6 +4,7 @@ import { createSign, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { Pool } from 'pg'
 import {
   TEAMS_ACTIVITY,
   teamsMention,
@@ -12,13 +13,21 @@ import {
 import { createApp } from '../../src/app.js'
 import { encodeTeamsTargetId } from '../../src/utils/teamsTargetId.js'
 import type { MockGateway } from '../mockGateway.js'
-import type { AuthorRead, ThreadState } from './teamsThreadReferenceModel.js'
+import {
+  type TeamsPerson,
+  type ThreadSender,
+  grantDirectAccess,
+  linkPerson,
+  personWithUser,
+  strangerInTeams,
+} from './teamsThreadParticipationHarness.js'
+import type { Author, AuthorRead, ThreadState } from './teamsThreadReferenceModel.js'
 
 /**
  * What the Teams thread participation model runs on: the real reader and the real
  * control-api routes in one process, a fake Microsoft (Bot Framework keys, app tokens,
- * Graph) at `fetch`, and `StepDriver`, which holds every step of every route call until
- * the test releases it.
+ * Graph, Bot Connector members) at `fetch`, and `StepDriver`, which holds every step of
+ * every route call until the test releases it.
  */
 
 const NAMESPACE = 'channels'
@@ -78,9 +87,42 @@ export async function seedTeamsApp(gateway: MockGateway, bot: OurBot): Promise<T
   }
 }
 
+/** The person behind each kind of author. */
+export type People = Record<Author, TeamsPerson>
+
+/**
+ * Four new people for two new apps. What each of them is comes from what is stored and
+ * from what Bot Connector answers; the real resolve decides about their access.
+ */
+export async function seedPeople(
+  db: Pool,
+  gateway: MockGateway,
+  microsoft: FakeMicrosoft,
+  apps: Record<OurBot, TeamsApp>
+): Promise<People> {
+  const withAccess = async () => {
+    const person = await personWithUser(db)
+    for (const app of Object.values(apps)) {
+      await grantDirectAccess(db, gateway, { name: app.name, hostRef: app.host }, person.userId)
+    }
+    return person
+  }
+  // Bot Connector is never asked about a linked person, so it does not know this one.
+  const allowed = await withAccess()
+  await linkPerson(db, allowed, TEAMS_ACTIVITY.tenantId)
+  const denied = strangerInTeams()
+  microsoft.setMember(denied, 'answers')
+  const first = await withAccess()
+  microsoft.setMember(first, 'answers')
+  const undecided = await withAccess()
+  microsoft.setMember(undecided, 'fails')
+  return { allowed, denied, first, undecided }
+}
+
 /** One message somebody wrote in a Teams channel. */
 export type ChannelMessage = {
   id: string
+  author: Author
   channelId: string
   rootId: string
   /** In the order they stand in the text, before the body. */
@@ -94,8 +136,10 @@ export const isThreadReply = (message: ChannelMessage) => message.rootId !== mes
 export function activityFor(
   message: ChannelMessage,
   app: TeamsApp,
-  apps: Record<OurBot, TeamsApp>
+  apps: Record<OurBot, TeamsApp>,
+  people: People
 ): Record<string, unknown> {
+  const author = people[message.author]
   const mentioned: Record<Mentionable, { id: string; name: string }> = {
     A: { id: `28:${apps.A.appId}`, name: 'Bot A' },
     B: { id: `28:${apps.B.appId}`, name: 'Bot B' },
@@ -113,6 +157,11 @@ export function activityFor(
   const channelData = captured.channelData as Record<string, unknown>
   return {
     ...captured,
+    from: {
+      id: author.sender.providerUserId,
+      name: 'fixture person',
+      aadObjectId: author.directoryUserId,
+    },
     recipient: { id: `28:${app.appId}`, name: app.name },
     conversation: {
       ...(captured.conversation as Record<string, unknown>),
@@ -129,8 +178,12 @@ export function activityFor(
 // ─── Deliveries and route calls ─────────────────────────────────────────────
 
 export type Statement = 'INSERT' | 'SELECT' | 'UPDATE'
-/** Where a route call can be held: before a statement, a token or Graph answer, its own answer. */
-export type Gate = Statement | 'TOKEN' | 'GRAPH' | 'ANSWER'
+/**
+ * Where a route call can be held: before a statement on the participation table, before
+ * the check of the sender's access as a whole, before a Graph token or Graph answer, and
+ * before its own answer.
+ */
+export type Gate = Statement | 'ACCESS' | 'TOKEN' | 'GRAPH' | 'ANSWER'
 export type Verdict = 'run' | 'fail'
 
 export type RouteBody = {
@@ -140,6 +193,7 @@ export type RouteBody = {
   namesThisBot: boolean
   namesAnotherBot: boolean
   opensThread: boolean
+  sender: ThreadSender
 }
 
 export type RouteCall = {
@@ -155,6 +209,8 @@ export type RouteCall = {
   statements: Statement[]
   /** Statements the test made fail, in order. */
   failedStatements: Statement[]
+  /** Checks of the sender's access that started. */
+  accessChecks: number
   authorRead: AuthorRead
   graphReads: number
   /** True once the reader can see the answer. */
@@ -306,6 +362,10 @@ export function installFakeMicrosoft(driver: StepDriver) {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 3072 })
   /** App id (or null for a person or a system message) that wrote each first post, by root id. */
   const authors = new Map<string, string | null>()
+  /** What Bot Connector knows, by directory object id. */
+  const members = new Map<string, { person: TeamsPerson; read: 'answers' | 'fails' }>()
+  /** The directory object id of each member read, in order. */
+  const memberReads: string[] = []
   const graphFaults: GraphFault[] = []
   const unexpected: string[] = []
   let handoffsInFlight = 0
@@ -340,6 +400,26 @@ export function installFakeMicrosoft(driver: StepDriver) {
     })
   }
 
+  /** One member of a conversation, as Bot Connector answers it. Never held. */
+  function member(url: URL): Response {
+    const directoryUserId = decodeURIComponent(url.pathname.split('/').at(-1)!)
+    memberReads.push(directoryUserId)
+    const known = members.get(directoryUserId)
+    if (!known) {
+      unexpected.push(`a member read of ${directoryUserId}`)
+      return json(404, { error: { code: 'MemberNotFoundInConversation' } })
+    }
+    if (known.read === 'fails') return json(500, { error: { code: 'ServiceError' } })
+    return json(200, {
+      id: known.person.sender.providerUserId,
+      aadObjectId: directoryUserId,
+      tenantId: TEAMS_ACTIVITY.tenantId,
+      userPrincipalName: known.person.email,
+      email: known.person.email,
+      userRole: 'user',
+    })
+  }
+
   async function fakeFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
     const url = new URL(input instanceof Request ? input.url : String(input))
     if (url.hostname === 'login.botframework.com') {
@@ -352,6 +432,10 @@ export function installFakeMicrosoft(driver: StepDriver) {
     if (url.hostname === 'login.microsoftonline.com') {
       const call = currentRouteCall()
       const scope = new URLSearchParams(String(init?.body ?? '')).get('scope')
+      // Part of the access check, which is one held step already.
+      if (scope === 'https://api.botframework.com/.default') {
+        return json(200, { access_token: `fixture-connector-${randomUUID()}`, expires_in: 3600 })
+      }
       if (!call || scope !== 'https://graph.microsoft.com/.default') {
         unexpected.push(`token request for scope ${scope}`)
         return json(400, { error: 'invalid_scope' })
@@ -364,6 +448,7 @@ export function installFakeMicrosoft(driver: StepDriver) {
       return json(200, { access_token: `fixture-graph-${randomUUID()}`, expires_in: 3600 })
     }
     if (url.hostname === 'graph.microsoft.com') return graph(url, init)
+    if (url.hostname === new URL(TEAMS_ACTIVITY.serviceUrl).hostname) return member(url)
     if (url.origin === new URL(CONTROL_API_URL).origin) {
       const delivery = deliveryContext.getStore()
       if (!delivery) throw new Error('a control-api request outside a delivery')
@@ -395,6 +480,11 @@ export function installFakeMicrosoft(driver: StepDriver) {
     realFetch,
     unexpected,
     graphFaults,
+    memberReads,
+    /** Makes the person a member Bot Connector answers for, or fails to. */
+    setMember(person: TeamsPerson, read: 'answers' | 'fails') {
+      members.set(person.directoryUserId, { person, read })
+    },
     /** Says who wrote the first post of a thread; null is a person or a system message. */
     setAuthor(rootId: string, appId: string | null) {
       authors.set(rootId, appId)
@@ -450,6 +540,14 @@ async function closeServer(server: http.Server): Promise<void> {
   await new Promise<void>(resolve => server.close(() => resolve()))
 }
 
+/** Starts control-api with nothing in front of it, for calls outside a delivery. */
+export async function startControlApi(
+  gateway: MockGateway
+): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const server = http.createServer(createApp(gateway as never))
+  return { baseUrl: await listen(server), close: () => closeServer(server) }
+}
+
 /** One control-api process: its own app, so its own memories. */
 export type Replica = { id: number; baseUrl: string; close: () => Promise<void> }
 
@@ -483,6 +581,7 @@ export async function startReplica(
       answer: null,
       statements: [],
       failedStatements: [],
+      accessChecks: 0,
       authorRead: 'not_read',
       graphReads: 0,
       released: false,
@@ -514,14 +613,13 @@ export type Reader = { baseUrl: string; close: () => Promise<void> }
 /** The reader's `createServer`, from a fresh module instance: one reader process. */
 type CreateReader = (cfg: never) => http.Server
 
-/** Starts a reader whose control-api calls carry the delivery they belong to. */
-export async function startReader(
-  createReader: CreateReader,
-  deliveries: ReadonlyMap<string, Delivery>,
-  channelReaderUrlTemplate: string,
-  controlApiTimeoutMs = 20_000
-): Promise<Reader> {
-  const reader = createReader({
+/** The configuration of a reader; `never`, as the reader's own type is not imported here. */
+export function readerConfig(params: {
+  controlApiBaseUrl: string
+  channelReaderUrlTemplate: string
+  controlApiTimeoutMs: number
+}): never {
+  return {
     port: 0,
     mcpHostBaseUrl: '',
     mcpHostRef: '',
@@ -531,13 +629,27 @@ export async function startReader(
     mcpHostMessageTimeoutMs: 120_000,
     rateLimitWindowMs: 60_000,
     rateLimitMaxRequests: 100_000,
-    controlApiBaseUrl: CONTROL_API_URL,
     controlApiToken: READER_TOKEN,
-    controlApiTimeoutMs,
-    channelReaderUrlTemplate,
     channelReaderHandoffToken: READER_TOKEN,
     channelReaderHandoffTimeoutMs: 20_000,
-  } as never)
+    ...params,
+  } as never
+}
+
+/** Starts a reader whose control-api calls carry the delivery they belong to. */
+export async function startReader(
+  createReader: CreateReader,
+  deliveries: ReadonlyMap<string, Delivery>,
+  channelReaderUrlTemplate: string,
+  controlApiTimeoutMs = 20_000
+): Promise<Reader> {
+  const reader = createReader(
+    readerConfig({
+      controlApiBaseUrl: CONTROL_API_URL,
+      channelReaderUrlTemplate,
+      controlApiTimeoutMs,
+    })
+  )
   const front = http.createServer((req, res) => {
     const delivery = deliveries.get(String(req.headers[DELIVERY_HEADER]))
     if (!delivery) throw new Error('a webhook request without a delivery')

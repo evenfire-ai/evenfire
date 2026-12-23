@@ -2,11 +2,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import fc from 'fast-check'
 import { randomBytes } from 'node:crypto'
 import { Pool } from 'pg'
+import { TEAMS_ACTIVITY } from '../../workflow-approval-request-reader/test/fixtures/teamsActivities.js'
 import {
   type FakeChannelReader,
   startFakeChannelReader,
 } from '../../workflow-approval-request-reader/test/helpers/fakeBoundaries.js'
 import { type DbClient, initDb } from '../src/db.js'
+import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
   type ChannelMessage,
@@ -16,6 +18,7 @@ import {
   type GraphFault,
   type Mentionable,
   type OurBot,
+  type People,
   type Reader,
   type Replica,
   type RouteCall,
@@ -28,14 +31,20 @@ import {
   installFakeMicrosoft,
   isThreadReply,
   postActivity,
+  readerConfig,
+  seedPeople,
   seedTeamsApp,
+  startControlApi,
   startReader,
   startReplica,
 } from './helpers/teamsThreadHarness.js'
 import {
+  AUTHORS,
+  type Author,
   type OwnRecord,
   type ThreadCall,
   applyCall,
+  hasAccess,
   reachableRecords,
   threadStateOf,
 } from './helpers/teamsThreadReferenceModel.js'
@@ -46,10 +55,11 @@ import './realPostgres.requirement.ts'
  * The model-based test of Teams thread participation under concurrency.
  *
  * Real pieces: the reader's webhook server with its gate and its seen-event map, the
- * participation route of control-api and its store, on real PostgreSQL. Fakes: Teams (the
- * signed deliveries), Microsoft's keys, tokens and Graph, and channel-reader. Every
- * statement, Graph read, token request and route answer is a held step; one step is
- * released at a time, so a run is one exact interleaving and a seed replays it.
+ * participation route of control-api, its store and its check of the sender's access, on
+ * real PostgreSQL. Fakes: Teams (the signed deliveries), Microsoft's keys, tokens, Graph
+ * and Bot Connector, and channel-reader. Every participation statement, access check,
+ * Graph read, Graph token request and route answer is a held step; one step is released
+ * at a time, so a run is one exact interleaving and a seed replays it.
  *
  * At rest the answers, the hand-offs and the stored rows are checked against the
  * reference model (`helpers/teamsThreadReferenceModel.ts`), which knows only the rules of
@@ -62,7 +72,24 @@ const testState = vi.hoisted(() => ({
   beforeStatement: null as null | ((statement: string) => Promise<'run' | 'fail'>),
   /** Called after a participation statement committed. */
   afterStatement: null as null | ((statement: string) => void),
+  /** Holds one check of a sender's access before it starts. */
+  beforeAccessCheck: null as null | (() => Promise<void>),
 }))
+
+vi.mock('../src/services/externalChannelIdentityService.js', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('../src/services/externalChannelIdentityService.js')>()
+  return {
+    ...actual,
+    // Only the moment is the test's: the real resolve gives the answer.
+    resolveExternalChannelSender: async (
+      ...args: Parameters<typeof actual.resolveExternalChannelSender>
+    ) => {
+      await testState.beforeAccessCheck?.()
+      return actual.resolveExternalChannelSender(...args)
+    },
+  }
+})
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -168,6 +195,7 @@ const call = (id: string, start: number, end: number, fields: Partial<ThreadCall
   namesThisBot: false,
   namesAnotherBot: false,
   opensThread: false,
+  author: 'allowed',
   authorRead: 'answered',
   ...fields,
 })
@@ -198,6 +226,54 @@ describe('reference model of thread participation', () => {
       [call('m', 1, 2, { ...MENTION, ...NAMES_ANOTHER, opensThread: false })],
       false,
       ['shared'],
+    ],
+    [
+      'a first mention by a new person',
+      [call('m', 1, 2, { ...MENTION, author: 'first' })],
+      false,
+      ['alone'],
+    ],
+    [
+      'a mention without access',
+      [call('m', 1, 2, { ...MENTION, author: 'denied' })],
+      false,
+      ['absent'],
+    ],
+    [
+      'a mention whose access is not decided',
+      [call('m', 1, 2, { ...MENTION, author: 'undecided' })],
+      false,
+      ['absent'],
+    ],
+    [
+      'a mention without access under our post',
+      [call('m', 1, 2, { ...MENTION, author: 'denied' })],
+      true,
+      ['absent'],
+    ],
+    [
+      'a mention with another bot, without access',
+      [call('m', 1, 2, { ...MENTION, ...NAMES_ANOTHER, author: 'denied' })],
+      false,
+      ['shared'],
+    ],
+    [
+      'a mention, then another bot named without access',
+      [call('m', 1, 2, MENTION), call('r', 3, 4, { ...NAMES_ANOTHER, author: 'denied' })],
+      false,
+      ['shared'],
+    ],
+    [
+      'a mention without access and one with access at once',
+      [call('d', 1, 4, { ...MENTION, author: 'denied' }), call('m', 2, 3, MENTION)],
+      false,
+      ['alone'],
+    ],
+    [
+      'a reply under our post, without access',
+      [call('r', 1, 2, { author: 'denied' })],
+      true,
+      ['alone'],
     ],
     ['a reply under a person', [call('r', 1, 2, {})], false, ['absent']],
     ['a reply under our post', [call('r', 1, 2, {})], true, ['alone']],
@@ -251,6 +327,7 @@ describe('reference model of thread participation', () => {
     namesThisBot: fc.boolean(),
     namesAnotherBot: fc.boolean(),
     opensThread: fc.boolean(),
+    author: fc.constantFrom(...AUTHORS),
     authorRead: fc.constantFrom('not_read', 'answered', 'refused', 'failed') as fc.Arbitrary<
       ThreadCall['authorRead']
     >,
@@ -321,7 +398,6 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
   let microsoft: FakeMicrosoft
   let channelReader: FakeChannelReader
   let gateway: MockGateway
-  let apps: Record<OurBot, TeamsApp>
   const driver = new StepDriver()
   const deliveries = new Map<string, Delivery>()
   const readers: Reader[] = []
@@ -359,7 +435,12 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     channelReader = await startFakeChannelReader()
     microsoft.trackHandoffsTo(channelReader.urlTemplate.replace('{host}', ''))
     gateway = new MockGateway('channels')
-    apps = { A: await seedTeamsApp(gateway, 'A'), B: await seedTeamsApp(gateway, 'B') }
+    holdRouteCalls()
+    sharedReader = await newReader()
+  })
+
+  /** Holds the steps of every route call. A call that no delivery made is an error. */
+  function holdRouteCalls(): void {
     testState.beforeStatement = async statement => {
       const routeCall = currentRouteCall()
       if (!routeCall) throw new Error(`a participation ${statement} outside a route call`)
@@ -370,12 +451,23 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     testState.afterStatement = statement => {
       currentRouteCall()!.statements.push(statement as Statement)
     }
-    sharedReader = await newReader()
-  })
+    testState.beforeAccessCheck = async () => {
+      const routeCall = currentRouteCall()
+      if (!routeCall) throw new Error('an access check outside a route call')
+      routeCall.accessChecks += 1
+      const verdict = await driver.hold(routeCall.delivery, 'ACCESS')
+      if (verdict === 'fail') throw new Error('the author decides how an access check ends')
+    }
+  }
 
-  afterAll(async () => {
+  function letCallsRun(): void {
     testState.beforeStatement = null
     testState.afterStatement = null
+    testState.beforeAccessCheck = null
+  }
+
+  afterAll(async () => {
+    letCallsRun()
     for (const reader of readers) await reader.close()
     for (const replica of replicas) await replica.close()
     await channelReader?.close()
@@ -405,6 +497,15 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
   type Snapshot = { tick: number; rows: Row[] }
   type Thread = { root: string; author: OurBot | null }
 
+  /**
+   * A conversation with bots and people of its own: a link, a remembered sender and a
+   * failed lookup outlive the conversation they came from.
+   */
+  async function newConversation(): Promise<Conversation> {
+    const apps = { A: await seedTeamsApp(gateway, 'A'), B: await seedTeamsApp(gateway, 'B') }
+    return new Conversation(sharedReader, apps, await seedPeople(pool, gateway, microsoft, apps))
+  }
+
   /** One Teams channel with its threads, its messages and every delivery of them. */
   class Conversation {
     readonly channelId: string
@@ -413,7 +514,11 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     readonly deliveries: Delivery[] = []
     readonly history: Snapshot[] = []
 
-    constructor(readonly reader: Reader) {
+    constructor(
+      readonly reader: Reader,
+      readonly apps: Record<OurBot, TeamsApp>,
+      readonly people: People
+    ) {
       conversationCounter += 1
       this.channelId = `19:model-${conversationCounter}@thread.tacv2`
     }
@@ -421,20 +526,25 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     /** A first post that exists before the run: a bot's own post is never delivered. */
     thread(author: OurBot | null): Thread {
       const thread = { root: nextMessageId(), author }
-      microsoft.setAuthor(thread.root, author ? apps[author].appId : null)
+      microsoft.setAuthor(thread.root, author ? this.apps[author].appId : null)
       this.threads.push(thread)
       return thread
     }
 
     /** Somebody writes a message: a reply in `thread`, or a post that opens its own. */
-    write(thread: Thread | 'new', mentions: readonly Mentionable[], body: string): ChannelMessage {
+    write(
+      thread: Thread | 'new',
+      mentions: readonly Mentionable[],
+      body: string,
+      author: Author = 'allowed'
+    ): ChannelMessage {
       const id = nextMessageId()
       if (thread === 'new') {
         this.threads.push({ root: id, author: null })
         microsoft.setAuthor(id, null)
       }
       const rootId = thread === 'new' ? id : thread.root
-      const message = { id, channelId: this.channelId, rootId, mentions, body }
+      const message = { id, author, channelId: this.channelId, rootId, mentions, body }
       this.messages.push(message)
       return message
     }
@@ -443,7 +553,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     deliver(message: ChannelMessage, bot: OurBot, replica: Replica, reader = this.reader) {
       const delivery: Delivery = {
         id: `d${String(deliveries.size + 1).padStart(7, '0')}`,
-        app: apps[bot],
+        app: this.apps[bot],
         message,
         replica,
         routeCalls: [],
@@ -458,7 +568,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         microsoft,
         reader,
         delivery,
-        activity: activityFor(message, apps[bot], apps),
+        activity: activityFor(message, this.apps[bot], this.apps, this.people),
       })
       return delivery
     }
@@ -521,7 +631,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       return channelReader.handoffs
         .filter(
           handoff =>
-            handoff.host === apps[bot].host && handoff.body.providerMessageId === message.id
+            handoff.host === this.apps[bot].host && handoff.body.providerMessageId === message.id
         )
         .map(({ body }) => ({
           act: body.kind === 'teams.enrollment' ? ('enrollment' as const) : ('message' as const),
@@ -530,7 +640,13 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     }
 
     async record(thread: Thread, bot: OurBot): Promise<OwnRecord> {
-      return recordIn(await this.snapshot(), thread.root, bot)
+      return this.recordIn(await this.snapshot(), thread.root, bot)
+    }
+
+    recordIn(rows: readonly Row[], root: string, bot: OurBot): OwnRecord {
+      const row = rows.find(item => item.ref === this.apps[bot].ref && item.root === root)
+      if (!row) return 'absent'
+      return row.shared ? 'shared' : 'alone'
     }
 
     callsOf(thread: Thread, bot: OurBot): RouteCall[] {
@@ -540,19 +656,19 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     }
   }
 
-  function recordIn(rows: readonly Row[], root: string, bot: OurBot): OwnRecord {
-    const row = rows.find(item => item.ref === apps[bot].ref && item.root === root)
-    if (!row) return 'absent'
-    return row.shared ? 'shared' : 'alone'
-  }
-
   const otherBot = (bot: OurBot): OurBot => (bot === 'A' ? 'B' : 'A')
   const answerOf = (delivery: Delivery) => delivery.routeCalls[0]?.answer?.threadState
   const label = (delivery: Delivery) =>
     `${delivery.id} to ${delivery.app.bot} on replica ${delivery.replica.id}: ${JSON.stringify(
       delivery.message
     )} ${delivery.status} ${JSON.stringify(
-      delivery.routeCalls.map(item => [item.statements, item.authorRead, item.status, item.answer])
+      delivery.routeCalls.map(item => [
+        item.statements,
+        item.accessChecks,
+        item.authorRead,
+        item.status,
+        item.answer,
+      ])
     )}`
 
   /** How often each conditional rule really applied; a rule that never applied proves nothing. */
@@ -577,7 +693,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       }
     })
 
-    for (const delivery of conversation.deliveries) checkDelivery(delivery)
+    for (const delivery of conversation.deliveries) checkDelivery(conversation, delivery)
     for (const message of conversation.messages) {
       for (const bot of ['A', 'B'] as const) checkActs(conversation, message, bot)
     }
@@ -586,8 +702,11 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     }
   }
 
+  /** A mention that opens the thread and names no other bot. */
+  const startsFollowUp = ({ body }: RouteCall) => body.opensThread && !body.namesAnotherBot
+
   /** One delivery and its route call: the request, its cost, its answer and its failure. */
-  function checkDelivery(delivery: Delivery): void {
+  function checkDelivery(conversation: Conversation, delivery: Delivery): void {
     const { message, app, routeCalls, status } = delivery
     const { bot } = app
     const text = label(delivery)
@@ -598,6 +717,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       return
     }
     const routeCall = routeCalls[0]!
+    const author = conversation.people[message.author]
     expect(routeCall.body, text).toEqual({
       channelId: message.channelId,
       rootId: message.rootId,
@@ -605,6 +725,12 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       namesThisBot: namesBot(message, bot),
       namesAnotherBot: namesAnotherBot(message, bot),
       opensThread: namesBot(message, bot) && !isCommand(message),
+      sender: {
+        providerUserId: author.sender.providerUserId,
+        providerDirectoryUserId: author.directoryUserId,
+        providerChannelId: message.channelId,
+        serviceUrl: TEAMS_ACTIVITY.serviceUrl,
+      },
     })
 
     const { statements } = routeCall
@@ -620,9 +746,24 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       expect(statements, `one statement writes the shared row: ${text}`).not.toContain('UPDATE')
     }
 
-    // A failed read or statement is a failure, never a state; nothing else fails.
-    const failed = routeCall.authorRead === 'failed' || routeCall.failedStatements.length > 0
+    // The sender's access is checked at most once, and only for a mention that would
+    // start the follow-up. Without access nothing more runs on the table.
+    const { accessChecks } = routeCall
+    expect(accessChecks, `access checks of ${text}`).toBeLessThanOrEqual(
+      startsFollowUp(routeCall) ? 1 : 0
+    )
+    if (accessChecks > 0) {
+      if (!hasAccess(message.author)) expect(statements, text).toEqual(['SELECT'])
+      count(`access checked: ${message.author}`)
+    }
+
+    // A failed read or statement and an undecided access check are failures, never a
+    // state; nothing else fails.
+    const undecided = accessChecks > 0 && message.author === 'undecided'
+    const failed =
+      routeCall.authorRead === 'failed' || routeCall.failedStatements.length > 0 || undecided
     expect(routeCall.status, text).toBe(failed ? 502 : 200)
+    if (undecided) expect(routeCall.answer?.error, text).toBe('teams_sender_access_failed')
     if (failed) {
       expect(routeCall.answer?.threadState, text).toBeUndefined()
       const served = namesBot(message, bot) && !namesAnotherBot(message, bot)
@@ -681,8 +822,8 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
   ): void {
     const calls = conversation.callsOf(thread, bot)
     const rootIsOurs = thread.author === bot
-    const own = recordIn(rows, thread.root, bot)
-    const anotherAtRest = recordIn(rows, thread.root, otherBot(bot)) !== 'absent'
+    const own = conversation.recordIn(rows, thread.root, bot)
+    const anotherAtRest = conversation.recordIn(rows, thread.root, otherBot(bot)) !== 'absent'
     const text = `thread ${thread.root} by ${thread.author ?? 'a person'} for ${bot}: ${calls
       .map(item => `${item.start}-${item.end} ${label(item.delivery)}`)
       .join(' | ')}`
@@ -695,6 +836,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         namesThisBot: item.body.namesThisBot,
         namesAnotherBot: item.body.namesAnotherBot,
         opensThread: item.body.opensThread,
+        author: item.delivery.message.author,
         authorRead: item.authorRead,
       })),
       rootIsOurs
@@ -713,7 +855,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     /** The first moment a row was seen, and the last moment before it. */
     const appeared = (of: OurBot) => {
       const index = conversation.history.findIndex(
-        item => recordIn(item.rows, thread.root, of) !== 'absent'
+        item => conversation.recordIn(item.rows, thread.root, of) !== 'absent'
       )
       if (index < 0) return { from: Infinity, seen: Infinity }
       return {
@@ -723,6 +865,31 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     }
     const ownRow = appeared(bot)
     const anotherRow = appeared(otherBot(bot))
+
+    // The bot takes part only through somebody with access, through its own post, or, with
+    // the thread already shared, through a message that names it and another bot.
+    if (own !== 'absent') {
+      const why = calls.filter(
+        item =>
+          (startsFollowUp(item) && hasAccess(item.delivery.message.author)) ||
+          (rootIsOurs && !item.body.namesThisBot && item.authorRead === 'answered') ||
+          (own === 'shared' && item.body.namesThisBot && item.body.namesAnotherBot)
+      )
+      expect(why.length, `nothing made the bot take part: ${text}`).toBeGreaterThan(0)
+      count('the bot takes part')
+    }
+
+    // The access check runs exactly when the bot has no row.
+    for (const item of calls.filter(startsFollowUp)) {
+      if (item.failedStatements.length > 0) continue
+      const where = `access checks at ${item.start}-${item.end}; ${text}`
+      if (ownRow.seen < item.start) {
+        expect(item.accessChecks, where).toBe(0)
+        count('no access check with a row')
+      } else if (ownRow.from > item.end! || item.statements.includes('INSERT')) {
+        expect(item.accessChecks, where).toBe(1)
+      }
+    }
 
     calls.forEach((item, index) => {
       if (item.status !== 200) return
@@ -745,16 +912,16 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         expect(threadStateOf(own, anotherAtRest), where).toBe('shared')
       }
 
-      // A plain reply is followed after a mention that opened the thread, and under the
-      // bot's own post, unless another bot came in.
+      // A plain reply is followed after a mention by somebody with access that opened the
+      // thread, and under the bot's own post, unless another bot came in.
       const plainReply = !item.body.namesThisBot && !item.body.namesAnotherBot
       if (!plainReply || anotherRow.from < item.end!) return
       const namings = calls.filter(other => other.body.namesAnotherBot && other.start < item.end!)
       const opened = calls.some(
         other =>
           other.status === 200 &&
-          other.body.opensThread &&
-          !other.body.namesAnotherBot &&
+          startsFollowUp(other) &&
+          hasAccess(other.delivery.message.author) &&
           other.end! < item.start
       )
       if (opened && namings.every(other => other.end! < ownRow.from)) {
@@ -794,7 +961,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         if (mine.length === 0 || mine.some(delivery => delivery.status === 200)) continue
         const again = await conversation.alone(message, bot, replica)
         expect(again.status, label(again)).toBe(200)
-        checkDelivery(again)
+        checkDelivery(conversation, again)
         checkActs(conversation, message, bot)
         count('delivered again after a failure')
       }
@@ -802,7 +969,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     for (const thread of [...conversation.threads]) {
       for (const bot of ['A', 'B'] as const) {
         const rows = await conversation.snapshot()
-        const own = recordIn(rows, thread.root, bot)
+        const own = conversation.recordIn(rows, thread.root, bot)
         const probe = await conversation.alone(
           conversation.write(thread, [], 'any news?'),
           bot,
@@ -810,10 +977,10 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         )
         const expected = threadStateOf(
           own === 'absent' && thread.author === bot ? 'alone' : own,
-          recordIn(rows, thread.root, otherBot(bot)) !== 'absent'
+          conversation.recordIn(rows, thread.root, otherBot(bot)) !== 'absent'
         )
         expect(answerOf(probe), `stored ${own}; ${label(probe)}`).toBe(expected)
-        checkDelivery(probe)
+        checkDelivery(conversation, probe)
         checkActs(conversation, probe.message, bot)
       }
     }
@@ -886,6 +1053,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       readonly place: number | 'new',
       readonly mentions: readonly Mentionable[],
       readonly body: string,
+      readonly author: Author,
       readonly audience: Audience,
       readonly replica: number,
       steps: number
@@ -898,8 +1066,9 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         this.place === 'new'
           ? 'new'
           : conversation.threads[this.place % conversation.threads.length]!
-      const message = conversation.write(thread, this.mentions, this.body)
+      const message = conversation.write(thread, this.mentions, this.body, this.author)
       model.messages += 1
+      executed.set(this.author, (executed.get(this.author) ?? 0) + 1)
       for (const bot of this.audience) {
         conversation.deliver(message, bot, real.replicas[this.replica]!)
       }
@@ -907,7 +1076,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     protected describe(): string {
       return `in ${this.place}, [${this.mentions.join(' ')}] ${JSON.stringify(
         this.body
-      )} to ${this.audience.join('+')} by replica ${this.replica}`
+      )} by ${this.author} to ${this.audience.join('+')} by replica ${this.replica}`
     }
   }
 
@@ -967,9 +1136,10 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
   }
 
   const steps = fc.oneof(
-    { weight: 5, arbitrary: fc.nat(2) },
+    { weight: 4, arbitrary: fc.nat(2) },
     { weight: 1, arbitrary: fc.nat(12) },
-    { weight: 1, arbitrary: fc.constant(1000) }
+    // Everything held ends: what follows meets a stored mention.
+    { weight: 2, arbitrary: fc.constant(1000) }
   )
   const replicaIndex = fc.nat(1)
   // Most messages meet in the first thread: calls of different threads never interact.
@@ -982,6 +1152,10 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     { weight: 1, arbitrary: fc.constant('new' as const) }
   )
   const both = fc.constantFrom<Audience>(['A'], ['A'], ['A', 'B'])
+  const anyAuthor = fc.oneof(
+    { weight: 2, arbitrary: fc.constant<Author>('allowed') },
+    { weight: 1, arbitrary: fc.constantFrom<Author>('denied', 'first', 'undecided') }
+  )
 
   const write = (
     kind: string,
@@ -995,6 +1169,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         place,
         fc.constantFrom(...mentions),
         fc.constantFrom(...bodies),
+        anyAuthor,
         audience,
         replicaIndex,
         steps
@@ -1056,7 +1231,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
   ].map(kind => commandKinds[kind]!)
 
   it('keeps every rule at rest, whatever the messages and the order of the steps', async () => {
-    const numRuns = 120
+    const numRuns = 240
     applied.clear()
     executed.clear()
     let runs = 0
@@ -1072,7 +1247,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         async (scheduler, threadAuthors, commands) => {
           runs += 1
           microsoft.graphFaults.length = 0
-          const conversation = new Conversation(sharedReader)
+          const conversation = await newConversation()
           const real: Real = {
             conversation,
             scheduler,
@@ -1103,7 +1278,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     console.info(`commands executed ${JSON.stringify(Object.fromEntries(executed))}`)
     console.info(`rules applied ${JSON.stringify(Object.fromEntries(applied))}`)
     expect(runs).toBe(numRuns)
-    for (const kind of Object.keys(commandKinds)) {
+    for (const kind of [...Object.keys(commandKinds), ...AUTHORS]) {
       expect(executed.get(kind) ?? 0, `commands executed: ${kind}`).toBeGreaterThan(0)
     }
     for (const rule of [
@@ -1125,6 +1300,9 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       'followed under our post',
       'Graph read',
       'delivered again after a failure',
+      ...AUTHORS.map(author => `access checked: ${author}`),
+      'the bot takes part',
+      'no access check with a row',
     ]) {
       expect(applied.get(rule) ?? 0, `rule applied: ${rule}`).toBeGreaterThan(0)
     }
@@ -1138,7 +1316,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     // A token is needed once per replica; only the Graph read itself is ordered here.
     driver.open.add('TOKEN')
     microsoft.graphFaults.length = 0
-    const conversation = new Conversation(sharedReader)
+    const conversation = await newConversation()
     const thread = conversation.thread(author)
     await conversation.snapshot()
     const replica = await newReplica()
@@ -1146,10 +1324,11 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       conversation,
       thread,
       replica,
-      mention: () => conversation.write(thread, ['A'], TEXT),
+      mention: (by?: Author) => conversation.write(thread, ['A'], TEXT, by),
+      mentionOfB: (by?: Author) => conversation.write(thread, ['B'], TEXT, by),
       mentionWithAnotherBot: () => conversation.write(thread, ['A', 'C'], TEXT),
       reply: () => conversation.write(thread, [], PLAIN),
-      naming: () => conversation.write(thread, ['C'], TEXT),
+      naming: (by?: Author) => conversation.write(thread, ['C'], TEXT, by),
       start: (message: ChannelMessage) => conversation.deliver(message, 'A', replica),
       alone: (message: ChannelMessage) => conversation.alone(message, 'A', replica),
       record: () => conversation.record(thread, 'A'),
@@ -1425,6 +1604,134 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     expect([...readCounts].sort()).toEqual([1, 2])
   }, 120_000)
 
+  it('a mention without access and one with access, in every order: the thread is followed, and the refused one stores nothing', async () => {
+    const seen = new Set<string>()
+    const orders = await everyOrder(
+      null,
+      s => [s.mention('denied'), s.mention()],
+      async (s, [refused, served], order) => {
+        const storedFirst = order.indexOf('1 INSERT') < order.indexOf('0 SELECT')
+        expect(await s.record(), order.join(', ')).toBe('alone')
+        expect(answerOf(served!), order.join(', ')).toBe('sole')
+        expect(answerOf(refused!), order.join(', ')).toBe(storedFirst ? 'sole' : 'none')
+        seen.add(answerOf(refused!)!)
+      }
+    )
+    expect(orders).toBeGreaterThan(10)
+    expect([...seen].sort()).toEqual(['none', 'sole'])
+  }, 120_000)
+
+  it.each(['refused', 'served'] as const)(
+    'a mention without access and one with access are checked at once, and the %s one ends first: the thread is followed',
+    async order => {
+      const s = await scenario(null)
+      const refused = s.start(s.mention('denied'))
+      const served = s.start(s.mention())
+      await s.conversation.until(refused, 'ACCESS')
+      await s.conversation.until(served, 'ACCESS')
+      const [one, two] = order === 'refused' ? [refused, served] : [served, refused]
+      await s.conversation.finish(one)
+      expect(await s.record()).toBe(order === 'refused' ? 'absent' : 'alone')
+      await s.conversation.finish(two)
+      expect([answerOf(refused), answerOf(served)]).toEqual(['none', 'sole'])
+      expect(await s.record()).toBe('alone')
+      // Whether the person may talk to the bot is decided after the hand-off.
+      expect(s.acts(refused.message)).toEqual(HANDED_AS_NAMED)
+      const later = await s.alone(s.reply())
+      expect(s.acts(later.message)).toEqual(HANDED)
+      await checkAtRest(s.conversation)
+    }
+  )
+
+  it.each(['denied', 'undecided'] as const)(
+    'a mention by a person whose access is %s does not start the follow-up, and a later one by a new person with access does',
+    async author => {
+      const s = await scenario(null)
+      const mention = await s.alone(s.mention(author))
+      expect(mention.routeCalls[0]!.accessChecks).toBe(1)
+      expect(mention.routeCalls[0]!.status).toBe(author === 'denied' ? 200 : 502)
+      expect(mention.status).toBe(200)
+      expect(s.acts(mention.message)).toEqual(HANDED_AS_NAMED)
+      expect(await s.record()).toBe('absent')
+      const ignored = await s.alone(s.reply())
+      expect(answerOf(ignored)).toBe('none')
+      expect(s.acts(ignored.message)).toEqual([])
+      expect(answerOf(await s.alone(s.mention('first')))).toBe('sole')
+      const followed = await s.alone(s.reply())
+      expect(s.acts(followed.message)).toEqual(HANDED)
+      await checkAtRest(s.conversation)
+    }
+  )
+
+  it('accepted gap: another bot is named while the access of a mention is checked: it does not count until it is named again', async () => {
+    const s = await scenario(null)
+    const mention = s.start(s.mention())
+    await s.conversation.until(mention, 'ACCESS')
+    const naming = await s.alone(s.naming())
+    expect(answerOf(naming)).toBe('none')
+    expect(s.acts(naming.message)).toEqual([])
+    await s.conversation.finish(mention)
+    expect(answerOf(mention)).toBe('sole')
+    expect(await s.record()).toBe('alone')
+    const later = await s.alone(s.reply())
+    expect(s.acts(later.message)).toEqual(HANDED)
+    expect(answerOf(await s.alone(s.naming()))).toBe('shared')
+    await checkAtRest(s.conversation)
+  })
+
+  it.each(['denied', 'undecided'] as const)(
+    'our bot A is mentioned by a person whose access is %s, then our bot B by one with access: only B follows',
+    async author => {
+      const s = await scenario(null)
+      const toBoth = async (message: ChannelMessage) => ({
+        a: await s.conversation.alone(message, 'A', s.replica),
+        b: await s.conversation.alone(message, 'B', s.replica),
+      })
+      const first = await s.alone(s.mention(author))
+      expect(first.routeCalls[0]!.accessChecks).toBe(1)
+      const second = await toBoth(s.mentionOfB())
+      expect([answerOf(second.a), answerOf(second.b)]).toEqual(['none', 'sole'])
+      const reply = s.reply()
+      await toBoth(reply)
+      expect(s.conversation.acts(reply, 'A')).toEqual([])
+      expect(s.conversation.acts(reply, 'B')).toEqual(HANDED)
+      expect(await s.record()).toBe('absent')
+      expect(await s.conversation.record(s.thread, 'B')).toBe('alone')
+      await checkAtRest(s.conversation)
+    }
+  )
+
+  it('our bot B follows a thread and a person without access mentions our bot A there: B stops, and A does not start', async () => {
+    const s = await scenario(null)
+    await s.conversation.alone(s.mentionOfB(), 'B', s.replica)
+    const message = s.mention('denied')
+    const toA = await s.alone(message)
+    const toB = await s.conversation.alone(message, 'B', s.replica)
+    expect([answerOf(toA), answerOf(toB)]).toEqual(['none', 'shared'])
+    expect(toA.routeCalls[0]!.accessChecks).toBe(1)
+    expect(await s.record()).toBe('absent')
+    expect(await s.conversation.record(s.thread, 'B')).toBe('shared')
+    const reply = s.reply()
+    await s.conversation.alone(reply, 'B', s.replica)
+    expect(s.conversation.acts(reply, 'B')).toEqual([])
+    await checkAtRest(s.conversation)
+  })
+
+  it.each(AUTHORS)(
+    'another bot named by a person whose access is %s stops the follow-up, without an access check',
+    async author => {
+      const s = await scenario(null)
+      expect(answerOf(await s.alone(s.mention()))).toBe('sole')
+      const naming = await s.alone(s.naming(author))
+      expect(answerOf(naming)).toBe('shared')
+      expect(naming.routeCalls[0]!.accessChecks).toBe(0)
+      expect(await s.record()).toBe('shared')
+      const later = await s.alone(s.reply())
+      expect(s.acts(later.message)).toEqual([])
+      await checkAtRest(s.conversation)
+    }
+  )
+
   it('several replies at once in a thread a person started each read who started it, and the next one does not', async () => {
     const s = await scenario(null)
     const replies = [s.start(s.reply()), s.start(s.reply()), s.start(s.reply())]
@@ -1548,4 +1855,93 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     expect(await s.record()).toBe('shared')
     await checkAtRest(s.conversation)
   })
+
+  // ── The reader's own request, and the identity it hands off for the same activity ──
+
+  it.each(['allowed', 'first'] as const)(
+    'the question the reader asks starts the follow-up, and the identity it hands off is the same user (%s)',
+    async author => {
+      const { planTeamsActivity } =
+        await import('../../workflow-approval-request-reader/src/teamsAddressing.js')
+      const { recordTeamsThreadParticipation } =
+        await import('../../workflow-approval-request-reader/src/controlApiClient.js')
+      const { normalizeTeamsMessage } =
+        await import('../../workflow-approval-request-reader/src/decisionHandler.js')
+      const { handoffTeamsMessageToChannelReader } =
+        await import('../../workflow-approval-request-reader/src/channelReaderClient.js')
+      const conversation = await newConversation()
+      const app = conversation.apps.A
+      const message = conversation.write(conversation.thread(null), ['A'], TEXT, author)
+      const activity = activityFor(message, app, conversation.apps, conversation.people)
+      const person = conversation.people[author]
+      const controlApi = await startControlApi(gateway)
+      letCallsRun()
+      try {
+        const cfg = readerConfig({
+          controlApiBaseUrl: controlApi.baseUrl,
+          channelReaderUrlTemplate: channelReader.urlTemplate,
+          controlApiTimeoutMs: 20_000,
+        })
+        const plan = planTeamsActivity(activity)
+        if (plan.kind !== 'message' || !plan.thread) throw new Error(`no question: ${plan.kind}`)
+        const answer = await recordTeamsThreadParticipation(cfg, {
+          targetId: app.targetId,
+          ...plan.thread,
+          waitMs: 20_000,
+        })
+        expect(answer).toEqual({ ok: true, threadState: 'sole' })
+        expect(await conversation.snapshot()).toEqual([
+          { ref: app.ref, root: message.rootId, shared: false },
+        ])
+
+        const handed = await handoffTeamsMessageToChannelReader(
+          cfg,
+          {
+            targetId: app.targetId,
+            hostRef: app.host,
+            communicationChannelRef: app.ref,
+            providerWorkspaceId: TEAMS_ACTIVITY.tenantId,
+          },
+          normalizeTeamsMessage(activity)!,
+          true
+        )
+        expect(handed).toEqual({ ok: true })
+        const handoffs = channelReader.handoffs.filter(
+          item => item.body.providerMessageId === message.id
+        )
+        expect(handoffs).toHaveLength(1)
+        const { body } = handoffs[0]!
+        // channel-reader and mcp-host copy these fields of the hand-off as they are.
+        const providerIdentity = {
+          medium: 'teams',
+          providerUserId: body.providerUserId,
+          providerDirectoryUserId: body.providerDirectoryUserId,
+          providerWorkspaceId: body.providerWorkspaceId,
+          providerChannelId: body.providerChannelId,
+          providerChannelType: body.providerChannelType,
+          serviceUrl: body.serviceUrl,
+          providerTarget: body.providerTarget,
+        }
+        const { token } = issueMcpHostControlJwt('sandbox-recipes', 'teams-thread', [app.host], {
+          scopes: ['workflow:approval:resolve'],
+        })
+        const resolved = await microsoft.realFetch(
+          `${controlApi.baseUrl}/api/v1/workflow-approval-mediums/resolve`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            body: JSON.stringify({ providerIdentity }),
+          }
+        )
+        expect([resolved.status, await resolved.json()]).toEqual([200, { userId: person.userId }])
+        // The question linked a new person, so the hand-off needs no lookup of its own.
+        expect(microsoft.memberReads.filter(id => id === person.directoryUserId)).toHaveLength(
+          author === 'first' ? 1 : 0
+        )
+      } finally {
+        holdRouteCalls()
+        await controlApi.close()
+      }
+    }
+  )
 })

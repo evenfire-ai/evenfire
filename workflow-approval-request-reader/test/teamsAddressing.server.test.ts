@@ -63,6 +63,14 @@ const PERSON = `<at>${TEAMS_ACTIVITY.personName}</at>`
 const TEAM = '<at>Fixture Team</at>'
 const teamMention = (): Activity => teamsMention(TEAMS_ACTIVITY.channelId, 'Fixture Team')
 
+/** Who sends every fixture message of the channel, as the thread request carries it. */
+const SENDER = {
+  providerUserId: TEAMS_ACTIVITY.senderId,
+  providerDirectoryUserId: TEAMS_ACTIVITY.senderDirectoryUserId,
+  providerChannelId: TEAMS_ACTIVITY.channelId,
+  serviceUrl: TEAMS_ACTIVITY.serviceUrl,
+}
+
 const FILE_ATTACHMENT = {
   contentType: 'application/vnd.microsoft.teams.file.download.info',
   name: 'report.pdf',
@@ -586,6 +594,7 @@ describe('thread states', () => {
             namesThisBot: false,
             namesAnotherBot,
             opensThread: false,
+            sender: SENDER,
           },
         },
       ])
@@ -632,6 +641,7 @@ describe('thread states', () => {
         namesThisBot: true,
         namesAnotherBot: false,
         opensThread: true,
+        sender: SENDER,
       },
     ])
     expect(await settledHandoffs()).toEqual([])
@@ -665,6 +675,78 @@ describe('thread states', () => {
     expect(threadRequests()[1]).toMatchObject({ teamGroupId: TEAMS_ACTIVITY.teamGroupId })
     expect(withoutTeam()).toHaveLength(1)
     expect(await settledHandoffs()).toHaveLength(2)
+  })
+})
+
+describe('the sender of the thread request', () => {
+  const threadConversationId = `${TEAMS_ACTIVITY.channelId};messageid=${TEAMS_ACTIVITY.threadRootId}`
+  const from = { id: TEAMS_ACTIVITY.senderId, name: TEAMS_ACTIVITY.senderName }
+  const withoutChannelId = (build: (options: TeamsMessageOptions) => Activity): Activity => {
+    const activity = build({ id: nextId(), threadRootId: TEAMS_ACTIVITY.threadRootId })
+    const { channel: _channel, ...channelData } = activity.channelData as Activity
+    return { ...activity, channelData }
+  }
+
+  it.each<[string, () => Activity, typeof SENDER | Activity]>([
+    ['a channel post that names the bot', () => teamsChannelPost({ id: nextId() }), SENDER],
+    ['a reply in a thread', () => teamsThreadReply({ id: nextId() }), SENDER],
+    [
+      'a reply without a channel id, whose conversation keeps the thread',
+      () => withoutChannelId(teamsThreadReply),
+      { ...SENDER, providerChannelId: threadConversationId },
+    ],
+    [
+      'a mention without a channel id, whose conversation keeps the thread',
+      () => withoutChannelId(teamsChannelPost),
+      { ...SENDER, providerChannelId: threadConversationId },
+    ],
+    [
+      'a sender without a directory id',
+      () => teamsThreadReply({ id: nextId(), overrides: { from } }),
+      { ...SENDER, providerDirectoryUserId: null },
+    ],
+  ])('%s: the same values as its hand-off', async (_name, build, sender) => {
+    controlApi.setTeamsThreadState(TARGET_ID, 'sole')
+    expect(await post(build())).toEqual(ACCEPTED)
+    expect(threadRequests()).toEqual([
+      expect.objectContaining({ channelId: TEAMS_ACTIVITY.channelId, sender }),
+    ])
+    const [handoff, ...others] = await settledHandoffs()
+    expect(others).toEqual([])
+    expect({
+      providerUserId: handoff.providerUserId,
+      providerDirectoryUserId: handoff.providerDirectoryUserId ?? null,
+      providerChannelId: handoff.providerChannelId,
+      serviceUrl: handoff.serviceUrl,
+    }).toEqual(sender)
+  })
+
+  it('no log line holds it, whether control-api answers or fails', async () => {
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      controlApi.setTeamsThreadState(TARGET_ID, 'sole')
+      expect(await post(teamsThreadReply({ id: nextId() }))).toEqual(ACCEPTED)
+      controlApi.setTeamsThreadResponse(TARGET_ID, {
+        status: 502,
+        body: { error: 'teams_sender_access_failed' },
+      })
+      expect(await post(teamsThreadReply({ id: nextId() }))).toEqual(UNKNOWN_THREAD)
+      expect(threadRequests()).toEqual([
+        expect.objectContaining({ sender: SENDER }),
+        expect.objectContaining({ sender: SENDER }),
+      ])
+      expect(await settledHandoffs()).toHaveLength(1)
+      const lines = [consoleLog, consoleWarn, consoleError].flatMap(spy =>
+        spy.mock.calls.map((call: unknown[]) => String(call[0]))
+      )
+      // Witness: the failure of the second request is among the lines read here.
+      expect(lines.filter(line => line.includes('teams_sender_access_failed'))).toHaveLength(1)
+      for (const value of Object.values(SENDER)) {
+        expect(lines.filter(line => line.includes(value))).toEqual([])
+      }
+    } finally {
+      consoleLog.mockRestore()
+    }
   })
 })
 
@@ -751,6 +833,15 @@ describe('route failures', () => {
           body: { error: 'fixture_refusal' },
         }),
       'fixture_refusal',
+    ],
+    [
+      "a check of the sender's access without a result",
+      () =>
+        controlApi.setTeamsThreadResponse(TARGET_ID, {
+          status: 502,
+          body: { error: 'teams_sender_access_failed' },
+        }),
+      'teams_sender_access_failed',
     ],
     [
       'a control-api without the route',

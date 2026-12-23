@@ -2,11 +2,13 @@
  * The reference model of a Teams bot's participation in one channel thread. It is
  * written from the rules of the feature, not from the code that implements them:
  *
- * - a mention of the bot that opens a conversation makes the bot take part;
- * - so does a reply under the bot's own first post;
+ * - a mention of the bot that opens a conversation makes the bot take part, when its
+ *   author has access to the bot;
+ * - so does a reply under the bot's own first post, whoever writes it;
  * - a message that names another bot, seen when the bot takes part or making it take
  *   part, shares the thread for good;
- * - a message that names another bot before the bot takes part does not count.
+ * - a message that names another bot before the bot takes part does not count;
+ * - who writes a message that names another bot does not matter.
  *
  * The bot's own record of one thread is `absent`, `alone` or `shared`. The state a
  * reader of the thread sees also depends on our other bots (`threadStateOf`).
@@ -21,6 +23,17 @@ export type ThreadState = 'none' | 'sole' | 'shared'
  */
 export type AuthorRead = 'not_read' | 'answered' | 'refused' | 'failed'
 
+/**
+ * Who writes a message: a linked person with access to our bots (`allowed`), a person
+ * without access (`denied`), a person with access whom no message has linked yet
+ * (`first`), or a person whose access cannot be checked (`undecided`).
+ */
+export const AUTHORS = ['allowed', 'denied', 'first', 'undecided'] as const
+export type Author = (typeof AUTHORS)[number]
+
+/** Whether the author is known to have access. For `undecided` the call fails instead. */
+export const hasAccess = (author: Author) => author === 'allowed' || author === 'first'
+
 /** One call that reports a message of the thread, with its place in time. */
 export type ThreadCall = {
   id: string
@@ -30,6 +43,7 @@ export type ThreadCall = {
   namesThisBot: boolean
   namesAnotherBot: boolean
   opensThread: boolean
+  author: Author
   authorRead: AuthorRead
 }
 
@@ -38,7 +52,7 @@ export function applyCall(record: OwnRecord, call: ThreadCall, rootIsOurs: boole
   if (call.authorRead === 'failed') return record
   if (record !== 'absent') return call.namesAnotherBot ? 'shared' : record
   const takesPart = call.namesThisBot
-    ? call.opensThread || call.namesAnotherBot
+    ? call.namesAnotherBot || (call.opensThread && hasAccess(call.author))
     : rootIsOurs && call.authorRead !== 'refused'
   if (!takesPart) return 'absent'
   return call.namesAnotherBot ? 'shared' : 'alone'
