@@ -1319,8 +1319,22 @@ describe('a Teams message that is only the mention', () => {
     expect(channelReader.handoffs).toEqual([])
   })
 
-  it('is handed off with a file', async () => {
-    const downloadUrl = 'https://tenant.sharepoint.com/_layouts/15/download.aspx?UniqueId=fixture'
+  it.each([
+    {
+      name: 'a file',
+      file: {
+        downloadUrl: 'https://tenant.sharepoint.com/_layouts/15/download.aspx?UniqueId=fixture',
+      },
+      carries: { attachments: [expect.objectContaining({ filename: 'report.pdf' })] },
+    },
+    {
+      name: 'a file that Teams gave no download URL for',
+      file: {},
+      carries: {
+        attachmentIngestErrors: [expect.objectContaining({ filename: 'report.pdf' })],
+      },
+    },
+  ])('is handed off with $name', async ({ file, carries }) => {
     const activity = teamsGroupMessage({
       id: nextActivityId(),
       text: TEAMS_BOT,
@@ -1329,13 +1343,14 @@ describe('a Teams message that is only the mention', () => {
           {
             contentType: 'application/vnd.microsoft.teams.file.download.info',
             name: 'report.pdf',
-            content: { downloadUrl, uniqueId: 'fixture-file', fileType: 'pdf' },
+            content: { ...file, uniqueId: 'fixture-file', fileType: 'pdf' },
           },
         ],
       },
     })
     expect(await postTeams(activity)).toEqual(ACCEPTED)
     await vi.waitFor(() => expect(channelReader.handoffs).toHaveLength(1))
+    expect(channelReader.handoffs[0]!.body).toMatchObject(carries)
     const next = GROUP.build('')
     expect(await postTeams(next)).toEqual(IGNORED)
     await expectSends([teamsSend(EMPTY_TEXT, next, GROUP)])
