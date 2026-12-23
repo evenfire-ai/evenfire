@@ -183,6 +183,7 @@ type StoredIdentity = {
   origin: 'email' | 'code'
   reason: EndReason | null
   active: boolean
+  endedAt: number | null
   checkedAt: string | null
   due: boolean
 }
@@ -212,7 +213,8 @@ const SNAPSHOT_SQL = `
       FROM users),
     'identities', (SELECT COALESCE(json_agg(json_build_object(
         'id', id, 'account', provider_account_id, 'userId', user_id, 'origin', origin,
-        'reason', disabled_reason, 'active', disabled_at IS NULL, 'checkedAt', email_checked_at::text,
+        'reason', disabled_reason, 'active', disabled_at IS NULL,
+        'endedAt', extract(epoch FROM disabled_at)::float8, 'checkedAt', email_checked_at::text,
         'due', email_checked_at IS NULL OR email_checked_at < now() - interval '1 day')
         ORDER BY created_at, id), '[]')
       FROM external_channel_identities),
@@ -246,6 +248,13 @@ function identitiesOf(state: Snapshot, key: Key): StoredIdentity[] {
 
 function activeIdentityOf(state: Snapshot, key: Key): StoredIdentity | null {
   return identitiesOf(state, key).find(row => row.active) ?? null
+}
+
+/** An administrator removed the last person who held the key; nobody holds it now. */
+function keyIsRemoved(state: Snapshot, key: Key): boolean {
+  if (activeIdentityOf(state, key)) return false
+  const [last] = identitiesOf(state, key).sort((a, b) => b.endedAt! - a.endedAt!)
+  return last?.reason === 'admin_removal' && state.users.some(user => user.id === last.userId)
 }
 
 function activeRowsOf(state: Snapshot, key: Key): StoredAccount[] {
@@ -973,6 +982,9 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       const check = this.predictCheck(key)
       const refused = 'message 404 medium_account_not_found'
       if (check.active) return { ...check, answer: 'message 200', userId: check.active.userId }
+      if (keyIsRemoved(this.state, key)) {
+        return { ...check, answer: 'message 403 communication_channel_access_denied' }
+      }
       if (identitiesOf(this.state, key).length > 0) return { ...check, answer: refused }
       if (this.state.remembered.includes(PROVIDER_USER[key])) return { ...check, answer: refused }
       const { lookup, calls, pause } = this.predictLookup(key)
@@ -1029,6 +1041,9 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       if (active && active.userId !== userId) {
         const same = { userId: active.userId, origin: active.origin }
         return this.predictWrite('confirm medium_identity_already_bound', same, null)
+      }
+      if (keyIsRemoved(this.state, key)) {
+        return this.predictWrite('confirm slack_target_not_found', null, null)
       }
       return this.predictWrite('confirm ok', { userId, origin: 'code' }, null)
     }
@@ -1106,7 +1121,8 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
                 op.lookup.email === emailOf(before, row.userId)
               : kind === 'codeConfirm' &&
                 op.userId === row.userId &&
-                !others.some(other => other.active)
+                !others.some(other => other.active) &&
+                !keyIsRemoved(before, op.key!)
           if (!allowed) fail(op, `created a ${row.origin} link it may not create`, { row, others })
           if (row.origin === 'code' && others.some(o => o.reason === 'email_revalidation')) {
             count('code confirm after an end by the check')
@@ -1131,7 +1147,8 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
             kind === 'codeConfirm' &&
             old.reason === 'user_unlink' &&
             op.userId === old.userId &&
-            row.origin === 'code'
+            row.origin === 'code' &&
+            !keyIsRemoved(before, op.key!)
           if (!allowed) fail(op, 'activated an ended link', { old, row })
           count('code confirm on the own unlinked link')
         } else if (old.reason !== row.reason) fail(op, 'changed an end reason', { old, row })
@@ -1787,6 +1804,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     'command race',
     'answer message 200',
     'answer message 404 medium_account_not_found',
+    'answer message 403 communication_channel_access_denied',
     'answer message 502 email_lookup_failed',
     'answer message 403 lookup_permission_missing',
     'answer buttonClick accepted',
@@ -1795,6 +1813,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     'answer typedReply 403 medium_identity_not_verified',
     'answer confirm ok',
     'answer confirm medium_identity_already_bound',
+    'answer confirm slack_target_not_found',
     'exact check: email equal',
     'exact check: email different',
     'exact check: not_email_linkable',

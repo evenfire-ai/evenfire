@@ -216,7 +216,8 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   })
 
   // The confirm reads the session unlocked, locks the session's user, takes the
-  // key lock, re-reads the session `FOR UPDATE`, then writes the key identity,
+  // key lock, re-reads the session `FOR UPDATE`, reads the exclusions of the
+  // member and of the key, then writes the key identity,
   // the account and last the delete of the remembered senders. The fake answers
   // by statement so each test names what it returns.
   function scriptedConfirmDb(answers: {
@@ -245,6 +246,14 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       if (sql.includes('FROM workflow_approval_medium_challenges')) {
         return { rows: [session], rowCount: 1 }
       }
+      // Nobody is excluded, and no administrator removed the key.
+      if (sql.includes('"hasActive"')) {
+        return {
+          rows: [{ hasActive: false, lastHolderExcluded: false, hasBlockingEnd: false }],
+          rowCount: 1,
+        }
+      }
+      if (sql.includes('FROM external_channel_exclusions')) return { rows: [], rowCount: 0 }
       if (sql.includes('FROM external_channel_identities') && sql.includes('FOR UPDATE')) {
         return { rows: answers.identities ?? [], rowCount: (answers.identities ?? []).length }
       }

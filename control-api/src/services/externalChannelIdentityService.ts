@@ -3,6 +3,11 @@ import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { hostOwnsCommunicationChannel } from './communicationChannelReader.js'
 import { recheckEmailLinkIfDue } from './externalChannelEmailLinkRecheck.js'
+import {
+  isExcludedFrom,
+  readActiveExclusions,
+  readKeyLinkState,
+} from './externalChannelExclusions.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import { enterLookupGate, settleLookup } from './externalChannelLookupPause.js'
 import type {
@@ -45,22 +50,6 @@ export type ExternalChannelDisableReason =
   | 'admin_removal'
   | 'retire'
   | 'email_revalidation'
-
-/** Whether an identity that ended with the reason stops a new email link of its key. */
-const BLOCKS_EMAIL_LINK = {
-  user_unlink: true,
-  admin_removal: true,
-  retire: true,
-  email_revalidation: true,
-} as const satisfies Record<ExternalChannelDisableReason, boolean>
-
-/**
- * The reasons that stop an email link of a key. A person whose identity ended
- * with one of them links the key again with a code.
- */
-const EMAIL_LINK_BLOCKING_REASONS: readonly ExternalChannelDisableReason[] = (
-  Object.keys(BLOCKS_EMAIL_LINK) as ExternalChannelDisableReason[]
-).filter(reason => BLOCKS_EMAIL_LINK[reason])
 
 export type ResolveExternalChannelSenderInput = {
   providerUserId: string
@@ -134,9 +123,10 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  *
  * 1. An account row of the conversation whose key column holds the adapter's
  *    key value (Slack: sender id; Teams: lower-case directory object id).
- * 2. An active identity of the adapter's key whose user is active; then a key
- *    whose identity ended with a reason that blocks an email link answers 404,
- *    and a receiving channel whose `spec.hostRef` is not
+ * 2. An active identity of the adapter's key whose user is active; then, with
+ *    no active identity (`readKeyLinkState`), the key of an excluded or removed
+ *    person answers 403, and a key whose ended identities block an email link
+ *    answers 404; and a receiving channel whose `spec.hostRef` is not
  *    `providerTarget.hostRef` answers 403.
  * 3. A sender remembered for the receiving channel and the adapter's medium.
  *    One that could not be matched answers 404 with no lookup. One whose
@@ -155,10 +145,12 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * 5. For an email match, the matched user's access check for the receiving
  *    channel (denied: the sender is remembered and the answer is 403; thrown:
  *    nothing written), then one transaction that writes the identity and the
- *    projected account row together.
+ *    projected account row together. It reads the exclusions again under its
+ *    locks: an excluded user or key answers 403 with nothing written.
  *
  * After steps 1 and 2, the access check and the projection of an account row
- * for the receiving channel.
+ * for the receiving channel. When the identity ended before that projection,
+ * the answer is 403 for the key of an excluded or removed person, else 404.
  */
 export async function resolveExternalChannelSender(
   input: ResolveExternalChannelSenderInput,
@@ -219,7 +211,9 @@ export async function resolveExternalChannelSender(
 
   const identityUserId = await findActiveIdentityUser(pool, adapter, key)
   if (identityUserId) return finishResolve(input, deps, adapter, identityUserId, null)
-  if (await isBlockedKey(pool, adapter, key)) return NOT_FOUND
+  const linkState = await readKeyLinkState(pool, { medium: adapter.medium, ...key })
+  if (linkState.excluded) return ACCESS_DENIED
+  if (linkState.emailLinkBlocked) return NOT_FOUND
   if (!channel) return NOT_FOUND
   // The receiving channel must belong to the Host the caller named before any
   // row of that channel is written or its credentials are read.
@@ -341,6 +335,8 @@ export async function resolveExternalChannelSender(
           return finishResolve(input, deps, adapter, link.userId, null)
         case 'refused':
           return NOT_FOUND
+        case 'excluded':
+          return ACCESS_DENIED
         default: {
           const unhandled: never = link
           throw new Error(`Unhandled email link outcome: ${(unhandled as { kind: string }).kind}`)
@@ -416,7 +412,9 @@ async function finishResolve(
     providerChannelId: input.providerChannelId,
     communicationChannelRef: channel.ref,
   })
-  return projected ? { ok: true, userId } : NOT_FOUND
+  if (projected) return { ok: true, userId }
+  const linkState = await readKeyLinkState(pool, { medium: adapter.medium, ...key })
+  return linkState.excluded ? ACCESS_DENIED : NOT_FOUND
 }
 
 async function findActiveIdentityUser(
@@ -436,23 +434,6 @@ async function findActiveIdentityUser(
     [adapter.medium, key.providerScopeId, key.providerAccountId]
   )
   return (result.rows[0] as { userId: string } | undefined)?.userId ?? null
-}
-
-/** No active identity of the key, and one ended with a reason that blocks an email link. */
-async function isBlockedKey(
-  db: DbClient,
-  adapter: ExternalChannelMediumAdapter,
-  key: ExternalChannelIdentityKey
-): Promise<boolean> {
-  const result = await db.query(
-    `SELECT bool_or(disabled_at IS NULL) AS "hasActive",
-            bool_or(disabled_reason = ANY($4::text[])) AS "hasBlockingEnd"
-       FROM external_channel_identities
-      WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3`,
-    [adapter.medium, key.providerScopeId, key.providerAccountId, EMAIL_LINK_BLOCKING_REASONS]
-  )
-  const row = result.rows[0] as { hasActive: boolean | null; hasBlockingEnd: boolean | null }
-  return row.hasActive !== true && row.hasBlockingEnd === true
 }
 
 /** What the last lookup of an unlinked sender found, per receiving channel. */
@@ -753,11 +734,11 @@ type EmailLinkResult =
   | { kind: 'linked'; created: boolean }
   | { kind: 'held'; userId: string }
   | { kind: 'refused' }
+  | { kind: 'excluded' }
 
 /**
  * Thrown inside the match transaction to roll it back when the key has an
- * ended identity that blocks an email link and that its blocked-key check did
- * not see.
+ * ended identity that the transaction did not read before its insert.
  */
 class EmailLinkKeyUnlinked extends Error {
   constructor() {
@@ -769,8 +750,9 @@ class EmailLinkKeyUnlinked extends Error {
 /**
  * The match transaction, run after the access read passed: the matched user is
  * still active and still has the email the sender was matched by (`email`,
- * compared as `matchActiveUserByEmail` compares it), the key has no active
- * identity and is not blocked, then the identity is written with
+ * compared as `matchActiveUserByEmail` compares it) and is not excluded from the
+ * key's workspace or tenant, the key has no active identity and is neither
+ * excluded nor blocked, then the identity is written with
  * `origin = 'email'`, then the projected account row of the receiving channel,
  * and last the key's unmatched rows are deleted. The locks are taken in the
  * order `lockExternalChannelIdentityKey` documents: the user row, the key lock,
@@ -786,8 +768,13 @@ class EmailLinkKeyUnlinked extends Error {
  * longer active or no longer has that email, an ended identity blocks the key,
  * or no active identity could be read after the insert. In that last case the
  * delete of the unmatched rows still commits. When this call created the identity
- * and the key then shows a blocking end that the blocked-key check did not see,
- * everything rolls back and the unmatched rows stay.
+ * and the key then shows an ended identity that this transaction did not read
+ * before, everything rolls back and the unmatched rows stay.
+ *
+ * `excluded` means nothing was written because an exclusion reaches the matched
+ * user or the key. An exclusion locks the user row against `FOR SHARE`: one that
+ * committed before this read is seen, and a later one waits for this transaction
+ * and then ends the link it wrote.
  *
  * The user row is read `FOR SHARE`: a user whose committed email already differs
  * is refused at once, a change still uncommitted on a user who matches is waited
@@ -814,18 +801,17 @@ async function linkIdentityAndAccountByEmail(params: {
         [userId, params.email]
       )
       if ((user.rowCount ?? 0) === 0) return { kind: 'refused' }
+      const receiving = { medium: adapter.medium, providerScopeId: key.providerScopeId }
+      if (isExcludedFrom(await readActiveExclusions(db, userId), receiving)) {
+        return { kind: 'excluded' }
+      }
       await lockExternalChannelIdentityKey(db, adapter.medium, key)
       const rows = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
       const active = rows.find(row => row.disabledAt === null)
       if (active) return { kind: 'held', userId: active.userId }
-      if (
-        rows.some(
-          row =>
-            row.disabledReason !== null && EMAIL_LINK_BLOCKING_REASONS.includes(row.disabledReason)
-        )
-      ) {
-        return { kind: 'refused' }
-      }
+      const linkState = await readKeyLinkState(db, { medium: adapter.medium, ...key })
+      if (linkState.excluded) return { kind: 'excluded' }
+      if (linkState.emailLinkBlocked) return { kind: 'refused' }
       const { holder, inserted } = await insertIdentity(db, adapter, key, userId, 'email')
       if (holder !== userId) {
         await deleteUnmatchedSendersOfKey(db, adapter, key)
@@ -834,7 +820,10 @@ async function linkIdentityAndAccountByEmail(params: {
       // The check above locks only the identities that existed then. One that a
       // process of an earlier release, which takes no key lock, created and
       // ended since leaves the key free for this insert.
-      if (inserted && (await keyHasBlockingEnd(db, adapter, key))) throw new EmailLinkKeyUnlinked()
+      const knownIds = rows.map(row => row.id)
+      if (inserted && (await keyHasUnseenEnd(db, adapter, key, knownIds))) {
+        throw new EmailLinkKeyUnlinked()
+      }
       await insertProjectedAccountRow(db, adapter, {
         userId,
         providerUserId: params.providerUserId,
@@ -868,19 +857,25 @@ async function linkIdentityAndAccountByEmail(params: {
   }
 }
 
-/** Whether an identity of the key ended with a reason that blocks an email link. */
-async function keyHasBlockingEnd(
+/**
+ * Whether the key has an ended identity that is not in `knownIds`. The known ones
+ * were judged by `readKeyLinkState`, which may let them pass (an administrator's
+ * removal whose exclusion was reverted); one that ended since blocks the link
+ * whatever its reason.
+ */
+async function keyHasUnseenEnd(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
-  key: ExternalChannelIdentityKey
+  key: ExternalChannelIdentityKey,
+  knownIds: string[]
 ): Promise<boolean> {
   const result = await db.query(
     `SELECT 1
        FROM external_channel_identities
       WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3
-        AND disabled_reason = ANY($4::text[])
+        AND disabled_at IS NOT NULL AND id <> ALL($4::uuid[])
       LIMIT 1`,
-    [adapter.medium, key.providerScopeId, key.providerAccountId, EMAIL_LINK_BLOCKING_REASONS]
+    [adapter.medium, key.providerScopeId, key.providerAccountId, knownIds]
   )
   return (result.rowCount ?? 0) > 0
 }

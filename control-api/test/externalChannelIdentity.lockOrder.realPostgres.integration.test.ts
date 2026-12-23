@@ -709,9 +709,9 @@ describeRealPostgres(
         seed: { identity: 'code', account: 'active' },
         waitsFor: 'key',
         rest: {
-          answers: ['true', 'confirmed'],
-          identities: ['member code active', 'member code admin_removal'],
-          accounts: ['member a disabled', 'member b active'],
+          answers: ['true', 'refused'],
+          identities: ['member code admin_removal'],
+          accounts: ['member a disabled'],
         },
       },
       {
@@ -911,7 +911,11 @@ describeRealPostgres(
               blockers: [firstWait.pid],
             })
           }
-          expect(answers).toEqual(rest.answers)
+          expect(answers).toEqual(
+            rest.answers.map(answer =>
+              answer === 'refused' ? `${medium}_target_not_found` : answer
+            )
+          )
           expect(await identitiesAtRest()).toEqual(rest.identities)
           expect(await accountsAtRest(medium)).toEqual(rest.accounts)
         })
@@ -991,13 +995,23 @@ describeRealPostgres(
 
       describe('the key ends while an email link of it runs', () => {
         it.each([
-          { writer: 'an unlink', reason: 'user_unlink', linkFirst: false },
-          { writer: 'an unlink', reason: 'user_unlink', linkFirst: true },
-          { writer: 'an admin removal', reason: 'admin_removal', linkFirst: false },
-          { writer: 'an admin removal', reason: 'admin_removal', linkFirst: true },
+          { writer: 'an unlink', reason: 'user_unlink', refused: 'refused 404', linkFirst: false },
+          { writer: 'an unlink', reason: 'user_unlink', refused: 'refused 404', linkFirst: true },
+          {
+            writer: 'an admin removal',
+            reason: 'admin_removal',
+            refused: 'refused 403',
+            linkFirst: false,
+          },
+          {
+            writer: 'an admin removal',
+            reason: 'admin_removal',
+            refused: 'refused 403',
+            linkFirst: true,
+          },
         ])(
           '$writer refuses the link (link first: $linkFirst)',
-          async ({ writer, reason, linkFirst }) => {
+          async ({ writer, reason, refused, linkFirst }) => {
             const scene = await seedScene(medium, { identity: null, account: null })
             const code = await createCode(medium, scene.memberId, 'a')
             holdLookups()
@@ -1027,7 +1041,7 @@ describeRealPostgres(
 
               expect(seen).toBe(1)
               expect(secondWait).toMatchObject(keyLockWait(firstWait.pid))
-              expect(answers).toEqual(linkFirst ? ['refused 404', 'true'] : ['true', 'refused 404'])
+              expect(answers).toEqual(linkFirst ? [refused, 'true'] : ['true', refused])
               expect(await identitiesAtRest()).toEqual([`member code ${reason}`])
               expect(await accountsAtRest(medium)).toEqual(['member a disabled'])
             } finally {
@@ -1043,8 +1057,8 @@ describeRealPostgres(
           {
             held: 'an unlink',
             account: 'active' as const,
-            endReason: 'admin_removal',
-            endedBy: 'an admin removal',
+            endReason: 'user_unlink',
+            endedBy: 'an unlink',
             answer: 'false',
           },
           {
@@ -1064,8 +1078,8 @@ describeRealPostgres(
           {
             held: 'a retire',
             account: 'active' as const,
-            endReason: 'admin_removal',
-            endedBy: 'an admin removal',
+            endReason: 'user_unlink',
+            endedBy: 'an unlink',
             answer: 'retired',
           },
         ]

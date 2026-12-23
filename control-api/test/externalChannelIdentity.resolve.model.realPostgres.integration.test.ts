@@ -204,6 +204,7 @@ type ModelIdentity = {
   origin: 'email' | 'code'
   active: boolean
   reason: DisableReason | null
+  endedAt: number
 }
 type ModelAccount = { key: Key; bot: Bot; userId: string; active: boolean; projected: boolean }
 // A row of external_channel_unmatched_senders: what one lookup found.
@@ -262,6 +263,15 @@ function keyIsBlocked(m: Model, key: Key): boolean {
   return !rows.some(row => row.active) && rows.some(row => row.reason !== null)
 }
 
+// The last person who held the key was removed by an administrator.
+function keyIsExcluded(m: Model, key: Key): boolean {
+  if (activeIdentity(m, key)) return false
+  const [last] = m.identities
+    .filter(row => row.key === key && row.reason !== null)
+    .sort((a, b) => b.endedAt - a.endedAt)
+  return last?.reason === 'admin_removal'
+}
+
 // The access check reads the channel (its grants) before the gate and the
 // user's host agents, which require an active user, after it.
 function channelGrants(m: Model, bot: Bot, userId: string): boolean {
@@ -274,6 +284,7 @@ function disableKey(m: Model, key: Key, reason: DisableReason): void {
     if (row.key === key && row.active) {
       row.active = false
       row.reason = reason
+      row.endedAt = ++m.clock
     }
   }
   for (const row of m.accounts) if (row.key === key && row.active) row.active = false
@@ -329,6 +340,7 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
   if (identity && userById(m, identity.userId)?.active) {
     return yield* finishModel(m, key, bot, identity.userId, false, true)
   }
+  if (keyIsExcluded(m, key)) return ACCESS_DENIED
   if (keyIsBlocked(m, key)) return NOT_FOUND
   const ownedAtRead = m.channels.has(bot)
   yield 'G'
@@ -415,10 +427,18 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
   }
   const active = activeIdentity(m, key)
   if (active) return yield* finishModel(m, key, bot, active.userId, false, false)
+  if (keyIsExcluded(m, key)) return ACCESS_DENIED
   if (m.identities.some(row => row.key === key && row.reason !== null)) return NOT_FOUND
   // One transaction writes the identity and the projected row of the channel.
   deleteUnmatchedOfKey(m, key)
-  m.identities.push({ key, userId: matched.id, origin: 'email', active: true, reason: null })
+  m.identities.push({
+    key,
+    userId: matched.id,
+    origin: 'email',
+    active: true,
+    reason: null,
+    endedAt: 0,
+  })
   if (!m.accounts.some(row => row.active && row.key === key && row.bot === bot)) {
     m.accounts.push({ key, bot, userId: matched.id, active: true, projected: true })
   }
@@ -439,7 +459,9 @@ function* finishModel(
   if (stepOneHit) return { ok: true, userId }
   yield 'P'
   const identity = activeIdentity(m, key)
-  if (!identity || identity.userId !== userId) return NOT_FOUND
+  if (!identity || identity.userId !== userId) {
+    return keyIsExcluded(m, key) ? ACCESS_DENIED : NOT_FOUND
+  }
   if (!m.accounts.some(row => row.active && row.key === key && row.bot === bot)) {
     m.accounts.push({ key, bot, userId, active: true, projected: true })
   }
@@ -524,6 +546,9 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
       const bound = { ok: false as const, error: 'medium_identity_already_bound' }
       const active = activeIdentity(m, cmd.key)
       if (active && active.userId !== user.id) return { applies: true, expected: bound }
+      if (keyIsExcluded(m, cmd.key)) {
+        return { applies: true, expected: { ok: false, error: 'slack_target_not_found' } }
+      }
       const account = m.accounts.find(
         row => row.active && row.key === cmd.key && row.bot === cmd.bot
       )
@@ -545,6 +570,7 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
             origin: 'code',
             active: true,
             reason: null,
+            endedAt: 0,
           })
         }
         deleteUnmatchedOfKey(m, cmd.key)
@@ -1160,7 +1186,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         cause: row.cause,
         live: row.live,
       })),
-      identities: m.identities.map(row => ({ ...row })),
+      identities: m.identities.map(({ endedAt: _endedAt, ...row }) => row),
       accounts: m.accounts.map(row => ({ ...row })),
       unmatched: sortUnmatched(
         m.unmatched.map(row => ({

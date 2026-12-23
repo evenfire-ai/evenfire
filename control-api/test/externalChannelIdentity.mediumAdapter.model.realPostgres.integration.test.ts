@@ -1985,8 +1985,8 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     return rows.map(row => row.query)
   }
 
-  // The key is ended (`admin_removal`) between the email link's
-  // blocked-key read and its transaction. The link waits for the key lock, held
+  // The key is ended (`admin_removal`), and the person let in again, between the
+  // email link's blocked-key read and its transaction. The link waits for the key lock, held
   // by a code confirm of the same person that inserts a new identity, and then
   // reads both identities: it writes no identity and answers as a message sent
   // after the confirm does, with the person and the account row of its own
@@ -2026,6 +2026,13 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
         `SELECT id FROM external_channel_identities WHERE disabled_reason = 'admin_removal'`
       )
       expect(removed.rows).toHaveLength(1)
+      // The administrator lets the person in again, so that a code links the key.
+      await pool.query(
+        `INSERT INTO external_channel_exclusions
+           (user_id, scope_kind, created_by, reverted_at, reverted_by)
+         VALUES ($1, 'all_channels', 'fixture-admin', clock_timestamp(), 'fixture-admin')`,
+        [userIds[0]]
+      )
 
       // C: a second code confirm of person 0 locks the key and is
       // held before it inserts the new one.
