@@ -356,8 +356,24 @@ function mentionedParty(mention: Record<string, unknown>, appId: string): Mentio
   return { kind: 'unknown', sender: null, name: written }
 }
 
-/** The text of an included message, and what each mention in it is. */
+/** The line with the title of a channel post, or nothing. */
+function titleLine(entry: TeamsGraphMessage): string {
+  const title = typeof entry.subject === 'string' ? entry.subject.replace(/\s+/g, ' ').trim() : ''
+  return title === '' ? '' : `[title: "${title}"]`
+}
+
+/** The title and text of an included message, and what each mention in it is. */
 function renderMessage(
+  message: WindowMessage,
+  included: IncludedAuthors,
+  names: TeamsNames,
+  appId: string
+): { text: string; mentions: TeamsMention[] } {
+  const { text, mentions } = renderBody(message, included, names, appId)
+  return { text: [titleLine(message.entry), text].filter(Boolean).join('\n'), mentions }
+}
+
+function renderBody(
   message: WindowMessage,
   included: IncludedAuthors,
   names: TeamsNames,

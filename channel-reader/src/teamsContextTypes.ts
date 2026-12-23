@@ -66,6 +66,8 @@ export interface TeamsGraphMessage {
   createdDateTime?: unknown
   deletedDateTime?: unknown
   from?: unknown
+  /** The title of a channel post, in plain text. */
+  subject?: unknown
   body?: unknown
   attachments?: unknown
   mentions?: unknown

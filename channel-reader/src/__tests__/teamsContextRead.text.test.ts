@@ -126,6 +126,43 @@ describe('text of a message', () => {
     expect(await textOf(html)).toBe(text)
   })
 
+  it('starts with the title of a post, also of the first post and of one without a body', async () => {
+    // Graph gives a post without a title `subject: null`, as every fixture message has it.
+    const context = await contextOf(
+      [
+        graphMessage(id(-3), PERSON, '<p>hello</p>', { subject: 'Release plan' }),
+        graphMessage(id(-2), BOT, '', { subject: ' Two\n lines\u00a0"quoted" ' }),
+        graphMessage(id(-1), PERSON, '', {
+          subject: 'Plain',
+          body: { contentType: 'text', content: 'text body' },
+        }),
+      ],
+      graphMessage(TEAMS_GRAPH.threadRootId, PERSON, '<p>first post</p>', { subject: 'Topic' })
+    )
+    expect(context.messages.map(message => message.text)).toEqual([
+      '[title: "Topic"]\nfirst post',
+      '[title: "Release plan"]\nhello',
+      '[title: "Two lines "quoted""]',
+      '[title: "Plain"]\ntext body',
+    ])
+  })
+
+  it.each([[null], [undefined], [''], [' \n\t '], [7], [{ content: 'x' }]])(
+    'has no title line when the subject is %j',
+    async subject => {
+      expect(await textOf('<p>hello</p>', { subject })).toBe('hello')
+    }
+  )
+
+  it('counts the title in the characters a context may carry', async () => {
+    const entry = (messageId: string, subject: string): TeamsGraphMessage =>
+      graphMessage(messageId, PERSON, `<p>${'m'.repeat(100_000)}</p>`, { subject })
+    const kept = async (subject: string): Promise<number> =>
+      (await contextOf([entry(id(-2), ''), entry(id(-1), subject)])).messages.length
+    expect(await kept('short')).toBe(2)
+    expect(await kept('t'.repeat(60_000))).toBe(1)
+  })
+
   it('takes a plain text body as it is, and a body without content as empty', async () => {
     expect(await textOf('', { body: { contentType: 'text', content: '<b>1 &amp; 2</b>' } })).toBe(
       '<b>1 &amp; 2</b>'

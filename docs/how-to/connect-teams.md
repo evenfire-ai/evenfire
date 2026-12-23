@@ -463,7 +463,7 @@ request.
   organization and of other apps are left out, and the model gets only their number.
   One read checks at most 50 people who are not linked; the rest are left out, and so
   is anyone whom Teams could not confirm at that moment.
-- **What of each message.** Its text, with the address of each web link whose text is
+- **What of each message.** Its title and its text, with the address of each web link whose text is
   something else. Files, images, cards and forwarded messages are
   not read.
 - **Quotes.** A quote inside those messages, or in your own message, is shown when
