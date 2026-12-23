@@ -409,7 +409,7 @@ describe('prompts', () => {
   it('the fallback prompt of a personal chat names the reply', async () => {
     const prompt = await promptFor('personal', null)
     expect(prompt.content).toBe(
-      'Tool `Shell` requires approval. Reply approve or deny to this message.'
+      'Tool `Shell` requires approval. Reply /approve or /deny to this message.'
     )
   })
 
