@@ -75,7 +75,7 @@ const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
 const ATTACHMENTS_UPGRADING_NOTICE =
   'File attachments are temporarily unavailable while the assistant service is upgrading. Please resend your message in a moment.'
-/** The shortest time between two sender notices of one kind in one conversation. */
+/** How long one claim of a sender notice lasts (claimSenderNotice). */
 const SENDER_NOTICE_INTERVAL_MS = 60_000
 const log = readerLogger.child({ module: 'server' })
 type RequestStage =

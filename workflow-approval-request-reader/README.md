@@ -192,8 +192,8 @@ that the reader itself refuses, such as `429 rate_limited` or the
 those first two answers to a message only, never to a `verify`.
 
 The first two are sent at most once a minute per channel, conversation and person,
-so in an outage everyone who writes gets an answer; each of them follows a request
-that passed the rate limit. The third is sent at most once a minute per channel and
+so one person's notice does not leave another without an answer; each of them follows
+a request that passed the rate limit. The third is sent at most once a minute per channel and
 conversation, whoever wrote. The record is in memory, so a restart forgets it. A
 notice that fails is logged and not sent again.
 

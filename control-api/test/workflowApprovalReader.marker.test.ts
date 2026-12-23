@@ -1,8 +1,9 @@
 /**
  * S26 (R54): every Slack post and update of the approval reader's Slack target
  * routes carries the notice marker `block_id` `evenfire_notice:approval_decision`:
- * - send-message (`chat.postMessage`): a decision notice and the
- *   attachments-upgrading notice;
+ * - send-message (`chat.postMessage`): a decision notice, the
+ *   attachments-upgrading notice, and the notice to the sender of a message that
+ *   did not reach the agent;
  * - update-message (`chat.update`): the replaced message keeps a marker block,
  *   with no blocks from the caller, with `blocks: []` (the reader's own call)
  *   and with caller blocks.
