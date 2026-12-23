@@ -642,7 +642,6 @@ function communicationChannelMatchesConfirmedUser(item: unknown, userId: string)
   if (!spec) return false
   const groups = [
     ...(Array.isArray(spec.telegram) ? spec.telegram : []),
-    ...(Array.isArray(spec.slack) ? spec.slack : []),
     ...(Array.isArray(spec.teams) ? spec.teams : []),
     ...(Array.isArray(spec.email) ? spec.email : []),
   ]
