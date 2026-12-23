@@ -180,10 +180,12 @@ describe('member of the organization', () => {
     const adapter = await connectedAdapter()
     const key = newKey()
     answerMember = answer
-    const expected = { members: isMember ? [person(1)] : [] }
-    expect(await check(begin(adapter, key), [person(1)])).toEqual(expected)
-    expect(await check(begin(adapter, key), [person(1)])).toEqual(expected)
-    expect(asked()).toEqual([person(1)])
+    // An id with letters: upper case changes it.
+    const userId = person(0xab)
+    const expected = { members: isMember ? [userId] : [] }
+    expect(await check(begin(adapter, key), [userId])).toEqual(expected)
+    expect(await check(begin(adapter, key), [userId])).toEqual(expected)
+    expect(asked()).toEqual([userId])
     expect(stops()).toEqual([])
   })
 
