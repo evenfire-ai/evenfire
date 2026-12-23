@@ -131,7 +131,7 @@ function mentionLinesIn(messages: ChatMessage[]): string[] {
   expect(lines.lastIndexOf(MENTION_KINDS_SENTENCE)).toBe(start)
   const rest = lines.slice(start + 1)
   const end = rest.findIndex(
-    line => !/^"[@#].*": (person|bot|you|channel|user group|unknown)$/.test(line)
+    line => !/^"[@#].*": (person|bot|this agent|channel|user group|unknown)$/.test(line)
   )
   return end === -1 ? rest : rest.slice(0, end)
 }
@@ -140,7 +140,7 @@ const OWN_MENTIONS: ChannelMention[] = [
   { kind: 'person', text: '@Gus' },
   { kind: 'self', text: '@Evenfire' },
 ]
-const OWN_LINES = ['"@Gus": person', '"@Evenfire": you']
+const OWN_LINES = ['"@Gus": person', '"@Evenfire": this agent']
 
 function serialized(value: unknown): string {
   return JSON.stringify(value) ?? ''

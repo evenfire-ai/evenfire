@@ -69,7 +69,7 @@ describe('a named Slack delivery, from the wire to the model', () => {
     const list = lines.indexOf(MENTION_KINDS_SENTENCE)
     expect(lines[list - 1]).toBe(MENTIONED_SENTENCE)
     expect(lines.slice(list + 1, list + 8)).toEqual([
-      '"@Evenfire": you',
+      '"@Evenfire": this agent',
       '"@Gus": person',
       '"#deploys": channel',
       '"@Bo": person',

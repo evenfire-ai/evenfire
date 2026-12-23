@@ -36,12 +36,13 @@ export const MENTIONED_SENTENCE =
 
 /** Stands before the lines that say what each mention is. */
 export const MENTION_KINDS_SENTENCE =
-  'What each mention is, as Slack reports it, one per line. "you" is your own account. Use this list to tell who is being asked and who or what the message is about. Do not assume that a mention marked unknown, or not listed here, is a person.'
+  'What each mention is, as Slack reports it, one per line. "this agent" is your own account. Use this list to tell who is being asked and who or what the message is about. Do not assume that a mention marked unknown, or not listed here, is a person.'
 
 const MENTION_KIND_WORDS: Record<ChannelMentionKind, string> = {
   person: 'person',
   bot: 'bot',
-  self: 'you',
+  // Not "you": the model then took the person who asks "who am I?" for the agent.
+  self: 'this agent',
   channel: 'channel',
   user_group: 'user group',
   unknown: 'unknown',
