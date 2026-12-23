@@ -179,8 +179,9 @@ thread of the message:
 - **Only a mention**: a message that holds the bot's mention and nothing the
   agent could read. In Slack it is sent for the `message` event only, never for
   its `app_mention` copy, and not in a 1:1 DM, where the mention alone is handed
-  off as typed. The reader hands nothing off here, so this notice does not spend
-  the rate limit.
+  off as typed. The reader hands nothing off here, so such a message does not
+  spend the rate limit, except a Teams mention that opens a thread, which is
+  charged before control-api is asked about the thread.
 
 A message addresses the bot when it names the bot or is in a one-to-one chat. No
 notice is sent for a button press, for a message that does not address the bot,
