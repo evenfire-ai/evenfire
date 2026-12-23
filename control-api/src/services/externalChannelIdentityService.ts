@@ -238,7 +238,13 @@ export async function resolveExternalChannelSender(
     // The remembered user only decides whether a new lookup is worth a provider
     // call. Who gets linked is always the match of the lookup below.
     if (
-      !(await canAccessReceivingChannel(deps.gateway, adapter, remembered.matchedUserId, channel))
+      !(await canAccessReceivingChannel(
+        deps.gateway,
+        adapter,
+        remembered.matchedUserId,
+        channel,
+        key.providerScopeId
+      ))
     ) {
       return ACCESS_DENIED
     }
@@ -292,7 +298,15 @@ export async function resolveExternalChannelSender(
       }
       // The access read comes before any write: a read that throws leaves
       // nothing, and a denied user leaves no identity and no account row.
-      if (!(await canAccessReceivingChannel(deps.gateway, adapter, matchedUserId, channel))) {
+      if (
+        !(await canAccessReceivingChannel(
+          deps.gateway,
+          adapter,
+          matchedUserId,
+          channel,
+          key.providerScopeId
+        ))
+      ) {
         await rememberSender(channel.ref, adapter, key, {
           outcome: 'match_denied',
           matchedUserId,
@@ -346,7 +360,8 @@ function canAccessReceivingChannel(
   gateway: K8sGateway,
   adapter: ExternalChannelMediumAdapter,
   userId: string,
-  channel: ReceivingChannel
+  channel: ReceivingChannel,
+  providerScopeId: string | null
 ): Promise<boolean> {
   return adapter.canAccessChannel({
     gateway,
@@ -365,7 +380,16 @@ async function finishResolve(
   stepOneRef: string | null
 ): Promise<ResolveExternalChannelSenderResult> {
   const { channel } = receivingChannel(input.providerTarget)
-  if (!channel || !(await canAccessReceivingChannel(deps.gateway, adapter, userId, channel))) {
+  if (
+    !channel ||
+    !(await canAccessReceivingChannel(
+      deps.gateway,
+      adapter,
+      userId,
+      channel,
+      input.providerWorkspaceId
+    ))
+  ) {
     return ACCESS_DENIED
   }
   if (stepOneRef === channel.ref) return { ok: true, userId }
