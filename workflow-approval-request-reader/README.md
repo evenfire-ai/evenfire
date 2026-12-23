@@ -30,7 +30,10 @@ Teams request goes through 1 MB body cap → provider auth → parse → tenant 
 → gate (see **Teams message** below) → rate limit → dispatch. It consumes its
 target's bucket (`teams:<target id>`) once, only when the reader acts on it (a
 hand-off of a message, an enrollment or a file consent, or a decision), so
-messages the reader ignores never spend it; a repeated delivery does. A Slack
+messages the reader ignores do not spend it; a repeated delivery does. A mention
+that opens a thread is charged before control-api is asked about the thread, so
+a mention refused with `429` starts no follow-up; it is charged also when it has
+no other content or when that call fails. A Slack
 request goes through 1 MB body cap → provider auth → `X-Slack-Retry-Num` check
 (a malformed one is answered `400 invalid_slack_retry_num`) → parse → normalize, and
 consumes its channel's bucket (`slack:<channel ref>`, the communication channel
@@ -115,8 +118,8 @@ Normalized payloads become one of:
   `WORKFLOW_APPROVAL_READER_CONTROL_API_TIMEOUT_MS`, and ends within 9.5 s of the
   request's arrival (`TEAMS_THREAD_STATE_DEADLINE_MS`). When it fails, a message
   that names this bot and no other bot is still acted on; any other is answered
-  `502 teams_thread_participation_failed`, spends no rate limit and is not
-  marked as seen. A mention that is acted on after a failed call may not be
+  `502 teams_thread_participation_failed` and is not marked as seen; it spends
+  no rate limit unless it is a mention that opens a thread. A mention that is acted on after a failed call may not be
   recorded; the thread is then not followed until a later mention by a person
   with access.
 
