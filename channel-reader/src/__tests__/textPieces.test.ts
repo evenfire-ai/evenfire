@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { REST_NOT_SENT_NOTICE, sendPieces, splitMessage } from '../channels/textPieces'
+import { markdownTokens } from '../channels/markdownFences'
+import {
+  REST_NOT_SENT_NOTICE,
+  sendPieces,
+  splitMarkdownMessage,
+  splitMessage,
+} from '../channels/textPieces'
 import { logged } from '../testSupport/providerHarness'
 
 const SPACE = /\s/
@@ -60,6 +66,94 @@ describe('splitMessage', () => {
 
   it('gives one piece, as it came, for a long text of white space only', () => {
     expect(splitMessage(' \n '.repeat(10), 5)).toEqual([' \n '.repeat(10)])
+  })
+})
+
+describe('splitMarkdownMessage', () => {
+  /** The lines inside the code blocks of `text`, without the marker lines. */
+  const codeOf = (text: string): string[] =>
+    markdownTokens(text)
+      .filter(token => token.code)
+      .flatMap(token => token.text.trimEnd().split('\n').slice(1, -1))
+
+  it('keeps every code line whole and inside a block, for any text and limit', () => {
+    // No line is longer than what one message holds of a block.
+    const line = fc.constantFrom('a = 1', '    b', '', '  😀', '- c d')
+    const block = fc
+      .tuple(
+        fc.constantFrom('```', '```py', '~~~~'),
+        fc.array(line, { minLength: 1, maxLength: 12 })
+      )
+      .map(([opening, lines]) => [opening, ...lines, opening.replace('py', '')].join('\n') + '\n')
+    const prose = fc
+      .array(fc.constantFrom('one ', 'two', '\n', '\n\n', '😀'), { maxLength: 20 })
+      .map(parts => `${parts.join('')}\n`)
+    let cutBlocks = 0
+    fc.assert(
+      fc.property(
+        fc.array(fc.oneof(block, prose), { minLength: 1, maxLength: 6 }).map(all => all.join('')),
+        fc.integer({ min: 26, max: 70 }),
+        (text, limit) => {
+          const pieces = splitMarkdownMessage(text, limit)
+          expect(pieces.flatMap(codeOf)).toEqual(codeOf(text))
+          if (pieces.length === 1) return
+          for (const piece of pieces) {
+            expect(piece.length).toBeLessThanOrEqual(limit)
+            expect(piece.trim()).not.toBe('')
+          }
+          const blocks = (one: string) => markdownTokens(one).filter(token => token.code)
+          const fits = blocks(text).filter(token => token.text.length <= limit)
+          for (const each of fits) {
+            expect(pieces.some(piece => `${piece}\n`.includes(each.text))).toBe(true)
+          }
+          if (fits.length < blocks(text).length) cutBlocks += 1
+        }
+      ),
+      { numRuns: 2_000 }
+    )
+    expect(cutBlocks).toBeGreaterThan(200)
+  })
+
+  it('cuts a text without code blocks where splitMessage does', () => {
+    const text = 'one two\nthree four five\n    six seven eight'
+    for (let limit = 2; limit <= text.length; limit += 1) {
+      expect(splitMarkdownMessage(text, limit)).toEqual(splitMessage(text, limit))
+    }
+  })
+
+  it.each([
+    [
+      'starts a message with a block that does not fit after the text before it',
+      'See the code:\n```\none\ntwo\n```\nDone.',
+      22,
+      ['See the code:\n', '```\none\ntwo\n```\nDone.'],
+    ],
+    [
+      'cuts a longer block between lines, with its indentation and its opening line',
+      '```py\nif a:\n    b()\n    c()\n```\nDone.',
+      27,
+      ['```py\nif a:\n    b()\n```', '```py\n    c()\n```\nDone.'],
+    ],
+    [
+      'cuts a line longer than a message',
+      '```\nabcdefghijklmnop\n```',
+      20,
+      ['```\nabcdefghijkl\n```', '```\nmnop\n```'],
+    ],
+    [
+      'closes a block that the text leaves open',
+      '```\naaaa\nbbbb\ncccc\ndddd',
+      20,
+      ['```\naaaa\nbbbb\n```', '```\ncccc\ndddd\n```'],
+    ],
+    [
+      'does not repeat a very long opening line',
+      '```abcdefghij\nk l m n o p',
+      22,
+      ['```abcdefghij', 'k l m n o p'],
+    ],
+  ])('%s', (_name, text, limit, pieces) => {
+    expect(splitMarkdownMessage(text, limit)).toEqual(pieces)
   })
 })
 

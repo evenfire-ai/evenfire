@@ -11,7 +11,7 @@ import {
   SendMessageOptions,
 } from '../types'
 import { readBoundedResponseBytes } from './downloadStream'
-import { sendPieces, splitMessage } from './textPieces'
+import { sendPieces, splitMarkdownMessage } from './textPieces'
 
 type BotToken = {
   accessToken: string
@@ -543,7 +543,7 @@ export class TeamsAdapter implements ChannelAdapter {
           ? await post({ type: 'message', summary: content, attachments: [card] })
           : await sendPieces({
               channelType: 'teams',
-              pieces: splitMessage(content || ' ', TEAMS_MAX_TEXT_LENGTH),
+              pieces: splitMarkdownMessage(content || ' ', TEAMS_MAX_TEXT_LENGTH),
               post: text => post({ type: 'message', text }),
             })
       )

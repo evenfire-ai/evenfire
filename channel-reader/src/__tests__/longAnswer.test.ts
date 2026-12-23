@@ -237,6 +237,14 @@ describe.each(MEDIA)('refused posts of a long %s answer', medium => {
   })
 })
 
+it('a long teams answer keeps a code block that fits in one message whole', async () => {
+  const code = `\`\`\`py\n${'    call()\n'.repeat(600)}\`\`\``
+  const h = await readerWith(ChannelReader, 'teams')
+  await h.reader.sendReply(h.message, `${longText(24_000)}\n${code}\nDone.`)
+
+  expect(texts(provider.posts())).toEqual([`${longText(24_000)}\n`, `${code}\nDone.`])
+})
+
 it('a long telegram answer to a deleted question is posted whole, once, without the quote', async () => {
   const answer = longText(10_000)
   const h = await readerWith(ChannelReader, 'telegram')
