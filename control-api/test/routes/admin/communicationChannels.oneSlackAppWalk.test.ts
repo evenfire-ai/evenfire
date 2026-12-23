@@ -127,6 +127,16 @@ function walkCluster() {
       entry.channel = structuredClone({ spec: body.spec })
       return channelObject(name)
     },
+    async mutateResource(
+      _plural: string,
+      name: string,
+      mutate: (current: { spec?: Record<string, unknown> }) => { spec: Record<string, unknown> }
+    ) {
+      const entry = stored(name)
+      if (!entry.channel) throw notFound()
+      entry.channel = structuredClone({ spec: mutate(channelObject(name)).spec })
+      return channelObject(name)
+    },
     async deleteResource(_plural: string, name: string) {
       const entry = stored(name)
       if (!entry.channel) throw notFound()
@@ -426,6 +436,8 @@ describe('one Slack app per External channel over every request sequence', () =>
     // Witnesses: the walk covered many states, and each kind of answer occurred.
     expect(reached.size).toBeGreaterThan(100)
     expect(requests).toBe(reached.size * operations.length)
+    // Slack always answers here, so a 5xx is a call the fake cluster lacks.
+    expect([...answers.keys()].filter(answer => / 5\d\d/.test(answer))).toEqual([])
     for (const answer of [
       'post 201',
       'post 409 slack_app_shared',

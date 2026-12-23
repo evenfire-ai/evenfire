@@ -281,9 +281,13 @@ PY
   #    stand-in npm that writes a failing reporter, exactly as Vitest would, and
   #    the FAILED FILE line, the pre-test message and the counters must reach
   #    stderr, sanitized. run_suite runs under set -e, as in production.
-  # A redacted substring in the checkout path must not alter file identity.
+  # Neither a redacted substring in the checkout path nor a checkout reached
+  # through a symlink (the macOS temporary directory is one) may alter file
+  # identity.
   run_password='RunPlain9Secret'
-  run_project="$TEST_DIR/run-project-$run_password"
+  mkdir "$TEST_DIR/checkout"
+  ln -s checkout "$TEST_DIR/checkout-link"
+  run_project="$TEST_DIR/checkout-link/run-project-$run_password"
   run_file="$run_project/control-api/early.realPostgres.test.ts"
   mkdir -p "$run_project/control-api"
   printf 'fixture\n' >"$run_file"

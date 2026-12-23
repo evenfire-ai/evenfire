@@ -4,6 +4,7 @@ import request from 'supertest'
 import type { VerifiedOidcIdentityProof } from '../src/oidc/protocol.js'
 import { createExternalOidcProfileFlowRouter } from '../src/routes/external/oidcProfileFlow.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { DESKTOP_CODE_ISSUED_RESULT } from './helpers/oidcDesktopCodeIssuedResult.js'
 import { createOidcMemberSignInFakeProvider } from './helpers/oidcMemberSignInFakeProvider.js'
 
@@ -101,8 +102,10 @@ const invitationProof = proofWith({
   invitedEmail: 'member@fixture.test',
 })
 
+const gateway = fakeChannelGateway({ channels: [] })
+
 function appCompleting(proof: object) {
-  const router = createExternalOidcProfileFlowRouter({
+  const router = createExternalOidcProfileFlowRouter(gateway, {
     getProvider: () => provider,
     createEngine: () =>
       ({ completeIdentityProofAttempt: vi.fn().mockResolvedValue(proof) }) as never,
@@ -154,6 +157,7 @@ describe('/complete for a Desktop sign-in attempt', () => {
     expect(response.status).toBe(200)
     expect(signInOidcMember).toHaveBeenCalledTimes(1)
     expect(signInOidcMember).toHaveBeenCalledWith({
+      gateway,
       proof: desktopProof,
       provider,
       policy: provider.memberSignIn,
@@ -188,6 +192,7 @@ describe('/complete for a Desktop sign-in attempt', () => {
     expect(selectExternalSessionRepresentation).toHaveBeenCalledWith({}, sessionPolicy)
     expect(signInOidcMember).toHaveBeenCalledTimes(1)
     expect(signInOidcMember).toHaveBeenCalledWith({
+      gateway,
       proof: plainProof,
       provider,
       policy: provider.memberSignIn,
@@ -270,6 +275,7 @@ describe('/complete for an invitation attempt', () => {
     expect(selectExternalSessionRepresentation).toHaveBeenCalledWith({}, sessionPolicy)
     expect(signInOidcMember).toHaveBeenCalledTimes(1)
     expect(signInOidcMember).toHaveBeenCalledWith({
+      gateway,
       proof: invitationProof,
       provider,
       policy: provider.memberSignIn,

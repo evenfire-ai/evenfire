@@ -7,7 +7,6 @@ import { ControlApiError } from '../src/controlApiClient.js'
 import { createAuthRouter } from '../src/routes/auth.js'
 
 const authServiceMock = vi.hoisted(() => ({
-  loginWithGoogle: vi.fn(),
   loginWithPassword: vi.fn(),
   requestPasswordReset: vi.fn(),
   logoutUserSession: vi.fn(),
@@ -66,58 +65,6 @@ describe('routes/auth password-login', () => {
 
     expect(res.status).toBe(401)
     expect(res.body).toEqual({ error: 'invalid_credentials' })
-  })
-
-  it('answers a retired Google account with control-api own 401 Unauthorized', async () => {
-    // control-api google-login answers a user with no active membership with
-    // `401 {"error":"Unauthorized"}`; it never sends 403 on this route.
-    authServiceMock.loginWithGoogle.mockReset()
-    authServiceMock.loginWithGoogle.mockRejectedValueOnce(
-      new ControlApiError('private upstream detail', 401, { error: 'Unauthorized' })
-    )
-
-    const res = await request(buildApp())
-      .post('/api/v1/auth/google')
-      .send({ idToken: 'synthetic-google-id-token' })
-
-    expect(authServiceMock.loginWithGoogle).toHaveBeenCalledTimes(1)
-    expect(authServiceMock.loginWithGoogle).toHaveBeenCalledWith({
-      idToken: 'synthetic-google-id-token',
-    })
-    expect(res.status).toBe(401)
-    expect(res.body).toEqual({ error: 'Unauthorized' })
-    expect(JSON.stringify(res.body)).not.toContain('private upstream detail')
-  })
-
-  it('answers a control-api 403 on Google login with membership_not_found', async () => {
-    authServiceMock.loginWithGoogle.mockReset()
-    authServiceMock.loginWithGoogle.mockRejectedValueOnce(
-      new ControlApiError('private upstream detail', 403, { error: 'private upstream code' })
-    )
-
-    const res = await request(buildApp())
-      .post('/api/v1/auth/google')
-      .send({ idToken: 'validly-shaped-test-token' })
-
-    expect(authServiceMock.loginWithGoogle).toHaveBeenCalledTimes(1)
-    expect(res.status).toBe(403)
-    expect(res.body).toEqual({ error: 'membership_not_found' })
-  })
-
-  it('forwards any other Google login 401 body verbatim', async () => {
-    authServiceMock.loginWithGoogle.mockReset()
-    authServiceMock.loginWithGoogle.mockRejectedValueOnce(
-      new ControlApiError('private upstream detail', 401, { error: 'session_revoked' })
-    )
-
-    const res = await request(buildApp())
-      .post('/api/v1/auth/google')
-      .send({ idToken: 'validly-shaped-test-token' })
-
-    expect(authServiceMock.loginWithGoogle).toHaveBeenCalledTimes(1)
-    expect(res.status).toBe(401)
-    expect(res.body).toEqual({ error: 'session_revoked' })
-    expect(JSON.stringify(res.body)).not.toContain('private upstream detail')
   })
 
   it('keeps password setup state opaque on password-login', async () => {
@@ -208,19 +155,23 @@ describe('routes/auth password-login', () => {
     )
   })
 
-  it('delegates Google verification without an edge-supplied client IP', async () => {
-    authServiceMock.loginWithGoogle.mockResolvedValueOnce({
-      token: 'google-session-test-token',
+  it('delegates password verification without an edge-supplied client IP', async () => {
+    authServiceMock.loginWithPassword.mockResolvedValueOnce({
+      token: 'password-session-test-token',
       me: { id: 'user-1', email: 'user@example.test' },
     })
 
     const response = await request(buildApp())
-      .post('/api/v1/auth/google')
+      .post('/api/v1/auth/password-login')
       .set('x-forwarded-for', '198.51.100.52')
-      .send({ idToken: 'opaque-test-token' })
+      .send({ email: 'user@example.test', password: 'synthetic-password' })
 
     expect(response.status).toBe(200)
-    expect(authServiceMock.loginWithGoogle).toHaveBeenCalledWith({ idToken: 'opaque-test-token' })
+    expect(authServiceMock.loginWithPassword).toHaveBeenCalledWith(
+      'user@example.test',
+      'synthetic-password',
+      undefined
+    )
   })
 
   it('forwards more than ten session renewals without a local rate limit', async () => {

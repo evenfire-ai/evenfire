@@ -29,14 +29,14 @@ const currentEnvironment = {
 let runtimeConfigModule: typeof import('../../../../../src/config') | null = null
 let runtimeConfigDirectory = ''
 type NativeHandoffProducer = {
-  authClient: { googleLogin: ReturnType<typeof vi.fn> }
+  authClient: { passwordLogin: ReturnType<typeof vi.fn> }
   tokenStore: {
     clearSessionToken: ReturnType<typeof vi.fn>
     getSessionToken: ReturnType<typeof vi.fn>
     setSessionToken: ReturnType<typeof vi.fn>
   }
   sessionToken: string | null
-  googleLogin: (token: string) => Promise<unknown>
+  passwordLogin: (email: string, password: string) => Promise<unknown>
   getSessionGeneration: () => number
   getRuntimeConfigState: () => DesktopRuntimeConfigState
   logout: () => Promise<number>
@@ -52,7 +52,7 @@ async function initializeNativeProducer(): Promise<void> {
   const { AppService } = await import('../../../../../src/appService')
   nativeProducer = new AppService() as unknown as NativeHandoffProducer
   nativeProducer.authClient = {
-    googleLogin: vi.fn().mockResolvedValue({
+    passwordLogin: vi.fn().mockResolvedValue({
       token: 'synthetic-handoff-session',
       me: {
         id: 'handoff-user',
@@ -74,7 +74,8 @@ async function initializeNativeProducer(): Promise<void> {
 }
 
 async function ensureNativeSession(): Promise<void> {
-  if (!nativeProducer.sessionToken) await nativeProducer.googleLogin('synthetic-google-token')
+  if (!nativeProducer.sessionToken)
+    await nativeProducer.passwordLogin('user-a@example.test', 'synthetic-password')
 }
 
 async function logoutThroughNativeProducer(): Promise<number | null> {
@@ -291,7 +292,10 @@ describe('Desktop environment handoff concurrency', () => {
 
     const handling = handler(targetEnvironment)
     await refreshStarted
-    await nativeProducer.googleLogin('synthetic-login-during-config-refresh')
+    await nativeProducer.passwordLogin(
+      'user-a@example.test',
+      'synthetic-login-during-config-refresh'
+    )
     finishRefresh(runtimeConfigState)
     await handling
 
@@ -318,7 +322,10 @@ describe('Desktop environment handoff concurrency', () => {
       }))
     const expectedGeneration = nativeProducer.getSessionGeneration()
     selectRuntimeConfig.mockImplementationOnce(async (optionId, requestedGeneration) => {
-      await nativeProducer.googleLogin('synthetic-login-before-native-selection')
+      await nativeProducer.passwordLogin(
+        'user-a@example.test',
+        'synthetic-login-before-native-selection'
+      )
       try {
         return await nativeProducer.selectRuntimeConfigForHandoff(
           optionId,
@@ -362,7 +369,10 @@ describe('Desktop environment handoff concurrency', () => {
         optionId,
         expectedGeneration ?? nativeProducer.getSessionGeneration()
       )
-      await nativeProducer.googleLogin('synthetic-login-after-native-selection')
+      await nativeProducer.passwordLogin(
+        'user-a@example.test',
+        'synthetic-login-after-native-selection'
+      )
       return selection
     })
 
@@ -390,7 +400,10 @@ describe('Desktop environment handoff concurrency', () => {
     const getSessionGeneration = vi.fn(async () => {
       generationReads += 1
       if (generationReads === 3) {
-        await nativeProducer.googleLogin('synthetic-login-after-selection-return')
+        await nativeProducer.passwordLogin(
+          'user-a@example.test',
+          'synthetic-login-after-selection-return'
+        )
       }
       return nativeProducer.getSessionGeneration()
     })
@@ -429,7 +442,10 @@ describe('Desktop environment handoff concurrency', () => {
       await ensureNativeSession()
       const generation = await nativeProducer.logout()
       isAuthenticated = false
-      await nativeProducer.googleLogin('synthetic-login-after-handoff-logout')
+      await nativeProducer.passwordLogin(
+        'user-a@example.test',
+        'synthetic-login-after-handoff-logout'
+      )
       return generation
     })
     const { handler, selectRuntimeConfig, setPendingDesktopEnvironmentSetup, setStatus } =
@@ -474,7 +490,10 @@ describe('Desktop environment handoff concurrency', () => {
       refreshRuntimeConfigState: async () => runtimeConfigModule!.getDesktopRuntimeConfigState(),
       handleSelectRuntimeConfig: vi.fn(async () => null),
       onSessionNeedsLoad: async () => {
-        await nativeProducer.googleLogin('synthetic-login-before-reload-error')
+        await nativeProducer.passwordLogin(
+          'user-a@example.test',
+          'synthetic-login-before-reload-error'
+        )
         throw new Error('stale reload')
       },
       requestEnvironmentSwitchConfirmation: async () => true,
@@ -514,7 +533,10 @@ describe('Desktop environment handoff concurrency', () => {
       refreshRuntimeConfigState: async () => runtimeConfigModule!.getDesktopRuntimeConfigState(),
       handleSelectRuntimeConfig: vi.fn(async () => null),
       onSessionNeedsLoad: async () => {
-        await nativeProducer.googleLogin('synthetic-login-during-session-reload')
+        await nativeProducer.passwordLogin(
+          'user-a@example.test',
+          'synthetic-login-during-session-reload'
+        )
         isAuthenticated = false
       },
       requestEnvironmentSwitchConfirmation: async () => true,
@@ -540,7 +562,10 @@ describe('Desktop environment handoff concurrency', () => {
     const getSessionGeneration = async () => {
       generationReads += 1
       if (generationReads === 3) {
-        await nativeProducer.googleLogin('synthetic-login-before-setup-confirmation')
+        await nativeProducer.passwordLogin(
+          'user-a@example.test',
+          'synthetic-login-before-setup-confirmation'
+        )
       }
       return nativeProducer.getSessionGeneration()
     }
@@ -965,11 +990,11 @@ describe('Desktop environment handoff concurrency', () => {
         const loginResult = new Promise<typeof loginResultValue>(resolve => {
           loginCompletion.finish = () => resolve(loginResultValue)
         })
-        nativeProducer.authClient.googleLogin.mockImplementationOnce(() => {
+        nativeProducer.authClient.passwordLogin.mockImplementationOnce(() => {
           reportLoginStarted()
           return loginResult
         })
-        const login = nativeProducer.googleLogin('synthetic-new-google-login')
+        const login = nativeProducer.passwordLogin('user-a@example.test', 'synthetic-password')
         pendingLogin = login
         await loginStarted
         authState = { ...authState, ...loginState }
@@ -1347,11 +1372,11 @@ describe('Desktop environment REST endpoint matching', () => {
     const loginResult = new Promise<typeof loginResultValue>(resolve => {
       finishLogin = () => resolve(loginResultValue)
     })
-    nativeProducer.authClient.googleLogin.mockImplementationOnce(() => {
+    nativeProducer.authClient.passwordLogin.mockImplementationOnce(() => {
       reportLoginStarted()
       return loginResult
     })
-    const login = nativeProducer.googleLogin('synthetic-post-logout-login')
+    const login = nativeProducer.passwordLogin('user-a@example.test', 'synthetic-post-logout-login')
     await loginStarted
     authState = { ...authState, busy: true, authTransitioning: true }
     finishSecondRefresh()

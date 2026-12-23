@@ -63,6 +63,7 @@ export function registerAdminTeamAccessRoutes(router: Router, gateway: K8sGatewa
   registerAdminAgentGrantRoutes(router, gateway, {
     path: '/admin/teams/:teamId/agents',
     idParameter: 'teamId',
+    subjectList: 'teamIds',
     getCurrent: getTeamAgents,
     replace: setTeamAgents,
   })

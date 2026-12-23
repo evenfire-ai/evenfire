@@ -2,11 +2,20 @@ import { type DbClient, pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { hostOwnsCommunicationChannel } from './communicationChannelReader.js'
+import { recheckEmailLinkIfDue } from './externalChannelEmailLinkRecheck.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
+import { enterLookupGate, settleLookup } from './externalChannelLookupPause.js'
 import type {
   ExternalChannelIdentityKey,
+  ExternalChannelLookupOutcome,
   ExternalChannelMediumAdapter,
 } from './externalChannelMediumAdapters.js'
-import { slackAuthTest, slackUsersInfoEmail } from './slackAuthTest.js'
+import {
+  createSlackAuthTestCache,
+  isSlackUserNotFoundError,
+  slackAuthTest,
+  slackUsersInfoEmail,
+} from './slackAuthTest.js'
 import type { ProviderTargetBindingInput } from './workflowApprovalMediumOperationalIdentityService.js'
 import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOperationalIdentityService.js'
 
@@ -27,7 +36,30 @@ const log = rootLogger.child({ module: 'external-channel-identity' })
 const SLACK_EMAIL_SCOPE = 'users:read.email'
 const REMEMBERED_LOOKUP_INTERVAL = "interval '1 day'"
 
-export type ExternalChannelDisableReason = 'user_unlink' | 'admin_removal' | 'retire'
+/** `auth.test` for the sender email lookup only; the admin permission read asks Slack each time. */
+const slackEmailLookupAuthTest = createSlackAuthTestCache()
+
+export type ExternalChannelDisableReason =
+  | 'user_unlink'
+  | 'admin_removal'
+  | 'retire'
+  | 'email_revalidation'
+
+/** Whether an identity that ended with the reason stops a new email link of its key. */
+const BLOCKS_EMAIL_LINK = {
+  user_unlink: true,
+  admin_removal: true,
+  retire: true,
+  email_revalidation: true,
+} as const satisfies Record<ExternalChannelDisableReason, boolean>
+
+/**
+ * The reasons that stop an email link of a key. A person whose identity ended
+ * with one of them links the key again with a code.
+ */
+const EMAIL_LINK_BLOCKING_REASONS: readonly ExternalChannelDisableReason[] = (
+  Object.keys(BLOCKS_EMAIL_LINK) as ExternalChannelDisableReason[]
+).filter(reason => BLOCKS_EMAIL_LINK[reason])
 
 export type ResolveExternalChannelSenderInput = {
   providerUserId: string
@@ -89,23 +121,31 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * mcp-host resolve route. Every provider-specific read goes through `adapter`.
  *
  * The route has already refused a `providerTarget.hostRef` that is not one of
- * the caller's `hostRefs`. In order:
+ * the caller's `hostRefs`. First, an active email link of the key whose last
+ * check is a day old is checked with the provider again
+ * (`recheckEmailLinkIfDue`), so a link that check ends is not found below. Then,
+ * in order:
  *
  * 1. An account row of the conversation whose key column holds the adapter's
  *    key value (Slack: sender id; Teams: lower-case directory object id).
  * 2. An active identity of the adapter's key whose user is active; then a key
- *    blocked by a user or admin unlink answers 404, and a receiving channel
- *    whose `spec.hostRef` is not `providerTarget.hostRef` answers 403.
+ *    whose identity ended with a reason that blocks an email link answers 404,
+ *    and a receiving channel whose `spec.hostRef` is not
+ *    `providerTarget.hostRef` answers 403.
  * 3. A sender remembered for the receiving channel and the adapter's medium.
  *    One that could not be matched answers 404 with no lookup. One whose
  *    matched user was denied gets that user's access checked again and, while
  *    it is denied, answers 403 with no lookup. A lookup is remembered for a
  *    day; one that compared emails is forgotten earlier when a user is added
  *    or given another email.
- * 4. The adapter's lookup and match. A refusal that cannot be remembered
- *    answers 404 with nothing stored; a refusal remembered as `provider_only`
- *    answers 404 and is stored. A message workspace other than the bot's,
- *    a missing scope or a failed lookup writes nothing.
+ * 4. The adapter's lookup and match, unless the channel's lookups are paused:
+ *    then the provider is not asked and the answer is the one of the failure
+ *    that paused them. A missing scope or a failed lookup pauses the channel's
+ *    lookups and stores nothing about the sender. A refusal that cannot be
+ *    remembered, such as a message workspace other than the bot's, answers 404
+ *    with nothing stored; a refusal remembered as `provider_only` answers 404
+ *    and is stored. A Slack answer that the sender is not found or not visible
+ *    is a refusal that is remembered, not a failure.
  * 5. For an email match, the matched user's access check for the receiving
  *    channel (denied: the sender is remembered and the answer is 403; thrown:
  *    nothing written), then one transaction that writes the identity and the
@@ -120,6 +160,27 @@ export async function resolveExternalChannelSender(
   adapter: ExternalChannelMediumAdapter
 ): Promise<ResolveExternalChannelSenderResult> {
   const { hostRef, channel } = receivingChannel(input.providerTarget)
+  const key = adapter.identityKey({
+    providerWorkspaceId: input.providerWorkspaceId,
+    providerUserId: input.providerUserId,
+    providerDirectoryUserId: input.providerDirectoryUserId,
+  })
+  if (channel && key) {
+    await recheckEmailLinkIfDue({
+      adapter,
+      key,
+      resolveChannel: () => channel,
+      gateway: deps.gateway,
+      ownsChannel: () =>
+        hostOwnsCommunicationChannel({
+          gateway: deps.gateway,
+          hostRef,
+          communicationChannelRef: channel.ref,
+        }),
+      conversationId: input.providerChannelId ?? null,
+      serviceUrl: input.serviceUrl ?? null,
+    })
+  }
   const account = await findVerifiedOperationalMediumAccount(
     {
       medium: adapter.medium,
@@ -139,11 +200,6 @@ export async function resolveExternalChannelSender(
     return finishResolve(input, deps, adapter, account.userId, account.communicationChannelRef)
   }
 
-  const key = adapter.identityKey({
-    providerWorkspaceId: input.providerWorkspaceId,
-    providerUserId: input.providerUserId,
-    providerDirectoryUserId: input.providerDirectoryUserId,
-  })
   if (!key) {
     log.warn(
       {
@@ -182,6 +238,10 @@ export async function resolveExternalChannelSender(
     }
   }
 
+  const gate = await enterLookupGate(channel.ref, adapter.medium)
+  if (gate.state === 'paused') {
+    return gate.cause === 'permission_missing' ? PERMISSION_MISSING : LOOKUP_FAILED
+  }
   const lookup = await adapter.lookupSenderEmail({
     gateway: deps.gateway,
     channelNamespace: channel.namespace,
@@ -193,6 +253,12 @@ export async function resolveExternalChannelSender(
     providerDirectoryUserId: input.providerDirectoryUserId,
     providerChannelId: input.providerChannelId,
     serviceUrl: input.serviceUrl,
+  })
+  await settleLookup({
+    ref: channel.ref,
+    medium: adapter.medium,
+    gate,
+    failure: lookupFailure(lookup),
   })
   switch (lookup.kind) {
     case 'failed':
@@ -341,7 +407,7 @@ async function findActiveIdentityUser(
   return (result.rows[0] as { userId: string } | undefined)?.userId ?? null
 }
 
-/** No active identity of the key, and a user or admin unlink disabled one. */
+/** No active identity of the key, and one ended with a reason that blocks an email link. */
 async function isBlockedKey(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
@@ -349,13 +415,13 @@ async function isBlockedKey(
 ): Promise<boolean> {
   const result = await db.query(
     `SELECT bool_or(disabled_at IS NULL) AS "hasActive",
-            bool_or(disabled_reason IN ('user_unlink', 'admin_removal')) AS "hasUnlink"
+            bool_or(disabled_reason = ANY($4::text[])) AS "hasBlockingEnd"
        FROM external_channel_identities
       WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3`,
-    [adapter.medium, key.providerScopeId, key.providerAccountId]
+    [adapter.medium, key.providerScopeId, key.providerAccountId, EMAIL_LINK_BLOCKING_REASONS]
   )
-  const row = result.rows[0] as { hasActive: boolean | null; hasUnlink: boolean | null }
-  return row.hasActive !== true && row.hasUnlink === true
+  const row = result.rows[0] as { hasActive: boolean | null; hasBlockingEnd: boolean | null }
+  return row.hasActive !== true && row.hasBlockingEnd === true
 }
 
 /** What the last lookup of an unlinked sender found, per receiving channel. */
@@ -374,8 +440,8 @@ type SenderLookup =
   | { outcome: 'match_denied'; matchedUserId: string; lookedUpAt: string }
 
 /**
- * Step 3: the sender's row when its lookup is less than a day old, counting
- * this message on it; else null. A row with no outcome was written before
+ * Step 3: the sender's row when its lookup is less than a day old, with this
+ * message as its last seen time; else null. A row with no outcome was written before
  * migration 0165_external_channel_remembered_senders and is not remembered. A
  * row whose lookup compared the email with the users is not remembered once a
  * user was added, or changed email, after that lookup: the sender may match
@@ -393,7 +459,7 @@ async function readRememberedSender(
 ): Promise<RememberedSender | null> {
   const result = await pool.query(
     `UPDATE external_channel_unmatched_senders sender
-        SET attempt_count = sender.attempt_count + 1, last_seen_at = now()
+        SET last_seen_at = now()
       WHERE sender.communication_channel_ref = $1
         AND sender.medium = $2
         AND sender.provider_scope_id = $3
@@ -422,11 +488,10 @@ async function rememberSender(
   await pool.query(
     `INSERT INTO external_channel_unmatched_senders
        (communication_channel_ref, medium, provider_scope_id, provider_account_id,
-        attempt_count, first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id)
-     VALUES ($1, $2, $3, $4, 1, now(), now(), COALESCE($5::timestamptz, now()), $6, $7)
+        first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id)
+     VALUES ($1, $2, $3, $4, now(), now(), COALESCE($5::timestamptz, now()), $6, $7)
      ON CONFLICT (communication_channel_ref, medium, provider_scope_id, provider_account_id)
-     DO UPDATE SET attempt_count = external_channel_unmatched_senders.attempt_count + 1,
-                   last_seen_at = now(),
+     DO UPDATE SET last_seen_at = now(),
                    looked_up_at = EXCLUDED.looked_up_at,
                    outcome = EXCLUDED.outcome,
                    matched_user_id = EXCLUDED.matched_user_id`,
@@ -485,34 +550,57 @@ export async function matchActiveUserByEmail(
   }
 }
 
+/** The part of a lookup outcome that pauses the channel's lookups; null when none does. */
+function lookupFailure(
+  lookup: ExternalChannelLookupOutcome
+): Parameters<typeof settleLookup>[0]['failure'] {
+  switch (lookup.kind) {
+    case 'failed':
+      return { cause: 'failed', retryAfterSeconds: lookup.retryAfterSeconds ?? null }
+    case 'permission_missing':
+      return { cause: 'permission_missing', retryAfterSeconds: null }
+    default:
+      return null
+  }
+}
+
 /** The cause the Slack sender lookup ends with; the caller decides the answer and the write. */
 type SlackLookupOutcome =
   | { kind: 'email'; email: string }
   | { kind: 'no_email' }
+  | { kind: 'sender_not_found' }
   | { kind: 'external_team' }
   | { kind: 'not_email_linkable' }
   | { kind: 'workspace_mismatch' }
   | { kind: 'permission_missing' }
-  | { kind: 'failed' }
+  /** `retryAfterSeconds`: the wait Slack asked for, when it named one. */
+  | { kind: 'failed'; retryAfterSeconds: number | null }
 
 /**
- * Step 4: the bot token of the receiving channel, `auth.test` for its team and
- * scopes (the team must equal the message's workspace `providerScopeId` before
+ * Step 4: the bot token of the receiving channel, `auth.test` (through a short
+ * cache) for its team and scopes (the team must equal the message's workspace `providerScopeId` before
  * `users.info` is called), then `users.info` for the sender's email. Returns
- * one outcome per cause: `failed` (token unreadable or missing, or a Slack call
- * that failed), `workspace_mismatch` (the message's workspace is not the bot's
- * team), `permission_missing` (no `users:read.email` scope), `external_team`
- * (the sender's team is missing or is not the bot's team),
- * `not_email_linkable` (the sender is a guest, a bot or a deactivated account),
- * `no_email` or `email`. Each failure is logged with its provider error code only.
+ * one outcome per cause: `sender_not_found` (Slack answers `user_not_found` or
+ * `user_not_visible` for the sender), `failed` (token unreadable or missing, or
+ * a Slack call that failed for another reason), `workspace_mismatch` (the
+ * message's workspace is not the bot's team), `permission_missing` (no
+ * `users:read.email` scope), `external_team` (the sender's team is missing or is
+ * not the bot's team), `not_email_linkable` (the sender is a guest, a bot or a
+ * deactivated account), `no_email` or `email`. Each failure is logged with its provider error code only.
+ * `signal` ends the Slack calls early, as their own timeouts do.
  */
 export async function lookupSlackSenderEmail(
   gateway: K8sGateway,
   channel: ReceivingChannel,
   providerUserId: string,
-  providerScopeId: string
+  providerScopeId: string,
+  signal: AbortSignal | null
 ): Promise<SlackLookupOutcome> {
-  const failed = (reason: string, err?: unknown): SlackLookupOutcome => {
+  const failed = (
+    reason: string,
+    retryAfterSeconds: number | null,
+    err?: unknown
+  ): SlackLookupOutcome => {
     log.warn(
       {
         communicationChannelRef: channel.ref,
@@ -521,22 +609,22 @@ export async function lookupSlackSenderEmail(
       },
       'slack email lookup failed'
     )
-    return { kind: 'failed' }
+    return { kind: 'failed', retryAfterSeconds }
   }
   let botToken: string | null
   try {
     botToken = await readSlackChannelBotToken(gateway, channel.namespace, channel.name)
   } catch (err) {
-    return failed('bot_token_unreadable', err)
+    return failed('bot_token_unreadable', null, err)
   }
-  if (!botToken) return failed('bot_token_missing')
-  let auth: Awaited<ReturnType<typeof slackAuthTest>>
+  if (!botToken) return failed('bot_token_missing', null)
+  let auth: Awaited<ReturnType<typeof slackEmailLookupAuthTest>>
   try {
-    auth = await slackAuthTest(botToken)
+    auth = await slackEmailLookupAuthTest(botToken, { signal })
   } catch (err) {
-    return failed('auth_test_network_error', err)
+    return failed('auth_test_network_error', null, err)
   }
-  if (!auth.ok) return failed(auth.providerError)
+  if (!auth.ok) return failed(auth.providerError, auth.retryAfterSeconds)
   if (auth.teamId !== providerScopeId) {
     log.warn(
       { communicationChannelRef: channel.ref, workspaceMatch: false },
@@ -549,11 +637,21 @@ export async function lookupSlackSenderEmail(
   }
   let info: Awaited<ReturnType<typeof slackUsersInfoEmail>>
   try {
-    info = await slackUsersInfoEmail(botToken, providerUserId)
+    info = await slackUsersInfoEmail(botToken, providerUserId, { signal })
   } catch (err) {
-    return failed('users_info_network_error', err)
+    return failed('users_info_network_error', null, err)
   }
-  if (!info.ok) return failed(info.providerError)
+  if (!info.ok) {
+    if (!isSlackUserNotFoundError(info.providerError)) {
+      return failed(info.providerError, info.retryAfterSeconds)
+    }
+    // About this sender only, so it must not pause the channel as a failure does.
+    log.warn(
+      { communicationChannelRef: channel.ref, providerError: info.providerError },
+      'slack sender is not visible to the bot'
+    )
+    return { kind: 'sender_not_found' }
+  }
   if (!info.teamId || info.teamId !== auth.teamId) {
     log.warn(
       { communicationChannelRef: channel.ref, teamMatch: false },
@@ -627,7 +725,8 @@ type EmailLinkResult =
 
 /**
  * Thrown inside the match transaction to roll it back when the key has an
- * unlink that its blocked-key check did not see.
+ * ended identity that blocks an email link and that its blocked-key check did
+ * not see.
  */
 class EmailLinkKeyUnlinked extends Error {
   constructor() {
@@ -640,18 +739,24 @@ class EmailLinkKeyUnlinked extends Error {
  * The match transaction, run after the access read passed: the matched user is
  * still active and still has the email the sender was matched by (`email`,
  * compared as `matchActiveUserByEmail` compares it), the key has no active
- * identity and is not blocked, then the key's unmatched rows are deleted, the
- * identity is written with `origin = 'email'` and, in the same transaction, the
- * projected account row of the receiving channel. `linked` carries `created`:
- * false when another request of the same user, by email or by code, wrote the
- * identity first. `held` names the user of an
- * active identity the transaction found, or the other user whose identity won
- * the insert (no row is written for it here); `refused` means no identity and no
- * account row were created: the user is no longer active or no longer has that
- * email, an unlink blocked the key, or no active identity could be read after
- * the insert. In that last case the delete of the unmatched rows still commits.
- * When this call created the identity and the key then shows an unlink that the
- * blocked-key check did not see, everything rolls back, that delete included.
+ * identity and is not blocked, then the identity is written with
+ * `origin = 'email'`, then the projected account row of the receiving channel,
+ * and last the key's unmatched rows are deleted. The locks are taken in the
+ * order `lockExternalChannelIdentityKey` documents: the user row, the key lock,
+ * the identities of the key, the account row, the unmatched rows.
+ *
+ * `held` names the user of an active identity the transaction found. Writers
+ * hold the key lock, so only a process of an earlier release can write an
+ * identity of the key after that read. For that case `linked` carries
+ * `created`, false when an identity of the same user won the insert, and `held`
+ * also names another user whose identity won it (no row is written for it here).
+ *
+ * `refused` means no identity and no account row were created: the user is no
+ * longer active or no longer has that email, an ended identity blocks the key,
+ * or no active identity could be read after the insert. In that last case the
+ * delete of the unmatched rows still commits. When this call created the identity
+ * and the key then shows a blocking end that the blocked-key check did not see,
+ * everything rolls back and the unmatched rows stay.
  *
  * The user row is read `FOR SHARE`: a user whose committed email already differs
  * is refused at once, a change still uncommitted on a user who matches is waited
@@ -678,23 +783,27 @@ async function linkIdentityAndAccountByEmail(params: {
         [userId, params.email]
       )
       if ((user.rowCount ?? 0) === 0) return { kind: 'refused' }
+      await lockExternalChannelIdentityKey(db, adapter.medium, key)
       const rows = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
       const active = rows.find(row => row.disabledAt === null)
       if (active) return { kind: 'held', userId: active.userId }
       if (
         rows.some(
-          row => row.disabledReason === 'user_unlink' || row.disabledReason === 'admin_removal'
+          row =>
+            row.disabledReason !== null && EMAIL_LINK_BLOCKING_REASONS.includes(row.disabledReason)
         )
       ) {
         return { kind: 'refused' }
       }
-      await deleteUnmatchedSendersOfKey(db, adapter, key)
       const { holder, inserted } = await insertIdentity(db, adapter, key, userId, 'email')
-      if (holder === null) return { kind: 'refused' }
-      if (holder !== userId) return { kind: 'held', userId: holder }
-      // The check above locks only the identities that existed then. One that
-      // was created and unlinked since leaves the key free for this insert.
-      if (inserted && (await keyHasUnlink(db, adapter, key))) throw new EmailLinkKeyUnlinked()
+      if (holder !== userId) {
+        await deleteUnmatchedSendersOfKey(db, adapter, key)
+        return holder === null ? { kind: 'refused' } : { kind: 'held', userId: holder }
+      }
+      // The check above locks only the identities that existed then. One that a
+      // process of an earlier release, which takes no key lock, created and
+      // ended since leaves the key free for this insert.
+      if (inserted && (await keyHasBlockingEnd(db, adapter, key))) throw new EmailLinkKeyUnlinked()
       await insertProjectedAccountRow(db, adapter, {
         userId,
         providerUserId: params.providerUserId,
@@ -715,20 +824,21 @@ async function linkIdentityAndAccountByEmail(params: {
         // that row committed before this read: roll back the identity too.
         throw new Error(`${adapter.medium}_email_link_account_row_missing`)
       }
+      await deleteUnmatchedSendersOfKey(db, adapter, key)
       return { kind: 'linked', created: inserted }
     })
   } catch (err) {
     if (!(err instanceof EmailLinkKeyUnlinked)) throw err
     log.warn(
       { communicationChannelRef: params.communicationChannelRef },
-      `${adapter.medium} email link rolled back: the sender was unlinked while it ran`
+      `${adapter.medium} email link rolled back: the sender's link was ended while it ran`
     )
     return { kind: 'refused' }
   }
 }
 
-/** Whether a user or an administrator unlinked an identity of the key. */
-async function keyHasUnlink(
+/** Whether an identity of the key ended with a reason that blocks an email link. */
+async function keyHasBlockingEnd(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
   key: ExternalChannelIdentityKey
@@ -737,9 +847,9 @@ async function keyHasUnlink(
     `SELECT 1
        FROM external_channel_identities
       WHERE medium = $1 AND provider_scope_id = $2 AND provider_account_id = $3
-        AND disabled_reason IN ('user_unlink', 'admin_removal')
+        AND disabled_reason = ANY($4::text[])
       LIMIT 1`,
-    [adapter.medium, key.providerScopeId, key.providerAccountId]
+    [adapter.medium, key.providerScopeId, key.providerAccountId, EMAIL_LINK_BLOCKING_REASONS]
   )
   return (result.rowCount ?? 0) > 0
 }
@@ -751,6 +861,11 @@ type IdentityRow = {
   disabledReason: ExternalChannelDisableReason | null
 }
 
+/**
+ * Every identity of the key, newest first, locked. The caller holds the key
+ * lock (`lockExternalChannelIdentityKey`): a key with no identity has no row to
+ * lock here.
+ */
 export async function selectIdentitiesOfKeyForUpdate(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
@@ -771,13 +886,15 @@ export async function selectIdentitiesOfKeyForUpdate(
 }
 
 /**
- * Inserts an active identity; a concurrent insert of the key wins through the
- * active-key unique index, and the re-select returns whichever user holds it.
- * The re-select locks that row. If another transaction had committed it, a
- * disable of the key waits until this transaction ends, with the account row
- * the caller writes next, if any. If this call inserted it, a disable sees it
- * only once this transaction commits.
- * `inserted` is true when this call created the row.
+ * Inserts an active identity. The caller holds the key lock
+ * (`lockExternalChannelIdentityKey`), so every other writer of the key waits
+ * until the caller's transaction ends, with the account row it writes next. A
+ * process of an earlier release takes no key lock: its concurrent insert of the
+ * key wins through the active-key unique index, and the re-select returns
+ * whichever user holds the key and locks that row.
+ * `inserted` is true when this call created the row. An email link is stamped as
+ * checked now, because the lookup that matched it has just run; a code link is
+ * never checked and keeps no time.
  */
 export async function insertIdentity(
   db: DbClient,
@@ -788,8 +905,8 @@ export async function insertIdentity(
 ): Promise<{ holder: string | null; inserted: boolean }> {
   const insert = await db.query(
     `INSERT INTO external_channel_identities
-       (user_id, medium, provider_scope_id, provider_account_id, origin)
-     VALUES ($1, $2, $3, $4, $5)
+       (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+     VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END)
      ON CONFLICT DO NOTHING`,
     [userId, adapter.medium, key.providerScopeId, key.providerAccountId, origin]
   )
@@ -810,7 +927,8 @@ export async function insertIdentity(
 /**
  * The account row of (conversation, receiving channel) for a user whose
  * identity is still active, `projected = true`. False when a disabler committed
- * after the identity was read.
+ * after the identity was read. It holds the key lock, so a disable of the key
+ * runs before the read below or after the row is written.
  */
 async function projectAccountRow(
   adapter: ExternalChannelMediumAdapter,
@@ -823,6 +941,7 @@ async function projectAccountRow(
   }
 ): Promise<boolean> {
   return withTransaction(async db => {
+    await lockExternalChannelIdentityKey(db, adapter.medium, params.key)
     const identity = await db.query(
       `SELECT 1
          FROM external_channel_identities
@@ -921,6 +1040,10 @@ async function insertProjectedAccountRow(
  * then, for the unlinks (not the retire, whose base path leaves preferences as
  * they are), any preference pointing at a disabled row. Returns the disabled
  * account rows with each row's sender id.
+ *
+ * The caller holds the key lock (`lockExternalChannelIdentityKey`). The account
+ * rows are also locked by ascending id: a channel delete disables some of the
+ * same rows without the key lock, in the same order, so the two cannot deadlock.
  */
 export async function disableExternalChannelIdentityKey(
   db: DbClient,
@@ -942,16 +1065,24 @@ export async function disableExternalChannelIdentityKey(
         AND disabled_at IS NULL`,
     [adapter.medium, key.providerScopeId, key.providerAccountId, reason]
   )
+  const locked = await db.query(
+    `SELECT id
+       FROM workflow_approval_medium_accounts
+      WHERE medium = $1 AND provider_workspace_id = $2 AND ${adapter.accountRowKey.column} = $3
+        AND disabled_at IS NULL
+      ORDER BY id
+        FOR NO KEY UPDATE`,
+    [adapter.medium, key.providerScopeId, key.providerAccountId]
+  )
   const disabled = await db.query(
     `UPDATE workflow_approval_medium_accounts
         SET disabled_at = now(), updated_at = now()
-      WHERE medium = $1 AND provider_workspace_id = $2 AND ${adapter.accountRowKey.column} = $3
-        AND disabled_at IS NULL
+      WHERE id = ANY($1::uuid[])
       RETURNING id,
                 user_id AS "userId",
                 provider_user_id AS "providerUserId",
                 provider_channel_id AS "providerChannelId"`,
-    [adapter.medium, key.providerScopeId, key.providerAccountId]
+    [(locked.rows as Array<{ id: string }>).map(row => row.id)]
   )
   const rows = disabled.rows as Array<{
     id: string
@@ -980,23 +1111,36 @@ export async function clearPreferredAccounts(db: DbClient, accountIds: string[])
 
 /**
  * After a CommunicationChannel is deleted, its active account rows are
- * disabled, preferences pointing at them cleared and its unmatched rows
- * deleted, in one transaction. Identities stay: this function neither reads
- * nor locks one.
+ * disabled, preferences pointing at them cleared, and its unmatched rows and
+ * lookup pauses deleted, in one transaction. Identities stay: this function
+ * neither reads nor locks one, and takes no key lock, because it knows no key
+ * before it reads the rows. It locks the account rows by ascending id, as
+ * `disableExternalChannelIdentityKey` does, so the two cannot deadlock.
  */
 export async function disableCommunicationChannelAccounts(ref: string): Promise<number> {
   return withTransaction(async db => {
-    const disabled = await db.query(
-      `UPDATE workflow_approval_medium_accounts
-          SET disabled_at = now(), updated_at = now()
+    const locked = await db.query(
+      `SELECT id
+         FROM workflow_approval_medium_accounts
         WHERE communication_channel_ref = $1 AND disabled_at IS NULL
-        RETURNING id`,
+        ORDER BY id
+          FOR NO KEY UPDATE`,
       [ref]
     )
-    const ids = (disabled.rows as Array<{ id: string }>).map(row => row.id)
+    const ids = (locked.rows as Array<{ id: string }>).map(row => row.id)
+    await db.query(
+      `UPDATE workflow_approval_medium_accounts
+          SET disabled_at = now(), updated_at = now()
+        WHERE id = ANY($1::uuid[])`,
+      [ids]
+    )
     await clearPreferredAccounts(db, ids)
     await db.query(
       `DELETE FROM external_channel_unmatched_senders WHERE communication_channel_ref = $1`,
+      [ref]
+    )
+    await db.query(
+      `DELETE FROM external_channel_lookup_pauses WHERE communication_channel_ref = $1`,
       [ref]
     )
     return ids.length

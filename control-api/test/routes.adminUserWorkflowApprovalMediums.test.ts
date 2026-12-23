@@ -43,6 +43,7 @@ const mediumSvc = vi.hoisted(() => ({
 const revocationSvc = vi.hoisted(() => ({
   disableIdentityByIdForUser: vi.fn(),
   listActiveIdentitiesWithoutAccount: vi.fn(),
+  listEndedIdentities: vi.fn(),
 }))
 
 vi.mock('../src/services/directory/index.js', () => directorySvc)
@@ -84,9 +85,10 @@ describe('routes/admin user workflow approval media', () => {
     Object.values(mediumSvc).forEach(fn => fn.mockReset())
     Object.values(revocationSvc).forEach(fn => fn.mockReset())
     revocationSvc.listActiveIdentitiesWithoutAccount.mockResolvedValue([])
+    revocationSvc.listEndedIdentities.mockResolvedValue([])
   })
 
-  it('lists identities without an account row next to the account rows', async () => {
+  it('lists identities without an account row and ended identities next to the account rows', async () => {
     const identityId = '22222222-2222-4222-8222-222222222222'
     directorySvc.getAdminUserContext.mockResolvedValue({ id: USER_1 })
     mediumSvc.listVerifiedMediumAccountsWithPreference.mockResolvedValue([])
@@ -97,13 +99,21 @@ describe('routes/admin user workflow approval media', () => {
       createdAt: '2026-12-01T10:00:00.000Z',
     }
     revocationSvc.listActiveIdentitiesWithoutAccount.mockResolvedValue([identity])
+    const ended = {
+      id: '44444444-4444-4444-8444-444444444444',
+      medium: 'teams',
+      reason: 'email_revalidation',
+      endedAt: '2026-12-02T10:00:00.000Z',
+    }
+    revocationSvc.listEndedIdentities.mockResolvedValue([ended])
 
     const listed = await request(app())
       .get(`/admin/users/${USER_1}/workflow-approval-mediums`)
       .expect(200)
 
-    expect(listed.body).toEqual({ items: [], identities: [identity] })
+    expect(listed.body).toEqual({ items: [], identities: [identity], endedIdentities: [ended] })
     expect(revocationSvc.listActiveIdentitiesWithoutAccount).toHaveBeenCalledWith(USER_1)
+    expect(revocationSvc.listEndedIdentities).toHaveBeenCalledWith(USER_1)
   })
 
   it('ends an identity of the user in the path by its id as an administrator removal', async () => {

@@ -6,6 +6,7 @@ import { initDb, withTransaction } from '../src/db.js'
 import {
   PR1_MIGRATION_VERSIONS,
   PR2_MIGRATION_VERSIONS,
+  RUNNER_MIGRATION_VERSIONS,
 } from '../src/migrations/migrationRunner.js'
 import {
   PR1_ONLINE_INDEX_PLAN,
@@ -606,12 +607,12 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     expect(relations.rows).toEqual([])
   })
 
-  it('adds the eight PR2 constraints NOT VALID on a fresh database and validates each after its schema commit', async () => {
+  it('adds the ten planned constraints NOT VALID on a fresh database and validates each after its schema commit', async () => {
     const planned = PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.map(entry => ({
       table: entry.table,
       constraint: entry.constraint,
     }))
-    expect(planned).toHaveLength(8)
+    expect(planned).toHaveLength(10)
     // Liveness: the runner validated every planned constraint once, in order,
     // after the PR1 receipts.
     expect(fresh.pr2Validations.map(({ table, constraint }) => ({ table, constraint }))).toEqual(
@@ -643,10 +644,16 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
 
     // Each version's validations come before its receipt, and after the
     // receipt of the version before it.
-    for (const [index, version] of PR2_MIGRATION_VERSIONS.entries()) {
+    const versionsAfterPr1 = RUNNER_MIGRATION_VERSIONS.slice(PR1_MIGRATION_VERSIONS.length)
+    expect(versionsAfterPr1).toEqual(
+      expect.arrayContaining(
+        PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.map(entry => entry.migrationVersion)
+      )
+    )
+    for (const [index, version] of versionsAfterPr1.entries()) {
       const receipt = fresh.pr2Events.indexOf(`receipt:${version}`)
       expect(receipt, version).toBeGreaterThanOrEqual(0)
-      const previous = index > 0 ? PR2_MIGRATION_VERSIONS[index - 1] : undefined
+      const previous = index > 0 ? versionsAfterPr1[index - 1] : undefined
       const after = previous ? fresh.pr2Events.indexOf(`receipt:${previous}`) : -1
       const ownValidations = PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.filter(
         entry => entry.migrationVersion === version

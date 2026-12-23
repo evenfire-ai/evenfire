@@ -456,8 +456,11 @@ Read the notes for every release you skip over, not only the target release.
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                                                                                                                                                                    |
 | [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.                                                                                                                     |
 | [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then mcp-host and channel-reader close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled. |
+| [Email link recheck](#email-link-recheck)                                                | You upgrade to the release that checks email links of Slack and Teams accounts again (migration `0171_external_channel_link_revalidation`). Roll control-api before control-ui, and roll both back together. A person whose email in Slack or Teams no longer matches their Evenfire email loses the link at their next message or approval decision.                                                                                                                       |
 | [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                       |
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                  |
+| [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                           |
+| [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                 |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply.                                                                                      |
 
 #### Snippet runner Node permissions
@@ -1120,7 +1123,8 @@ Roll the images in this order:
    until every Host pod runs it.
 4. control-ui. Before control-api has rolled, the channel edit page cannot read
    the Slack permission and shows that it cannot verify it, and the user page
-   tab **Approval DMs** shows an error instead of the approval list.
+   tab **Approval DMs** (named **Linked accounts** from the release that checks
+   email links again) shows an error instead of the approval list.
 5. External REST API, then Profile UI. Before control-api and the External REST
    API have rolled, the Profile UI page **Social channels** shows an error
    instead of the approval list.
@@ -1238,7 +1242,7 @@ After the deploy:
 ### Teams directory ids
 
 This section covers the upgrade from v0.14.0 to the release that links Teams
-senders by their Microsoft Entra object id. Against v0.14.0 it adds two
+senders by their Microsoft Entra object id. Against v0.14.0 that change adds two
 migrations, `0169_workflow_approval_link_code_limits` and
 `0170_workflow_approval_medium_directory_user_id`; the migrations from
 `0163_external_channel_identities` to `0168_session_catalog` shipped in
@@ -1358,8 +1362,9 @@ A person links again in one of two ways:
   - the member is not a guest;
   - Teams reports an email for the member, and exactly one active Evenfire
     user has that email, ignoring letter case;
-  - that user can use the channel: its Host is one of their agents, and the
-    channel's `spec.access` names them or one of their teams.
+  - that user can use the channel: its Host is one of their agents, and, unless
+    the channel is open to everyone, its `spec.access` names them or one of
+    their teams.
 
   Evenfire trusts the email that the channel's tenant reports for its members.
   An administrator of that tenant who gives a member the email of an Evenfire
@@ -1442,6 +1447,87 @@ activity has no `serviceUrl`, or whose body does not parse, now gets HTTP 401
 including the service hosts of other Microsoft clouds, or with `http`,
 credentials or a port, gets HTTP 401 `teams_service_url_not_allowed`. The
 reader logs neither refusal. This applies from step 1 of the order above.
+
+### Email link recheck
+
+This section covers the upgrade to the release that checks an email link again
+after it was made. An email link is a Slack or Teams account that control-api
+linked to an Evenfire user because both have the same email. Until this release
+such a link stayed when the email changed later.
+
+Roll the images in this order:
+
+1. control-api. A migration Job applies
+   `0171_external_channel_link_revalidation` before the new image rolls out.
+
+   The migration adds the nullable column `email_checked_at` and the end reason
+   `email_revalidation` to `external_channel_identities`, one action and one
+   target type to `administrative_events`, the table
+   `external_channel_lookup_pauses`, and a default of 1 to `attempt_count` in
+   `external_channel_unmatched_senders`. It then marks an active email link as
+   a code link when the account row that proves that the person confirmed the
+   account with a code still exists, and logs how many links it marked
+   (`codeLinks`). An active row always counts; a disabled one counts only when it
+   was confirmed after the link was made. Without such a row the link stays an
+   email link and is checked. A second run changes nothing.
+
+   It replaces CHECK constraints and a column default, so reads and writes of
+   `external_channel_identities`, `administrative_events` and
+   `external_channel_unmatched_senders` wait from the statement that changes
+   each table until these changes commit. Each lock wait is limited to 10
+   seconds and each statement to 15 seconds. These changes run again after a
+   lock wait that runs out, with the same limits as
+   `0170_workflow_approval_medium_directory_user_id` in
+   [Teams directory ids](#teams-directory-ids).
+
+   The migration then checks the existing rows of `administrative_events`
+   against its two new constraints, each in its own transaction of at most 120
+   seconds. Reads and writes of the table continue meanwhile. If one of these
+   checks fails, the Job fails, and its next run repeats the migration. A
+   rollback does not reverse the migration: there is no down migration.
+
+2. control-ui. The user page tab **Linked accounts**, named **Approval DMs**
+   before this release, needs a list that only the new control-api returns, and
+   shows an error with an older one. Roll control-ui after control-api, and roll
+   both back together.
+
+workflow-approval-request-reader can roll before or after them. Until it runs
+this release, an approval button in Teams does not check the link, because the
+decision carries no service URL. The link is kept, and the person's next Teams
+message checks it.
+
+From the control-api rollout:
+
+- control-api checks an email link at the person's next message or approval
+  decision, and again when a day has passed since the link was made or last
+  checked. No link has a check time after the migration, so the first use of
+  each one is checked. An answer that does not give the person's email counts as
+  a check and keeps the link: one without an email, from another workspace or
+  tenant, with incomplete account data, or saying that the person is not found.
+- The link ends when Slack or Teams reports an email that is not the person's
+  Evenfire email, or reports the account as a guest. For Slack it also ends for
+  a bot or a deactivated account. That message or decision is refused as one
+  from an unlinked account. The account is not linked by email again; the
+  person links it with a code from Profile.
+- The link is also kept when the check cannot be completed: a failed request,
+  a missing `users:read.email` scope, or a Teams request without a usable service
+  URL. The person's next message or decision then asks again, unless lookups
+  through that communication channel are paused.
+- After a failed request or without the scope, control-api sends no email lookup
+  through that communication channel for 60 seconds. When Slack names a wait time
+  in `Retry-After`, that time is used instead, up to 10 minutes. A Slack user the
+  bot cannot see does not pause the channel.
+- A code link is never checked.
+- An account whose link ended because its user was retired is no longer linked
+  by email to another user. It can be linked with a code.
+
+While the previous control-api image serves the migrated schema, from the end of
+the migration Job until the rollout replaces its pod and after a rollback, it
+checks no link, and it can link by email an account whose link ended through a
+check or a retirement. Links that ended stay ended. A link it creates has no
+check time, and an email link that the person confirms with a code through it
+stays an email link, so this release checks both at their next use. The tests
+run that image's statements on the migrated schema; none starts the image.
 
 ### Approval mode in Telegram, Slack and Teams
 
@@ -1641,3 +1727,113 @@ control-api runs one replica with the `Recreate` strategy, so once
 `rollout status` returns no old process is serving. After a rotation because
 the key leaked, the rebuild is also what replaces the titles
 encrypted under the old key in the database.
+
+### Channels open to everyone
+
+The release that adds the setting "Who can talk to this agent" to Slack, Teams
+and Telegram channels changes who gets an agent:
+
+- **New channels are open.** A Slack, Teams or Telegram channel created in the
+  Control UI is set to "Everyone in Evenfire" unless you choose "Only selected
+  members and teams". Creating it gives its agent to every active member, and
+  members who join later get it too, except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+- **Existing channels do not change.** They keep their list, and the upgrade
+  gives an agent to nobody. A channel that an API client creates without
+  `spec.access.mode` also uses a list.
+- **Adding to a list gives the agent.** Adding a person or team to a channel's
+  list in the Control UI also gives them the agent. Giving someone an agent on
+  the agent's, member's or team's page also adds them to the agent's channels that
+  use a list.
+- **Giving an agent to few people again takes two separate steps:** restrict the
+  channel, and revoke the agent on the agent's page. Restricting or deleting a
+  channel takes the agent from nobody.
+- **Opening a channel again gives the agent back to everyone,** also to people
+  you removed earlier. Saving a channel that is already open gives it to nobody.
+- **Invited people** who have not accepted have no account and cannot talk to
+  the agent. They get the agents of the open channels when they accept.
+- **People who join after a channel was restricted** get neither the agent nor a
+  place in the list from that channel. An operator adds them.
+- **No user can be created while Kubernetes does not answer,** except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+  Accepting an invitation, a first sign-in or an API call that creates a user then
+  fails. Try again when the cluster answers.
+- **Check who can create an account before you open a channel.** An account
+  created after the first-run setup receives the agents of the open channels,
+  except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+  Every account later receives the agent of every channel that you open. Not only
+  operators can bring in an account:
+  - A member who is Leader or Inviter of a team can invite any email address, and
+    no operator approves it. Any signed-in member can create a team through the
+    API and is its Leader.
+  - Your OIDC provider creates accounts on a first sign-in when its settings let
+    it. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
+    [control-api README](../../control-api/README.md). Entra ID creates them
+    without that setting.
+
+  If you do not want this for an agent, set all its channels to "Only selected
+  members and teams". A person who is invited to a team that has the agent still
+  gets it through the team.
+
+[Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)
+describes the setting. People link their Slack, Teams or Telegram account as
+before.
+
+Roll out in this order:
+
+1. The CRDs (see [General order](#general-order)). With the earlier
+   CommunicationChannel CRD, the new control-api refuses a save that sets
+   `spec.access.mode` to `workspace` with
+   `409 communication_channel_crd_outdated`, undoes it and gives the agent to
+   nobody. A save that uses a list works.
+2. control-api.
+3. Control UI. Until it is rolled out, the earlier Control UI keeps creating
+   channels with a list. If you give an agent to several people at once there,
+   it can fail for some of them: give it to those again.
+
+Roll control-api back together with Control UI. While an earlier control-api
+runs, an open channel behaves as a channel with a list: only the people and
+teams in its stored list can talk to the agent there, and nobody can when that
+list is empty. Nobody loses the agent, but users created meanwhile do not get
+it. After you roll forward, restrict each open channel and save, then open it
+again and save. This also gives the agent back to people you removed. Saving a
+channel that is already open does not repair it. An open channel that you save in
+the earlier Control UI while the earlier control-api runs becomes a channel with
+a list, and stays one after you roll forward: open it again.
+
+Rolling back only one of the two has more effects:
+
+- **Only control-api.** The new Control UI cannot create a channel for everyone
+  or open one to everyone, because it cannot load how many members would get the
+  agent. It saves a
+  channel's list but reports that the server did not process the access change,
+  and people added there may not have the agent. Giving access on the agent's
+  **Access** tab fails.
+- **Only Control UI.** The earlier channel page does not know the setting. Saving
+  a list there on an open channel leaves the channel open: everyone who has the
+  agent can still talk to it, whatever the list says. To restrict the channel, set
+  `spec.access.mode` to `members` with `kubectl`. The earlier page cannot change
+  the agent of an open channel: control-api refuses the save with
+  [`409 access_change_required`](../crds/communicationchannel.md#change-the-access-through-control-api)
+  and changes nothing.
+
+### Google ID token sign-in removed
+
+`POST /api/v1/auth/google` of external-rest-api no longer exists. Evenfire no
+longer validates a Google ID token that a client sends to it. No client of the
+product used this sign-in by default.
+
+- To sign in with Google, set up Google as the OIDC provider: see "OIDC member
+  sign-in" in the [control-api README](../../control-api/README.md).
+- If your own client calls `POST /api/v1/auth/google`, change it before you
+  upgrade.
+- Accounts that signed in this way stay. Their owners can set a password with
+  **Forgot password**, or sign in through OIDC with the same verified email
+  address. Google as the OIDC provider accepts only Google Workspace accounts.
+- control-api no longer reads `CONTROL_API_GOOGLE_CLIENT_ID`, and external-rest-api
+  no longer reads `EXTERNAL_REST_API_GOOGLE_CLIENT_ID`. Delete them only after both
+  services run the new images: the earlier images do not start without them, so a
+  rollback needs them too.
+- You can delete `GOOGLE_CLIENT_ID` and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` from
+  profile-ui at any time. It does not read them.

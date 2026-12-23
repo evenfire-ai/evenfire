@@ -28,7 +28,6 @@ const liveTeam = vi.hoisted(() => ({ getLiveTeamMembership: vi.fn() }))
 const directory = vi.hoisted(() => ({
   getTeamAgents: vi.fn(),
   getUserAgents: vi.fn(),
-  googleLoginData: vi.fn(),
   requestProfilePasswordReset: vi.fn(),
   searchDirectory: vi.fn(),
   DIRECTORY_SEARCH_MAX_QUERY_LENGTH: 200,

@@ -1,6 +1,6 @@
 import React, { type ReactNode, useState } from 'react'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { HostChannelsTab } from '../HostChannelsTab'
 
 const push = vi.fn()
@@ -15,7 +15,9 @@ vi.mock('next/navigation', () => ({
 }))
 
 vi.mock('next/image', () => ({
-  default: (props: React.ImgHTMLAttributes<HTMLImageElement>) => <img {...props} alt={props.alt || ''} />,
+  default: (props: React.ImgHTMLAttributes<HTMLImageElement>) => (
+    <img {...props} alt={props.alt || ''} />
+  ),
 }))
 
 vi.mock('@lib/api', () => ({
@@ -105,9 +107,7 @@ describe('HostChannelsTab', () => {
     render(<HostChannelsHarness hostName="agent-alpha" />)
 
     await waitFor(() => {
-      expect(
-        screen.getByText('No external channels linked to this agent yet.')
-      ).toBeInTheDocument()
+      expect(screen.getByText('No external channels linked to this agent yet.')).toBeInTheDocument()
     })
   })
 
@@ -147,6 +147,13 @@ describe('HostChannelsTab', () => {
       )
     })
     expect(confirm).toHaveBeenCalledTimes(1)
+    expect(confirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining(
+          "Deleting it does not remove anyone's access to the agent."
+        ),
+      })
+    )
     expect(showToast).toHaveBeenCalledWith('Deleted external channel "support-telegram".', {
       tone: 'success',
     })

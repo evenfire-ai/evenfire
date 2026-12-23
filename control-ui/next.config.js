@@ -192,6 +192,12 @@ const nextConfig = {
         destination: '/users-and-teams/teams/:id/agents',
         permanent: true,
       },
+      // The member tab "Approval DMs" renamed to "Linked accounts".
+      {
+        source: '/users-and-teams/users/:id/approval-dms',
+        destination: '/users-and-teams/users/:id/linked-accounts',
+        permanent: true,
+      },
       { source: '/marketplace', destination: '/marketplace/connectors', permanent: true },
       { source: '/cost-and-usage', destination: '/cost-and-usage/usage', permanent: true },
       {

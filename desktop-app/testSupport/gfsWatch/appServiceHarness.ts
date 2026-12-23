@@ -1,7 +1,10 @@
 import { vi } from 'vitest'
 import { createHash } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AppService } from '../../src/appService.js'
-import { config } from '../../src/config.js'
+import { config, saveDesktopRuntimeConfig } from '../../src/config.js'
 import type { GfsWatchLogger } from '../../src/gfs/watchClient.js'
 import { decodeJwtPayload } from '../../src/gfs/watchProtocol.js'
 import { requestJson } from '../../src/httpClient.js'
@@ -74,11 +77,21 @@ export class AppServiceWatchHarness {
   logs: Array<{ level: string; message: string; meta?: Record<string, unknown> }> = []
   owners = new Map<number, FakeOwner>()
   private originalBaseUrl = config.externalRestApiBaseUrl
+  private originalConfigPath = process.env.CLERUM_DESKTOP_CONFIG_PATH
+  private configDirectory: string | null = null
   /** Answer of `/me` per token; defaults to the token's claims. */
   meAnswer: (token: string) => Promise<SessionMe> = async token => meOf(token)
 
   async start(): Promise<this> {
     await this.server.start()
+    // Password sign-in refuses with `desktop_setup_required` until an environment is saved.
+    this.configDirectory = await mkdtemp(join(tmpdir(), 'evenfire-gfs-watch-config-'))
+    process.env.CLERUM_DESKTOP_CONFIG_PATH = join(this.configDirectory, 'runtime.json')
+    await saveDesktopRuntimeConfig({
+      externalRestApiBaseUrl: this.server.baseUrl,
+      rpcProxyBaseUrl: config.rpcProxyBaseUrl,
+      appName: config.appName,
+    })
     config.externalRestApiBaseUrl = this.server.baseUrl
     const log: GfsWatchLogger = {
       warn: (message, meta) => this.logs.push({ level: 'warn', message, meta }),
@@ -106,7 +119,7 @@ export class AppServiceWatchHarness {
     this.service.bindCurrentChatStore = vi.fn().mockResolvedValue(undefined)
     this.service.authClient = {
       getDesktopEnvironment: vi.fn().mockRejectedValue(new Error('no discovery in tests')),
-      googleLogin: vi.fn(),
+      passwordLogin: vi.fn(),
       getMe: vi.fn((token: string) => this.meAnswer(token)),
       // The auth service mints a token of the same user and auth generation
       // for the target team, as the external team exchange does.
@@ -133,6 +146,9 @@ export class AppServiceWatchHarness {
     } finally {
       await this.server.stop()
       config.externalRestApiBaseUrl = this.originalBaseUrl
+      if (this.originalConfigPath === undefined) delete process.env.CLERUM_DESKTOP_CONFIG_PATH
+      else process.env.CLERUM_DESKTOP_CONFIG_PATH = this.originalConfigPath
+      if (this.configDirectory) await rm(this.configDirectory, { recursive: true, force: true })
       await sleep(5)
     }
   }
@@ -143,8 +159,8 @@ export class AppServiceWatchHarness {
 
   /** The real interactive login: `installAuthenticatedLogin` publishes the token. */
   async login(token: string, me: SessionMe = meOf(token)) {
-    this.service.authClient.googleLogin!.mockResolvedValueOnce({ token, me })
-    const state = await this.service.googleLogin('synthetic-google-id-token')
+    this.service.authClient.passwordLogin!.mockResolvedValueOnce({ token, me })
+    const state = await this.service.passwordLogin('user-a@example.test', 'synthetic-password')
     await this.settle()
     return state
   }

@@ -65,7 +65,6 @@ vi.mock(
 const authMocks = vi.hoisted(() => ({
   getDesktopEnvironment: vi.fn(),
   getMe: vi.fn(),
-  googleLogin: vi.fn(),
   health: vi.fn(),
 }))
 
@@ -134,7 +133,6 @@ vi.mock('../authClient.js', () => ({
   AuthClient: class {
     health = authMocks.health
     getMe = authMocks.getMe
-    googleLogin = authMocks.googleLogin
     getDesktopEnvironment = authMocks.getDesktopEnvironment
   },
 }))
@@ -217,7 +215,6 @@ beforeEach(async () => {
   config.rpcProxyBaseUrl = 'https://rpc.example'
   authMocks.health.mockResolvedValue({ status: 'ok' })
   authMocks.getMe.mockResolvedValue(null)
-  authMocks.googleLogin.mockReset()
   authMocks.getDesktopEnvironment.mockReset()
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   electronMocks.views.length = 0

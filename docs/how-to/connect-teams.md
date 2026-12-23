@@ -199,6 +199,17 @@ create the channel. The secret is stored as `teams-app-password` in a Secret
 named `cc-<channel-name>-credentials` in the `channels` namespace, and is
 write-only: it renders masked and is never returned.
 
+Before you create the channel, set "Who can talk to this agent". Keep "Everyone
+in Evenfire", or choose "Only selected members and teams" and review the list. It
+starts with everyone who has the agent: remove those who should not use the
+channel, and add others. Both options give the agent to people: the first to every active Evenfire member and
+to members who join later, the second to the people and teams you add. Members
+who join later include anyone that a team Leader or Inviter invites, without an
+operator's approval. Some new accounts do not get the agent: see
+[New accounts that do not get the agent](manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+To limit or undo this, see
+[Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels).
+
 Treat the generated `.env` as a secret. Do not paste it into a document, a chat,
 or a screenshot.
 
@@ -263,16 +274,35 @@ spec:
 `Host.spec.channels` at the channel. See the
 [CRD reference](../crds/communicationchannel.md).
 
+The example has no `spec.access`, so nobody can talk to the agent yet. List the
+ids of people and teams in `spec.access.users` and `spec.access.teams`; they
+also need the agent. Before you set `spec.access.mode: workspace` with
+`kubectl`, read
+[Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels):
+it opens the channel but gives the agent to nobody.
+
 ## Confirm your Teams identity
 
 **Teams recognizes most organization accounts automatically.** When you message
 the bot, it looks you up in the conversation. If you are a member of the
 channel's tenant (not a guest account) and the email of your Teams account
 matches the email of your Evenfire profile, the bot recognizes you on your
-first message and no code is needed.
+first message and no code is needed. You must also be able to use the channel:
+you have its agent and, when the channel is for "Only selected members and
+teams", its list names you or one of your teams.
 
-**Otherwise, link the account with a code before trying to chat.** Until the
-account is linked, the agent will not act on your messages.
+Evenfire checks a link made this way again when you send a message or decide an
+approval and a day has passed since the link was made or last checked. The link
+ends when Teams reports another email or a guest account, and you can then link
+the account again only with a code. It stays otherwise. A check that could not
+be completed, for example because a request to Teams failed, is repeated at your
+next message or decision, unless lookups through that channel are paused. A link
+confirmed with a code is not checked.
+
+**Otherwise, link the account once with a code before trying to chat.** You need
+a code when your Teams email differs from your Evenfire email or Teams reports
+none, when you are a guest, or when you or an administrator removed the link.
+Until the account is linked, the agent will not act on your messages.
 
 1. Open **Profile UI > Settings > Social channels > Teams** and choose
    **Connect Teams**. This is a tab under **Settings**, not the
@@ -307,7 +337,7 @@ listed apart, with the tenant id in its **Tenant** column. The person sees it
 in the Profile UI, page **Social channels**, tab **Teams**, under **Linked
 identities without a conversation**, and removes it with **Remove**. An
 administrator sees it in the Control UI, under **Users & Teams**, on the user's
-page, tab **Approval DMs**, under **Identities without a conversation**, and
+page, tab **Linked accounts**, under **Identities without a conversation**, and
 removes it with **Remove**. If the link gained a conversation after the list was
 loaded, **Remove** is refused and the list reloads; the link is then removed
 with that conversation: **Delete connection** in the Profile UI or **Revoke** in

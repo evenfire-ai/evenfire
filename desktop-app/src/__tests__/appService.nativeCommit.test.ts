@@ -21,9 +21,9 @@ describe('AppService native auth and environment commit ordering', () => {
       role: 'member',
     }
     service.authClient = {
-      googleLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
     } as never
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const app = service as unknown as {
       gfsScopeIdentity: {
         ownerId: string
@@ -79,7 +79,7 @@ describe('AppService native auth and environment commit ordering', () => {
     const { service, runtimeConfig, restA, restB } = await createNativeCommitTestHarness()
     const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      googleLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
     } as never
     const setupRequest = vi.fn().mockResolvedValue({
       valid: true,
@@ -95,7 +95,7 @@ describe('AppService native auth and environment commit ordering', () => {
     }
     serviceInternals.memberRegistrationServiceClient = { completeDesktopSetup: setupRequest }
 
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const runtimeBeforeSetup = runtimeConfig.getDesktopRuntimeConfigState()
     const generationBeforeSetup = serviceInternals.getSessionGeneration()
     const gfsScopeBeforeSetup = service.gfsScopeIdentity
@@ -123,7 +123,7 @@ describe('AppService native auth and environment commit ordering', () => {
     }>()
     const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      googleLogin: vi.fn(() => {
+      passwordLogin: vi.fn(() => {
         loginStarted.resolve()
         return loginResponse.promise
       }),
@@ -135,7 +135,7 @@ describe('AppService native auth and environment commit ordering', () => {
     }
     serviceInternals.memberRegistrationServiceClient = { completeDesktopSetup: setupRequest }
 
-    const login = service.googleLogin('synthetic-google-token')
+    const login = service.passwordLogin('user-a@example.test', 'synthetic-password')
     await loginStarted.promise
     const generationDuringLogin = service.getSessionGeneration()
     const setupOutcome = await serviceInternals
@@ -164,7 +164,7 @@ describe('AppService native auth and environment commit ordering', () => {
     const { service } = await createNativeCommitTestHarness()
     const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      googleLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
     } as never
     const setupRequest = vi.fn().mockResolvedValue({
       valid: true,
@@ -185,7 +185,7 @@ describe('AppService native auth and environment commit ordering', () => {
       commitCount += 1
       if (commitCount === 2) {
         app.withNativeAuthEnvironmentCommit = originalCommit
-        await service.googleLogin('synthetic-login-before-setup-dispatch')
+        await service.passwordLogin('user-a@example.test', 'synthetic-login-before-setup-dispatch')
       }
       return originalCommit(operation)
     }
@@ -208,7 +208,7 @@ describe('AppService native auth and environment commit ordering', () => {
     }>()
     const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      googleLogin: vi.fn(() => {
+      passwordLogin: vi.fn(() => {
         loginStarted.resolve()
         return loginResponse.promise
       }),
@@ -224,7 +224,7 @@ describe('AppService native auth and environment commit ordering', () => {
       expectedSessionGeneration: number
     ) => Promise<unknown>
     const expectedGeneration = service.getSessionGeneration()
-    const login = service.googleLogin('synthetic-google-token')
+    const login = service.passwordLogin('user-a@example.test', 'synthetic-password')
     await loginStarted.promise
     const generationDuringLogin = service.getSessionGeneration()
 
@@ -264,9 +264,9 @@ describe('AppService native auth and environment commit ordering', () => {
     const releaseLogin = deferred<void>()
     let handoffRequestRest = ''
     service.authClient = {
-      googleLogin: vi.fn(async (token: string) => {
+      passwordLogin: vi.fn(async (email: string) => {
         const requestRest = runtimeConfig.config.externalRestApiBaseUrl
-        if (token === 'handoff-login') {
+        if (email === 'user-b@example.test') {
           handoffRequestRest = requestRest
           loginStarted.resolve()
           await releaseLogin.promise
@@ -277,12 +277,13 @@ describe('AppService native auth and environment commit ordering', () => {
         return { token: 'synthetic-session-a', me: { id: 'user-a' } }
       }),
     } as never
-    await service.googleLogin('initial-login')
+    await service.passwordLogin('user-a@example.test', 'initial-login')
 
     let handoffLogin: Promise<unknown> | null = null
     const selectReal = runtimeConfig.selectDesktopRuntimeConfigOption.bind(runtimeConfig)
     vi.spyOn(runtimeConfig, 'selectDesktopRuntimeConfigOption').mockImplementation(async id => {
-      if (id === optionB.id) handoffLogin = service.googleLogin('handoff-login')
+      if (id === optionB.id)
+        handoffLogin = service.passwordLogin('user-b@example.test', 'handoff-login')
       await selectReal(id)
     })
 

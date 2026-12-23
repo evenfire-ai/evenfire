@@ -506,7 +506,8 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
   beforeEach(async () => {
     await pool.query(
       `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, notification_deliveries, user_agents,
                 team_agents, team_members, teams, user_workflow_triggers,
                 workflow_approval_provider_events, workflow_approval_trigger_intents,
@@ -522,7 +523,11 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
     gatewayFake = createTeamsGatewayFake()
     recordedGateway = createRecordedGateway(gatewayFake)
     gatewayFake.setSecret(NS, TEAMS_FIXTURE.teamsSecretName, teamsFixtureSecretData())
-    gatewayFake.setSecret(NS, TEAMS_FIXTURE.slackSecretName, slackFixtureSecretData())
+    gatewayFake.setSecret(
+      NS,
+      TEAMS_FIXTURE.slackSecretName,
+      slackFixtureSecretData(`xoxb-fixture-${randomUUID()}`)
+    )
     gatewayFake.setChannel(teamsFixtureChannel({ accessUsers: [] }))
     gatewayFake.setChannel(slackFixtureChannel({ accessUsers: [] }))
     app = buildApp()
@@ -617,9 +622,10 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
     const disabledReason = options.disabledReason ?? null
     const { rows } = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at,
           disabled_at, disabled_reason)
-       VALUES ($1, $2, $3, $4, $5, CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $6)
+       VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END,
+               CASE WHEN $6::text IS NULL THEN NULL ELSE now() END, $6)
        RETURNING id`,
       [userId, medium, info.workspace, info.accountId, options.origin ?? 'code', disabledReason]
     )
@@ -1281,6 +1287,63 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
         statements.some(statement => statement.text.includes('external_channel_identities'))
       ).toBe(true)
     })
+  })
+
+  describe('link and unlink on an open channel', () => {
+    it.each(['teams', 'slack'] as const)(
+      'a %s link and its unlink write the conversation and keep the access mode',
+      async medium => {
+        const info = mediumInfo(medium)
+        const user = await insertUser(`open-${medium}`)
+        await grantHost(user.id)
+        const access = { mode: 'workspace', users: [], teams: [] }
+        const channel = medium === 'teams' ? teamsFixtureChannel() : slackFixtureChannel()
+        gatewayFake.setChannel({ ...channel, spec: { ...channel.spec, access } })
+        const storedSpec = () =>
+          gatewayFake.getChannel(NS, info.channelName)?.spec as Record<string, unknown>
+        const linkedSenders = () =>
+          ((storedSpec()[medium] ?? []) as Array<{ userIds?: string[] }>).flatMap(
+            group => group.userIds ?? []
+          )
+        const session = await createMediumLinkSession({
+          userId: user.id,
+          medium,
+          providerWorkspaceId: info.workspace,
+          communicationChannelRef: info.ref,
+        })
+        const sender =
+          medium === 'teams'
+            ? teamsReaderEnrollmentIdentity()
+            : {
+                providerUserId: SLACK_SENDER,
+                providerWorkspaceId: WORKSPACE,
+                providerChannelId: SLACK_CONV,
+                providerChannelType: 'im',
+              }
+
+        const linked = await request(app)
+          .post('/workflow-approval-mediums/link-sessions/confirm')
+          .set('Authorization', `Bearer ${resolveToken()}`)
+          .send({
+            ...sender,
+            nonce: session.nonce,
+            medium,
+            communicationChannelRef: info.ref,
+          })
+        expect(linked.status).toBe(200)
+        expect(linkedSenders()).toEqual([sender.providerUserId])
+        expect(storedSpec().access).toEqual(access)
+
+        testState.externalUserId = user.id
+        const { rows } = await pool.query<{ id: string }>(
+          `SELECT id FROM workflow_approval_medium_accounts WHERE user_id = $1`,
+          [user.id]
+        )
+        await request(app).delete(`/external/workflow-approval-mediums/${rows[0]!.id}`).expect(204)
+        expect(linkedSenders()).toEqual([])
+        expect(storedSpec().access).toEqual(access)
+      }
+    )
   })
 
   describe('administrator removal route: disableVerifiedMediumAccount', () => {

@@ -10,17 +10,22 @@
 // (`user.profile.email` from `workspace.users`, and `user.team_id`).
 // `chat.postMessage` and `chat.update` accept channel-reader's status messages
 // and replies, and log the reply class of each post (a context read failure
-// reply or `other`). `conversations.history` and `conversations.replies`
-// answer channel-reader's context read of a mention from `context` in
-// envelopes.json, and users.info also answers its lookups of the senders mcp-host
-// did not classify (logged with the user id and the HTTP method). Any other
-// method is an unknown_method answer.
+// reply or `other`); `chat.postEphemeral` accepts its notices to a sender it
+// refuses. `conversations.history` and `conversations.replies` answer
+// channel-reader's context read of a mention from `context` in envelopes.json,
+// and users.info also answers its lookups of the senders mcp-host did not
+// classify (logged with the user id and the HTTP method). Any other method is an
+// unknown_method answer.
 //
 // `node server.cjs replay <runEpochSeconds>` is run inside the pod with
 // `kubectl exec`. It POSTs every envelope of envelopes.json, in order, to the
 // approval reader's Slack target route of the app that received it, signed
 // with that app's signing secret, and prints one JSON document with the
 // reader's answer to each delivery.
+//
+// `node server.cjs admission <runEpochSeconds> <number>` is run the same way. It
+// sends one message of the fixture's second person (`admission`) and prints the
+// reader's answer; it exits 1 when the reader did not hand the message off.
 //
 // Inputs:
 //   FIXTURE_PATH  envelopes.json (ConfigMap)
@@ -491,28 +496,72 @@ async function replay(fixture, appsConfig, runEpoch, post = postSigned) {
   }
 }
 
-// The `channel`, `ts`, `thread_ts` and `text` arguments of a Web API call,
-// from a form or a JSON body.
+// The payload of the second person's message <number> (1 to 9): the fixture's
+// payload with a time and ids of its own, so no message repeats another.
+function admissionPayload(fixture, number) {
+  if (!Number.isInteger(number) || number < 1 || number > 9) {
+    throw new Error(`message number must be 1 to 9, got ${number}`)
+  }
+  const payload = structuredClone(fixture.admission.payload)
+  const next = value => value.replace(/\d$/, String(number))
+  payload.event_id = next(payload.event_id)
+  payload.event_time += number
+  for (const key of ['ts', 'event_ts']) {
+    const [seconds, fraction] = payload.event[key].split('.')
+    payload.event[key] = `${Number(seconds) + number}.${fraction}`
+  }
+  payload.event.client_msg_id = next(payload.event.client_msg_id)
+  return payload
+}
+
+async function sendAdmissionMessage(fixture, appsConfig, runEpoch, number, post = postSigned) {
+  const { app } = fixture.admission
+  const payload = shiftEnvelope(admissionPayload(fixture, number), fixture.fixtureEpochSeconds, runEpoch)
+  const answer = await post(
+    webhookUrl(appsConfig, app),
+    appsConfig.apps[app].signingSecret,
+    Buffer.from(JSON.stringify(payload))
+  )
+  return {
+    number,
+    app,
+    providerEventId: slackProviderEventId(payload),
+    status: answer.status,
+    body: answer.body,
+    verdict: readerVerdict(answer.status, answer.body),
+  }
+}
+
+// The `channel`, `ts`, `thread_ts`, `text` and `user` arguments of a Web API
+// call, from a form or a JSON body.
 function messageTarget(headers, rawBody) {
   const type = String(headers['content-type'] || '').toLowerCase()
   const text = rawBody.toString('utf8')
   const fields = type.startsWith('application/json')
     ? JSON.parse(text)
     : Object.fromEntries(new URLSearchParams(text))
-  return { channel: fields.channel, ts: fields.ts, thread_ts: fields.thread_ts, text: fields.text }
+  return {
+    channel: fields.channel,
+    ts: fields.ts,
+    thread_ts: fields.thread_ts,
+    text: fields.text,
+    user: fields.user,
+  }
 }
 
-// chat.postMessage and chat.update, as Slack answers an app it knows; any other
-// caller gets invalid_auth. channel-reader needs both to work: when its status
-// message fails, it sends the message to the Host a second time and waits for
-// the model's answer (channel-reader/src/main.ts, the progress_flow_failed
-// branch). The messages of one channel and user are handled in order, so that
-// wait would hold back the `Provider Event:` lines the lane counts.
+// chat.postMessage, chat.update and chat.postEphemeral, as Slack answers an app it
+// knows; any other caller gets invalid_auth. Slack answers chat.postEphemeral
+// with `message_ts` and no channel; its log line also names the user who sees it.
+// channel-reader posts its status message with chat.postMessage and edits it with
+// chat.update (channel-reader/src/main.ts, handleMessageWithProgress).
 function chatAnswer(fixture, appsConfig, method, headers, rawBody, nextTs) {
   const { app, body } = authTestAnswer(fixture, appsConfig, tokenFromRequest(headers, rawBody))
   if (!app) return { app, body }
   const target = messageTarget(headers, rawBody)
   const { channel = fixture.workspace.channelId, ts } = target
+  if (method === 'chat.postEphemeral') {
+    return { app, channel, threadTs: target.thread_ts, user: target.user, body: { ok: true, message_ts: nextTs() } }
+  }
   return {
     app,
     channel,
@@ -522,7 +571,7 @@ function chatAnswer(fixture, appsConfig, method, headers, rawBody, nextTs) {
   }
 }
 
-const CHAT_METHODS = new Set(['chat.postMessage', 'chat.update'])
+const CHAT_METHODS = new Set(['chat.postMessage', 'chat.update', 'chat.postEphemeral'])
 
 // runEpoch is the epoch `replay` shifts the deliveries with; the context
 // reads shift their history with it. The pod always passes it (RUN_PATH is
@@ -577,12 +626,14 @@ function serve(fixture, appsConfig, port, runEpoch) {
         } catch (err) {
           console.log(JSON.stringify({ event, error: err.name }))
         }
-        // The channel, thread and reply class only: never the text.
+        // The channel, thread, reply class and, for a notice, the user who sees it
+        // only: never the text.
         const line = { event, app: answer.app, ok: answer.body.ok }
         if (answer.app) {
           line.channel = answer.channel
           if (answer.threadTs) line.thread_ts = answer.threadTs
           if (event === 'chat.postMessage') line.replyClass = answer.replyClass
+          if (event === 'chat.postEphemeral') line.user = answer.user
         }
         console.log(JSON.stringify(line))
         body = answer.body
@@ -627,7 +678,7 @@ function serve(fixture, appsConfig, port, runEpoch) {
 }
 
 async function main(argv) {
-  const [command = 'serve', runEpochArg] = argv
+  const [command = 'serve', runEpochArg, numberArg] = argv
   const fixture = readJson(requireEnv('FIXTURE_PATH'))
   const appsConfig = validateAppsConfig(readJson(requireEnv('APPS_PATH')))
   if (command === 'serve') {
@@ -644,7 +695,16 @@ async function main(argv) {
     process.stdout.write(`${JSON.stringify(result)}\n`)
     return
   }
-  throw new Error(`unknown command ${command}; expected serve or replay`)
+  if (command === 'admission') {
+    if (!/^\d+$/.test(String(runEpochArg || '')) || !/^\d+$/.test(String(numberArg || ''))) {
+      throw new Error('usage: server.cjs admission <runEpochSeconds> <number>')
+    }
+    const record = await sendAdmissionMessage(fixture, appsConfig, Number(runEpochArg), Number(numberArg))
+    process.stdout.write(`${JSON.stringify(record)}\n`)
+    if (record.verdict !== 'handoff') process.exitCode = 1
+    return
+  }
+  throw new Error(`unknown command ${command}; expected serve, replay or admission`)
 }
 
 if (require.main === module) {
@@ -664,6 +724,7 @@ module.exports = {
   requestFields,
   readerVerdict,
   replay,
+  sendAdmissionMessage,
   serve,
   shiftEnvelope,
   signSlackRequest,

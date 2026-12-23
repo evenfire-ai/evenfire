@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import bcrypt from 'bcryptjs'
+import type { K8sGateway } from '../../k8s.js'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import {
   createControlAdminEmailChangeRequest,
@@ -37,7 +38,7 @@ function readString(value: unknown): string {
 const ADMIN_PASSWORD_MIN_LENGTH = 8
 const ADMIN_PASSWORD_MAX_LENGTH = 256
 
-export function createAdminControlAdminsRouter(): Router {
+export function createAdminControlAdminsRouter(gateway: K8sGateway): Router {
   const router = Router()
 
   router.get('/admin/settings/me', async (req: UiAuthedRequest, res, next) => {
@@ -551,6 +552,7 @@ export function createAdminControlAdminsRouter(): Router {
         )
 
       const result = await provisionMemberFromAdmin({
+        gateway,
         adminId,
         operatorSub: currentAdminId,
         teamAssignments,

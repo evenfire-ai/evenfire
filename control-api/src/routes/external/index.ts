@@ -32,7 +32,7 @@ export function createExternalRouter(gateway: K8sGateway): Router {
   router.use(createExternalSessionCatalogRouter())
   router.use(createExternalUsersRouter(gateway))
   router.use(createExternalTeamsRouter(gateway))
-  router.use(createExternalInvitationsRouter())
+  router.use(createExternalInvitationsRouter(gateway))
   router.use(createExternalMembersRouter())
   router.use(createExternalDirectoryRouter())
   router.use(createExternalSharedFilesystemsRouter(gateway))
@@ -45,7 +45,7 @@ export function createExternalRouter(gateway: K8sGateway): Router {
   router.use(createExternalWorkflowApprovalMediumsRouter(gateway))
   router.use(createExternalWorkflowsRouter(gateway))
   router.use(createExternalOauthGrantsRouter())
-  router.use(createExternalOidcProfileFlowRouter())
+  router.use(createExternalOidcProfileFlowRouter(gateway))
   router.use(createExternalOidcDesktopSignInRouter())
   return router
 }

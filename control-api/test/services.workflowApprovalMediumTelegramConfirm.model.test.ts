@@ -88,14 +88,12 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-vi.mock('../src/services/directory/index.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/services/directory/index.js')>()
+vi.mock('../src/services/directory/index.js', () => {
   const record = (call: string) => {
     if (!model.directory) throw new Error('model_directory_not_bound')
     model.directory(call)
   }
   return {
-    ...actual,
     getUserAgents: async (userId: string) => {
       record(`getUserAgents ${userId}`)
       return { agentNames: [model.HOST_A, model.HOST_B] }

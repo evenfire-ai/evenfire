@@ -10,6 +10,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import type { Logger } from '../src/observability/logger.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS } from '../src/services/advisoryLockClasses.js'
 import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
 import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
@@ -38,7 +39,9 @@ import './realPostgres.requirement.ts'
 // `users.info` call until all racing resolves have arrived, so each one has
 // passed steps 1-3 before any writes. For the writes, a separate client holds
 // a SHARE ROW EXCLUSIVE lock on the written table until both writers wait on
-// it (`pg_locks`), so both insert at the same moment after the release.
+// it (`pg_locks`), so both insert at the same moment after the release. Two
+// email links of one key do not both reach the insert: one waits there and the
+// other waits for the key lock that the first one holds.
 
 const routeTestState = vi.hoisted(() => ({
   databasePool: null as unknown,
@@ -94,7 +97,6 @@ const NS = 'channels'
 const SENDER = 'U0SENDER1'
 const CONV = 'D0CONV1'
 const CONV2 = 'D0CONV2'
-const BOT_TOKEN = 'xoxb-fixture-token'
 // Every hold ends well inside the 3 s Slack fetch timeout (slackAuthTest.ts).
 const WAIT_TIMEOUT_MS = 2000
 
@@ -113,6 +115,7 @@ type SlackFake = {
   usersInfoStatus: number
   email: string | null
   senderTeamId: string | null
+  botToken: string
   authCalls: number
   usersInfoCalls: number
 }
@@ -156,6 +159,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     usersInfoStatus: 200,
     email: null,
     senderTeamId: WORKSPACE,
+    botToken: '',
     authCalls: 0,
     usersInfoCalls: 0,
   }
@@ -180,7 +184,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       }
     },
     async getSecret() {
-      return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
+      return { data: { 'slack-bot-token': Buffer.from(slack.botToken).toString('base64') } }
     },
     async listResource() {
       return []
@@ -285,7 +289,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
   beforeEach(async () => {
     await pool.query(
       `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, user_agents, users CASCADE`
     )
     Object.assign(slack, {
@@ -295,6 +300,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       usersInfoStatus: 200,
       email: null,
       senderTeamId: WORKSPACE,
+      // The service keeps an `auth.test` answer per token for a minute.
+      botToken: `xoxb-fixture-${randomUUID()}`,
       authCalls: 0,
       usersInfoCalls: 0,
     })
@@ -446,6 +453,20 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     return transaction
   }
 
+  /** Backend pids of this database waiting for the lock of an identity key. */
+  async function keyLockWaiters(): Promise<number[]> {
+    const { rows } = await pool.query<{ pid: number }>(
+      `SELECT l.pid
+         FROM pg_locks l
+         JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE l.locktype = 'advisory' AND l.classid = $1::bigint::oid AND NOT l.granted
+          AND a.datname = current_database()
+        ORDER BY l.pid`,
+      [EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS]
+    )
+    return rows.map(row => row.pid)
+  }
+
   /** Backend pids of this database waiting for a lock on `table`. */
   async function lockWaiters(table: string): Promise<number[]> {
     const { rows } = await pool.query<{ pid: number }>(
@@ -471,17 +492,23 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     return rows.map(row => row.pid)
   }
 
+  // An email link checked now: a resolve asks the provider nothing about it.
   async function seedIdentity(userId: string): Promise<void> {
     await pool.query(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin)
-       VALUES ($1, 'slack', $2, $3, 'email')`,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+       VALUES ($1, 'slack', $2, $3, 'email', now())`,
       [userId, WORKSPACE, SENDER]
     )
   }
 
-  async function seedRow(userId: string, ref: string, conv: string): Promise<string> {
-    const { rows } = await pool.query<{ id: string }>(
+  async function seedRow(
+    userId: string,
+    ref: string,
+    conv: string,
+    db: Pick<PoolClient, 'query'> = pool
+  ): Promise<string> {
+    const { rows } = await db.query<{ id: string }>(
       `INSERT INTO workflow_approval_medium_accounts
          (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
           communication_channel_ref, verified_at)
@@ -581,11 +608,15 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
   }
 
   /**
-   * Runs an email link through slack-a up to its delete of the key's unmatched
-   * rows, which is after it read that the key has no identity, runs `meanwhile`
-   * there and lets the link finish.
+   * Runs an email link through slack-a up to its identity insert, which is
+   * after it read that the key has no identity, commits what `meanwhile` writes
+   * there and lets the link finish. The link holds the key lock, so `meanwhile`
+   * stands for a process of an earlier release, which takes none: it writes
+   * with plain statements on the client that holds the insert back.
    */
-  async function emailLinkDuring(meanwhile: () => Promise<void>): Promise<RouteResult> {
+  async function emailLinkDuring(
+    meanwhile: (client: PoolClient) => Promise<void>
+  ): Promise<RouteResult> {
     await pool.query(
       `INSERT INTO external_channel_unmatched_senders
          (communication_channel_ref, medium, provider_scope_id, provider_account_id,
@@ -593,28 +624,25 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
        VALUES ($1, 'slack', $2, $3, 1, now(), now(), now())`,
       [`${NS}/slack-b`, WORKSPACE, SENDER]
     )
-    const unmatchedHolder = await openTransaction()
+    const insertHolder = await openTransaction()
     let linkSettled: Promise<unknown> = Promise.resolve()
     try {
-      const held = await unmatchedHolder.client.query(
-        `SELECT 1 FROM external_channel_unmatched_senders
-          WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
-            FOR UPDATE`,
-        [WORKSPACE, SENDER]
+      // Holds back the insert; the link's reads and row locks of the table pass.
+      await insertHolder.client.query(
+        `LOCK TABLE external_channel_identities IN SHARE ROW EXCLUSIVE MODE`
       )
-      expect(held.rowCount).toBe(1)
       const linking = resolve('slack-a')
       linkSettled = Promise.allSettled([linking])
       await waitFor(
-        async () => (await blockedBy(unmatchedHolder.pid)).length === 1,
-        "the email link waiting at the delete of the key's unmatched rows"
+        async () => (await blockedBy(insertHolder.pid)).length === 1,
+        'the email link waiting at its identity insert'
       )
       expect(slack.usersInfoCalls).toBe(1)
-      await meanwhile()
-      await unmatchedHolder.rollback()
+      await meanwhile(insertHolder.client)
+      await insertHolder.commit()
       return await linking
     } finally {
-      await unmatchedHolder.rollback()
+      await insertHolder.rollback()
       await linkSettled
     }
   }
@@ -677,13 +705,14 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
   /**
    * Starts every resolve at once, parks their `users.info` calls until all
    * arrived, then lets them write together: the written table is locked on a
-   * separate client until every resolve waits on it. Returns the results and
-   * the waiting backend pids (one per pool client).
+   * separate client until every resolve waits on it or on the key lock. Returns
+   * the results, the waiting backend pids (one per pool client) and those of
+   * them that waited on the key lock.
    */
   async function race(
     calls: Array<() => Promise<RouteResult>>,
     writtenTable: string
-  ): Promise<{ results: RouteResult[]; waiters: number[] }> {
+  ): Promise<{ results: RouteResult[]; waiters: number[]; keyWaiters: number[] }> {
     holdUsersInfo()
     const pending = calls.map(call => call())
     const settled = Promise.allSettled(pending)
@@ -693,12 +722,14 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       lock = await lockTable(writtenTable)
       releaseUsersInfo()
       let waiters: number[] = []
+      let keyWaiters: number[] = []
       await waitFor(async () => {
-        waiters = await lockWaiters(writtenTable)
+        keyWaiters = await keyLockWaiters()
+        waiters = [...(await lockWaiters(writtenTable)), ...keyWaiters]
         return waiters.length === calls.length
-      }, `${calls.length} writers waiting on ${writtenTable}`)
+      }, `${calls.length} writers waiting on ${writtenTable} or the key lock`)
       await lock.commit()
-      return { results: await Promise.all(pending), waiters }
+      return { results: await Promise.all(pending), waiters, keyWaiters }
     } finally {
       releaseUsersInfo()
       await lock?.rollback()
@@ -712,13 +743,15 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     addChannel('slack-b', [ana])
     slack.email = 'ana@example.test'
 
-    const { results, waiters } = await race(
+    const { results, waiters, keyWaiters } = await race(
       [() => resolve('slack-a'), () => resolve('slack-b')],
       'external_channel_identities'
     )
 
     expect(results).toEqual([resolved(ana), resolved(ana)])
     expect(new Set(waiters).size).toBe(2)
+    // One link waited at the insert; the other waited for the key lock.
+    expect(keyWaiters).toHaveLength(1)
     expect(slack.usersInfoCalls).toBe(2)
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
@@ -769,7 +802,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await accounts()).toEqual([])
   })
 
-  it('concurrent messages through one channel with no match write one unmatched row counted twice after two lookups', async () => {
+  it('concurrent messages through one channel with no match write one unmatched row after two lookups', async () => {
     addChannel('slack-a', [])
     slack.email = 'nobody@example.test'
 
@@ -784,7 +817,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        attempt_count: 2,
+        attempt_count: 1,
       },
     ])
     expect(await identities()).toEqual([])
@@ -1219,77 +1252,44 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(slack.usersInfoCalls).toBe(0)
   })
 
-  it("an email link that started before the key's first identity was unlinked writes nothing and answers 404", async () => {
-    const ana = await insertUser('ana@example.test')
-    addChannel('slack-a', [ana])
-    addChannel('slack-b', [ana])
-    slack.email = 'ana@example.test'
-    const unlinked = [
-      { user_id: ana, origin: 'code', disabled_reason: 'user_unlink', active: false },
-    ]
+  it.each(['user_unlink', 'admin_removal', 'retire', 'email_revalidation'])(
+    "an email link that started before the key's first identity was written and ended with %s writes nothing and answers 404",
+    async reason => {
+      const ana = await insertUser('ana@example.test')
+      addChannel('slack-a', [ana])
+      addChannel('slack-b', [ana])
+      slack.email = 'ana@example.test'
+      const ended = [{ user_id: ana, origin: 'code', disabled_reason: reason, active: false }]
 
-    const linked = await emailLinkDuring(async () => {
-      await pool.query(
-        `INSERT INTO external_channel_identities
-           (user_id, medium, provider_scope_id, provider_account_id, origin)
-         VALUES ($1, 'slack', $2, $3, 'code')`,
-        [ana, WORKSPACE, SENDER]
-      )
-      const accountId = await seedRow(ana, `${NS}/slack-b`, CONV2)
-      await expect(
-        disableVerifiedMediumAccountWithTelegramAssociations({ gateway, userId: ana, accountId })
-      ).resolves.toBe(true)
-      expect(await identities()).toEqual(unlinked)
-    })
+      const linked = await emailLinkDuring(async client => {
+        await client.query(
+          `INSERT INTO external_channel_identities
+             (user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
+              disabled_reason)
+           VALUES ($1, 'slack', $2, $3, 'code', now(), $4)`,
+          [ana, WORKSPACE, SENDER, reason]
+        )
+        const accountId = await seedRow(ana, `${NS}/slack-b`, CONV2, client)
+        await client.query(
+          `UPDATE workflow_approval_medium_accounts SET disabled_at = now() WHERE id = $1`,
+          [accountId]
+        )
+      })
 
-    expect(linked).toEqual(NOT_FOUND)
-    expect(await identities()).toEqual(unlinked)
-    expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
-      ['channels/slack-b', false],
-    ])
-    // The link's delete of the unmatched rows was rolled back with its insert.
-    expect(await unmatched()).toEqual([
-      { communication_channel_ref: 'channels/slack-b', attempt_count: 1 },
-    ])
+      expect(linked).toEqual(NOT_FOUND)
+      expect(await identities()).toEqual(ended)
+      expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
+        ['channels/slack-b', false],
+      ])
+      // The link rolled back before it deleted the key's unmatched rows.
+      expect(await unmatched()).toEqual([
+        { communication_channel_ref: 'channels/slack-b', attempt_count: 1 },
+      ])
 
-    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
-    expect(slack.usersInfoCalls).toBe(1)
-  })
-
-  it("an email link that started before an admin removed the key's first identity writes nothing and answers 404", async () => {
-    const ana = await insertUser('ana@example.test')
-    addChannel('slack-a', [ana])
-    addChannel('slack-b', [ana])
-    slack.email = 'ana@example.test'
-    const removed = [
-      { user_id: ana, origin: 'code', disabled_reason: 'admin_removal', active: false },
-    ]
-
-    const linked = await emailLinkDuring(async () => {
-      await pool.query(
-        `INSERT INTO external_channel_identities
-           (user_id, medium, provider_scope_id, provider_account_id, origin)
-         VALUES ($1, 'slack', $2, $3, 'code')`,
-        [ana, WORKSPACE, SENDER]
-      )
-      const accountId = await seedRow(ana, `${NS}/slack-b`, CONV2)
-      await expect(disableVerifiedMediumAccount({ userId: ana, accountId })).resolves.toBe(true)
-      expect(await identities()).toEqual(removed)
-    })
-
-    expect(linked).toEqual(NOT_FOUND)
-    expect(await identities()).toEqual(removed)
-    expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
-      ['channels/slack-b', false],
-    ])
-    // The link's delete of the unmatched rows was rolled back with its insert.
-    expect(await unmatched()).toEqual([
-      { communication_channel_ref: 'channels/slack-b', attempt_count: 1 },
-    ])
-
-    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
-    expect(slack.usersInfoCalls).toBe(1)
-  })
+      await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+      expect(slack.usersInfoCalls).toBe(1)
+    }
+  )
 
   it('an email link that lost the insert to a code identity of the same user links through it although the key has an admin removal, and logs no email link', async () => {
     const ana = await insertUser('ana@example.test')
@@ -1300,8 +1300,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     const logs = captureIdentityLogs()
     let linked: RouteResult
     try {
-      linked = await emailLinkDuring(async () => {
-        await pool.query(
+      linked = await emailLinkDuring(async client => {
+        await client.query(
           `INSERT INTO external_channel_identities
            (user_id, medium, provider_scope_id, provider_account_id, origin, created_at,
             disabled_at, disabled_reason)
@@ -1310,7 +1310,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
                 ($1, 'slack', $2, $3, 'code', now(), NULL, NULL)`,
           [ana, WORKSPACE, SENDER]
         )
-        await seedRow(ana, `${NS}/slack-b`, CONV2)
+        await seedRow(ana, `${NS}/slack-b`, CONV2, client)
       })
     } finally {
       logs.restore()
@@ -1479,5 +1479,44 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       [ref, false],
     ])
     expect(slack.usersInfoCalls).toBe(0)
+  })
+
+  it('two first messages log one link created line', async () => {
+    const ana = await insertUser('ana@example.test')
+    const ref = addChannel('slack-first-messages', [ana])
+    slack.email = 'ana@example.test'
+
+    const logs = captureIdentityLogs()
+    let raced: Awaited<ReturnType<typeof race>>
+    try {
+      raced = await race(
+        [() => resolve('slack-first-messages'), () => resolve('slack-first-messages')],
+        'external_channel_identities'
+      )
+    } finally {
+      logs.restore()
+    }
+
+    expect(raced.results).toEqual([resolved(ana), resolved(ana)])
+    // Both looked the sender up and reached the link: one waited at its insert,
+    // the other for the key lock.
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(new Set(raced.waiters).size).toBe(2)
+    expect(raced.keyWaiters).toHaveLength(1)
+    expect(logs.lines).toEqual([
+      [
+        'info',
+        {
+          communicationChannelRef: ref,
+          userId: ana,
+          providerScopeId: WORKSPACE,
+          providerAccountId: SENDER,
+        },
+        'slack email link created',
+      ],
+    ])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
   })
 })

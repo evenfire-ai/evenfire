@@ -246,13 +246,17 @@ export function registerCommunicationChannelCredentialsRoutes(
         type: 'Opaque',
         stringData: data,
       })
-      const nextSpec: Record<string, unknown> = {
-        ...(cc.spec ?? {}),
-        credentialsSecretRef: { name: secretName },
-      }
-      await gateway.updateResource('communicationchannels', name, { spec: nextSpec }, ns)
+      // Only the ref changes, on the channel as it is stored now. The spec read
+      // above can be older than another save, and writing it back would undo that
+      // save: a channel restricted meanwhile would be open again.
+      await gateway.mutateResource(
+        'communicationchannels',
+        name,
+        current => ({ spec: { ...current.spec, credentialsSecretRef: { name: secretName } } }),
+        ns
+      )
       // Names-only for consistency with the rotated:true branch and the #223
-      // policy. The updateResource result (the CommunicationChannel CRD) is not
+      // policy. The write result (the CommunicationChannel CRD) is not
       // echoed — respond with only the written key NAMES.
       res.status(200).json({
         name,
