@@ -31,9 +31,8 @@ export type ChannelSettingsBase = Pick<
 >
 
 /** A stored conversation. The CRD requires `channelId`, which the group type leaves optional. */
-export type ConversationRemoval = {
+export type ConversationRemoval = Pick<CommunicationChannelGroup, 'channelId'> & {
   provider: 'telegram' | 'teams'
-  channelId: CommunicationChannelGroup['channelId']
 }
 
 type ChannelSaveInput = {

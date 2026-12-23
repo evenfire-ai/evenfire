@@ -65,8 +65,10 @@ import { type CommunicationChannelProvider } from '@lib/communicationChannelProv
 import {
   asSentence,
   buildChannelSaveBody,
+  buildConversationDeletionBody,
   channelWriteErrorText,
   channelWriteFailure,
+  draftWithoutConversation,
   storedChannelOfAnswer,
   unprocessedAccessText,
 } from '@lib/communicationChannelSave'
@@ -532,6 +534,9 @@ export default function EditCommunicationChannelPage() {
    * derived from the spec loaded with the page: a name that this PUT wrote to
    * the settings would still read as a leftover annotation.
    *
+   * The request names the deleted conversation: the server keeps every other
+   * one it stores, also one confirmed after this page loaded.
+   *
    * It changes no access: the request carries the loaded access and an empty
    * `accessChange`, so the server keeps the access it stores, and the access
    * fields of the page stay as they are, with their unsaved edits.
@@ -541,13 +546,17 @@ export default function EditCommunicationChannelPage() {
    * When the PUT succeeded and only the read-back failed it returns true, says
    * so, and leaves a refresh pending that Save performs.
    */
-  async function persistDraft(nextDraft: DraftState, successMessage: string): Promise<boolean> {
+  async function persistDraft(
+    nextDraft: DraftState,
+    conversation: CommunicationChannelConversation,
+    successMessage: string
+  ): Promise<boolean> {
     if (!item || !access.loaded) return false
-    const body = buildChannelSaveBody({
+    const body = buildConversationDeletionBody({
       stored: item,
       draft: nextDraft,
       access: access.loaded,
-      accessChange: {},
+      conversation,
     })
     const validationError = draftValidationError(nextDraft)
     if (validationError) {
@@ -948,13 +957,11 @@ export default function EditCommunicationChannelPage() {
       tone: 'danger',
     })
     if (!shouldDelete) return
-    const nextDraft = {
-      ...draft,
-      [conversation.provider]: draft[conversation.provider].filter(
-        group => group.channelId !== conversation.channelId
-      ),
-    }
-    await persistDraft(nextDraft, 'Conversation deleted.')
+    await persistDraft(
+      draftWithoutConversation(draft, conversation),
+      conversation,
+      'Conversation deleted.'
+    )
   }
 
   return (

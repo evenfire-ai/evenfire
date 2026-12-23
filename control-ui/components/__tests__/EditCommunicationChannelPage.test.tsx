@@ -4714,4 +4714,107 @@ describe('settings base', () => {
     expect(server.spec.slack).toEqual(SLACK_LIST)
     expect(navigation.push).toHaveBeenCalled()
   })
+
+  describe('deleting a conversation', () => {
+    const [ALPHA] = STORED.telegram as { channelId: string }[]
+    const GAMMA = { channelId: 'chat-2', chatType: 'private', title: 'Gamma' }
+
+    async function deleteConversation(title: string) {
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('button', { name: `Actions for ${title}` }))
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Saving...' })).toBeNull())
+    }
+
+    it('names it by its exact id, and keeps the one confirmed after the page loaded', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      server.spec.telegram = [...(STORED.telegram as object[]), GAMMA]
+
+      await deleteConversation('Beta')
+
+      expect(await screen.findByText('Gamma')).toBeVisible()
+      expect(server.bodies).toHaveLength(1)
+      expect(server.bodies[0].conversationRemoval).toStrictEqual({
+        provider: 'telegram',
+        channelId: ' chat-1 ',
+      })
+      expect(server.spec.telegram).toEqual([ALPHA, GAMMA])
+      expect(screen.queryByText('Beta')).not.toBeInTheDocument()
+    })
+
+    it('stays deleted after a save from the same page', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      await deleteConversation('Beta')
+      await waitFor(() => expect(screen.queryByText('Beta')).not.toBeInTheDocument())
+
+      await saveHandle('@next_bot')
+
+      expect(server.bodies).toHaveLength(2)
+      expect(server.bodies[1]).not.toHaveProperty('conversationRemoval')
+      expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+      expect(server.spec.telegram).toEqual([ALPHA])
+    })
+
+    it('saves the unsaved settings of the form too', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      fireEvent.change(botHandle(), { target: { value: '@next_bot' } })
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(server.bodies).toHaveLength(1))
+      expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+      expect(server.spec.telegram).toEqual([ALPHA])
+    })
+
+    it('deletes nothing when another page changed a setting', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      saveElsewhere(server)
+      fireEvent.change(botHandle(), { target: { value: '@next_bot' } })
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(saveMessage()).toBe(CHANGED_TEXT))
+      expect(server.bodies).toHaveLength(1)
+      expect(server.spec.telegram).toEqual(STORED.telegram)
+      expect(screen.getByText('Beta')).toBeVisible()
+      expect(botHandle()).toHaveValue('@next_bot')
+    })
+
+    it.each([
+      ['telegram', { channelId: 'chat-1', chatType: 'private', title: 'Alpha' }],
+      ['teams', { channelId: '19:a@thread.v2', tenantId: 'fixture-tenant', title: 'Alpha' }],
+    ])('is refused when it would turn off the last provider: %s', async (provider, entry) => {
+      const server = serveSettings({
+        hostRef: 'agent-a',
+        access: STORED.access,
+        [provider]: [entry],
+      })
+      await renderLoadedPage()
+
+      await deleteConversation('Alpha')
+
+      expect(
+        await screen.findByText('Keep at least one channel provider configured before saving.')
+      ).toBeVisible()
+      expect(server.bodies).toHaveLength(0)
+    })
+
+    it('works on an older server, which stores the lists of the body', async () => {
+      const server = serveSettings()
+      server.old = true
+      await renderLoadedPage()
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(screen.queryByText('Beta')).not.toBeInTheDocument())
+      expect(server.bodies).toHaveLength(1)
+      expect(server.spec.telegram).toEqual([ALPHA])
+      expect(server.spec.slack).toEqual(SLACK_LIST)
+    })
+  })
 })
