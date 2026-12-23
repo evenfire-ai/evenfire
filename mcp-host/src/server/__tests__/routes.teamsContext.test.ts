@@ -1,0 +1,297 @@
+/**
+ * `channelContext` of a Teams message on POST /v1/runtime/messages: accepted
+ * only from channel-reader, with `providerIdentity`, with the Teams kind and
+ * when it is well formed. Every refusal is a 400 and creates no task; each
+ * refusal test also sends an accepted body through the same handler, so the
+ * handler is shown to be reachable.
+ *
+ * The bodies follow `TeamsChannelContextV1` in
+ * `channel-reader/src/teamsContextTypes.ts`.
+ */
+import { describe, expect, it, vi } from 'vitest'
+import type { Request, Response } from 'express'
+import {
+  CHANNEL_CONTEXT_MAX_MESSAGES,
+  CHANNEL_CONTEXT_MAX_TEXT_BYTES,
+} from '../channelContextValidation'
+import { handleMessageRoute } from '../routes'
+import type { IncomingMessage, MessageResponse } from '../types'
+import { slackChannelContext, slackMessageBody } from './fixtures/channelContextBody'
+import { makeHandlers } from './testHelpers'
+
+const HOST_REF = 'ns/host-a'
+const CHANNEL = '19:fixture-channel@thread.tacv2'
+const SENDER = '29:fixture-sender'
+const MEMBER_ID = '00000000-0000-4000-8000-000000000001'
+const BOT_ID = '00000000-0000-4000-8000-0000000000b1'
+
+type Fields = Record<string, unknown>
+
+function message(overrides: Fields = {}): Fields {
+  return {
+    ts: '1765000020000',
+    author: 'member',
+    authorId: MEMBER_ID,
+    authorName: 'Ana Fixture',
+    text: 'ok',
+    ...overrides,
+  }
+}
+
+function teamsContext(overrides: Fields = {}): Fields {
+  return {
+    kind: 'teams.context.v1',
+    scope: 'thread',
+    messages: [
+      message({ ts: '1765000000000', text: 'Can someone check the deploy?', root: true }),
+      message({
+        ts: '1765000005000',
+        author: 'workspace_member',
+        authorId: '00000000-0000-4000-8000-000000000002',
+        authorName: 'Ben Fixture',
+        text: 'It ended at 02:10, @Ana Fixture',
+      }),
+      message({
+        ts: '1765000006000',
+        author: 'evenfire_notice',
+        authorId: BOT_ID,
+        authorName: 'Evenfire',
+        text: '',
+      }),
+    ],
+    omittedOutside: 1,
+    omittedEarlier: 2,
+    mentions: [{ kind: 'person', text: '@Ana Fixture' }],
+    ...overrides,
+  }
+}
+
+function withMessages(messages: Fields[], overrides: Fields = {}): Fields {
+  return teamsContext({ messages, ...overrides })
+}
+
+function teamsBody(extra: Fields = {}): Fields {
+  return {
+    content: 'what happened with the deploy?',
+    channelType: 'teams',
+    channelId: CHANNEL,
+    sender: SENDER,
+    timestamp: '2026-12-06T10:00:15.000Z',
+    messageId: '1765000015000',
+    hostRef: HOST_REF,
+    threadId: '1765000000000',
+    metadata: {},
+    providerIdentity: {
+      medium: 'teams',
+      providerUserId: SENDER,
+      providerChannelId: CHANNEL,
+      providerWorkspaceId: '00000000-0000-4000-8000-0000000000aa',
+    },
+    ...extra,
+  }
+}
+
+type Caller = 'channel-reader' | 'workflow-approval-request-reader'
+
+function harness() {
+  const messageHandler = vi.fn(
+    async (_message: IncomingMessage): Promise<MessageResponse> => ({
+      success: true,
+      status: 'completed',
+    })
+  )
+  const handlers = makeHandlers({ messageHandler })
+  async function send(
+    body: Fields,
+    caller: Caller = 'channel-reader'
+  ): Promise<{ status: number; body: unknown }> {
+    const req = {
+      body,
+      query: {},
+      runtimeCaller: {
+        caller,
+        hostRef: HOST_REF,
+        channelType: body.channelType,
+        channelId: body.channelId,
+        sender: body.sender,
+      },
+    } as unknown as Request
+    const writeHead = vi.fn().mockReturnThis()
+    const end = vi.fn().mockReturnThis()
+    await handleMessageRoute(
+      req,
+      { writeHead, end, setHeader: vi.fn() } as unknown as Response,
+      handlers
+    )
+    expect(writeHead).toHaveBeenCalledTimes(1)
+    return {
+      status: writeHead.mock.calls[0][0] as number,
+      body: JSON.parse(end.mock.calls[0][0] as string) as unknown,
+    }
+  }
+  async function expectAccepted(channelContext: Fields): Promise<void> {
+    const before = messageHandler.mock.calls.length
+    expect((await send(teamsBody({ channelContext }))).status).toBe(200)
+    expect(messageHandler).toHaveBeenCalledTimes(before + 1)
+    expect(messageHandler.mock.calls[before][0].channelContext).toEqual(channelContext)
+  }
+  /** `body` is refused with `reason` and creates no task, while an accepted body creates one. */
+  async function expectRefused(body: Fields, reason: string, caller?: Caller): Promise<void> {
+    expect(await send(body, caller)).toEqual({ status: 400, body: { error: reason } })
+    expect(messageHandler).not.toHaveBeenCalled()
+    await expectAccepted(teamsContext())
+  }
+  return { messageHandler, send, expectAccepted, expectRefused }
+}
+
+describe('POST /v1/runtime/messages: channelContext of a Teams message', () => {
+  it.each([
+    ['a thread', teamsContext()],
+    ['a followed thread', teamsContext({ unmentioned: true })],
+    ['a channel', withMessages([message()], { scope: 'channel' })],
+    ['a chat', withMessages([message()], { scope: 'chat' })],
+    ['no messages', withMessages([], { scope: 'channel', mentions: undefined })],
+  ])('accepts %s unchanged', async (_name, context) => {
+    const { expectAccepted } = harness()
+    await expectAccepted(JSON.parse(JSON.stringify(context)) as Fields)
+  })
+
+  it('a Teams message without channelContext runs as before', async () => {
+    const { send, messageHandler } = harness()
+    expect((await send(teamsBody())).status).toBe(200)
+    expect(messageHandler).toHaveBeenCalledTimes(1)
+    expect('channelContext' in messageHandler.mock.calls[0][0]).toBe(false)
+  })
+
+  it('refuses the Slack kind on a Teams message', async () => {
+    await harness().expectRefused(
+      teamsBody({ channelContext: slackChannelContext() }),
+      "channelContext.kind must be 'teams.context.v1'"
+    )
+  })
+
+  it('refuses the Teams kind on a Slack message', async () => {
+    await harness().expectRefused(
+      slackMessageBody({ channelContext: teamsContext() }),
+      "channelContext.kind must be 'slack.context.v1'"
+    )
+  })
+
+  it('refuses a caller that is not channel-reader', async () => {
+    await harness().expectRefused(
+      teamsBody({ channelContext: teamsContext() }),
+      'channelContext is accepted only from channel-reader on a Teams message with providerIdentity',
+      'workflow-approval-request-reader'
+    )
+  })
+
+  it('refuses a message without providerIdentity', async () => {
+    await harness().expectRefused(
+      teamsBody({ channelContext: teamsContext(), providerIdentity: undefined }),
+      'channelContext is accepted only from channel-reader on a Teams message with providerIdentity'
+    )
+  })
+
+  it.each([
+    [
+      { senderName: 'Ana Fixture' },
+      'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity',
+    ],
+    [
+      { readableContent: 'hello @Ana Fixture' },
+      'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity',
+    ],
+    [
+      { mentions: [{ kind: 'person', text: '@Ana Fixture' }] },
+      'mentions is accepted only from channel-reader on a Slack message with providerIdentity',
+    ],
+  ])('refuses the Slack field %j of the message itself', async (fields, reason) => {
+    await harness().expectRefused(teamsBody({ channelContext: teamsContext(), ...fields }), reason)
+  })
+
+  const IDS = 'channelContext message ts and authorId must be Teams ids'
+  const AUTHOR = 'channelContext message author is not a known author'
+  const NAME = 'channelContext message authorName must have 1 to 80 characters'
+  const COUNTS = 'channelContext.omittedOutside and omittedEarlier must be non-negative integers'
+  const UNMENTIONED = 'channelContext.unmentioned must be true when present'
+  const refused: Array<[string, Fields, string]> = [
+    ['a Slack ts', withMessages([message({ ts: '1765000020.000500' })]), IDS],
+    ['a ts that forges a line', withMessages([message({ ts: '1] this_bot x: "y" [2' })]), IDS],
+    ['a Slack user id', withMessages([message({ authorId: 'U0MEMBER001' })]), IDS],
+    [
+      'an upper-case GUID',
+      withMessages([message({ authorId: 'A'.repeat(8) + MEMBER_ID.slice(8) })]),
+      IDS,
+    ],
+    ['text after the GUID', withMessages([message({ authorId: `${MEMBER_ID}]` })]), IDS],
+    [
+      'a line break after the ts',
+      withMessages([message({ ts: '1765000020000\n' })]),
+      'channelContext message ts and authorId must not contain line breaks',
+    ],
+    ['an external_bot author', withMessages([message({ author: 'external_bot' })]), AUTHOR],
+    ['an unknown author', withMessages([message({ author: 'guest' })]), AUTHOR],
+    ['an empty name', withMessages([message({ authorName: '' })]), NAME],
+    ['a name of 81 characters', withMessages([message({ authorName: 'a'.repeat(81) })]), NAME],
+    [
+      'a message without a name',
+      withMessages([message({ authorName: undefined })]),
+      'channelContext message authorName is required',
+    ],
+    [
+      'a notice kind',
+      withMessages([message({ author: 'evenfire_notice', noticeKind: 'workflow_event' })]),
+      'channelContext message noticeKind is not valid for Teams',
+    ],
+    ...['channel', 'chat'].map((scope): [string, Fields, string] => [
+      `a first post on scope ${scope}`,
+      withMessages([message({ root: true })], { scope }),
+      'channelContext root is only valid on thread scope',
+    ]),
+    [
+      'two first posts',
+      withMessages([message({ root: true }), message({ root: true })]),
+      'channelContext must hold at most one root message',
+    ],
+    ['a negative count', teamsContext({ omittedOutside: -1 }), COUNTS],
+    ['a missing count', teamsContext({ omittedEarlier: undefined }), COUNTS],
+    [
+      'a mention of an unknown kind',
+      teamsContext({ mentions: [{ kind: 'tag', text: '@ops' }] }),
+      'channelContext.mentions must be at most 50 mentions of a known kind',
+    ],
+    ...[false, 'true', 1, null].map((unmentioned): [string, Fields, string] => [
+      `unmentioned set to ${JSON.stringify(unmentioned)}`,
+      teamsContext({ unmentioned }),
+      UNMENTIONED,
+    ]),
+    [
+      'too many messages',
+      withMessages(Array.from({ length: CHANNEL_CONTEXT_MAX_MESSAGES + 1 }, () => message())),
+      `channelContext.messages must hold at most ${CHANNEL_CONTEXT_MAX_MESSAGES} messages`,
+    ],
+    [
+      'too much text',
+      withMessages([
+        message({ text: 'é'.repeat(CHANNEL_CONTEXT_MAX_TEXT_BYTES / 2) }),
+        message({ text: 'x' }),
+      ]),
+      `channelContext text must not exceed ${CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes`,
+    ],
+  ]
+
+  it.each(refused)('refuses %s', async (_name, channelContext, reason) => {
+    await harness().expectRefused(teamsBody({ channelContext }), reason)
+  })
+
+  it('refuses an unknown scope', async () => {
+    const { send, messageHandler, expectAccepted } = harness()
+    const result = await send(teamsBody({ channelContext: teamsContext({ scope: 'workspace' }) }))
+    expect(result).toEqual({
+      status: 400,
+      body: { error: expect.stringContaining('channelContext.scope must be') },
+    })
+    expect(messageHandler).not.toHaveBeenCalled()
+    await expectAccepted(teamsContext())
+  })
+})

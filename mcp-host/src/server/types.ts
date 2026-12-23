@@ -151,7 +151,7 @@ export interface ChannelMention {
  * senders' text is present; excluded senders are counted in `omittedOutside`. The
  * Host renders it as model-only input.
  */
-export interface ChannelContext {
+export interface SlackChannelContext {
   kind: 'slack.context.v1'
   scope: 'thread' | 'channel'
   messages: ChannelContextMessage[]
@@ -168,17 +168,51 @@ export interface ChannelContext {
   unmentioned?: true
 }
 
+/** One message of a Teams context read. */
+export interface TeamsChannelContextMessage {
+  /** The Microsoft Graph id of the message: digits. */
+  ts: string
+  author: Exclude<ChannelContextAuthor, 'external_bot'>
+  /** Lower-case GUID of the person or app. */
+  authorId: string
+  /** The name Teams shows for `authorId`. Other people choose it: quote it. */
+  authorName: string
+  text: string
+  /** The first post of the thread; scope `thread` only. */
+  root?: true
+}
+
+/**
+ * The Teams conversation a message was sent in, under the rules of
+ * {@link SlackChannelContext}. The shape mirrors `TeamsChannelContextV1` in
+ * channel-reader (`channel-reader/src/teamsContextTypes.ts`).
+ */
+export interface TeamsChannelContext {
+  kind: 'teams.context.v1'
+  scope: 'thread' | 'channel' | 'chat'
+  messages: TeamsChannelContextMessage[]
+  omittedOutside: number
+  /** At least how many earlier messages are missing. */
+  omittedEarlier: number
+  mentions?: ChannelMention[]
+  /** The message does not name the bot: a reply in a thread it follows. */
+  unmentioned?: true
+}
+
+export type ChannelContext = SlackChannelContext | TeamsChannelContext
+
 export interface IncomingMessage {
   content: string
   /**
    * `content` with Slack mentions replaced by names, for people and the model to
    * read. Commands, access checks and workflow targets read `content`. Accepted
-   * under the same condition as `channelContext`.
+   * only from the `channel-reader` caller on a Slack message with
+   * `providerIdentity`.
    */
   readableContent?: string
   /**
    * What the mentions in `readableContent` are, for the model only: no check
-   * reads it. Accepted under the same condition as `channelContext`.
+   * reads it. Accepted under the same condition as `readableContent`.
    */
   mentions?: ChannelMention[]
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
@@ -187,7 +221,7 @@ export interface IncomingMessage {
   /**
    * The name channel-reader shows for `sender`, which stays the identity. The
    * person chooses it: quote it. Accepted under the same condition as
-   * `channelContext`.
+   * `readableContent`.
    */
   senderName?: string
   timestamp: string
@@ -213,9 +247,10 @@ export interface IncomingMessage {
    */
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
   /**
-   * The Slack conversation of the message, read by channel-reader. Accepted only
-   * from the `channel-reader` caller on a Slack message with `providerIdentity`
-   * (`validateChannelContext`); refused on every other caller and channel. It
+   * The conversation of the message, read by channel-reader. Accepted only from
+   * the `channel-reader` caller on a Slack or Teams message with
+   * `providerIdentity`, and only with the kind of that channel
+   * (`validateChannelContext`, `validateTeamsChannelContext`). It
    * reaches the model only through the loop's model-only projection; the
    * durable approval row does not keep it (`sourceMessageForResume`).
    */

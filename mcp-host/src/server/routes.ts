@@ -31,6 +31,7 @@ import {
   isChannelMentions,
   isChannelName,
   validateChannelContext,
+  validateTeamsChannelContext,
 } from './channelContextValidation'
 import { getRuntimeCallerContext, runtimeActionTargetMatches } from './edgeRuntimeAuth'
 import { badRequest, json } from './httpUtils'
@@ -701,19 +702,21 @@ export async function handleMessageRoute(
           return
         }
       }
-      const fromSlackReader =
-        caller.caller === 'channel-reader' &&
-        message.channelType === 'slack' &&
-        Boolean(message.providerIdentity)
+      const fromReader = caller.caller === 'channel-reader' && Boolean(message.providerIdentity)
+      const fromSlackReader = fromReader && message.channelType === 'slack'
+      const fromTeamsReader = fromReader && message.channelType === 'teams'
       if (message.channelContext !== undefined) {
-        if (!fromSlackReader) {
+        if (!fromSlackReader && !fromTeamsReader) {
+          const medium = message.channelType === 'teams' ? 'Teams' : 'Slack'
           badRequest(
             res,
-            'channelContext is accepted only from channel-reader on a Slack message with providerIdentity'
+            `channelContext is accepted only from channel-reader on a ${medium} message with providerIdentity`
           )
           return
         }
-        const channelContext = validateChannelContext(message.channelContext)
+        const channelContext = fromTeamsReader
+          ? validateTeamsChannelContext(message.channelContext)
+          : validateChannelContext(message.channelContext)
         if (!channelContext.ok) {
           badRequest(res, channelContext.reason)
           return
