@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { parse } from 'yaml'
 import { ToastProvider } from '@components/Toast'
 import EditCommunicationChannelPage from '../../app/communication-channels/[name]/edit/page'
@@ -4481,5 +4482,236 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('settings base', () => {
+  const NAME = 'settings-base-channel'
+  const PATH = `/api/v1/admin/communication-channels/${NAME}`
+  const CHANGED_TEXT =
+    "This channel's settings changed while you were editing, so your version of them was not saved. Reload the page and apply your changes again."
+  const SETTINGS = ['telegramSettings', 'slackSettings', 'teamsSettings', 'email'] as const
+  const LISTS = ['telegram', 'slack', 'teams'] as const
+  const SLACK_LIST = [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }]
+  /** No settings block is what the form would build: one lacks a flag and one is empty. */
+  const STORED: ChannelSpec = {
+    hostRef: 'agent-a',
+    access: { mode: 'members', users: [], teams: [] },
+    telegramSettings: { botHandle: '@ops_bot' },
+    telegram: [
+      { channelId: 'chat-1', chatType: 'private', title: 'Alpha' },
+      { channelId: ' chat-1 ', chatType: 'private', title: 'Beta' },
+    ],
+    teamsSettings: {},
+    slack: SLACK_LIST,
+    email: [{ channelId: 'inbox', emails: ['a1@example.com'] }],
+  }
+
+  type PutBody = {
+    spec: ChannelSpec
+    settingsBase?: ChannelSpec
+    conversationRemoval?: { provider: string; channelId: string }
+  }
+
+  function settingsOf(spec: ChannelSpec): ChannelSpec {
+    return Object.fromEntries(
+      SETTINGS.filter(key => spec[key] !== undefined).map(key => [key, spec[key]])
+    )
+  }
+
+  /**
+   * The channel route. With `settingsBase` it compares the base with the stored
+   * settings, takes the lists from the stored channel and applies
+   * `conversationRemoval`; without it, and in the `old` route that knows neither
+   * field, the lists of the body are stored. It answers the stored channel.
+   */
+  function serveSettings(stored: ChannelSpec = STORED) {
+    navigation.params = { name: NAME }
+    const server = {
+      spec: structuredClone(stored),
+      bodies: [] as PutBody[],
+      old: false,
+      readFailures: 0,
+      /** The next PUT is stored and its answer never arrives. */
+      loseAnswer: false,
+      answersSpec: true,
+    }
+    const channel = () => ({
+      metadata: { name: NAME, namespace: 'channels' },
+      spec: structuredClone(server.spec),
+    })
+    vi.mocked(api.apiGet).mockImplementation(async (path, _query, options) => {
+      if (path === '/api/v1/admin/hosts') return { items: [{ metadata: { name: 'agent-a' } }] }
+      if (path === `${PATH}/credentials`) return { keys: ['telegram-bot-token'] }
+      if (path !== PATH) return { items: [] }
+      // The status poll is the only read with a signal.
+      if (!options?.signal && server.readFailures > 0) {
+        server.readFailures -= 1
+        throw new Error('read failed')
+      }
+      return { item: channel() }
+    })
+    vi.mocked(api.apiSend).mockImplementation(async (method, path, sent) => {
+      if (method !== 'PUT' || path !== PATH) throw new Error(`unexpected ${method} ${path}`)
+      const body = JSON.parse(JSON.stringify(sent)) as PutBody
+      server.bodies.push(body)
+      const next = body.spec
+      if (!server.old && body.settingsBase) {
+        if (!isDeepStrictEqual(body.settingsBase, settingsOf(server.spec))) {
+          throw answer(409, 'Conflict', { error: 'conflict', reason: 'settings_base_changed' })
+        }
+        for (const provider of LISTS) {
+          const list = server.spec[provider] as { channelId: string }[] | undefined
+          const { conversationRemoval: removal } = body
+          const carried =
+            removal?.provider === provider
+              ? list?.filter(entry => entry.channelId !== removal.channelId)
+              : list
+          delete next[provider]
+          if (!carried?.length) continue
+          if (provider !== 'slack' && !next[`${provider}Settings`]) {
+            throw answer(409, 'Conflict', {
+              error: 'conflict',
+              reason: 'provider_has_conversations',
+            })
+          }
+          next[provider] = carried
+        }
+      }
+      server.spec = next
+      if (server.loseAnswer) {
+        server.loseAnswer = false
+        throw new Error(api.REQUEST_TIMED_OUT_MESSAGE)
+      }
+      return { ...(server.answersSpec ? channel() : {}), accessChangeApplied: true }
+    })
+    return server
+  }
+
+  const botHandle = () => screen.getByLabelText(/Telegram bot handle/)
+  const saveMessage = () => screen.queryByRole('alert')?.textContent ?? ''
+
+  async function saveHandle(value: string) {
+    fireEvent.change(botHandle(), { target: { value } })
+    await pressSave()
+  }
+
+  async function pressSave() {
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Saving...' })).toBeNull())
+  }
+
+  /** Another page saves a new bot handle. */
+  function saveElsewhere(server: ReturnType<typeof serveSettings>) {
+    server.spec = { ...server.spec, telegramSettings: { botHandle: '@other_bot' } }
+  }
+
+  it('sends the settings blocks as the server gave them, and no block the channel lacks', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+
+    await saveHandle('@next_bot')
+
+    expect(server.bodies).toHaveLength(1)
+    expect(server.bodies[0].settingsBase).toStrictEqual({
+      telegramSettings: { botHandle: '@ops_bot' },
+      teamsSettings: {},
+      email: STORED.email,
+    })
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+    expect(navigation.push).toHaveBeenCalled()
+  })
+
+  it('is refused when another page changed a setting, and keeps the typed value', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    saveElsewhere(server)
+
+    await saveHandle('@next_bot')
+
+    expect(server.bodies).toHaveLength(1)
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+    expect(server.spec).toHaveProperty('telegramSettings', { botHandle: '@other_bot' })
+    expect(botHandle()).toHaveValue('@next_bot')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('comes from the answer of the last save when the read back failed', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    server.readFailures = 1
+    await saveHandle('@next_bot')
+    expect(saveMessage()).toMatch(/authoritative refresh failed/)
+    const stored = settingsOf(server.spec)
+
+    await saveHandle('@third_bot')
+
+    expect(server.bodies).toHaveLength(2)
+    expect(server.bodies[1].settingsBase).toStrictEqual(stored)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@third_bot')
+  })
+
+  it('still notices another save made after that answer', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    server.readFailures = 1
+    await saveHandle('@next_bot')
+    expect(saveMessage()).toMatch(/authoritative refresh failed/)
+    saveElsewhere(server)
+
+    await saveHandle('@third_bot')
+
+    expect(server.bodies).toHaveLength(2)
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@other_bot')
+  })
+
+  it('is refused on a second Save after a stored save whose answer never arrived', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    server.loseAnswer = true
+    await saveHandle('@next_bot')
+    expect(saveMessage()).toMatch(/The save may not have completed\. Reload the page/)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+
+    await pressSave()
+
+    expect(server.bodies).toHaveLength(2)
+    expect(server.bodies[1]).toEqual(server.bodies[0])
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+  })
+
+  it('comes from the read back when the answer carries no channel', async () => {
+    const server = serveSettings()
+    server.answersSpec = false
+    await renderLoadedPage()
+    await saveHandle('@next_bot')
+    const stored = settingsOf(server.spec)
+    await saveHandle('@third_bot')
+    expect(server.bodies[1].settingsBase).toStrictEqual(stored)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@third_bot')
+
+    // Neither the answer nor the read back says what is stored now.
+    server.readFailures = 1
+    await saveHandle('@fourth_bot')
+    expect(saveMessage()).toMatch(/authoritative refresh failed/)
+    await saveHandle('@fifth_bot')
+    expect(server.bodies).toHaveLength(4)
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@fourth_bot')
+  })
+
+  it('leaves a save to an older server as it was, stored Slack list included', async () => {
+    const server = serveSettings()
+    server.old = true
+    await renderLoadedPage()
+
+    await saveHandle('@next_bot')
+
+    expect(server.bodies).toHaveLength(1)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+    expect(server.spec.telegram).toEqual(STORED.telegram)
+    expect(server.spec.slack).toEqual(SLACK_LIST)
+    expect(navigation.push).toHaveBeenCalled()
   })
 })

@@ -54,7 +54,6 @@ import {
 import {
   type CommunicationChannelDraftState,
   buildCommunicationChannelSettings,
-  buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
   hasSlackProviderConfig,
@@ -65,8 +64,10 @@ import {
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
   asSentence,
+  buildChannelSaveBody,
   channelWriteErrorText,
   channelWriteFailure,
+  storedChannelOfAnswer,
   unprocessedAccessText,
 } from '@lib/communicationChannelSave'
 import {
@@ -202,6 +203,9 @@ export default function EditCommunicationChannelPage() {
   const { confirm, confirmDialog } = useConfirmDialog()
   const { showToast } = useToast()
 
+  // The channel object the server gave last and that `savedDraft` was built
+  // from. A save sends its settings blocks as its base; the status poll never
+  // replaces it.
   const [item, setItem] = useState<CommunicationChannelItem | null>(null)
   const [draft, setDraft] = useState<DraftState | null>(null)
   const [savedDraft, setSavedDraft] = useState<DraftState | null>(null)
@@ -493,18 +497,40 @@ export default function EditCommunicationChannelPage() {
   }
 
   /**
+   * Shows a channel object the server gave. `item` is the base of the next save
+   * and the drafts are what it is compared with, so the three move together.
+   */
+  function showStoredChannel(storedItem: CommunicationChannelItem) {
+    const storedDraft = createCommunicationChannelDraft(storedItem)
+    setItem(storedItem)
+    setDraft(storedDraft)
+    setSavedDraft(storedDraft)
+  }
+
+  /**
+   * Shows what an accepted PUT stored, before the read back, which can fail. An
+   * answer without a channel object leaves `item` to the read back.
+   */
+  function showAcceptedSave(answer: unknown, sentDraft: DraftState) {
+    const storedItem = storedChannelOfAnswer(answer)
+    if (storedItem) {
+      showStoredChannel(storedItem)
+      return
+    }
+    setDraft(sentDraft)
+    setSavedDraft(sentDraft)
+  }
+
+  /**
    * Conversation deletion persists a full spec independently of handleSave.
    * Keep its validation aligned with Save through draftValidationError, so a
    * conversation action cannot persist a value Save would refuse.
    *
    * After the PUT the channel is read back, as handleSave does, and the draft
    * and saved draft are rebuilt from what the server now stores. Copying
-   * nextDraft instead kept the flags createCommunicationChannelDraft derived
-   * from the spec loaded with the page (slackSettingsPersisted,
-   * slackBotHandleFromAnnotation): on a channel whose Slack handle comes from
-   * the clerum.io/slack-bot-label annotation, the first delete writes
-   * slackSettings, but a second delete in the same page session still read the
-   * handle as a leftover label and dropped Slack from the CR.
+   * nextDraft instead would keep the flags createCommunicationChannelDraft
+   * derived from the spec loaded with the page: a name that this PUT wrote to
+   * the settings would still read as a leftover annotation.
    *
    * It changes no access: the request carries the loaded access and an empty
    * `accessChange`, so the server keeps the access it stores, and the access
@@ -516,8 +542,13 @@ export default function EditCommunicationChannelPage() {
    * so, and leaves a refresh pending that Save performs.
    */
   async function persistDraft(nextDraft: DraftState, successMessage: string): Promise<boolean> {
-    if (!access.loaded) return false
-    const spec = buildCommunicationChannelSpec(nextDraft, access.loaded)
+    if (!item || !access.loaded) return false
+    const body = buildChannelSaveBody({
+      stored: item,
+      draft: nextDraft,
+      access: access.loaded,
+      accessChange: {},
+    })
     const validationError = draftValidationError(nextDraft)
     if (validationError) {
       setSaveError(validationError)
@@ -527,28 +558,25 @@ export default function EditCommunicationChannelPage() {
     setSaveError('')
     let persisted = false
     try {
-      await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
-        spec,
-        accessChange: {},
-      })
+      const answer = await apiSend(
+        'PUT',
+        `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`,
+        body
+      )
       persisted = true
+      showAcceptedSave(answer, nextDraft)
       const channelResponse = await apiGet(
         `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
       )
       const storedItem = extractChannel(channelResponse, name)
       if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
-      const storedDraft = createCommunicationChannelDraft(storedItem)
-      setItem(storedItem)
-      setDraft(storedDraft)
-      setSavedDraft(storedDraft)
+      showStoredChannel(storedItem)
       showToast(successMessage, { tone: 'success' })
       return true
     } catch (error) {
       if (persisted) {
-        // The write landed; only the read-back failed. Show the change that was
-        // written and leave the refresh to Save, which re-reads the channel.
-        setDraft(nextDraft)
-        setSavedDraft(nextDraft)
+        // The write landed; only the read-back failed. The page already shows
+        // the change; leave the refresh to Save, which re-reads the channel.
         setSaveRefreshPending(true)
         setSaveError(
           'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh before changing the channel again.'
@@ -567,14 +595,13 @@ export default function EditCommunicationChannelPage() {
 
   async function handleSave(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!draft || saving) return
+    if (!item || !draft || saving) return
     // The access step shows the list a save would send: while it loads there is
     // nothing to send yet.
     if (step === 2 && !channelAccess.ready) return
     // What the server stores when it accepts this save, and what the page shows
     // when it accepts it and cannot be read back.
     const acceptedAccess = accessAfterAcceptedSave(access)
-    const spec = buildCommunicationChannelSpec(draft, acceptedAccess)
     const plan = buildCredentialOperationPlan(
       credentialEditStates,
       validCredentialChannelTypes,
@@ -729,15 +756,21 @@ export default function EditCommunicationChannelPage() {
 
       if (specDirty) {
         try {
-          answer = (await apiSend('PUT', channelPath, {
-            spec,
-            accessChange: buildAccessChange(access),
-          })) as ChannelSaveAnswer | undefined
+          answer = (await apiSend(
+            'PUT',
+            channelPath,
+            buildChannelSaveBody({
+              stored: item,
+              draft,
+              access: acceptedAccess,
+              accessChange: buildAccessChange(access),
+            })
+          )) as ChannelSaveAnswer | undefined
           specOutcome = 'accepted'
           knownAccess = acceptedAccess
           const unprocessed = unprocessedAccessText(access, answer)
           accessWarning = unprocessed ? `${unprocessed} ` : ''
-          setSavedDraft(draft)
+          showAcceptedSave(answer, draft)
           setSaveRefreshPending(true)
         } catch (error) {
           // Not dropped: the outcome and the error choose this submit's message.

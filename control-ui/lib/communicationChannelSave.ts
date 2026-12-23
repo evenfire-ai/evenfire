@@ -90,6 +90,13 @@ export function buildConversationDeletionBody({
   }
 }
 
+/** The stored channel in the answer of an accepted PUT, or `null` when the answer has no `spec`. */
+export function storedChannelOfAnswer(answer: unknown): CommunicationChannelItem | null {
+  if (!answer || typeof answer !== 'object') return null
+  const { metadata, spec, status } = answer as CommunicationChannelItem
+  return spec && typeof spec === 'object' ? { metadata, spec, status } : null
+}
+
 type ApiFailure = { status?: unknown; code?: unknown; body?: unknown }
 
 function apiFailure(error: unknown): ApiFailure {
