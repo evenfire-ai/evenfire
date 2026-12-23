@@ -102,11 +102,12 @@ function teamsMentions(payload: unknown): TeamsMention[] {
 
 /** A character that `tags` does not contain. */
 function characterOutside(tags: string): string {
-  const used = new Uint8Array(0x10000)
-  for (let i = 0; i < tags.length; i += 1) used[tags.charCodeAt(i)] = 1
-  const free = used.indexOf(0)
-  if (free === -1) throw new Error('teams_mention_tags_use_every_character')
-  return String.fromCharCode(free)
+  const used = new Set(tags.split(''))
+  for (let code = 0; code <= 0xffff; code += 1) {
+    const character = String.fromCharCode(code)
+    if (!used.has(character)) return character
+  }
+  throw new Error('teams_mention_tags_use_every_character')
 }
 
 /** A display name as the text of a tag spells it, whether or not its `&` is escaped. */
