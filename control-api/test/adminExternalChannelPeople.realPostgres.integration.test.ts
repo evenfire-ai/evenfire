@@ -493,11 +493,12 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       lastSeenAt: Date
     }): Promise<void> {
       const medium = params.medium ?? 'slack'
+      // A sender who comes back keeps the first date: only the last one counts.
       await pool.query(
         `INSERT INTO external_channel_unmatched_senders
            (communication_channel_ref, medium, provider_scope_id, provider_account_id,
             first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id)
-         VALUES ($1, $2, $3, $4, $5, $5, $5, $6, $7)`,
+         VALUES ($1, $2, $3, $4, $5::timestamptz - interval '40 days', $5, $5, $6, $7)`,
         [
           ref(params.channel ?? CHANNEL),
           medium,
