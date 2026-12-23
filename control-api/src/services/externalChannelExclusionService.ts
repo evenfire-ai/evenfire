@@ -54,6 +54,17 @@ const EXCLUSION_COLUMNS = `id,
             reverted_at AS "revertedAt",
             reverted_by AS "revertedBy"`
 
+/** The media whose account rows a scope can cover. */
+const MEDIA_OF_SCOPE: Record<
+  ExternalChannelExclusionScope['kind'],
+  ReadonlyArray<ExternalChannelMedium | 'telegram'>
+> = {
+  all_channels: ['slack', 'teams', 'telegram'],
+  slack_workspace: ['slack'],
+  teams_tenant: ['teams'],
+  telegram: ['telegram'],
+}
+
 type ExclusionRow = {
   id: string
   createdAt: Date
@@ -266,8 +277,8 @@ async function lockActiveAccountRowsInScope(
   const own = await db.query(
     `SELECT id, medium, provider_workspace_id AS "providerScopeId"
        FROM workflow_approval_medium_accounts
-      WHERE user_id = $1 AND disabled_at IS NULL AND medium IN ('slack', 'teams', 'telegram')`,
-    [userId]
+      WHERE user_id = $1 AND disabled_at IS NULL AND medium = ANY($2::text[])`,
+    [userId, MEDIA_OF_SCOPE[scope.kind]]
   )
   const ownInScope = (
     own.rows as Array<{
