@@ -1,5 +1,5 @@
 {
-  "description": "Error codes of control-api's link-session confirm, for a Slack or Teams account linked with a code. `slack` and `teams` hold the codes that refuse the confirm of that medium before the code is used: channel-reader tells the person that the link failed. `neither` holds the codes in the same code path that channel-reader never gets as a refusal: checks of another medium, and internal errors that end in a 500. Read by control-api's linkSessionRefusalCodes.contract.test.ts, which compares them with the codes in its source, and by channel-reader's rpcClient.test.ts, which compares them with its own sets.",
+  "description": "Error codes of control-api's link-session confirm, for a Slack or Teams account linked with a code. `slack` and `teams` hold the codes that refuse the confirm of that medium before the code is used: channel-reader tells the person that the link failed. `neither` holds the other codes that control-api's test reads, which channel-reader never gets as a refusal: checks of another medium, and internal errors that end in a 500. Read by control-api's linkSessionRefusalCodes.contract.test.ts, which compares them with the codes in the functions it names, and by channel-reader's rpcClient.test.ts, which compares them with its own sets.",
   "slack": [
     "slack_workspace_id_required",
     "provider_channel_id_required",

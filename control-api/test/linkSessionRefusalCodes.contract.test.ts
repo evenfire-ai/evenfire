@@ -5,8 +5,11 @@
  * failed only for a code it knows, so a code added or renamed here must change
  * the contract, and with it channel-reader's sets.
  *
- * The codes are read from the source of the confirm route and of what it calls:
- * no request can show that a new code exists.
+ * The codes are read from the source, because no request can show that a new code
+ * exists: from the confirm route, the rate limiter, the confirm of the service and
+ * the two target resolvers, each with the functions it calls in its own file. A
+ * code of any other file is not seen, such as the ones of the service token check
+ * and of `workflowApprovalMediumIdentityService.ts`.
  */
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -57,9 +60,24 @@ function stringsIn(node: ts.Node): string[] {
   return found
 }
 
+/** Whether `name` is the variable of a `catch` around it: an error passed on, not a code. */
+function isCaughtError(name: ts.Identifier): boolean {
+  for (let node: ts.Node = name; node; node = node.parent) {
+    if (ts.isCatchClause(node) && node.variableDeclaration?.name.getText() === name.text)
+      return true
+  }
+  return false
+}
+
+function unreadable(source: ts.SourceFile, node: ts.Node): Error {
+  const { line } = source.getLineAndCharacterOfPosition(node.getStart(source))
+  return new Error(`${source.fileName}:${line + 1}: write the code as a string in place`)
+}
+
 /**
  * The codes `start` and the functions it calls in the same file can answer: the strings of an
- * `error:` property and of a `new Error(...)`.
+ * `error:` property and of a `new Error(...)`. A code held in a variable throws, since its text
+ * is not read here. A caught error, or its message, is passed on from its own `new Error`.
  */
 function codesFrom(source: ts.SourceFile, start: ts.Node): string[] {
   const byName = declarations(source)
@@ -67,10 +85,19 @@ function codesFrom(source: ts.SourceFile, start: ts.Node): string[] {
   const codes: string[] = []
   const visit = (node: ts.Node): void => {
     if (ts.isPropertyAssignment(node) && node.name.getText(source) === 'error') {
+      if (ts.isIdentifier(node.initializer) && !isCaughtError(node.initializer)) {
+        throw unreadable(source, node)
+      }
       codes.push(...stringsIn(node.initializer))
     }
+    if (ts.isShorthandPropertyAssignment(node) && node.name.text === 'error') {
+      throw unreadable(source, node)
+    }
     if (ts.isNewExpression(node) && node.expression.getText(source) === 'Error') {
-      for (const argument of node.arguments ?? []) codes.push(...stringsIn(argument))
+      for (const argument of node.arguments ?? []) {
+        if (ts.isIdentifier(argument)) throw unreadable(source, node)
+        codes.push(...stringsIn(argument))
+      }
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
       for (const declaration of byName.get(node.expression.text) ?? []) enter(declaration)
