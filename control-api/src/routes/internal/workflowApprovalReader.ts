@@ -672,9 +672,10 @@ class TeamsThreadParticipationError extends Error {
  *
  * At most three statements run on the participation table; the access check's
  * reads and writes are its own. A failed statement, target read or author read,
- * an access check that could not be decided, and an expired deadline, throw
- * `TeamsThreadParticipationError`: never `none`, never `sole`. Rows already
- * committed stay.
+ * an access check that could not be decided, and a deadline that expired with a
+ * step still to do, throw `TeamsThreadParticipationError`: never `none`, never
+ * `sole`. Rows already committed stay. When every step finished, the state is
+ * answered, also past the deadline.
  */
 async function teamsThreadParticipation(input: {
   gateway: K8sGateway
@@ -827,7 +828,6 @@ async function teamsThreadParticipation(input: {
     await step('teams_thread_participation_failed', () => markThreadShared(pool, key))
     state = 'shared'
   }
-  checkDeadline()
   return state
 }
 

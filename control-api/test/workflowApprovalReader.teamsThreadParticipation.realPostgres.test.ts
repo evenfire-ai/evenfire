@@ -1242,12 +1242,12 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(await stateOf(mention(nextMessageId()))).toBe('sole')
     })
 
-    it('502 when it ends during the last statement; the row stays', async () => {
+    it('answers the state when it ends during the last statement', async () => {
       const root = nextMessageId()
       passBefore('SELECT', 3500, 1)
       const { response, statements } = await post(mention(root))
-      expect(response.status).toBe(502)
-      expect(response.body).toEqual({ error: 'teams_thread_participation_timeout' })
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({ ok: true, threadState: 'sole' })
       expect(statements).toEqual(['SELECT', 'INSERT', 'SELECT'])
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
       expect(await stateOf(reply(root))).toBe('sole')
@@ -1297,7 +1297,7 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       ])
     })
 
-    it('502 without a row when it ends before a sender is found to have no user', async () => {
+    it('answers none without a row when it ends before a sender is found to have no user', async () => {
       const root = nextMessageId()
       const person = stranger()
       microsoft.queueMember(call => {
@@ -1305,8 +1305,8 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
         return microsoft.storedMember(call)
       })
       const { response, statements } = await post(mention(root, { sender: person.sender }))
-      expect(response.status).toBe(502)
-      expect(response.body).toEqual({ error: 'teams_thread_participation_timeout' })
+      expect(response.status).toBe(200)
+      expect(response.body).toEqual({ ok: true, threadState: 'none' })
       expect(statements).toEqual(['SELECT'])
       expect(await rows(root)).toEqual([])
       expect(await remembered(person)).toEqual([{ ref: appA.ref, outcome: 'no_user_match' }])
