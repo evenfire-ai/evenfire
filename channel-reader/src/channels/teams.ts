@@ -1,4 +1,5 @@
 import { config } from '../config'
+import type { TeamsConversationReadRequest, TeamsConversationReader } from '../teamsContextTypes'
 import {
   AdapterCredentials,
   Attachment,
@@ -11,8 +12,13 @@ import {
   SendMessageOptions,
 } from '../types'
 import { readBoundedResponseBytes } from './downloadStream'
+import {
+  TeamsConversationRead,
+  TeamsMemberVerdicts,
+  TeamsTokenRefusedError,
+} from './teamsConversationRead'
 
-type BotToken = {
+type AccessToken = {
   accessToken: string
   expiresAtMs: number
 }
@@ -72,7 +78,8 @@ type TeamsCredentialsSnapshot = {
   appId: string | null
   appPassword: string | null
   tenantId: string | null
-  token: BotToken | null
+  token: AccessToken | null
+  connection: number
   fileDownloadAuthStrategy: TeamsFileDownloadAuthStrategy
 }
 
@@ -144,6 +151,7 @@ export type TeamsFileUploadInfo = {
 }
 
 const BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
+const GRAPH_SCOPE = 'https://graph.microsoft.com/.default'
 const MICROSOFT_REQUEST_TIMEOUT_MS = 15_000
 const TEAMS_DOWNLOAD_TIMEOUT_MS = 30_000
 const TEAMS_MAX_REDIRECTS = 3
@@ -300,13 +308,25 @@ function adaptiveCard(
   }
 }
 
+function isUsableToken(token: AccessToken | null): token is AccessToken {
+  return token !== null && Date.now() < token.expiresAtMs - TOKEN_REFRESH_SKEW_MS
+}
+
 export class TeamsAdapter implements ChannelAdapter {
   readonly channelType = 'teams' as const
 
   private appId: string | null = null
   private appPassword: string | null = null
   private tenantId: string | null = null
-  private token: BotToken | null = null
+  /** For the Bot Connector. */
+  private token: AccessToken | null = null
+  private graphToken: AccessToken | null = null
+  private memberVerdicts = new TeamsMemberVerdicts()
+  /**
+   * Changes with every `connect` and `disconnect`, equal credentials included. A
+   * token or a verdict asked for on another connection is not stored.
+   */
+  private connection = 0
   private serviceUrlByConversationId = new Map<string, string>()
   private fileDownloadAuthStrategy: TeamsFileDownloadAuthStrategy
 
@@ -320,10 +340,10 @@ export class TeamsAdapter implements ChannelAdapter {
   }
 
   async connect(credentials?: AdapterCredentials): Promise<void> {
+    this.startConnection()
     this.appId = credentials?.teamsAppId?.trim() || null
     this.appPassword = credentials?.teamsAppPassword?.trim() || null
     this.tenantId = credentials?.teamsTenantId?.trim() || null
-    this.token = null
     this.serviceUrlByConversationId = new Map(credentials?.teamsServiceUrlsByConversationId ?? [])
     if (!this.appId || !this.appPassword || !this.tenantId) {
       console.warn('[Teams] App id, tenant id, or client secret is missing, skipping')
@@ -333,11 +353,18 @@ export class TeamsAdapter implements ChannelAdapter {
   }
 
   async disconnect(): Promise<void> {
+    this.startConnection()
     this.appId = null
     this.appPassword = null
     this.tenantId = null
-    this.token = null
     this.serviceUrlByConversationId.clear()
+  }
+
+  private startConnection(): void {
+    this.connection += 1
+    this.token = null
+    this.graphToken = null
+    this.memberVerdicts = new TeamsMemberVerdicts()
   }
 
   /**
@@ -347,6 +374,40 @@ export class TeamsAdapter implements ChannelAdapter {
    */
   canDeliver(): boolean {
     return Boolean(this.appId && this.appPassword && this.tenantId)
+  }
+
+  /** The adapter's own app id in lower case, or null without credentials. */
+  ownAppId(): string | null {
+    return this.canDeliver() && this.appId ? this.appId.toLowerCase() : null
+  }
+
+  /**
+   * Starts one read of a conversation: its connection, its time limit and its
+   * place among the reads of the same conversation are taken now. Without
+   * credentials the read fails when it is used.
+   */
+  beginConversationRead(request: TeamsConversationReadRequest): TeamsConversationReader {
+    const { connection } = this
+    const appId = this.ownAppId()
+    const serviceUrl = request.serviceUrl?.trim() ?? ''
+    return new TeamsConversationRead(
+      request,
+      isAllowedTeamsServiceUrl(serviceUrl) ? trimTrailingSlash(serviceUrl) : null,
+      {
+        appId: appId ?? '',
+        tenantId: appId === null ? null : this.tenantId,
+        memberVerdicts: this.memberVerdicts,
+        isCurrent: () => this.connection === connection,
+        graphToken: signal => this.graphAccessToken(signal),
+        botToken: signal => this.accessToken(signal),
+        dropGraphToken: token => {
+          if (this.graphToken?.accessToken === token) this.graphToken = null
+        },
+        dropBotToken: token => {
+          if (this.token?.accessToken === token) this.token = null
+        },
+      }
+    )
   }
 
   rememberConversation(conversationId: string, serviceUrl: string): void {
@@ -368,36 +429,61 @@ export class TeamsAdapter implements ChannelAdapter {
     return []
   }
 
-  private async accessToken(): Promise<string> {
-    return this.accessTokenWithSnapshot({
+  private credentialsSnapshot(): TeamsCredentialsSnapshot {
+    return {
       appId: this.appId,
       appPassword: this.appPassword,
       tenantId: this.tenantId,
       token: this.token,
+      connection: this.connection,
       fileDownloadAuthStrategy: this.fileDownloadAuthStrategy,
-    })
+    }
   }
 
-  private async accessTokenWithSnapshot(snapshot: TeamsCredentialsSnapshot): Promise<string> {
+  private async accessToken(signal?: AbortSignal): Promise<string> {
+    return this.accessTokenWithSnapshot(this.credentialsSnapshot(), signal)
+  }
+
+  private async accessTokenWithSnapshot(
+    snapshot: TeamsCredentialsSnapshot,
+    signal?: AbortSignal
+  ): Promise<string> {
+    if (isUsableToken(snapshot.token)) return snapshot.token.accessToken
+    const nextToken = await this.requestAccessToken(snapshot, BOT_CONNECTOR_SCOPE, signal)
+    if (this.connection === snapshot.connection) this.token = nextToken
+    return nextToken.accessToken
+  }
+
+  private async graphAccessToken(signal: AbortSignal): Promise<string> {
+    if (isUsableToken(this.graphToken)) return this.graphToken.accessToken
+    const snapshot = this.credentialsSnapshot()
+    const nextToken = await this.requestAccessToken(snapshot, GRAPH_SCOPE, signal)
+    if (this.connection === snapshot.connection) this.graphToken = nextToken
+    return nextToken.accessToken
+  }
+
+  /** Asks the login service for a token. Without a `signal` it waits 15 s. */
+  private async requestAccessToken(
+    snapshot: TeamsCredentialsSnapshot,
+    scope: string,
+    signal: AbortSignal = AbortSignal.timeout(MICROSOFT_REQUEST_TIMEOUT_MS)
+  ): Promise<AccessToken> {
     if (!snapshot.appId || !snapshot.appPassword || !snapshot.tenantId) {
       throw new Error('teams_credentials_missing')
     }
-    if (snapshot.token && Date.now() < snapshot.token.expiresAtMs - TOKEN_REFRESH_SKEW_MS) {
-      return snapshot.token.accessToken
-    }
-
     const body = new URLSearchParams()
     body.set('client_id', snapshot.appId)
     body.set('client_secret', snapshot.appPassword)
     body.set('grant_type', 'client_credentials')
-    body.set('scope', BOT_CONNECTOR_SCOPE)
+    body.set('scope', scope)
     const response = await fetch(
       `https://login.microsoftonline.com/${encodeURIComponent(snapshot.tenantId)}/oauth2/v2.0/token`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body,
-        signal: AbortSignal.timeout(MICROSOFT_REQUEST_TIMEOUT_MS),
+        redirect: 'manual',
+        signal,
       }
     )
     const payload = (await response.json().catch(() => ({}))) as {
@@ -408,24 +494,17 @@ export class TeamsAdapter implements ChannelAdapter {
     }
     if (!response.ok || !payload.access_token) {
       const aadErrorCode = payload.error_description?.match(/\bAADSTS\d+\b/)?.[0]
-      throw new Error(
+      throw new TeamsTokenRefusedError(
         ['teams_token_failed', payload.error, aadErrorCode || String(response.status)]
           .filter(Boolean)
-          .join(':')
+          .join(':'),
+        response.status
       )
     }
-    const nextToken: BotToken = {
+    return {
       accessToken: payload.access_token,
       expiresAtMs: Date.now() + Math.max(60, Number(payload.expires_in || 3600)) * 1000,
     }
-    if (
-      this.appId === snapshot.appId &&
-      this.appPassword === snapshot.appPassword &&
-      this.tenantId === snapshot.tenantId
-    ) {
-      this.token = nextToken
-    }
-    return nextToken.accessToken
   }
 
   async verifyCredentials(): Promise<void> {
@@ -705,13 +784,7 @@ export class TeamsAdapter implements ChannelAdapter {
     }
 
     // Snapshot credentials & strategy synchronously before any await (R20).
-    const snapshot: TeamsCredentialsSnapshot = {
-      appId: this.appId,
-      appPassword: this.appPassword,
-      tenantId: this.tenantId,
-      token: this.token,
-      fileDownloadAuthStrategy: this.fileDownloadAuthStrategy,
-    }
+    const snapshot = this.credentialsSnapshot()
     const maxBytes = options?.maxBytes ?? config.channelAttachmentMaxBytes ?? 11_534_336
 
     if (
