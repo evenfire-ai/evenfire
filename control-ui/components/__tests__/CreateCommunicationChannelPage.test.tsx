@@ -1232,7 +1232,11 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
   }
 
   it.each([
-    ['Slack', fillSlack, 'once their Slack account is linked.'],
+    [
+      'Slack',
+      fillSlack,
+      'once their Slack account is linked. The Slack app needs the users:read.email permission.',
+    ],
     ['Teams', fillTeams, 'once their Teams account is linked.'],
     ['Telegram', selectTelegramAndToken, 'after linking their Telegram account with a code.'],
   ])(
@@ -1609,5 +1613,31 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(screen.getByRole('button', { name: 'Remove Person u1' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Back' }))
     expect(screen.getByLabelText('Telegram bot token')).toHaveValue('123456789:ABCDEF')
+  })
+
+  it.each([
+    [
+      'the missing permission',
+      409,
+      'slack_email_permission_required',
+      'The channel was not saved: its Slack app does not have the users:read.email permission, so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+    ],
+    [
+      'a permission check without an answer',
+      503,
+      'slack_email_permission_check_unavailable',
+      'control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
+    ],
+  ])('shows the server text of a create refused for %s', async (_case, status, code, error) => {
+    vi.mocked(api.apiSend).mockRejectedValue(apiError(status, { code, error }))
+    renderPage()
+    await openAccessStep(fillSlack)
+    fireEvent.click(createButton())
+    fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
+    // The whole text: nothing about a channel that may have been created.
+    expect(await screen.findByText(`${status} - ${error}`)).toBeVisible()
+    expect(posts()).toHaveLength(1)
+    expect(mockPush).not.toHaveBeenCalled()
+    expect(screen.getByRole('radio', { name: EVERYONE })).toBeEnabled()
   })
 })

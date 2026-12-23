@@ -140,9 +140,10 @@ function attachMergeSecret(cluster: Cluster) {
 
 /**
  * Spec PUTs of a channel that keeps its credentials ref and does not turn
- * Slack on: they make no Slack call and are not checked. `stored` is the spec
- * the PUT must leave in the cluster, with the credentials ref the route
- * preserves.
+ * Slack on: they make no Slack call and are not checked. None of these
+ * channels is open to everyone, so the email permission is not asked for
+ * either. `stored` is the spec the PUT must leave in the cluster, with the
+ * credentials ref the route preserves.
  */
 const SPEC_PUT_ROWS: Array<{
   row: string
@@ -384,7 +385,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.createResource).toHaveBeenCalledOnce()
   })
 
-  it('a spec PUT of a channel that is already Slack makes no Slack call, even while it shares its app (D2)', async () => {
+  it('a spec PUT of a channel that is already Slack, and that does not open it to everyone, makes no Slack call, even while it shares its app (D2)', async () => {
     const cluster = fakeSlackChannelCluster()
     // a and b already share one app (two tokens of bot BOT_A), as kubectl,
     // GitOps or a sharing older than the check can leave them.
@@ -651,7 +652,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.channel('own')!.spec.slackSettings).toBeUndefined()
   })
 
-  it('a spec PUT that keeps its ref asks Slack only when it turns Slack on, whichever Slack predicate its specs meet', async () => {
+  it('a spec PUT that keeps its ref and does not open the channel to everyone asks Slack only when it turns Slack on, whichever Slack predicate its specs meet', async () => {
     const cluster = fakeSlackChannelCluster()
 
     // Stored spec with only slackSettings.replyInThreads is already a Slack
@@ -744,7 +745,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.createResource).not.toHaveBeenCalled()
   })
 
-  it('a sharing older than the check does not block later spec PUTs, which make no Slack call (D2)', async () => {
+  it('a sharing older than the check does not block later spec PUTs that do not open the channel to everyone, which make no Slack call (D2)', async () => {
     const cluster = fakeSlackChannelCluster()
     // a and b already share one app, as kubectl, GitOps or a sharing older
     // than the check can leave them.
@@ -1298,7 +1299,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.channel('other')).toBeUndefined()
   })
 
-  it('a create without slack-bot-token that attaches no Secret makes no Slack call', async () => {
+  it('a create of a channel without Slack that sends no slack-bot-token makes no Slack call', async () => {
     const cluster = fakeSlackChannelCluster()
     addStoredSlackChannel(cluster, 'peer', BOT_A)
 
@@ -1320,7 +1321,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
   })
 
   it.each(SPEC_PUT_ROWS)(
-    'no spec PUT that keeps its ref and does not turn Slack on asks Slack: $row',
+    'no spec PUT that keeps its ref, does not turn Slack on and does not open the channel to everyone asks Slack: $row',
     async ({ setup }) => {
       const cluster = fakeSlackChannelCluster()
       const { name, spec, stored } = setup(cluster)

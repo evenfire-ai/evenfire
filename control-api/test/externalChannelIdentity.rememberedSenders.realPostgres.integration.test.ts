@@ -7,7 +7,9 @@ import request from 'supertest'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { listUnlinkedSenders } from '../src/services/externalChannelPeopleService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { type TeamsGatewayFake, createTeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
@@ -15,7 +17,8 @@ import { TEAMS_FIXTURE, slackFixtureChannel } from './helpers/teamsIdentityFixtu
 import './realPostgres.requirement.ts'
 
 // The rows that remember an unlinked sender: what a message writes to them, and
-// when an email link of the sender deletes them. Messages go through the
+// when an email link of the sender deletes them, and that ending the link does
+// not write them back. Messages go through the
 // mcp-host resolve route on real PostgreSQL; Slack is replaced at `fetch`, the
 // Kubernetes API at the gateway.
 
@@ -305,5 +308,54 @@ describeRealPostgres('remembered senders of External channels (real PostgreSQL)'
         WHERE eci.disabled_at IS NULL AND account.disabled_at IS NULL`
     )
     expect(links.rows).toEqual([{ user_id: ana, origin: 'email', projected: true }])
+  })
+
+  it('a link takes the sender off the list of senders without a link, and ending it does not bring them back', async () => {
+    const listed = async () =>
+      (await listUnlinkedSenders(TEAMS_FIXTURE.slackRef)).items.map(item => item.providerAccountId)
+    slackEmail = 'ana@example.test'
+    expect(await sendMessage()).toEqual(NOT_FOUND)
+    expect(await listed()).toEqual([SENDER])
+
+    // The user arrives, and the next daily lookup links the sender.
+    const ana = randomUUID()
+    await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'remembered fixture')`, [
+      ana,
+      slackEmail,
+    ])
+    await pool.query(`INSERT INTO user_agents(user_id, agent_name) VALUES ($1, $2)`, [
+      ana,
+      TEAMS_FIXTURE.hostRef,
+    ])
+    gatewayFake.setChannel(slackFixtureChannel({ accessUsers: [ana] }))
+    await pool.query(
+      `UPDATE external_channel_unmatched_senders SET looked_up_at = now() - interval '25 hours'`
+    )
+    expect(await sendMessage()).toEqual({ status: 200, body: { userId: ana } })
+    expect(slackLookups).toBe(2)
+    expect(await listed()).toEqual([])
+
+    const accounts = await pool.query<{ id: string }>(
+      `SELECT id FROM workflow_approval_medium_accounts WHERE user_id = $1 AND disabled_at IS NULL`,
+      [ana]
+    )
+    expect(accounts.rows).toHaveLength(1)
+    expect(
+      await disableVerifiedMediumAccountWithTelegramAssociations({
+        gateway: gatewayFake.gateway,
+        userId: ana,
+        accountId: accounts.rows[0]!.id,
+      })
+    ).toBe(true)
+    const ended = await pool.query(`SELECT disabled_reason FROM external_channel_identities`)
+    expect(ended.rows).toEqual([{ disabled_reason: 'user_unlink' }])
+    expect(await listed()).toEqual([])
+
+    // The next message is refused without a lookup, so it writes no row.
+    expect(await sendMessage()).toEqual(NOT_FOUND)
+    expect(slackLookups).toBe(2)
+    expect(await listed()).toEqual([])
+    const rows = await pool.query(`SELECT 1 FROM external_channel_unmatched_senders`)
+    expect(rows.rowCount).toBe(0)
   })
 })

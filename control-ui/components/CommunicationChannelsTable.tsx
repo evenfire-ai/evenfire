@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react'
 import Image from 'next/image'
+import { useRouter } from 'next/navigation'
 import {
   DataTable,
   TableRow,
@@ -99,6 +100,7 @@ export function CommunicationChannelsTable({
   onCopyChannel?: (name: string, provider: CommunicationChannelProvider) => void
   onOpenChannel?: (name: string) => void
 }) {
+  const router = useRouter()
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
@@ -316,6 +318,12 @@ export function CommunicationChannelsTable({
                                     },
                                   ]
                                 : []),
+                              {
+                                key: 'people',
+                                label: 'People',
+                                onClick: () =>
+                                  router.push(CONTROL_ROUTES.externalChannels.people(name)),
+                              },
                               ...copyTargetsForChannel(item).map(provider => ({
                                 key: `copy-${provider}`,
                                 label: `Copy config into ${communicationChannelProviderLabel(provider)}`,
