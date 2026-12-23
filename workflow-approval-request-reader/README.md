@@ -175,12 +175,15 @@ thread of the message:
   whether the account was linked, because the code may have been used.
 - **Only a mention**: a message that holds the bot's mention and nothing the
   agent could read. In Slack it is sent for the `message` event only, never for
-  its `app_mention` copy.
+  its `app_mention` copy, and not in a 1:1 DM, where the mention alone is handed
+  off as typed. The reader hands nothing off here, so this notice does not spend
+  the rate limit.
 
 A message addresses the bot when it names the bot or is in a one-to-one chat. No
 notice is sent for a button press, for a message that does not address the bot,
-for `429 conversation_queue_saturated` (channel-reader tells the sender once), or for
-`400 unsupported_handoff_kind` (the attachment notice answers it).
+for `429 conversation_queue_saturated` (channel-reader tells the sender once), for
+`400 unsupported_handoff_kind` (the attachment notice answers it), or for a request
+that the reader itself refuses, such as `429 rate_limited`.
 
 Each kind is sent at most once a minute per channel and conversation. The record
 is in memory, so a restart forgets it. A notice that fails is logged and not sent

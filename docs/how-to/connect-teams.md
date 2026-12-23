@@ -341,7 +341,9 @@ each conversation, whichever the reason. For any other message, such as a reply
 without a mention in a thread the bot follows, you get each notice at most once
 per conversation per day. The threads of a channel count as one conversation. If
 200 people and conversations already have such notices within the hour, the bot
-sends none to a new one until a place is free, and `channel-reader` logs it.
+sends none to a new one until a place is free, and `channel-reader` logs it. The
+once-a-day notices have their own limit of 50 in the same way, and the public
+message below counts towards it.
 
 If Teams refuses to deliver the private notice, the bot posts one public
 message in the same place instead:
@@ -366,6 +368,9 @@ bot answers in the same place, in a normal message, at most once a minute per
 conversation:
 
 > Your message may not have reached me. If I don't reply in a minute, send it again.
+
+A message refused because the bot got too many requests in a minute gets no
+answer.
 
 ### Links without a conversation
 

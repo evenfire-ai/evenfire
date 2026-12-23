@@ -731,7 +731,8 @@ reason. For any other message, such as a reply without a mention in a thread the
 app follows, each notice comes at most once per conversation per day. The
 threads of a channel count as one conversation. If 200 people and conversations
 already have such notices within the hour, the app sends none to a new one until
-a place is free, and `channel-reader` logs it.
+a place is free, and `channel-reader` logs it. The once-a-day notices have their
+own limit of 50 in the same way.
 
 Slack conversations are bound to a user rather than configured by hand. Each
 person does this once per Slack workspace: the link it writes covers every
@@ -790,11 +791,12 @@ go, at most once a minute per conversation:
 - a message that addresses the app but could not be handed to `channel-reader`,
   once Slack will not deliver it again: "Your message may not have reached me. If
   I don't reply in a minute, send it again." For a `verify` code the answer says
-  that the link could not be confirmed and where to check it;
-- a message that holds only the mention: "Tell me what you need in the same
-  message as the mention." It needs the `message.*` events of
+  that the link could not be confirmed and where to check it. A message refused
+  because the app got too many requests in a minute gets no answer;
+- a message in a channel or a group DM that holds only the mention: "Tell me what
+  you need in the same message as the mention." It needs the `message.*` events of
   [the app's setup](#create-the-slack-app-the-long-way): with `app_mention`
-  alone, the app stays silent.
+  alone, the app stays silent. In a 1:1 DM such a message reaches the agent.
 
 **A thread the app follows alone needs no mention.** The gate
 (`slackCanUseEvent` in `workflow-approval-request-reader/src/server.ts`) accepts
