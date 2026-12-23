@@ -146,9 +146,10 @@ export interface ChannelMention {
 }
 
 /**
- * The Slack conversation a mention was sent in, read by channel-reader before
- * the hand-off. Only included senders' text is present; excluded senders are
- * counted in `omittedOutside`. The Host renders it as model-only input.
+ * The Slack conversation a message was sent in, read by channel-reader before
+ * the hand-off: for a mention, and for a thread reply without one. Only included
+ * senders' text is present; excluded senders are counted in `omittedOutside`. The
+ * Host renders it as model-only input.
  */
 export interface ChannelContext {
   kind: 'slack.context.v1'
@@ -160,6 +161,11 @@ export interface ChannelContext {
   omittedEarlier: number
   /** What the mentions in the texts of `messages` are. */
   mentions?: ChannelMention[]
+  /**
+   * The message does not mention this Host's app. Absent means that it does: a
+   * channel-reader that does not know this field reads only for a mention.
+   */
+  unmentioned?: true
 }
 
 export interface IncomingMessage {
@@ -207,7 +213,7 @@ export interface IncomingMessage {
    */
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
   /**
-   * The Slack conversation of a mention, read by channel-reader. Accepted only
+   * The Slack conversation of the message, read by channel-reader. Accepted only
    * from the `channel-reader` caller on a Slack message with `providerIdentity`
    * (`validateChannelContext`); refused on every other caller and channel. It
    * reaches the model only through the loop's model-only projection; the

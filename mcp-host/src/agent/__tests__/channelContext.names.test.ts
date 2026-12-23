@@ -151,6 +151,22 @@ describe('mention kinds', () => {
     )
   })
 
+  it('a message that does not mention this app: the same block without the sentence', () => {
+    const own: ChannelMention[] = [{ kind: 'person', text: '@Gus' }]
+    const mentioned = context([named('1.1', 'Ana')])
+    const unmentioned: ChannelContext = { ...mentioned, unmentioned: true }
+    const block = renderChannelContextBlock(unmentioned, 1_000_000, own)
+    expect(beforeFence(block)).toEqual([
+      CHANNEL_CONTEXT_FRAMING_SENTENCE,
+      NAMES_SENTENCE,
+      MENTION_KINDS_SENTENCE,
+      '"@Gus": person',
+    ])
+    expect(innerLines(block)).toEqual(
+      innerLines(renderChannelContextBlock(mentioned, 1_000_000, own))
+    )
+  })
+
   it('without a mention the block has the sentence about names alone', () => {
     const empty = { ...context([named('1.1', 'Ana')]), mentions: [] }
     for (const ctx of [context([named('1.1', 'Ana')]), empty]) {
