@@ -1,5 +1,6 @@
 import { apiGet } from './api'
 import type { CommunicationChannelProvider } from './communicationChannelProviders'
+import type { CommunicationChannelItem } from './communicationChannels'
 
 /** One provider account that links a person in one External Channel. */
 export type ExternalChannelLinkedPerson = {
@@ -33,25 +34,39 @@ export type ExternalChannelUnlinkedSender = {
 /** `more` tells whether the server had entries beyond the ones it returned. */
 export type ExternalChannelPeopleList<T> = { items: T[]; more: boolean }
 
-/**
- * Reads one of the two lists. The signal also keeps `apiGet` from sharing the
- * request of an earlier opening of the same channel. An answer without its two
- * fields is refused instead of read as empty.
- */
+const INCOMPLETE_ANSWER = 'The answer is incomplete'
+
+const channelPath = (channelName: string) =>
+  `/api/v1/admin/communication-channels/${encodeURIComponent(channelName)}`
+
+// Every reader takes a signal. It also keeps `apiGet` from sharing the request
+// of an earlier opening of the same channel.
+
+/** Reads one of the two lists. An answer without its two fields is refused instead of read as empty. */
 async function readList<T>(
   channelName: string,
   list: 'linked-people' | 'unlinked-senders',
   signal: AbortSignal
 ): Promise<ExternalChannelPeopleList<T>> {
-  const response = (await apiGet(
-    `/api/v1/admin/communication-channels/${encodeURIComponent(channelName)}/${list}`,
-    {},
-    { signal }
-  )) as Partial<ExternalChannelPeopleList<T>> | undefined
+  const response = (await apiGet(`${channelPath(channelName)}/${list}`, {}, { signal })) as
+    | Partial<ExternalChannelPeopleList<T>>
+    | undefined
   if (!Array.isArray(response?.items) || typeof response.more !== 'boolean') {
-    throw new Error('The answer is incomplete')
+    throw new Error(INCOMPLETE_ANSWER)
   }
   return { items: response.items, more: response.more }
+}
+
+/** Reads the channel itself, for its providers and its agent. */
+export async function getExternalChannel(
+  channelName: string,
+  signal: AbortSignal
+): Promise<CommunicationChannelItem> {
+  const response = (await apiGet(channelPath(channelName), {}, { signal })) as
+    | CommunicationChannelItem
+    | undefined
+  if (!response?.spec) throw new Error(INCOMPLETE_ANSWER)
+  return response
 }
 
 export function getExternalChannelLinkedPeople(channelName: string, signal: AbortSignal) {

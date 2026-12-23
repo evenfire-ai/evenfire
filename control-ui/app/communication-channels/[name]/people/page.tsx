@@ -6,14 +6,21 @@ import { AuthGate } from '@components/AuthGate'
 import { DetailPageShell } from '@components/DetailPageShell'
 import { LinkedPeopleTable } from '@components/ExternalChannelPeople/LinkedPeopleTable'
 import { UnlinkedSendersTable } from '@components/ExternalChannelPeople/UnlinkedSendersTable'
-import type { PeopleReadState } from '@components/ExternalChannelPeople/types'
+import type {
+  LinkedPeopleTableProps,
+  ReadState,
+  UnlinkedSendersTableProps,
+} from '@components/ExternalChannelPeople/types'
 import { IconBroadcast } from '@components/Sidebar/icons'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { isSilentApiError } from '@lib/api'
+import { communicationChannelProviderLabel } from '@lib/communicationChannelProviders'
 import {
-  type ExternalChannelLinkedPerson,
-  type ExternalChannelPeopleList,
-  type ExternalChannelUnlinkedSender,
+  type CommunicationChannelItem,
+  configuredCommunicationChannelProviders,
+} from '@lib/communicationChannels'
+import {
+  getExternalChannel,
   getExternalChannelLinkedPeople,
   getExternalChannelUnlinkedSenders,
 } from '@lib/externalChannelPeople'
@@ -22,26 +29,22 @@ export default function ExternalChannelPeoplePage() {
   const router = useRouter()
   const params = useParams<{ name: string }>()
   const name = decodeURIComponent(params?.name ?? '')
-  const [linkedPeople, setLinkedPeople] = useState<PeopleReadState<ExternalChannelLinkedPerson>>({
+  const [channel, setChannel] = useState<ReadState<CommunicationChannelItem>>({ status: 'loading' })
+  const [linkedPeople, setLinkedPeople] = useState<LinkedPeopleTableProps['state']>({
     status: 'loading',
   })
-  const [senders, setSenders] = useState<PeopleReadState<ExternalChannelUnlinkedSender>>({
-    status: 'loading',
-  })
+  const [senders, setSenders] = useState<UnlinkedSendersTableProps['state']>({ status: 'loading' })
 
   // Only the reads of the last run are shown: the cleanup drops the answers and
   // the errors of an earlier run, for this channel or for another one.
   useEffect(() => {
     const controller = new AbortController()
 
-    async function show<T>(
-      read: Promise<ExternalChannelPeopleList<T>>,
-      setState: (state: PeopleReadState<T>) => void
-    ) {
+    async function show<T>(read: Promise<T>, setState: (state: ReadState<T>) => void) {
       setState({ status: 'loading' })
       try {
-        const list = await read
-        if (!controller.signal.aborted) setState({ status: 'loaded', list })
+        const value = await read
+        if (!controller.signal.aborted) setState({ status: 'loaded', value })
       } catch (error) {
         // A silent error is an expired session: the app is already redirecting.
         if (controller.signal.aborted || isSilentApiError(error)) return
@@ -52,6 +55,7 @@ export default function ExternalChannelPeoplePage() {
       }
     }
 
+    void show(getExternalChannel(name, controller.signal), setChannel)
     void show(getExternalChannelLinkedPeople(name, controller.signal), setLinkedPeople)
     void show(getExternalChannelUnlinkedSenders(name, controller.signal), setSenders)
     return () => controller.abort()
@@ -62,7 +66,23 @@ export default function ExternalChannelPeoplePage() {
       <DetailPageShell
         icon={<IconBroadcast />}
         title={name}
-        subtitle="Who is linked in this channel, and which senders are not."
+        titleActions={
+          channel.status === 'loaded'
+            ? configuredCommunicationChannelProviders(channel.value).map(provider => (
+                <span key={provider} className="cu-chip">
+                  {communicationChannelProviderLabel(provider)}
+                </span>
+              ))
+            : null
+        }
+        subtitle={
+          channel.status === 'loaded' ? `Agent: ${channel.value.spec?.hostRef || '-'}` : null
+        }
+        error={
+          channel.status === 'failed'
+            ? `Could not load the channel details: ${channel.message}`
+            : undefined
+        }
         backLabel="Back to channels"
         onBack={() => router.push(CONTROL_ROUTES.externalChannels.root)}
         contentMode="plain"

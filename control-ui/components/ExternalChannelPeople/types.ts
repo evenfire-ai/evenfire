@@ -5,18 +5,18 @@ import type {
   ExternalChannelUnlinkedSender,
 } from '@lib/externalChannelPeople'
 
-/** One of the two reads of the page, as its table shows it. */
-export type PeopleReadState<T> =
+/** One read of the page, as the part of the page that it fills shows it. */
+export type ReadState<T> =
   | { status: 'loading' }
   | { status: 'failed'; message: string }
-  | { status: 'loaded'; list: ExternalChannelPeopleList<T> }
+  | { status: 'loaded'; value: T }
 
 export type LinkedPeopleTableProps = {
-  state: PeopleReadState<ExternalChannelLinkedPerson>
+  state: ReadState<ExternalChannelPeopleList<ExternalChannelLinkedPerson>>
 }
 
 export type UnlinkedSendersTableProps = {
-  state: PeopleReadState<ExternalChannelUnlinkedSender>
+  state: ReadState<ExternalChannelPeopleList<ExternalChannelUnlinkedSender>>
 }
 
 export type ProviderAccountRow = {

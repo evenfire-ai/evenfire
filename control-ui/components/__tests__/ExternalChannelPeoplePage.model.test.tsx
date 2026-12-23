@@ -1,8 +1,8 @@
 /**
  * Model-based test of the People page. The operator moves between two channels
- * while a scheduler orders the answers of the two reads of every opening, any
+ * while a scheduler orders the answers of the three reads of every opening, any
  * of which may fail. The reference holds the last channel opened and what its
- * own two reads answered. Only `fetch` is replaced.
+ * own three reads answered. Only `fetch` is replaced.
  */
 import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -23,23 +23,23 @@ vi.mock('@components/DashboardLayout', () => ({
   DashboardLayout: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }))
 
-const LISTS = ['linked-people', 'unlinked-senders'] as const
-type List = (typeof LISTS)[number]
+const PARTS = ['header', 'linked-people', 'unlinked-senders'] as const
+type Part = (typeof PARTS)[number]
 type Channel = 'channel-a' | 'channel-b'
-/** What one table shows: a wait, or the one row or error stamped by its read. */
+/** What one part shows: a wait, or the agent, the row or the error stamped by its read. */
 type Shown = 'loading' | string
 
 type Reference = {
   channel: Channel | null
   /** Counts the openings, so that two of one channel have different rows. */
   opening: number
-  shown: Record<List, Shown>
+  shown: Record<Part, Shown>
 }
 type Real = {
   scheduler: fc.Scheduler
   page: ReturnType<typeof render> | null
-  /** The list whose read fails in the opening being made. */
-  failing: List | null
+  /** The part whose read fails in the opening being made. */
+  failing: Part | null
 }
 type Cmd = fc.AsyncCommand<Reference, Real>
 
@@ -48,11 +48,20 @@ function count(name: string) {
   counts[name] = (counts[name] ?? 0) + 1
 }
 
-function body(list: List, stamp: string) {
+const allLoading = (): Reference['shown'] => ({
+  header: 'loading',
+  'linked-people': 'loading',
+  'unlinked-senders': 'loading',
+})
+
+function body(part: Part, stamp: string) {
+  if (part === 'header') {
+    return { spec: { hostRef: stamp, slackSettings: { workspaceId: 'T0EXAMPLE' } } }
+  }
   const at = '2026-12-18T12:00:00.000Z'
   const account = { medium: 'slack', providerWorkspaceId: 'T0EXAMPLE', providerAccountId: stamp }
   const item =
-    list === 'linked-people'
+    part === 'linked-people'
       ? {
           ...account,
           userId: 'user-1',
@@ -68,17 +77,19 @@ function body(list: List, stamp: string) {
 function installFetch(model: Reference, real: Real) {
   // The abort signal is ignored: an answer already on its way still arrives.
   vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
-    const [channel, list] = String(input).split('/').slice(-2) as [Channel, List]
+    const [channel, part = 'header'] = String(input)
+      .split('/communication-channels/')[1]
+      .split('/') as [Channel, Part?]
     const { opening } = model
-    const fails = real.failing === list
+    const fails = real.failing === part
     const stamp = `${channel}#${opening}`
-    expect(LISTS).toContain(list)
-    await real.scheduler.schedule(Promise.resolve(), `${list} ${stamp}${fails ? ' fails' : ''}`)
+    expect(PARTS).toContain(part)
+    await real.scheduler.schedule(Promise.resolve(), `${part} ${stamp}${fails ? ' fails' : ''}`)
     // The reference learns an answer only when it belongs to the last opening.
-    if (opening === model.opening) model.shown[list] = fails ? `failed ${stamp}` : stamp
+    if (opening === model.opening) model.shown[part] = fails ? `failed ${stamp}` : stamp
     else count('late answer of an earlier opening')
     return new Response(
-      JSON.stringify(fails ? { error: 'internal', message: `failed ${stamp}` } : body(list, stamp)),
+      JSON.stringify(fails ? { error: 'internal', message: `failed ${stamp}` } : body(part, stamp)),
       { status: fails ? 500 : 200, headers: { 'content-type': 'application/json' } }
     )
   })
@@ -91,37 +102,45 @@ async function flush() {
   })
 }
 
-function shownBy(list: List): Shown {
+function shownBy(part: Part): Shown {
+  if (part === 'header') {
+    const agent = screen.queryByText(/^Agent: /)
+    const error = screen.queryByText(/^Could not load the channel details: /)
+    // The chip belongs to the same answer as the agent.
+    expect(document.querySelectorAll('.cu-chip')).toHaveLength(agent ? 1 : 0)
+    expect(agent && error).toBeNull()
+    return (agent ?? error)?.textContent!.replace(/^[^:]+: /, '') ?? 'loading'
+  }
   const table = screen.getByRole('table', {
-    name: list === 'linked-people' ? 'Linked people' : 'Senders without a link',
+    name: part === 'linked-people' ? 'Linked people' : 'Senders without a link',
   })
   if (within(table).queryByRole('status')) return 'loading'
   const alert = within(table).queryByRole('alert')
   if (alert) return alert.textContent!.replace(/^Could not load [^:]+: /, '')
   const rows = within(table).getAllByRole('row').slice(1)
   expect(rows).toHaveLength(1)
-  return within(rows[0]).getAllByRole('cell')[list === 'linked-people' ? 2 : 0].textContent!
+  return within(rows[0]).getAllByRole('cell')[part === 'linked-people' ? 2 : 0].textContent!
 }
 
-/** F6: both tables hold what the reads of the last opening answered, and nothing else. */
+/** F6: the header and both tables hold what the reads of the last opening answered, and nothing else. */
 async function check(model: Reference) {
   await flush()
   if (!model.channel) return
   expect(screen.getByRole('heading', { name: model.channel })).toBeInTheDocument()
-  for (const list of LISTS) expect(shownBy(list)).toBe(model.shown[list])
+  for (const part of PARTS) expect(shownBy(part)).toBe(model.shown[part])
 }
 
 class Open implements Cmd {
   constructor(
     readonly channel: Channel,
-    readonly failing: List | null
+    readonly failing: Part | null
   ) {}
   check = (model: Reference) => model.channel !== this.channel
   async run(model: Reference, real: Real) {
     // The reference moves first: the page starts its reads during the render.
     model.channel = this.channel
     model.opening += 1
-    model.shown = { 'linked-people': 'loading', 'unlinked-senders': 'loading' }
+    model.shown = allLoading()
     real.failing = this.failing
     navigation.name = this.channel
     // The same mounted page moves to the other channel, as its effect must cope with it.
@@ -152,24 +171,24 @@ afterEach(() => {
 })
 
 it('shows only what the reads of the last opening answered, in any order', async () => {
-  const failing = fc.constantFrom(null, null, ...LISTS)
+  const failing = fc.constantFrom(null, null, null, ...PARTS)
   await fc.assert(
     fc
       .asyncProperty(
         fc.scheduler(),
         fc.commands(
           [
-            failing.map(list => new Open('channel-a', list)),
-            failing.map(list => new Open('channel-b', list)),
+            failing.map(part => new Open('channel-a', part)),
+            failing.map(part => new Open('channel-b', part)),
             fc.constant(new Answer()),
           ],
-          { maxCommands: 14 }
+          { maxCommands: 18 }
         ),
         async (scheduler, commands) => {
           const model: Reference = {
             channel: null,
             opening: 0,
-            shown: { 'linked-people': 'loading', 'unlinked-senders': 'loading' },
+            shown: allLoading(),
           }
           const real: Real = { scheduler, page: null, failing: null }
           installFetch(model, real)

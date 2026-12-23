@@ -1,11 +1,12 @@
 /**
  * The People page of an External Channel. Only `fetch` is replaced: the page,
- * its tables, its two readers and `apiGet` are the real ones.
+ * its tables, its three readers and `apiGet` are the real ones.
  */
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import ExternalChannelPeoplePage from '../../app/communication-channels/[name]/people/page'
+import type { CommunicationChannelItem } from '../../lib/communicationChannels'
 import type {
   ExternalChannelLinkedPerson,
   ExternalChannelUnlinkedSender,
@@ -25,7 +26,11 @@ vi.mock('@components/DashboardLayout', () => ({
 }))
 
 type List = 'linked-people' | 'unlinked-senders'
-type HeldRead = { channel: string; list: List; answer: (status: number, body: unknown) => void }
+type HeldRead = {
+  channel: string
+  kind: 'details' | List
+  answer: (status: number, body: unknown) => void
+}
 
 /** Every request the page sent, in order; each one waits for its `answer`. */
 let reads: HeldRead[] = []
@@ -39,14 +44,14 @@ beforeEach(() => {
     'fetch',
     vi.fn((input: RequestInfo | URL) => {
       const match =
-        /\/admin\/communication-channels\/([^/]+)\/(linked-people|unlinked-senders)$/.exec(
+        /\/admin\/communication-channels\/([^/]+)(?:\/(linked-people|unlinked-senders))?$/.exec(
           String(input)
         )
       if (!match) throw new Error(`Unexpected request: ${String(input)}`)
       return new Promise<Response>(resolve => {
         reads.push({
           channel: decodeURIComponent(match[1]),
-          list: match[2] as List,
+          kind: (match[2] as List | undefined) ?? 'details',
           answer: (status, body) =>
             resolve(
               new Response(JSON.stringify(body), {
@@ -94,6 +99,22 @@ function sender(
   }
 }
 
+function details(
+  spec: CommunicationChannelItem['spec'] = {
+    hostRef: 'support-agent',
+    slackSettings: { workspaceId: 'T0EXAMPLE' },
+  }
+): CommunicationChannelItem {
+  return { metadata: { name: 'support-bot', namespace: 'channels' }, spec }
+}
+
+/** The read of one kind that an opening sent; openings count from 1. */
+function read(kind: HeldRead['kind'], opening = 1): HeldRead {
+  const found = reads.filter(candidate => candidate.kind === kind)[opening - 1]
+  if (!found) throw new Error(`Opening ${opening} sent no ${kind} read`)
+  return found
+}
+
 async function answer(read: HeldRead, status: number, body: unknown) {
   await act(async () => {
     read.answer(status, body)
@@ -117,17 +138,26 @@ const cells = (table: HTMLElement) =>
         .getAllByRole('cell')
         .map(cell => cell.textContent)
     )
+/** The provider chips, the agent line and the error of the page header. */
+const header = () => ({
+  providers: [...document.querySelectorAll('.cu-chip')].map(chip => chip.textContent),
+  agent: screen.queryByText(/^Agent:/)?.textContent ?? null,
+  error: screen.queryByText(/^Could not load the channel details/)?.textContent ?? null,
+})
+const EMPTY_HEADER = { providers: [], agent: null, error: null }
 const day = (iso: string) => new Date(iso).toLocaleDateString()
 
-/** Opens the page and answers its two reads. */
+/** Opens the page and answers its three reads. */
 async function open(people: unknown[], senders: unknown[], more = false) {
   render(<ExternalChannelPeoplePage />)
-  expect(reads.map(({ channel, list }) => [channel, list])).toEqual([
+  expect(reads.map(({ channel, kind }) => [channel, kind])).toEqual([
+    ['support-bot', 'details'],
     ['support-bot', 'linked-people'],
     ['support-bot', 'unlinked-senders'],
   ])
-  await answer(reads[0], 200, { items: people, more })
-  await answer(reads[1], 200, { items: senders, more })
+  await answer(read('details'), 200, details())
+  await answer(read('linked-people'), 200, { items: people, more })
+  await answer(read('unlinked-senders'), 200, { items: senders, more })
 }
 
 describe('ExternalChannelPeoplePage', () => {
@@ -186,6 +216,55 @@ describe('ExternalChannelPeoplePage', () => {
     expect(screen.queryByText(/^Only the first/)).not.toBeInTheDocument()
     expect(screen.queryByRole('tab')).not.toBeInTheDocument()
   })
+
+  it.each<[string, CommunicationChannelItem['spec'], string[], string]>([
+    ['one provider', details().spec, ['Slack'], 'Agent: support-agent'],
+    [
+      'several providers',
+      {
+        hostRef: 'support-agent',
+        telegramSettings: { botHandle: '@support_bot' },
+        slack: [{ channelId: 'C0EXAMPLE' }],
+        teamsSettings: { appId: 'app-1' },
+      },
+      ['Telegram', 'Slack', 'Microsoft Teams'],
+      'Agent: support-agent',
+    ],
+    ['no provider and no agent', {}, [], 'Agent: -'],
+  ])('shows the header of a channel with %s', async (_case, spec, providers, agent) => {
+    render(<ExternalChannelPeoplePage />)
+    expect(screen.getByRole('heading', { name: 'support-bot' })).toBeInTheDocument()
+    expect(header()).toEqual(EMPTY_HEADER)
+
+    await answer(read('details'), 200, details(spec))
+
+    expect(header()).toEqual({ providers, agent, error: null })
+    // The tables wait for their own reads.
+    expect(within(linkedTable()).getByRole('status')).toBeInTheDocument()
+    expect(within(sendersTable()).getByRole('status')).toBeInTheDocument()
+  })
+
+  it.each([
+    [500, { error: 'internal', message: 'The read failed' }, 'The read failed'],
+    [200, {}, 'The answer is incomplete'],
+  ])(
+    'shows the failure of the header read (%i) next to two loaded tables',
+    async (status, body, reason) => {
+      render(<ExternalChannelPeoplePage />)
+      await answer(read('details'), status, body)
+      await answer(read('linked-people'), 200, { items: [person()], more: false })
+      await answer(read('unlinked-senders'), 200, { items: [sender()], more: false })
+
+      expect(header()).toEqual({
+        providers: [],
+        agent: null,
+        error: `Could not load the channel details: ${reason}`,
+      })
+      expect(screen.getAllByRole('alert')).toHaveLength(1)
+      expect(cells(linkedTable()).map(row => row[0])).toEqual(['Person One'])
+      expect(cells(sendersTable()).map(row => row[0])).toEqual(['U0EXAMPLE7'])
+    }
+  )
 
   it('names the provider of each account when a channel has several', async () => {
     await open(
@@ -274,11 +353,11 @@ describe('ExternalChannelPeoplePage', () => {
   it.each<[List, List]>([
     ['linked-people', 'unlinked-senders'],
     ['unlinked-senders', 'linked-people'],
-  ])('shows the failure of %s next to the rows of %s', async (failing, working) => {
+  ])('shows the failure of %s next to the header and the rows of %s', async (failing, working) => {
     render(<ExternalChannelPeoplePage />)
     const table = (list: List) => (list === 'linked-people' ? linkedTable() : sendersTable())
-    const read = (list: List) => reads.find(candidate => candidate.list === list)!
 
+    await answer(read('details'), 200, details())
     await answer(read(failing), 500, { error: 'internal', message: 'The read failed' })
     await answer(read(working), 200, {
       items: [working === 'linked-people' ? person() : sender()],
@@ -291,6 +370,7 @@ describe('ExternalChannelPeoplePage', () => {
         : 'Could not load senders without a link: The read failed'
     )
     expect(within(table(failing)).queryByText(/^No /)).not.toBeInTheDocument()
+    expect(header()).toEqual({ providers: ['Slack'], agent: 'Agent: support-agent', error: null })
     expect(within(table(working)).queryByRole('alert')).not.toBeInTheDocument()
     expect(
       within(table(working)).getByText(working === 'linked-people' ? 'U0EXAMPLE1' : 'U0EXAMPLE7')
@@ -299,9 +379,9 @@ describe('ExternalChannelPeoplePage', () => {
 
   it('shows the read error of a control-api without these reads, never an empty list', async () => {
     render(<ExternalChannelPeoplePage />)
-    await answer(reads[0], 404, { error: 'Not Found' })
+    await answer(read('linked-people'), 404, { error: 'Not Found' })
     // An answer without its fields is an error too.
-    await answer(reads[1], 200, {})
+    await answer(read('unlinked-senders'), 200, {})
 
     expect(within(linkedTable()).getByRole('alert')).toHaveTextContent(
       /^Could not load linked people: 404/
@@ -314,7 +394,7 @@ describe('ExternalChannelPeoplePage', () => {
 
   it('never shows the rows or the errors of a channel under another one', async () => {
     const page = render(<ExternalChannelPeoplePage />)
-    await answer(reads[0], 200, { items: [person()], more: false })
+    await answer(read('linked-people'), 200, { items: [person()], more: false })
     expect(within(linkedTable()).getByText('Person One')).toBeInTheDocument()
 
     navigation.name = 'sales-bot'
@@ -323,18 +403,73 @@ describe('ExternalChannelPeoplePage', () => {
     expect(within(linkedTable()).getByRole('status')).toHaveTextContent('Loading linked people…')
     expect(within(linkedTable()).queryByText('Person One')).not.toBeInTheDocument()
 
-    expect(reads.slice(2).map(({ channel }) => channel)).toEqual(['sales-bot', 'sales-bot'])
-    await answer(reads[2], 200, { items: [person({ name: 'Person Two' })], more: false })
-    await answer(reads[3], 200, {
+    expect(reads.slice(3).map(({ channel }) => channel)).toEqual(Array(3).fill('sales-bot'))
+    await answer(read('linked-people', 2), 200, {
+      items: [person({ name: 'Person Two' })],
+      more: false,
+    })
+    await answer(read('unlinked-senders', 2), 200, {
       items: [sender({ providerAccountId: 'U0SALES' })],
       more: false,
     })
     // The senders of the first channel answer last.
-    await answer(reads[1], 200, { items: [sender()], more: false })
+    await answer(read('unlinked-senders'), 200, { items: [sender()], more: false })
 
     expect(cells(linkedTable()).map(row => row[0])).toEqual(['Person Two'])
     expect(cells(sendersTable()).map(row => row[0])).toEqual(['U0SALES'])
   })
+
+  it.each<[string, number, unknown, ReturnType<typeof header>]>([
+    [
+      'details',
+      200,
+      details(),
+      { providers: ['Slack'], agent: 'Agent: support-agent', error: null },
+    ],
+    [
+      'error',
+      500,
+      { error: 'internal', message: 'Support failure' },
+      {
+        providers: [],
+        agent: null,
+        error: 'Could not load the channel details: Support failure',
+      },
+    ],
+  ])(
+    'never shows the %s of the header of a channel under another one',
+    async (_case, status, body, first) => {
+      const page = render(<ExternalChannelPeoplePage />)
+      const go = (name: string) => {
+        navigation.name = name
+        page.rerender(<ExternalChannelPeoplePage />)
+      }
+      // What the first channel answers would be on screen, were it still open.
+      await answer(read('details'), status, body)
+      expect(header()).toEqual(first)
+
+      go('sales-bot')
+      expect(header()).toEqual(EMPTY_HEADER)
+      go('support-bot')
+      go('sales-bot')
+      expect(screen.getByRole('heading', { name: 'sales-bot' })).toBeInTheDocument()
+
+      await answer(
+        read('details', 4),
+        200,
+        details({ hostRef: 'sales-agent', teamsSettings: { appId: 'app-1' } })
+      )
+      // The second opening of the first channel answers last.
+      expect(read('details', 3).channel).toBe('support-bot')
+      await answer(read('details', 3), status, body)
+
+      expect(header()).toEqual({
+        providers: ['Microsoft Teams'],
+        agent: 'Agent: sales-agent',
+        error: null,
+      })
+    }
+  )
 
   it('never shows an older answer over a newer one for the same channel', async () => {
     const page = render(<ExternalChannelPeoplePage />)
@@ -344,18 +479,24 @@ describe('ExternalChannelPeoplePage', () => {
     }
     // The second opening of the channel has requests of its own.
     expect(reads.map(({ channel }) => channel)).toEqual([
-      'support-bot',
-      'support-bot',
-      'sales-bot',
-      'sales-bot',
-      'support-bot',
-      'support-bot',
+      ...Array(3).fill('support-bot'),
+      ...Array(3).fill('sales-bot'),
+      ...Array(3).fill('support-bot'),
     ])
-    await answer(reads[4], 200, { items: [person({ name: 'Newer' })], more: false })
-    await answer(reads[5], 200, { items: [sender({ providerAccountId: 'UNEW' })], more: false })
-    await answer(reads[0], 200, { items: [person({ name: 'Older' })], more: false })
-    await answer(reads[1], 500, { error: 'internal', message: 'Older failure' })
+    await answer(read('details', 3), 200, details({ hostRef: 'newer-agent' }))
+    await answer(read('linked-people', 3), 200, {
+      items: [person({ name: 'Newer' })],
+      more: false,
+    })
+    await answer(read('unlinked-senders', 3), 200, {
+      items: [sender({ providerAccountId: 'UNEW' })],
+      more: false,
+    })
+    await answer(read('details'), 200, details({ hostRef: 'older-agent' }))
+    await answer(read('linked-people'), 200, { items: [person({ name: 'Older' })], more: false })
+    await answer(read('unlinked-senders'), 500, { error: 'internal', message: 'Older failure' })
 
+    expect(header()).toEqual({ providers: [], agent: 'Agent: newer-agent', error: null })
     expect(cells(linkedTable()).map(row => row[0])).toEqual(['Newer'])
     expect(cells(sendersTable()).map(row => row[0])).toEqual(['UNEW'])
   })

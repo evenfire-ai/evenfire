@@ -43,7 +43,7 @@ function MatchedUser({ sender }: { sender: ExternalChannelUnlinkedSender }) {
 }
 
 export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
-  const senders = state.status === 'loaded' ? state.list.items : []
+  const senders = state.status === 'loaded' ? state.value.items : []
 
   return (
     <FormSection
@@ -101,7 +101,7 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
           </tbody>
         </DataTable>
       </TableViewport>
-      {state.status === 'loaded' && state.list.more ? (
+      {state.status === 'loaded' && state.value.more ? (
         <p className="cu-muted cu-muted-note--compact">
           {`Only the first ${senders.length} senders are shown, newest first.`}
         </p>

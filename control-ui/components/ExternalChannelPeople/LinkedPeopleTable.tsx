@@ -17,7 +17,7 @@ const LINKED_BY_LABELS: Record<NonNullable<ExternalChannelLinkedPerson['linkedBy
 
 export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {
   const router = useRouter()
-  const people = state.status === 'loaded' ? state.list.items : []
+  const people = state.status === 'loaded' ? state.value.items : []
 
   return (
     <FormSection
@@ -80,7 +80,7 @@ export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {
           </tbody>
         </DataTable>
       </TableViewport>
-      {state.status === 'loaded' && state.list.more ? (
+      {state.status === 'loaded' && state.value.more ? (
         <p className="cu-muted cu-muted-note--compact">
           {`Only the first ${people.length} linked accounts are shown.`}
         </p>
