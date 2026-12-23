@@ -1439,7 +1439,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     // the person in again; then it creates a new identity.
     expect(await codeLink(ana, 'slack-a')).toEqual({ ok: false, error: 'slack_target_not_found' })
     expect(await identities()).toHaveLength(1)
-    const [exclusion, ...others] = await listExclusions(ana)
+    const [exclusion, ...others] = (await listExclusions(ana)).items
     expect(others).toEqual([])
     expect(exclusion).toMatchObject({
       scope: { kind: 'slack_workspace', providerScopeId: WORKSPACE },

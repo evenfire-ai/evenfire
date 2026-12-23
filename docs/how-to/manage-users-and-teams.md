@@ -273,9 +273,10 @@ keep running and keep posting their results to that conversation.
 **Let the person in again.** The Control UI does not show the exclusions. List
 them with `GET /api/v1/admin/users/<user id>/external-channel-exclusions`, and
 revert each one that applies with `DELETE` on the same path followed by
-`/<exclusion id>`. Reverting restores no link. The person links again with a
-code, or with their next Slack or Teams message when email linking can link
-them.
+`/<exclusion id>`. The list has at most 100 exclusions, the active ones first;
+`"truncated": true` means that there are more. Reverting restores no link. The
+person links again with a code, or with their next Slack or Teams message when
+email linking can link them.
 
 **Take one agent from a person.** Revoke the agent on the agent's **Access**
 tab. If the person also has the agent through a team, they keep it until they

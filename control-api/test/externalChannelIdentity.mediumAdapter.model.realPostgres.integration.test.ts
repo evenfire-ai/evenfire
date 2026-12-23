@@ -2099,7 +2099,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       expect(removed.rows).toHaveLength(1)
       // The administrator lets the person in again, so that a code links the key.
       const userId = userIds[0]!
-      const [exclusion, ...others] = await listExclusions(userId)
+      const [exclusion, ...others] = (await listExclusions(userId)).items
       expect(others).toEqual([])
       expect(exclusion).toMatchObject({
         scope: { providerScopeId: scopeOf(medium) },

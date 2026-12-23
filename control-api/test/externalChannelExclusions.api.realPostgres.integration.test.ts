@@ -364,11 +364,11 @@ describeRealPostgres('administrator API of the exclusions (real PostgreSQL)', ()
     await exclude(ana, IN_TENANT).expect(201)
   })
 
-  it('lists active exclusions first, then the newest, at most 100', async () => {
+  it('lists active exclusions first, then the newest, at most 100, and says when there are more', async () => {
     const ana = await db.member()
     const bob = await db.member()
     await exclude(bob, EVERYWHERE).expect(201)
-    expect((await list(ana).expect(200)).body).toEqual({ items: [] })
+    expect((await list(ana).expect(200)).body).toEqual({ items: [], truncated: false })
 
     const insert = (scopeId: string, createdAt: string, revertedAt: string | null) =>
       db.pool.query(
@@ -398,14 +398,22 @@ describeRealPostgres('administrator API of the exclusions (real PostgreSQL)', ()
       revertedBy: null,
     })
 
-    await db.pool.query(
-      `INSERT INTO external_channel_exclusions(user_id, scope_kind, created_at, reverted_at)
-       SELECT $1, 'telegram', '2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z'
-         FROM generate_series(1, 100)`,
-      [ana]
-    )
+    const insertOlder = (count: number) =>
+      db.pool.query(
+        `INSERT INTO external_channel_exclusions(user_id, scope_kind, created_at, reverted_at)
+         SELECT $1, 'telegram', '2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z'
+           FROM generate_series(1, $2::int)`,
+        [ana, count]
+      )
+    await insertOlder(96)
+    const full = await list(ana).expect(200)
+    expect(full.body.items).toHaveLength(100)
+    expect(full.body.truncated).toBe(false)
+
+    await insertOlder(1)
     const capped = await list(ana).expect(200)
     expect(capped.body.items).toHaveLength(100)
+    expect(capped.body.truncated).toBe(true)
     expect(capped.body.items.slice(0, 4)).toEqual(listed.body.items)
   })
 

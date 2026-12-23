@@ -114,17 +114,26 @@ export function workspaceExclusionScope(
   return { kind: WORKSPACE_SCOPE_KIND[medium], providerScopeId }
 }
 
-/** The member's exclusions, active ones first, then newest first, at most `EXCLUSIONS_LIMIT`. */
-export async function listExclusions(userId: string): Promise<ExternalChannelExclusion[]> {
+/**
+ * The member's exclusions, active ones first, then newest first, at most
+ * `EXCLUSIONS_LIMIT`. `truncated` says that there are more.
+ */
+export async function listExclusions(
+  userId: string
+): Promise<{ items: ExternalChannelExclusion[]; truncated: boolean }> {
   const result = await pool.query(
     `SELECT ${EXCLUSION_COLUMNS}
        FROM external_channel_exclusions
       WHERE user_id = $1
       ORDER BY reverted_at IS NOT NULL, created_at DESC, id
       LIMIT $2`,
-    [userId, EXCLUSIONS_LIMIT]
+    [userId, EXCLUSIONS_LIMIT + 1]
   )
-  return (result.rows as ExclusionRow[]).map(exclusionOf)
+  const rows = result.rows as ExclusionRow[]
+  return {
+    items: rows.slice(0, EXCLUSIONS_LIMIT).map(exclusionOf),
+    truncated: rows.length > EXCLUSIONS_LIMIT,
+  }
 }
 
 /**

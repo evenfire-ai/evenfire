@@ -1052,7 +1052,7 @@ describeRealPostgres('exclusions from the external channels, model', () => {
       ])
       const exclusions = await Promise.all(
         this.userIds.map(async (userId, member) =>
-          (await listExclusions(userId)).map(({ scope, revertedAt }) => {
+          (await listExclusions(userId)).items.map(({ scope, revertedAt }) => {
             const name = SCOPE_NAMES.find(
               candidate => JSON.stringify(SCOPES[candidate]) === JSON.stringify(scope)
             )

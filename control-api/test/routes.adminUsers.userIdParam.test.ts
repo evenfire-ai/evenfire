@@ -323,7 +323,7 @@ describe('routes/admin users: user id and team id format', () => {
     revocationSvc.disableIdentityByIdForUser.mockResolvedValue(true)
     exclusionSvc.parseExclusionScope.mockReturnValue({ kind: 'telegram' })
     exclusionSvc.excludeMember.mockResolvedValue({ kind: 'excluded', exclusion: {}, created: true })
-    exclusionSvc.listExclusions.mockResolvedValue([])
+    exclusionSvc.listExclusions.mockResolvedValue({ items: [], truncated: false })
     exclusionSvc.revertExclusion.mockResolvedValue(true)
   })
 

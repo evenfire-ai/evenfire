@@ -215,7 +215,7 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
           res.status(404).json({ error: 'not_found' })
           return
         }
-        res.status(200).json({ items: await listExclusions(req.params.userId) })
+        res.status(200).json(await listExclusions(req.params.userId))
       } catch (error) {
         next(error)
       }
