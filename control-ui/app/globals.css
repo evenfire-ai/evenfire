@@ -2221,6 +2221,40 @@ textarea.cu-input {
   table-layout: fixed;
 }
 
+.cu-refusals-days-table {
+  min-width: 40rem;
+}
+
+.cu-refusals-messages-table {
+  min-width: 60rem;
+}
+
+/* Room for the limit notice under the day. */
+.cu-refusals-days-table__day {
+  min-width: 14rem;
+}
+
+.cu-refusals-messages-table__time {
+  white-space: nowrap;
+}
+
+/* The text of a refused message, with the line breaks it was stored with. */
+.cu-refusals-messages-table__text {
+  min-width: 18rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.cu-refusals-limit {
+  display: block;
+  color: var(--cu-warning);
+  font-size: var(--cu-font-size-xs);
+}
+
+.cu-refusals-more {
+  padding: var(--cu-space-3) var(--cu-space-4);
+}
+
 .cu-connectors-table-wrap,
 .cu-marketplace-table-wrap {
   container-type: inline-size;

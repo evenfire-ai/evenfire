@@ -1269,6 +1269,10 @@ and `teamsSettings.replyOnlyWhenMentioned` alone makes it a Teams channel
 
 ## Troubleshooting
 
+When the app refuses someone's messages, open **Refusals** in the row menu of
+the channel in the Control UI. It lists them with their sender and the reason:
+see [Refused messages](../surfaces/control-ui.md#refused-messages).
+
 Diagnose from the two services in the path. Everything below is visible there
 before it is visible anywhere else:
 
