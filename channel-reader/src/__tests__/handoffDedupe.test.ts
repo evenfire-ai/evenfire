@@ -10,6 +10,7 @@ import {
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -64,6 +65,7 @@ function stubAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'sent-1'),
     editMessage: vi.fn(async () => undefined),
@@ -242,6 +244,7 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => true,
+      lookUpNames: noSlackNames,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async (_channelId: string, content: string) => {
         sent.push(content)

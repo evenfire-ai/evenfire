@@ -1466,7 +1466,7 @@ for shell in $shells; do
     check 'S53a no red scenario' lacks "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S53a every scenario green' has "$CASE/out.txt" 'scenarios: 11 passed, 0 failed'
     check 'S53a every users.info lookup expected' has "$CASE/out.txt" \
-      'CHECK PASS: every users.info (POST) lookup is expected (58 ids)'
+      'CHECK PASS: every users.info (POST) lookup is an expected account check (58 ids) or a name of an included author (4 ids)'
     check "S53a witness: the fake provider's log is read by the context wait, after the settle and by the 4 access checks" \
       count_is 6 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
     check 'S53a EMAIL LINK OK' has "$CASE/out.txt" \

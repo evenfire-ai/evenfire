@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { SlackAdapter } from '../channels/slack'
 import { isFullWorkspaceMember } from '../slackContextRead'
+import { newSlackUserLookupBudget } from '../slackNames'
 
 const slackState = vi.hoisted(() => ({
   instances: [] as Array<{
@@ -84,11 +85,11 @@ describe('slack user account kinds contract (R2-L8, channel-reader half)', () =>
     async (_name, row) => {
       const adapter = new SlackAdapter()
       await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
-      expect(slackState.instances).toHaveLength(4)
+      expect(slackState.instances).toHaveLength(5)
       const readClient = slackState.instances[3]!
       readClient.users.info.mockResolvedValue({ ok: true, user: row.user })
 
-      const accounts = await adapter.readUserAccounts([row.user.id])
+      const accounts = await adapter.readUserAccounts([row.user.id], newSlackUserLookupBudget())
 
       // Witness: the reader asked Slack about the row's id and parsed an account.
       expect(readClient.users.info).toHaveBeenCalledWith({ user: row.user.id })
