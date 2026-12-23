@@ -531,6 +531,7 @@ describeRealPostgres('a person an administrator excludes from the external chann
           replaceInviter: true,
         })
         if ('error' in invitation) throw new Error(invitation.error)
+        if ('desktopInvitation' in invitation) throw new Error('unexpected desktop invitation')
         const completed = await completeControlAdminInvitation({
           email,
           invitationId: invitation.id,

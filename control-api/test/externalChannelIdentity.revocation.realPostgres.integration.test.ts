@@ -923,11 +923,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
 
         if (reason === 'user_unlink') {
           await expect(
-            disableIdentityByIdForUser(
-              reason === 'admin_removal'
-                ? { userId: ana, identityId, reason, removedBy: 'admin-fixture' }
-                : { userId: ana, identityId, reason }
-            )
+            disableIdentityByIdForUser({ userId: ana, identityId, reason })
           ).resolves.toBe(true)
         } else {
           await request(adminApp())
@@ -2145,7 +2141,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       ],
     ] as const)(
       'Teams key ended by %s treats a mixed-case object id as the same key, refuses with %i %s and no lookup, and %s',
-      async (reason, status, error) => {
+      async (reason, status, error, _nextLink) => {
         const ana = await insertUser(`r172-${reason}@example.test`)
         addTeamsChannel(TEAMS_FIXTURE.teamsChannelName, { users: [ana] })
         const identityId = await insertTeamsIdentity(ana, { origin: 'code' })

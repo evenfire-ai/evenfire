@@ -48,7 +48,7 @@ vi.mock('../src/observability/logger.js', async importOriginal => {
       testState.readerLogger = child as unknown as Logger
     }
     return child
-  }) as typeof actual.rootLogger.child
+  }) as unknown as typeof actual.rootLogger.child
   return actual
 })
 
