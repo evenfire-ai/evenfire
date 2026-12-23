@@ -100,7 +100,6 @@ type CommunicationChannelResource = {
     credentialsSecretRef?: { name?: string }
     hostRef?: string
     telegram?: Array<{ channelId?: string }>
-    slack?: Array<{ channelId?: string; workspaceId?: string }>
     slackSettings?: {
       replyInThreads?: boolean
       replyOnlyWhenMentioned?: boolean
@@ -123,7 +122,7 @@ type SecretResource = {
 function resolveCommunicationChannelRef(
   channels: CommunicationChannelResource[],
   params: {
-    medium: 'telegram' | 'slack' | 'teams'
+    medium: 'telegram' | 'teams'
     providerWorkspaceId: string
     providerChannelId: string
   }
@@ -142,17 +141,9 @@ function resolveCommunicationChannelRef(
         item => item.channelId === params.providerChannelId
       )
     }
-    if (params.medium === 'teams') {
-      return (channel.spec?.teams ?? []).some(
-        item =>
-          item.tenantId === params.providerWorkspaceId &&
-          item.channelId === params.providerChannelId
-      )
-    }
-    return (channel.spec?.slack ?? []).some(
+    return (channel.spec?.teams ?? []).some(
       item =>
-        item.workspaceId === params.providerWorkspaceId &&
-        item.channelId === params.providerChannelId
+        item.tenantId === params.providerWorkspaceId && item.channelId === params.providerChannelId
     )
   })
   if (matches.length === 0) return { ok: false, error: 'communication_channel_not_found' }
@@ -197,13 +188,7 @@ function verifySlackSignature(params: {
 }
 
 function slackWorkspaceIdForChannel(channel: CommunicationChannelResource): string | null {
-  const settingsWorkspace = channel.spec?.slackSettings?.workspaceId?.trim()
-  if (settingsWorkspace) return settingsWorkspace
-  for (const group of channel.spec?.slack ?? []) {
-    const workspaceId = group.workspaceId?.trim()
-    if (workspaceId) return workspaceId
-  }
-  return null
+  return channel.spec?.slackSettings?.workspaceId?.trim() || null
 }
 
 function teamsTenantIdForChannel(channel: CommunicationChannelResource): string | null {
@@ -874,14 +859,13 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         const providerWorkspaceId = String(req.query.providerWorkspaceId || '').trim()
         const providerChannelId = String(req.query.providerChannelId || '').trim()
 
-        if (medium !== 'telegram' && medium !== 'slack' && medium !== 'teams') {
+        // Slack is not resolved here: a Slack request names its channel in the target id.
+        if (medium !== 'telegram' && medium !== 'teams') {
           res.status(400).json({ error: 'unsupported_medium' })
           return
         }
-        if (medium !== 'telegram' && !providerWorkspaceId) {
-          res.status(400).json({
-            error: medium === 'teams' ? 'teams_tenant_id_required' : 'slack_workspace_id_required',
-          })
+        if (medium === 'teams' && !providerWorkspaceId) {
+          res.status(400).json({ error: 'teams_tenant_id_required' })
           return
         }
         if (!providerChannelId) {

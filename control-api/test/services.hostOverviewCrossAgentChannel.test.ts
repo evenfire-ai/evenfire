@@ -88,7 +88,6 @@ describe('HostOverviewService — cross-agent communication-channel isolation (R
     // And none of A's recipients leak into B's aggregated access summary.
     expect(overview.accessSummary.telegramUserIds).not.toContain('tg-secret-A')
     expect(overview.accessSummary.emails).not.toContain('a@example.com')
-    expect(overview.accessSummary.slackUserNames).not.toContain('slack-A')
   })
 
   it('still surfaces the channel under agent A (its real RFC1123 owner)', async () => {
@@ -99,5 +98,18 @@ describe('HostOverviewService — cross-agent communication-channel isolation (R
 
     expect(observed.map(ch => ch.spec?.hostRef)).toEqual(['support'])
     expect(overview.accessSummary.telegramUserIds).toEqual(['tg-secret-A'])
+  })
+
+  it('names nobody of an old Slack list', async () => {
+    const service = buildOverviewService(hosts, channels)
+
+    const { accessSummary } = await service.getHostOverview('support', NS)
+
+    // Witness: the other lists of the same channel are read.
+    expect(accessSummary).toEqual({
+      telegramUserIds: ['tg-secret-A'],
+      emails: ['a@example.com'],
+      slackUserNames: [],
+    })
   })
 })

@@ -355,14 +355,28 @@ describe('confirming the same Teams conversation again', () => {
     })
   })
 
-  it('writes nothing on a channel whose settings lost the tenant id', async () => {
+  it.each([
+    {
+      conversation: 'a new conversation is refused',
+      providerChannelId: '19:other@thread.tacv2',
+      result: 'target_not_ready',
+    },
+    {
+      conversation: 'an equal stored conversation has nothing to write',
+      providerChannelId: identity.providerChannelId,
+      result: null,
+    },
+  ])('writes nothing on a channel whose settings lost the tenant id: $conversation', async row => {
     const { tenantId: _tenantId, ...withoutTenant } = linkedSpec.teamsSettings
     const spec = { ...linkedSpec, teamsSettings: withoutTenant }
     const cluster = channelLinkCluster(spec)
 
-    await expect(addTeamsTargetAssociation(cluster.gateway, target, identity)).resolves.toBe(
-      'target_not_ready'
-    )
+    await expect(
+      addTeamsTargetAssociation(cluster.gateway, target, {
+        ...identity,
+        providerChannelId: row.providerChannelId,
+      })
+    ).resolves.toBe(row.result)
 
     // Witness: the confirmation read the channel.
     expect(cluster.reads).toHaveBeenCalledTimes(1)

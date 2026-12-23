@@ -365,6 +365,52 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
     expect(cluster.gateway.getSecret).not.toHaveBeenCalledWith('cc-other-credentials', 'channels')
   })
 
+  it.each([
+    {
+      peer: 'an old Slack list and no Slack settings',
+      slackSettings: undefined,
+      expected: { status: 201, readsPeer: false },
+    },
+    {
+      peer: 'Slack settings and an old Slack list',
+      slackSettings: { botHandle: 'Fixture Bot' },
+      expected: { status: 409, readsPeer: true },
+    },
+  ])(
+    'create with the same bot as a channel that has $peer: $expected.status',
+    async ({ slackSettings, expected }) => {
+      const cluster = fakeSlackChannelCluster()
+      const peerToken = fixtureBotToken('peer')
+      cluster.addSlackSecret('cc-peer-credentials', peerToken)
+      cluster.addChannel('peer', {
+        ...TELEGRAM_ONLY_SPEC,
+        credentialsSecretRef: { name: 'cc-peer-credentials' },
+        slack: [{ workspaceId: T1, channelId: 'D0FIXTURE', userIds: ['U0FIXTURE'] }],
+        ...(slackSettings ? { slackSettings } : {}),
+      })
+      fake.identity(peerToken, T1, BOT_A)
+      const savedToken = fixtureBotToken('saved')
+      fake.identity(savedToken, T1, BOT_A)
+
+      const res = await request(cluster.app())
+        .post('/admin/communicationchannels')
+        .send({
+          metadata: { name: 'saved' },
+          spec: slackSpec({ flag: true }),
+          credentials: { 'slack-bot-token': savedToken, 'slack-signing-secret': signingSecret() },
+        })
+
+      expect(res.status).toBe(expected.status)
+      // Witness: the check ran on the saved token and listed the channels.
+      expect(fake.requests.map(entry => entry.token)).toContain(savedToken)
+      expect(cluster.gateway.listResource).toHaveBeenCalledWith('communicationchannels', 'channels')
+      expect(
+        cluster.gateway.getSecret.mock.calls.some(([name]) => name === 'cc-peer-credentials')
+      ).toBe(expected.readsPeer)
+      expect(cluster.channel('saved') !== undefined).toBe(expected.status === 201)
+    }
+  )
+
   it('create with a bot of its own: 201, the Secret and the channel are written', async () => {
     const cluster = fakeSlackChannelCluster()
     const peerToken = addStoredSlackChannel(cluster, 'peer', BOT_A)

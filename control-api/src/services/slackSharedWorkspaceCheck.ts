@@ -216,13 +216,7 @@ export async function readSlackChannelBotIdentity(
 }
 
 function storedWorkspaceId(spec: Record<string, unknown>): string | null {
-  const settingsWorkspace = nonEmptyString(recordValue(spec.slackSettings)?.workspaceId)
-  if (settingsWorkspace) return settingsWorkspace
-  for (const group of Array.isArray(spec.slack) ? spec.slack : []) {
-    const workspaceId = nonEmptyString(recordValue(group)?.workspaceId)
-    if (workspaceId) return workspaceId
-  }
-  return null
+  return nonEmptyString(recordValue(spec.slackSettings)?.workspaceId)
 }
 
 /**

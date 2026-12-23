@@ -51,6 +51,8 @@ type Channel = {
   workspace: string | null
   onlyReplyFlags?: boolean
   storedWorkspace?: string
+  /** The workspace of an entry in the channel's old Slack list. */
+  listWorkspace?: string
   /**
    * The Slack app (bot token) of the channel. Channels with the same `bot`
    * store the same bot token; by default every channel is its own app.
@@ -82,6 +84,11 @@ function cluster(channels: Channel[]) {
     })
     if (channel.storedWorkspace) {
       ;(spec.slackSettings as Record<string, unknown>).workspaceId = channel.storedWorkspace
+    }
+    if (channel.listWorkspace) {
+      spec.slack = [
+        { workspaceId: channel.listWorkspace, channelId: 'D0FIXTURE', userIds: ['U0FIXTURE'] },
+      ]
     }
     c.addChannel(channel.name, spec)
     if (channel.workspace) {
@@ -538,6 +545,23 @@ describe('startup report of the one-Slack-app-per-channel rule', () => {
       },
     ])
     expect(infoEvents()).toEqual([expect.objectContaining({ workspaceMismatches: 1 })])
+    expectNoToken(tokens)
+  })
+
+  it('a workspace that only an old Slack list holds is not compared', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'list-only', flag: false, workspace: T1, listWorkspace: T2 },
+      { name: 'both', flag: false, workspace: T1, storedWorkspace: T1, listWorkspace: T2 },
+    ])
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    // Witness: Slack was asked for the workspace of both channels.
+    expect(fake.requests.map(entry => entry.token)).toEqual(tokens)
+    expect(errorEvents()).toEqual([])
+    expect(infoEvents()).toEqual([
+      expect.objectContaining({ slackChannels: 2, workspaceMismatches: 0 }),
+    ])
     expectNoToken(tokens)
   })
 })
