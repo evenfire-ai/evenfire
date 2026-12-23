@@ -2,32 +2,11 @@ import { Bot, InputFile } from 'grammy'
 import { config } from '../config'
 import { logCaughtError } from '../safeLog'
 import { Attachment, SendMessageOptions, TelegramInlineKeyboardButton } from '../types'
+import { hardCutAt, sendPieces, splitMessage } from './textPieces'
 
-const TELEGRAM_MAX_LENGTH = 4096
+/** The longest text Telegram takes in one message. */
+export const TELEGRAM_MAX_LENGTH = 4096
 const TELEGRAM_MAX_CAPTION_LENGTH = 1024
-
-function splitMessage(text: string, maxLength: number): string[] {
-  if (text.length <= maxLength) return [text]
-
-  const chunks: string[] = []
-  let remaining = text
-
-  while (remaining.length > 0) {
-    if (remaining.length <= maxLength) {
-      chunks.push(remaining)
-      break
-    }
-
-    let splitAt = remaining.lastIndexOf('\n', maxLength)
-    if (splitAt <= 0) splitAt = remaining.lastIndexOf(' ', maxLength)
-    if (splitAt <= 0) splitAt = maxLength
-
-    chunks.push(remaining.substring(0, splitAt))
-    remaining = remaining.substring(splitAt).trimStart()
-  }
-
-  return chunks
-}
 
 function approxDecodedBytes(base64: string): number {
   const len = base64.length
@@ -38,10 +17,8 @@ function approxDecodedBytes(base64: string): number {
 
 function splitCaptionAndRemainder(text: string): { caption: string; remainder: string } {
   if (text.length <= TELEGRAM_MAX_CAPTION_LENGTH) return { caption: text, remainder: '' }
-  return {
-    caption: text.substring(0, TELEGRAM_MAX_CAPTION_LENGTH),
-    remainder: text.substring(TELEGRAM_MAX_CAPTION_LENGTH).trimStart(),
-  }
+  const cutAt = hardCutAt(text, TELEGRAM_MAX_CAPTION_LENGTH)
+  return { caption: text.substring(0, cutAt), remainder: text.substring(cutAt).trimStart() }
 }
 
 function telegramInlineKeyboard(
@@ -162,6 +139,15 @@ export async function sendTelegramMessage(
   options?: SendMessageOptions
 ): Promise<string | undefined> {
   const replyId = replyToMessageId ? parseInt(replyToMessageId, 10) : undefined
+  // Every piece answers `replyId`; the first one carries the buttons.
+  const postText = async (text: string, index: number): Promise<string> => {
+    const sent = await bot.api.sendMessage(
+      channelId,
+      text,
+      sendMessageOptions(replyId, options, index === 0)
+    )
+    return String(sent.message_id)
+  }
 
   const validAttachments = config.enableResponseAttachments
     ? (attachments || [])
@@ -206,11 +192,20 @@ export async function sendTelegramMessage(
 
       const trailingText = remainder.trim()
       if (trailingText) {
-        await Promise.all(
-          splitMessage(trailingText, TELEGRAM_MAX_LENGTH).map(chunk =>
-            bot.api.sendMessage(channelId, chunk, sendMessageOptions(undefined, options))
-          )
-        )
+        // The caption already shows the start of the text.
+        await sendPieces({
+          channelType: 'telegram',
+          pieces: splitMessage(trailingText, TELEGRAM_MAX_LENGTH),
+          alreadySent: 1,
+          post: async text => {
+            const sent = await bot.api.sendMessage(
+              channelId,
+              text,
+              sendMessageOptions(undefined, options)
+            )
+            return String(sent.message_id)
+          },
+        })
       }
 
       console.log(
@@ -229,18 +224,14 @@ export async function sendTelegramMessage(
     .slice(0, config.attachmentMaxCount)
 
   if (documentAttachments.length > 0) {
-    const textResults =
+    const textId =
       content && content.trim()
-        ? await Promise.all(
-            splitMessage(content, TELEGRAM_MAX_LENGTH).map((chunk, index) =>
-              bot.api.sendMessage(
-                channelId,
-                chunk,
-                sendMessageOptions(replyId, options, index === 0)
-              )
-            )
-          )
-        : []
+        ? await sendPieces({
+            channelType: 'telegram',
+            pieces: splitMessage(content, TELEGRAM_MAX_LENGTH),
+            post: postText,
+          })
+        : undefined
     let firstDocumentId: string | undefined
     for (const attachment of documentAttachments) {
       const estimatedBytes = approxDecodedBytes(attachment.dataBase64)
@@ -269,11 +260,11 @@ export async function sendTelegramMessage(
       console.log(
         `[Telegram] Sent reply to channel ${channelId} (${documentAttachments.length} document attachment(s))`
       )
-      return textResults[0] ? String(textResults[0].message_id) : firstDocumentId
+      return textId ?? firstDocumentId
     }
-    if (textResults[0]) {
+    if (textId) {
       await bot.api.sendMessage(channelId, 'Generated document attachments could not be delivered.')
-      return String(textResults[0].message_id)
+      return textId
     }
   }
 
@@ -287,16 +278,12 @@ export async function sendTelegramMessage(
           : content
   if (!contentToSend) return
 
-  const chunks = splitMessage(contentToSend, TELEGRAM_MAX_LENGTH)
-  const results = await Promise.all(
-    chunks.map((chunk, index) =>
-      bot.api.sendMessage(channelId, chunk, sendMessageOptions(replyId, options, index === 0))
-    )
-  )
-  if (chunks.length > 1) {
-    console.log(`[Telegram] Sent reply to channel ${channelId} (${chunks.length} parts)`)
+  const pieces = splitMessage(contentToSend, TELEGRAM_MAX_LENGTH)
+  const firstId = await sendPieces({ channelType: 'telegram', pieces, post: postText })
+  if (pieces.length > 1) {
+    console.log(`[Telegram] Sent reply to channel ${channelId} (${pieces.length} parts)`)
   } else {
     console.log(`[Telegram] Sent reply to channel ${channelId}`)
   }
-  return results[0] ? String(results[0].message_id) : undefined
+  return firstId
 }

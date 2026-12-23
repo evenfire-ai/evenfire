@@ -514,6 +514,12 @@ export interface ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<string | undefined>
 
+  /**
+   * Telegram and Teams: whether one message of the provider takes the whole of
+   * `content`. `sendMessage` sends a longer text in pieces; an edit cannot.
+   */
+  fitsOneMessage?(content: string): boolean
+
   editMessage(
     channelId: string,
     messageId: string,

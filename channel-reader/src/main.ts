@@ -3995,30 +3995,33 @@ export class ChannelReader {
         return Promise.resolve()
       }
 
-      // A terminal text goes to the status message, or as a new message when
-      // that edit fails; on Teams and Telegram the status message then points to
-      // it. A native run and a run without a status message have no status
-      // message: the text is posted as a new message (in the thread, for a
-      // native run), below a prompt still being posted. A failed send rejects;
-      // Telegram may already have sent some chunks.
+      // A terminal text goes to the status message. When one message cannot take
+      // it, or that edit fails, it is posted instead, and on Teams and Telegram
+      // the status message then points to it. A native run and a run without a
+      // status message have no status message: the text is posted as a new message
+      // (in the thread, for a native run), below a prompt still being posted. A
+      // rejected send posted nothing of the text.
       const writeTerminalText = async (text: string): Promise<void> => {
         if (nativeStatus || statusMessageId === undefined) {
           await nativeThreadSettled()
           await sendForRun(text)
           return
         }
-        try {
-          await editStatus(text, 'final')
-        } catch {
-          // editStatus already logged status_edit_failed; post the text instead.
-          await sendForRun(text)
-          if (msg.channelType === 'slack') return
+        if (adapter.fitsOneMessage?.(text) !== false) {
           try {
-            await editStatus(ANSWER_BELOW_TEXT, 'final')
+            await editStatus(text, 'final')
+            return
           } catch {
-            // Logged by editStatus as status_edit_failed. The text was posted,
-            // so the run still ends as delivered.
+            // editStatus already logged status_edit_failed; post the text instead.
           }
+        }
+        await sendForRun(text)
+        if (msg.channelType === 'slack') return
+        try {
+          await editStatus(ANSWER_BELOW_TEXT, 'final')
+        } catch {
+          // Logged by editStatus as status_edit_failed. The text was posted, so the
+          // run still ends as delivered.
         }
       }
 

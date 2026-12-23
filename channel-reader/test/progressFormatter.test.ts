@@ -180,10 +180,18 @@ describe('formatFinalMessage', () => {
   })
 
   it.each(['teams', 'telegram'] as const)(
-    '%s: drops the summary, then cuts the response, to fit 4096 chars',
+    '%s: drops the summary when both do not fit 4096 chars, and never cuts the response',
     medium => {
-      expect(formatFinalMessage(medium, [step()], 'A'.repeat(4090))).toBe('A'.repeat(4090))
-      expect(formatFinalMessage(medium, [step()], 'A'.repeat(5000))).toBe(`${'A'.repeat(4093)}...`)
+      const line = formatFinalMessage(medium, [step()], 'A').slice(0, -1)
+      const longestWithLine = 4096 - line.length
+      expect(line.length).toBeGreaterThan(0)
+      expect(formatFinalMessage(medium, [step()], 'A'.repeat(longestWithLine))).toBe(
+        `${line}${'A'.repeat(longestWithLine)}`
+      )
+      for (const length of [longestWithLine + 1, 4092, 4093, 4096, 4097, 26_000, 100_000]) {
+        const response = 'A'.repeat(length)
+        expect(formatFinalMessage(medium, [step()], response)).toBe(response)
+      }
     }
   )
 
