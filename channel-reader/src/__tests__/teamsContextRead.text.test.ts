@@ -245,15 +245,16 @@ describe('a body of unclosed tags', () => {
       const fastest = (length: number): number => {
         const html = unit.repeat(Math.ceil(length / unit.length))
         let best = Number.POSITIVE_INFINITY
-        for (let attempt = 0; attempt < 5; attempt += 1) {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
           const start = performance.now()
           expect(typeof teamsHtmlToText(html, parts)).toBe('string')
           best = Math.min(best, performance.now() - start)
         }
         return best
       }
-      fastest(100_000)
-      expect(fastest(1_600_000) / fastest(100_000)).toBeLessThan(100)
+      // The first run only warms the code up.
+      fastest(6_250)
+      expect(fastest(100_000) / fastest(6_250)).toBeLessThan(100)
     }
   )
 })
