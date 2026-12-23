@@ -1631,6 +1631,55 @@ check time, and an email link that the person confirms with a code through it
 stays an email link, so this release checks both at their next use. The tests
 run that image's statements on the migrated schema; none starts the image.
 
+### Teams reply location and long answers
+
+This release adds `spec.teamsSettings.replyInThreads`, one setting for every
+Teams channel of a CommunicationChannel, and stops cutting long answers in
+Telegram and Teams.
+
+Roll it in this order:
+
+1. The CRDs (`clerum-crds`). On an older CRD, control-api refuses a save that
+   carries the field with `409 communication_channel_crd_outdated` and restores
+   the channel.
+2. control-api.
+3. channel-reader. Wait until every `channel-reader-<host>` Deployment has
+   rolled.
+4. control-ui. It sends the setting with every save of a Teams channel, so it
+   goes after the CRDs and control-api.
+
+**A stored `spec.teams[].replyInThreads` is no longer read.** Before this
+release it decided per conversation. A channel that answered at the top level
+because a conversation stored `false` answers in threads again from the
+channel-reader rollout, until you set the new field. Before you upgrade, look for
+`replyInThreads: false` under `spec.teams` of each Teams CommunicationChannel.
+
+Then set **Reply location** to "In the conversation" in the Control UI, or
+`spec.teamsSettings.replyInThreads: false` on the resource, once the CRDs are
+applied. The setting covers every Teams channel of that CommunicationChannel.
+
+**Sessions.** With the setting off, the top-level posts of one person in one
+Teams channel share one session. Before, each post had a session of its own.
+Sessions are not migrated: the first top-level post after the change starts the
+shared session. Threads and chats keep their sessions.
+
+**Long answers.** In Telegram, and in Teams when the run used tools, an answer
+longer than 4,096 characters was cut and ended in `...`. Now it is sent whole,
+in messages of up to 4,096 characters in Telegram and 26,000 in Teams. The
+status message of the run then says
+`The answer is in the following message.` If one of the messages cannot be sent,
+the ones already sent stay, nothing is sent twice, and the bot ends with
+`⚠️ The rest of this message could not be sent.` channel-reader logs
+`message_incomplete` with the number of messages sent. Scheduled results and
+notifications follow the same rule, except a Teams notification shown as a card,
+which stays one message.
+
+**Rolling back.** Roll back in the reverse order. The previous channel-reader and
+control-api read `spec.teams[].replyInThreads` again; a conversation that was
+confirmed with this release has no stored value and is answered in threads. The
+previous control-ui removes `spec.teamsSettings.replyInThreads` from a Teams
+channel when it saves it.
+
 ### Approval mode in Telegram, Slack and Teams
 
 After the mcp-host upgrade, Telegram, Slack and Microsoft Teams sessions run at
