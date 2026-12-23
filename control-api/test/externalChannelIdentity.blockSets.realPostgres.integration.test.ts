@@ -471,7 +471,7 @@ describeRealPostgres('links of a key whose identity ended (real PostgreSQL)', ()
         })
         break
       case 'admin_removal':
-        await disableVerifiedMediumAccount({ userId, accountId })
+        await disableVerifiedMediumAccount({ userId, accountId, removedBy: 'admin-fixture' })
         break
     }
     const ended = await pool.query(

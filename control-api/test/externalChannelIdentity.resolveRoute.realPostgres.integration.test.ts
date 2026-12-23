@@ -867,7 +867,11 @@ describeRealPostgres(
       await linkMemberUByEmail()
       const [row] = await accounts()
       await expect(
-        disableVerifiedMediumAccount({ userId: MEMBER_U, accountId: row!.id })
+        disableVerifiedMediumAccount({
+          userId: MEMBER_U,
+          accountId: row!.id,
+          removedBy: 'admin-fixture',
+        })
       ).resolves.toBe(true)
 
       const answer = await resolveThroughRoute([HOST], {
