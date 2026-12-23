@@ -23,8 +23,8 @@ afterEach(() => {
 })
 
 describe('fetchTeamsBotAccessToken', () => {
-  it('asks for the given scope with the given timeout and returns the lifetime', async () => {
-    const timeouts = vi.spyOn(AbortSignal, 'timeout')
+  it('asks for the given scope under the given signal and returns the lifetime', async () => {
+    const signal = new AbortController().signal
     const requests = stubTokenEndpoint({ access_token: TOKEN, expires_in: 3599 })
 
     expect(
@@ -33,7 +33,7 @@ describe('fetchTeamsBotAccessToken', () => {
         tenantId: 'tenant/fixture',
         appPassword: APP_PASSWORD,
         scope: 'https://scope.example/.default',
-        timeoutMs: 1234,
+        signal,
       })
     ).toEqual({ ok: true, accessToken: TOKEN, expiresInSeconds: 3599 })
 
@@ -43,7 +43,7 @@ describe('fetchTeamsBotAccessToken', () => {
     expect((requests[0]!.init.body as URLSearchParams).get('scope')).toBe(
       'https://scope.example/.default'
     )
-    expect(timeouts.mock.calls).toEqual([[1234]])
+    expect(requests[0]!.init.signal).toBe(signal)
   })
 
   it.each([undefined, null, '3599', 0, -1])(
@@ -56,7 +56,7 @@ describe('fetchTeamsBotAccessToken', () => {
           tenantId: 'tenant-fixture',
           appPassword: APP_PASSWORD,
           scope: 'https://scope.example/.default',
-          timeoutMs: 1000,
+          signal: new AbortController().signal,
         })
       ).toEqual({ ok: true, accessToken: TOKEN, expiresInSeconds: null })
     }

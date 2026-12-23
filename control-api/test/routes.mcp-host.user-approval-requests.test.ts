@@ -1501,6 +1501,43 @@ describe('User Approval Request Routes', () => {
       )
     })
 
+    it.each([
+      [
+        'a service address, trimmed',
+        { serviceUrl: ' https://smba.example.test/emea/ ' },
+        'https://smba.example.test/emea/',
+      ],
+      ['no service address', {}, null],
+      ['a blank service address', { serviceUrl: '   ' }, null],
+      ['a service address that is not a string', { serviceUrl: 42 }, null],
+    ])('delegates a Teams decision with %s', async (_label, address, expected) => {
+      vi.mocked(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).mockResolvedValueOnce({ ok: true, duplicate: false } as never)
+
+      const res = await request(app)
+        .post(`/api/v1/workflow-approvals/${APPROVAL_ID}/provider-decision`)
+        .set('Authorization', `Bearer ${issueProviderDecisionControlToken()}`)
+        .send({
+          decision: 'approve',
+          providerIdentity: {
+            medium: 'teams',
+            providerUserId: '29:sender',
+            providerWorkspaceId: 'tenant-1',
+            providerChannelId: 'conversation-1',
+            providerEventId: 'teams:tenant-1:conversation-1:42',
+            ...address,
+          },
+        })
+
+      expect(res.status).toBe(200)
+      const calls = vi.mocked(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).mock.calls
+      expect(calls).toHaveLength(1)
+      expect(calls[0]![0].serviceUrl).toBe(expected)
+    })
+
     it('requires stable provider channel identity before delegating provider decisions', async () => {
       const token = issueProviderDecisionControlToken()
 

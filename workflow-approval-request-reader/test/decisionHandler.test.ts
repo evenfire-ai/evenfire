@@ -16,6 +16,7 @@ import {
   normalizeTelegramDecision,
   teamsPressAction,
 } from '../src/decisionHandler.js'
+import { TEAMS_FIXTURE, teamsDecisionActivity } from './fixtures/teamsActivity.js'
 
 const APPROVAL_ID = '99999999-8888-7777-6666-555555555555'
 const WORKFLOW_RUN_ID = '11111111-2222-3333-4444-555555555555'
@@ -220,6 +221,15 @@ describe('decisionHandler', () => {
       providerEventId:
         'teams:21e08d37-8d53-4144-87cb-557b8298aed3:' + '19:channel-1@thread.tacv2:activity-1',
       channelAlias,
+    })
+  })
+
+  it('a Teams decision command carries the service address', () => {
+    expect(normalizeTeamsDecision(teamsDecisionActivity())).toMatchObject({
+      medium: 'teams',
+      decision: 'approve',
+      approvalRequestId: TEAMS_FIXTURE.approvalRequestId,
+      serviceUrl: TEAMS_FIXTURE.serviceUrl,
     })
   })
 

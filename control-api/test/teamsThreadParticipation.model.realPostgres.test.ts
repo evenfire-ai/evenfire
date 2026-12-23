@@ -38,6 +38,7 @@ import {
   startReader,
   startReplica,
 } from './helpers/teamsThreadHarness.js'
+import { endLookupPause } from './helpers/teamsThreadParticipationHarness.js'
 import {
   AUTHORS,
   type Author,
@@ -457,6 +458,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       routeCall.accessChecks += 1
       const verdict = await driver.hold(routeCall.delivery, 'ACCESS')
       if (verdict === 'fail') throw new Error('the author decides how an access check ends')
+      routeCall.accessAt = driver.tick()
     }
   }
 
@@ -513,6 +515,8 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     readonly messages: ChannelMessage[] = []
     readonly deliveries: Delivery[] = []
     readonly history: Snapshot[] = []
+    /** When the test let the pause of a bot's member lookups run out. */
+    readonly pauseEnds: Array<{ bot: OurBot; at: number }> = []
 
     constructor(
       readonly reader: Reader,
@@ -571,6 +575,42 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         activity: activityFor(message, this.apps[bot], this.apps, this.people),
       })
       return delivery
+    }
+
+    async endLookupPause(bot: OurBot): Promise<void> {
+      await endLookupPause(pool, this.apps[bot].ref)
+      this.pauseEnds.push({ bot, at: driver.tick() })
+    }
+
+    /**
+     * Each author as the access check of a call met them, by the rules of the member
+     * lookup: a failed lookup pauses the lookups of that bot's channel, and during the
+     * pause nobody who needs a lookup can be decided. A linked person needs none, and
+     * neither does one whom an earlier lookup of that channel found without a user.
+     */
+    authorsAtCheck(): Map<RouteCall, Author> {
+      const met = new Map<RouteCall, Author>()
+      const paused = new Set<OurBot>()
+      const decided = new Set<string>(['allowed A', 'allowed B'])
+      const checks = this.deliveries
+        .flatMap(delivery => delivery.routeCalls)
+        .filter(routeCall => routeCall.accessAt !== null)
+        .map(routeCall => ({ routeCall, bot: routeCall.delivery.app.bot, at: routeCall.accessAt! }))
+      const ends = this.pauseEnds.map(end => ({ routeCall: null, ...end }))
+      for (const { routeCall, bot } of [...checks, ...ends].sort((a, b) => a.at - b.at)) {
+        if (routeCall === null) {
+          paused.delete(bot)
+          continue
+        }
+        const { author } = routeCall.delivery.message
+        const undecided =
+          author === 'undecided' || (paused.has(bot) && !decided.has(`${author} ${bot}`))
+        met.set(routeCall, undecided ? 'undecided' : author)
+        if (undecided) paused.add(bot)
+        else if (author === 'first') decided.add('first A').add('first B')
+        else decided.add(`${author} ${bot}`)
+      }
+      return met
     }
 
     async snapshot(): Promise<Row[]> {
@@ -749,17 +789,19 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     // The sender's access is checked at most once, and only for a mention that would
     // start the follow-up. Without access nothing more runs on the table.
     const { accessChecks } = routeCall
+    const met = conversation.authorsAtCheck().get(routeCall)
     expect(accessChecks, `access checks of ${text}`).toBeLessThanOrEqual(
       startsFollowUp(routeCall) ? 1 : 0
     )
     if (accessChecks > 0) {
-      if (!hasAccess(message.author)) expect(statements, text).toEqual(['SELECT'])
-      count(`access checked: ${message.author}`)
+      if (!hasAccess(met!)) expect(statements, text).toEqual(['SELECT'])
+      count(`access checked: ${met}`)
+      if (met !== message.author) count('access undecided by the pause')
     }
 
     // A failed read or statement and an undecided access check are failures, never a
     // state; nothing else fails.
-    const undecided = accessChecks > 0 && message.author === 'undecided'
+    const undecided = met === 'undecided'
     const failed =
       routeCall.authorRead === 'failed' || routeCall.failedStatements.length > 0 || undecided
     expect(routeCall.status, text).toBe(failed ? 502 : 200)
@@ -821,6 +863,8 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     rows: readonly Row[]
   ): void {
     const calls = conversation.callsOf(thread, bot)
+    const met = conversation.authorsAtCheck()
+    const authorOf = (item: RouteCall) => met.get(item) ?? item.delivery.message.author
     const rootIsOurs = thread.author === bot
     const own = conversation.recordIn(rows, thread.root, bot)
     const anotherAtRest = conversation.recordIn(rows, thread.root, otherBot(bot)) !== 'absent'
@@ -836,7 +880,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         namesThisBot: item.body.namesThisBot,
         namesAnotherBot: item.body.namesAnotherBot,
         opensThread: item.body.opensThread,
-        author: item.delivery.message.author,
+        author: authorOf(item),
         authorRead: item.authorRead,
       })),
       rootIsOurs
@@ -871,7 +915,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     if (own !== 'absent') {
       const why = calls.filter(
         item =>
-          (startsFollowUp(item) && hasAccess(item.delivery.message.author)) ||
+          (startsFollowUp(item) && hasAccess(authorOf(item))) ||
           (rootIsOurs && !item.body.namesThisBot && item.authorRead === 'answered') ||
           (own === 'shared' && item.body.namesThisBot && item.body.namesAnotherBot)
       )
@@ -921,7 +965,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
         other =>
           other.status === 200 &&
           startsFollowUp(other) &&
-          hasAccess(other.delivery.message.author) &&
+          hasAccess(authorOf(other)) &&
           other.end! < item.start
       )
       if (opened && namings.every(other => other.end! < ownRow.from)) {
@@ -1301,6 +1345,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       'Graph read',
       'delivered again after a failure',
       ...AUTHORS.map(author => `access checked: ${author}`),
+      'access undecided by the pause',
       'the bot takes part',
       'no access check with a row',
     ]) {
@@ -1656,6 +1701,14 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       const ignored = await s.alone(s.reply())
       expect(answerOf(ignored)).toBe('none')
       expect(s.acts(ignored.message)).toEqual([])
+      if (author === 'undecided') {
+        // The failed lookup paused the lookups: a new person is undecided until it ends.
+        const paused = await s.alone(s.mention('first'))
+        expect(paused.routeCalls[0]!.answer?.error).toBe('teams_sender_access_failed')
+        expect(s.acts(paused.message)).toEqual(HANDED_AS_NAMED)
+        expect(await s.record()).toBe('absent')
+        await s.conversation.endLookupPause('A')
+      }
       expect(answerOf(await s.alone(s.mention('first')))).toBe('sole')
       const followed = await s.alone(s.reply())
       expect(s.acts(followed.message)).toEqual(HANDED)

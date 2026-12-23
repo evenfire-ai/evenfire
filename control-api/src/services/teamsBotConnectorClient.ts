@@ -1,7 +1,7 @@
 import type { K8sGateway } from '../k8s.js'
 
 /** Timeout of one Bot Connector call (token exchange or operation). */
-export const TEAMS_BOT_CONNECTOR_TIMEOUT_MS = 3000
+const TEAMS_BOT_CONNECTOR_TIMEOUT_MS = 3000
 
 /** Token scope of Bot Connector calls. */
 export const TEAMS_BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
@@ -44,6 +44,15 @@ export function teamsServiceBase(serviceUrl: string): string | null {
   return base
 }
 
+/**
+ * The abort signal of one Bot Connector call: the call's own timeout, combined
+ * with the caller's signal when the caller has one.
+ */
+export function teamsBotConnectorSignal(callerSignal: AbortSignal | null): AbortSignal {
+  const timeout = AbortSignal.timeout(TEAMS_BOT_CONNECTOR_TIMEOUT_MS)
+  return callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout
+}
+
 /** The Authorization header of one request to Bot Connector or Microsoft Graph. */
 export function teamsBotConnectorHeaders(accessToken: string): Headers {
   const headers = new Headers()
@@ -64,8 +73,9 @@ export type TeamsBotAccessTokenResult =
 
 /**
  * Exchanges a Teams channel app's credentials for an app access token of
- * `scope` (Bot Connector or Microsoft Graph). `timeoutMs` limits the request
- * and the read of its body. A timeout, a refused exchange, a non-2xx answer or
+ * `scope` (Bot Connector or Microsoft Graph). `signal` is the only limit of the
+ * request and of the read of its body, so the caller puts its timeout in it. An
+ * abort of `signal`, a refused exchange, a non-2xx answer or
  * a body without an access token returns a typed failure; every other network
  * error propagates.
  */
@@ -74,7 +84,7 @@ export async function fetchTeamsBotAccessToken(params: {
   tenantId: string
   appPassword: string
   scope: string
-  timeoutMs: number
+  signal: AbortSignal
 }): Promise<TeamsBotAccessTokenResult> {
   const body = new URLSearchParams({
     client_id: params.appId,
@@ -92,7 +102,7 @@ export async function fetchTeamsBotAccessToken(params: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body,
-        signal: AbortSignal.timeout(params.timeoutMs),
+        signal: params.signal,
       }
     )
   } catch (err) {
@@ -167,7 +177,7 @@ export async function teamsBotAccessTokenForTarget(
     tenantId: resolved.tenantId,
     appPassword,
     scope: TEAMS_BOT_CONNECTOR_SCOPE,
-    timeoutMs: TEAMS_BOT_CONNECTOR_TIMEOUT_MS,
+    signal: teamsBotConnectorSignal(null),
   })
   if (!token.ok) {
     return {

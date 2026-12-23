@@ -23,10 +23,12 @@ import {
   type TeamsApp,
   type TeamsPerson,
   type ThreadMessage,
+  endLookupPause,
   giveHost,
   grantDirectAccess,
   grantTeamAccess,
   linkPerson,
+  linkPersonByEmailCheckDue,
   openToWorkspace,
   participationPath,
   personWithUser,
@@ -538,6 +540,89 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       expect(statements).toEqual(['SELECT'])
       expect(await rows(root)).toEqual([])
       expect(microsoft.memberCalls).toHaveLength(1)
+    })
+
+    it('502 without a member read while the lookups of the channel are paused; followed after the pause', async () => {
+      const failing = await newcomer(grantDirectAccess)
+      microsoft.queueMember(() =>
+        Response.json({ error: { code: 'ServiceError' } }, { status: 500 })
+      )
+      const first = await post(mention(nextMessageId(), { sender: failing.sender }))
+      expect(first.response.status).toBe(502)
+      expect(microsoft.memberCalls).toHaveLength(1)
+
+      const root = nextMessageId()
+      const person = await newcomer(grantDirectAccess)
+      const { response, statements } = await post(mention(root, { sender: person.sender }))
+      expect(response.status).toBe(502)
+      expect(response.body).toEqual({
+        error: 'teams_sender_access_failed',
+        providerError: 'email_lookup_failed',
+      })
+      expect(statements).toEqual(['SELECT'])
+      expect(await rows(root)).toEqual([])
+      expect(microsoft.memberCalls).toHaveLength(1)
+      // The pause stops lookups only: a linked person still starts the follow-up.
+      expect(await stateOf(mention(nextMessageId()))).toBe('sole')
+
+      await endLookupPause(pool, appA.ref)
+      expect(await stateOf(mention(root, { sender: person.sender }))).toBe('sole')
+      expect(microsoft.memberCalls).toHaveLength(2)
+    })
+
+    describe('linked by email, with the daily check of the link due', () => {
+      async function linkedByEmail(): Promise<PersonWithUser> {
+        const person = await newcomer(grantDirectAccess)
+        await linkPersonByEmailCheckDue(pool, person)
+        return person
+      }
+      const links = async (person: PersonWithUser) =>
+        (
+          await pool.query(
+            `SELECT disabled_reason AS "endedBy",
+                    email_checked_at > now() - interval '1 hour' AS checked
+               FROM external_channel_identities
+              WHERE medium = 'teams' AND provider_account_id = $1`,
+            [person.directoryUserId]
+          )
+        ).rows
+
+      it('the same email: the link is kept, the thread is followed, and the next mention asks nothing', async () => {
+        const root = nextMessageId()
+        const person = await linkedByEmail()
+        expect(await stateOf(mention(root, { sender: person.sender }))).toBe('sole')
+        expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+        expect(await links(person)).toEqual([{ endedBy: null, checked: true }])
+        expect(microsoft.memberCalls).toHaveLength(1)
+        expect(await stateOf(mention(nextMessageId(), { sender: person.sender }))).toBe('sole')
+        expect(microsoft.memberCalls).toHaveLength(1)
+      })
+
+      it('another email: the check ends the link, and the thread is not followed', async () => {
+        const root = nextMessageId()
+        const person = await linkedByEmail()
+        microsoft.joined({ ...person, email: `changed-${person.email}` })
+        const info = routeInfoLines()
+        const { response, statements } = await post(mention(root, { sender: person.sender }))
+        expect(response.body).toEqual({ ok: true, threadState: 'none' })
+        expect(info.mock.calls).toEqual([notStarted('medium_account_not_found')])
+        expect(statements).toEqual(['SELECT'])
+        expect(await rows(root)).toEqual([])
+        expect(await links(person)).toEqual([{ endedBy: 'email_revalidation', checked: false }])
+        expect(microsoft.memberCalls).toHaveLength(1)
+      })
+
+      it('a check that fails: the link is kept unchecked, and the thread is followed', async () => {
+        const root = nextMessageId()
+        const person = await linkedByEmail()
+        microsoft.queueMember(() =>
+          Response.json({ error: { code: 'ServiceError' } }, { status: 500 })
+        )
+        expect(await stateOf(mention(root, { sender: person.sender }))).toBe('sole')
+        expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+        expect(await links(person)).toEqual([{ endedBy: null, checked: false }])
+        expect(microsoft.memberCalls).toHaveLength(1)
+      })
     })
 
     it.each([

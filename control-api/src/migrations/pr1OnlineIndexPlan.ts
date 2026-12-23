@@ -184,11 +184,11 @@ function constraintValidation(
   return Object.freeze({ ...entry })
 }
 
-// Constraints that PR2 adds NOT VALID to tables readers already use. Adding a
-// constraint NOT VALID skips the scan that a validating ADD CONSTRAINT runs
-// under ACCESS EXCLUSIVE; each is validated after its migration's schema
-// transaction commits, under SHARE UPDATE EXCLUSIVE, so reads and writes
-// continue during the scan.
+// Constraints added NOT VALID to tables readers already use, by PR2 and by later
+// migrations. Adding a constraint NOT VALID skips the scan that a validating
+// ADD CONSTRAINT runs under ACCESS EXCLUSIVE; each is validated after its
+// migration's schema transaction commits, under SHARE UPDATE EXCLUSIVE, so reads
+// and writes continue during the scan.
 export const PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS: readonly PostSchemaConstraintValidation[] =
   Object.freeze([
     constraintValidation({
@@ -230,6 +230,16 @@ export const PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS: readonly PostSchemaConstrai
       migrationVersion: '0156_workflow_authorization_pause',
       table: 'workflow_runs',
       constraint: 'workflow_runs_failure_reason_check',
+    }),
+    constraintValidation({
+      migrationVersion: '0171_external_channel_link_revalidation',
+      table: 'administrative_events',
+      constraint: 'administrative_events_action_check',
+    }),
+    constraintValidation({
+      migrationVersion: '0171_external_channel_link_revalidation',
+      table: 'administrative_events',
+      constraint: 'administrative_events_target_type_check',
     }),
   ])
 

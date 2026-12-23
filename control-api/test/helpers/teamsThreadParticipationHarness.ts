@@ -125,6 +125,26 @@ export async function linkPerson(
   )
 }
 
+/** Links the person's Teams account by email, with a link that is due for its daily check. */
+export async function linkPersonByEmailCheckDue(db: Pool, person: PersonWithUser): Promise<void> {
+  await db.query(
+    `INSERT INTO external_channel_identities
+       (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
+     VALUES ($1, 'teams', $2, $3, 'email', now() - interval '2 days')`,
+    [person.userId, TENANT_ID, person.directoryUserId]
+  )
+}
+
+/** Lets the pause that a failed member lookup put on the channel's lookups run out. */
+export async function endLookupPause(db: Pool, communicationChannelRef: string): Promise<void> {
+  const ended = await db.query(
+    `UPDATE external_channel_lookup_pauses SET paused_until = now()
+      WHERE communication_channel_ref = $1 AND medium = 'teams' AND paused_until > now()`,
+    [communicationChannelRef]
+  )
+  if (ended.rowCount !== 1) throw new Error('the channel has no lookup pause to end')
+}
+
 /** Ends the person's link as an unlink in Evenfire does: the account stays blocked. */
 export async function unlinkPerson(
   db: Pool,

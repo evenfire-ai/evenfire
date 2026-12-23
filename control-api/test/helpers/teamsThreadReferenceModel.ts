@@ -26,7 +26,8 @@ export type AuthorRead = 'not_read' | 'answered' | 'refused' | 'failed'
 /**
  * Who writes a message: a linked person with access to our bots (`allowed`), a person
  * without access (`denied`), a person with access whom no message has linked yet
- * (`first`), or a person whose access cannot be checked (`undecided`).
+ * (`first`), or a person whose access cannot be checked (`undecided`), also anybody who
+ * needs a member lookup while the lookups of the bot's channel are paused.
  */
 export const AUTHORS = ['allowed', 'denied', 'first', 'undecided'] as const
 export type Author = (typeof AUTHORS)[number]

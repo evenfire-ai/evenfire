@@ -32,9 +32,10 @@ export interface ProviderIdentity {
   providerEventId?: string
   /**
    * Teams Bot Connector address of the delivery. The Host forwards it to
-   * control-api on resolve and code-confirm calls, copies it into a workflow
-   * trigger's `providerBinding.serviceUrl` (stored by control-api with the
-   * approval request) and into a cron job's in-memory `origin.serviceUrl`.
+   * control-api on resolve, code-confirm and workflow approval decision calls,
+   * copies it into a workflow trigger's `providerBinding.serviceUrl` (stored by
+   * control-api with the approval request) and into a cron job's in-memory
+   * `origin.serviceUrl`.
    * `allowlistProviderIdentity` drops it from the identity kept on approvals,
    * tasks and pending results.
    */

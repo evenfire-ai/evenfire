@@ -211,6 +211,8 @@ export type RouteCall = {
   failedStatements: Statement[]
   /** Checks of the sender's access that started. */
   accessChecks: number
+  /** When the check of the sender's access ran; null without one. */
+  accessAt: number | null
   authorRead: AuthorRead
   graphReads: number
   /** True once the reader can see the answer. */
@@ -582,6 +584,7 @@ export async function startReplica(
       statements: [],
       failedStatements: [],
       accessChecks: 0,
+      accessAt: null,
       authorRead: 'not_read',
       graphReads: 0,
       released: false,

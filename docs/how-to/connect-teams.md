@@ -290,6 +290,14 @@ first message and no code is needed. You must also be able to use the channel:
 you have its agent and, when the channel is for "Only selected members and
 teams", its list names you or one of your teams.
 
+Evenfire checks a link made this way again when you send a message or decide an
+approval and a day has passed since the link was made or last checked. The link
+ends when Teams reports another email or a guest account, and you can then link
+the account again only with a code. It stays otherwise. A check that could not
+be completed, for example because a request to Teams failed, is repeated at your
+next message or decision, unless lookups through that channel are paused. A link
+confirmed with a code is not checked.
+
 **Otherwise, link the account once with a code before trying to chat.** You need
 a code when your Teams email differs from your Evenfire email or Teams reports
 none, when you are a guest, or when you or an administrator removed the link.
@@ -355,7 +363,7 @@ listed apart, with the tenant id in its **Tenant** column. The person sees it
 in the Profile UI, page **Social channels**, tab **Teams**, under **Linked
 identities without a conversation**, and removes it with **Remove**. An
 administrator sees it in the Control UI, under **Users & Teams**, on the user's
-page, tab **Approval DMs**, under **Identities without a conversation**, and
+page, tab **Linked accounts**, under **Identities without a conversation**, and
 removes it with **Remove**. If the link gained a conversation after the list was
 loaded, **Remove** is refused and the list reloads; the link is then removed
 with that conversation: **Delete connection** in the Profile UI or **Revoke** in

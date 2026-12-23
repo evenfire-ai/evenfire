@@ -1,5 +1,6 @@
 import { createHash, randomInt } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import {
   deleteUnmatchedSendersOfKey,
   insertIdentity,
@@ -247,10 +248,11 @@ async function confirmMediumLinkSessionInTransaction(
     identity: ReturnType<typeof normalizeMediumIdentity>
   ) => Promise<{ ok: true } | { ok: false; error: string }>
 ): Promise<{ ok: true; account: VerifiedMediumAccount } | { ok: false; error: string }> {
-  // Lock order shared with the retire and the email match: the session's
-  // user `FOR SHARE` before the session `FOR UPDATE`. Old sessions keep their
-  // code, so the peek chooses the unconsumed session that holds the code, else
-  // the newest one, and the session lock takes that row by `id`.
+  // Lock order shared with every writer of an identity key: the session's user
+  // `FOR SHARE`, the key lock, the session `FOR UPDATE`, the key's identities,
+  // the account row, the remembered senders. Old sessions keep their code, so
+  // the peek chooses the unconsumed session that holds the code, else the
+  // newest one, and the session lock takes that row by `id`.
   const peek = await db.query(
     `SELECT id, user_id AS "userId"
        FROM workflow_approval_medium_challenges
@@ -268,6 +270,13 @@ async function confirmMediumLinkSessionInTransaction(
     [peeked.userId]
   )
   if ((activeUser.rowCount ?? 0) === 0) return { ok: false, error: 'link_session_not_found' }
+  const key = adapter.identityKey({
+    providerWorkspaceId: identity.providerWorkspaceId,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: identity.providerDirectoryUserId,
+  })
+  if (!key) throw new Error('external_channel_identity_key_missing')
+  await lockExternalChannelIdentityKey(db, adapter.medium, key)
   const session = await db.query(
     `SELECT id,
             user_id AS "userId",
@@ -308,12 +317,6 @@ async function confirmMediumLinkSessionInTransaction(
     const validation = await validateSession(row.userId, identity)
     if (!validation.ok) return validation
   }
-  const key = adapter.identityKey({
-    providerWorkspaceId: identity.providerWorkspaceId,
-    providerUserId: identity.providerUserId,
-    providerDirectoryUserId: identity.providerDirectoryUserId,
-  })
-  if (!key) throw new Error('external_channel_identity_key_missing')
   const identityResult = await writeCodeIdentity(db, adapter, row.userId, key)
   if (!identityResult.ok) return identityResult
   const identityWritten = identityResult.written
@@ -322,6 +325,7 @@ async function confirmMediumLinkSessionInTransaction(
     if (identityWritten) throw new ConfirmRolledBack(accountResult)
     return accountResult
   }
+  if (identityWritten) await deleteUnmatchedSendersOfKey(db, adapter, key)
   await db.query(
     `UPDATE workflow_approval_medium_challenges
         SET consumed_at = NOW()
@@ -332,11 +336,14 @@ async function confirmMediumLinkSessionInTransaction(
 }
 
 /**
- * The key's identity for a code confirm, before the account write. Another
- * user's active identity refuses the confirm; this user's is kept; this user's
- * `user_unlink` row is re-activated with `origin = 'code'`; otherwise a new
- * `origin = 'code'` identity is inserted. A write deletes the key's unmatched
- * rows in every channel.
+ * The key's identity for a code confirm, before the account write; the caller
+ * holds the key lock. Another user's active identity refuses the confirm; this
+ * user's email link becomes a code link in place, and a code link is kept; this
+ * user's `user_unlink` row is re-activated with `origin = 'code'`; otherwise a
+ * new `origin = 'code'` identity is inserted. `written` tells the caller that a
+ * row changed: a refused account write then rolls the confirm back, and an
+ * accepted one is followed by the delete of the key's unmatched rows in every
+ * channel.
  */
 async function writeCodeIdentity(
   db: DbClient,
@@ -348,7 +355,13 @@ async function writeCodeIdentity(
   const active = rows.find(candidate => candidate.disabledAt === null)
   if (active) {
     if (active.userId !== userId) return { ok: false, error: 'medium_identity_already_bound' }
-    return { ok: true, written: false }
+    const confirmed = await db.query(
+      `UPDATE external_channel_identities
+          SET origin = 'code'
+        WHERE id = $1 AND origin = 'email'`,
+      [active.id]
+    )
+    return { ok: true, written: confirmed.rowCount === 1 }
   }
   const unlinked = rows.find(
     candidate => candidate.userId === userId && candidate.disabledReason === 'user_unlink'
@@ -364,7 +377,6 @@ async function writeCodeIdentity(
     const { holder } = await insertIdentity(db, adapter, key, userId, 'code')
     if (holder !== userId) return { ok: false, error: 'medium_identity_already_bound' }
   }
-  await deleteUnmatchedSendersOfKey(db, adapter, key)
   return { ok: true, written: true }
 }
 

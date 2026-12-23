@@ -15,15 +15,32 @@ import { config } from '../config.js'
  * email lookup of the External channel sender resolve, the admin
  * `slack-email-permission` route, and the Slack link-session issuance, which
  * reads the workspace of a channel that has none configured. The email lookup
- * and the admin route call it directly, never through the cache, and are the
- * only readers of `scopes`.
+ * calls it through `createSlackAuthTestCache`, the admin route directly; the
+ * two are the only readers of `scopes`.
  */
 
 const SLACK_AUTH_TEST_TIMEOUT_MS = 3000
+/** The longest `Retry-After` a failure carries, in seconds; a longer one is cut to it. */
+const SLACK_RETRY_AFTER_MAX_SECONDS = 600
+
+/**
+ * A Slack call that did not succeed. `httpStatus` is the status Slack answered
+ * with, and null when no complete answer arrived (`timeout`) or no request was
+ * sent (`invalid_token_format`).
+ * `retryAfterSeconds` is the wait of the answer's `Retry-After` header, at most
+ * SLACK_RETRY_AFTER_MAX_SECONDS, and null when the header is absent or is not a
+ * whole number of seconds above zero.
+ */
+type SlackCallFailure = {
+  ok: false
+  providerError: string
+  httpStatus: number | null
+  retryAfterSeconds: number | null
+}
 
 export type SlackAuthTestResult =
   | { ok: true; userId: string | null; teamId: string | null; scopes: string[] | null }
-  | { ok: false; providerError: string }
+  | SlackCallFailure
 
 export type SlackUsersInfoEmailResult =
   | {
@@ -35,7 +52,7 @@ export type SlackUsersInfoEmailResult =
       isBot: boolean
       isDeactivated: boolean
     }
-  | { ok: false; providerError: string }
+  | SlackCallFailure
 
 function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -84,11 +101,27 @@ function isTimeout(err: unknown): boolean {
 
 type SlackCallAnswer =
   | { ok: true; body: Record<string, unknown>; headers: Headers }
-  | { ok: false; providerError: string }
+  | SlackCallFailure
+
+function retryAfterSeconds(headers: Headers): number | null {
+  const raw = headers.get('retry-after')
+  if (raw === null || !/^\d+$/.test(raw)) return null
+  const seconds = Number(raw)
+  return seconds > 0 ? Math.min(seconds, SLACK_RETRY_AFTER_MAX_SECONDS) : null
+}
+
+function answeredFailure(
+  providerError: string,
+  httpStatus: number,
+  headers: Headers
+): SlackCallFailure {
+  return { ok: false, providerError, httpStatus, retryAfterSeconds: retryAfterSeconds(headers) }
+}
 
 /**
  * One Slack Web API call, aborted after `timeoutMs` (3000 ms unless the caller
- * names another limit). `providerError` is Slack's `error` for `ok: false`,
+ * names another limit) or when the caller's `signal` aborts, whichever is
+ * first; both read as `timeout`. `providerError` is Slack's `error` for `ok: false`,
  * `http_<status>` for a non-2xx answer or for a 2xx answer whose body is not a
  * JSON object, `timeout`, or `invalid_token_format` when the request header
  * layer refuses the token (no request is sent). A network failure other than
@@ -98,10 +131,13 @@ async function callSlack(
   botToken: string,
   method: 'auth.test' | 'users.info',
   query?: URLSearchParams,
-  timeoutMs: number = SLACK_AUTH_TEST_TIMEOUT_MS
+  timeoutMs: number = SLACK_AUTH_TEST_TIMEOUT_MS,
+  signal: AbortSignal | null = null
 ): Promise<SlackCallAnswer> {
   const tokenHeaders = slackBotTokenHeaders(botToken)
-  if (!tokenHeaders.ok) return tokenHeaders
+  if (!tokenHeaders.ok) {
+    return { ...tokenHeaders, httpStatus: null, retryAfterSeconds: null }
+  }
   const requestHeaders = tokenHeaders.headers
   let status: number
   let headers: Headers
@@ -111,13 +147,15 @@ async function callSlack(
     const response = await fetch(`${root}/${method}${query ? `?${query.toString()}` : ''}`, {
       method: method === 'auth.test' ? 'POST' : 'GET',
       headers: requestHeaders,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal
+        ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
+        : AbortSignal.timeout(timeoutMs),
     })
     status = response.status
     headers = response.headers
     if (!response.ok) {
       await response.body?.cancel()
-      return { ok: false, providerError: `http_${status}` }
+      return answeredFailure(`http_${status}`, status, headers)
     }
     try {
       parsed = await response.json()
@@ -126,17 +164,19 @@ async function callSlack(
       // provider answer without Slack's verdict, like a non-2xx answer. Every
       // other error, a timeout while the body is read included, goes on to
       // the outer catch.
-      if (err instanceof SyntaxError) return { ok: false, providerError: `http_${status}` }
+      if (err instanceof SyntaxError) return answeredFailure(`http_${status}`, status, headers)
       throw err
     }
   } catch (err) {
-    if (isTimeout(err)) return { ok: false, providerError: 'timeout' }
+    if (isTimeout(err) || signal?.aborted) {
+      return { ok: false, providerError: 'timeout', httpStatus: null, retryAfterSeconds: null }
+    }
     throw err
   }
   const body = recordValue(parsed)
-  if (!body) return { ok: false, providerError: `http_${status}` }
+  if (!body) return answeredFailure(`http_${status}`, status, headers)
   if (body.ok !== true) {
-    return { ok: false, providerError: nonEmptyString(body.error) ?? `http_${status}` }
+    return answeredFailure(nonEmptyString(body.error) ?? `http_${status}`, status, headers)
   }
   return { ok: true, body, headers }
 }
@@ -159,14 +199,18 @@ function grantedScopes(headers: Headers): string[] | null {
  * One `auth.test` call for a bot token. No retry and no cache here: the
  * startup check calls it once per channel, the verify-signature route calls it
  * through `createSlackBotUserIdCache`, the Slack context sender classification
- * through the cache of `slackContextSenders.ts`, and the sender resolve, the
+ * through the cache of `slackContextSenders.ts`, the sender resolve through
+ * `createSlackAuthTestCache`, and the
  * permission route and the link-session issuance for a channel without a
  * configured workspace call it once per request. Answers
  * `invalid_token_format` without a request for a token the header layer
  * refuses; errors as `callSlack`.
  */
-export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
-  const answer = await callSlack(botToken, 'auth.test')
+export async function slackAuthTest(
+  botToken: string,
+  options?: { signal: AbortSignal | null }
+): Promise<SlackAuthTestResult> {
+  const answer = await callSlack(botToken, 'auth.test', undefined, undefined, options?.signal)
   if (!answer.ok) return answer
   return {
     ok: true,
@@ -184,9 +228,16 @@ export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResu
  */
 export async function slackUsersInfoEmail(
   botToken: string,
-  userId: string
+  userId: string,
+  options?: { signal: AbortSignal | null }
 ): Promise<SlackUsersInfoEmailResult> {
-  const answer = await callSlack(botToken, 'users.info', new URLSearchParams({ user: userId }))
+  const answer = await callSlack(
+    botToken,
+    'users.info',
+    new URLSearchParams({ user: userId }),
+    undefined,
+    options?.signal
+  )
   if (!answer.ok) return answer
   const user = recordValue(answer.body.user)
   const profile = recordValue(user?.profile)
@@ -251,6 +302,49 @@ export function createSlackBotUserIdCache(options: {
   }
 }
 
+const SLACK_EMAIL_LOOKUP_AUTH_TTL_MS = 60_000
+
+/**
+ * `slackAuthTest` for the sender email lookup, which needs the team and the
+ * scopes on every lookup: each successful answer is kept in memory for
+ * SLACK_EMAIL_LOOKUP_AUTH_TTL_MS, so a scope granted to the same token is seen
+ * after at most that time. As in `createSlackBotUserIdCache`, the key is the
+ * sha256 of the token, a failed read and a thrown network error are never
+ * kept, and two requests that miss together each call Slack. At most
+ * SLACK_BOT_USER_ID_MAX_ENTRIES are kept; the oldest is dropped first.
+ */
+export function createSlackAuthTestCache(
+  authTest: typeof slackAuthTest = slackAuthTest
+): typeof slackAuthTest {
+  // Insertion order is expiry order: every entry gets the same ttl and a key
+  // is deleted before it is set again.
+  const entries = new Map<string, { answer: SlackAuthTestResult; expiresAt: number }>()
+  return async (botToken, options) => {
+    const key = createHash('sha256').update(botToken).digest('hex')
+    const hit = entries.get(key)
+    if (hit && hit.expiresAt > Date.now()) return hit.answer
+    const answer = await authTest(botToken, options)
+    if (!answer.ok) return answer
+    const now = Date.now()
+    entries.delete(key)
+    for (const [oldKey, old] of entries) {
+      if (old.expiresAt > now && entries.size < SLACK_BOT_USER_ID_MAX_ENTRIES) break
+      entries.delete(oldKey)
+    }
+    entries.set(key, { answer, expiresAt: now + SLACK_EMAIL_LOOKUP_AUTH_TTL_MS })
+    return answer
+  }
+}
+
+/**
+ * Whether a `users.info` error is about the asked user and not about the token
+ * or the call: Slack does not know the user, or does not show it to this app (a
+ * user of another organization).
+ */
+export function isSlackUserNotFoundError(providerError: string): boolean {
+  return providerError === 'user_not_found' || providerError === 'user_not_visible'
+}
+
 /**
  * The time limit of the `users.info` read that tells whether a user named in a
  * thread is a bot. It runs inside the reader's verify window (about 1,500 ms),
@@ -266,8 +360,8 @@ export type SlackUserIsBotResult =
  * Whether a Slack user is a bot, from one `users.info` call limited to
  * SLACK_USER_IS_BOT_TIMEOUT_MS. `user_not_found` and `user_not_visible` (a user
  * of another organization) answer "not a bot": no bot this app can see. Every
- * other failure is returned as `callSlack` returns it, and a network failure
- * other than the timeout is thrown.
+ * other failure is returned with the `providerError` of `callSlack`, and a
+ * network failure other than the timeout is thrown.
  */
 export async function slackUserIsBot(
   botToken: string,
@@ -280,10 +374,8 @@ export async function slackUserIsBot(
     SLACK_USER_IS_BOT_TIMEOUT_MS
   )
   if (!answer.ok) {
-    if (answer.providerError === 'user_not_found' || answer.providerError === 'user_not_visible') {
-      return { ok: true, isBot: false }
-    }
-    return answer
+    if (isSlackUserNotFoundError(answer.providerError)) return { ok: true, isBot: false }
+    return { ok: false, providerError: answer.providerError }
   }
   return { ok: true, isBot: recordValue(answer.body.user)?.is_bot === true }
 }

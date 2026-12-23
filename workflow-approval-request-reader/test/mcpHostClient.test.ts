@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReaderConfig } from '../src/config.js'
+import { normalizeTeamsDecision } from '../src/decisionHandler.js'
 import {
   submitMcpHostDecision,
   submitMcpHostEnrollment,
 } from '../src/mcpHostClient.js'
+import { TEAMS_FIXTURE, teamsDecisionActivity } from './fixtures/teamsActivity.js'
 
 const cfg: ReaderConfig = {
   port: 0,
@@ -257,6 +259,37 @@ describe('mcp-host decision client routing', () => {
       providerWorkspaceId: 'T123',
       providerChannelId: 'D123',
       providerEventId: 'slack:T123:D123:event-1',
+    })
+  })
+
+  it('the Host body carries the service address of a Teams decision', async () => {
+    const command = normalizeTeamsDecision(teamsDecisionActivity())
+    expect(command).not.toBeNull()
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ success: true }),
+    } as Response)
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      submitMcpHostDecision(cfg, { ...command!, mcpHostRef: 'sandbox-recipes/figure-d-recipe' })
+    ).resolves.toEqual({ ok: true, duplicate: false })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      approvalRequestId: TEAMS_FIXTURE.approvalRequestId,
+      decision: 'approve',
+      note: null,
+      providerIdentity: {
+        medium: 'teams',
+        providerUserId: TEAMS_FIXTURE.senderId,
+        providerDirectoryUserId: TEAMS_FIXTURE.directoryUserId,
+        providerWorkspaceId: TEAMS_FIXTURE.tenantId,
+        providerChannelId: TEAMS_FIXTURE.channelId,
+        providerChannelType: 'channel',
+        providerEventId: command!.providerEventId,
+        serviceUrl: TEAMS_FIXTURE.serviceUrl,
+      },
     })
   })
 

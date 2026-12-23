@@ -1736,6 +1736,7 @@ export function createUserApprovalRequestsRoutes(
             providerUserId,
             providerWorkspaceId,
             providerDirectoryUserId,
+            serviceUrl,
             providerChannelId,
             providerChannelType,
             providerEventId,
@@ -1757,6 +1758,7 @@ export function createUserApprovalRequestsRoutes(
             },
             gateway,
             providerEventId: providerEventId ?? '',
+            serviceUrl,
             note: note ? String(note) : null,
           })
 

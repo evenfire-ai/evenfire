@@ -15,6 +15,7 @@ import {
 import {
   disableIdentityByIdForUser,
   listActiveIdentitiesWithoutAccount,
+  listEndedIdentities,
 } from '../../services/externalChannelIdentityRevocationService.js'
 import { disableVerifiedMediumAccount } from '../../services/workflowApprovalMediumIdentityService.js'
 import {
@@ -107,6 +108,7 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
       res.status(200).json({
         items: await listVerifiedMediumAccountsWithPreference(req.params.userId),
         identities: await listActiveIdentitiesWithoutAccount(req.params.userId),
+        endedIdentities: await listEndedIdentities(req.params.userId),
       })
     } catch (error) {
       next(error)

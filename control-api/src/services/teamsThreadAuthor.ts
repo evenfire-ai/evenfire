@@ -200,7 +200,7 @@ export function createTeamsThreadAuthorReader(): TeamsThreadAuthorReader {
             tenantId: q.tenantId,
             appPassword: q.appPassword,
             scope: GRAPH_SCOPE,
-            timeoutMs,
+            signal: AbortSignal.timeout(timeoutMs),
           })
         } catch (err) {
           return failFromError(err, 'graph_token_network_error')

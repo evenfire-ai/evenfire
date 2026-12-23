@@ -32,6 +32,7 @@ function providerIdentity(command: ReaderDecisionCommand): Record<string, unknow
     providerChannelId: command.providerChannelId ?? null,
     providerEventId: command.providerEventId,
     ...(command.providerChannelType ? { providerChannelType: command.providerChannelType } : {}),
+    ...(command.serviceUrl ? { serviceUrl: command.serviceUrl } : {}),
     // Figure D: propagate the provider action channelAlias so control-api's D1
     // STRICT filter can bind the decision to the bot that delivered.
     ...(command.channelAlias

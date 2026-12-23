@@ -292,8 +292,13 @@ if os.environ.get("T1_REPORT_PACKAGE_ROOT") and text:
     report = json.loads(text)
     for item in report.get("testResults") or []:
         name = item.get("name") if isinstance(item, dict) else None
-        if isinstance(name, str) and Path(name).is_relative_to(root):
-            item["name"] = Path(name).relative_to(root).as_posix()
+        if not isinstance(name, str) or not Path(name).is_absolute():
+            continue
+        # The root is resolved, so the name must be too: a checkout reached
+        # through a symlink would otherwise keep its path and lose its match.
+        file = Path(name).resolve()
+        if file.is_relative_to(root):
+            item["name"] = file.relative_to(root).as_posix()
     text = json.dumps(report, ensure_ascii=False)
 password = os.environ.get("T1_REDACT_PASSWORD", "")
 if password:
