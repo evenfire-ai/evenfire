@@ -21,6 +21,8 @@ const REFUSED_MESSAGE_TEXT_MAX_UNITS = 300
 /** Rows a channel stores per UTC day. It bounds the storage; it is not a count of refusals. */
 const REFUSED_MESSAGES_DAILY_LIMIT = 1_000
 const REFUSED_MESSAGES_LISTED = 200
+/** The sender waits for the store: a slow Kubernetes costs the row, not the answer. */
+const REFUSED_MESSAGE_OWNER_READ_TIMEOUT_MS = 2_000
 
 const START_OF_UTC_DAY = `date_trunc('day', now() AT TIME ZONE 'UTC')`
 
@@ -93,6 +95,7 @@ export async function recordRefusedMessage(params: {
     const channel = await readCommunicationChannelOwner({
       gateway: params.gateway,
       communicationChannelRef,
+      signal: AbortSignal.timeout(REFUSED_MESSAGE_OWNER_READ_TIMEOUT_MS),
     })
     if (channel.kind !== 'owner' || channel.owner !== hostRef) return
     const key = accountKey(medium, params.sender)

@@ -85,7 +85,7 @@ export function refusedMessagesHarness(database: RefusedMessagesDatabase) {
   const emails = { slack: null as string | null, teams: null as string | null }
   const slack = { scopes: 'users:read,users:read.email', usersInfoStatus: 200 }
   const reads: string[] = []
-  let readHook: (() => void | Promise<void>) | null = null
+  let readHook: ((signal?: AbortSignal) => void | Promise<void>) | null = null
   let readGate: (() => Promise<void>) | null = null
   let deleteHook: (() => void | Promise<void>) | null = null
   const slackToken = `xoxb-fixture-${randomUUID()}`
@@ -96,13 +96,13 @@ export function refusedMessagesHarness(database: RefusedMessagesDatabase) {
     return channel
   }
   const gateway = {
-    async getResource(plural: string, name: string) {
+    async getResource(plural: string, name: string, _namespace?: string, signal?: AbortSignal) {
       if (plural !== 'communicationchannels') throw kubernetesError(404, `${plural} not found`)
       reads.push(name)
       const answer = channels.has(name) ? structuredClone(find(name)) : null
       const hook = readHook
       readHook = null
-      await hook?.()
+      await hook?.(signal)
       await readGate?.()
       if (!answer) throw kubernetesError(404, 'communicationchannel not found')
       return answer
@@ -233,7 +233,7 @@ export function refusedMessagesHarness(database: RefusedMessagesDatabase) {
     resolveBody,
     identity,
     /** Runs once, inside the next channel read, after the channel was looked up. */
-    onNextRead(run: () => void | Promise<void>): void {
+    onNextRead(run: (signal?: AbortSignal) => void | Promise<void>): void {
       readHook = run
     },
     /** Every channel read waits for `run` before its answer arrives. */

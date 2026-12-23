@@ -443,6 +443,23 @@ describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreS
       expect(await stored()).toEqual([])
     })
 
+    it('after a read of the owner that does not end', async () => {
+      harness.setChannel()
+      let aborted = 0
+      harness.onNextRead(async signal => {
+        if (!signal) throw new Error('fixture: the read has no time limit')
+        await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()))
+        aborted += 1
+        signal.throwIfAborted()
+      })
+
+      const warnings = await warningsOf(() => harness.send('telegram', message))
+
+      expect(aborted).toBe(1)
+      expect(warnings).toEqual([expect.objectContaining({ errorClass: 'TimeoutError' })])
+      expect(await stored()).toEqual([])
+    })
+
     it('after a failed insert', async () => {
       harness.setChannel()
       let failed = 0

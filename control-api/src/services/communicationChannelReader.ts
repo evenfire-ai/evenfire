@@ -6,12 +6,14 @@ export async function readCommunicationChannelOrNull<T extends object>(params: {
   gateway: K8sGateway
   channelName: string
   channelNamespace: string
+  signal?: AbortSignal
 }): Promise<T | null> {
   try {
     return (await params.gateway.getResource(
       'communicationchannels',
       params.channelName,
-      params.channelNamespace
+      params.channelNamespace,
+      ...(params.signal ? ([params.signal] as const) : [])
     )) as T
   } catch (err) {
     if (extractK8sStatus(err) === 404) return null
@@ -46,6 +48,7 @@ export function isCommunicationChannelRefWellFormed(communicationChannelRef: str
 export async function readCommunicationChannelOwner(params: {
   gateway: K8sGateway
   communicationChannelRef: string
+  signal?: AbortSignal
 }): Promise<CommunicationChannelOwnerReadOutcome> {
   if (!isCommunicationChannelRefWellFormed(params.communicationChannelRef)) {
     return { kind: 'malformed' }
@@ -58,6 +61,7 @@ export async function readCommunicationChannelOwner(params: {
     gateway: params.gateway,
     channelName: parts[1],
     channelNamespace: parts[0],
+    signal: params.signal,
   })
   if (channel === null) return { kind: 'not_found' }
   const owner = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
