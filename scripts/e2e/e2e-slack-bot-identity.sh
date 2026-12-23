@@ -18,10 +18,10 @@
 # The lane sets up no pending approval and asserts nothing about channel-reader's
 # approval-command mention gate: `Provider Event:` is logged before that gate
 # runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
-# Context read (PR11): before channel-reader forwards a mention to mcp-host it
-# reads the channel or thread from Slack, asks mcp-host to classify the
-# senders and looks up the rest with users.info; a failed read is answered in
-# Slack and the message is not forwarded. It then asks Slack for the names of
+# Context read (PR11): before channel-reader forwards a mention, or any reply in
+# a thread, to mcp-host it reads the channel or thread from Slack, asks
+# mcp-host to classify the senders and looks up the rest with users.info; a
+# failed read is answered in Slack and the message is not forwarded. It then asks Slack for the names of
 # the people, apps and channels the model will read (users.info,
 # conversations.info), and forwards names instead of Slack codes. The fake answers those reads from
 # `context` in envelopes.json (the identity scenarios' channel has an empty
