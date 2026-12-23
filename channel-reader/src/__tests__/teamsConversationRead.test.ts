@@ -32,6 +32,7 @@ interface RecordedRequest {
   scope: string | null
   clientId: string | null
   startMs: number
+  signal: AbortSignal | null | undefined
 }
 
 type Answer = Response | Promise<Response>
@@ -44,6 +45,7 @@ const graphRequests = (): RecordedRequest[] => requests.filter(r => r.url.origin
 const tokenRequests = (): RecordedRequest[] => requests.filter(r => r.scope !== null)
 const paths = (): string[] => graphRequests().map(r => decodeURIComponent(r.url.pathname))
 const starts = (): number[] => graphRequests().map(r => r.startMs)
+const aborted = (): unknown[] => graphRequests().map(r => r.signal?.aborted)
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status })
@@ -64,6 +66,7 @@ async function fakeFetch(input: string | URL, init: RequestInit): Promise<Respon
     scope: body?.get('scope') ?? null,
     clientId: body?.get('client_id') ?? null,
     startMs: performance.now(),
+    signal: init.signal,
   }
   const index = (isLogin ? tokenRequests() : graphRequests()).length
   requests.push(request)
@@ -361,6 +364,7 @@ describe('a failed request', () => {
     answerGraph = pending
     const [silent] = await finish(read(adapter, newKey()))
     expect(silent!.endMs - starts()[0]!).toBe(15_000)
+    expect(aborted()).toEqual([true])
 
     requests = []
     const beganMs = performance.now()
@@ -368,6 +372,8 @@ describe('a failed request', () => {
     const [slow] = await finish(read(adapter, newKey()))
     expect(slow).toMatchObject({ reason: 'teams_unavailable', detail: 'request_timeout' })
     expect(graphRequests()).toHaveLength(4)
+    // Only the request that ran out of time is aborted.
+    expect(aborted()).toEqual([false, false, false, true])
     expect(slow!.endMs - beganMs).toBeLessThanOrEqual(30_000)
     // The answer that nobody waits for.
     await vi.advanceTimersByTimeAsync(9000)
