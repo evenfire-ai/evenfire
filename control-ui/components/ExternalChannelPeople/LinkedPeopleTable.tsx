@@ -22,7 +22,7 @@ export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {
   return (
     <FormSection
       title="Linked people"
-      description="For Slack and Microsoft Teams, people with a linked account who wrote in this channel. For Telegram, people who confirmed a conversation: other linked people can write in a confirmed group without being listed here. Open a person to see or revoke their linked accounts."
+      description="For Slack and Microsoft Teams, people who linked their account in this channel or, with a linked account, used the agent here. For Telegram, people who confirmed a conversation: other linked people can write in a confirmed group without being listed here. Open a person to see or revoke their linked accounts."
     >
       <TableViewport className="cu-table-wrap">
         <DataTable className="eft-table cu-table" aria-label="Linked people">

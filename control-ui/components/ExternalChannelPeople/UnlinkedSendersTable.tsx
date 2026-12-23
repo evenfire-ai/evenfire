@@ -48,7 +48,7 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
   return (
     <FormSection
       title="Senders without a link"
-      description="Slack and Microsoft Teams accounts from the last 30 days that Evenfire could not link, with the result of the last lookup and the Evenfire user it matched, if any. Telegram accounts are not listed here."
+      description="Slack and Microsoft Teams accounts seen in the last 30 days that an email lookup did not link, with its result and the Evenfire user it matched, if any. Some senders are not listed: for example, when the Slack app lacks users:read.email, when the lookup fails, or after a link is removed. Telegram accounts are not listed here."
     >
       <TableViewport className="cu-table-wrap">
         <DataTable className="eft-table cu-table" aria-label="Senders without a link">
@@ -76,7 +76,7 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
             ) : senders.length === 0 ? (
               <TableStateRow
                 colSpan={COLUMN_COUNT}
-                message="No senders without a link in the last 30 days."
+                message="No unlinked senders recorded in the last 30 days."
               />
             ) : (
               senders.map(sender => (

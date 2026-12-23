@@ -19,7 +19,7 @@ export type ExternalChannelLinkedPerson = {
 /** What the last email lookup of a sender found; null when it was not recorded. */
 export type ExternalChannelSenderOutcome = 'provider_only' | 'no_user_match' | 'match_denied' | null
 
-/** A Slack or Teams account that wrote in the channel and has no link. */
+/** A Slack or Teams account that wrote in the channel and that an email lookup did not link. */
 export type ExternalChannelUnlinkedSender = {
   medium: 'slack' | 'teams'
   providerWorkspaceId: string

@@ -129,9 +129,14 @@ export async function listLinkedPeople(
 }
 
 /**
- * The Slack and Teams senders seen in this channel in the last 30 days whose
- * provider account has no active link, newest first. A sender linked through
- * another channel is linked here too, so the row is left out.
+ * The Slack and Teams senders seen in this channel in the last 30 days that an
+ * email lookup did not link and whose provider account has no active link,
+ * newest first. A sender linked through another channel is linked here too, so
+ * the row is left out.
+ *
+ * This is not every sender without a link. A lookup that was paused, failed or
+ * lacked the provider permission writes no row. Linking an account deletes its
+ * rows, so a sender whose link ended later has none either.
  */
 export async function listUnlinkedSenders(
   communicationChannelRef: string
