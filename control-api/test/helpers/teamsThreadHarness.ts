@@ -353,6 +353,9 @@ async function holdUntilAborted(
   return verdict
 }
 
+/** A message a bot posted through Bot Connector; `appId` is null for an unknown token. */
+export type BotPost = { appId: string | null; channelId: string; text: string }
+
 /**
  * Replaces `fetch` for the reader and control-api, which run in this process. Requests to
  * Microsoft get fake answers, requests to control-api go to the delivery's replica, and
@@ -368,9 +371,14 @@ export function installFakeMicrosoft(driver: StepDriver) {
   const members = new Map<string, { person: TeamsPerson; read: 'answers' | 'fails' }>()
   /** The directory object id of each member read, in order. */
   const memberReads: string[] = []
+  /** The app each Bot Connector token was issued to. */
+  const connectorTokens = new Map<string, string | null>()
+  /** Each message a bot posted, in order. */
+  const posts: BotPost[] = []
   const graphFaults: GraphFault[] = []
   const unexpected: string[] = []
-  let handoffsInFlight = 0
+  /** Hand-offs to channel-reader, and notices the reader asks control-api to post. */
+  let sendsInFlight = 0
   let channelReaderPrefix: string | null = null
 
   async function graph(url: URL, init: RequestInit | undefined): Promise<Response> {
@@ -402,6 +410,15 @@ export function installFakeMicrosoft(driver: StepDriver) {
     })
   }
 
+  async function whileInFlight(send: () => Promise<Response>): Promise<Response> {
+    sendsInFlight += 1
+    try {
+      return await send()
+    } finally {
+      sendsInFlight -= 1
+    }
+  }
+
   /** One member of a conversation, as Bot Connector answers it. Never held. */
   function member(url: URL): Response {
     const directoryUserId = decodeURIComponent(url.pathname.split('/').at(-1)!)
@@ -422,6 +439,34 @@ export function installFakeMicrosoft(driver: StepDriver) {
     })
   }
 
+  /** A message a bot posts, as Bot Connector answers it. Never held. */
+  function botPost(url: URL, init: RequestInit | undefined): Response {
+    const [, conversation] = /\/v3\/conversations\/([^/]+)\//.exec(url.pathname)!
+    const token = String(new Headers(init?.headers).get('authorization')).replace(/^Bearer /, '')
+    const { text } = JSON.parse(String(init?.body)) as { text: string }
+    posts.push({
+      appId: connectorTokens.get(token) ?? null,
+      channelId: decodeURIComponent(conversation!).split(';')[0]!,
+      text,
+    })
+    return json(201, { id: randomUUID() })
+  }
+
+  function botConnector(url: URL, init: RequestInit | undefined): Response {
+    const method = init?.method ?? 'GET'
+    if (method === 'GET' && /\/v3\/conversations\/[^/]+\/members\/[^/]+$/.test(url.pathname)) {
+      return member(url)
+    }
+    if (
+      method === 'POST' &&
+      /\/v3\/conversations\/[^/]+\/activities(\/[^/]+)?$/.test(url.pathname)
+    ) {
+      return botPost(url, init)
+    }
+    unexpected.push(`${method} ${url.pathname}`)
+    return json(404, { error: { code: 'unexpected_path' } })
+  }
+
   async function fakeFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
     const url = new URL(input instanceof Request ? input.url : String(input))
     if (url.hostname === 'login.botframework.com') {
@@ -433,10 +478,13 @@ export function installFakeMicrosoft(driver: StepDriver) {
     }
     if (url.hostname === 'login.microsoftonline.com') {
       const call = currentRouteCall()
-      const scope = new URLSearchParams(String(init?.body ?? '')).get('scope')
+      const form = new URLSearchParams(String(init?.body ?? ''))
+      const scope = form.get('scope')
       // Part of the access check, which is one held step already.
       if (scope === 'https://api.botframework.com/.default') {
-        return json(200, { access_token: `fixture-connector-${randomUUID()}`, expires_in: 3600 })
+        const token = `fixture-connector-${randomUUID()}`
+        connectorTokens.set(token, form.get('client_id'))
+        return json(200, { access_token: token, expires_in: 3600 })
       }
       if (!call || scope !== 'https://graph.microsoft.com/.default') {
         unexpected.push(`token request for scope ${scope}`)
@@ -450,28 +498,24 @@ export function installFakeMicrosoft(driver: StepDriver) {
       return json(200, { access_token: `fixture-graph-${randomUUID()}`, expires_in: 3600 })
     }
     if (url.hostname === 'graph.microsoft.com') return graph(url, init)
-    if (url.hostname === new URL(TEAMS_ACTIVITY.serviceUrl).hostname) return member(url)
+    if (url.hostname === new URL(TEAMS_ACTIVITY.serviceUrl).hostname) {
+      return botConnector(url, init)
+    }
     if (url.origin === new URL(CONTROL_API_URL).origin) {
       const delivery = deliveryContext.getStore()
       if (!delivery) throw new Error('a control-api request outside a delivery')
       const headers = new Headers(init?.headers)
       headers.set(DELIVERY_HEADER, delivery.id)
-      return realFetch(`${delivery.replica.baseUrl}${url.pathname}${url.search}`, {
-        ...init,
-        headers,
-      })
+      const send = () =>
+        realFetch(`${delivery.replica.baseUrl}${url.pathname}${url.search}`, { ...init, headers })
+      return url.pathname.endsWith('/send-message') ? whileInFlight(send) : send()
     }
     if (url.hostname !== '127.0.0.1') {
       unexpected.push(`${init?.method ?? 'GET'} ${url.hostname}`)
       return json(500, { error: 'unexpected_host' })
     }
     if (channelReaderPrefix !== null && url.toString().startsWith(channelReaderPrefix)) {
-      handoffsInFlight += 1
-      try {
-        return await realFetch(input, init)
-      } finally {
-        handoffsInFlight -= 1
-      }
+      return whileInFlight(() => realFetch(input, init))
     }
     return realFetch(input, init)
   }
@@ -483,6 +527,7 @@ export function installFakeMicrosoft(driver: StepDriver) {
     unexpected,
     graphFaults,
     memberReads,
+    posts,
     /** Makes the person a member Bot Connector answers for, or fails to. */
     setMember(person: TeamsPerson, read: 'answers' | 'fails') {
       members.set(person.directoryUserId, { person, read })
@@ -494,11 +539,12 @@ export function installFakeMicrosoft(driver: StepDriver) {
     trackHandoffsTo(prefix: string) {
       channelReaderPrefix = prefix
     },
-    async handoffsSettled() {
-      // The reader starts a hand-off before it answers Teams, so it is in flight by now.
+    /** Waits until the hand-offs and notices of every answered delivery have ended. */
+    async sendsSettled() {
+      // The reader starts them in the turn in which it answers Teams, so they are in flight by now.
       for (let idle = 0; idle < 3; ) {
         await new Promise(resolve => setImmediate(resolve))
-        idle = handoffsInFlight === 0 ? idle + 1 : 0
+        idle = sendsInFlight === 0 ? idle + 1 : 0
       }
     },
     /** The Authorization header Microsoft sends with an activity for `appId`. */

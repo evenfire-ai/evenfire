@@ -657,7 +657,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     async finish(delivery: Delivery): Promise<Delivery> {
       await driver.quiet()
       while (driver.heldGate(delivery) !== null) await this.release(delivery)
-      await microsoft.handoffsSettled()
+      await microsoft.sendsSettled()
       return delivery
     }
 
@@ -717,7 +717,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
 
   /** Checks everything that must hold at rest for a conversation. */
   async function checkAtRest(conversation: Conversation): Promise<void> {
-    await microsoft.handoffsSettled()
+    await microsoft.sendsSettled()
     const rows = await conversation.snapshot()
 
     // A shared row stays shared, and no row disappears.
@@ -737,6 +737,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     for (const message of conversation.messages) {
       for (const bot of ['A', 'B'] as const) checkActs(conversation, message, bot)
     }
+    for (const bot of ['A', 'B'] as const) checkPosts(conversation, bot)
     for (const thread of conversation.threads) {
       for (const bot of ['A', 'B'] as const) checkThread(conversation, thread, bot, rows)
     }
@@ -819,6 +820,29 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       expect(routeCall.answer?.threadState, `names another bot: ${text}`).not.toBe('sole')
       count('names another bot')
     }
+  }
+
+  /**
+   * What a bot posted in the channel: the first message that holds only its mention is
+   * answered with a request for the text, and the next ones within a minute are not.
+   */
+  function checkPosts(conversation: Conversation, bot: OurBot): void {
+    const app = conversation.apps[bot]
+    const bare = conversation.deliveries.filter(
+      ({ app: receiver, message, status }) =>
+        receiver.bot === bot &&
+        status === 200 &&
+        message.body === BARE &&
+        namesBot(message, bot) &&
+        actOfMention(message, bot) === null
+    )
+    expect(
+      microsoft.posts
+        .filter(post => post.appId === app.appId && post.channelId === conversation.channelId)
+        .map(post => post.text),
+      `posts after ${bare.map(label).join(' | ')}`
+    ).toEqual(bare.length > 0 ? ['Tell me what you need in the same message as the mention.'] : [])
+    if (bare.length > 0) count('asked for the text')
   }
 
   /** What reached channel-reader for one message and one bot, over all its deliveries. */
@@ -1334,6 +1358,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
       'mention: message',
       'mention: enrollment',
       'mention: null',
+      'asked for the text',
       'unnamed approval command',
       'reply followed',
       'reply ignored',
@@ -1405,6 +1430,16 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     }
   )
 
+  it('two messages that hold only the mention in a row: the text is asked for once', async () => {
+    const s = await scenario(null)
+    for (let sent = 1; sent <= 2; sent += 1) {
+      const bare = await s.alone(s.conversation.write(s.thread, ['A'], BARE))
+      expect(bare.status).toBe(200)
+      expect(s.acts(bare.message)).toEqual([])
+      await checkAtRest(s.conversation)
+    }
+  })
+
   it('the reader stops waiting while the route still runs: a mention is served, and the row is stored later', async () => {
     const s = await scenario(null)
     const impatient = await newReader(200)
@@ -1412,7 +1447,7 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
     const delivery = s.conversation.deliver(message, 'A', s.replica, impatient)
     await s.conversation.until(delivery, 'INSERT')
     await vi.waitFor(() => expect(delivery.status).toBe(200), { timeout: 3000 })
-    await microsoft.handoffsSettled()
+    await microsoft.sendsSettled()
     expect(s.acts(message)).toEqual(HANDED_AS_NAMED)
     expect(await s.record()).toBe('absent')
     await s.conversation.finish(delivery)
