@@ -187,7 +187,9 @@ A message addresses the bot when it names the bot or is in a one-to-one chat. No
 notice is sent for a button press, for a message that does not address the bot,
 for `429 conversation_queue_saturated` (channel-reader tells the sender once), for
 `400 unsupported_handoff_kind` (the attachment notice answers it), or for a request
-that the reader itself refuses, such as `429 rate_limited`.
+that the reader itself refuses, such as `429 rate_limited` or the
+`502 teams_thread_participation_failed` of a failed thread read. channel-reader gives
+those first two answers to a message only, never to a `verify`.
 
 The first two are sent at most once a minute per channel, conversation and person,
 so in an outage everyone who writes gets an answer; each of them follows a request

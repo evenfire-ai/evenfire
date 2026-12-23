@@ -732,7 +732,8 @@ app follows, each notice comes at most once per conversation per day. The
 threads of a channel count as one conversation. If 200 people and conversations
 already have such notices within the hour, the app sends none to a new one until
 a place is free, and `channel-reader` logs it. The once-a-day notices have their
-own limit of 50 in the same way.
+own limit of 50 in the same way. All the apps and bots that one `channel-reader`
+serves share both limits.
 
 Slack conversations are bound to a user rather than configured by hand. Each
 person does this once per Slack workspace: the link it writes covers every
