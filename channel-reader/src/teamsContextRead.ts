@@ -22,8 +22,10 @@ import {
 } from './contextShared'
 import {
   TEAMS_CONTEXT_KIND,
+  TEAMS_CONTEXT_MAX_QUOTED,
   TEAMS_CONTEXT_MAX_SENDER_IDS,
   type TeamsChannelContextMessageV1,
+  type TeamsChannelContextQuoteV1,
   type TeamsChannelContextV1,
   type TeamsContextAuthor,
   TeamsContextReadError,
@@ -139,6 +141,8 @@ interface TeamsWindow {
   root: WindowMessage | null
   oldestFirst: WindowMessage[]
   omittedEarlier: number
+  /** The quotes of the question's own entry; none when Graph did not list it. */
+  questionReferences: (QuoteReference | null)[]
 }
 
 const isKept = (entry: TeamsGraphMessage): boolean =>
@@ -185,6 +189,7 @@ function teamsWindow(
     // A message written between two page requests moves the others, so one can come twice.
     if (!entries.has(entry.id)) entries.set(entry.id, entry)
   }
+  const question = entries.get(questionId)
   entries.delete(questionId)
   if (read.root) entries.delete(read.root.id)
 
@@ -196,6 +201,7 @@ function teamsWindow(
     root: read.root && isKept(read.root) ? windowMessage(read.root) : null,
     oldestFirst: newestFirst.slice(0, maxMessages).filter(isKept).reverse().map(windowMessage),
     omittedEarlier: newestFirst.slice(maxMessages).filter(isKept).length + (read.hasMore ? 1 : 0),
+    questionReferences: question ? [...quoteReferences(question).values()] : [],
   }
 }
 
@@ -417,6 +423,118 @@ function bodyMessage(
   }
 }
 
+/** A quote of the question whose text and author are known. */
+interface QuestionQuote {
+  messageId: string
+  sender: Sender
+  /** Null for the author of an `other` quote, who is shown only when the read includes them. */
+  author: IncludedAuthor | null
+  text: string
+}
+
+function questionQuote(
+  quote: TeamsQuestionQuote,
+  appId: string | null,
+  senderDirectoryId: string | null,
+  references: readonly (QuoteReference | null)[]
+): QuestionQuote | null {
+  const { messageId } = quote
+  if (quote.author === 'other') {
+    const reference = references.find(candidate => candidate?.messageId === messageId)
+    return reference?.sender
+      ? { messageId, sender: reference.sender, author: null, text: reference.preview }
+      : null
+  }
+  const own = quote.author === 'this_bot'
+  const id = asGuid(own ? appId : senderDirectoryId)
+  if (id === null || quote.text === undefined) return null
+  return {
+    messageId,
+    sender: { key: (own ? APPLICATION_KEY : USER_KEY) + id, id, name: nameOf(quote.name) },
+    author: own ? 'this_bot' : 'member',
+    text: quote.text,
+  }
+}
+
+/**
+ * The quotes of a question that can be shown, in its order, each message once,
+ * and how many of the others there are. Only the first
+ * TEAMS_CONTEXT_MAX_QUOTED messages are looked at.
+ */
+function questionQuotes(
+  quotes: readonly TeamsQuestionQuote[],
+  appId: string | null,
+  senderDirectoryId: string | null,
+  references: readonly (QuoteReference | null)[]
+): { found: QuestionQuote[]; omitted: number } {
+  const seen = new Set<string>()
+  const found: QuestionQuote[] = []
+  let omitted = 0
+  for (const quote of quotes) {
+    if (seen.has(quote.messageId)) continue
+    const valid = /^\d+$/.test(quote.messageId)
+    if (valid) seen.add(quote.messageId)
+    const entry =
+      valid && seen.size <= TEAMS_CONTEXT_MAX_QUOTED
+        ? questionQuote(quote, appId, senderDirectoryId, references)
+        : null
+    if (entry) found.push(entry)
+    else omitted += 1
+  }
+  return { found, omitted }
+}
+
+type ShownQuote = QuestionQuote & { author: IncludedAuthor }
+
+/** The two quote fields of a body, each absent when it has nothing to say. */
+function quoteFields(
+  shown: readonly ShownQuote[],
+  omittedQuotes: number,
+  names: TeamsNames
+): Pick<TeamsChannelContextV1, 'quoted' | 'omittedQuotes'> {
+  const quoted = shown.map(
+    ({ messageId, author, sender, text }): TeamsChannelContextQuoteV1 => ({
+      ts: messageId,
+      author,
+      authorId: sender.id,
+      authorName: names.labelOf(sender),
+      text,
+    })
+  )
+  return {
+    ...(quoted.length > 0 ? { quoted } : {}),
+    ...(omittedQuotes > 0 ? { omittedQuotes } : {}),
+  }
+}
+
+/**
+ * The context of a 1:1 question with quotes; null when it has none. Nothing is
+ * read there, so a quote of anybody but this bot and the person who asks is
+ * only counted, and so is one whose author's id is not known (`appId` or
+ * `senderDirectoryId` null).
+ */
+export function teamsPersonalContext(input: {
+  quotes: readonly TeamsQuestionQuote[]
+  appId: string | null
+  senderDirectoryId: string | null
+}): TeamsChannelContextV1 | null {
+  if (input.quotes.length === 0) return null
+  const { found, omitted } = questionQuotes(input.quotes, input.appId, input.senderDirectoryId, [])
+  const shown = found.filter((quote): quote is ShownQuote => quote.author !== null)
+  return {
+    kind: TEAMS_CONTEXT_KIND,
+    scope: 'personal',
+    messages: [],
+    omittedOutside: 0,
+    omittedEarlier: 0,
+    ...quoteFields(
+      shown,
+      omitted + found.length - shown.length,
+      new TeamsNames(shown.map(quote => quote.sender))
+    ),
+  }
+}
+
 export interface TeamsContextReadInput {
   target: TeamsReadTarget
   /** The question's message id. */
@@ -443,16 +561,26 @@ async function buildContext(
 ): Promise<TeamsChannelContextV1> {
   const read = await reader.readEntries(input.target, input.maxMessages, input.messageId)
   const window = teamsWindow(read, input.messageId, input.maxMessages)
+  const quotes = questionQuotes(
+    input.quotes,
+    reader.appId,
+    input.senderDirectoryId,
+    window.questionReferences
+  )
 
   const newestFirst = [...window.oldestFirst].reverse()
   const quotedKeys = [...(window.root ? [window.root] : []), ...newestFirst].flatMap(message =>
     [...message.references.values()].flatMap(reference => reference?.sender?.key ?? [])
   )
-  // Authors first: past the limit of one check it is a quoted author that is not sent.
+  const rootKey = window.root?.sender?.key ?? null
+  // The first post and the question's own quotes matter most to the question. All
+  // authors of messages fit in one check: past its limit is only somebody a message quotes.
   const candidateKeys = [
     ...new Set([
+      ...(rootKey === null ? [] : [rootKey]),
+      ...quotes.found.filter(quote => quote.author === null).map(quote => quote.sender.key),
       ...senderAskOrder(
-        window.root?.sender?.key ?? null,
+        rootKey,
         window.oldestFirst.map(message => message.sender?.key ?? null)
       ),
       ...quotedKeys,
@@ -470,16 +598,22 @@ async function buildContext(
       return message.sender && author ? { ...message, sender: message.sender, author } : null
     }
   )
+  const shownQuotes = quotes.found.flatMap((quote): ShownQuote[] => {
+    const author = quote.author ?? authors.get(quote.sender.key)
+    return author ? [{ ...quote, author }] : []
+  })
   const names = new TeamsNames([
     ...(included.root ? [included.root.sender] : []),
     ...included.newestFirst.map(message => message.sender),
+    ...shownQuotes.map(quote => quote.sender),
   ])
   const render = (message: IncludedMessage): { text: string; mentions: TeamsMention[] } =>
     renderMessage(message, authors, names, reader.appId)
   const root = included.root && { message: included.root, rendered: render(included.root) }
+  const quoteChars = shownQuotes.reduce((chars, quote) => chars + quote.text.length, 0)
   const { keptNewestFirst, dropped } = keepNewestWithinTextLimit(
     included.newestFirst,
-    root ? root.rendered.text.length : 0,
+    quoteChars + (root ? root.rendered.text.length : 0),
     render
   )
   const mentions = distinctMentions(
@@ -500,6 +634,7 @@ async function buildContext(
     omittedEarlier: window.omittedEarlier + dropped,
     ...(mentions.length > 0 ? { mentions } : {}),
     ...(input.unmentioned ? { unmentioned: true as const } : {}),
+    ...quoteFields(shownQuotes, quotes.omitted + quotes.found.length - shownQuotes.length, names),
   }
 }
 
