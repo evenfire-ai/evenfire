@@ -158,9 +158,9 @@ async function open(people: unknown[], senders: unknown[], more = false) {
 
 // Each text names every cause that the server records as `provider_only`.
 const SLACK_NOT_ELIGIBLE =
-  'Not eligible for email linking: not visible to the app, from another workspace, a guest, a bot, deactivated or without an email'
+  'Not eligible for email linking: not visible to the app, from another or an unknown workspace, a guest, a bot, deactivated or without an email'
 const TEAMS_NOT_ELIGIBLE =
-  'Not eligible for email linking: from another tenant, a guest, without an email, or Teams gave incomplete or mismatched data'
+  'Not eligible for email linking: from another tenant, not a regular member (a guest, for example), without an email, or Teams gave incomplete or mismatched data'
 
 describe('ExternalChannelPeoplePage', () => {
   it('lists the linked people and the senders without a link', async () => {
@@ -376,34 +376,49 @@ describe('ExternalChannelPeoplePage', () => {
     expect(headings(linkedTable())).not.toContain('Workspace or tenant')
   })
 
-  it('spans the whole linked people table in every state without rows', async () => {
-    const page = render(<ExternalChannelPeoplePage />)
-    const spanned = () => {
-      const [cell, ...others] = within(linkedTable()).getAllByRole('cell')
-      expect(others).toEqual([])
-      return [cell.getAttribute('colspan'), String(headings(linkedTable()).length)]
-    }
-    await answer(read('linked-people'), 200, {
+  it.each([
+    {
+      kind: 'linked-people' as const,
+      table: linkedTable,
+      columns: 5,
       items: [person(), person({ providerWorkspaceId: 'T0OTHER' })],
-      more: false,
-    })
-    expect(headings(linkedTable())).toHaveLength(6)
+      empty: 'No linked people in this channel.',
+    },
+    {
+      kind: 'unlinked-senders' as const,
+      table: sendersTable,
+      columns: 4,
+      items: [sender(), sender({ providerWorkspaceId: 'T0OTHER' })],
+      empty: 'No unlinked senders recorded in the last 30 days.',
+    },
+  ])(
+    'spans the whole table of $kind in every state without rows',
+    async ({ kind, table, columns, items, empty }) => {
+      const page = render(<ExternalChannelPeoplePage />)
+      const spanned = () => {
+        const [cell, ...others] = within(table()).getAllByRole('cell')
+        expect(others).toEqual([])
+        return [Number(cell.getAttribute('colspan')), headings(table()).length]
+      }
+      await answer(read(kind), 200, { items, more: false })
+      expect(headings(table())).toHaveLength(columns + 1)
 
-    // The wide table of the first channel gives way to the three states.
-    navigation.name = 'sales-bot'
-    page.rerender(<ExternalChannelPeoplePage />)
-    expect(within(linkedTable()).getByRole('status')).toBeInTheDocument()
-    expect(spanned()).toEqual(['5', '5'])
-    await answer(read('linked-people', 2), 500, { error: 'internal', message: 'The read failed' })
-    expect(within(linkedTable()).getByRole('alert')).toBeInTheDocument()
-    expect(spanned()).toEqual(['5', '5'])
+      // The wide table of the first channel gives way to the three states.
+      navigation.name = 'sales-bot'
+      page.rerender(<ExternalChannelPeoplePage />)
+      expect(within(table()).getByRole('status')).toBeInTheDocument()
+      expect(spanned()).toEqual([columns, columns])
+      await answer(read(kind, 2), 500, { error: 'internal', message: 'The read failed' })
+      expect(within(table()).getByRole('alert')).toBeInTheDocument()
+      expect(spanned()).toEqual([columns, columns])
 
-    navigation.name = 'support-bot'
-    page.rerender(<ExternalChannelPeoplePage />)
-    await answer(read('linked-people', 3), 200, { items: [], more: false })
-    expect(within(linkedTable()).getByText('No linked people in this channel.')).toBeInTheDocument()
-    expect(spanned()).toEqual(['5', '5'])
-  })
+      navigation.name = 'support-bot'
+      page.rerender(<ExternalChannelPeoplePage />)
+      await answer(read(kind, 3), 200, { items: [], more: false })
+      expect(within(table()).getByText(empty)).toBeInTheDocument()
+      expect(spanned()).toEqual([columns, columns])
+    }
+  )
 
   it('says who the lists leave out', async () => {
     await open([telegramPerson()], [])
@@ -415,7 +430,7 @@ describe('ExternalChannelPeoplePage', () => {
     ).toBeInTheDocument()
     expect(
       screen.getByText(
-        /^Slack and Microsoft Teams accounts .* Some senders are not listed: .* Telegram accounts are not listed/
+        /^Slack and Microsoft Teams accounts recorded in the last 30 days .* Some senders are not listed: .* Telegram accounts are not listed/
       )
     ).toBeInTheDocument()
     expect(within(linkedTable()).getByText('Person One')).toBeInTheDocument()

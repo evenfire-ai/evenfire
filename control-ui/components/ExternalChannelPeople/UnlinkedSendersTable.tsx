@@ -16,9 +16,9 @@ const COLUMN_COUNT = 4
  */
 const NOT_ELIGIBLE_TEXTS: Record<ExternalChannelUnlinkedSender['medium'], string> = {
   slack:
-    'Not eligible for email linking: not visible to the app, from another workspace, a guest, a bot, deactivated or without an email',
+    'Not eligible for email linking: not visible to the app, from another or an unknown workspace, a guest, a bot, deactivated or without an email',
   teams:
-    'Not eligible for email linking: from another tenant, a guest, without an email, or Teams gave incomplete or mismatched data',
+    'Not eligible for email linking: from another tenant, not a regular member (a guest, for example), without an email, or Teams gave incomplete or mismatched data',
 }
 
 function lastLookupText({ medium, outcome }: ExternalChannelUnlinkedSender): string {
