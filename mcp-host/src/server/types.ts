@@ -690,6 +690,21 @@ export interface SlackContextSendersResult {
 export type SlackContextSendersHandler = (
   input: SlackContextSendersRequest
 ) => Promise<SlackContextSendersResult>
+/** Body of the Teams context sender classification, forwarded to control-api unchanged. */
+export interface TeamsContextSendersRequest {
+  providerTarget: Record<string, unknown>
+  providerWorkspaceId: string
+  userIds: string[]
+  applicationIds: string[]
+}
+/** control-api's status and body, relayed to channel-reader. */
+export interface TeamsContextSendersResult {
+  status: number
+  body: unknown
+}
+export type TeamsContextSendersHandler = (
+  input: TeamsContextSendersRequest
+) => Promise<TeamsContextSendersResult>
 export type TelegramWorkflowApprovalVerificationHandler = (
   input: TelegramWorkflowApprovalVerification
 ) => Promise<{ ok: true; accountId: string } | { ok: false; error: string }>

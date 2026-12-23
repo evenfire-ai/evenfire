@@ -66,6 +66,7 @@ import type {
   SlackContextSendersHandler,
   StatusHandler,
   TaskResultHandler,
+  TeamsContextSendersHandler,
   TelegramWorkflowApprovalVerificationHandler,
   WorkflowApprovalMediumEnrollmentHandler,
   WorkflowApprovalNotificationClaimHandler,
@@ -85,6 +86,7 @@ export type RouteHandlers = {
   providerWorkflowResultRequestHandler: ProviderWorkflowResultRequestHandler | null
   providerMessageAuthorizationHandler: ProviderMessageAuthorizationHandler | null
   slackContextSendersHandler: SlackContextSendersHandler | null
+  teamsContextSendersHandler: TeamsContextSendersHandler | null
   channelAttachmentIngestHandler?: ChannelAttachmentIngestHandler | null
   workflowApprovalNotificationClaimHandler: WorkflowApprovalNotificationClaimHandler | null
   workflowApprovalNotificationTerminalHandler: WorkflowApprovalNotificationTerminalHandler | null
@@ -202,6 +204,8 @@ export function runtimeApiInfo() {
         'Authorize a provider message against current identity and channel access',
       'POST /v1/runtime/provider-messages/context-senders':
         'Classify the senders of a Slack context read through control-api',
+      'POST /v1/runtime/provider-messages/teams-context-senders':
+        'Classify the senders of a Teams context read through control-api',
       'POST /v1/runtime/approvals/approve': 'Approve a pending tool execution',
       'POST /v1/runtime/approvals/deny': 'Deny a pending tool execution',
       'POST /v1/runtime/workflow-approvals/decide':
@@ -241,6 +245,7 @@ export function runtimeApiInfo() {
       'POST /v1/runtime/channel-attachments/ingest': 'onChannelAttachmentIngest(handler)',
       'POST /v1/runtime/provider-messages/authorize': 'onProviderMessageAuthorization(handler)',
       'POST /v1/runtime/provider-messages/context-senders': 'onSlackContextSenders(handler)',
+      'POST /v1/runtime/provider-messages/teams-context-senders': 'onTeamsContextSenders(handler)',
       'POST /v1/runtime/approvals/approve': 'onApproval(handler)',
       'POST /v1/runtime/approvals/deny': 'onApproval(handler)',
       'POST /v1/runtime/workflow-approvals/decide': 'onProviderWorkflowApprovalDecision(handler)',
@@ -1377,6 +1382,55 @@ export async function handleSlackContextSendersRoute(
   } catch (error) {
     logger.error({ err: error }, '[Server] Error classifying Slack context senders')
     json(res, 502, { error: 'Slack context sender classification unavailable' })
+  }
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(entry => typeof entry === 'string')
+}
+
+/**
+ * Teams context sender classification (channel-reader only). As for Slack, the
+ * body is forwarded unchanged, control-api's status and body are relayed, and
+ * this route never answers 404 itself.
+ */
+export async function handleTeamsContextSendersRoute(
+  req: Request,
+  res: Response,
+  handlers: RouteHandlers
+): Promise<void> {
+  try {
+    if (!handlers.teamsContextSendersHandler) {
+      json(res, 501, { error: 'Teams context sender classification is not configured' })
+      return
+    }
+    const parsed = req.body as Record<string, unknown>
+    const providerTarget = parsed?.providerTarget
+    if (
+      !providerTarget ||
+      typeof providerTarget !== 'object' ||
+      Array.isArray(providerTarget) ||
+      typeof parsed.providerWorkspaceId !== 'string' ||
+      parsed.providerWorkspaceId.trim().length === 0 ||
+      !isStringArray(parsed.userIds) ||
+      !isStringArray(parsed.applicationIds)
+    ) {
+      badRequest(
+        res,
+        'providerTarget, providerWorkspaceId, userIds and applicationIds are required'
+      )
+      return
+    }
+    const result = await handlers.teamsContextSendersHandler({
+      providerTarget: providerTarget as Record<string, unknown>,
+      providerWorkspaceId: parsed.providerWorkspaceId,
+      userIds: parsed.userIds,
+      applicationIds: parsed.applicationIds,
+    })
+    json(res, result.status, result.body)
+  } catch (error) {
+    logger.error({ err: error }, '[Server] Error classifying Teams context senders')
+    json(res, 502, { error: 'Teams context sender classification unavailable' })
   }
 }
 

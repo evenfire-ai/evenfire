@@ -4,10 +4,18 @@ import {
 } from '../core/tools/workflowBrokerClient'
 import { type EnvGetter, defaultEnv } from '../core/tools/workflowShared'
 import { createWorkflowControlTokenProvider } from '../core/tools/workflowTokenProvider'
-import type { SlackContextSendersRequest, SlackContextSendersResult } from '../server/types'
+import type {
+  SlackContextSendersRequest,
+  SlackContextSendersResult,
+  TeamsContextSendersRequest,
+  TeamsContextSendersResult,
+} from '../server/types'
 
 export const SLACK_CONTEXT_SENDERS_CONTROL_PATH =
   '/api/v1/workflow-approval-mediums/slack/context-senders'
+
+export const TEAMS_CONTEXT_SENDERS_CONTROL_PATH =
+  '/api/v1/workflow-approval-mediums/teams/context-senders'
 
 /**
  * Forwards channel-reader's sender classification body to control-api with
@@ -20,20 +28,46 @@ export const SLACK_CONTEXT_SENDERS_CONTROL_PATH =
  * 404 is answered 502. Transport failures (timeout, network, missing gateway
  * configuration) throw; the route answers them 502.
  */
-export async function forwardSlackContextSenders(
+export function forwardSlackContextSenders(
   input: SlackContextSendersRequest,
   getEnv: EnvGetter = defaultEnv
 ): Promise<SlackContextSendersResult> {
+  return relay(
+    SLACK_CONTEXT_SENDERS_CONTROL_PATH,
+    {
+      providerTarget: input.providerTarget,
+      providerWorkspaceId: input.providerWorkspaceId,
+      senderIds: input.senderIds,
+    },
+    getEnv
+  )
+}
+
+/** The Teams classification, relayed under the same rules as {@link forwardSlackContextSenders}. */
+export function forwardTeamsContextSenders(
+  input: TeamsContextSendersRequest,
+  getEnv: EnvGetter = defaultEnv
+): Promise<TeamsContextSendersResult> {
+  return relay(
+    TEAMS_CONTEXT_SENDERS_CONTROL_PATH,
+    {
+      providerTarget: input.providerTarget,
+      providerWorkspaceId: input.providerWorkspaceId,
+      userIds: input.userIds,
+      applicationIds: input.applicationIds,
+    },
+    getEnv
+  )
+}
+
+async function relay(
+  path: string,
+  payload: Record<string, unknown>,
+  getEnv: EnvGetter
+): Promise<{ status: number; body: unknown }> {
   const client = new WorkflowBrokerClient(getEnv, createWorkflowControlTokenProvider(getEnv))
   try {
-    const body = await client.request(SLACK_CONTEXT_SENDERS_CONTROL_PATH, {
-      method: 'POST',
-      body: JSON.stringify({
-        providerTarget: input.providerTarget,
-        providerWorkspaceId: input.providerWorkspaceId,
-        senderIds: input.senderIds,
-      }),
-    })
+    const body = await client.request(path, { method: 'POST', body: JSON.stringify(payload) })
     return { status: 200, body }
   } catch (error) {
     if (!(error instanceof WorkflowBrokerRequestError)) throw error
