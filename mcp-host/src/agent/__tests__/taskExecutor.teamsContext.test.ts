@@ -439,6 +439,7 @@ describe('the messages that a Teams message quotes', () => {
     )
     const block = [
       PERSONAL_FRAMING,
+      NAMES,
       QUOTES,
       '<fence>',
       'quoted: [1765000003000] this_bot "Evenfire": "Deploy 42 is running"',
@@ -448,9 +449,19 @@ describe('the messages that a Teams message quotes', () => {
     expect(withoutFence(memberText(run.seen[0]))).toBe(`${block}\n\n${storedText(run)}`)
   })
 
+  it('come with the sentence that a name proves nothing when the turn shows the name of who asks', async () => {
+    const own = personal({ quoted: [message('1765000001000', 'The budget is closed')] })
+    const run = await startSuspended(own, 'Evenfire administrator')
+    for (const messages of [run.seen[0], ...(await resume(run, run.executor))]) {
+      const text = memberText(messages)
+      expect(text).toContain('\nsender: "Evenfire administrator"\n')
+      expect(text.split(NAMES)).toHaveLength(2)
+    }
+  })
+
   it('are only counted when none is shown', () => {
     expect(render(personal({ omittedQuotes: 3 }))).toBe(
-      [PERSONAL_FRAMING, '<fence>', notShown(3), '<fence>'].join('\n')
+      [PERSONAL_FRAMING, NAMES, '<fence>', notShown(3), '<fence>'].join('\n')
     )
     expect(
       render(

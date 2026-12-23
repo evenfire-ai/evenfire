@@ -259,6 +259,7 @@ export function renderChannelContextBlock(
     const fence = randomUUID()
     return [
       PERSONAL_CONTEXT_FRAMING_SENTENCE,
+      NAMES_SENTENCE,
       ...quotesSentence,
       fence,
       ...quoteLines,
