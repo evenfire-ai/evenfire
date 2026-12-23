@@ -15,6 +15,22 @@ function essay(wordCount: number, word = 'review'): string {
   return Array.from({ length: wordCount }, () => word).join(' ')
 }
 
+/** Exactly `length` characters of prose, with a blank line every sixth line. */
+function prose(length: number): string {
+  let text = ''
+  for (let line = 1; text.length < length; line += 1) {
+    text += `lorem ipsum dolor sit amet consectetur adipiscing elit\n${line % 6 === 0 ? '\n' : ''}`
+  }
+  return `${text.slice(0, length - 1)}\n`
+}
+
+/** A fenced block of exactly `length` characters, as it is written in an answer. */
+function block(length: number, opening = '```', closing = '```'): string {
+  let code = ''
+  for (let line = 0; code.length < length; line += 1) code += `const v${line} = f(${line})\n`
+  return `${opening}\n${code.slice(0, length - opening.length - closing.length - 3)}\n${closing}\n`
+}
+
 function assertIntact(text: string, limit: number): string[] {
   const chunks = splitSlackText(text, limit)
   expect(chunks.join('')).toBe(text)
@@ -511,6 +527,92 @@ describe('planSlackReply signs and mentions', () => {
       { kind: 'snippet', filename: 'reply-part-3.txt', text: `${fence}\n` },
       { kind: 'message', markdown: '\nx <y> & z', text: '\nx &lt;y&gt; &amp; z' },
     ])
+  })
+})
+
+describe('planSlackReply with fences that the reader may not see', () => {
+  const step = (n: number) => `${n}. \`\`\`bash\n   npm ci\n   \`\`\`\n`
+  const raws = (text: string) => rawPieces(planSlackReply(text)).map(piece => piece.raw)
+  const kinds = (text: string) => planSlackReply(text).map(piece => piece.kind)
+  const nested = (fence: string, length: number) =>
+    `${fence}md\n1. step\n\n    \`\`\`bash\n    npm ci\n    \`\`\`\n${'a = 1\n'.repeat(length / 6)}${fence}\n`
+
+  it.each([
+    ['opened behind a list marker', `${step(1)}${prose(20_000)}`],
+    ['opened behind a list marker, after prose', `${prose(5_000)}${step(1)}${prose(9_000)}`],
+    ['closed after 4 spaces', `   \`\`\`bash\n   npm ci\n    \`\`\`\n${prose(20_000)}`],
+    ['opened after 2 spaces around another block', `${prose(3_000)}${nested('  ```', 14_400)}End.`],
+    [
+      'closed after 4 spaces and longer than a message',
+      `${prose(3_000)}${block(14_000, '  ```js', '    ```')}End.`,
+    ],
+  ])('sends the text around a block %s as messages, not as a file', (_name, text) => {
+    expect(text.length).toBeGreaterThan(SLACK_MARKDOWN_TEXT_LIMIT)
+    const plan = planSlackReply(text)
+    expect(plan.length).toBeGreaterThan(1)
+    expect(messagePieces(plan)).toHaveLength(plan.length)
+    expect(restoredText(plan)).toBe(text)
+  })
+
+  it.each([
+    ['before', '', step(1)],
+    ['after', `${step(1)}${step(2)}`, ''],
+  ])('uploads a long block %s blocks it cannot see', (_name, before, after) => {
+    const code = block(14_000, '```yaml')
+    const text = `${before}${prose(3_000)}${code}${after}${prose(9_000)}`
+    expect(raws(text)).toEqual([`${before}${prose(3_000)}`, code, `${after}${prose(9_000)}`])
+    expect(kinds(text)).toEqual(['message', 'snippet', 'message'])
+  })
+
+  it.each([
+    ['before', '', step(1)],
+    ['after', `${step(1)}${step(2)}`, ''],
+  ])('keeps a block that fits whole %s blocks it cannot see', (_name, before, after) => {
+    const code = block(6_000, '```yaml')
+    const text = `${before}${prose(8_000)}${code}${after}${prose(500)}`
+    expect(raws(text)).toEqual([`${before}${prose(8_000)}`, `${code}${after}${prose(500)}`])
+    expect(kinds(text)).toEqual(['message', 'message'])
+  })
+
+  it.each([
+    ['a fence named in a sentence', 'Close it with ``` on its own line.\n', block(6_000)],
+    ['a block written after 4 spaces', '    ```\n    npm ci\n    ```\n', block(6_000)],
+    ['another block', block(1_000), block(6_000)],
+    ['nothing, with a fence inside it after 4 spaces', '', nested('```', 6_000)],
+  ])('keeps the block at the cut after %s', (_name, before, code) => {
+    const text = `${before}${prose(8_000)}${code}${prose(500)}`
+    expect(raws(text)).toEqual([`${before}${prose(8_000)}`, `${code}${prose(500)}`])
+    expect(kinds(text)).toEqual(['message', 'message'])
+  })
+
+  it('uploads a long block that has a fence inside it after 4 spaces', () => {
+    const code = nested('```', 14_400)
+    const text = `${prose(3_000)}${code}${prose(500)}`
+    expect(raws(text)).toEqual([prose(3_000), code, prose(500)])
+    expect(kinds(text)).toEqual(['message', 'snippet', 'message'])
+  })
+
+  it('caps the follow-up messages of a text with a block it cannot see', () => {
+    const text = `${step(1)}${prose(120_000)}`
+    const plan = planSlackReply(text)
+    expect(plan).toHaveLength(10)
+    expect(messagePieces(plan)).toHaveLength(9)
+    expect(plan.at(-1)).toMatchObject({ kind: 'snippet', filename: 'reply-rest.txt' })
+    expect(restoredText(plan)).toBe(text)
+  })
+
+  // Known gap: the opening and the fence inside the block are taken for a pair.
+  it('takes a closing line for an opening after two fences it cannot see', () => {
+    const start = '- ```md\n  text\n      ```\n  more\n'
+    const text = `${prose(5_000)}${start}  \`\`\`\n${prose(9_000)}`
+    expect(raws(text)).toEqual([`${prose(5_000)}${start}`, `  \`\`\`\n${prose(9_000)}`])
+  })
+
+  // Known gap: a closing line after 4 spaces does not end a block at the margin.
+  it('uploads the text after a block at the margin that is closed after 4 spaces', () => {
+    const rest = `\`\`\`\nnpm ci\n    \`\`\`\n${prose(20_000)}`
+    expect(raws(`${prose(3_000)}${rest}`)).toEqual([prose(3_000), rest])
+    expect(kinds(`${prose(3_000)}${rest}`)).toEqual(['message', 'snippet'])
   })
 })
 

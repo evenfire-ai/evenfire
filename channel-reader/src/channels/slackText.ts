@@ -8,7 +8,8 @@ import { markdownTokens } from './markdownFences'
  * into pieces of at most that length. Each message also carries a plain `text`,
  * which Slack shows where it renders no blocks; `chat.update` rejects one over
  * 4,000 characters with `msg_too_long`, so it is cut there. A fenced block that
- * cannot fit in a piece is left whole and uploaded as a snippet.
+ * `markdownTokens` finds and that cannot fit in a piece is left whole and uploaded
+ * as a snippet.
  *
  * Slack reads `&`, `<` and `>` in message text as control characters
  * (`<!channel>`, `<@U…>`, `<url|label>`). The plain `text` is sent with those
@@ -55,8 +56,8 @@ export function runErrorText(retryable: boolean | undefined): string {
  * Split raw `text` on paragraph, line, or word boundaries.
  * Every piece is measured as the Markdown that is sent (`markdownLength`), so
  * no piece grows past `limit` once its mentions are made inert.
- * A fenced code block is never cut. When the fence itself is longer than
- * `limit` as sent, it is returned as its own piece.
+ * A fenced code block that `markdownTokens` finds is never cut. When the fence
+ * itself is longer than `limit` as sent, it is returned as its own piece.
  * Joining the pieces with '' restores `text`, except for a blank piece that
  * `absorbBlankPieces` had to drop.
  */

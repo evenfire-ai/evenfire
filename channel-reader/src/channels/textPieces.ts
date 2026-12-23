@@ -41,9 +41,10 @@ export function splitMessage(text: string, maxLength: number): string[] {
 }
 
 /**
- * `splitMessage` for a provider that renders Markdown. A fenced code block is not
- * cut: one that does not fit with the text before it starts the next message. A
- * block longer than a message is cut between lines, and each part is a block.
+ * `splitMessage` for a provider that renders Markdown. A fenced code block that
+ * `markdownTokens` finds is not cut: one that does not fit with the text before it
+ * starts the next message. A block longer than a message is cut between lines, and
+ * each part is a block. The rest of the text is cut as `splitMessage` does.
  */
 export function splitMarkdownMessage(text: string, maxLength: number): string[] {
   if (text.length <= maxLength) return [text]

@@ -29,6 +29,22 @@ function expectWholeText(text: string, pieces: string[], limit: number): void {
   expect(text.slice(at).trim()).toBe('')
 }
 
+/** Exactly `length` characters of prose, with a blank line every sixth line. */
+function prose(length: number): string {
+  let text = ''
+  for (let line = 1; text.length < length; line += 1) {
+    text += `lorem ipsum dolor sit amet consectetur adipiscing elit\n${line % 6 === 0 ? '\n' : ''}`
+  }
+  return `${text.slice(0, length - 1)}\n`
+}
+
+/** A fenced block of exactly `length` characters, as it is written in an answer. */
+function block(length: number, opening = '```', closing = '```'): string {
+  let code = ''
+  for (let line = 0; code.length < length; line += 1) code += `const v${line} = f(${line})\n`
+  return `${opening}\n${code.slice(0, length - opening.length - closing.length - 3)}\n${closing}\n`
+}
+
 describe('splitMessage', () => {
   it('keeps every text whole, within the limit, for any text and limit', () => {
     const words = fc
@@ -154,6 +170,261 @@ describe('splitMarkdownMessage', () => {
     ],
   ])('%s', (_name, text, limit, pieces) => {
     expect(splitMarkdownMessage(text, limit)).toEqual(pieces)
+  })
+})
+
+describe('splitMarkdownMessage with fences that the reader may not see', () => {
+  const LIMIT = 26_000
+  const split = (text: string) => splitMarkdownMessage(text, LIMIT)
+  const asProse = (text: string) => splitMessage(text, LIMIT)
+  const startsWithFence = (piece: string) => /^ {0,3}(`{3,}|~{3,})/.test(piece)
+  const fenceLines = (text: string) => text.match(/^.*(`{3,}|~{3,}).*$/gm)?.length ?? 0
+
+  /** The text is over the limit, holds the fences the test wrote, and is all prose. */
+  function expectAllProse(text: string): void {
+    expect(text.length).toBeGreaterThan(LIMIT)
+    expect(fenceLines(text)).toBeGreaterThanOrEqual(2)
+    expect(markdownTokens(text)).toEqual([{ code: false, text }])
+    expect(split(text)).toEqual(asProse(text))
+    // The first piece starts as the text does.
+    expect(split(text).slice(1).filter(startsWithFence)).toEqual([])
+  }
+
+  it.each(['1. ', '10. ', '- ', '* ', '+ ', '1) ', '> ', '\t', '    '])(
+    'does not take the closing line for an opening after an opening behind %j',
+    marker => {
+      for (const indent of ['', '   ']) {
+        expectAllProse(`${marker}\`\`\`bash\n   npm ci\n${indent}\`\`\`\n${prose(30_000)}`)
+      }
+    }
+  )
+
+  it('reads no block when each one is opened behind a marker', () => {
+    const step = (n: number) => `${n}. \`\`\`bash\n   npm ci\n   \`\`\`\n`
+    // After an odd number of steps the closing line of the last one stays open.
+    expectAllProse(`${step(1)}${step(2)}${step(3)}${prose(30_000)}`)
+  })
+
+  it('keeps the block before a step whose opening it cannot see', () => {
+    const code = block(3_000)
+    const pieces = split(
+      `${prose(24_000)}${code}1. \`\`\`bash\n   npm ci\n   \`\`\`\n${prose(30_000)}`
+    )
+    expect(pieces[0]).toBe(prose(24_000))
+    expect(pieces[1]!.startsWith(code)).toBe(true)
+    expect(pieces.slice(2).filter(startsWithFence)).toEqual([])
+  })
+
+  it.each([
+    ['two steps', '1. ```bash\n   npm ci\n   ```\n2. ```bash\n   npm test\n   ```\n'],
+    ['a step and a small block', `1. \`\`\`bash\n   npm ci\n   \`\`\`\n${block(500, '```yaml')}`],
+  ])('keeps the block after %s whose opening it cannot see', (_name, start) => {
+    const code = block(6_000, '```yaml')
+    const text = `${start}${prose(23_000)}${code}${prose(3_000)}`
+    const pieces = split(text)
+    expect(pieces).toEqual([`${start}${prose(23_000)}`, `${code}${prose(3_000)}`])
+    expect(asProse(text)).not.toEqual(pieces)
+  })
+
+  it.each(
+    ['  ', '   '].flatMap(opening =>
+      ['    ', '\t', '> ', '- '].map(closing => [opening, closing] as const)
+    )
+  )('does not run a block opened after %j past a closing line after %j', (opening, closing) => {
+    expectAllProse(`${opening}\`\`\`bash\n${opening}npm ci\n${closing}\`\`\`\n${prose(30_000)}`)
+  })
+
+  it.each(['    ```js', '    ~~~', '    ``', 'x ```'])(
+    'goes on reading a block at a line that cannot close it: %j',
+    line => {
+      const code = `   \`\`\`\n   a\n${line}\n   b\n   \`\`\`\n`
+      expect(markdownTokens(`one\n${code}two\n`)).toEqual([
+        { code: false, text: 'one\n' },
+        { code: true, text: code },
+        { code: false, text: 'two\n' },
+      ])
+    }
+  )
+
+  const nested = (fence: string, opening: string, closing: string) =>
+    `${opening}md\n1. step\n\n${fence}bash\n    npm ci\n${fence}\n${'a = 1\n'.repeat(900)}${closing}\n`
+
+  it.each([
+    ['at column 0, a fence after 4 spaces', nested('    ```', '```', '```')],
+    ['at column 0, a fence after a list marker', nested('- ```', '```', '```')],
+    ['at column 0, a fence after a quote marker', nested('> ```', '```', '```')],
+    ['at column 0, a fence after a tab', nested('\t```', '```', '```')],
+    ['at column 1, a fence after 4 spaces', nested('    ```', ' ```', ' ```')],
+    ['with tildes, a fence after 4 spaces', nested('    ~~~', '~~~', '~~~')],
+  ])('keeps a block whole that is opened %s inside', (_name, code) => {
+    const text = `${prose(24_000)}${code}Done.`
+    expect(markdownTokens(text).filter(token => token.code)).toEqual([{ code: true, text: code }])
+    expect(split(text)).toEqual([prose(24_000), `${code}Done.`])
+    expect(asProse(text)).not.toEqual(split(text))
+  })
+
+  it.each(['  ```', '   ```'])('reads as prose a block opened by %j around another one', fence => {
+    expectAllProse(`${prose(24_000)}${nested('    ```', fence, fence)}Done.`)
+  })
+
+  it.each([
+    ['a block written after 4 spaces', '    ```\n    npm ci\n    ```\n'],
+    ['a quoted block', '> ```\n> npm ci\n> ```\n'],
+    ['a fence named in a sentence', 'Close it with ``` on its own line.\n'],
+    ['a run of code in a sentence', 'use ```x``` here\n'],
+  ])('keeps the block at the cut after %s', (_name, before) => {
+    const code = block(6_000)
+    const text = `${before}${prose(24_000)}${code}Done.`
+    expect(split(text)).toEqual([`${before}${prose(24_000)}`, `${code}Done.`])
+    expect(asProse(text)).not.toEqual(split(text))
+  })
+
+  it('keeps a longer fence that quotes a shorter one', () => {
+    const code = `\`\`\`\`md\n\`\`\`\n${'a = 1\n'.repeat(900)}\`\`\`\n\`\`\`\`\n`
+    expect(split(`${prose(24_000)}${code}Done.`)).toEqual([prose(24_000), `${code}Done.`])
+  })
+
+  // What the reader still gets wrong. Each case states what is sent today.
+  describe('known gaps', () => {
+    it('reads no block in a text with CR LF line breaks', () => {
+      const text = `${prose(24_000)}${block(6_000)}Done.`.replaceAll('\n', '\r\n')
+      expect(fenceLines(text)).toBe(2)
+      expect(split(text)).toEqual(asProse(text))
+    })
+
+    it.each([
+      ['an opening after words on its line', 'Run: ```bash\nnpm ci\n'],
+      ['an opening line that ends in CR', '```bash\r\nnpm ci\n'],
+      [
+        'two fences it cannot see, the opening and one inside the block',
+        '- ```md\n  text\n      ```\n  more\n',
+      ],
+    ])('takes a closing line for an opening after %s', (_name, start) => {
+      const pieces = split(`${prose(10_000)}${start}\`\`\`\n${prose(20_000)}`)
+      expect(pieces[0]).toBe(`${prose(10_000)}${start}`)
+      expect(pieces[1]!.startsWith('```\nlorem')).toBe(true)
+    })
+
+    it('reads one block when its closing line is less indented than its list item', () => {
+      const code = '  ```bash\n  npm ci\n```\n'
+      expect(markdownTokens(`- step\n${code}two\n`)).toEqual([
+        { code: false, text: '- step\n' },
+        { code: true, text: code },
+        { code: false, text: 'two\n' },
+      ])
+    })
+
+    it('keeps a block whole whose closing line after 4 spaces ends the text', () => {
+      const code = `  \`\`\`\n${'a = 1\n'.repeat(900)}    \`\`\``
+      expect(split(`${prose(24_000)}${code}`)).toEqual([prose(24_000), code])
+    })
+
+    it('runs a block at the margin past a closing line after 4 spaces', () => {
+      const pieces = split(`${prose(24_000)}\`\`\`\nnpm ci\n    \`\`\`\n${prose(4_000)}`)
+      expect(pieces[0]).toBe(prose(24_000))
+      expect(pieces[1]!.startsWith('```\nnpm ci\n    ```\n')).toBe(true)
+    })
+  })
+
+  it('keeps every block that both readings find, for any text and limit', () => {
+    type Part = { text: string; code?: string; unseen?: boolean; nested?: boolean }
+    const lines = (from: string[], minLength: number, maxLength: number) =>
+      fc.array(fc.constantFrom(...from), { minLength, maxLength })
+    const words = lines(['one two', '', 'see ``` here', 'use ```x``` now', '- item'], 0, 20).map(
+      (all): Part => ({ text: all.map(line => `${line}\n`).join('') })
+    )
+    const seen = fc.constantFrom('```', '```py', '~~~~', '````md').chain(opening => {
+      const closing = opening.replace(/py|md/, '')
+      const inner = ['    ', '- ', '> ', '\t'].map(before => `${before}${closing}`)
+      const other = opening.startsWith('`') ? '~~~' : '```'
+      return lines(['a = 1', '    b', '', '- c d', other, '```js', ...inner], 1, 12).map(
+        (all): Part => {
+          const code = [opening, ...all, closing, ''].join('\n')
+          return { text: code, code, nested: all.some(line => inner.includes(line)) }
+        }
+      )
+    })
+    const unseenPair = fc
+      .constantFrom('    ', '\t', '> ')
+      .map((before): Part => ({ text: `${before}\`\`\`\n${before}a = 1\n${before}\`\`\`\n` }))
+    const unseenOpening = fc
+      .tuple(fc.constantFrom('1. ', '10. ', '- ', '> '), fc.integer({ min: 0, max: 3 }))
+      .map(
+        ([marker, indent]): Part => ({
+          text: `${marker}\`\`\`bash\nnpm ci\n${' '.repeat(indent)}\`\`\`\n`,
+          unseen: true,
+        })
+      )
+    const unseenClosing = fc
+      .constantFrom('  ', '   ')
+      .map((indent): Part => ({ text: `${indent}\`\`\`\nnpm ci\n    \`\`\`\n`, unseen: true }))
+    const part = fc.oneof(
+      { weight: 3, arbitrary: words },
+      { weight: 4, arbitrary: seen },
+      { weight: 1, arbitrary: unseenPair },
+      { weight: 1, arbitrary: unseenOpening },
+      { weight: 1, arbitrary: unseenClosing }
+    )
+    const count = { allProse: 0, moved: 0, beforeUnseen: 0, nested: 0 }
+    fc.assert(
+      fc.property(
+        fc.array(part, { minLength: 1, maxLength: 7 }),
+        fc.integer({ min: 30, max: 90 }),
+        (parts, limit) => {
+          const text = parts.map(each => `${each.text}one two\n`).join('')
+          const codeOf = (some: Part[]) => some.flatMap(each => each.code ?? [])
+          const firstUnseen = parts.findIndex(each => each.unseen)
+          const all = codeOf(parts)
+          const required = firstUnseen === -1 ? all : codeOf(parts.slice(0, firstUnseen))
+
+          const tokens = markdownTokens(text)
+          expect(tokens.map(token => token.text).join('')).toBe(text)
+          const found = tokens.filter(token => token.code).map(token => token.text)
+          expect(found.slice(0, required.length)).toEqual(required)
+          // The others are blocks of the text too, in order.
+          let at = 0
+          for (const code of found) {
+            const next = all.indexOf(code, at)
+            expect(next).toBeGreaterThanOrEqual(at)
+            at = next + 1
+          }
+
+          const pieces = splitMarkdownMessage(text, limit)
+          const plain = splitMessage(text, limit)
+          if (all.length === 0) expect(pieces).toEqual(plain)
+          if (pieces.length === 1) return
+          for (const piece of pieces) {
+            expect(piece.length).toBeLessThanOrEqual(limit)
+            expect(piece.trim()).not.toBe('')
+          }
+          for (const code of required.filter(each => each.length <= limit)) {
+            expect(pieces.some(piece => `${piece}\n`.includes(code))).toBe(true)
+          }
+          if (firstUnseen !== -1 && all.length === 0) count.allProse += 1
+          if (firstUnseen !== -1 && required.length > 0) count.beforeUnseen += 1
+          if (JSON.stringify(pieces) !== JSON.stringify(plain)) count.moved += 1
+          if (firstUnseen === -1 && parts.some(each => each.nested)) count.nested += 1
+        }
+      ),
+      { numRuns: 2_000 }
+    )
+    // Enough of the random texts were of each kind.
+    expect(count.allProse).toBeGreaterThan(50)
+    expect(count.moved).toBeGreaterThan(200)
+    expect(count.beforeUnseen).toBeGreaterThan(100)
+    expect(count.nested).toBeGreaterThan(100)
+  })
+})
+
+describe('markdownTokens', () => {
+  it('gives nothing for an empty text and one token for white space', () => {
+    expect(markdownTokens('')).toEqual([])
+    expect(markdownTokens(' \n ')).toEqual([{ code: false, text: ' \n ' }])
+  })
+
+  it('sends a short text as written, whatever its fences', () => {
+    const text = '1. ```bash\n   npm ci\n   ```\nDone.'
+    expect(splitMarkdownMessage(text, 26_000)).toEqual([text])
   })
 })
 

@@ -1677,10 +1677,17 @@ answer is tried again from the start. channel-reader logs
 notifications follow the same rule, except a Teams notification shown as a card,
 which stays one message.
 
-In Teams, as in Slack, a code block that fits in one message is not cut; a longer
-one goes on in a new block of the next message. In Telegram a cut can fall inside
-a code block. A Telegram answer to a message that was deleted meanwhile is sent
-without the quote.
+In Teams, as in Slack, a code block that fits in one message is not cut. In Teams a
+longer one goes on in a new block of the next message. In Telegram a cut can fall
+inside a code block. A Telegram answer to a message that was deleted meanwhile is
+sent without the quote.
+
+In Slack and Teams, channel-reader treats a code block as one only when it can tell
+where the block starts and ends. It cannot when, for example, the opening is on the
+line of a list marker (`1.`, `-`) or the closing is indented by four or more spaces.
+That block is then sent as text, and a cut can fall inside it. Before, Slack took
+the closing line of such a block for the start of another one, and in an answer
+over 12,000 characters it could upload the text after it as a file.
 
 **Rolling back.** Roll back in the reverse order. The previous channel-reader and
 control-api read `spec.teams[].replyInThreads` again; a conversation that was
