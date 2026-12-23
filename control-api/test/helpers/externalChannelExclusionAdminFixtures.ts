@@ -1,15 +1,13 @@
 import express from 'express'
-import { randomBytes, randomUUID } from 'node:crypto'
-import { Pool, type PoolClient } from 'pg'
-import { initDb } from '../../src/db.js'
+import { randomUUID } from 'node:crypto'
+import type { Pool, PoolClient } from 'pg'
 import type { K8sGateway } from '../../src/k8s.js'
 import type { UiAuthedRequest } from '../../src/middleware/controlUIAuth.js'
 import { createAdminUsersRouter } from '../../src/routes/admin/users.js'
 import type { ExternalChannelExclusionScope } from '../../src/services/externalChannelExclusions.js'
-import { endPoolAndWaitForClients } from './realPostgresTeardown.js'
 
-// The administrator routes that exclude a member from the External channels, on
-// a database of their own, with the links written directly.
+// The administrator routes that exclude a member from the External channels,
+// with the links written directly.
 
 export const ADMIN = 'admin-fixture-1'
 export const OTHER_ADMIN = 'admin-fixture-2'
@@ -45,24 +43,8 @@ export function adminApp(session: string | null = ADMIN) {
   return app
 }
 
-export async function createExclusionDatabase(adminUrl: string, prefix: string) {
-  const adminPool = new Pool({ connectionString: adminUrl })
-  const database = `${prefix}_${randomBytes(6).toString('hex')}`
-  await adminPool.query(`CREATE DATABASE "${database}"`)
-  const url = new URL(adminUrl)
-  url.pathname = `/${database}`
-  const pool = new Pool({ connectionString: url.toString() })
-  await initDb({ connect: () => pool.connect() })
-
-  async function drop(): Promise<void> {
-    try {
-      await endPoolAndWaitForClients(pool)
-      await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
-    } finally {
-      await adminPool.end()
-    }
-  }
-
+/** Writes and reads the rows of the tests in the database of the suite. */
+export function exclusionFixtures(pool: Pool) {
   async function member(): Promise<string> {
     const id = randomUUID()
     await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'exclusion fixture')`, [
@@ -210,7 +192,6 @@ export async function createExclusionDatabase(adminUrl: string, prefix: string) 
 
   return {
     pool,
-    drop,
     member,
     identity,
     account,
@@ -224,4 +205,4 @@ export async function createExclusionDatabase(adminUrl: string, prefix: string) 
   }
 }
 
-export type ExclusionDatabase = Awaited<ReturnType<typeof createExclusionDatabase>>
+export type ExclusionFixtures = ReturnType<typeof exclusionFixtures>

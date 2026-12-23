@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
-import type { Pool } from 'pg'
+import { Pool } from 'pg'
 import request from 'supertest'
 import type { DbClient } from '../src/db.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import {
+  type ExclusionDatabase,
   type ExclusionScenario,
   HOST,
   NAMESPACE,
@@ -15,6 +16,7 @@ import {
   createExclusionDatabase,
   startExclusionScenario,
 } from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // What the resolve route answers the Host for a Slack message of an excluded
@@ -47,21 +49,23 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const THIS_WORKSPACE = { kind: 'slack_workspace', providerScopeId: WORKSPACE } as const
 const DENIED = { status: 403, body: { error: 'communication_channel_access_denied' } }
 
 describeRealPostgres('resolve route for excluded people (real PostgreSQL)', () => {
   let pool: Pool
-  let closeDatabase: () => Promise<void>
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
   let scenario: ExclusionScenario
   let app: express.Express
 
   beforeAll(async () => {
-    const database = await createExclusionDatabase('eceroute')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'eceroute')
     pool = database.pool
-    closeDatabase = database.close
     testState.databasePool = pool
     scenario = await startExclusionScenario(pool)
     app = express()
@@ -77,8 +81,15 @@ describeRealPostgres('resolve route for excluded people (real PostgreSQL)', () =
   }, 120_000)
 
   afterAll(async () => {
-    await scenario?.close()
-    await closeDatabase?.()
+    try {
+      await scenario?.close()
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   beforeEach(async () => {

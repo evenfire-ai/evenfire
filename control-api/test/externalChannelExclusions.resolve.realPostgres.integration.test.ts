@@ -1,12 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
-import type { Pool } from 'pg'
+import { Pool } from 'pg'
 import { createApp } from '../src/app.js'
 import type { DbClient } from '../src/db.js'
 import type { Logger } from '../src/observability/logger.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
   ACCESS_DENIED,
+  type ExclusionDatabase,
   type ExclusionScenario,
   NOT_FOUND,
   OTHER_WORKSPACE,
@@ -14,6 +15,7 @@ import {
   createExclusionDatabase,
   startExclusionScenario,
 } from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
   FakeMicrosoft,
   type PersonWithUser,
@@ -75,26 +77,35 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const THIS_WORKSPACE = { kind: 'slack_workspace', providerScopeId: WORKSPACE } as const
 
 describeRealPostgres('messages of excluded senders (real PostgreSQL)', () => {
   let pool: Pool
-  let closeDatabase: () => Promise<void>
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
   let scenario: ExclusionScenario
 
   beforeAll(async () => {
-    const database = await createExclusionDatabase('ecerslv')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'ecerslv')
     pool = database.pool
-    closeDatabase = database.close
     testState.databasePool = pool
     scenario = await startExclusionScenario(pool)
   }, 120_000)
 
   afterAll(async () => {
-    await scenario?.close()
-    await closeDatabase?.()
+    try {
+      await scenario?.close()
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   beforeEach(async () => {

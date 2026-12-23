@@ -3,7 +3,7 @@ import express from 'express'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import type { Pool, PoolClient } from 'pg'
+import { Pool, type PoolClient } from 'pg'
 import request from 'supertest'
 import { config } from '../src/config.js'
 import { type DbClient, withTransaction } from '../src/db.js'
@@ -56,7 +56,11 @@ import {
   startExclusionCluster,
   stubExclusionProviders,
 } from './helpers/externalChannelExclusionCluster.js'
-import { createExclusionDatabase } from './helpers/externalChannelExclusionScenario.js'
+import {
+  type ExclusionDatabase,
+  createExclusionDatabase,
+} from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import type { TeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import {
   TEAMS_FIXTURE,
@@ -98,7 +102,8 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
 
 type Medium = 'slack' | 'teams'
 type Answer = { status: number; body: Record<string, unknown> }
@@ -122,7 +127,8 @@ const codeRefused = (medium: Medium): Answer => ({
 
 describeRealPostgres('a person an administrator excludes from the external channels', () => {
   let pool: Pool
-  let closeDatabase: () => Promise<void>
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
   let cluster: TeamsGatewayFake
   let app: express.Express
   let controlAdminId: string
@@ -132,9 +138,9 @@ describeRealPostgres('a person an administrator excludes from the external chann
   const previousSlackRoot = config.workflowApprovalSlackApiRoot
 
   beforeAll(async () => {
-    const database = await createExclusionDatabase('ece_end_to_end')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'ece_end_to_end')
     pool = database.pool
-    closeDatabase = database.close
     testState.databasePool = pool
     config.workflowApprovalSlackApiRoot = SLACK_ROOT
     const admin = await pool.query<{ id: string }>(
@@ -145,8 +151,15 @@ describeRealPostgres('a person an administrator excludes from the external chann
   }, 120_000)
 
   afterAll(async () => {
-    config.workflowApprovalSlackApiRoot = previousSlackRoot
-    await closeDatabase?.()
+    try {
+      config.workflowApprovalSlackApiRoot = previousSlackRoot
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   beforeEach(async () => {

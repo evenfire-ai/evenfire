@@ -3,7 +3,7 @@ import express from 'express'
 import fc from 'fast-check'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import type { Pool } from 'pg'
+import { Pool } from 'pg'
 import request from 'supertest'
 import { config } from '../src/config.js'
 import { type DbClient, withTransaction } from '../src/db.js'
@@ -52,7 +52,11 @@ import {
   startExclusionCluster,
   stubExclusionProviders,
 } from './helpers/externalChannelExclusionCluster.js'
-import { createExclusionDatabase } from './helpers/externalChannelExclusionScenario.js'
+import {
+  type ExclusionDatabase,
+  createExclusionDatabase,
+} from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { resetChannelIdentityModel } from './helpers/resetChannelIdentityModel.js'
 import type { TeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import { TEAMS_FIXTURE } from './helpers/teamsIdentityFixtures.js'
@@ -114,7 +118,8 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const NUM_RUNS = Number(process.env.MODEL_RUNS ?? 200)
 const DEFAULT_SEED = 20261223
@@ -593,16 +598,17 @@ async function interleave(
 
 describeRealPostgres('exclusions from the external channels, model', () => {
   let pool: Pool
-  let closeDatabase: () => Promise<void>
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
   let controlAdminId: string
   const previousSlackRoot = config.workflowApprovalSlackApiRoot
   const coverage = new Map<string, number>()
   const count = (name: string) => coverage.set(name, (coverage.get(name) ?? 0) + 1)
 
   beforeAll(async () => {
-    const database = await createExclusionDatabase('ece_model')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'ece_model')
     pool = database.pool
-    closeDatabase = database.close
     testState.databasePool = pool
     config.workflowApprovalSlackApiRoot = SLACK_ROOT
     const admin = await pool.query<{ id: string }>(
@@ -613,9 +619,16 @@ describeRealPostgres('exclusions from the external channels, model', () => {
   }, 120_000)
 
   afterAll(async () => {
-    vi.unstubAllGlobals()
-    config.workflowApprovalSlackApiRoot = previousSlackRoot
-    await closeDatabase?.()
+    try {
+      vi.unstubAllGlobals()
+      config.workflowApprovalSlackApiRoot = previousSlackRoot
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   /** The real services over one fresh set of members. */

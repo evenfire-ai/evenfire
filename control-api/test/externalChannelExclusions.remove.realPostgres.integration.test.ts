@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
-import type { Pool } from 'pg'
+import { Pool } from 'pg'
 import request from 'supertest'
 import type { DbClient } from '../src/db.js'
 import { excludeMember } from '../src/services/externalChannelExclusionService.js'
@@ -10,14 +10,19 @@ import {
 } from '../src/services/externalChannelExclusions.js'
 import {
   ADMIN,
-  type ExclusionDatabase,
+  type ExclusionFixtures,
   OTHER_WORKSPACE,
   TENANT,
   WORKSPACE,
   adminApp,
-  createExclusionDatabase,
+  exclusionFixtures,
   newKey,
 } from './helpers/externalChannelExclusionAdminFixtures.js'
+import {
+  type ExclusionDatabase,
+  createExclusionDatabase,
+} from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // What the two remove buttons of the administrator end, and whom they exclude,
@@ -53,15 +58,26 @@ const CLOSED = { excluded: true, emailLinkBlocked: true }
 const FREE = { excluded: false, emailLinkBlocked: false }
 
 describeRealPostgres('administrator removals exclude the member (real PostgreSQL)', () => {
-  let db: ExclusionDatabase
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
+  let db: ExclusionFixtures
 
   beforeAll(async () => {
-    db = await createExclusionDatabase(adminUrl!, 'ecerem')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'ecerem')
+    db = exclusionFixtures(database.pool)
     testState.pool = db.pool
   }, 120_000)
 
   afterAll(async () => {
-    await db?.drop()
+    try {
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   const removeAccount = (userId: string, accountId: string) =>

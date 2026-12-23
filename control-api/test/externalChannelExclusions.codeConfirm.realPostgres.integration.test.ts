@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import { randomUUID } from 'node:crypto'
-import type { Pool } from 'pg'
+import { Pool } from 'pg'
 import request from 'supertest'
 import type { DbClient } from '../src/db.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
@@ -9,6 +9,7 @@ import { DirectRunAttributionBindingService } from '../src/services/tracing/dire
 import { createMediumLinkSession } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import {
+  type ExclusionDatabase,
   type ExclusionScenario,
   type Key,
   OTHER_WORKSPACE,
@@ -17,6 +18,7 @@ import {
   createExclusionDatabase,
   startExclusionScenario,
 } from './helpers/externalChannelExclusionScenario.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { createTeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import { TEAMS_FIXTURE, teamsFixtureChannel } from './helpers/teamsIdentityFixtures.js'
 import './realPostgres.requirement.ts'
@@ -51,7 +53,8 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-const describeRealPostgres = process.env.CONTROL_API_REAL_PG_ADMIN_URL ? describe : describe.skip
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const SCOPE = {
   slack: { kind: 'slack_workspace', providerScopeId: WORKSPACE },
@@ -60,20 +63,28 @@ const SCOPE = {
 
 describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
   let pool: Pool
-  let closeDatabase: () => Promise<void>
+  let adminPool: Pool
+  let database: ExclusionDatabase | undefined
   let scenario: ExclusionScenario
 
   beforeAll(async () => {
-    const database = await createExclusionDatabase('ececonfirm')
+    adminPool = new Pool({ connectionString: adminUrl })
+    database = await createExclusionDatabase(adminPool, 'ececonfirm')
     pool = database.pool
-    closeDatabase = database.close
     testState.databasePool = pool
     scenario = await startExclusionScenario(pool)
   }, 120_000)
 
   afterAll(async () => {
-    await scenario?.close()
-    await closeDatabase?.()
+    try {
+      await scenario?.close()
+      if (database) {
+        await endPoolAndWaitForClients(database.pool)
+        await adminPool.query(`DROP DATABASE "${database.name}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   beforeEach(() => scenario.reset())
