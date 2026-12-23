@@ -1136,9 +1136,10 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
   }
 
   const steps = fc.oneof(
-    { weight: 5, arbitrary: fc.nat(2) },
+    { weight: 4, arbitrary: fc.nat(2) },
     { weight: 1, arbitrary: fc.nat(12) },
-    { weight: 1, arbitrary: fc.constant(1000) }
+    // Everything held ends: what follows meets a stored mention.
+    { weight: 2, arbitrary: fc.constant(1000) }
   )
   const replicaIndex = fc.nat(1)
   // Most messages meet in the first thread: calls of different threads never interact.
@@ -1230,7 +1231,6 @@ describeRealPostgres('Teams thread participation under concurrency', () => {
   ].map(kind => commandKinds[kind]!)
 
   it('keeps every rule at rest, whatever the messages and the order of the steps', async () => {
-    // Enough for every counted rule below to apply several times, whatever the seed.
     const numRuns = 240
     applied.clear()
     executed.clear()
