@@ -367,9 +367,10 @@ for Telegram, Slack or Teams, and its answer carries a warning for each
 (below). Removing an owner from a channel's `approvers` carries no warning.
 
 While a Telegram, Slack or Teams channel of the Host is active (a
-CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram`,
-`slack` or `teams` list is not empty), control-api accepts a Host create or
-update that caps those sessions. Its answer's `warnings` list carries one
+CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram` or
+`teams` list is not empty, or whose `slackSettings` has a `workspaceId` or a
+`botHandle`), control-api accepts a Host create or update that caps those
+sessions. Its answer's `warnings` list carries one
 entry for each change it checks, each with a `code`, a `field` and a
 `message`, in this order:
 
