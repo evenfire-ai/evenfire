@@ -88,7 +88,6 @@ describe('text of a message', () => {
     ['<p>one</p><p>two</p>', 'one\ntwo'],
     ['<div><div>one<br>two<br/>three</div></div>', 'one\ntwo\nthree'],
     ['<p>a</p><ul><li>b</li><li><b>c</b> d</li></ul>e', 'a\nb\nc d\ne'],
-    ['see <a href="https://example.com/?a=1&amp;b=2">the page</a>', 'see the page'],
     [
       'a &amp;&lt;b&gt; &quot;c&quot; &#233;&#xE9;&eacute; &amp;lt; &unknown; &',
       'a &<b> "c" ééé &lt; &unknown; &',
@@ -100,6 +99,30 @@ describe('text of a message', () => {
     ['<b><i>x</b></i></p>y', 'x\ny'],
     ['kept <a href="never closed>lost</a> lost', 'kept'],
   ])('reads %s', async (html, text) => {
+    expect(await textOf(html)).toBe(text)
+  })
+
+  const PAGE = 'https://example.com/page'
+  it.each([
+    [
+      'see <a href="https://example.com/?a=1&amp;b=2">the page</a>, please',
+      'see the page (https://example.com/?a=1&b=2), please',
+    ],
+    [`<a href="${PAGE}/" title="${PAGE}/">${PAGE}</a>`, PAGE],
+    [`<a href="${PAGE}">example.com/page</a> now`, 'example.com/page now'],
+    [
+      `<a href="${PAGE}"><b>https://example.com/other</b></a>`,
+      `https://example.com/other (${PAGE})`,
+    ],
+    [`a<a href="${PAGE}"><img src="x"></a>b`, `a (${PAGE})b`],
+    ['<a>no address</a>', 'no address'],
+    ['<a href="mailto:ana@example.com">mail</a> <a href="javascript:x">run</a>', 'mail run'],
+    [
+      `<a href="${PAGE}">one <a href="http://example.com/two">two</a> after`,
+      `one (${PAGE})two (http://example.com/two) after`,
+    ],
+    [`<p>open <a href="${PAGE}">never closed`, `open never closed (${PAGE})`],
+  ])('shows the address of a link when its text is not that address: %s', async (html, text) => {
     expect(await textOf(html)).toBe(text)
   })
 
@@ -239,22 +262,31 @@ describe('a body of unclosed tags', () => {
 
   // Sixteen times the length takes about 16 times as long in a linear pass and
   // 256 times in a quadratic one; 100 leaves room for a busy machine.
-  it.each(['<a ', '<a b="', '<', '<at id="0">', '<p', '<p>', '&', '&#1', '</at', '<a b=c '])(
-    'takes time in proportion to its length for %s',
-    unit => {
-      const fastest = (length: number): number => {
-        const html = unit.repeat(Math.ceil(length / unit.length))
-        let best = Number.POSITIVE_INFINITY
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          const start = performance.now()
-          expect(typeof teamsHtmlToText(html, parts)).toBe('string')
-          best = Math.min(best, performance.now() - start)
-        }
-        return best
+  it.each([
+    '<a ',
+    '<a b="',
+    '<a href="http://a">b',
+    '<',
+    '<at id="0">',
+    '<p',
+    '<p>',
+    '&',
+    '&#1',
+    '</at',
+    '<a b=c ',
+  ])('takes time in proportion to its length for %s', unit => {
+    const fastest = (length: number): number => {
+      const html = unit.repeat(Math.ceil(length / unit.length))
+      let best = Number.POSITIVE_INFINITY
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const start = performance.now()
+        expect(typeof teamsHtmlToText(html, parts)).toBe('string')
+        best = Math.min(best, performance.now() - start)
       }
-      // The first run only warms the code up.
-      fastest(6_250)
-      expect(fastest(100_000) / fastest(6_250)).toBeLessThan(100)
+      return best
     }
-  )
+    // The first run only warms the code up.
+    fastest(6_250)
+    expect(fastest(100_000) / fastest(6_250)).toBeLessThan(100)
+  })
 })

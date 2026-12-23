@@ -157,10 +157,18 @@ function attributeOf(tag: Tag, name: string): string | null {
   return value === undefined ? null : decodeEntities(value)
 }
 
+const WEB_ADDRESS = /^https?:\/\//i
+
+/** An address without what Teams may leave out when it shows one: the scheme and a final `/`. */
+const bareAddress = (address: string): string =>
+  address.trim().replace(WEB_ADDRESS, '').replace(/\/$/, '')
+
 /**
  * Block tags and `<br>` give line breaks, a mention and an attachment what
- * `parts` answers, an emoji its `alt`, any other tag nothing. A tag that the
- * body never ends gives nothing, and neither does what follows it.
+ * `parts` answers, an emoji its `alt`, a link its text and then its web address
+ * when the text is not that address, any other tag nothing. A link that is not
+ * closed ends where the next one starts or the body ends. A tag that the body
+ * never ends gives nothing, and neither does what follows it.
  */
 export function teamsHtmlToText(html: string, parts: TeamsBodyParts): string {
   const written: string[] = []
@@ -169,6 +177,16 @@ export function teamsHtmlToText(html: string, parts: TeamsBodyParts): string {
     if (text === '') return
     written.push(text)
     atLineStart = text.endsWith('\n')
+  }
+  /** The web address of the link that is open, and where its text starts in `written`. */
+  let link: { address: string; from: number } | null = null
+  const endLink = (): void => {
+    if (link === null) return
+    const { address, from } = link
+    link = null
+    if (bareAddress(written.slice(from).join('')) === bareAddress(address)) return
+    const before = written.at(-1)
+    write(before === undefined || /\s$/.test(before) ? `(${address})` : ` (${address})`)
   }
 
   let index = 0
@@ -191,6 +209,10 @@ export function teamsHtmlToText(html: string, parts: TeamsBodyParts): string {
       write('\n')
     } else if (BLOCK_TAGS.has(tag.name)) {
       if (!atLineStart) write('\n')
+    } else if (tag.name === 'a') {
+      endLink()
+      const address = tag.closing ? '' : (attributeOf(tag, 'href') ?? '').trim()
+      if (WEB_ADDRESS.test(address)) link = { address, from: written.length }
     } else if (tag.closing) {
       continue
     } else if (tag.name === 'at') {
@@ -206,5 +228,6 @@ export function teamsHtmlToText(html: string, parts: TeamsBodyParts): string {
       write(attributeOf(tag, 'alt') ?? '')
     }
   }
+  endLink()
   return written.join('').trim()
 }
