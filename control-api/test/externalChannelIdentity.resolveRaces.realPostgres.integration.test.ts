@@ -943,7 +943,11 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       )
       expect(rows).toHaveLength(1)
       await expect(
-        disableVerifiedMediumAccount({ userId: bob, accountId: rows[0]!.id })
+        disableVerifiedMediumAccount({
+          userId: bob,
+          accountId: rows[0]!.id,
+          removedBy: 'admin-fixture',
+        })
       ).resolves.toBe(true)
       expect(await identities()).toEqual([
         { user_id: bob, origin: 'code', disabled_reason: 'admin_removal', active: false },
@@ -1252,9 +1256,17 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(slack.usersInfoCalls).toBe(0)
   })
 
-  it.each(['user_unlink', 'admin_removal', 'retire', 'email_revalidation'])(
-    "an email link that started before the key's first identity was written and ended with %s writes nothing and answers 404",
-    async reason => {
+  it.each([
+    ['user_unlink', NOT_FOUND],
+    [
+      'admin_removal',
+      { status: 403, body: { error: 'communication_channel_access_denied' } } as RouteResult,
+    ],
+    ['retire', NOT_FOUND],
+    ['email_revalidation', NOT_FOUND],
+  ])(
+    "an email link that started before the key's first identity was written and ended with %s writes nothing and answers 404; the next message is refused for the end",
+    async (reason, nextAnswer) => {
       const ana = await insertUser('ana@example.test')
       addChannel('slack-a', [ana])
       addChannel('slack-b', [ana])
@@ -1276,6 +1288,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
         )
       })
 
+      // The end was written without the key lock, so the link saw it only after
+      // its insert, and rolled back.
       expect(linked).toEqual(NOT_FOUND)
       expect(await identities()).toEqual(ended)
       expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
@@ -1286,7 +1300,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
         { communication_channel_ref: 'channels/slack-b', attempt_count: 1 },
       ])
 
-      await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+      await expect(resolve('slack-a')).resolves.toEqual(nextAnswer)
       expect(slack.usersInfoCalls).toBe(1)
     }
   )

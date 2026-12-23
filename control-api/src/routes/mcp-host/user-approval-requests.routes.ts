@@ -1,5 +1,6 @@
 import { type Request, type Response, Router } from 'express'
 import { config } from '../../config.js'
+import { pool } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
 import { requireMcpHostJwt } from '../../middleware/mcpHostJwtAuth.js'
@@ -13,6 +14,7 @@ import {
   isCommunicationChannelRefWellFormed,
   readCommunicationChannelOwner,
 } from '../../services/communicationChannelReader.js'
+import { isExcludedTelegramAccount } from '../../services/externalChannelExclusions.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
 import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
 import {
@@ -1081,6 +1083,13 @@ export function createUserApprovalRequestsRoutes(
               { channelBinding: 'identity-only' }
             )
             if (!account) {
+              // An exclusion ends the rows of the account, so its messages arrive here.
+              if (
+                medium === 'telegram' &&
+                (await isExcludedTelegramAccount(pool, providerUserId.trim()))
+              ) {
+                return res.status(403).json({ error: 'communication_channel_access_denied' })
+              }
               return res.status(404).json({ error: 'medium_account_not_found' })
             }
 

@@ -986,15 +986,12 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   )
 
-  // A key disabled at control-api (a user unlink of the account row or an admin removal)
-  // answers 404 at the next resolve. The answers come from the recorded
+  // A key its user unlinked at control-api answers 404 at the next resolve. A key an
+  // administrator removed answers the 403 above. The answer comes from the recorded
   // resolve answers in tests/contracts/control-api-resolve-response-bodies.json; the
   // broker client turns a non-ok answer into WorkflowBrokerRequestError(status, body.error).
   // Unlike the 403 above, the 404 revokes the sender's key in every CommunicationChannel.
-  it.each([
-    ['key disabled by a user unlink of an account row'],
-    ['key disabled by an admin removal'],
-  ] as const)(
+  it.each([['key disabled by a user unlink of an account row']] as const)(
     'a recorded "%s" answer at authorize ends the sender\'s records in CommunicationChannel A and B',
     async caseName => {
       const recorded = recordedResolveAnswer(caseName)

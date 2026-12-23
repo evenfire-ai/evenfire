@@ -183,10 +183,12 @@ type StoredIdentity = {
   origin: 'email' | 'code'
   reason: EndReason | null
   active: boolean
+  endedAt: number | null
   checkedAt: string | null
   due: boolean
 }
 type StoredAccount = { id: string; account: string; userId: string; active: boolean }
+type StoredExclusion = { userId: string; kind: string; scope: string | null }
 type StoredPause = { cause: string; live: boolean; seconds: number }
 type StoredEvent = {
   id: string
@@ -199,8 +201,9 @@ type Snapshot = {
   users: Array<{ id: string; email: string; active: boolean }>
   identities: StoredIdentity[]
   accounts: StoredAccount[]
+  exclusions: StoredExclusion[]
   preferences: Array<{ userId: string; accountId: string }>
-  remembered: string[]
+  remembered: Array<{ account: string; outcome: string }>
   pause: StoredPause | null
   events: StoredEvent[]
 }
@@ -212,7 +215,8 @@ const SNAPSHOT_SQL = `
       FROM users),
     'identities', (SELECT COALESCE(json_agg(json_build_object(
         'id', id, 'account', provider_account_id, 'userId', user_id, 'origin', origin,
-        'reason', disabled_reason, 'active', disabled_at IS NULL, 'checkedAt', email_checked_at::text,
+        'reason', disabled_reason, 'active', disabled_at IS NULL,
+        'endedAt', extract(epoch FROM disabled_at)::float8, 'checkedAt', email_checked_at::text,
         'due', email_checked_at IS NULL OR email_checked_at < now() - interval '1 day')
         ORDER BY created_at, id), '[]')
       FROM external_channel_identities),
@@ -220,10 +224,14 @@ const SNAPSHOT_SQL = `
         'id', id, 'account', provider_user_id, 'userId', user_id, 'active', disabled_at IS NULL)
         ORDER BY id), '[]')
       FROM workflow_approval_medium_accounts),
+    'exclusions', (SELECT COALESCE(json_agg(json_build_object(
+        'userId', user_id, 'kind', scope_kind, 'scope', provider_scope_id) ORDER BY user_id, id), '[]')
+      FROM external_channel_exclusions WHERE reverted_at IS NULL),
     'preferences', (SELECT COALESCE(json_agg(json_build_object(
         'userId', user_id, 'accountId', preferred_account_id) ORDER BY user_id), '[]')
       FROM user_notification_preferences WHERE preferred_account_id IS NOT NULL),
-    'remembered', (SELECT COALESCE(json_agg(provider_account_id ORDER BY provider_account_id), '[]')
+    'remembered', (SELECT COALESCE(json_agg(json_build_object(
+        'account', provider_account_id, 'outcome', outcome) ORDER BY provider_account_id), '[]')
       FROM external_channel_unmatched_senders
       WHERE outcome IS NOT NULL AND looked_up_at > now() - interval '1 day'
         AND (outcome = 'provider_only'
@@ -246,6 +254,26 @@ function identitiesOf(state: Snapshot, key: Key): StoredIdentity[] {
 
 function activeIdentityOf(state: Snapshot, key: Key): StoredIdentity | null {
   return identitiesOf(state, key).find(row => row.active) ?? null
+}
+
+/** The link that ended last, while nobody holds the key. */
+function lastEndedOf(state: Snapshot, key: Key): StoredIdentity | null {
+  if (activeIdentityOf(state, key)) return null
+  return identitiesOf(state, key).sort((a, b) => b.endedAt! - a.endedAt!)[0] ?? null
+}
+
+/** Every exclusion here is of the one workspace, and nobody reverts one. */
+function memberIsExcluded(state: Snapshot, userId: string): boolean {
+  return state.exclusions.some(exclusion => exclusion.userId === userId)
+}
+
+/**
+ * Nobody holds the key, and the last person who did is excluded, however that
+ * link ended, or was removed by an administrator.
+ */
+function keyIsExcluded(state: Snapshot, key: Key): boolean {
+  const last = lastEndedOf(state, key)
+  return last !== null && (memberIsExcluded(state, last.userId) || last.reason === 'admin_removal')
 }
 
 function activeRowsOf(state: Snapshot, key: Key): StoredAccount[] {
@@ -271,6 +299,8 @@ type Prediction = {
   stamped: boolean
   calls: { secret: number; auth: number; users: number }
   pause: { cause: string; seconds: number } | 'none' | 'unchanged'
+  // Which rule about exclusions refused the call.
+  refusedFor?: string
 }
 
 type Op = {
@@ -691,7 +721,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
           const removed =
             spec.kind === 'userUnlink'
               ? await disableVerifiedMediumAccountWithTelegramAssociations({ gateway, ...target })
-              : await disableVerifiedMediumAccount(target)
+              : await disableVerifiedMediumAccount({ ...target, removedBy: 'admin-fixture' })
           return { ok: !!removed, label: `${spec.kind} ${!!removed}` }
         }
         case 'unlinkIdentity': {
@@ -973,8 +1003,22 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       const check = this.predictCheck(key)
       const refused = 'message 404 medium_account_not_found'
       if (check.active) return { ...check, answer: 'message 200', userId: check.active.userId }
+      const denied = 'message 403 communication_channel_access_denied'
+      if (keyIsExcluded(this.state, key)) {
+        const removed = lastEndedOf(this.state, key)!.reason === 'admin_removal'
+        return {
+          ...check,
+          answer: denied,
+          refusedFor: removed ? 'message, removed key' : 'message, link that ended otherwise',
+        }
+      }
       if (identitiesOf(this.state, key).length > 0) return { ...check, answer: refused }
-      if (this.state.remembered.includes(PROVIDER_USER[key])) return { ...check, answer: refused }
+      const remembered = this.state.remembered.find(row => row.account === PROVIDER_USER[key])
+      // Only an exclusion denies a member of this model, and none is reverted.
+      if (remembered?.outcome === 'match_denied') {
+        return { ...check, answer: denied, refusedFor: 'message, remembered excluded member' }
+      }
+      if (remembered) return { ...check, answer: refused }
       const { lookup, calls, pause } = this.predictLookup(key)
       const unlinked = { ...check, calls, pause }
       const failed = 'message 502 email_lookup_failed'
@@ -991,6 +1035,13 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
             user => user.active && user.email.toLowerCase() === lookup.email
           )
           if (!match) return { ...unlinked, answer: refused }
+          if (memberIsExcluded(this.state, match.id)) {
+            return {
+              ...unlinked,
+              answer: denied,
+              refusedFor: 'message, email of an excluded member',
+            }
+          }
           return {
             ...unlinked,
             answer: 'message 200',
@@ -1026,10 +1077,22 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
 
     private predictConfirm(key: Key, userId: string): Prediction {
       const active = activeIdentityOf(this.state, key)
+      const same = active && { userId: active.userId, origin: active.origin }
+      const refuse = (refusedFor: string): Prediction => ({
+        ...this.predictWrite('confirm slack_target_not_found', same, null),
+        refusedFor,
+      })
+      if (memberIsExcluded(this.state, userId)) {
+        return refuse(
+          active
+            ? 'confirm, excluded member on a held key'
+            : 'confirm, excluded member on a free key'
+        )
+      }
       if (active && active.userId !== userId) {
-        const same = { userId: active.userId, origin: active.origin }
         return this.predictWrite('confirm medium_identity_already_bound', same, null)
       }
+      if (keyIsExcluded(this.state, key)) return refuse('confirm, key of an excluded member')
       return this.predictWrite('confirm ok', { userId, origin: 'code' }, null)
     }
 
@@ -1064,6 +1127,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       this.state = after
       if (op.error) fail(op, `threw ${op.error instanceof Error ? op.error.stack : op.error}`)
       this.judgeIdentities(op, before, after)
+      this.judgeExclusions(op, before, after)
       this.judgePause(op, before, after)
       this.judgeCalls(op)
 
@@ -1072,13 +1136,18 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
         JSON.stringify({ ...after, pause: after.pause?.cause })
       const usersChanged = JSON.stringify(before.users) !== JSON.stringify(after.users)
       const slackChanged = op.key === null && op.applied
+      // An administrator's removal excludes the member from the workspace, so it
+      // can change the answer of a call on the other key.
+      const excludedNow = before.exclusions.length !== after.exclusions.length
       for (const other of this.inFlight()) {
         if (other === op || !other.before) continue
         other.overlapped = true
         op.overlapped = true
         const sameKey = op.key !== null && op.key === other.key && (changed || op.applied)
         const sharedLookup = op.calls.secret > 0 || op.probe
-        if (sameKey || usersChanged || slackChanged || sharedLookup) other.disturbed = true
+        if (sameKey || excludedNow || usersChanged || slackChanged || sharedLookup) {
+          other.disturbed = true
+        }
         this.see(other, after)
       }
       if (op.before) this.see(op, after)
@@ -1106,7 +1175,8 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
                 op.lookup.email === emailOf(before, row.userId)
               : kind === 'codeConfirm' &&
                 op.userId === row.userId &&
-                !others.some(other => other.active)
+                !others.some(other => other.active) &&
+                !keyIsExcluded(before, op.key!)
           if (!allowed) fail(op, `created a ${row.origin} link it may not create`, { row, others })
           if (row.origin === 'code' && others.some(o => o.reason === 'email_revalidation')) {
             count('code confirm after an end by the check')
@@ -1131,7 +1201,8 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
             kind === 'codeConfirm' &&
             old.reason === 'user_unlink' &&
             op.userId === old.userId &&
-            row.origin === 'code'
+            row.origin === 'code' &&
+            !keyIsExcluded(before, op.key!)
           if (!allowed) fail(op, 'activated an ended link', { old, row })
           count('code confirm on the own unlinked link')
         } else if (old.reason !== row.reason) fail(op, 'changed an end reason', { old, row })
@@ -1175,6 +1246,24 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
       this.knownEvents.push(...newEvents.map(event => event.id))
       this.endsByCheck += checkEnds.length
       after.events = []
+    }
+
+    // Only an administrator's removal excludes, and it excludes the member it
+    // removed. From then on the member holds no link in the workspace.
+    private judgeExclusions(op: Op, before: Snapshot, after: Snapshot): void {
+      const removed =
+        op.spec.kind === 'adminRemoval' &&
+        after.identities.some(
+          row =>
+            row.reason === 'admin_removal' &&
+            before.identities.some(o => o.id === row.id && o.active)
+        )
+      const added = { userId: op.userId!, kind: 'slack_workspace', scope: WORKSPACE }
+      const expected = [...before.exclusions, ...(removed ? [added] : [])]
+      const byUser = (a: StoredExclusion, b: StoredExclusion) => a.userId.localeCompare(b.userId)
+      expect(after.exclusions, `${op.name}: the active exclusions`).toEqual(expected.sort(byUser))
+      const kept = after.identities.filter(row => row.active && memberIsExcluded(after, row.userId))
+      if (kept.length > 0) fail(op, 'left an excluded member with a link', kept)
     }
 
     private judgeEnd(op: Op, ended: StoredIdentity, before: Snapshot, after: Snapshot): void {
@@ -1337,6 +1426,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
         count(`exact check: ${prediction.checked}`)
       }
       if (prediction.checked === 'not due' && old) count(`exact: ${old.origin} link not due`)
+      if (prediction.refusedFor) count(`exact refusal: ${prediction.refusedFor}`)
       count(`exact ${op.spec.kind}`)
     }
 
@@ -1618,6 +1708,46 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     }
   }
 
+  // An administrator removes the holder of one key. The same person then writes
+  // from the other key and tries a code there. Slack gives their address.
+  class RemovedMemberCommand implements fc.AsyncCommand<object, World> {
+    constructor(
+      readonly key: Key,
+      readonly unlinksOther: boolean
+    ) {}
+
+    check(): boolean {
+      return true
+    }
+
+    async run(_model: object, run: World): Promise<void> {
+      await run.drain()
+      const { key } = this
+      const other: Key = key === 's1' ? 's2' : 's1'
+      const userId = activeRowsOf(run.state, key)[0]?.userId
+      if (!userId) return
+      const slot: Slot = userId === run.userIds[1] ? 1 : 0
+      const email = EMAILS.indexOf(emailOf(run.state, userId)!)
+      const steps: CommandSpec[] = [
+        ...(this.unlinksOther ? [{ kind: 'userUnlink' as const, key: other }] : []),
+        { kind: 'adminRemoval', key },
+        { kind: 'setSlackAnswer', key: other, answer: { kind: 'email', email } },
+        { kind: 'message', key: other, uploads: 0 },
+        { kind: 'message', key: other, uploads: 0 },
+        { kind: 'codeConfirm', key: other, slot },
+      ]
+      for (const step of steps) {
+        run.launch(step)
+        await run.drain()
+      }
+      count('command removed member')
+    }
+
+    toString(): string {
+      return `removedMember${JSON.stringify([this.key, this.unlinksOther])}`
+    }
+  }
+
   const keyArb = fc.constantFrom<Key>('s1', 's1', 's2')
   const slotArb = fc.constantFrom<Slot>(0, 1)
   const answerArb: fc.Arbitrary<UserAnswer> = fc.oneof(
@@ -1740,7 +1870,13 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
   )
   const anyCommandArb: fc.Arbitrary<fc.AsyncCommand<object, World>> = fc.oneof(
     { weight: 12, arbitrary: commandArb },
-    { weight: 1, arbitrary: raceArb }
+    { weight: 1, arbitrary: raceArb },
+    {
+      weight: 1,
+      arbitrary: fc
+        .tuple(fc.constantFrom(...KEYS), fc.boolean())
+        .map(([key, unlinksOther]) => new RemovedMemberCommand(key, unlinksOther)),
+    }
   )
   const seedArb = fc.record({
     seed: fc.constantFrom<Seed>(
@@ -1785,8 +1921,10 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     'command passOneDay',
     'command passTwoMinutes',
     'command race',
+    'command removed member',
     'answer message 200',
     'answer message 404 medium_account_not_found',
+    'answer message 403 communication_channel_access_denied',
     'answer message 502 email_lookup_failed',
     'answer message 403 lookup_permission_missing',
     'answer buttonClick accepted',
@@ -1795,6 +1933,14 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     'answer typedReply 403 medium_identity_not_verified',
     'answer confirm ok',
     'answer confirm medium_identity_already_bound',
+    'answer confirm slack_target_not_found',
+    'exact refusal: message, removed key',
+    'exact refusal: message, link that ended otherwise',
+    'exact refusal: message, email of an excluded member',
+    'exact refusal: message, remembered excluded member',
+    'exact refusal: confirm, excluded member on a held key',
+    'exact refusal: confirm, excluded member on a free key',
+    'exact refusal: confirm, key of an excluded member',
     'exact check: email equal',
     'exact check: email different',
     'exact check: not_email_linkable',

@@ -1436,9 +1436,14 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('blocked, Host and access', () => {
-    it.each(['user_unlink', 'admin_removal', 'retire', 'email_revalidation'] as const)(
-      'a key ended with %s answers 404 without a channel or member read and writes nothing',
-      async reason => {
+    it.each([
+      ['user_unlink', 404, 'medium_account_not_found'],
+      ['admin_removal', 403, 'communication_channel_access_denied'],
+      ['retire', 404, 'medium_account_not_found'],
+      ['email_revalidation', 404, 'medium_account_not_found'],
+    ] as const)(
+      'a key ended with %s answers %i without a channel or member read and writes nothing',
+      async (reason, status, error) => {
         const user = await insertUser(`r31-${reason}@example.test`)
         await grantAccess(user, F_T)
         await insertTeamsIdentity({ userId: user, disabledReason: reason })
@@ -1446,7 +1451,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
 
         const answer = await resolveThroughRoute(resolveBodyFor())
 
-        expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+        expect(answer).toEqual({ status, body: { error } })
         expect(gatewayFake.resourceReads(F_T)).toBe(0)
         expect(gatewayFake.secretReads(TEAMS_FIXTURE.teamsSecretName)).toBe(0)
         expect(botFake.calls.token).toHaveLength(0)

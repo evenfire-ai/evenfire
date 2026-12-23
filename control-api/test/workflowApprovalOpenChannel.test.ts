@@ -119,6 +119,7 @@ function answer(sql: string, params: unknown[]): unknown[] {
     ]
   }
   if (/FROM team_members/.test(sql)) return []
+  if (sql.includes('FROM external_channel_exclusions')) return []
   if (sql.includes('UPDATE workflow_approval_requests')) {
     approval = { status: String(params[1]), decidedBy: String(params[4]) }
     return []
@@ -227,7 +228,8 @@ describe('a member who is not an approver cannot decide', () => {
     expect(
       checkCommunicationChannelAccess(
         channelSpec('slack-open'),
-        await loadCommunicationChannelAccessSubject(MEMBER)
+        await loadCommunicationChannelAccessSubject(MEMBER),
+        { medium: 'slack', providerScopeId: WORKSPACE }
       )
     ).toBeNull()
     agentReads = []

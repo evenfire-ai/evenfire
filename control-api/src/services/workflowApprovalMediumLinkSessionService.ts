@@ -1,5 +1,10 @@
 import { createHash, randomInt } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import {
+  isExcludedFrom,
+  readActiveExclusions,
+  readKeyLinkState,
+} from './externalChannelExclusions.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import {
   deleteUnmatchedSendersOfKey,
@@ -8,6 +13,7 @@ import {
 } from './externalChannelIdentityService.js'
 import type {
   ExternalChannelIdentityKey,
+  ExternalChannelMedium,
   ExternalChannelMediumAdapter,
 } from './externalChannelMediumAdapters.js'
 import {
@@ -337,9 +343,14 @@ async function confirmMediumLinkSessionInTransaction(
 
 /**
  * The key's identity for a code confirm, before the account write; the caller
- * holds the key lock. Another user's active identity refuses the confirm; this
- * user's email link becomes a code link in place, and a code link is kept; this
- * user's `user_unlink` row is re-activated with `origin = 'code'`; otherwise a
+ * holds the user row `FOR SHARE` and the key lock, so an exclusion of this user
+ * is either seen here or waits for the confirm. A user excluded from the key's
+ * workspace or tenant is refused whatever the key holds. Another user's active
+ * identity refuses the confirm; this user's email link becomes a code link in
+ * place, and a code link is kept. With no active identity, the key of an
+ * excluded or removed person is refused for everyone. Both of these refusals
+ * answer as for a person without access to the channel. Otherwise this user's
+ * `user_unlink` row is re-activated with `origin = 'code'`, or a
  * new `origin = 'code'` identity is inserted. `written` tells the caller that a
  * row changed: a refused account write then rolls the confirm back, and an
  * accepted one is followed by the delete of the key's unmatched rows in every
@@ -350,7 +361,16 @@ async function writeCodeIdentity(
   adapter: ExternalChannelMediumAdapter,
   userId: string,
   key: ExternalChannelIdentityKey
-): Promise<{ ok: true; written: boolean } | { ok: false; error: 'medium_identity_already_bound' }> {
+): Promise<
+  | { ok: true; written: boolean }
+  | {
+      ok: false
+      error: 'medium_identity_already_bound' | `${ExternalChannelMedium}_target_not_found`
+    }
+> {
+  const excluded = { ok: false, error: `${adapter.medium}_target_not_found` } as const
+  const receiving = { medium: adapter.medium, providerScopeId: key.providerScopeId }
+  if (isExcludedFrom(await readActiveExclusions(db, userId), receiving)) return excluded
   const rows = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
   const active = rows.find(candidate => candidate.disabledAt === null)
   if (active) {
@@ -363,6 +383,8 @@ async function writeCodeIdentity(
     )
     return { ok: true, written: confirmed.rowCount === 1 }
   }
+  const linkState = await readKeyLinkState(db, { medium: adapter.medium, ...key })
+  if (linkState.excluded) return excluded
   const unlinked = rows.find(
     candidate => candidate.userId === userId && candidate.disabledReason === 'user_unlink'
   )

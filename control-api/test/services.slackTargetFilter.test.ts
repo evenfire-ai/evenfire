@@ -5,6 +5,17 @@ import { secretKeyNames } from '../src/services/secretKeyNames.js'
 import { listSlackApprovalTargets } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
+vi.mock('../src/db.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/db.js')>()),
+  pool: {
+    // Nobody here is excluded; any other statement throws.
+    query: async (sql: string) => {
+      if (sql.includes('FROM external_channel_exclusions')) return { rows: [], rowCount: 0 }
+      throw new Error(`unexpected statement: ${sql}`)
+    },
+  },
+}))
+
 vi.mock('../src/services/directory/index.js', () => ({
   getTeamAgents: vi.fn(),
   getUserAgents: vi.fn(),

@@ -23,8 +23,10 @@ import {
 import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
 import { encodeTeamsTargetId } from '../src/utils/teamsTargetId.js'
 
+const db = vi.hoisted(() => ({ query: vi.fn() }))
+
 vi.mock('../src/db.js', () => ({
-  pool: { query: vi.fn() },
+  pool: { query: db.query },
   withTransaction: vi.fn(),
 }))
 
@@ -42,6 +44,7 @@ const PROVIDERS = [
   {
     medium: 'slack',
     settings: { slackSettings: { workspaceId: 'T0FIXTURE1' } },
+    providerScopeId: 'T0FIXTURE1',
     canAccess: userCanAccessSlackCommunicationChannel,
   },
   {
@@ -53,16 +56,37 @@ const PROVIDERS = [
         tenantId: '11111111-1111-4111-8111-111111111111',
       },
     },
+    providerScopeId: '11111111-1111-4111-8111-111111111111',
     canAccess: userCanAccessTeamsCommunicationChannel,
   },
   {
     medium: 'telegram',
     settings: { telegramSettings: { botHandle: 'fixture_bot' } },
+    providerScopeId: null,
     canAccess: userCanAccessTelegramCommunicationChannel,
   },
 ] as const
 
 type Holder = 'none' | 'user' | 'team'
+
+function receivingFrom(provider: (typeof PROVIDERS)[number]) {
+  return { medium: provider.medium, providerScopeId: provider.providerScopeId }
+}
+
+/** The active exclusions of the user, as rows of the table. */
+function setExclusions(...scopes: Array<[kind: string, providerScopeId: string | null]>): void {
+  db.query.mockImplementation(async (sql: string, params: unknown[]) => {
+    if (!sql.includes('FROM external_channel_exclusions') || params[0] !== USER) {
+      throw new Error(`unexpected statement: ${sql}`)
+    }
+    const rows = scopes.map(([kind, providerScopeId], index) => ({
+      id: `exclusion-${index}`,
+      kind,
+      providerScopeId,
+    }))
+    return { rows, rowCount: rows.length }
+  })
+}
 
 /** The user is always in the team; `holder` says who has the agent. */
 function setHolder(holder: Holder): void {
@@ -80,6 +104,9 @@ function setHolder(holder: Holder): void {
   })
 }
 
+/** Where a message comes from, for the cases that hold for every provider. */
+const RECEIVING = receivingFrom(PROVIDERS[0])
+
 function channelFixture(provider: (typeof PROVIDERS)[number], spec: Record<string, unknown>) {
   return {
     metadata: { name: 'channel-fixture', namespace: 'channels' },
@@ -95,11 +122,13 @@ function channelAccess(provider: (typeof PROVIDERS)[number], spec: Record<string
     hostRef: String(spec.hostRef ?? ''),
     channelName: 'channel-fixture',
     channelNamespace: 'channels',
+    providerScopeId: provider.providerScopeId,
   })
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
+  setExclusions()
 })
 
 // The check the three providers had before channels got an access mode, copied
@@ -182,7 +211,7 @@ const LIST_MODES: Array<Record<string, unknown>> = [
 
 describe('list channels keep the previous verdict', () => {
   it('for every holder, list, mode and hostRef, on the three providers', async () => {
-    const verdicts = { admitted: 0, agent_missing: 0, channel_missing: 0 }
+    const verdicts = { admitted: 0, excluded: 0, agent_missing: 0, channel_missing: 0 }
     let cases = 0
     for (const provider of PROVIDERS) {
       for (const holder of HOLDERS) {
@@ -198,7 +227,8 @@ describe('list channels keep the previous verdict', () => {
               expect(await channelAccess(provider, spec), label).toBe(expected)
               const refusal = checkCommunicationChannelAccess(
                 spec,
-                await loadCommunicationChannelAccessSubject(USER)
+                await loadCommunicationChannelAccessSubject(USER),
+                receivingFrom(provider)
               )
               expect(refusal === null, label).toBe(expected)
               if (refusal !== null) {
@@ -218,6 +248,7 @@ describe('list channels keep the previous verdict', () => {
     // Five of the nine lists name the user or the team, for the two holders of the agent.
     expect(verdicts.admitted).toBe(PROVIDERS.length * 2 * 5 * LIST_MODES.length)
     expect(verdicts.channel_missing).toBe(PROVIDERS.length * 2 * 4 * LIST_MODES.length)
+    expect(verdicts.excluded).toBe(0)
     expect(verdicts.agent_missing).toBe(cases - verdicts.admitted - verdicts.channel_missing)
   })
 
@@ -227,10 +258,14 @@ describe('list channels keep the previous verdict', () => {
     for (const access of [undefined, null, 'workspace', ['workspace']]) {
       const spec = { hostRef: AGENT, access }
       expect(reference({ spec }, USER, subject as never)).toBe(false)
-      expect(checkCommunicationChannelAccess(spec, subject)).toBe('channel_missing')
+      expect(checkCommunicationChannelAccess(spec, subject, RECEIVING)).toBe('channel_missing')
     }
     expect(
-      checkCommunicationChannelAccess({ hostRef: AGENT, access: { users: [USER] } }, subject)
+      checkCommunicationChannelAccess(
+        { hostRef: AGENT, access: { users: [USER] } },
+        subject,
+        RECEIVING
+      )
     ).toBeNull()
   })
 })
@@ -246,7 +281,7 @@ describe('open channels ask only for the agent', () => {
     refusal: ReturnType<typeof checkCommunicationChannelAccess>
   ): Promise<void> {
     const subject = await loadCommunicationChannelAccessSubject(USER)
-    expect(checkCommunicationChannelAccess(spec, subject)).toBe(refusal)
+    expect(checkCommunicationChannelAccess(spec, subject, RECEIVING)).toBe(refusal)
     for (const provider of PROVIDERS) {
       expect(await channelAccess(provider, spec), provider.medium).toBe(refusal === null)
     }
@@ -280,9 +315,9 @@ describe('open channels ask only for the agent', () => {
     const subject = await loadCommunicationChannelAccessSubject(USER)
     for (const hostRef of ['', '  ', null, undefined]) {
       const spec = { ...open({ users: [USER] }), hostRef }
-      expect(checkCommunicationChannelAccess(spec, subject)).toBe('agent_missing')
+      expect(checkCommunicationChannelAccess(spec, subject, RECEIVING)).toBe('agent_missing')
     }
-    expect(checkCommunicationChannelAccess(open(), subject)).toBeNull()
+    expect(checkCommunicationChannelAccess(open(), subject, RECEIVING)).toBeNull()
   })
 
   it('does not read the stored list', async () => {
@@ -301,12 +336,20 @@ describe('open channels ask only for the agent', () => {
       },
     })
     expect(
-      checkCommunicationChannelAccess({ hostRef: AGENT, access: access('workspace') }, subject)
+      checkCommunicationChannelAccess(
+        { hostRef: AGENT, access: access('workspace') },
+        subject,
+        RECEIVING
+      )
     ).toBeNull()
     expect(reads).toEqual([])
     // The same list in a list channel is read, and does not name the user.
     expect(
-      checkCommunicationChannelAccess({ hostRef: AGENT, access: access('members') }, subject)
+      checkCommunicationChannelAccess(
+        { hostRef: AGENT, access: access('members') },
+        subject,
+        RECEIVING
+      )
     ).toBe('channel_missing')
     expect(reads).toEqual(['users', 'teams'])
   })
@@ -321,6 +364,98 @@ describe('open channels ask only for the agent', () => {
         vi.mocked(read).mockRejectedValueOnce(failure)
         await expect(channelAccess(provider, open()), provider.medium).rejects.toBe(failure)
       }
+    }
+  })
+})
+
+describe('an exclusion from the external channels', () => {
+  const [SLACK, TEAMS, TELEGRAM] = PROVIDERS
+  const OPEN = { hostRef: AGENT, access: { mode: 'workspace' } }
+  const LISTED = { hostRef: AGENT, access: { mode: 'members', users: [USER], teams: [TEAM] } }
+
+  const EXCLUSIONS: Array<{
+    name: string
+    row: [kind: string, providerScopeId: string | null]
+    covers: ReadonlyArray<(typeof PROVIDERS)[number]>
+  }> = [
+    { name: 'all channels', row: ['all_channels', null], covers: PROVIDERS },
+    { name: 'the workspace', row: ['slack_workspace', SLACK.providerScopeId], covers: [SLACK] },
+    { name: 'the tenant', row: ['teams_tenant', TEAMS.providerScopeId], covers: [TEAMS] },
+    { name: 'Telegram', row: ['telegram', null], covers: [TELEGRAM] },
+    { name: 'another workspace', row: ['slack_workspace', 'T0FIXTURE2'], covers: [] },
+    {
+      name: 'another tenant',
+      row: ['teams_tenant', '33333333-3333-4333-8333-333333333333'],
+      covers: [],
+    },
+  ]
+
+  it.each(EXCLUSIONS)('from $name refuses there and nowhere else', async ({ row, covers }) => {
+    for (const holder of ['user', 'team'] as const) {
+      setHolder(holder)
+      for (const spec of [OPEN, LISTED]) {
+        for (const provider of PROVIDERS) {
+          const label = JSON.stringify({ medium: provider.medium, holder, spec })
+          const refusal = async () =>
+            checkCommunicationChannelAccess(
+              spec,
+              await loadCommunicationChannelAccessSubject(USER),
+              receivingFrom(provider)
+            )
+
+          setExclusions()
+          expect(await refusal(), label).toBeNull()
+          expect(await channelAccess(provider, spec), label).toBe(true)
+
+          setExclusions(row)
+          expect(await refusal(), label).toBe(covers.includes(provider) ? 'excluded' : null)
+          expect(await channelAccess(provider, spec), label).toBe(!covers.includes(provider))
+        }
+      }
+    }
+  })
+
+  it('comes before the agent and the list', async () => {
+    const refusal = async (spec: unknown) =>
+      checkCommunicationChannelAccess(
+        spec,
+        await loadCommunicationChannelAccessSubject(USER),
+        RECEIVING
+      )
+    const unlisted = { hostRef: AGENT, access: { mode: 'members' } }
+
+    setHolder('none')
+    expect(await refusal(OPEN)).toBe('agent_missing')
+    setHolder('user')
+    expect(await refusal(unlisted)).toBe('channel_missing')
+
+    setExclusions(['all_channels', null])
+    expect(await refusal(unlisted)).toBe('excluded')
+    setHolder('none')
+    expect(await refusal(OPEN)).toBe('excluded')
+  })
+
+  it('from one workspace leaves a Slack channel of an unknown workspace open', async () => {
+    setHolder('user')
+    const refusal = async () =>
+      checkCommunicationChannelAccess(OPEN, await loadCommunicationChannelAccessSubject(USER), {
+        medium: 'slack',
+        providerScopeId: null,
+      })
+
+    setExclusions(['slack_workspace', SLACK.providerScopeId])
+    expect(await refusal()).toBeNull()
+    setExclusions(['all_channels', null])
+    expect(await refusal()).toBe('excluded')
+  })
+
+  it('that cannot be read is a failure, not an admission', async () => {
+    const failure = new Error('exclusions store unavailable fixture')
+    setHolder('user')
+    for (const provider of PROVIDERS) {
+      expect(await channelAccess(provider, OPEN), provider.medium).toBe(true)
+      db.query.mockRejectedValueOnce(failure)
+      await expect(channelAccess(provider, OPEN), provider.medium).rejects.toBe(failure)
     }
   })
 })
