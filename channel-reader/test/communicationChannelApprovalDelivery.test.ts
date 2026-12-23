@@ -494,15 +494,6 @@ describe('workflow approval claim groups', () => {
     )
   })
 
-  // Security finding (automated review) and a review finding: a CC without an initialized
-  // adapter of its own is not polled with the medium's default adapter, which
-  // belongs to another CC: for Slack it would claim with another workspace, for
-  // Telegram and Teams it would claim the CC's deliveries and send them with
-  // another CC's bot. CC B has no adapter key when it has no credentials; it
-  // has a key without an initialized adapter when its adapter's connect throws
-  // (the bind comes before the connect): its adapter is built by
-  // initializeAdapters, as in production, and never stored. After
-  // initializeAdapters, CC A's adapter is also the medium's default.
   it('claims for a channel with Slack settings and not for one with only a stored list', async () => {
     const listOnly: CommunicationChannelCRD = {
       name: 'slack-list-only',
@@ -535,6 +526,15 @@ describe('workflow approval claim groups', () => {
     ])
   })
 
+  // Security finding (automated review) and a review finding: a CC without an initialized
+  // adapter of its own is not polled with the medium's default adapter, which
+  // belongs to another CC: for Slack it would claim with another workspace, for
+  // Telegram and Teams it would claim the CC's deliveries and send them with
+  // another CC's bot. CC B has no adapter key when it has no credentials; it
+  // has a key without an initialized adapter when its adapter's connect throws
+  // (the bind comes before the connect): its adapter is built by
+  // initializeAdapters, as in production, and never stored. After
+  // initializeAdapters, CC A's adapter is also the medium's default.
   it.each([
     ['no adapter key', false],
     ['an adapter key that is not initialized', true],
