@@ -876,7 +876,8 @@ model along with the message, as context only.
   name people not asked for before can use up Slack's rate limit for
   `users.info`, which the account checks share. A sender those checks get no
   answer about is left out of the read and counted. A person the read leaves out,
-  such as a guest, is still named when a message mentions them.
+  such as a guest, can still be shown by name when the message, or a message the
+  read includes, mentions them.
 
   A name is not an identity: anyone can choose any display name. The model is
   told so on every Slack turn. Access and approvals use the Slack ID, never a
@@ -1215,9 +1216,9 @@ show the names already placed in the texts of the conversation read, beside
 author IDs, and does not tell the model that a name proves nothing. It also
 ignores the lists that say what each mention is. Updating `mcp-host` first
 avoids this. The reader (`workflow-approval-request-reader`) goes after
-`channel-reader`: it writes the author of a forwarded message without a name as a
-mention, which an older `channel-reader` passes to the model as `<@U…>`. The
-release needs no reinstall of the Slack app either.
+`channel-reader`: when a forwarded message carries its author's ID but no name, it
+writes the author as a mention, which an older `channel-reader` passes to the
+model as `<@U…>`. The release needs no reinstall of the Slack app either.
 
 Any later release that adds an author kind, a notice kind or a mention kind
 deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
