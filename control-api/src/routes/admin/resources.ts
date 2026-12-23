@@ -36,6 +36,10 @@ import {
   prepareCommunicationChannelGrant,
   writeCommunicationChannel,
 } from '../../services/communicationChannelGrantCarrier.js'
+import {
+  readCommunicationChannelSettingsSave,
+  resolveCommunicationChannelSettingsSave,
+} from '../../services/communicationChannelSettingsSave.js'
 import { disableCommunicationChannelAccounts } from '../../services/externalChannelIdentityService.js'
 import { buildApprovalChangeSummary } from '../../services/hostApprovalAudit.js'
 import { ApprovalRequiresVersionError } from '../../services/hostApprovalRules.js'
@@ -851,8 +855,8 @@ export function createAdminResourcesRouter(
 
   /**
    * Saves a channel. The stored channel is read once: it decides what the save
-   * does to the access, it is what the write must still find, and it is what a
-   * failed save puts back.
+   * does to the access, `settingsBase` is compared with it, it is what the write must
+   * still find, and it is what a failed save puts back.
    */
   async function updateCommunicationChannel(
     req: UiAuthedRequest,
@@ -867,9 +871,15 @@ export function createAdminResourcesRouter(
       }
       spec: Record<string, unknown>
       accessChange?: unknown
+      settingsBase?: unknown
     }
   ): Promise<void> {
-    const { accessChange, ...channelBody } = body
+    const { accessChange, settingsBase, ...channelBody } = body
+    const settingsSave = readCommunicationChannelSettingsSave({ settingsBase })
+    if (settingsSave.kind === 'invalid') {
+      res.status(422).json({ errors: settingsSave.errors })
+      return
+    }
     // Before any read: a falsy ref would otherwise pass for an absent one below.
     const requestedRefError = communicationChannelCredentialsSecretRefError(name, body.spec)
     if (requestedRefError) {
@@ -891,6 +901,18 @@ export function createAdminResourcesRouter(
         )
       : { spec: body.spec, grant: null }
     if (!access) return
+
+    if (snapshot && settingsSave.kind === 'with_base') {
+      const resolution = resolveCommunicationChannelSettingsSave({
+        stored: snapshot.spec,
+        requested: access.spec,
+        save: settingsSave,
+      })
+      if (resolution.kind === 'refused') {
+        res.status(409).json({ error: 'conflict', reason: resolution.reason })
+        return
+      }
+    }
 
     // On the resolved spec: the stored mode can make a body invalid, and a
     // `spec.access` that is not used must not refuse the save.
@@ -1445,6 +1467,7 @@ export function createAdminResourcesRouter(
         }
         spec: Record<string, unknown>
         accessChange?: unknown
+        settingsBase?: unknown
       }
       if (bodyLacksRequiredSpec(plural, body)) {
         res.status(422).json({ errors: SPEC_REQUIRED_ISSUES })

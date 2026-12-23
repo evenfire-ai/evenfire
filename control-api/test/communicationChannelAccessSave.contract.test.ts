@@ -129,6 +129,8 @@ const refusedSaves: Record<string, () => PromiseLike<Answer>> = {
       httpStatus: null,
       retryAfterSeconds: null,
     }),
+  settings_base_changed: () =>
+    put({ spec: SPEC, accessChange: {}, settingsBase: { slackSettings: { botHandle: 'Old' } } }),
 }
 
 describe('the answers of a channel access save', () => {
