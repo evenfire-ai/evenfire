@@ -277,15 +277,11 @@ describe.skipIf(!adminUrl)('refused messages against a reference model (real Pos
     async run(model: Model, run: Run): Promise<void> {
       const { uid } = model.channels.get(this.channel)!
       model.channels.delete(this.channel)
-      let expected = 200
       const operation: Operation = {
         label: this.toString(),
         readsBeforeOwner: -1,
         onRelease: (_kind, failed) => {
-          if (failed) {
-            expected = 500
-            return cover('failed cleanup')
-          }
+          if (failed) return cover('failed cleanup')
           if (model.channels.has(this.channel)) cover('cleanup after the name was used again')
           for (const [key, row] of model.rows) if (row.uid === uid) model.rows.delete(key)
           cover('cleanup')
@@ -293,7 +289,7 @@ describe.skipIf(!adminUrl)('refused messages against a reference model (real Pos
       }
       await run.start(operation, async () => {
         const status = await run.harness.deleteChannel(this.channel)
-        expect(status, operation.label).toBe(expected)
+        expect(status, operation.label).toBe(200)
       })
     }
   }

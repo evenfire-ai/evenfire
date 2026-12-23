@@ -420,7 +420,7 @@ describe.skipIf(!adminUrl)('refused messages of a channel for Control UI (real P
     })
 
     it.each([
-      ['its cleanup fails', 500],
+      ['its cleanup fails', 200],
       ['it is deleted with kubectl', null],
     ])('%s: a new channel of the same name has none of the rows', async (_name, status) => {
       const uid = harness.setChannel()

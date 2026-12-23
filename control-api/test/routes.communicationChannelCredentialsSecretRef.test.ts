@@ -407,6 +407,21 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       )
     })
 
+    it('answers 200 and logs the error when the cleanup of the refused messages fails', async () => {
+      vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+      const error = vi.spyOn(adminResourcesLogger, 'error').mockImplementation(() => undefined)
+      const err = new Error('fixture: the database is gone')
+      refusedMessagesMocks.deleteRefusedMessagesOfChannel.mockRejectedValueOnce(err)
+
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo`)
+
+      expect(res.status).toBe(200)
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        { communicationChannelRef: 'channels/foo', err },
+        'CommunicationChannel delete succeeded but the cleanup of its refused messages failed'
+      )
+    })
+
     it('logs nothing when the channel delete fails', async () => {
       // The test above proves this spy sees the warning once the delete succeeds.
       const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)

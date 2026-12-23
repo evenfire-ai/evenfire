@@ -1764,8 +1764,19 @@ export function createAdminResourcesRouter(
           'Disabled the deleted CommunicationChannel account rows'
         )
         // By the uid read before the delete: a channel created again with this
-        // name has another uid and keeps its own refused messages.
-        if (ccUid) await deleteRefusedMessagesOfChannel(ccUid)
+        // name has another uid and keeps its own refused messages. No page shows
+        // the rows of a deleted channel and the retention deletes them, so a
+        // failure here is logged, and the route answers for the delete.
+        if (ccUid) {
+          try {
+            await deleteRefusedMessagesOfChannel(ccUid)
+          } catch (err) {
+            log.error(
+              { communicationChannelRef: `${ns}/${name}`, err },
+              'CommunicationChannel delete succeeded but the cleanup of its refused messages failed'
+            )
+          }
+        }
       }
 
       res.status(200).json(deleted)
