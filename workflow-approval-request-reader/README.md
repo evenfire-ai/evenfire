@@ -189,9 +189,11 @@ for `429 conversation_queue_saturated` (channel-reader tells the sender once), f
 `400 unsupported_handoff_kind` (the attachment notice answers it), or for a request
 that the reader itself refuses, such as `429 rate_limited`.
 
-Each kind is sent at most once a minute per channel and conversation. The record
-is in memory, so a restart forgets it. A notice that fails is logged and not sent
-again.
+The first two are sent at most once a minute per channel, conversation and person,
+so in an outage everyone who writes gets an answer; each of them follows a request
+that passed the rate limit. The third is sent at most once a minute per channel and
+conversation, whoever wrote. The record is in memory, so a restart forgets it. A
+notice that fails is logged and not sent again.
 
 ## Slack message edits
 

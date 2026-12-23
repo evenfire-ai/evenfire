@@ -915,7 +915,7 @@ describe('a Teams hand-off that failed', () => {
   })
 })
 
-describe('one notice a minute for each kind and conversation', () => {
+describe('one notice a minute for each kind, and for each person when a message is lost', () => {
   const SLACK_TEXTS = [
     { text: `${BOT} hello`, answer: ACCEPTED, notice: LOST_TEXT },
     { text: `${BOT} verify ${CODE}`, answer: ACCEPTED, notice: UNCONFIRMED_TEXT.slack },
@@ -965,6 +965,25 @@ describe('one notice a minute for each kind and conversation', () => {
     )
   })
 
+  it('Slack: another person has their own lost and unconfirmed record, and shares the empty one', async () => {
+    answerHandoffsWith(REFUSED)
+    const user = OTHER_HUMAN_USER_ID
+    for (const { text, answer } of SLACK_TEXTS) {
+      // Each person writes twice, and the second one in a thread.
+      for (const from of [{}, {}, { user, threadTs: '1810000000.000001' }, { user }]) {
+        expect(await postSlack(slackEvent({ text, ...from }))).toEqual(answer)
+      }
+    }
+    expect(channelReader.handoffs).toHaveLength(8)
+    await expectSends([
+      slackSend(LOST_TEXT),
+      slackSend(LOST_TEXT, { user, threadTs: '1810000000.000001' }),
+      slackSend(UNCONFIRMED_TEXT.slack),
+      slackSend(UNCONFIRMED_TEXT.slack, { user, threadTs: '1810000000.000001' }),
+      slackSend(EMPTY_TEXT),
+    ])
+  })
+
   it('Teams: the three kinds do not share a record, and each repeats after a minute', async () => {
     answerHandoffsWith(REFUSED)
     const expected: RecordedSend[] = []
@@ -1008,6 +1027,40 @@ describe('one notice a minute for each kind and conversation', () => {
       }
     }
     expect(expected).toHaveLength(9)
+  })
+
+  it('Teams: another person has their own lost and unconfirmed record, and shares the empty one', async () => {
+    answerHandoffsWith(REFUSED)
+    const other = {
+      from: {
+        id: '29:fixture-other-sender',
+        name: 'Other Sender',
+        aadObjectId: '00000000-0000-4000-8000-0000000000c2',
+      },
+    }
+    const expected: RecordedSend[] = []
+    let handoffs = 0
+    for (const { text, answer, notice } of TEAMS_TEXTS) {
+      for (const [overrides, noticed] of [
+        [{}, true],
+        [{}, false],
+        [other, answer === ACCEPTED],
+        [other, false],
+      ] as const) {
+        const activity = { ...GROUP.build(text), ...overrides }
+        expect(await postTeams(activity)).toEqual(answer)
+        if (answer === ACCEPTED) handoffs += 1
+        await vi.waitFor(() =>
+          expect(
+            logged(teamsFailedLog('message')).length + logged(teamsFailedLog('verify')).length
+          ).toBe(handoffs)
+        )
+        if (noticed) expected.push(teamsSend(notice, activity, GROUP))
+        await expectSends(expected)
+      }
+    }
+    expect(channelReader.handoffs).toHaveLength(8)
+    expect(controlApi.sends).toHaveLength(5)
   })
 })
 

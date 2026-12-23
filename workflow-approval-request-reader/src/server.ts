@@ -435,20 +435,23 @@ function providerEventKey(communicationChannelRef: string, providerEventId: stri
 }
 
 /**
- * Claims the one notice of `kind` a conversation gets per SENDER_NOTICE_INTERVAL_MS; false
- * when it is already taken. Called right before the send, whose outcome does not change
- * the claim.
+ * Claims one notice of `kind` per SENDER_NOTICE_INTERVAL_MS; false when it is already
+ * taken. `lost` and `unconfirmed` are claimed for each person in a conversation, so that
+ * one person's notice does not leave another without an answer; `empty` is claimed for the
+ * whole conversation. Called right before the send, whose outcome does not change the
+ * claim.
  */
 function claimSenderNotice(
   kind: SenderNoticeKind,
   communicationChannelRef: string,
-  providerChannelId: string
+  sender: { providerUserId: string; providerChannelId: string }
 ): boolean {
   const now = Date.now()
   for (const [key, expiresAt] of senderNoticesSent) {
     if (expiresAt <= now) senderNoticesSent.delete(key)
   }
-  const key = `${kind}\n${communicationChannelRef}\n${providerChannelId}`
+  const person = kind === 'empty' ? '' : sender.providerUserId
+  const key = [kind, communicationChannelRef, sender.providerChannelId, person].join('\n')
   if (senderNoticesSent.has(key)) return false
   senderNoticesSent.set(key, now + SENDER_NOTICE_INTERVAL_MS)
   return true
@@ -578,9 +581,7 @@ async function sendSlackSenderNotice(
   kind: SenderNoticeKind,
   logFields: Record<string, unknown>
 ): Promise<void> {
-  if (!claimSenderNotice(kind, slackTarget.communicationChannelRef, subject.providerChannelId)) {
-    return
-  }
+  if (!claimSenderNotice(kind, slackTarget.communicationChannelRef, subject)) return
   await sendSlackNotice(
     cfg,
     slackTarget,
@@ -638,9 +639,7 @@ async function sendTeamsSenderNotice(
   sender: TeamsSenderIdentity,
   kind: SenderNoticeKind
 ): Promise<void> {
-  if (!claimSenderNotice(kind, teamsTarget.communicationChannelRef, sender.providerChannelId)) {
-    return
-  }
+  if (!claimSenderNotice(kind, teamsTarget.communicationChannelRef, sender)) return
   await sendTeamsNotice(
     cfg,
     teamsTarget,

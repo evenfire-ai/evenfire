@@ -364,8 +364,8 @@ chat it is a normal message. If Teams refuses to deliver it in private, the bot
 posts the same text in public, at most once a minute per conversation.
 
 When your message addresses the bot but could not be handed to the agent, the
-bot answers in the same place, in a normal message, at most once a minute per
-conversation:
+bot answers in the same place, in a normal message, at most once a minute for each
+person in a conversation:
 
 > Your message may not have reached me. If I don't reply in a minute, send it again.
 

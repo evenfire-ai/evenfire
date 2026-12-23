@@ -786,15 +786,17 @@ posts the reply back with the bot token.
 
 The app also answers two messages that do not reach the agent. Each answer is a
 normal message that mentions the sender, placed where the agent's reply would
-go, at most once a minute per conversation:
+go:
 
 - a message that addresses the app but could not be handed to `channel-reader`,
   once Slack will not deliver it again: "Your message may not have reached me. If
   I don't reply in a minute, send it again." For a `verify` code the answer says
-  that the link could not be confirmed and where to check it. A message refused
+  that the link could not be confirmed and where to check it. Each person gets each
+  of these two answers at most once a minute in a conversation. A message refused
   because the app got too many requests in a minute gets no answer;
 - a message in a channel or a group DM that holds only the mention: "Tell me what
-  you need in the same message as the mention." It needs the `message.*` events of
+  you need in the same message as the mention." It is sent at most once a minute per
+  conversation, whoever wrote. It needs the `message.*` events of
   [the app's setup](#create-the-slack-app-the-long-way): with `app_mention`
   alone, the app stays silent. In a 1:1 DM such a message reaches the agent.
 
