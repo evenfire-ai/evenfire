@@ -6,13 +6,17 @@ import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
 
-// The channel delete disables the channel's account rows in the database;
-// these route tests have no database, so the service is replaced and its call
-// asserted where the delete succeeds.
+// The channel delete disables the channel's account rows and deletes its
+// refused messages in the database; these route tests have no database, so the
+// services are replaced and their calls asserted where the delete succeeds.
 const identityMocks = vi.hoisted(() => ({
   disableCommunicationChannelAccounts: vi.fn(),
 }))
 vi.mock('../src/services/externalChannelIdentityService.js', () => identityMocks)
+const refusedMessagesMocks = vi.hoisted(() => ({
+  deleteRefusedMessagesOfChannel: vi.fn(),
+}))
+vi.mock('../src/services/externalChannelRefusedMessages.js', () => refusedMessagesMocks)
 
 const gatewayMock = {
   createResource: vi.fn(),
@@ -91,6 +95,7 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
     identityMocks.disableCommunicationChannelAccounts.mockReset().mockResolvedValue(0)
+    refusedMessagesMocks.deleteRefusedMessagesOfChannel.mockReset().mockResolvedValue(0)
     // Every call succeeds, so a request that a route fails to refuse ends in 200 or 201.
     gatewayMock.getResource.mockResolvedValue(storedChannel(BARE_SPEC))
     gatewayMock.getSecret.mockImplementation(async (name: string) => ({
@@ -387,6 +392,9 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
         'channels/foo'
       )
+      expect(refusedMessagesMocks.deleteRefusedMessagesOfChannel).toHaveBeenCalledExactlyOnceWith(
+        'uid-foo'
+      )
       expect(warn).toHaveBeenCalledTimes(1)
       expect(warn).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -430,6 +438,9 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
     expect(gatewayMock.deleteSecret).toHaveBeenCalledWith(OWN, 'channels', IDENTITY)
     expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
       'channels/foo'
+    )
+    expect(refusedMessagesMocks.deleteRefusedMessagesOfChannel).toHaveBeenCalledExactlyOnceWith(
+      'uid-foo'
     )
     expect(warn).not.toHaveBeenCalled()
   })
