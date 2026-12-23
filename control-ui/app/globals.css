@@ -7533,6 +7533,15 @@ td.cu-registry-description {
   box-shadow: none;
 }
 
+/* The search and the options come after the chips: many chips scroll in their own
+   area instead of pushing the search down. Focusing the button of a chip scrolls
+   to it. */
+.cu-selection-dropdown__chips--scroll {
+  max-height: min(8rem, 24vh);
+  overflow-y: auto;
+  scrollbar-color: var(--cu-border-hover) var(--cu-surface);
+}
+
 .cu-selection-dropdown--inline .cu-selection-dropdown__chips + .cu-selection-dropdown__menu {
   margin-top: var(--cu-space-2);
 }
@@ -11713,10 +11722,27 @@ td.cu-registry-description {
 }
 
 .cu-channel-provider-panel__head,
-.cu-channel-access__header {
+.cu-channel-access__picker-head {
   display: flex;
   justify-content: space-between;
   gap: var(--cu-space-3);
+}
+
+.cu-channel-access__picker-head {
+  align-items: center;
+}
+
+.cu-channel-access__entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cu-space-2);
+}
+
+.cu-channel-access__entry-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .cu-channel-access__content {

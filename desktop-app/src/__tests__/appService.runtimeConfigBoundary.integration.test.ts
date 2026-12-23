@@ -70,10 +70,10 @@ describe('AppService RPC discovery restore boundary', () => {
     const seedService = new AppService() as unknown as {
       authClient: {
         getDesktopEnvironment: ReturnType<typeof vi.fn>
-        googleLogin: ReturnType<typeof vi.fn>
+        passwordLogin: ReturnType<typeof vi.fn>
       }
       tokenStore: TokenStore
-      googleLogin: (idToken: string) => Promise<unknown>
+      passwordLogin: (email: string, password: string) => Promise<unknown>
       gfsScopeIdentity: {
         ownerId: string
         teamId: string | null
@@ -86,9 +86,9 @@ describe('AppService RPC discovery restore boundary', () => {
     seedService.tokenStore = tokenStore
     seedService.authClient = {
       getDesktopEnvironment: vi.fn().mockRejectedValue(new Error('seed discovery unavailable')),
-      googleLogin: vi.fn().mockResolvedValue({ token: 'synthetic-saved-session-a', me }),
+      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-saved-session-a', me }),
     }
-    await seedService.googleLogin('synthetic-seed-google-token')
+    await seedService.passwordLogin('user-a@example.test', 'synthetic-password')
     await chatStoreBinding.requireChatStore().createChat('agent-a', 'chat-a')
     if (!seedService.gfsScopeIdentity)
       throw new Error('The seed login did not activate a GFS scope')
@@ -206,10 +206,10 @@ describe('AppService RPC discovery restore boundary', () => {
     const seedService = new AppService() as unknown as {
       authClient: {
         getDesktopEnvironment: ReturnType<typeof vi.fn>
-        googleLogin: ReturnType<typeof vi.fn>
+        passwordLogin: ReturnType<typeof vi.fn>
       }
       tokenStore: TokenStore
-      googleLogin: (idToken: string) => Promise<unknown>
+      passwordLogin: (email: string, password: string) => Promise<unknown>
       logout: () => Promise<number>
       gfsScopeIdentity: {
         ownerId: string
@@ -223,9 +223,9 @@ describe('AppService RPC discovery restore boundary', () => {
     seedService.tokenStore = tokenStore
     seedService.authClient = {
       getDesktopEnvironment: vi.fn().mockRejectedValue(new Error('seed discovery unavailable')),
-      googleLogin: vi.fn().mockResolvedValue({ token: 'synthetic-seed-session', me }),
+      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-seed-session', me }),
     }
-    await seedService.googleLogin('synthetic-seed-google-token')
+    await seedService.passwordLogin('user-a@example.test', 'synthetic-password')
     if (!seedService.gfsScopeIdentity)
       throw new Error('The seed login did not activate a GFS scope')
     const seedScope = seedService.gfsScopeIdentity
@@ -289,16 +289,16 @@ describe('AppService RPC discovery restore boundary', () => {
     })
     const rpcEnvKey = runtimeConfig.getActiveEnvKey()
     const loginService = new AppService() as unknown as {
-      authClient: { googleLogin: ReturnType<typeof vi.fn> }
+      authClient: { passwordLogin: ReturnType<typeof vi.fn> }
       tokenStore: TokenStore
-      googleLogin: (idToken: string) => Promise<unknown>
+      passwordLogin: (email: string, password: string) => Promise<unknown>
     }
     loginService.tokenStore = tokenStore
     loginService.authClient = {
-      googleLogin: vi.fn().mockResolvedValue({ token: 'synthetic-login-session', me }),
+      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-login-session', me }),
     }
 
-    await loginService.googleLogin('synthetic-login-google-token')
+    await loginService.passwordLogin('user-a@example.test', 'synthetic-password')
 
     expect(await tokenStore.getSessionToken(rpcEnvKey)).toBe('synthetic-login-session')
     expect(await tokenStore.getSessionToken(restOnlyEnvKey)).toBeNull()

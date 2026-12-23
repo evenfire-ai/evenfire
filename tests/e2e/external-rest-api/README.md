@@ -34,7 +34,7 @@ npm --prefix tests/e2e run test:external-rest-api-e2e
 ## Security Matrix Covered
 
 - **Auth endpoint behavior**
-  - `/api/v1/auth/google` missing `idToken` validation
+  - `/api/v1/auth/password-login` missing credential validation
 
 - **Session token hardening**
   - Missing `Authorization` rejected

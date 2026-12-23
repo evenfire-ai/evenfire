@@ -1,12 +1,15 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useParams, useRouter } from 'next/navigation'
 import { AuthGate } from '@components/AuthGate'
 import { FormSectionsSkeleton } from '@components/BodyLoadingSkeleton'
 import { ChannelCredentialsPanel } from '@components/ChannelCredentialsPanel'
 import type { CredentialEditStates, CredentialKey } from '@components/ChannelCredentialsPanel/types'
+import { useGrantEveryoneDialog } from '@components/ChannelGrantEveryoneDialog'
 import { CommunicationChannelAccessSelector } from '@components/CommunicationChannelAccessSelector'
+import { useChannelAccess } from '@components/CommunicationChannelAccessSelector/hooks'
 import { CommunicationChannelConversationsTable } from '@components/CommunicationChannelConversations'
 import type { CommunicationChannelConversation } from '@components/CommunicationChannelConversations/types'
 import { CommunicationChannelIdentity } from '@components/CommunicationChannelIdentity'
@@ -19,9 +22,16 @@ import { CreateStepFlow } from '@components/CreateStepFlow'
 import { DashboardLayout } from '@components/DashboardLayout'
 import { IconBroadcast } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
+import {
+  EMAIL_CHANNEL_NEEDS_LIST,
+  MEMBER_COUNT_UNAVAILABLE,
+  SAVE_AND_GIVE_ACCESS,
+  SAVE_MAY_BE_INCOMPLETE,
+  grantedEveryoneText,
+} from '@constants/communicationChannelAccess'
 import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicationChannelFlow'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { apiGet, apiSend, isSilentApiError } from '@lib/api'
+import { type HostResource, apiGet, apiSend, isSilentApiError } from '@lib/api'
 import {
   type CredentialOperation,
   buildCredentialOperationPlan,
@@ -30,7 +40,20 @@ import {
 } from '@lib/channelCredentialSave'
 import type { ChannelType } from '@lib/channelTypes'
 import {
+  type ChannelSaveAnswer,
+  type StoredChannelAccess,
+  accessAfterAcceptedSave,
+  accessListIsMissing,
+  buildAccessChange,
+  changeAccessAgent,
+  hasAccessEdits,
+  opensAgentToEveryone,
+  resetChannelAccess,
+  storedChannelAccess,
+} from '@lib/communicationChannelAccess'
+import {
   type CommunicationChannelDraftState,
+  buildCommunicationChannelSettings,
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
@@ -40,6 +63,12 @@ import {
   slackReadableExternalBotsError,
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
+import {
+  asSentence,
+  channelWriteErrorText,
+  channelWriteFailure,
+  unprocessedAccessText,
+} from '@lib/communicationChannelSave'
 import {
   type CommunicationChannelCondition,
   type CommunicationChannelItem,
@@ -56,13 +85,9 @@ import {
 type ChannelProvider = CommunicationChannelProvider
 type DraftState = CommunicationChannelDraftState
 
-type HostItem = {
-  metadata?: { name?: string; namespace?: string }
-}
-
 type HostsResponse = {
-  hosts?: HostItem[]
-  items?: HostItem[]
+  hosts?: HostResource[]
+  items?: HostResource[]
 }
 
 function extractChannel(response: unknown, name: string): CommunicationChannelItem | null {
@@ -110,9 +135,9 @@ function extractCredentialKeys(response: unknown): string[] | undefined {
   return keys.filter((key): key is string => typeof key === 'string')
 }
 
-/** The provider types a channel spec configures, as the credential plan reads them. */
-function credentialChannelTypesOfSpec(
-  spec: ReturnType<typeof buildCommunicationChannelSpec>
+/** The provider types a channel's settings configure, as the credential plan reads them. */
+function credentialChannelTypesOfSettings(
+  spec: ReturnType<typeof buildCommunicationChannelSettings>
 ): ChannelType[] {
   return [
     ...(spec.telegram || spec.telegramSettings ? (['telegram'] as const) : []),
@@ -123,40 +148,14 @@ function credentialChannelTypesOfSpec(
 }
 
 /**
- * What one Save learned about its channel spec `PUT`.
- * - `accepted`: a 2xx answer.
- * - `refused`: an answer the route gives before it writes the channel: any 4xx
- *   other than `communication_channel_crd_outdated`, and the 503
- *   `slack_app_check_unavailable` of the Slack app check.
- * - `unknown`: no answer arrived (a timeout or a network error throws without
- *   a `status`), a 5xx other than that 503, or the 409
- *   `communication_channel_crd_outdated`, which the route sends after the write.
- * - `notSent`: the spec was not dirty.
+ * What one Save learned about its channel spec `PUT`: a 2xx answer, one of the
+ * two failures of `channelWriteFailure`, or nothing because the channel had no
+ * change to send.
  */
 type SpecOutcome = 'accepted' | 'refused' | 'unknown' | 'notSent'
 
-function specPutFailureOutcome(error: unknown): 'refused' | 'unknown' {
-  const answer =
-    error && typeof error === 'object' ? (error as { status?: unknown; code?: unknown }) : {}
-  if (typeof answer.status !== 'number') return 'unknown'
-  if (
-    answer.status >= 400 &&
-    answer.status <= 499 &&
-    answer.code !== 'communication_channel_crd_outdated'
-  ) {
-    return 'refused'
-  }
-  if (answer.status === 503 && answer.code === 'slack_app_check_unavailable') return 'refused'
-  return 'unknown'
-}
-
 function saveErrorText(error: unknown): string {
   return error instanceof Error ? error.message : 'Failed to save communication channel'
-}
-
-/** An error text as a sentence: one final period, never two. */
-function asSentence(text: string): string {
-  return text.endsWith('.') ? text : `${text}.`
 }
 
 function conversationsForProvider(
@@ -183,8 +182,14 @@ export default function EditCommunicationChannelPage() {
   const [savedDraft, setSavedDraft] = useState<DraftState | null>(null)
   const [credentialEditStates, setCredentialEditStates] = useState<CredentialEditStates>({})
   const [step, setStep] = useState(0)
+  // Agent, mode, list and marks, with the loaded copy they are compared with.
+  // Only `setAccess(resetChannelAccess(...))` replaces that copy.
+  const channelAccess = useChannelAccess(step === 2, '')
+  const { access, setAccess } = channelAccess
+  const { confirmGrantEveryone, grantEveryoneDialog } = useGrantEveryoneDialog(SAVE_AND_GIVE_ACCESS)
+  const formRef = useRef<HTMLFormElement | null>(null)
   const [activeTab, setActiveTab] = useState<ChannelProvider>('telegram')
-  const [hosts, setHosts] = useState<HostItem[]>([])
+  const [hosts, setHosts] = useState<HostResource[]>([])
   // Which credential keys the channel's Secret actually holds. Undefined until
   // the read lands, so the panel renders pending instead of "nothing stored".
   const [storedCredentialKeys, setStoredCredentialKeys] = useState<string[] | undefined>(undefined)
@@ -290,7 +295,7 @@ export default function EditCommunicationChannelPage() {
               return apiGet('/api/v1/admin/communication-channels')
             }
           ),
-          apiGet('/api/v1/admin/hosts') as Promise<HostsResponse | HostItem[]>,
+          apiGet('/api/v1/admin/hosts') as Promise<HostsResponse | HostResource[]>,
           // Runs alongside the other two, but owns its own state: a credentials
           // failure is reported in the panel, not by failing the page load.
           loadCredentialKeys(name),
@@ -312,6 +317,7 @@ export default function EditCommunicationChannelPage() {
         const nextDraft = createCommunicationChannelDraft(nextItem)
         setDraft(nextDraft)
         setSavedDraft(nextDraft)
+        setAccess(resetChannelAccess(storedChannelAccess(nextItem), nextDraft.email.length > 0))
         setCredentialEditStates({})
         setSaveRefreshPending(false)
         setActiveTab(communicationChannelInitialTab(nextItem))
@@ -339,7 +345,7 @@ export default function EditCommunicationChannelPage() {
     return () => {
       cancelled = true
     }
-  }, [name, loadCredentialKeys, loadSlackEmailPermission])
+  }, [name, loadCredentialKeys, loadSlackEmailPermission, setAccess])
 
   // Every 10 s, re-read the channel for its status conditions only. The poll
   // passes a signal: `apiGet` shares an in-flight read only between reads
@@ -385,18 +391,19 @@ export default function EditCommunicationChannelPage() {
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeTab], [activeTab])
   const validCredentialChannelTypes = useMemo<ChannelType[]>(() => {
     if (!draft) return []
-    return credentialChannelTypesOfSpec(buildCommunicationChannelSpec(draft))
+    return credentialChannelTypesOfSettings(buildCommunicationChannelSettings(draft))
   }, [draft])
-  const specDirty = useMemo(
+  const settingsDirty = useMemo(
     () =>
       Boolean(
         draft &&
         savedDraft &&
-        JSON.stringify(buildCommunicationChannelSpec(draft)) !==
-          JSON.stringify(buildCommunicationChannelSpec(savedDraft))
+        JSON.stringify(buildCommunicationChannelSettings(draft)) !==
+          JSON.stringify(buildCommunicationChannelSettings(savedDraft))
       ),
     [draft, savedDraft]
   )
+  const specDirty = settingsDirty || hasAccessEdits(access)
   const credentialsDirty = Object.values(credentialEditStates).some(credentialStateIsDirty)
   const formDirty = specDirty || credentialsDirty || saveRefreshPending
   const activeConversations = draft ? conversationsForProvider(activeTab, draft) : []
@@ -435,7 +442,7 @@ export default function EditCommunicationChannelPage() {
 
   /** Both Save and conversation deletion validate before writing a full spec. */
   function draftValidationError(nextDraft: DraftState): string | null {
-    const spec = buildCommunicationChannelSpec(nextDraft)
+    const spec = buildCommunicationChannelSettings(nextDraft)
     const teamsAppName = spec.teamsSettings?.appName
     const nameError = teamsAppName === undefined ? null : teamsAppNameError(teamsAppName)
     if (nameError) return nameError
@@ -453,7 +460,7 @@ export default function EditCommunicationChannelPage() {
     // and the PUT body cannot disagree: a provider the save would drop does not
     // count, so a stale Slack label on a spec without Slack settings is not one.
     const hasProvider = (value: DraftState) => {
-      const providerSpec = buildCommunicationChannelSpec(value)
+      const providerSpec = buildCommunicationChannelSettings(value)
       return Boolean(providerSpec.telegram || providerSpec.slack || providerSpec.teams)
     }
     return savedDraft && hasProvider(savedDraft) && !hasProvider(nextDraft)
@@ -475,13 +482,18 @@ export default function EditCommunicationChannelPage() {
    * slackSettings, but a second delete in the same page session still read the
    * handle as a leftover label and dropped Slack from the CR.
    *
+   * It changes no access: the request carries the loaded access and an empty
+   * `accessChange`, so the server keeps the access it stores, and the access
+   * fields of the page stay as they are, with their unsaved edits.
+   *
    * Returns false when nothing was persisted, so callers do not navigate away
    * from an unsaved page -- neither on a rejected value nor on a failed PUT.
    * When the PUT succeeded and only the read-back failed it returns true, says
    * so, and leaves a refresh pending that Save performs.
    */
   async function persistDraft(nextDraft: DraftState, successMessage: string): Promise<boolean> {
-    const spec = buildCommunicationChannelSpec(nextDraft)
+    if (!access.loaded) return false
+    const spec = buildCommunicationChannelSpec(nextDraft, access.loaded)
     const validationError = draftValidationError(nextDraft)
     if (validationError) {
       setSaveError(validationError)
@@ -493,6 +505,7 @@ export default function EditCommunicationChannelPage() {
     try {
       await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
         spec,
+        accessChange: {},
       })
       persisted = true
       const channelResponse = await apiGet(
@@ -518,7 +531,10 @@ export default function EditCommunicationChannelPage() {
         )
         return true
       }
-      setSaveError(error instanceof Error ? error.message : 'Failed to save communication channel')
+      setSaveError(
+        channelWriteErrorText(error, channelAccess.nameOf, SAVE_MAY_BE_INCOMPLETE) ??
+          saveErrorText(error)
+      )
       return false
     } finally {
       setSaving(false)
@@ -528,7 +544,13 @@ export default function EditCommunicationChannelPage() {
   async function handleSave(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!draft || saving) return
-    const spec = buildCommunicationChannelSpec(draft)
+    // The access step shows the list a save would send: while it loads there is
+    // nothing to send yet.
+    if (step === 2 && !channelAccess.ready) return
+    // What the server stores when it accepts this save, and what the page shows
+    // when it accepts it and cannot be read back.
+    const acceptedAccess = accessAfterAcceptedSave(access)
+    const spec = buildCommunicationChannelSpec(draft, acceptedAccess)
     const plan = buildCredentialOperationPlan(
       credentialEditStates,
       validCredentialChannelTypes,
@@ -543,9 +565,37 @@ export default function EditCommunicationChannelPage() {
       return
     }
     if (!specDirty && plan.operations.length === 0 && !saveRefreshPending) return
+    if (accessListIsMissing(access)) {
+      // The operator has not seen the list of the selected agent. The access
+      // step starts it; the next Save sends it.
+      setSaveError('')
+      setStep(2)
+      return
+    }
 
     setSaving(true)
     setSaveError('')
+    // Everything below uses the values of this press: the form is disabled
+    // until the save ends or the operator cancels.
+    if (opensAgentToEveryone(access)) {
+      const previousAgent = access.loaded?.hostRef
+      const decision = await confirmGrantEveryone({
+        agent: access.hostRef,
+        previousAgent: previousAgent && previousAgent !== access.hostRef ? previousAgent : null,
+      })
+      // The dialog has just read who has the agent, so that works again.
+      if (decision !== 'countUnavailable') channelAccess.retryFailedHolders()
+      if (decision !== 'confirmed') {
+        // The button is disabled until now, so the dialog could not return the
+        // focus to it.
+        flushSync(() => {
+          if (decision === 'countUnavailable') setSaveError(MEMBER_COUNT_UNAVAILABLE)
+          setSaving(false)
+        })
+        formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus()
+        return
+      }
+    }
     const channelPath = `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
     // Facts of this submit only. No message is chosen from what an earlier
     // submit or a conversation delete did: `saveRefreshPending` says that the
@@ -553,6 +603,12 @@ export default function EditCommunicationChannelPage() {
     let specOutcome: SpecOutcome = 'notSent'
     let specError: unknown = undefined
     let credentialsSaved = false
+    // The stored access this submit learned last, from an accepted PUT or from
+    // a read of the channel. The access fields are reset to it when the submit
+    // ends; a refused or unanswered PUT teaches nothing and resets nothing.
+    let knownAccess: StoredChannelAccess | null = null
+    let answer: ChannelSaveAnswer | undefined
+    let accessWarning = ''
     const failedCredentials: { label: string; kind: 'replace' | 'clear'; text: string }[] = []
     const successful: CredentialKey[] = []
     const replacements = plan.operations.filter(operation => operation.kind === 'replace')
@@ -580,10 +636,13 @@ export default function EditCommunicationChannelPage() {
       const storedItem = extractChannel(await apiGet(channelPath), name)
       if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
       const storedDraft = createCommunicationChannelDraft(storedItem)
+      knownAccess = storedChannelAccess(storedItem)
       return {
         storedItem,
         storedDraft,
-        storedTypes: credentialChannelTypesOfSpec(buildCommunicationChannelSpec(storedDraft)),
+        storedTypes: credentialChannelTypesOfSettings(
+          buildCommunicationChannelSettings(storedDraft)
+        ),
       }
     }
 
@@ -646,13 +705,19 @@ export default function EditCommunicationChannelPage() {
 
       if (specDirty) {
         try {
-          await apiSend('PUT', channelPath, { spec })
+          answer = (await apiSend('PUT', channelPath, {
+            spec,
+            accessChange: buildAccessChange(access),
+          })) as ChannelSaveAnswer | undefined
           specOutcome = 'accepted'
+          knownAccess = acceptedAccess
+          const unprocessed = unprocessedAccessText(access, answer)
+          accessWarning = unprocessed ? `${unprocessed} ` : ''
           setSavedDraft(draft)
           setSaveRefreshPending(true)
         } catch (error) {
           // Not dropped: the outcome and the error choose this submit's message.
-          specOutcome = specPutFailureOutcome(error)
+          specOutcome = channelWriteFailure(error)
           specError = error
         }
       }
@@ -664,7 +729,14 @@ export default function EditCommunicationChannelPage() {
         // replacement stored here is read back into the key list, so the panel
         // and the next plan see it; a failure of that read shows in the panel.
         if (successful.length) await loadCredentialKeys(name)
-        const errorText = saveErrorText(specError)
+        // A text that names the next step replaces the "Retry Save" advice,
+        // which would contradict it.
+        const nextStepText = channelWriteErrorText(
+          specError,
+          channelAccess.nameOf,
+          SAVE_MAY_BE_INCOMPLETE
+        )
+        const errorText = nextStepText ?? saveErrorText(specError)
         const errorSentence = asSentence(errorText)
         if (specOutcome === 'refused') {
           // The server answered before it wrote the channel, so this message
@@ -685,8 +757,9 @@ export default function EditCommunicationChannelPage() {
           setSaveError(
             withCredentialFailures(
               credentialsSaved
-                ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence} Retry Save to send the channel settings again.`
-                : `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`
+                ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}${nextStepText ? '' : ' Retry Save to send the channel settings again.'}`
+                : (nextStepText ??
+                    `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`)
             )
           )
         }
@@ -715,7 +788,7 @@ export default function EditCommunicationChannelPage() {
           setSavedDraft(stored.storedDraft)
           setSaveError(
             withCredentialFailures(
-              `Channel settings were saved, but credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
+              `${accessWarning}Channel settings were saved, but credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
             )
           )
           return
@@ -737,6 +810,7 @@ export default function EditCommunicationChannelPage() {
       const refreshedItem = extractChannel(refreshedChannel, name) ?? storedItem
       if (!refreshedItem) throw new Error(`Communication channel ${name} was not found.`)
       const refreshedDraft = createCommunicationChannelDraft(refreshedItem)
+      knownAccess = storedChannelAccess(refreshedItem)
       setItem(refreshedItem)
       setDraft(refreshedDraft)
       setSavedDraft(refreshedDraft)
@@ -745,13 +819,23 @@ export default function EditCommunicationChannelPage() {
       if (failedCredentials.length) {
         setSaveError(
           withCredentialFailures(
-            specOutcome === 'accepted' ? 'Channel settings were saved, but' : ''
+            specOutcome === 'accepted' ? `${accessWarning}Channel settings were saved, but` : ''
           )
         )
         return
       }
       setCredentialEditStates({})
-      showToast(`Communication channel ${name} updated.`, { tone: 'success' })
+      if (accessWarning) {
+        setSaveError(accessWarning.trim())
+        return
+      }
+      const granted = answer?.grantedEveryone
+      showToast(
+        granted
+          ? `Communication channel ${name} updated. ${grantedEveryoneText(granted)}`
+          : `Communication channel ${name} updated.`,
+        { tone: 'success' }
+      )
       backToChannels()
     } catch (error) {
       // A read of the stored channel or of the key list failed: before any
@@ -761,7 +845,7 @@ export default function EditCommunicationChannelPage() {
         setSaveRefreshPending(true)
         setSaveError(
           withCredentialFailures(
-            'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+            `${accessWarning}Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.`
           )
         )
       } else if (credentialsSaved) {
@@ -787,12 +871,19 @@ export default function EditCommunicationChannelPage() {
         setSaveError(saveErrorText(error))
       }
     } finally {
+      if (knownAccess) setAccess(resetChannelAccess(knownAccess, draft.email.length > 0))
       setSaving(false)
     }
   }
 
   async function deleteConversation(conversation: CommunicationChannelConversation) {
     if (!draft || saving) return
+    if (access.listOnly && access.loaded?.mode === 'workspace') {
+      // The deletion keeps the stored access, which the server refuses here.
+      setSaveError(EMAIL_CHANNEL_NEEDS_LIST)
+      setStep(2)
+      return
+    }
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
       message:
@@ -849,7 +940,7 @@ export default function EditCommunicationChannelPage() {
               </div>
             </div>
           ) : item && draft ? (
-            <form className="cu-channel-create-panel" onSubmit={handleSave}>
+            <form ref={formRef} className="cu-channel-create-panel" onSubmit={handleSave}>
               <SlackEmailPermissionNotice view={slackEmailPermission} />
               <p className="cu-muted">
                 Credentials:{' '}
@@ -876,20 +967,9 @@ export default function EditCommunicationChannelPage() {
                 <div hidden={step !== 0}>
                   <CommunicationChannelIdentity
                     channelName={item.metadata?.name || name}
-                    agentName={draft.hostRef}
+                    agentName={access.hostRef}
                     onAgentChange={hostRef =>
-                      setDraft(current =>
-                        current
-                          ? {
-                              ...current,
-                              hostRef,
-                              accessTeamIds:
-                                current.hostRef === hostRef ? current.accessTeamIds : [],
-                              accessUserIds:
-                                current.hostRef === hostRef ? current.accessUserIds : [],
-                            }
-                          : current
-                      )
+                      setAccess(current => changeAccessAgent(current, hostRef))
                     }
                     agentOptions={hosts.map(host => ({
                       value: host.metadata?.name || '',
@@ -960,22 +1040,14 @@ export default function EditCommunicationChannelPage() {
                     />
                   </section>
                 </div>
-                <div hidden={step !== 2}>
+                {step === 2 ? (
                   <CommunicationChannelAccessSelector
-                    showHeader={false}
-                    agentName={draft.hostRef}
+                    editor={channelAccess}
+                    agentHost={hosts.find(host => host.metadata?.name === access.hostRef)}
                     disabled={saving}
-                    inlineDropdowns
-                    selectedTeamIds={draft.accessTeamIds}
-                    selectedUserIds={draft.accessUserIds}
-                    onSelectedTeamIdsChange={accessTeamIds =>
-                      setDraft(current => (current ? { ...current, accessTeamIds } : current))
-                    }
-                    onSelectedUserIdsChange={accessUserIds =>
-                      setDraft(current => (current ? { ...current, accessUserIds } : current))
-                    }
+                    provider={activeTab}
                   />
-                </div>
+                ) : null}
 
                 {saveError ? (
                   <div className="cu-banner cu-banner--error" role="alert">
@@ -1003,7 +1075,7 @@ export default function EditCommunicationChannelPage() {
                   <button
                     type="submit"
                     className="cu-btn cu-btn--primary"
-                    disabled={saving || !formDirty}
+                    disabled={saving || !formDirty || (step === 2 && !channelAccess.ready)}
                   >
                     {saving ? 'Saving...' : 'Save changes'}
                   </button>
@@ -1014,6 +1086,7 @@ export default function EditCommunicationChannelPage() {
         </CreateFlowPanel>
       </DashboardLayout>
       {confirmDialog}
+      {grantEveryoneDialog}
     </AuthGate>
   )
 }

@@ -188,7 +188,7 @@ export function createApp(gateway: K8sGateway) {
   )
 
   // Allows admin users in the control-ui to authenticate
-  api.use(createAdminAuthRouter())
+  api.use(createAdminAuthRouter(gateway))
 
   // Restrict UI auth middleware to /admin/* routes only, excluding /admin/auth/*.
   api.use('/admin', (req, res, next) => {

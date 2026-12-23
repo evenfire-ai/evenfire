@@ -23,7 +23,7 @@ it('fences a same-account replacement using the real Main epoch and invalidation
   probe.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => undefined)
   probe.activateGfsAuthScope = vi.fn()
   probe.authClient = {
-    googleLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-session', testSessionMe())),
+    passwordLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-session', testSessionMe())),
   }
   const lifetime = new PresentationLifetime()
   const events: { generation: number; epoch: number }[] = []
@@ -32,7 +32,7 @@ it('fences a same-account replacement using the real Main epoch and invalidation
     events.push(event)
     lifetime.invalidate(event.generation)
   }
-  await service.googleLogin('synthetic-google-token')
+  await service.passwordLogin('user-a@example.test', 'synthetic-password')
   const first = await service.getSessionState()
   expect(first.authenticated && first.me).toBeTruthy()
   const original = lifetime.publish(
@@ -45,7 +45,7 @@ it('fences a same-account replacement using the real Main epoch and invalidation
   )
   expect(original).not.toBeNull()
   const staleReceipt = lifetime.capture()
-  await service.googleLogin('synthetic-google-token')
+  await service.passwordLogin('user-a@example.test', 'synthetic-password')
   expect(events).toHaveLength(1)
   expect(events[0]!.epoch).toBeGreaterThan(first.sandboxUiSessionEpoch!)
   expect(lifetime.current()).toBeNull()

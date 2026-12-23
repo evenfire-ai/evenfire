@@ -120,6 +120,20 @@ export function fakeSlackChannelCluster() {
         return clone(current)
       }
     ),
+    mutateResource: vi.fn(
+      async (
+        _plural: string,
+        name: string,
+        mutate: (current: StoredChannel) => { spec: Record<string, unknown> },
+        namespace = 'channels'
+      ) => {
+        const current = channels.get(key(namespace, name))
+        if (!current) throw notFound(`communicationchannels/${name}`)
+        current.spec = clone(mutate(clone(current)).spec)
+        current.metadata.resourceVersion = String((revision += 1))
+        return clone(current)
+      }
+    ),
     deleteResource: vi.fn(async (_plural: string, name: string, namespace = 'channels') => {
       channels.delete(key(namespace, name))
     }),

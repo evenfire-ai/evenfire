@@ -295,11 +295,13 @@ async function signedInMainSession() {
   const native = await createNativeCommitTestHarness()
   const service = native.service as any
   service.authClient = {
-    googleLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me: SIGNED_IN_USER }),
-    passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-b', me: SIGNED_IN_USER }),
+    passwordLogin: vi
+      .fn()
+      .mockResolvedValueOnce({ token: 'synthetic-session-a', me: SIGNED_IN_USER })
+      .mockResolvedValue({ token: 'synthetic-session-b', me: SIGNED_IN_USER }),
   }
   service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {})
-  await service.googleLogin('synthetic-google-token')
+  await service.passwordLogin('user-a@example.test', 'synthetic-password')
   return service
 }
 

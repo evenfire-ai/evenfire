@@ -205,7 +205,10 @@ curl -s -X POST "$RPC/api/v1/rpc/hosts/$HOST/approvals/approve" \
 2. In the Control UI, open **External Channels** and create a channel: pick the
    `chatllm` agent, choose Telegram, and paste the bot token and handle. The
    token is stored as a write-only channel credential.
-3. Grant your Telegram account chat access, then message your bot.
+3. Link your Telegram account with a code
+   ([Confirm your Telegram identity](../how-to/connect-telegram.md#confirm-your-telegram-identity)),
+   then message your bot. Who can talk to the agent is a setting of the channel:
+   see [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
 
 Setup does not read Telegram values from `.env`; channel credentials are set
 only through the Control UI (or the admin API).

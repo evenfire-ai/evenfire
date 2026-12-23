@@ -129,7 +129,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
     )
 
     await expect(
-      acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+      acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id)
     ).resolves.toEqual({ error: 'expired' })
   })
 
@@ -138,6 +138,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
     async purpose => {
       const invitation = await createPending(purpose, `accepted-${purpose}`)
       const accepted = await acceptInvitationForEmail(
+        [],
         invitation.email,
         invitation.token,
         invitation.id
@@ -164,7 +165,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
       ).resolves.toMatchObject({ data: { passwordUpdated: true, status: 'accepted' } })
 
       await expect(
-        acceptInvitationForEmail(invitation.email, invitation.token, invitation.id)
+        acceptInvitationForEmail([], invitation.email, invitation.token, invitation.id)
       ).resolves.toMatchObject({
         data: { accepted: true, userId, status: 'accepted', replay: true },
       })
@@ -243,6 +244,7 @@ describeRealPostgres('accepted onboarding expiry on real PostgreSQL', () => {
   it('preserves normal within-TTL onboarding completion', async () => {
     const invitation = await createPending('member_invitation', 'within-ttl')
     const accepted = await acceptInvitationForEmail(
+      [],
       invitation.email,
       invitation.token,
       invitation.id

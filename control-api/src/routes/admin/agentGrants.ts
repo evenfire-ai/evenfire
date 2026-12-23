@@ -1,6 +1,12 @@
-import { Router } from 'express'
+import { type Response, Router } from 'express'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import type { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { rootLogger } from '../../observability/logger.js'
+import {
+  ChannelAccessPropagationError,
+  addSubjectsToAgentListChannels,
+} from '../../services/communicationChannelGrantPropagation.js'
 import {
   DeletedAgentHistoryLimitError,
   MAX_DELETED_ACCESS_HISTORY,
@@ -8,17 +14,33 @@ import {
   mergeActiveAgentUpdateWithDeletedHistory,
   partitionAccessValues,
 } from '../../services/directory/accessReconciliation.js'
+import { listGrantableSubjects } from '../../services/directory/agentAccess.js'
 import { AgentGrantPreconditionError } from '../../services/directory/index.js'
 import {
   loadAdminActiveAgentNames,
   sendAdminAccessReconciliationError,
 } from './accessReconciliationResponse.js'
 
+const log = rootLogger.child({ module: 'admin-agent-grants' })
+
+/** Answers a grant that stopped because the agent's channels could not be updated. */
+export function sendChannelAccessPropagationError(res: Response, error: unknown): boolean {
+  if (!(error instanceof ChannelAccessPropagationError)) return false
+  log.error(
+    { channel: error.channel, err: safeErrorLogMessage(error.cause) },
+    'agent grant stopped: the member lists of the agent channels were not updated'
+  )
+  res.status(503).json({ error: 'channel_access_propagation_failed', channel: error.channel })
+  return true
+}
+
 type AgentGrantSnapshot = { agentNames: string[] } & Record<string, unknown>
 
 export type AgentGrantRouteDefinition = {
   path: string
   idParameter: string
+  /** Which list of a channel holds the id of the path. */
+  subjectList: 'userIds' | 'teamIds'
   getCurrent: (id: string) => Promise<AgentGrantSnapshot>
   replace: (
     id: string,
@@ -96,6 +118,18 @@ export function registerAdminAgentGrantRoutes(
         activeAgentNames,
         partitionAccessValues(existing.agentNames, activeAgentNames).deleted
       )
+      const addedAgentNames = replacement.filter(name => !existing.agentNames.includes(name))
+      if (addedAgentNames.length > 0) {
+        await addSubjectsToAgentListChannels({
+          gateway,
+          agentNames: addedAgentNames,
+          subjects: await listGrantableSubjects({
+            userIds: [],
+            teamIds: [],
+            [definition.subjectList]: [id],
+          }),
+        })
+      }
       const updated = await definition.replace(
         id,
         replacement,
@@ -125,6 +159,7 @@ export function registerAdminAgentGrantRoutes(
         res.status(412).json({ error: 'precondition_failed' })
         return
       }
+      if (sendChannelAccessPropagationError(res, error)) return
       if (sendAdminAccessReconciliationError(res, error)) return
       next(error)
     }

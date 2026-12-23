@@ -2,6 +2,7 @@ import { beforeEach, vi } from 'vitest'
 import { describe, expect, it } from 'vitest'
 import type { DbClient } from '../src/db.js'
 import { ensureDefaultTeamAndGrants } from '../src/services/directory/adminProvisioning.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const dbMocks = vi.hoisted(() => ({ txQuery: vi.fn() }))
 const traceMocks = vi.hoisted(() => ({ appendPermissionEvents: vi.fn() }))
@@ -291,28 +292,33 @@ describe('provisionMemberFromAdmin', () => {
   })
 
   it('creates a password-seeded member without creating a team when no teams are selected', async () => {
-    dbMocks.txQuery
-      .mockResolvedValueOnce({
-        rows: [
-          {
-            id: 'admin-1',
-            username: 'ada',
-            email: 'ada@example.com',
-            password_hash: 'HASH',
-          },
-        ],
-        rowCount: 1,
-      }) // SELECT control admin
-      .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // SELECT member by email → none
-      .mockResolvedValueOnce({
-        rows: [{ id: 'user-1', email: 'ada@example.com', name: 'ada' }],
-        rowCount: 1,
-      }) // INSERT users
-      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // INSERT profiles
-      .mockResolvedValueOnce({ rows: [{ lifecycle_version: '1' }], rowCount: 1 }) // UPDATE users password
+    // The first transaction stops at the grant and rolls back; the second one runs after the
+    // open channels are read.
+    for (let run = 1; run <= 2; run += 1) {
+      dbMocks.txQuery
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              id: 'admin-1',
+              username: 'ada',
+              email: 'ada@example.com',
+              password_hash: 'HASH',
+            },
+          ],
+          rowCount: 1,
+        }) // SELECT control admin
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // SELECT member by email → none
+        .mockResolvedValueOnce({
+          rows: [{ id: 'user-1', email: 'ada@example.com', name: 'ada' }],
+          rowCount: 1,
+        }) // INSERT users
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // INSERT profiles
+    }
+    dbMocks.txQuery.mockResolvedValueOnce({ rows: [{ lifecycle_version: '1' }], rowCount: 1 }) // UPDATE users password
 
     const mod = await import('../src/services/directory/adminProvisioning.js')
     const result = await mod.provisionMemberFromAdmin({
+      gateway: fakeChannelGateway({ channels: [] }),
       adminId: 'admin-1',
       operatorSub: 'operator-admin-1',
       teamAssignments: [],
@@ -371,13 +377,14 @@ describe('provisionMemberFromAdmin', () => {
 
     const mod = await import('../src/services/directory/adminProvisioning.js')
     await mod.provisionMemberFromAdmin({
+      gateway: fakeChannelGateway({ channels: [] }),
       adminId: 'admin-1',
       operatorSub: 'operator-admin-1',
       teamAssignments: [],
       seedPassword: true,
     })
 
-    // Users before profiles, the order Google login uses: the existing user is
+    // Users before profiles, the order an invitation acceptance uses: the existing user is
     // locked before the profile upsert, which precedes the password write.
     const statements = dbMocks.txQuery.mock.calls.map(([sql]) => String(sql))
     const userRead = statements.findIndex(
@@ -426,6 +433,7 @@ describe('provisionMemberFromAdmin', () => {
 
     const mod = await import('../src/services/directory/adminProvisioning.js')
     await mod.provisionMemberFromAdmin({
+      gateway: fakeChannelGateway({ channels: [] }),
       adminId: 'admin-1',
       operatorSub: 'operator-admin-1',
       teamAssignments: [{ teamId: 'team-1', role: 'admin' }],

@@ -103,23 +103,6 @@ describe('external-rest-api e2e security suite', () => {
           return
         }
 
-        if (req.method === 'POST' && req.url === '/api/v1/external/auth/google-login') {
-          json(res, 200, {
-            token: 'google-session-token',
-            me: {
-              id: 'user-e2e-1',
-              email: 'dev@clerum.local',
-              name: 'Google User',
-              picture: null,
-              teamId: 'team-e2e-1',
-              teamName: 'best team',
-              role: 'admin',
-            },
-            isNewUser: false,
-          })
-          return
-        }
-
         if (
           req.method === 'GET' &&
           req.url.startsWith('/api/v1/external/users/') &&
@@ -247,7 +230,6 @@ describe('external-rest-api e2e security suite', () => {
         NODE_ENV: 'test',
         EXTERNAL_REST_API_PORT: String(externalApiPort),
         EXTERNAL_REST_API_CORS_ORIGIN: 'http://localhost:3000',
-        EXTERNAL_REST_API_GOOGLE_CLIENT_ID: 'e2e-google-client-id',
         EXTERNAL_REST_API_CONTROL_API_BASE_URL: `http://127.0.0.1:${controlApiPort}/api/v1`,
         EXTERNAL_REST_API_CONTROL_API_SERVICE_TOKEN: 'e2e-service-token',
         EXTERNAL_REST_API_CONTROL_API_SERVICE_NAME: 'external-rest-api',
@@ -291,13 +273,13 @@ describe('external-rest-api e2e security suite', () => {
     expect(res.body).toEqual({ status: 'ok' })
   })
 
-  it('POST /auth/google rejects missing idToken', async () => {
-    const res = await requestJson(externalApiBaseUrl, '/api/v1/auth/google', {
+  it('POST /auth/password-login rejects missing credentials', async () => {
+    const res = await requestJson(externalApiBaseUrl, '/api/v1/auth/password-login', {
       method: 'POST',
       body: JSON.stringify({}),
     })
     expect(res.status).toBe(400)
-    expect(res.body).toEqual({ error: 'idToken is required' })
+    expect(res.body).toEqual({ error: 'invalid_request' })
   })
 
   it('rejects missing/non-bearer/oversized/malformed JWT on protected route', async () => {

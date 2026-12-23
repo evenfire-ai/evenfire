@@ -26,8 +26,6 @@ spec:
       - env:
         - name: EXTERNAL_REST_API_INTERNAL_URL
           value: http://external-rest-api.profiles.svc.cluster.local:8091
-        - name: NEXT_PUBLIC_GOOGLE_CLIENT_ID
-          value: replace-me.apps.googleusercontent.com
         image: clerum/profile-ui:0.9.5
         imagePullPolicy: Always
         livenessProbe:
