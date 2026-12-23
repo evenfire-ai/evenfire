@@ -101,7 +101,10 @@ export function telegramGroupWorkflowApprovalSentence(botUsername: string): stri
   return `Send ${approve} to continue or ${deny} to cancel, or use the buttons.`
 }
 
-/** For a Telegram group whose bot username is unknown, and a Teams shared conversation. */
+/**
+ * For a Telegram group whose bot username is unknown, a Teams shared conversation and a
+ * Slack conversation other than a 1:1 direct message.
+ */
 export const APPROVAL_BUTTONS_ONLY_SENTENCE = 'Use the approval buttons to continue or cancel.'
 
 /** The username in the last `/deny@<username>` of a text, when no @ follows it. */
