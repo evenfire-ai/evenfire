@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
 import request from 'supertest'
 import { config } from '../src/config.js'
@@ -11,6 +12,10 @@ import { createAdminExternalChannelPeopleRouter } from '../src/routes/admin/exte
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { insertIdentity } from '../src/services/externalChannelIdentityService.js'
 import { externalChannelMediumAdapterFor } from '../src/services/externalChannelMediumAdapters.js'
+import type {
+  listLinkedPeople,
+  listUnlinkedSenders,
+} from '../src/services/externalChannelPeopleService.js'
 import { ResourceService } from '../src/services/resourceService.js'
 import { upsertVerifiedTelegramAccount } from '../src/services/workflowApprovalMediumTelegramAccountService.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
@@ -59,6 +64,20 @@ const TENANT = '3b1f6c20-0000-4000-8000-0000000000aa'
 const DAY_MS = 24 * 60 * 60 * 1000
 
 type Spec = Record<string, unknown>
+type LinkedPeople = Awaited<ReturnType<typeof listLinkedPeople>>
+type UnlinkedSenders = Awaited<ReturnType<typeof listUnlinkedSenders>>
+type LinkedPerson = LinkedPeople['items'][number]
+
+/** The answers of the two lists that the tests of Control UI's People page read. */
+const contract = JSON.parse(
+  readFileSync(
+    new URL('../../tests/contracts/external-channel-people.json', import.meta.url),
+    'utf8'
+  )
+) as {
+  linkedPeople: LinkedPeople
+  unlinkedSenders: UnlinkedSenders
+}
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -156,8 +175,11 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     return (await unlinkedSenders()).items.map(item => item.providerAccountId)
   }
 
-  async function insertUser(name: string, email: string): Promise<string> {
-    const id = randomUUID()
+  async function insertUser(
+    name: string,
+    email: string,
+    id: string = randomUUID()
+  ): Promise<string> {
     await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, $3)`, [id, email, name])
     return id
   }
@@ -452,6 +474,37 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
       expect(await linkedUserIds(OTHER_CHANNEL)).toEqual([bob])
     })
 
+    it('answers the linked people that the tests of the People page read', async () => {
+      const [slack, telegram, teams] = contract.linkedPeople.items as [
+        LinkedPerson,
+        LinkedPerson,
+        LinkedPerson,
+      ]
+      await insertUser(slack.name!, slack.email, slack.userId)
+      await insertUser(teams.name!, teams.email, teams.userId)
+      for (const person of [slack, teams]) {
+        const account = {
+          userId: person.userId,
+          medium: person.medium as 'slack' | 'teams',
+          account: person.providerAccountId,
+          workspace: person.providerWorkspaceId!,
+        }
+        await insertAccount(account)
+        await linkIdentity({
+          ...account,
+          origin: person.linkedBy!,
+          createdAt: person.linkedSince,
+        })
+      }
+      await confirmTelegram({
+        userId: telegram.userId,
+        account: telegram.providerAccountId,
+        confirmedAt: telegram.linkedSince,
+      })
+
+      expect(await linkedPeople()).toEqual(contract.linkedPeople)
+    })
+
     it('lists a private chat confirmed on two bots in both channels', async () => {
       const ana = await insertUser('Ana', 'ana@example.test')
       await confirmTelegram({ userId: ana, account: '7001' })
@@ -636,7 +689,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
 
       const { items } = await linkedPeople()
       expect(items.map(item => item.userId)).toEqual([ana])
-      expect(Date.parse(items[0]!.linkedSince)).toBeGreaterThanOrEqual(before - 1000)
+      expect(Date.parse(String(items[0]!.linkedSince))).toBeGreaterThanOrEqual(before - 1000)
     })
   })
 
@@ -644,6 +697,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
     async function insertSender(params: {
       account: string
       medium?: 'slack' | 'teams'
+      workspace?: string
       channel?: string
       outcome?: 'provider_only' | 'no_user_match' | 'match_denied'
       matchedUserId?: string
@@ -659,7 +713,7 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         [
           ref(params.channel ?? CHANNEL),
           medium,
-          medium === 'slack' ? WORKSPACE : TENANT,
+          params.workspace ?? (medium === 'slack' ? WORKSPACE : TENANT),
           params.account,
           params.lastSeenAt,
           params.outcome ?? null,
@@ -773,6 +827,28 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         ],
         more: false,
       })
+    })
+
+    it('answers the senders that the tests of the People page read', async () => {
+      // The list ends 30 days ago, so the dates of the file move to the last days.
+      const items = contract.unlinkedSenders.items.map((item, index) => ({
+        ...item,
+        lastSeenAt: daysAgo(index + 1).toISOString(),
+      }))
+      for (const item of items) {
+        const user = item.matchedUser
+        if (user) await insertUser(user.name!, user.email, user.userId)
+        await insertSender({
+          account: item.providerAccountId,
+          medium: item.medium,
+          workspace: item.providerWorkspaceId,
+          outcome: item.outcome!,
+          matchedUserId: user?.userId,
+          lastSeenAt: new Date(item.lastSeenAt),
+        })
+      }
+
+      expect(await unlinkedSenders()).toEqual({ ...contract.unlinkedSenders, items })
     })
 
     it('leaves out a sender not seen for 30 days and one linked since through another channel', async () => {

@@ -5,6 +5,8 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import ExternalChannelPeoplePage from '../../app/communication-channels/[name]/people/page'
 import { setGlobalAuthErrorHandler } from '../../lib/api'
 import type { CommunicationChannelItem } from '../../lib/communicationChannels'
@@ -72,42 +74,26 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-function person(overrides: Partial<ExternalChannelLinkedPerson> = {}): ExternalChannelLinkedPerson {
-  return {
-    userId: 'user-1',
-    name: 'Person One',
-    email: 'one@example.com',
-    medium: 'slack',
-    providerWorkspaceId: 'T0EXAMPLE',
-    providerAccountId: 'U0EXAMPLE1',
-    linkedBy: 'email',
-    linkedSince: '2026-12-18T12:00:00.000Z',
-    ...overrides,
-  }
+/** control-api's test of the two lists gets the same answers from the routes. */
+const contract = JSON.parse(
+  readFileSync(resolve(__dirname, '../../../tests/contracts/external-channel-people.json'), 'utf8')
+) as {
+  linkedPeople: { items: ExternalChannelLinkedPerson[]; more: boolean }
+  unlinkedSenders: { items: ExternalChannelUnlinkedSender[]; more: boolean }
 }
 
-/** Telegram has no workspace, and only a code links its accounts. */
-const telegramPerson = () =>
-  person({
-    medium: 'telegram',
-    providerWorkspaceId: null,
-    providerAccountId: '7001',
-    linkedBy: 'code',
-  })
+/** The Slack person of the server's answer. */
+const person = (
+  overrides: Partial<ExternalChannelLinkedPerson> = {}
+): ExternalChannelLinkedPerson => ({ ...contract.linkedPeople.items[0], ...overrides })
 
-function sender(
+/** The Telegram person: no workspace, and linked by a code as every Telegram account. */
+const telegramPerson = () => contract.linkedPeople.items[1]
+
+/** The Slack sender without a match of the server's answer. */
+const sender = (
   overrides: Partial<ExternalChannelUnlinkedSender> = {}
-): ExternalChannelUnlinkedSender {
-  return {
-    medium: 'slack',
-    providerWorkspaceId: 'T0EXAMPLE',
-    providerAccountId: 'U0EXAMPLE7',
-    outcome: 'no_user_match',
-    matchedUser: null,
-    lastSeenAt: '2026-12-22T12:00:00.000Z',
-    ...overrides,
-  }
-}
+): ExternalChannelUnlinkedSender => ({ ...contract.unlinkedSenders.items[0], ...overrides })
 
 function details(
   spec: CommunicationChannelItem['spec'] = {
@@ -231,6 +217,40 @@ describe('ExternalChannelPeoplePage', () => {
     ])
     expect(screen.queryByText(/^Only the first/)).not.toBeInTheDocument()
     expect(screen.queryByRole('tab')).not.toBeInTheDocument()
+  })
+
+  it('shows every row of the answers that control-api gives', async () => {
+    const { linkedPeople, unlinkedSenders } = contract
+    await open(linkedPeople.items, unlinkedSenders.items)
+
+    const since = linkedPeople.items.map(item => day(item.linkedSince))
+    expect(cells(linkedTable())).toEqual([
+      ['Person One', 'one@example.com', 'Slack U0EXAMPLE1', 'Email', since[0]],
+      ['Person One', 'one@example.com', 'Telegram 7001', 'Code', since[1]],
+      [
+        'Person Two',
+        'two@example.com',
+        `Microsoft Teams ${linkedPeople.items[2].providerAccountId}`,
+        'Code',
+        since[2],
+      ],
+    ])
+    const seen = unlinkedSenders.items.map(item => day(item.lastSeenAt))
+    expect(cells(sendersTable())).toEqual([
+      ['Slack U0EXAMPLE7', 'No single active Evenfire user with this email', 'None', seen[0]],
+      [
+        'Slack U0EXAMPLE8',
+        'Matched an Evenfire user who could not use this channel',
+        'Person Two',
+        seen[1],
+      ],
+      [
+        `Microsoft Teams ${unlinkedSenders.items[2].providerAccountId}`,
+        TEAMS_NOT_ELIGIBLE,
+        'None',
+        seen[2],
+      ],
+    ])
   })
 
   it.each<[string, CommunicationChannelItem['spec'], string[], string]>([
@@ -420,7 +440,9 @@ describe('ExternalChannelPeoplePage', () => {
     )
 
     fireEvent.click(within(linkedTable()).getByText('Person One'))
-    expect(navigation.push.mock.calls).toEqual([['/users-and-teams/users/user-1/linked-accounts']])
+    expect(navigation.push.mock.calls).toEqual([
+      [`/users-and-teams/users/${person().userId}/linked-accounts`],
+    ])
 
     const outcome = 'Matched an Evenfire user who could not use this channel'
     expect(cells(sendersTable()).map(row => row.slice(1, 3))).toEqual([
