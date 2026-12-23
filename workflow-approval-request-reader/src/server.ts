@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import { isApprovalTextCommand } from './approvalTextCommand.js'
 import {
   type ChannelReaderHandoffResult,
   type SlackTargetHandoffContext,
@@ -14,12 +15,15 @@ import {
   SLACK_ACK_BUDGET_MS,
   SLACK_HANDOFF_RESERVE_MS,
   SLACK_LAST_RETRY_NUM,
+  TEAMS_THREAD_STATE_DEADLINE_MS,
   config,
 } from './config.js'
 import {
   type SlackTargetMessageResult,
   type SlackThreadState,
   type TeamsTargetMessageResult,
+  type ThreadState,
+  recordTeamsThreadParticipation,
   resolveTeamsTarget,
   sendSlackTargetMessage,
   sendTeamsTargetMessage,
@@ -42,6 +46,9 @@ import {
   normalizeTeamsFileConsent,
   slackEventIsVerifyCommand,
   slackEventReadsBotUserId,
+  teamsAction,
+  teamsActivityId,
+  teamsConversationMessageId,
   teamsSourceMessageId,
 } from './decisionHandler.js'
 import { readerLogger } from './logger.js'
@@ -52,8 +59,14 @@ import {
 } from './mcpHostClient.js'
 import { slackEditCheck, slackEventFields, slackEventIsInThread } from './slackEventFields.js'
 import { mentionsOwnBot, scanSlackMentions, withoutOwnMentions } from './slackMention.js'
+import {
+  type TeamsThreadQuestion,
+  planTeamsActivity,
+  teamsMessageIsForBot,
+  teamsQuestionIsOptional,
+} from './teamsAddressing.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
-import { isToolApprovalActionValue } from './toolApprovalAction.js'
+import { teamsNaming } from './teamsNaming.js'
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
@@ -66,6 +79,7 @@ type RequestStage =
   | 'provider_auth'
   | 'parse'
   | 'normalize'
+  | 'thread_participation'
   | 'mcp_host'
   | 'slack_handoff'
   | 'background_message'
@@ -79,10 +93,6 @@ let rateLimitSweepAt = 0
 // write no entry: every usable Slack delivery is handed off, and channel-reader decides
 // whether its event was already accepted.
 const processedProviderEvents = new Map<string, number>()
-const TEAMS_WORKFLOW_APPROVAL_ACTION_RE =
-  /^(?:approve|deny|approved|denied|reject|rejected):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?::sandbox-recipes\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)?(?::[0-9a-f]{16})?$/i
-const TEAMS_COMPACT_WORKFLOW_APPROVAL_ACTION_RE =
-  /^(?:a|d):[A-Za-z0-9_-]{22}:(?:~[0-9a-f]{16}|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9a-f]{16})?$/i
 
 type SlackTargetContext = SlackTargetHandoffContext
 type TeamsTargetContext = TeamsTargetHandoffContext & {
@@ -257,26 +267,7 @@ function teamsWorkspaceFromPayload(payload: unknown): string | null {
   return asString(tenant.id) || asString(conversation.tenantId) || null
 }
 
-function teamsConversationType(payload: unknown): string | null {
-  return asString(asRecord(asRecord(payload).conversation).conversationType) || null
-}
-
-function teamsActivityId(payload: unknown): string | null {
-  return asString(asRecord(payload).id) || null
-}
-
-function teamsConversationMessageId(payload: unknown): string | null {
-  const conversationId = asString(asRecord(asRecord(payload).conversation).id)
-  const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
-  if (!match?.[1]) return null
-  try {
-    return decodeURIComponent(match[1])
-  } catch {
-    return match[1]
-  }
-}
-
-function teamsReplyToMessageId(payload: unknown): string | null {
+function teamsReplyToMessageId(payload: unknown): string {
   const body = asRecord(payload)
   const channelData = teamsChannelData(payload)
   return (
@@ -288,53 +279,27 @@ function teamsReplyToMessageId(payload: unknown): string | null {
   )
 }
 
-function teamsMessageHasMention(payload: unknown): boolean {
-  const body = asRecord(payload)
-  if (/<at>.*?<\/at>/i.test(asString(body.text))) return true
-  const entities = Array.isArray(body.entities) ? body.entities : []
-  return entities.some(entity => asString(asRecord(entity).type).toLowerCase() === 'mention')
-}
-
-function teamsActionValue(payload: unknown): string {
-  const body = asRecord(payload)
-  const value = asRecord(body.value)
-  const direct = asString(value.action) || asString(value.value)
-  if (direct) return direct
-  const teams = asRecord(value.msteams)
-  const nestedValue = asRecord(teams.value)
-  return asString(nestedValue.action) || asString(teams.text) || asString(body.text)
-}
-
 /**
- * A run-id download click (`workflow_result_run:<uuid>`). Teams sends it as a
- * `messageBack` activity without a mention, so it passes the filter that otherwise
- * needs a mention outside a personal chat (`teamsCanUseMessage`).
+ * Asks control-api for the bot's state in the message's thread. `failed` is true when
+ * there is no answer and the message needs one: it names another bot, or does not name
+ * this one. A message that names only this bot goes on without the state.
  */
-function teamsIsWorkflowResultAction(payload: unknown): boolean {
-  return /^workflow_result_run:[0-9a-f-]{36}$/i.test(teamsActionValue(payload))
-}
-
-export function teamsIsToolApprovalAction(payload: unknown): boolean {
-  return isToolApprovalActionValue(teamsActionValue(payload))
-}
-
-function teamsIsWorkflowApprovalAction(payload: unknown): boolean {
-  const value = teamsActionValue(payload)
-  return (
-    TEAMS_WORKFLOW_APPROVAL_ACTION_RE.test(value) ||
-    TEAMS_COMPACT_WORKFLOW_APPROVAL_ACTION_RE.test(value)
-  )
-}
-
-/**
- * A Teams activity the reader acts on: an `invoke` (a card button), a message in a
- * personal chat, or a message that carries a mention of anyone (`teamsMessageHasMention`
- * does not check whose). The stored `replyOnlyWhenMentioned` is not read.
- */
-function teamsCanUseMessage(payload: unknown): boolean {
-  const type = asString(asRecord(payload).type)
-  if (type === 'invoke') return true
-  return teamsConversationType(payload) === 'personal' || teamsMessageHasMention(payload)
+async function readTeamsThreadState(
+  cfg: typeof config,
+  targetId: string,
+  question: TeamsThreadQuestion,
+  deadline: number
+): Promise<{ failed: boolean; threadState: ThreadState | null }> {
+  if (question.teamGroupId === null) {
+    log.warn('teams channel message without a team group id', { targetId })
+  }
+  const answer = await recordTeamsThreadParticipation(cfg, {
+    targetId,
+    ...question,
+    waitMs: deadline - Date.now(),
+  })
+  if (answer.ok) return { failed: false, threadState: answer.threadState }
+  return { failed: !teamsQuestionIsOptional(question), threadState: null }
 }
 
 function isSlackEventCallback(payload: unknown): boolean {
@@ -344,10 +309,6 @@ function isSlackEventCallback(payload: unknown): boolean {
 function isSlackBlockActions(payload: unknown): boolean {
   return asString(asRecord(payload).type) === 'block_actions'
 }
-
-const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
-  /^[\\/](?:approve|deny)\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * The text a command is read from: the message text with every mention of
@@ -371,28 +332,12 @@ function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boole
   return mentionsOwnBot(slackEventFields(payload).text, botUserId)
 }
 
-/**
- * The text approval commands channel-reader acts on, read from the command text:
- * the six fixed commands, and `/approve <workflow>` or `/deny <workflow>` (with
- * `\` in place of `/`) where the workflow name is neither `always` nor a UUID.
- */
+/** True when the command text is a text approval command (`isApprovalTextCommand`). */
 export function slackEventIsInlineApprovalCommand(
   payload: unknown,
   botUserId: string | null
 ): boolean {
-  const text = slackCommandText(payload, botUserId).toLowerCase()
-  if (
-    text === '/approve' ||
-    text === '/approve always' ||
-    text === '/deny' ||
-    text === '\\approve' ||
-    text === '\\approve always' ||
-    text === '\\deny'
-  ) {
-    return true
-  }
-  const target = SLACK_APPROVAL_COMMAND_WITH_TARGET_RE.exec(text)?.[1]
-  return !!target && target !== 'always' && !UUID_RE.test(target)
+  return isApprovalTextCommand(slackCommandText(payload, botUserId))
 }
 
 /**
@@ -882,7 +827,9 @@ export function createServer(cfg = config): http.Server {
   return http.createServer(async (req, res) => {
     // A Slack request is answered within SLACK_ACK_BUDGET_MS of its arrival, before
     // Slack's own 3-second acknowledgement limit. Other media do not read it.
-    const slackDeadline = Date.now() + SLACK_ACK_BUDGET_MS
+    const arrivedAt = Date.now()
+    const slackDeadline = arrivedAt + SLACK_ACK_BUDGET_MS
+    const teamsThreadStateDeadline = arrivedAt + TEAMS_THREAD_STATE_DEADLINE_MS
     let stage: RequestStage = 'route'
     let medium = ''
     try {
@@ -928,23 +875,27 @@ export function createServer(cfg = config): http.Server {
         writeJson(res, auth.status, { error: auth.error })
         return
       }
-      // No request consumes a rate-limit bucket before it authenticates. A Teams or
-      // Telegram request consumes once, here, whatever the reader then does with it. Its
-      // key is the Teams target that resolved and authenticated, or the medium for
-      // Telegram, whose single webhook secret names no target.
-      if (medium === 'teams' || medium === 'telegram') {
-        let rateLimitKey: string
-        if (medium === 'teams' && auth.teamsTarget) {
-          rateLimitKey = `teams:${auth.teamsTarget.targetId}`
-        } else if (medium === 'telegram') {
-          rateLimitKey = 'telegram'
-        } else {
-          throw new Error('rate_limit_key_without_authenticated_target')
-        }
-        if (!rateLimitAllowed(cfg, rateLimitKey)) {
-          writeJson(res, 429, { error: 'rate_limited' })
-          return
-        }
+      // No request consumes a rate-limit bucket before it authenticates. A Telegram
+      // request consumes once, here, whatever the reader then does with it. Its key is the
+      // medium, because the single webhook secret names no target.
+      if (medium === 'telegram' && !rateLimitAllowed(cfg, 'telegram')) {
+        writeJson(res, 429, { error: 'rate_limited' })
+        return
+      }
+      // A Teams request consumes its target's bucket once, and only where the reader acts
+      // on it: right before a hand-off or a decision submission, and before the seen mark,
+      // so a refused activity is handled when it is delivered again. A mention that opens a
+      // thread consumes it earlier, before control-api is asked: the question records the
+      // follow-up, which a refused mention must not start. Activities the reader ignores
+      // spend nothing, except such a mention without any other content.
+      let teamsRateLimitCharged = false
+      const teamsRateLimited = (): boolean => {
+        if (!auth.teamsTarget) throw new Error('teams_rate_limit_without_authenticated_target')
+        if (teamsRateLimitCharged) return false
+        teamsRateLimitCharged = true
+        if (rateLimitAllowed(cfg, `teams:${auth.teamsTarget.targetId}`)) return false
+        writeJson(res, 429, { error: 'rate_limited' })
+        return true
       }
       // A Slack request consumes its channel's bucket after authentication, once, and only
       // where the reader acts on it: right before a handoff or a decision submission. The
@@ -1018,6 +969,7 @@ export function createServer(cfg = config): http.Server {
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
+          if (teamsRateLimited()) return
           if (
             !markProviderEventSeen(
               auth.teamsTarget.communicationChannelRef,
@@ -1045,6 +997,41 @@ export function createServer(cfg = config): http.Server {
             })
           writeJson(res, 200, { ok: true })
           return
+        }
+        const plan = planTeamsActivity(payload)
+        if (plan.kind === 'ignored') {
+          writeJson(res, 200, { ok: true, ignored: true })
+          return
+        }
+        if (plan.kind === 'invalid') {
+          writeJson(res, 400, { error: 'invalid_decision_payload' })
+          return
+        }
+        if (plan.kind === 'message') {
+          let threadState: ThreadState | null = null
+          if (plan.thread !== null) {
+            if (plan.thread.opensThread && teamsRateLimited()) return
+            stage = 'thread_participation'
+            const read = await readTeamsThreadState(
+              cfg,
+              auth.teamsTarget.targetId,
+              plan.thread,
+              teamsThreadStateDeadline
+            )
+            if (read.failed) {
+              writeJson(res, 502, { error: 'teams_thread_participation_failed' })
+              return
+            }
+            threadState = read.threadState
+          }
+          // No `await` from here to the start of the hand-off or the submission: the
+          // seen mark and the act, and the charge unless it was made above, are one step
+          // for overlapping deliveries.
+          stage = 'normalize'
+          if (!teamsMessageIsForBot(plan, threadState)) {
+            writeJson(res, 200, { ok: true, ignored: true })
+            return
+          }
         }
       }
       if (medium === 'slack' && auth.slackTarget) {
@@ -1304,10 +1291,7 @@ export function createServer(cfg = config): http.Server {
         const enrollment = normalizeProviderEnrollment(medium, payload)
         if (enrollment) {
           if (medium === 'teams' && auth.teamsTarget) {
-            if (!teamsCanUseMessage(payload)) {
-              writeJson(res, 200, { ok: true, ignored: true })
-              return
-            }
+            if (teamsRateLimited()) return
             if (
               enrollment.providerEventId &&
               !markProviderEventSeen(
@@ -1349,19 +1333,11 @@ export function createServer(cfg = config): http.Server {
           return
         }
         if (medium === 'teams' && auth.teamsTarget) {
-          const isWorkflowApprovalAction = teamsIsWorkflowApprovalAction(payload)
-          const message = isWorkflowApprovalAction
-            ? null
-            : normalizeProviderMessage(medium, payload)
+          // Null for a workflow decision, which is submitted below, and for a message
+          // without text or attachment.
+          const message = normalizeProviderMessage(medium, payload)
           if (message) {
-            if (
-              !teamsCanUseMessage(payload) &&
-              !teamsIsWorkflowResultAction(payload) &&
-              !teamsIsToolApprovalAction(payload)
-            ) {
-              writeJson(res, 200, { ok: true, ignored: true })
-              return
-            }
+            if (teamsRateLimited()) return
             if (
               !markProviderEventSeen(
                 auth.teamsTarget.communicationChannelRef,
@@ -1373,7 +1349,12 @@ export function createServer(cfg = config): http.Server {
             }
             stage = 'background_message'
             const teamsTarget = auth.teamsTarget
-            void handoffTeamsMessageToChannelReader(cfg, teamsTarget, message)
+            void handoffTeamsMessageToChannelReader(
+              cfg,
+              teamsTarget,
+              message,
+              teamsNaming(payload).named
+            )
               .then(async result => {
                 if (!result.ok) {
                   log.warn('teams message handoff failed', {
@@ -1421,6 +1402,11 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true })
             return
           }
+          if (asString(asRecord(payload).type) === 'message' && !teamsAction(payload)) {
+            // Only the bot's mention: there is nothing to answer.
+            writeJson(res, 200, { ok: true, ignored: true })
+            return
+          }
         }
       }
       const command = normalizeProviderDecision(medium, payload)
@@ -1453,6 +1439,7 @@ export function createServer(cfg = config): http.Server {
       }
 
       if (medium === 'teams' && auth.teamsTarget) {
+        if (teamsRateLimited()) return
         stage = 'background_message'
         submitTeamsDecisionInBackground(
           cfg,

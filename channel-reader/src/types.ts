@@ -6,6 +6,12 @@ import type {
   SlackContextRawMessage,
   SlackContextUserAccount,
 } from './slackContextRead'
+import type {
+  SlackMention,
+  SlackNameFacts,
+  SlackNameRequest,
+  SlackUserLookupBudget,
+} from './slackNames'
 
 /**
  * Telegram channel configuration.
@@ -329,7 +335,8 @@ export interface Message {
   rawData?: Record<string, unknown>
   /**
    * Whether the message addresses the bot of the receiving CommunicationChannel.
-   * Slack: as reported by the approval reader's hand-off. Telegram groups and
+   * Slack and Teams: as reported by the approval reader's hand-off; absent when
+   * a Teams hand-off has no boolean for it. Telegram groups and
    * supergroups: set by `buildTelegramOperationalMessage` for approval commands.
    * Kept off providerIdentity, which is forwarded verbatim to mcp-host.
    */
@@ -348,6 +355,15 @@ export interface Message {
   slackMessageTs?: string
   /** The Slack context read's body, sent to mcp-host as `channelContext`. */
   channelContext?: SlackChannelContextV1
+  /**
+   * Slack only: the sender's label; when it differs from `content`, that text
+   * with its mentions replaced by names; and what each mention shown by name
+   * is, when there is one. Sent to mcp-host beside `sender` and `content`,
+   * which stay as Slack sent them.
+   */
+  senderName?: string
+  readableContent?: string
+  mentions?: SlackMention[]
   /**
    * Telegram only: the forum topic the message was sent in, which is its
    * `message_thread_id` when `is_topic_message` is true. Absent for every
@@ -520,7 +536,7 @@ export interface ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<void>
 
-  /** Slack only: post a message visible solely to `userId`. Rejects when it was not posted. */
+  /** Slack and Teams: post a message visible solely to `userId`. Rejects when it was not posted. */
   sendEphemeral?(channelId: string, userId: string, content: string): Promise<void>
 
   /**
@@ -568,16 +584,25 @@ export interface ChannelAdapter {
   /**
    * Slack only: `users.info` for the senders a context read left
    * unclassified. Cached answers are given for every id; at most
-   * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ other ids, the first in the order
-   * given, are asked, and an id past that cap has no key (C-UI1). An answer is
+   * `budget.remaining` other ids, the first in the order given, are asked, and
+   * an id past that has no key (C-UI1). Each call takes one from the budget, and
+   * a failed or unanswered one sets `budget.stopped`. An answer is
    * `null` when Slack does not show the user. An id whose call Slack did not
    * answer (a rate limit, a timeout or network error, an HTTP 5xx), or that was
    * not asked after a failed call, has no key either. Rejects when a lookup
    * fails in any other way.
    */
   readUserAccounts?(
-    userIds: readonly string[]
+    userIds: readonly string[],
+    budget: SlackUserLookupBudget
   ): Promise<Map<string, SlackContextUserAccount | null>>
+
+  /**
+   * Slack only: the names of people and channels, for one delivery, what each
+   * account is, and the adapter's own user id. Never rejects and returns within
+   * its deadline; an id without an answer has no key.
+   */
+  lookUpNames?(request: SlackNameRequest, budget: SlackUserLookupBudget): Promise<SlackNameFacts>
 
   /**
    * Whether the adapter can send: a synchronous read of its own connection

@@ -78,10 +78,9 @@ binary and login works without them. An `Azure CLI: not installed` line in
    80 characters is accepted, matching what the CRD and the API allow. Avoid
    quotes and shell metacharacters, since the name is interpolated into the
    command you are about to copy.
-5. There is no reply-behavior choice: in a channel or a group chat the bot
-   answers only a message that carries a mention; in a personal chat it answers
-   every message. With resource-specific consent a message that mentions someone
-   else also reaches the bot.
+5. There is no reply-behavior choice. The bot answers every message of a 1:1
+   chat, and in a channel or a group chat it answers when it is addressed; see
+   [Who is answered](#who-is-answered).
 
 The panel now shows the `teams app create` command with your endpoint filled in.
 Copy it and run it. The same command is available later on the channel's edit
@@ -311,19 +310,46 @@ Until the account is linked, the agent will not act on your messages.
 3. Copy the code it shows.
 4. Open the conversation you want to connect. For a channel, add the bot to it
    first.
-5. Send the verification command:
-   - Direct message: `verify 123456`
-   - Channel: `@YourBot verify 123456`
+5. Send the verification command, with nothing else in the message:
+   - 1:1 chat: `verify 123456`
+   - Channel or group chat: `@YourBot verify 123456`
+
+In a channel or a group chat the code needs the bot's name in the message
+itself. Quoting one of the bot's messages is not enough, and neither is writing
+in a thread the bot follows. A code sent without the bot's name, or next to a
+mention of someone else, is ignored: the bot does not reply, and the code does
+not reach the agent.
 
 The bot replies `Teams identity confirmed.` and the account shows as connected.
 The code expires, so if it lapses, start the connection again rather than
 resending the old one.
 
-If the bot cannot recognize or find a link for your account, it replies once
-explaining that it cannot accept messages from that account and pointing you to
-**Connect Teams**. That reply is
-threaded under your message, and you get it at most once per conversation per
+If the bot cannot recognize or find a link for your account, it tells you that
+it cannot accept messages from that account and points you to **Connect Teams**.
+In a channel or a group chat only you see that notice, in the thread or chat
+where you wrote; in a 1:1 chat it is a normal message. You get it at most once
+per conversation per day. If your account is linked but you have no access to
+the bot in that conversation, the notice says to ask your admin for access, and
+it is private in the same way.
+
+If Teams refuses to deliver the private notice, the bot posts one public
+message in the same place instead:
+
+> I can't accept messages from this account. If you think that is wrong, contact your administrator.
+
+It gives no reason and no profile link, and it is posted at most once per
+conversation per day, however many people it applies to. When Teams does not say
+whether the private notice was delivered (a timeout or a server error), the bot
+posts nothing in public, and you get no second notice in that conversation for a
 day.
+
+When the bot cannot check your access at that moment, it says so:
+
+> Messages and button clicks sent here are not reaching the assistant right now. Wait a minute, then try again. If this keeps happening, contact your administrator.
+
+In a channel or a group chat only you see it, at most once a minute; in a 1:1
+chat it is a normal message. If Teams refuses to deliver it in private, the bot
+posts the same text in public, at most once a minute per conversation.
 
 ### Links without a conversation
 
@@ -346,14 +372,120 @@ tenant. Retiring the user ends it as well.
 
 ## Talk to the agent
 
-Message the bot. In a channel or a group chat the bot answers only a message
-that carries a mention; in a personal chat it answers every message. With
-resource-specific consent a message that mentions someone else also reaches the
-bot. In a channel the reply arrives in a thread. Tool progress appears as the
-agent works, and a failed tool renders as a short sentence rather than a raw
+Message the bot in a 1:1 chat, or mention it in a channel or a group chat. In a
+channel the reply arrives in a thread. Tool progress appears as the agent works, and a failed tool renders as a short sentence rather than a raw
 error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`
 The full error goes to the logs, not to chat.
+
+### Who is answered
+
+| Where you write          | The bot answers                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------- |
+| 1:1 chat                 | Every message.                                                                         |
+| Channel, a new post      | A post that mentions the bot, anywhere in the text.                                    |
+| Channel, inside a thread | A reply that mentions the bot, and the replies in a thread that the bot follows alone. |
+| Group chat               | A message that mentions the bot, or that quotes one of the bot's messages.             |
+
+Only a mention of this bot counts. A message that mentions a person, a team or
+another bot does not address it. The agent reads those other names as `@Name`.
+When you quote a message, the agent gets what you typed, not the quoted text.
+A message that holds only the bot's mention gets no answer.
+
+**The bot follows a channel thread** once a person who has access to the bot
+mentions it there, or when people reply under a post the bot wrote. From then
+on, replies in that thread need no mention. A mention by a person without access
+does not make the bot follow the thread. If the message holds more than the
+mention, that person can get the notice described under
+[Confirm your Teams identity](#confirm-your-teams-identity). An approval command
+or a `verify` code does not make the bot follow a thread, although it mentions
+the bot. A mention with nothing else in the message does.
+
+If Evenfire cannot check the person's access or record the mention in time, a
+message that names no other bot is still handled, but the bot may not follow the
+thread. A later mention by a person with access makes the bot follow it.
+
+**Naming another bot stops the follow-up.** Once a message in a thread the bot
+follows names another bot, the thread is shared: that message is answered only
+if it also mentions this bot, and from then on every reply in the thread needs a
+mention. This holds whoever writes the message, with or without access to the
+bot. A first message that mentions this bot and another bot starts the thread
+already shared. The thread stays shared for good. A thread is also shared when
+two bots that are both connected to this Evenfire installation follow it.
+Another bot that was named before this bot joined the thread, or while Evenfire
+was still checking the mention that makes it join, does not count. If
+the message that names the other bot could not be processed and Teams does not
+deliver it again, the thread is not shared, and the bot goes on answering
+replies there until another bot is named again.
+
+The bot does not follow a group chat. Each message there needs a mention or a
+quote.
+
+Replies without a mention, and quotes in a group chat, reach the bot only after
+you add the permissions of the next section. Without them Teams delivers only
+1:1 messages, messages that mention the bot, and button presses.
+
+### Let the bot receive messages that do not mention it
+
+Two resource-specific application permissions make Teams deliver the messages
+that do not mention the bot. Each one applies only to a team or chat where the
+app is installed and where someone accepted it:
+
+| Permission                  | What the app receives                                    |
+| --------------------------- | -------------------------------------------------------- |
+| `ChannelMessage.Read.Group` | Every message people write in the channels of that team. |
+| `ChatMessage.Read.Chat`     | Every message people write in that group chat.           |
+
+Teams does not deliver messages that other bots write. The first permission also
+lets control-api ask Microsoft Graph who wrote the first message of a thread,
+which is how the bot recognizes a thread under its own post. Messages that do
+not address the bot are not sent to the agent.
+
+**Add them only after the release that supports them is deployed on every
+service.** See [Upgrade order](#upgrade-order). An older reader takes a mention
+of anybody for a mention of the bot, so with the permissions on it would act on
+messages meant for others.
+
+1. Add both permissions to the app manifest, in
+   `authorization.permissions.resourceSpecific`. Keep the entries that are
+   already there:
+
+   ```json
+   {
+     "authorization": {
+       "permissions": {
+         "resourceSpecific": [
+           { "name": "ChannelMessage.Read.Group", "type": "Application" },
+           { "name": "ChatMessage.Read.Chat", "type": "Application" }
+         ]
+       }
+     }
+   }
+   ```
+
+   Edit the manifest in the
+   [Developer Portal](https://dev.teams.microsoft.com/apps), under Configure >
+   **App package editor**. You can also add them there under Configure >
+   **Permissions**: the first one in **Team permissions**, the second one in
+   **Chat/Meeting permissions**
+   ([Microsoft's steps](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/enable-receive-all-chat-messages#update-permissions-by-using-developer-portal)).
+   Microsoft also requires `webApplicationInfo.id` to be
+   the app's `CLIENT_ID`; see
+   [Declare RSC permission requirements](https://learn.microsoft.com/en-us/microsoftteams/platform/graph-api/rsc/declare-resource-specific-consent-requirements).
+
+2. Raise the manifest `version` and publish or upload the new version the same
+   way you installed the app. An installed app keeps the manifest it was
+   installed with, so the permissions need a new app version.
+3. **In each team and in each group chat, someone there accepts the update.**
+   Microsoft lets a team owner or member accept for a team and a chat member
+   accept for a chat, unless a policy of your organization restricts it. Until
+   someone accepts, that team or chat keeps working as before: only messages
+   that mention the bot arrive.
+
+After that, `webhook-proxy` receives every message of those teams and chats, and
+its limits count them all. For busy teams, read
+[Microsoft Teams volume](../../webhook-proxy/README.md#microsoft-teams-volume)
+before you add the permissions.
 
 ## Approvals over Teams
 
@@ -372,17 +504,62 @@ where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
 channel cap.
 
 When a workflow needs a decision, an approval card arrives in the conversation.
-Choosing an option records the decision and the agent continues.
+Choosing an option records the decision and the agent continues. The buttons
+work everywhere without a mention.
+
+A typed command also decides: `/approve`, `/approve always`, `/deny`,
+`/approve <workflow>` and `/deny <workflow>`, or the same with a backslash
+(`\approve`). In a 1:1 chat type the command alone. In a channel or a group chat
+the message needs the bot's name, also in a thread the bot follows:
+`@YourBot /approve`. In a group chat, quoting one of the bot's messages names it
+too. Apart from that mention or quote, the message must hold nothing but the
+command: with a mention of a person or of another bot it is ordinary text and
+decides nothing.
+
+Without the bot's name, a command in a channel or a group chat decides nothing,
+and a linked sender with access gets this reply:
+
+> Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve
+
+Every Evenfire bot that receives the command replies this way, and none acts on
+a command meant for another one. For that reason the approval messages in
+channels and group chats ask you to use the buttons and do not suggest a
+command. The prompt of a scheduled task still suggests `/approve`; in a channel
+or a group chat, write the bot's name before it.
 
 Approving with an "always" option is sticky for that tool. A later run will not
 prompt again until the decision is cleared, which looks like a broken approval
 flow when it is not.
 
-## Upgrading and rolling back
+## Upgrade order
+
+The release that adds [thread follow-ups](#who-is-answered) is deployed in this
+order: control-api, `workflow-approval-request-reader` (the reader), then
+`channel-reader` and `mcp-host`, and last the two app permissions. This is not
+the order of a Slack release, where `channel-reader` goes before the reader. If
+a team or chat has already accepted the permissions, `channel-reader` and
+`mcp-host` go before the reader here too. The reasons, and how to check that
+every Host has rolled, are in
+[Teams thread follow-ups rollout order](../deploy/releases-and-upgrades.md#teams-thread-follow-ups-rollout-order).
 
 A Teams channel stored with `replyOnlyWhenMentioned: false` ("All messages")
-now answers only a message that carries a mention in a channel or group chat,
-and every message in a personal chat.
+follows the same rule as every other channel (see
+[Who is answered](#who-is-answered)); the stored value no longer decides.
+
+## Rolling back
+
+**Once a team or a chat has accepted the permissions, do not roll back to a
+version from before thread follow-ups. Fix the defect forward.** The permissions
+stay on when the services are rolled back, so the previous version receives
+every message. That version takes a mention of anybody for a mention of the bot
+and removes all mentions from the text, so `@OtherBot /approve` would decide an
+approval of this bot, although the command was meant for the other one. Rolling
+back only `channel-reader` is not safe either: the reader of this release hands
+it a bare `/approve`, and the previous `channel-reader` decides it.
+
+While nobody has accepted the permissions, you can roll that release back in the
+reverse order: `channel-reader` and `mcp-host`, then the reader, then
+control-api.
 
 Before rolling the reader back to a version from before the release that adds
 Slack threads, set `replyOnlyWhenMentioned: true` on every Slack and Teams

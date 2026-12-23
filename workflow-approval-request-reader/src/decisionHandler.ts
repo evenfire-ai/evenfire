@@ -4,6 +4,7 @@ import {
   ownMentionLengthAt,
   withoutLeadingOwnMention,
 } from './slackMention.js'
+import { teamsCleanText, teamsNaming, teamsTextWithoutMentions } from './teamsNaming.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 export type ApprovalDecision = 'approve' | 'deny'
@@ -184,13 +185,15 @@ function teamsConversationId(payload: unknown): string {
   return asString(asRecord(asRecord(payload).conversation).id)
 }
 
-function teamsConversationMessageId(payload: unknown): string {
+/** The `;messageid=` value of the conversation id: the root of the message's thread. */
+export function teamsConversationMessageId(payload: unknown): string {
   const conversationId = teamsConversationId(payload)
   const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
   if (!match?.[1]) return ''
   try {
     return decodeURIComponent(match[1])
   } catch {
+    // Not percent-encoded: the value is the id itself.
     return match[1]
   }
 }
@@ -232,7 +235,7 @@ function teamsUserId(payload: unknown): string {
   return asString(asRecord(asRecord(payload).from).id)
 }
 
-function teamsActivityId(payload: unknown): string {
+export function teamsActivityId(payload: unknown): string {
   return asString(asRecord(payload).id)
 }
 
@@ -381,20 +384,12 @@ function teamsServiceUrl(payload: unknown): string {
   return asString(asRecord(payload).serviceUrl)
 }
 
-function stripTeamsMentions(text: string): string {
-  return text
-    .replace(/<at>.*?<\/at>/gi, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+function teamsIsInvoke(payload: unknown): boolean {
+  return asString(asRecord(payload).type) === 'invoke'
 }
 
-function teamsText(payload: unknown): string {
-  return stripTeamsMentions(asString(asRecord(payload).text))
-}
-
-/** The action a pressed card button carries in `value`; empty for a typed message. */
-function teamsPressedAction(payload: unknown): string {
+/** What a card's button sent in `value`, whether or not it is an action of ours. */
+function teamsPressedContent(payload: unknown): string {
   const value = asRecord(asRecord(payload).value)
   const teams = asRecord(value.msteams)
   const nestedValue = asRecord(teams.value)
@@ -406,21 +401,60 @@ function teamsPressedAction(payload: unknown): string {
   )
 }
 
-function teamsActionValue(payload: unknown): string {
-  return teamsPressedAction(payload) || teamsText(payload)
+/** The text of an `invoke`, which no person types: what its button sent, else its text. */
+function teamsInvokeText(payload: unknown): string {
+  return teamsPressedContent(payload) || teamsTextWithoutMentions(payload)
 }
 
 /**
- * The id of the message an activity is about, to compare with the thread root: the pressed
- * card for a press, and the message itself for typed text. A press carries its card in
+ * True when the text is a value one of our buttons carries: a workflow decision, a tool
+ * approval or a result download. It does not say whether a button was pressed.
+ */
+export function isTeamsActionText(text: string): boolean {
+  return (
+    parseApprovalCommand(text) !== null ||
+    WORKFLOW_RESULT_RUN_ACTION_RE.test(text) ||
+    isToolApprovalActionValue(text)
+  )
+}
+
+/** The action value a pressed button carries, or '' when the activity is not a press. */
+export function teamsPressAction(payload: unknown): string {
+  const pressed = teamsPressedContent(payload)
+  return isTeamsActionText(pressed) ? pressed : ''
+}
+
+/**
+ * The action an activity asks for, or '' when it asks for none: the pressed one; else the
+ * typed one, only in a personal chat or when the message names this bot. The same value
+ * typed anywhere else is ordinary text. No person types an `invoke`, so its text needs no
+ * naming.
+ */
+export function teamsAction(payload: unknown): string {
+  const pressed = teamsPressAction(payload)
+  if (pressed) return pressed
+  let typed: string
+  if (teamsIsInvoke(payload)) {
+    typed = teamsInvokeText(payload)
+  } else {
+    const { kind, named } = teamsNaming(payload)
+    if (kind !== 'personal' && !named) return ''
+    typed = teamsCleanText(payload)
+  }
+  return isTeamsActionText(typed) ? typed : ''
+}
+
+/**
+ * The id of the message an activity is about, to compare with the thread root: the card
+ * for a pressed button, and the message itself for typed text. A press carries its card in
  * `replyToId`, and its own activity id names only the press, so the result is empty for a
  * press without `replyToId`. Typed text may also carry `replyToId`, which names another
- * message and is not used.
+ * message and is not used. A `message` whose `value` holds something other than an action
+ * is typed text; an `invoke` with any content in `value` comes from a card.
  */
 export function teamsSourceMessageId(payload: unknown): string {
-  return teamsPressedAction(payload)
-    ? asString(asRecord(payload).replyToId)
-    : teamsActivityId(payload)
+  const fromCard = teamsIsInvoke(payload) ? teamsPressedContent(payload) : teamsPressAction(payload)
+  return fromCard ? asString(asRecord(payload).replyToId) : teamsActivityId(payload)
 }
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -448,6 +482,8 @@ function teamsMessageIdentity(payload: unknown): {
   conversationId: string
   threadRootId: string
   replyToMessageId: string
+  /** `teamsAction`: what the activity decides or downloads is read here, never in `text`. */
+  action: string
   text: string
   activityId: string
   conversationType?: string | null
@@ -467,14 +503,8 @@ function teamsMessageIdentity(payload: unknown): {
   const conversationId = teamsConversationId(payload)
   const threadRootId = teamsThreadRootId(payload)
   const replyToMessageId = teamsReplyToMessageId(payload)
-  const actionValue = teamsActionValue(payload)
-  const text =
-    type === 'invoke' ||
-    parseApprovalCommand(actionValue) ||
-    WORKFLOW_RESULT_RUN_ACTION_RE.test(actionValue) ||
-    isToolApprovalActionValue(actionValue)
-      ? actionValue
-      : teamsText(payload)
+  const action = teamsAction(payload)
+  const text = action || (type === 'invoke' ? teamsInvokeText(payload) : teamsCleanText(payload))
   const activityId = teamsActivityId(payload)
   const serviceUrl = teamsServiceUrl(payload)
   if (
@@ -496,6 +526,7 @@ function teamsMessageIdentity(payload: unknown): {
     conversationId,
     threadRootId,
     replyToMessageId,
+    action,
     text,
     activityId,
     conversationType: teamsConversationType(payload),
@@ -504,6 +535,29 @@ function teamsMessageIdentity(payload: unknown): {
     teamsChannelId: teamsProviderTeamsChannelId(payload),
     serviceUrl,
   }
+}
+
+/** Who sent a Teams activity, with the values its hand-off to channel-reader carries. */
+export type TeamsSenderIdentity = {
+  providerUserId: string
+  /** The sender's directory id; null when the activity carries none. */
+  providerDirectoryUserId: string | null
+  /** The channel, or the whole conversation id when the activity names no channel. */
+  providerChannelId: string
+  serviceUrl: string
+}
+
+/** Null when the activity lacks something a Teams command needs (`teamsMessageIdentity`). */
+export function teamsSenderIdentity(payload: unknown): TeamsSenderIdentity | null {
+  const identity = teamsMessageIdentity(payload)
+  return (
+    identity && {
+      providerUserId: identity.userId,
+      providerDirectoryUserId: identity.directoryUserId,
+      providerChannelId: identity.channelId,
+      serviceUrl: identity.serviceUrl,
+    }
+  )
 }
 
 /** One forwarded message inside a Slack message: an attachment with `is_share: true`. */
@@ -721,13 +775,17 @@ function slackToolApprovalActionIdentity(payload: unknown): ReaderMessageCommand
   }
 }
 
-/** The first line of a forwarded block: the author label when the share carries one. */
+const SLACK_USER_ID = /^[UW][A-Z0-9]+$/
+
+/**
+ * The first line of a forwarded block. It names the author when the share carries a name.
+ * With a user id alone it carries a mention of that user, which channel-reader replaces
+ * with the name Slack gives. Any other author id says nothing to a reader and is left out.
+ */
 function slackShareHeader(share: SlackSharedMessage): string {
-  const label =
-    share.authorName && share.authorId
-      ? `${share.authorName} (${share.authorId})`
-      : share.authorName || share.authorId
-  return label ? `Forwarded message from ${label}:` : 'Forwarded message:'
+  if (share.authorName) return `Forwarded message from ${share.authorName}:`
+  if (SLACK_USER_ID.test(share.authorId)) return `Forwarded message from <@${share.authorId}>:`
+  return 'Forwarded message:'
 }
 
 /**
@@ -753,8 +811,7 @@ function slackConversationKind(channelId: string): SlackConversationKind {
  * The content handed off for a Slack message: the comment (the top-level text), then a
  * blank line and one block per forwarded message with text, in order, separated by blank
  * lines. Without a comment the content is the blocks alone. A block's header names the
- * author as `name (id)`, or whichever of the two the share carries, and drops the label
- * when it carries neither.
+ * author by name, by a mention when the share carries only a user id, or not at all.
  *
  * The comment is the text without the target's leading mention, whatever follows the
  * mention, so the `message` and the `app_mention` copy of one post hand off the same
@@ -899,7 +956,7 @@ export function normalizeSlackDecision(payload: unknown): ReaderDecisionCommand 
 export function normalizeTeamsDecision(payload: unknown): ReaderDecisionCommand | null {
   const identity = teamsMessageIdentity(payload)
   if (!identity) return normalizeGenericDecision('teams', payload)
-  const command = parseApprovalCommand(identity.text)
+  const command = parseApprovalCommand(identity.action)
   if (!command) return normalizeGenericDecision('teams', payload)
   return {
     medium: 'teams',
@@ -1088,7 +1145,7 @@ export function slackEventIsVerifyCommand(payload: unknown): boolean {
 function teamsDownloadActionIdentity(payload: unknown): ReaderMessageCommand | null {
   const identity = teamsMessageIdentity(payload)
   if (!identity) return null
-  const runMatch = identity.text.match(WORKFLOW_RESULT_RUN_ACTION_RE)
+  const runMatch = identity.action.match(WORKFLOW_RESULT_RUN_ACTION_RE)
   if (!runMatch) return null
   return {
     medium: 'teams',
@@ -1115,7 +1172,7 @@ export function normalizeTeamsMessage(payload: unknown): ReaderMessageCommand | 
 
   const identity = teamsMessageIdentity(payload)
   if (!identity) return null
-  if (parseApprovalCommand(identity.text)) return null
+  if (parseApprovalCommand(identity.action)) return null
   if (/^\/?verify\s+\d{6}$/i.test(identity.text)) return null
   const { attachments, attachmentErrors } = extractTeamsAttachments(
     payload,

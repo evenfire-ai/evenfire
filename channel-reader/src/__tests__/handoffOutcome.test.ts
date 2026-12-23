@@ -15,6 +15,7 @@ import {
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -199,6 +200,7 @@ async function harness(options: { withAdapter?: boolean } = {}) {
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: noSlackNames,
     fetchMessages: vi.fn(async () => []),
     // The Slack context read (PR11) of a mention finds an empty conversation.
     readHistory: vi.fn(async () => []),
@@ -307,6 +309,8 @@ function fakeAdapter(channelType: 'teams' | 'telegram'): ChannelAdapter {
     canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => `${channelType}-sent`),
+    // As the real adapters: Teams can post a message one person sees, Telegram cannot.
+    ...(channelType === 'teams' ? { sendEphemeral: vi.fn(async () => undefined) } : {}),
     editMessage: vi.fn(async () => undefined),
   }
 }
@@ -583,7 +587,10 @@ describe('authorization outcomes inside the job', () => {
         await t.reader.flushConversationQueues()
         return answer
       },
-      replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+      replies: () => [
+        ...vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+        ...vi.mocked(t.adapter.sendEphemeral!).mock.calls.map(call => String(call[2])),
+      ],
       unresolvedNotice:
         "I can't accept messages from this Teams account. Teams can recognize an already linked " +
         'organization account automatically; if it is not linked, open the profile UI, go to ' +
@@ -683,9 +690,9 @@ describe('authorization outcomes inside the job', () => {
   )
 
   // S202 (R110), the table's last row: an unresolved sender is a decision. The
-  // event gets a job mark and the notice is sent once (Slack sends it as an
-  // ephemeral message, Teams and Telegram with sendMessage). A Slack event also
-  // holds its accept mark, so its repeat is refused before the queue.
+  // event gets a job mark and the notice is sent once (Slack and a Teams channel
+  // show it to the sender alone, Telegram sends it with sendMessage). A Slack event
+  // also holds its accept mark, so its repeat is refused before the queue.
   it.each(columns)(
     'an unresolved sender ends the job with a job mark and one unresolved-sender notice (%s)',
     async (_column, build) => {

@@ -25,7 +25,13 @@ import {
 } from '../runtime/actionAuthority'
 import { serializeSessionKey } from '../session/types'
 import { parseChannelAttachmentMetaHeader } from './channelAttachmentIngest'
-import { validateChannelContext } from './channelContextValidation'
+import {
+  CHANNEL_MENTIONS_MAX,
+  CHANNEL_NAME_MAX_CODE_POINTS,
+  isChannelMentions,
+  isChannelName,
+  validateChannelContext,
+} from './channelContextValidation'
 import { getRuntimeCallerContext, runtimeActionTargetMatches } from './edgeRuntimeAuth'
 import { badRequest, json } from './httpUtils'
 import { READER_CHANNEL_REQUIRED_ERROR, readerChannelRefused } from './readerChannel'
@@ -547,6 +553,14 @@ export async function handleMessageRoute(
         badRequest(res, 'channelContext is not allowed on rpc channel')
         return
       }
+      if (message.senderName !== undefined || message.readableContent !== undefined) {
+        badRequest(res, 'senderName and readableContent are not allowed on rpc channel')
+        return
+      }
+      if (message.mentions !== undefined) {
+        badRequest(res, 'mentions is not allowed on rpc channel')
+        return
+      }
       const caller = getRuntimeCallerContext(req)
       if (caller?.caller === 'rpc-proxy' && caller.userId) {
         const metadata =
@@ -682,12 +696,12 @@ export async function handleMessageRoute(
           return
         }
       }
+      const fromSlackReader =
+        caller.caller === 'channel-reader' &&
+        message.channelType === 'slack' &&
+        Boolean(message.providerIdentity)
       if (message.channelContext !== undefined) {
-        if (
-          caller.caller !== 'channel-reader' ||
-          message.channelType !== 'slack' ||
-          !message.providerIdentity
-        ) {
+        if (!fromSlackReader) {
           badRequest(
             res,
             'channelContext is accepted only from channel-reader on a Slack message with providerIdentity'
@@ -697,6 +711,44 @@ export async function handleMessageRoute(
         const channelContext = validateChannelContext(message.channelContext)
         if (!channelContext.ok) {
           badRequest(res, channelContext.reason)
+          return
+        }
+      }
+      if (message.senderName !== undefined || message.readableContent !== undefined) {
+        if (!fromSlackReader) {
+          badRequest(
+            res,
+            'senderName and readableContent are accepted only from channel-reader on a Slack message with providerIdentity'
+          )
+          return
+        }
+        if (message.senderName !== undefined && !isChannelName(message.senderName)) {
+          badRequest(res, `senderName must have 1 to ${CHANNEL_NAME_MAX_CODE_POINTS} characters`)
+          return
+        }
+        if (
+          message.readableContent !== undefined &&
+          (typeof message.readableContent !== 'string' ||
+            !message.readableContent.trim() ||
+            !message.content.trim())
+        ) {
+          badRequest(res, 'readableContent must be a non-blank string beside a non-blank content')
+          return
+        }
+      }
+      if (message.mentions !== undefined) {
+        if (!fromSlackReader) {
+          badRequest(
+            res,
+            'mentions is accepted only from channel-reader on a Slack message with providerIdentity'
+          )
+          return
+        }
+        if (!isChannelMentions(message.mentions)) {
+          badRequest(
+            res,
+            `mentions must be at most ${CHANNEL_MENTIONS_MAX} mentions of a known kind`
+          )
           return
         }
       }

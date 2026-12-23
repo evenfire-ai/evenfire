@@ -1043,10 +1043,10 @@ describe('Slack message handoff intake', () => {
     expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     // The adapter has its shared Slack client, the files.info client (R2-L1),
-    // the thread status client and the context-read client (PR11 X2). The
-    // top-level mention reads its channel on the context-read client; the
-    // shared one never reads the conversation.
-    expect(slackState.instances).toHaveLength(4)
+    // the thread status client, the context-read client and the client that
+    // asks for names. The top-level mention reads its channel on the
+    // context-read client; the shared one never reads the conversation.
+    expect(slackState.instances).toHaveLength(5)
     const [shared, , , contextRead] = slackState.instances
     expect(contextRead!.conversations.history).toHaveBeenCalledTimes(1)
     expect(contextRead!.conversations.replies).not.toHaveBeenCalled()
@@ -1526,8 +1526,18 @@ describe('R2-L1 · Slack files.info runs on a bounded client', () => {
           rejectRateLimitedCalls: true,
         },
       ],
+      // The fifth client asks for the names of people and channels.
+      [
+        SLACK_TOKEN,
+        {
+          attachOriginalToWebAPIRequestError: false,
+          timeout: 3000,
+          retryConfig: { retries: 0 },
+          rejectRateLimitedCalls: true,
+        },
+      ],
     ])
-    expect(slackState.instances).toHaveLength(4)
+    expect(slackState.instances).toHaveLength(5)
     const [shared, fileInfo] = slackState.instances as [
       (typeof slackState.instances)[number],
       (typeof slackState.instances)[number],
