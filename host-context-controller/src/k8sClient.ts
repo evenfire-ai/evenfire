@@ -5934,6 +5934,7 @@ export function createMcpAuthorizationStore(provider: McpServerProvider): McpAut
           name: object.metadata.name,
           namespace: object.metadata.namespace ?? config.namespace,
           metadata: authorizationMetadata(object.metadata),
+          description: object.spec.description,
           mcpServers: [...object.spec.mcpServers],
         }
       } catch (error) {
@@ -5974,7 +5975,7 @@ export function createMcpAuthorizationStore(provider: McpServerProvider): McpAut
           remote: !!object.spec.remote?.baseUrl,
           // Transport quirk derived alongside remote (mini-spec 19 §D-8): the
           // resource advertised bearer_methods_supported:["body"]. Non-secret;
-          // projected omit-when-false to the inventory in listServers.
+          // projected omit-when-false to the inventory in readInventory.
           bearerInBody: !!object.spec.oauth?.bearerInBody,
           enabled: object.spec.enabled !== false,
           status,
