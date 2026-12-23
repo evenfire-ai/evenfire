@@ -185,13 +185,15 @@ function teamsConversationId(payload: unknown): string {
   return asString(asRecord(asRecord(payload).conversation).id)
 }
 
-function teamsConversationMessageId(payload: unknown): string {
+/** The `;messageid=` value of the conversation id: the root of the message's thread. */
+export function teamsConversationMessageId(payload: unknown): string {
   const conversationId = teamsConversationId(payload)
   const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
   if (!match?.[1]) return ''
   try {
     return decodeURIComponent(match[1])
   } catch {
+    // Not percent-encoded: the value is the id itself.
     return match[1]
   }
 }
@@ -233,7 +235,7 @@ function teamsUserId(payload: unknown): string {
   return asString(asRecord(asRecord(payload).from).id)
 }
 
-function teamsActivityId(payload: unknown): string {
+export function teamsActivityId(payload: unknown): string {
   return asString(asRecord(payload).id)
 }
 

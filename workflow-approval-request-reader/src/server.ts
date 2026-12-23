@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import { isApprovalTextCommand } from './approvalTextCommand.js'
 import {
   type ChannelReaderHandoffResult,
   type SlackTargetHandoffContext,
@@ -10,7 +11,6 @@ import {
   handoffTeamsFileConsentToChannelReader,
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
-import { isApprovalTextCommand } from './approvalTextCommand.js'
 import {
   SLACK_ACK_BUDGET_MS,
   SLACK_HANDOFF_RESERVE_MS,
@@ -47,6 +47,8 @@ import {
   slackEventIsVerifyCommand,
   slackEventReadsBotUserId,
   teamsAction,
+  teamsActivityId,
+  teamsConversationMessageId,
   teamsSourceMessageId,
 } from './decisionHandler.js'
 import { readerLogger } from './logger.js'
@@ -60,8 +62,6 @@ import { mentionsOwnBot, scanSlackMentions, withoutOwnMentions } from './slackMe
 import {
   type TeamsThreadQuestion,
   planTeamsActivity,
-  teamsActivityId,
-  teamsConversationMessageId,
   teamsMessageIsForBot,
   teamsQuestionIsOptional,
 } from './teamsAddressing.js'
