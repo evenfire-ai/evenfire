@@ -1808,6 +1808,36 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
     ])
   })
 
+  it('refuses to save a bot list that no Slack App Name would carry', async () => {
+    mockChannel(CHANNEL, {
+      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+    })
+    await renderLoadedPage()
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), {
+      target: { value: '@next_bot' },
+    })
+    selectProvider('Slack')
+    fireEvent.change(readableBotsInput(), { target: { value: 'U012AB3CD' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    expect(
+      await screen.findByText(
+        'The bots in "Other bots the app may read" are saved only with a Slack App Name. Enter the Slack App Name, or clear that list.',
+        { selector: '[role="alert"]' }
+      )
+    ).toBeVisible()
+    expect(api.apiSend).not.toHaveBeenCalled()
+
+    // The name in the text is the label of the field that lets the list be saved.
+    fireEvent.change(screen.getByLabelText(/Slack App Name/), { target: { value: 'Evenfire' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(putCalls()).toHaveLength(1))
+    expect(putCalls()[0][2].spec.slackSettings).toMatchObject({
+      botHandle: 'Evenfire',
+      readableExternalBots: ['U012AB3CD'],
+    })
+  })
+
   it('keeps a stored readable bot list when another field is saved', async () => {
     mockChannel(CHANNEL, {
       ...SLACK_CHANNEL_SPEC,

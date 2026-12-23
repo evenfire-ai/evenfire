@@ -59,6 +59,7 @@ import {
   hasSlackProviderConfig,
   hasSlackSpecConfig,
   hasTeamsConfigForRequestUrl,
+  slackReadableExternalBotIds,
   slackReadableExternalBotsError,
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
@@ -116,6 +117,9 @@ const CREDENTIALS_REQUEST_ERROR = 'The credentials request failed.'
 const SLACK_EMAIL_PERMISSION_SHAPE_ERROR = 'The permission response did not carry a state.'
 const SLACK_EMAIL_PERMISSION_REQUEST_ERROR = 'The permission request failed.'
 
+/** A save without Slack settings has no place for the bot list and would drop it. */
+const READABLE_BOTS_NEED_SLACK_APP =
+  'The bots in "Other bots the app may read" are saved only with a Slack App Name. Enter the Slack App Name, or clear that list.'
 /** Shown on the Slack tab, which lists no conversations. */
 const SLACK_CONVERSATIONS_TEXT = (
   <>
@@ -481,6 +485,8 @@ export default function EditCommunicationChannelPage() {
     if (spec.slackSettings) {
       const botsError = slackReadableExternalBotsError(nextDraft.slackReadableExternalBots)
       if (botsError) return botsError
+    } else if (slackReadableExternalBotIds(nextDraft.slackReadableExternalBots).length) {
+      return READABLE_BOTS_NEED_SLACK_APP
     }
 
     // Legacy email-only/providerless records remain editable through their URL.
