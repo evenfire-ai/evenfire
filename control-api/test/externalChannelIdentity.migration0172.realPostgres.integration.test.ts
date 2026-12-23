@@ -88,6 +88,21 @@ describe.skipIf(!adminUrl)('migration 0172 refused messages schema (real Postgre
     }
   )
 
+  it('a run takes back every privilege that something else granted', async () => {
+    const roles = ['workflow_recipes_runtime', 'trace_maintenance_runtime', 'control_api_runtime']
+    await database.pool.query(`GRANT ALL ON ${TABLE} TO PUBLIC, ${roles.join(', ')}`)
+    for (const role of roles) expect(await refusedAs(role, `TRUNCATE ${TABLE}`), role).toBeNull()
+
+    await applyExternalChannelRefusedMessages(database.pool)
+
+    for (const role of roles) {
+      expect(await refusedAs(role, `TRUNCATE ${TABLE}`), role).toBe(PERMISSION_DENIED)
+    }
+    expect(await refusedAs(roles[0]!, `SELECT * FROM ${TABLE}`)).toBe(PERMISSION_DENIED)
+    expect(await refusedAs(roles[1]!, `SELECT * FROM ${TABLE}`)).toBe(PERMISSION_DENIED)
+    expect(await refusedAs(roles[2]!, `SELECT * FROM ${TABLE}`)).toBeNull()
+  })
+
   it.each([
     ['a text of 301 characters', { text: 'a'.repeat(301) }],
     ['another provider', { medium: 'email' }],
