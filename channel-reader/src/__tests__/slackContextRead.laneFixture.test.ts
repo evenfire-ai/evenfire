@@ -27,6 +27,7 @@ import {
   slackContextFailureReplyText,
   slackContextReadKind,
 } from '../slackContextRead'
+import { slackMentionedIds } from '../slackNames'
 import {
   type ContextSendersDirectory,
   contextSendersAnswer,
@@ -166,13 +167,6 @@ function witnessContext(context: SlackChannelContextV1): ExpectedContext {
     omittedEarlier: context.omittedEarlier,
   }
 }
-
-/** The authors of every scenario's included messages: the ids a name may be asked for. */
-const includedAuthors = new Set(
-  fixture.scenarios.flatMap(scenario =>
-    (scenario.expectContext?.authors ?? []).map(author => (author as [string, string])[1])
-  )
-)
 
 const contextScenarios = fixture.scenarios.filter(scenario => scenario.expectForwards !== undefined)
 
@@ -385,9 +379,15 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
       }
       const calls = scenario.expectSlackCalls
       const accountChecks = new Set(calls?.usersInfo)
-      // The other lookups ask for a name, and only of an included author.
+      // The other lookups ask for a name, and only of the sender, an included
+      // author of this scenario, or an account its own messages mention.
+      const nameable = new Set([
+        ...senders,
+        ...reads.map(read => read.event.user),
+        ...reads.flatMap(read => slackMentionedIds([read.event.text]).userIds),
+      ])
       for (const user of lookedUp) {
-        expect(accountChecks.has(user!) || includedAuthors.has(user!), user).toBe(true)
+        expect(accountChecks.has(user!) || nameable.has(user!), user).toBe(true)
       }
       if (calls) {
         // The reads of the scenario's own channel, as the lane counts them.
