@@ -178,6 +178,24 @@ describe.skipIf(!adminUrl)('refused messages of a channel for Control UI (real P
       }
     )
 
+    it('a person the email matched, refused in two channels, is shown in both', async () => {
+      harness.emails.slack = EMAIL
+      const user = await harness.addUser({ email: EMAIL })
+      for (const channel of ['channel-a', 'channel-b']) {
+        harness.setChannel({ name: channel })
+        await expect(
+          harness.send('slack', { id: '1', text: channel }, { channel })
+        ).resolves.toEqual(ACCESS_DENIED)
+      }
+      for (const channel of ['channel-a', 'channel-b']) {
+        const { status, body } = await harness.list(channel)
+        expect(status).toBe(200)
+        expect(body.messages.map(({ text, user: shown }) => [text, shown?.userId])).toEqual([
+          [channel, user],
+        ])
+      }
+    })
+
     it.each([
       ['a linked person', false],
       ['a person matched by email', true],
