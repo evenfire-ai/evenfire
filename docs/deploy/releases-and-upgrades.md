@@ -2032,6 +2032,9 @@ kubectl --context "$KCTX" -n '<namespace>' patch communicationchannels.clerum.io
 **Rolling out.** The CRD, control-api, mcp-host, channel-reader and Control UI
 work with the earlier version of each other, so this change needs no order. The
 CRD keeps the `slack` field and loses the "Slack Groups" column of `kubectl get`.
+A migration drops the column `reply_in_threads` of
+`workflow_approval_medium_challenges`. No earlier control-api statement names it,
+so the earlier image also runs on the new schema.
 Reload the channel pages that were open during the upgrade: until then, a save
 from one of them can still undo a conversation that someone confirmed meanwhile.
 
