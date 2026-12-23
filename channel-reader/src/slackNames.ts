@@ -54,6 +54,26 @@ export function newSlackUserLookupBudget(): SlackUserLookupBudget {
 export interface SlackChannelNameFact {
   name: string | null
   isPrivate: boolean
+  /** A group direct message. Slack names it after the accounts in it, so that name is not where the message was sent. */
+  isGroupDirect: boolean
+}
+
+/**
+ * The conversation a message was sent in, for the agent. mcp-host refuses a kind
+ * it does not know, so a release that adds one deploys mcp-host first.
+ */
+export type SlackConversation =
+  | { kind: 'direct' }
+  | { kind: 'group_direct' }
+  | { kind: 'channel'; name: string }
+
+/**
+ * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
+ * approval reader tells DMs apart the same way (`slackCanUseEvent` in
+ * `workflow-approval-request-reader/src/server.ts`).
+ */
+export function isSlackDirectMessageChannel(channelId: string): boolean {
+  return channelId.startsWith('D')
 }
 
 /** What Slack says an account is. */
@@ -203,15 +223,14 @@ export class SlackDeliveryNames {
   private readonly lastNumber = new Map<string, number>()
 
   /**
-   * `userIds` get their labels in the order given. `readChannelId` is the channel
-   * a context read is reading, or null when the delivery reads none: the name
-   * Slack gives for a private channel is shown only in a read of that channel.
-   * A label inside the mention token is shown anywhere: Slack put it there.
+   * `userIds` get their labels in the order given. `conversationId` is where the
+   * message was sent: the name Slack gives for a private channel is shown only
+   * there. A label inside the mention token is shown anywhere: Slack put it there.
    */
   constructor(
     userIds: Iterable<string>,
     private readonly facts: SlackNameFacts,
-    private readonly readChannelId: string | null
+    private readonly conversationId: string
   ) {
     for (const userId of userIds) this.labelOf(userId)
   }
@@ -244,8 +263,19 @@ export class SlackDeliveryNames {
     if (label) return `#${label}`
     const fact = this.facts.channels.get(channelId)
     if (!fact) return 'a channel'
-    if (fact.name && (channelId === this.readChannelId || !fact.isPrivate)) return `#${fact.name}`
+    if (fact.name && (channelId === this.conversationId || !fact.isPrivate)) return `#${fact.name}`
     return fact.isPrivate ? 'a private channel' : 'a channel'
+  }
+
+  /**
+   * Where the message was sent, or null when Slack did not say it or gave a
+   * channel without a name: nothing is guessed.
+   */
+  conversation(): SlackConversation | null {
+    if (isSlackDirectMessageChannel(this.conversationId)) return { kind: 'direct' }
+    const fact = this.facts.channels.get(this.conversationId)
+    if (fact?.isGroupDirect) return { kind: 'group_direct' }
+    return fact?.name ? { kind: 'channel', name: fact.name } : null
   }
 
   private kindOf(userId: string): SlackMentionKind {
@@ -317,13 +347,15 @@ export interface SlackDeliveryNamesInput {
   authorIds: readonly string[]
   /** The delivery's own text, then the texts of the included messages in that order. */
   texts: readonly string[]
-  /** See SlackDeliveryNames. */
-  readChannelId: string | null
+  /** The conversation the message was sent in. */
+  conversationId: string
 }
 
 /**
  * Look up the names one delivery shows and label its ids. Names are asked for
- * the sender first, then the authors, then the people the texts mention.
+ * the sender first, then the authors, then the people the texts mention; the
+ * conversation of the message, unless it is a 1:1 DM, before the channels they
+ * mention.
  */
 export async function nameSlackDelivery(
   input: SlackDeliveryNamesInput,
@@ -335,9 +367,11 @@ export async function nameSlackDelivery(
   const facts = await lookUpNames(
     {
       userIds: userIds.filter(id => id !== SLACK_SLACKBOT_USER_ID),
-      channelIds: mentioned.channelIds,
+      channelIds: isSlackDirectMessageChannel(input.conversationId)
+        ? mentioned.channelIds
+        : [input.conversationId, ...mentioned.channelIds],
     },
     budget
   )
-  return new SlackDeliveryNames(userIds, facts, input.readChannelId)
+  return new SlackDeliveryNames(userIds, facts, input.conversationId)
 }

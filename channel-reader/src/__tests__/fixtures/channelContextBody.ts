@@ -59,7 +59,7 @@ export const RECORDED_CHANNEL_CONTEXT = {
 
 /**
  * Produced by `slackNames.producerBody.test.ts`: the name fields of one mention
- * in a thread, and what each mention is.
+ * in a thread, what each mention is and where it was sent.
  */
 export const RECORDED_NAMED_DELIVERY = {
   sender: 'U0MEMBER003',
@@ -71,6 +71,7 @@ export const RECORDED_NAMED_DELIVERY = {
     { kind: 'person', text: '@Gus' },
     { kind: 'channel', text: '#deploys' },
   ],
+  channelConversation: { kind: 'channel', name: 'deploys' },
   channelContext: {
     kind: 'slack.context.v1',
     scope: 'thread',

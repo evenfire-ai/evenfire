@@ -432,7 +432,9 @@ async function askChannelName(client: WebClient, channelId: string): Promise<Sla
   try {
     channel = (await client.conversations.info({ channel: channelId })).channel
   } catch (error) {
-    if (slackErrorCode(error) === 'channel_not_found') return { name: null, isPrivate: true }
+    if (slackErrorCode(error) === 'channel_not_found') {
+      return { name: null, isPrivate: true, isGroupDirect: false }
+    }
     throw error
   }
   if (!channel || typeof channel !== 'object' || Array.isArray(channel)) {
@@ -449,6 +451,7 @@ async function askChannelName(client: WebClient, channelId: string): Promise<Sla
   return {
     name: typeof record.name === 'string' ? normalizeSlackName(record.name) : null,
     isPrivate: !isPublic,
+    isGroupDirect: record.is_mpim === true,
   }
 }
 
@@ -487,7 +490,7 @@ export class SlackAdapter implements ChannelAdapter {
   > = new Map()
   /**
    * Names of people and channels by id, `null` = Slack gave none; per connection.
-   * `isPrivate` has a meaning for channels only, and `kind` for accounts only:
+   * `isPrivate` and `isGroupDirect` have a meaning for channels only, and `kind` for accounts only:
    * `null` = Slack did not say it.
    */
   private names: Map<
@@ -809,7 +812,7 @@ export class SlackAdapter implements ChannelAdapter {
         // Slack's verdict on the user, not a failed call: the sender is excluded.
         this.assertReadClientCurrent(client)
         this.cacheContextUserAccount(userId, null)
-        this.keepName(userId, { name: null, isPrivate: false }, null)
+        this.keepName(userId, { name: null, isPrivate: false, isGroupDirect: false }, null)
         return { answered: true, account: null }
       }
       if (!isUsersInfoUnanswered(error)) throw error
@@ -820,7 +823,11 @@ export class SlackAdapter implements ChannelAdapter {
     this.assertReadClientCurrent(client)
     const account = slackContextUserAccount(user)
     this.cacheContextUserAccount(userId, account)
-    this.keepName(userId, { name: slackPersonName(user), isPrivate: false }, slackUserKind(user))
+    this.keepName(
+      userId,
+      { name: slackPersonName(user), isPrivate: false, isGroupDirect: false },
+      slackUserKind(user)
+    )
     return { answered: true, account }
   }
 
@@ -863,8 +870,10 @@ export class SlackAdapter implements ChannelAdapter {
     }
     for (const channelId of new Set(request.channelIds)) {
       const kept = client && this.keptName(channelId)
-      if (kept) channels.set(channelId, { name: kept.name, isPrivate: kept.isPrivate })
-      else uncachedChannels.push(channelId)
+      if (kept) {
+        const { name, isPrivate, isGroupDirect } = kept
+        channels.set(channelId, { name, isPrivate, isGroupDirect })
+      } else uncachedChannels.push(channelId)
     }
 
     const counts = { asked: 0, answered: 0 }
@@ -882,7 +891,11 @@ export class SlackAdapter implements ChannelAdapter {
         try {
           const fact = await askPersonName(client!, userId)
           if (this.nameClient !== client) continue
-          this.keepName(userId, { name: fact.name, isPrivate: false }, fact.kind)
+          this.keepName(
+            userId,
+            { name: fact.name, isPrivate: false, isGroupDirect: false },
+            fact.kind
+          )
           if (closed) continue
           counts.answered += 1
           learn(userId, fact)

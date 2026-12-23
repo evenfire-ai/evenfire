@@ -71,17 +71,18 @@ const USERS = new Map<string, string | null>([
 ])
 
 const READ_CHANNEL = 'C0READ00001'
+const DIRECT_MESSAGE = 'D0DIRECT001'
 const CHANNELS = new Map<string, SlackChannelNameFact>([
-  [READ_CHANNEL, { name: 'planning', isPrivate: true }],
-  ['C0PUBLIC001', { name: 'general', isPrivate: false }],
-  ['C0PRIVATE01', { name: 'board-only', isPrivate: true }],
-  ['C0HIDDEN001', { name: null, isPrivate: true }],
-  ['C0NONAME001', { name: null, isPrivate: false }],
+  [READ_CHANNEL, { name: 'planning', isPrivate: true, isGroupDirect: false }],
+  ['C0PUBLIC001', { name: 'general', isPrivate: false, isGroupDirect: false }],
+  ['C0PRIVATE01', { name: 'board-only', isPrivate: true, isGroupDirect: false }],
+  ['C0HIDDEN001', { name: null, isPrivate: true, isGroupDirect: false }],
+  ['C0NONAME001', { name: null, isPrivate: false, isGroupDirect: false }],
 ])
 
 function replace(
   text: string,
-  options: { readChannelId?: string | null; channels?: Map<string, SlackChannelNameFact> } = {}
+  options: { conversationId?: string; channels?: Map<string, SlackChannelNameFact> } = {}
 ): string {
   const names = new SlackDeliveryNames(
     slackMentionedIds([text]).userIds,
@@ -91,7 +92,7 @@ function replace(
       channels: options.channels ?? CHANNELS,
       selfUserId: null,
     },
-    options.readChannelId === undefined ? READ_CHANNEL : options.readChannelId
+    options.conversationId ?? READ_CHANNEL
   )
   return names.replaceMentions(text)
 }
@@ -158,15 +159,16 @@ describe('Slack mention tokens', () => {
     expect(slackMentionedIds([text])).toEqual({ userIds: [], channelIds: [] })
   })
 
-  it('the name of a private channel is shown only in its own read', () => {
-    expect(replace('<#C0READ00001>', { readChannelId: READ_CHANNEL })).toBe('#planning')
-    expect(replace('<#C0READ00001>', { readChannelId: 'C0PUBLIC001' })).toBe('a private channel')
-    expect(replace('<#C0READ00001>', { readChannelId: null })).toBe('a private channel')
+  it('the name of a private channel is shown only to a message sent in it', () => {
+    expect(replace('<#C0READ00001>', { conversationId: READ_CHANNEL })).toBe('#planning')
+    expect(replace('<#C0READ00001>', { conversationId: 'C0PUBLIC001' })).toBe('a private channel')
+    expect(replace('<#C0READ00001>', { conversationId: DIRECT_MESSAGE })).toBe('a private channel')
   })
 
   it('the channel being read has no name of its own', () => {
     const text = `<#${READ_CHANNEL}>`
-    const fact = (isPrivate: boolean) => new Map([[READ_CHANNEL, { name: null, isPrivate }]])
+    const fact = (isPrivate: boolean) =>
+      new Map([[READ_CHANNEL, { name: null, isPrivate, isGroupDirect: false }]])
     expect(replace(text, { channels: fact(false) })).toBe('a channel')
     expect(replace(text, { channels: fact(true) })).toBe('a private channel')
   })
@@ -235,7 +237,7 @@ describe('what conversations.info says about a mentioned channel', () => {
       newSlackUserLookupBudget()
     )
     expect(slack.asked).toEqual(['C0PUBLIC001'])
-    const names = new SlackDeliveryNames([], facts, null)
+    const names = new SlackDeliveryNames([], facts, DIRECT_MESSAGE)
     expect(names.replaceMentions('see <#C0PUBLIC001>')).toBe(`see ${expected}`)
   })
 
@@ -252,7 +254,7 @@ describe('what conversations.info says about a mentioned channel', () => {
         { userIds: [], channelIds: ['C0PUBLIC001'] },
         newSlackUserLookupBudget()
       )
-      const names = new SlackDeliveryNames([], facts, null)
+      const names = new SlackDeliveryNames([], facts, DIRECT_MESSAGE)
       expect(names.replaceMentions('<#C0PUBLIC001>')).toBe('a private channel')
     }
     expect(slack.asked).toEqual(['C0PUBLIC001'])
@@ -266,7 +268,7 @@ describe('what conversations.info says about a mentioned channel', () => {
     const rooms = Array.from({ length: 10 }, (_, n) => n)
     const text = `${rooms.map(n => `<#C0LABEL00${n}|room-${n}>`).join(' ')} <#C0PUBLIC001>`
     const names = await nameSlackDelivery(
-      { senderId: 'USLACKBOT', authorIds: [], texts: [text], readChannelId: null },
+      { senderId: 'USLACKBOT', authorIds: [], texts: [text], conversationId: DIRECT_MESSAGE },
       adapter.lookUpNames.bind(adapter),
       newSlackUserLookupBudget()
     )
@@ -280,27 +282,27 @@ describe('what conversations.info says about a mentioned channel', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: start })
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
-    const shown = async (channelId: string, readChannelId: string | null) => {
+    const shown = async (channelId: string, conversationId: string) => {
       const facts = await adapter.lookUpNames(
         { userIds: [], channelIds: [channelId] },
         newSlackUserLookupBudget()
       )
-      return new SlackDeliveryNames([], facts, readChannelId).replaceMentions(`<#${channelId}>`)
+      return new SlackDeliveryNames([], facts, conversationId).replaceMentions(`<#${channelId}>`)
     }
     slack.asked.length = 0
     slack.channel = { name: 'board-only', ...PUBLIC_FLAGS, is_private: true }
     expect(await shown('C0PRIVATE01', 'C0PRIVATE01')).toBe('#board-only')
     expect(await shown('C0PRIVATE01', 'C0PUBLIC001')).toBe('a private channel')
     slack.channel = { name: 'general', ...PUBLIC_FLAGS }
-    expect(await shown('C0PUBLIC001', null)).toBe('#general')
+    expect(await shown('C0PUBLIC001', DIRECT_MESSAGE)).toBe('#general')
     slack.channel = { name: 'general', ...PUBLIC_FLAGS, is_private: true }
-    expect(await shown('C0PUBLIC001', null)).toBe('#general')
+    expect(await shown('C0PUBLIC001', DIRECT_MESSAGE)).toBe('#general')
     expect(slack.asked).toEqual(['C0PRIVATE01', 'C0PUBLIC001'])
     vi.setSystemTime(start + ttl - 1)
-    expect(await shown('C0PUBLIC001', null)).toBe('#general')
+    expect(await shown('C0PUBLIC001', DIRECT_MESSAGE)).toBe('#general')
     expect(slack.asked).toEqual(['C0PRIVATE01', 'C0PUBLIC001'])
     vi.setSystemTime(start + ttl)
-    expect(await shown('C0PUBLIC001', null)).toBe('a private channel')
+    expect(await shown('C0PUBLIC001', DIRECT_MESSAGE)).toBe('a private channel')
     expect(slack.asked).toEqual(['C0PRIVATE01', 'C0PUBLIC001', 'C0PUBLIC001'])
   })
 })
@@ -339,11 +341,11 @@ describe('what each replaced mention is', () => {
   })
 
   /** The names of one delivery, asked through the real adapter. Slackbot is never looked up. */
-  async function namesOf(texts: string[], readChannelId: string | null = null) {
+  async function namesOf(texts: string[], conversationId = DIRECT_MESSAGE) {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-fixture-token' })
     return nameSlackDelivery(
-      { senderId: 'USLACKBOT', authorIds: [], texts, readChannelId },
+      { senderId: 'USLACKBOT', authorIds: [], texts, conversationId },
       adapter.lookUpNames.bind(adapter),
       newSlackUserLookupBudget()
     )

@@ -2,6 +2,7 @@ import type {
   ChannelContext,
   ChannelContextAuthor,
   ChannelContextNoticeKind,
+  ChannelConversation,
   ChannelMention,
   ChannelMentionKind,
 } from './types'
@@ -111,6 +112,14 @@ export function isChannelMentions(value: unknown): value is ChannelMention[] {
         isChannelName(entry.text.slice(1))
     )
   )
+}
+
+/** A `channelConversation`: a known kind, with a name for a channel and no other key. */
+export function isChannelConversation(value: unknown): value is ChannelConversation {
+  if (!isRecord(value)) return false
+  const keys = Object.keys(value).length
+  if (value.kind === 'channel') return keys === 2 && isChannelName(value.name)
+  return keys === 1 && (value.kind === 'direct' || value.kind === 'group_direct')
 }
 
 /**

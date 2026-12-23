@@ -163,6 +163,15 @@ export interface ChannelContext {
   mentions?: ChannelMention[]
 }
 
+/**
+ * Where a channel message was sent, as the provider reports it. Other people
+ * choose the name of a channel: quote it.
+ */
+export type ChannelConversation =
+  | { kind: 'direct' }
+  | { kind: 'group_direct' }
+  | { kind: 'channel'; name: string }
+
 export interface IncomingMessage {
   content: string
   /**
@@ -176,6 +185,11 @@ export interface IncomingMessage {
    * reads it. Accepted under the same condition as `channelContext`.
    */
   mentions?: ChannelMention[]
+  /**
+   * Where the message was sent, for the model only: no check reads it. Accepted
+   * under the same condition as `channelContext`.
+   */
+  channelConversation?: ChannelConversation
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
   channelId: string
   sender: string

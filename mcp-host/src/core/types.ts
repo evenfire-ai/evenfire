@@ -224,6 +224,7 @@ export type ResumeSourceMessage = Pick<
   | 'content'
   | 'readableContent'
   | 'mentions'
+  | 'channelConversation'
   | 'channelType'
   | 'channelId'
   | 'sender'

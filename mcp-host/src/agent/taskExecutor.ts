@@ -234,7 +234,7 @@ import {
 } from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
-import { namesText, renderChannelContextBlock } from './channelContext'
+import { conversationSentence, namesText, renderChannelContextBlock } from './channelContext'
 import type { CronScheduler } from './cronScheduler'
 import { DirectoryMemory } from './directoryMemory'
 import {
@@ -1764,27 +1764,29 @@ export class TaskExecutor {
    * task holds in memory, budgeted against the smallest window the task can be
    * served with, or only the text about names and the mentions of the member's
    * own message when it carries no channel context (a direct message, a
-   * scheduled turn, a cold resume). Other channels get nothing.
+   * scheduled turn, a cold resume). Where the message was sent stands first, when
+   * channel-reader said it. Other channels get nothing.
    */
   private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
     const source = this.task.sourceMessage
     if (source?.channelType !== 'slack') return
     const ownMentions = source.mentions ?? []
-    if (!source.channelContext) {
-      loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
-      return
-    }
-    loopConfig.modelOnlyContext = renderChannelContextBlock(
-      source.channelContext,
-      attachmentContextWindow(
-        this.contextMaxTokens(),
-        this.deps.llmProvider.getProviderType(),
-        this.deps.failover?.policy.fallbacks ?? [],
-        this.deps.failover?.contextWindowForPair,
-        appConfig.contextMaxTokens
-      ),
-      ownMentions
-    )
+    const text = source.channelContext
+      ? renderChannelContextBlock(
+          source.channelContext,
+          attachmentContextWindow(
+            this.contextMaxTokens(),
+            this.deps.llmProvider.getProviderType(),
+            this.deps.failover?.policy.fallbacks ?? [],
+            this.deps.failover?.contextWindowForPair,
+            appConfig.contextMaxTokens
+          ),
+          ownMentions
+        )
+      : namesText(ownMentions, [], false)
+    loopConfig.modelOnlyContext = source.channelConversation
+      ? `${conversationSentence(source.channelConversation)}\n${text}`
+      : text
   }
 
   /**

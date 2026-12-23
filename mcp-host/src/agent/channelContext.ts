@@ -8,6 +8,7 @@ import {
 import type {
   ChannelContext,
   ChannelContextMessage,
+  ChannelConversation,
   ChannelMention,
   ChannelMentionKind,
 } from '../server/types'
@@ -71,6 +72,18 @@ export function namesText(
     MENTION_KINDS_SENTENCE,
     ...lines,
   ].join('\n')
+}
+
+/** Says where a Slack message was sent; stands before the rest of its model-only text. */
+export function conversationSentence(conversation: ChannelConversation): string {
+  switch (conversation.kind) {
+    case 'direct':
+      return 'This message was sent in a direct message with you, not in a channel.'
+    case 'group_direct':
+      return 'This message was sent in a group direct message, not in a channel.'
+    case 'channel':
+      return `This message was sent in the Slack channel ${quotePromptValue(`#${conversation.name}`)}.`
+  }
 }
 
 export const THREADS_SENTENCE =

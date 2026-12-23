@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MEMBER_IDS, THIS_BOT_ID } from './fixtures/contextSendersAnswers'
 import { namesReader } from './fixtures/slackNamesReader'
 import {
+  CHANNEL_ID,
   NAME_CLIENT,
   READ_CLIENT,
   ROOT_TS,
@@ -29,7 +30,8 @@ vi.hoisted(() => {
 const UNLINKED_ID = 'U0UNLINKED1'
 /** 20 people, more than are asked at once. */
 const MENTIONED = Array.from({ length: 20 }, (_, index) => `U0MENTION${10 + index}`)
-const CHANNELS = Array.from({ length: 10 }, (_, index) => `C0MENTION${10 + index}`)
+/** With the channel of the message itself, the 10 that are asked at most. */
+const CHANNELS = Array.from({ length: 9 }, (_, index) => `C0MENTION${10 + index}`)
 const CONTENT = [...MENTIONED.map(id => `<@${id}>`), ...CHANNELS.map(id => `<#${id}>`)].join(' ')
 /** The sender, two authors with no account answer, and the mentions. */
 const IDS_TO_ASK = 3 + MENTIONED.length
@@ -161,7 +163,7 @@ describe('a failed name lookup', () => {
       {
         level: 'warn',
         msg: 'slack_name_lookup_incomplete',
-        asked: 8 + CHANNELS.length,
+        asked: 8 + 1 + CHANNELS.length,
         unanswered: 8,
         notAsked: IDS_TO_ASK - 8,
         deadline: false,
@@ -185,6 +187,8 @@ describe('a failed name lookup', () => {
     const message = (await deliver({ content: CONTENT }))!
 
     expect(slackWorkspace.asked('conversations.info')).toHaveLength(8)
+    expect(slackWorkspace.asked('conversations.info')[0]).toBe(CHANNEL_ID)
+    expect(message).not.toHaveProperty('channelConversation')
     expect(message.senderName).toBe(`Name of ${MEMBER_IDS[0]}`)
     expect(message.readableContent).toBe(
       [...MENTIONED.map(id => `@Name of ${id}`), ...CHANNELS.map(() => 'a channel')].join(' ')

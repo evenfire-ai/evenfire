@@ -35,7 +35,7 @@ export function buildUnnamedSlackContext(
     new SlackDeliveryNames(
       [],
       { users: new Map(), userKinds: new Map(), channels: new Map(), selfUserId: null },
-      null
+      'C0UNNAMED01'
     )
   )
 }

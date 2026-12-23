@@ -7,6 +7,7 @@ import { SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY, SlackAdapter } from '../channels
 import { MEMBER_IDS } from './fixtures/contextSendersAnswers'
 import { namesReader } from './fixtures/slackNamesReader'
 import {
+  CHANNEL_ID,
   NAME_CLIENT,
   READ_CLIENT,
   ROOT_TS,
@@ -113,7 +114,7 @@ describe('the calls of one delivery', () => {
     }
   })
 
-  it('asks at most 10 channels, and at most 8 calls of a method are in flight', async () => {
+  it('asks at most 10 channels, its own first, and at most 8 calls of a method are in flight', async () => {
     const inFlight = { users: 0, channels: 0 }
     const most = { users: 0, channels: 0 }
     const held = async <T>(method: 'users' | 'channels', answer: T): Promise<T> => {
@@ -133,9 +134,13 @@ describe('the calls of one delivery', () => {
       content: `${channels.map(id => `<#${id}>`).join(' ')} ${mention(ids('MENTIONED', 30))}`,
     }))!
 
-    expect(slackWorkspace.asked('conversations.info')).toEqual(channels.slice(0, 10))
+    expect(slackWorkspace.asked('conversations.info')).toEqual([
+      CHANNEL_ID,
+      ...channels.slice(0, 9),
+    ])
+    expect(message.channelConversation).toEqual({ kind: 'channel', name: 'general' })
     expect(
-      message.readableContent!.startsWith(`${'#general '.repeat(10)}a channel a channel `)
+      message.readableContent!.startsWith(`${'#general '.repeat(9)}a channel a channel a channel `)
     ).toBe(true)
     expect(nameCalls()).toHaveLength(31)
     expect(most).toEqual({
@@ -171,7 +176,7 @@ describe('the names a connection keeps', () => {
     const content = '<@U0PERSON001> <#C0PUBLIC001>'
     const first = (await deliver({ content }))!
     const calls = slackWorkspace.calls.length
-    expect(calls).toBe(1 + 4 + 1)
+    expect(calls).toBe(1 + 4 + 2)
 
     const second = (await deliver({ content }))!
 
@@ -179,6 +184,7 @@ describe('the names a connection keeps', () => {
     expect(second.senderName).toBe(first.senderName)
     expect(second.readableContent).toBe('@Name of U0PERSON001 #name-of-C0PUBLIC001')
     expect(second.channelContext).toEqual(first.channelContext)
+    expect(second.channelConversation).toEqual({ kind: 'channel', name: `name-of-${CHANNEL_ID}` })
   })
 
   it.each([

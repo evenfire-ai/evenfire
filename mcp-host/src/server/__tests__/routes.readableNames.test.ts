@@ -1,6 +1,6 @@
 /**
- * `senderName`, `readableContent`, `channelContext.messages[].authorName` and the
- * two `mentions` lists on POST /v1/runtime/messages: accepted only from channel-reader on a Slack
+ * `senderName`, `readableContent`, `channelContext.messages[].authorName`,
+ * `channelConversation` and the two `mentions` lists on POST /v1/runtime/messages: accepted only from channel-reader on a Slack
  * message with `providerIdentity`, with the names channel-reader builds, and
  * absent from the body of a channel-reader that does not send them.
  */
@@ -96,6 +96,7 @@ describe('POST /v1/runtime/messages: names built by channel-reader are accepted'
     expect(received.content).toBe(RECORDED_NAMED_DELIVERY.content)
     expect(received.readableContent).toBe(RECORDED_NAMED_DELIVERY.readableContent)
     expect(received.mentions).toEqual(RECORDED_NAMED_DELIVERY.mentions)
+    expect(received.channelConversation).toEqual({ kind: 'channel', name: 'deploys' })
     expect(received.channelContext).toEqual(namedSlackChannelContext())
     expect(received.channelContext?.mentions).toHaveLength(5)
   })
@@ -142,6 +143,16 @@ describe('POST /v1/runtime/messages: names built by channel-reader are accepted'
     expect(messageHandler.mock.calls[0][0].senderName).toBe(name)
   })
 
+  it.each([
+    { kind: 'direct' },
+    { kind: 'group_direct' },
+    { kind: 'channel', name: '💻'.repeat(80) },
+  ])('a conversation of kind $kind', async channelConversation => {
+    const { messageHandler, send } = harness()
+    expect((await send(plainBody({ channelConversation }))).status).toBe(200)
+    expect(messageHandler.mock.calls[0][0].channelConversation).toEqual(channelConversation)
+  })
+
   it('a name of 80 code points outside the basic plane is accepted', async () => {
     const { messageHandler, send } = harness()
     expect((await send(namedSlackMessageBody({ senderName: '💻'.repeat(80) }))).status).toBe(200)
@@ -184,6 +195,26 @@ const readableShape = 'readableContent must be a non-blank string beside a non-b
 const onlyMentions =
   'mentions is accepted only from channel-reader on a Slack message with providerIdentity'
 const mentionsShape = 'mentions must be at most 50 mentions of a known kind'
+
+const onlyConversation =
+  'channelConversation is accepted only from channel-reader on a Slack message with providerIdentity'
+const conversationShape =
+  'channelConversation must be a direct message, a group direct message or a channel with its name'
+
+const brokenConversations: Array<[string, unknown]> = [
+  ['that is null', null],
+  ['that is a string', 'direct'],
+  ['that is a list', [{ kind: 'direct' }]],
+  ['without a kind', { name: 'general' }],
+  ['of a kind outside the set', { kind: 'thread' }],
+  ['of a channel without a name', { kind: 'channel' }],
+  ['of a channel with an empty name', { kind: 'channel', name: '' }],
+  ['of a channel with a numeric name', { kind: 'channel', name: 7 }],
+  ['of a channel with a name of 81 code points', { kind: 'channel', name: '💻'.repeat(81) }],
+  ['of a channel with another key', { kind: 'channel', name: 'general', id: 'C0PUBLIC001' }],
+  ['of a direct message with a name', { kind: 'direct', name: 'Ana' }],
+  ['of a group direct message with a name', { kind: 'group_direct', name: 'mpdm-ana--bo-1' }],
+]
 
 const brokenMentions: Array<[string, unknown]> = [
   ['that is null', null],
@@ -318,6 +349,44 @@ const refusals: Array<[string, Record<string, unknown>, RuntimeCallerKind, strin
     'channel-reader',
     onlyMentions,
   ],
+  [
+    'channelConversation from rpc-proxy',
+    plainBody({
+      channelType: 'rpc',
+      providerIdentity: undefined,
+      channelConversation: { kind: 'direct' },
+    }),
+    'rpc-proxy',
+    'channelConversation is not allowed on rpc channel',
+  ],
+  [
+    'channelConversation from the approval reader',
+    plainBody({ channelConversation: { kind: 'direct' } }),
+    'workflow-approval-request-reader',
+    onlyConversation,
+  ],
+  [
+    'channelConversation without providerIdentity',
+    plainBody({ channelConversation: { kind: 'direct' }, providerIdentity: undefined }),
+    'channel-reader',
+    onlyConversation,
+  ],
+  [
+    'channelConversation on a Teams message',
+    plainBody({
+      channelConversation: { kind: 'direct' },
+      channelType: 'teams',
+      providerIdentity: { medium: 'teams', providerUserId: 'U0SENDER' },
+    }),
+    'channel-reader',
+    onlyConversation,
+  ],
+  ...brokenConversations.map(([defect, channelConversation]): (typeof refusals)[number] => [
+    `a channelConversation ${defect}`,
+    plainBody({ channelConversation }),
+    'channel-reader',
+    conversationShape,
+  ]),
   ...brokenMentions.flatMap(([defect, mentions]): typeof refusals => [
     [`a mentions list ${defect}`, plainBody({ mentions }), 'channel-reader', mentionsShape],
     [
@@ -354,6 +423,7 @@ describe('POST /v1/runtime/messages: old producer body', () => {
       expect(received).not.toHaveProperty('senderName')
       expect(received).not.toHaveProperty('readableContent')
       expect(received).not.toHaveProperty('mentions')
+      expect(received).not.toHaveProperty('channelConversation')
     }
   )
 

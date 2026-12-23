@@ -28,7 +28,7 @@ send to link your account.
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)                                                                                                                                                                                                                                                                                                |
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)                                                                                                                                                                                                                                                                                            |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)                                                                                                                                                                                                                                                                                                        |
-   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time, and the name of a channel that a message mentions (`conversations.info`)                                                                                                                                                                                                                                           |
+   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time, and the name of the channel a message was sent in or mentions (`conversations.info`)                                                                                                                                                                                                                                           |
    | `users:read`                                                       | naming DM conversations at link time, telling full members from guests in the conversation read, giving the agent names instead of Slack IDs, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
    | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer)                                                                                                                                                                                                           |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`)                                                                                                                                                                                                                         |
@@ -886,11 +886,17 @@ model along with the message, as context only.
   messages it includes; messages left out are not named. A person or app is
   shown with its Slack display name, else its full name, else as
   `unnamed account`; when two of them share a name in one message, the second is
-  shown with ` (2)`. A private channel other than the one being read is shown as
-  `a private channel` unless Slack sent its name with the mention, and a channel
-  whose name Slack did not give as `a channel`. A user group is not looked up: it
-  is shown with the name Slack sent with the mention, else as `a group`. A
-  channel is looked up only when a mention of it came without a name.
+  shown with ` (2)`. A private channel other than the one the message is in is
+  shown as `a private channel` unless Slack sent its name with the mention, and a
+  channel whose name Slack did not give as `a channel`. A user group is not looked
+  up: it is shown with the name Slack sent with the mention, else as `a group`. A
+  mentioned channel is looked up only when the mention came without a name.
+
+  **Where the message was sent.** `channel-reader` also tells the agent the name of
+  the channel, or that it is a direct message or a group direct message. A direct
+  message is known without a call; for the others the name comes from
+  `conversations.info`. When Slack does not answer, the agent is told nothing
+  about the place.
 
   **What each mention is.** Beside the texts, `channel-reader` tells the agent
   what each mention is: a person, a bot, the agent's own app, a channel or a user
@@ -907,9 +913,9 @@ model along with the message, as context only.
 
   The names come from `users.info` and `conversations.info`, with scopes the
   manifest already requests. One message asks for at most 50 people, counted
-  together with the account checks above, and at most 10 channels, and waits at
-  most 3 seconds. A name that does not arrive never fails the message: the agent
-  gets the texts above instead, and `channel-reader` logs one warning
+  together with the account checks above, and at most 10 channels, its own first,
+  and waits at most 3 seconds. A name that does not arrive never fails the message:
+  the agent gets the texts above instead, and `channel-reader` logs one warning
   (`slack_name_lookup_incomplete`) with counts and error codes, without IDs or
   names. The sender is asked for first, then the authors of the conversation read,
   then the people mentioned, so in a channel with many authors a person the

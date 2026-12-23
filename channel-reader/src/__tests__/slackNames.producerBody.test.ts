@@ -121,15 +121,22 @@ it('a thread read carries every author by name', async () => {
   expect(fetchMock).toHaveBeenCalledTimes(1)
   const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
   expect(url).toBe('http://mcp-host.test/v1/runtime/messages')
-  const { sender, senderName, content, readableContent, mentions, channelContext } = JSON.parse(
-    String(init.body)
-  ) as Record<string, unknown>
+  const {
+    channelConversation,
+    sender,
+    senderName,
+    content,
+    readableContent,
+    mentions,
+    channelContext,
+  } = JSON.parse(String(init.body)) as Record<string, unknown>
   expect({
     sender,
     senderName,
     content,
     readableContent,
     mentions,
+    channelConversation,
     channelContext,
   }).toStrictEqual(RECORDED_NAMED_DELIVERY)
   const shown = JSON.stringify([

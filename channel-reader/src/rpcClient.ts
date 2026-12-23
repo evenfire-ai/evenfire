@@ -13,7 +13,7 @@ import type {
   SlackContextSendersRequest,
   SlackContextSendersResult,
 } from './slackContextRead'
-import type { SlackMention } from './slackNames'
+import type { SlackConversation, SlackMention } from './slackNames'
 import type { TraceContextV1 } from './traceContext'
 import { Message, ProviderIdentity } from './types'
 import type {
@@ -54,6 +54,8 @@ export interface OutgoingMessage {
   readableContent?: string
   /** Slack only: what the mentions of `readableContent` are, when it has any (`Message.mentions`). */
   mentions?: SlackMention[]
+  /** Slack only: where the message was sent (`Message.channelConversation`). */
+  channelConversation?: SlackConversation
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
   traceContext?: TraceContextV1
@@ -579,6 +581,7 @@ export class RPCClient {
       ...(message.senderName ? { senderName: message.senderName } : {}),
       ...(message.readableContent ? { readableContent: message.readableContent } : {}),
       ...(message.mentions && message.mentions.length > 0 ? { mentions: message.mentions } : {}),
+      ...(message.channelConversation ? { channelConversation: message.channelConversation } : {}),
       metadata: message.rawData,
       ...(message.providerIdentity ? { providerIdentity: message.providerIdentity } : {}),
       ...(options?.traceContext ? { traceContext: options.traceContext } : {}),
