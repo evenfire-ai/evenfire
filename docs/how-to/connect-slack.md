@@ -784,7 +784,8 @@ message to `channel-reader`, and `channel-reader` forwards it to `mcp-host` and
 posts the reply back with the bot token.
 
 The app also answers two messages that do not reach the agent. Each answer is a
-normal message in the same place, at most once a minute per conversation:
+normal message that mentions the sender, placed where the agent's reply would
+go, at most once a minute per conversation:
 
 - a message that addresses the app but could not be handed to `channel-reader`,
   once Slack will not deliver it again: "Your message may not have reached me. If
