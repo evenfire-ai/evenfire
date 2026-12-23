@@ -659,7 +659,7 @@ describeRealPostgres('exclusions from the external channels, model', () => {
 
   /** The real services over one fresh set of members. */
   class World {
-    readonly userIds = MEMBERS.map(() => randomUUID())
+    readonly userIds: string[] = MEMBERS.map(() => randomUUID())
     readonly cluster: TeamsGatewayFake = startExclusionCluster()
     readonly teamId = randomUUID()
     private readonly codes: string[][] = [[], []]
