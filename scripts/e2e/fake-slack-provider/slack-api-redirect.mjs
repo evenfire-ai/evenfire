@@ -69,8 +69,10 @@ function contextSendersWitness(request, answer) {
   }
 }
 
-// A Slack code that stands for a person, an app, a channel or a user group.
-const MENTION_TOKEN_RE = /<(?:@[UW]|#[CDG]|!subteam\^S)[A-Z0-9]*(?:\|[^<>]*)?>/g
+// A Slack code that stands for a person, an app, a channel, a user group or
+// everyone in a channel.
+const MENTION_TOKEN_RE =
+  /<(?:(?:@[UW]|#[CDG]|!subteam\^S)[A-Z0-9]*|!(?:here|channel|everyone))(?:\|[^<>]*)?>/g
 
 function mentionTokens(texts) {
   return texts.reduce((count, text) => count + (String(text ?? '').match(MENTION_TOKEN_RE) ?? []).length, 0)
@@ -78,8 +80,9 @@ function mentionTokens(texts) {
 
 // The names come from the fixture, those in `mentions` too: what channel-reader
 // says each mention of the member's own text and of the read is (a list it did
-// not send is logged as an empty one). Of the texts only the number of mention
-// tokens left in what the model reads is logged.
+// not send is logged as an empty one), and `channelConversation`, where it says
+// the message was sent (null when it says nothing). Of the texts only the number
+// of mention tokens left in what the model reads is logged.
 function runtimeMessageWitness(request, answer) {
   const identity = request.providerIdentity ?? {}
   const target = identity.providerTarget ?? {}
@@ -93,6 +96,7 @@ function runtimeMessageWitness(request, answer) {
     senderName: request.senderName ?? null,
     authorNames: messages.map(message => message.authorName ?? null),
     mentions: { own: request.mentions ?? [], read: context?.mentions ?? [] },
+    channelConversation: request.channelConversation ?? null,
     mentionTokens: mentionTokens([
       request.readableContent ?? request.content,
       ...messages.map(message => message.text),

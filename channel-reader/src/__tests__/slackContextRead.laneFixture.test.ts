@@ -27,7 +27,7 @@ import {
   slackContextFailureReplyText,
   slackContextReadKind,
 } from '../slackContextRead'
-import { slackMentionedIds } from '../slackNames'
+import { type SlackConversation, slackMentionedIds } from '../slackNames'
 import {
   type ContextSendersDirectory,
   contextSendersAnswer,
@@ -77,7 +77,13 @@ type Scenario = {
   deliveries: Delivery[]
   expectForwards?: number
   expectContext?: ExpectedContext
-  expectNames?: { sender: string; authors: string[]; channels: string[] }
+  expectNames?: {
+    sender: string
+    authors: string[]
+    channels: string[]
+    lookups: string[]
+    conversation: SlackConversation | null
+  }
   expectReadFailure?: string
   expectSlackCalls?: { history: number; replies: number; usersInfo: string[] }
 }
@@ -328,6 +334,7 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
             names.labelOf(forward.event.user),
             ...channelContext.messages.map(message => message.authorName),
           ]).toEqual([scenario.expectNames.sender, ...scenario.expectNames.authors])
+          expect(names.conversation()).toEqual(scenario.expectNames.conversation)
         }
         expect(forward.event.text).toContain('<@')
         for (const text of [
@@ -415,4 +422,13 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
       }
     }
   )
+
+  it('asks for the listed names, and for no other', () => {
+    const checked = new Set(contextScenarios.flatMap(s => s.expectSlackCalls?.usersInfo ?? []))
+    const listed = new Set(contextScenarios.flatMap(s => s.expectNames?.lookups ?? []))
+    const asked = fakeLog
+      .filter(record => record.event === 'users.info' && record.method === 'POST')
+      .map(record => record.user!)
+    expect(new Set(asked.filter(user => !checked.has(user)))).toEqual(listed)
+  })
 })

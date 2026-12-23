@@ -771,7 +771,7 @@ test('a run that matches every expectation is green', async () => {
   assert.equal(passes.length, fixture.scenarios.length)
   assert.equal(fixture.scenarios.length, 11)
   assert.ok(verdict.lines.includes('scenarios: 11 passed, 0 failed'), verdict.lines.join('\n'))
-  assert.ok(verdict.lines.some(line => /^CHECK PASS: every users\.info \(POST\) lookup is an expected account check \(58 ids\) or a name of an included author \(4 ids\)$/.test(line)))
+  assert.ok(verdict.lines.some(line => /^CHECK PASS: every users\.info \(POST\) lookup is an expected account check \(58 ids\) or a listed name lookup \(4 ids\)$/.test(line)))
   assert.equal(evaluator.countProviderEvents(results, text), expected)
   assert.throws(() => evaluator.evaluate(results, text), /the fake provider log is required/)
 })
@@ -1456,8 +1456,10 @@ test('the preload logs one lane witness line per mcp-host context call and passe
     },
     content: 'private trigger words',
     senderName: 'Lane Person',
-    // A channel by name, one token left behind, and a link, which is no token.
-    readableContent: 'private #lane-thread <!subteam^S0GROUP001> <https://example.com|private>',
+    // A channel by name, two tokens left behind, and a link and a date, which are no tokens.
+    readableContent:
+      'private #lane-thread <!subteam^S0GROUP001> <!here> <https://example.com|private> <!date^1^x|private>',
+    channelConversation: { kind: 'channel', name: 'lane-thread' },
     // The read has no list, which is logged as an empty one.
     mentions: [{ kind: 'channel', text: '#lane-thread' }],
   }
@@ -1504,7 +1506,8 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       senderName: 'Lane Person',
       authorNames: ['Thread Owner', null],
       mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
-      mentionTokens: 2,
+      channelConversation: { kind: 'channel', name: 'lane-thread' },
+      mentionTokens: 3,
       context: {
         scope: 'thread',
         authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],
@@ -1524,7 +1527,8 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       senderName: 'Lane Person',
       authorNames: ['Thread Owner', null],
       mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
-      mentionTokens: 2,
+      channelConversation: { kind: 'channel', name: 'lane-thread' },
+      mentionTokens: 3,
       context: {
         scope: 'thread',
         authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],
@@ -1703,6 +1707,7 @@ test('a forward with a wrong name, a wrong mention kind, without names or with a
   const expected = JSON.stringify([names.sender, ...names.authors])
   const swapped = ['Full Member', 'Lane Person', ...names.authors.slice(2)]
   const mentions = JSON.stringify(names.mentions)
+  const conversation = JSON.stringify(names.conversation)
   const [bot, channel] = names.mentions.read
   assert.deepEqual([bot.kind, channel.kind], ['bot', 'channel'])
   const wrongKind = { own: [], read: [{ ...bot, kind: 'person' }, channel] }
@@ -1712,6 +1717,12 @@ test('a forward with a wrong name, a wrong mention kind, without names or with a
     [{ mentions: wrongKind }, `expected mentions ${mentions}, saw ${JSON.stringify(wrongKind)}`],
     [{ mentions: { own: [], read: [] } }, `expected mentions ${mentions}, saw {"own":[],"read":[]}`],
     [{ mentions: undefined }, `expected mentions ${mentions}, saw undefined`],
+    [
+      { channelConversation: { kind: 'direct' } },
+      `expected conversation ${conversation}, saw {"kind":"direct"}`,
+    ],
+    [{ channelConversation: null }, `expected conversation ${conversation}, saw null`],
+    [{ channelConversation: undefined }, `expected conversation ${conversation}, saw undefined`],
     [{ mentionTokens: 1 }, 'expected no mention token in the texts, saw 1'],
     [{ mentionTokens: undefined }, 'expected no mention token in the texts, saw undefined'],
   ]) {
@@ -1727,6 +1738,20 @@ test('a forward with a wrong name, a wrong mention kind, without names or with a
   assert.deepEqual(redLines(unasked.verdict), [
     `SCENARIO FAIL: ${M1}: expected a conversations.info answer for C0CTX0002, saw none`,
   ])
+})
+
+test('a thread forward that does not say its channel is red', async () => {
+  const expected = '{"kind":"channel","name":"lane-thread"}'
+  for (const [channelConversation, saw] of [
+    [null, 'null'],
+    [{ kind: 'channel', name: 'other' }, '{"kind":"channel","name":"other"}'],
+  ]) {
+    const { verdict } = await editForward(M2, { channelConversation })
+    assert.equal(verdict.exitCode, 1)
+    assert.deepEqual(redLines(verdict), [
+      `SCENARIO FAIL: ${M2}: forward of lane-slack-a: expected conversation ${expected}, saw ${saw}`,
+    ])
+  }
 })
 
 test('users.info and conversations.info answer the names of the fixture', () => {
@@ -1776,7 +1801,7 @@ test('M3 is red unless users.info looked up exactly the newest 50 senders, once 
   assert.match(redLines(oldest.verdict)[0], new RegExp(`^SCENARIO FAIL: ${M3}:`))
 })
 
-test('a users.info lookup may ask for the name of an included author, and for no other id', async () => {
+test('users.info is asked for every listed name, and for no other id', async () => {
   // The green run asks for the names of the member, the app bots and the allowlisted bot.
   const green = await evaluateEdited(lines => {
     for (const user of ['U00000001', 'U0000000A', 'U0000000B', 'U1EXTBOT']) {
@@ -1787,7 +1812,7 @@ test('a users.info lookup may ask for the name of an included author, and for no
   assert.equal(green.verdict.exitCode, 0, green.verdict.lines.join('\n'))
   assert.ok(
     green.verdict.lines.includes(
-      'CHECK PASS: every users.info (POST) lookup is an expected account check (58 ids) or a name of an included author (4 ids)'
+      'CHECK PASS: every users.info (POST) lookup is an expected account check (58 ids) or a listed name lookup (4 ids)'
     ),
     green.verdict.lines.join('\n')
   )
@@ -1797,6 +1822,28 @@ test('a users.info lookup may ask for the name of an included author, and for no
   assert.ok(
     stranger.verdict.lines.includes('CHECK FAIL: users.info (POST) for ids no scenario expects: ["U0STRANGER"]')
   )
+  // An author of a read is no exception: the scenario has to list the lookup.
+  const { run } = green
+  const results = structuredClone(run.results)
+  for (const { expectNames } of results.scenarios.filter(scenario => scenario.expectNames)) {
+    expectNames.lookups = expectNames.lookups.filter(user => user !== 'U1EXTBOT')
+  }
+  const text = [...run.log, ...run.accepted, ...run.witness].join('\n')
+  const unlisted = evaluator.evaluate(results, text, run.fake)
+  assert.equal(unlisted.exitCode, 1)
+  assert.deepEqual(redLines(unlisted), [])
+  assert.ok(
+    unlisted.lines.includes('CHECK FAIL: users.info (POST) for ids no scenario expects: ["U1EXTBOT"]'),
+    unlisted.lines.join('\n')
+  )
+  const missing = await evaluateEdited(lines => ({
+    ...lines,
+    fake: lines.fake.filter(line => line !== lookupLine('U0000000B')),
+  }))
+  assert.equal(missing.verdict.exitCode, 1)
+  assert.deepEqual(redLines(missing.verdict), [
+    `SCENARIO FAIL: ${M1}: expected a users.info (POST) answer for the name of U0000000B, saw none`,
+  ])
   // control-api's own lookup is a GET and is not counted.
   const { verdict } = await evaluateEdited(lines => ({
     ...lines,
