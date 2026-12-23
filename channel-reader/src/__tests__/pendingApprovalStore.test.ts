@@ -2286,6 +2286,44 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
       NO_PENDING_REPLY,
     ])
   })
+
+  it("the Teams pairs of top-level posts built from the approval reader's handoff bodies have the vectors' session fields", async () => {
+    const pairs = SESSION_KEY_VECTORS.pairs.filter(
+      pair => pair.a.channelType === 'teams' && !pair.a.threadId
+    )
+    expect(pairs.map(pair => pair.sameSession)).toEqual([true, false])
+    const target = pairs[0].a.providerTarget
+    if (!target) throw new Error('the Teams pair has no providerTarget')
+    const channels = vectorChannels(pairs[0]).map(channel => ({
+      ...channel,
+      spec: {
+        ...channel.spec,
+        teamsSettings: { ...channel.spec.teamsSettings, replyInThreads: false },
+      },
+    }))
+    const h = await harness({ extraChannels: channels })
+    const post = (activityId: string): TeamsMessageHandoff => ({
+      ...teamsRootPostHandoff('run a tool', target),
+      providerThreadRootId: activityId,
+      providerReplyToMessageId: activityId,
+      providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
+      providerMessageId: activityId,
+    })
+    const sent = async (handoff: TeamsMessageHandoff): Promise<SessionFields> => {
+      vi.mocked(h.rpc.sendMessage).mockClear()
+      await h.reader.handleTeamsHandoff(handoff)
+      const calls = vi.mocked(h.rpc.sendMessage).mock.calls
+      expect(calls).toHaveLength(1)
+      return sessionFieldsOf(calls[0][0] as Message)
+    }
+
+    const first = await sent(post('post-1'))
+    const second = await sent(post('post-2'))
+    const inThread = await sent(teamsSuffixedReplyHandoff('reply-1', 'run a tool', target))
+
+    expect({ a: first, b: second }).toStrictEqual({ a: pairs[0].a, b: pairs[0].b })
+    expect({ a: first, b: inThread }).toStrictEqual({ a: pairs[1].a, b: pairs[1].b })
+  })
 })
 
 // ── One mcp-host session per CommunicationChannel ──────────

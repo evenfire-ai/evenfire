@@ -144,7 +144,8 @@ afterEach(() => {
 async function harness(
   authorization: Authorization,
   privateAnswer: Answer = posted,
-  channelNames: string[] = ['teams-a']
+  channelNames: string[] = ['teams-a'],
+  replyInThreads?: boolean
 ) {
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   vi.spyOn(console, 'log').mockImplementation(() => undefined)
@@ -175,7 +176,13 @@ async function harness(
 
   const authorizeProviderMessage = vi.fn(async () => authorization)
   const agent = vi.fn()
-  const channels = channelNames.map(name => adapterTestChannel('teams', name))
+  const channels = channelNames.map(name =>
+    adapterTestChannel('teams', name, {
+      spec: {
+        teamsSettings: { appId: 'fixture-teams-app', tenantId: 'tenant-1', replyInThreads },
+      },
+    })
+  )
   const adapters = new Map(
     channels.map(channel => [channelAdapterKey('teams', channel), new TeamsAdapter()])
   )
@@ -237,6 +244,24 @@ describe('notices in a Teams shared conversation', () => {
 
     expect(h.posts.map(post => post.conversationId)).toEqual([THREAD])
     expect(h.posts[0]!.targeted).toBe(true)
+  })
+
+  it('a channel answered at the top level: a new post gets the notice there, a reply in its thread', async () => {
+    const h = await harness(UNLINKED, posted, ['teams-a'], false)
+
+    await h.deliver(
+      handoff('channel', '29:user-a', {
+        providerConversationId: CHANNEL_ID,
+        providerMessageId: ROOT_ID,
+        providerSourceMessageId: ROOT_ID,
+      })
+    )
+    await h.deliver(handoff('channel', '29:user-b'))
+
+    expect(h.posts).toEqual([
+      { conversationId: CHANNEL_ID, targeted: true, recipient: '29:user-a', text: LINK_NOTICE },
+      { conversationId: THREAD, targeted: true, recipient: '29:user-b', text: LINK_NOTICE },
+    ])
   })
 
   it.each(['groupChat', 'untyped'] as const)(

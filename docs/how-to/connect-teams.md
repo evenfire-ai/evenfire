@@ -327,7 +327,8 @@ resending the old one.
 If the bot cannot recognize or find a link for your account, it tells you that
 it cannot accept messages from that account and points you to **Connect Teams**.
 In a channel or a group chat only you see that notice, in the thread or chat
-where you wrote; in a 1:1 chat it is a normal message. You get it at most once
+where you wrote, or at the top level of the channel when the bot answers your
+post there; in a 1:1 chat it is a normal message. You get it at most once
 per conversation per day. If your account is linked but you have no access to
 the bot in that conversation, the notice says to ask your admin for access, and
 it is private in the same way.

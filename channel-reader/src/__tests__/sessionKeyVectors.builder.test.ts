@@ -212,10 +212,8 @@ const SESSION_KEY_VECTORS = JSON.parse(
 ) as SessionKeyVectors
 
 // Teams pairs are not built here: this file's adapter sync has no Teams fake.
-// The Teams pair is built from the approval reader's handoff bodies in
-// pendingApprovalStore.test.ts ("the Teams pair built from the approval
-// reader's handoff bodies has the vector's session fields and grouping"),
-// which compares the built fields with the vector.
+// The Teams pairs are built from the approval reader's handoff bodies in
+// pendingApprovalStore.test.ts, which compares the built fields with the vectors.
 const CC_PAIRS = SESSION_KEY_VECTORS.pairs.filter(
   pair =>
     pair.a.channelType !== 'teams' &&
