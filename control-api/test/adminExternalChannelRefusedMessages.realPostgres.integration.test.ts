@@ -281,7 +281,22 @@ describe.skipIf(!adminUrl)('refused messages of a channel for Control UI (real P
       ])
     })
 
-    it('an account of another provider or workspace with the same id is not the sender', async () => {
+    it('an account of another workspace with the same id is not the sender', async () => {
+      harness.setChannel()
+      await harness.send('slack', { id: '1', text: 'Hello' })
+      const user = await harness.addUser()
+      await database.pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'slack', 'T0OTHER', $2, 'code')`,
+        [user, SENDERS.slack.account]
+      )
+      expect(await listedUsers()).toEqual([null])
+      await harness.link('slack', user)
+      expect(await listedUsers()).toEqual([user])
+    })
+
+    it('an account of another provider with the same id is not the sender', async () => {
       harness.setChannel()
       await harness.send('telegram', { id: '1', text: 'Hello' })
       const user = await harness.addUser()
