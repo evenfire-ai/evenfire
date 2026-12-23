@@ -546,6 +546,12 @@ describe('recordTeamsThreadParticipation', () => {
     namesThisBot: true,
     namesAnotherBot: false,
     opensThread: true,
+    sender: {
+      providerUserId: '29:fixture-sender',
+      providerDirectoryUserId: '00000000-0000-4000-8000-0000000000c1',
+      providerChannelId: '19:fixture-conversation@thread.tacv2;messageid=1700000000000',
+      serviceUrl: 'https://smba.trafficmanager.net/fixture-region/',
+    },
     waitMs: 9000,
   }
   const { targetId: _targetId, waitMs: _waitMs, ...sentQuestion } = question
@@ -586,6 +592,19 @@ describe('recordTeamsThreadParticipation', () => {
     }
   )
 
+  it('sends a missing directory id of the sender as null', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, threadState: 'none' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const sender = { ...question.sender, providerDirectoryUserId: null }
+    await recordTeamsThreadParticipation(cfg(), { ...question, sender })
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(JSON.parse(String(init.body))).toEqual({ ...sentQuestion, sender })
+  })
+
   it('sends a missing team group id as null', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -622,9 +641,12 @@ describe('recordTeamsThreadParticipation', () => {
         error,
       }),
     ])
-    // No id of the conversation or the message is logged.
+    // No id of the conversation, the message or its sender is logged.
     expect(JSON.stringify(errors())).not.toContain(question.rootId)
     expect(JSON.stringify(errors())).not.toContain(question.channelId)
+    for (const value of Object.values(question.sender)) {
+      expect(JSON.stringify(errors())).not.toContain(value)
+    }
   })
 
   it.each([

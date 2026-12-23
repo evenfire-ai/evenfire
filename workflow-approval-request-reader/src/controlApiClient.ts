@@ -1,4 +1,5 @@
 import type { ReaderConfig } from './config.js'
+import type { TeamsSenderIdentity } from './decisionHandler.js'
 import { fetchAndReadWithTimeout, fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
 import { readerLogger } from './logger.js'
 
@@ -490,11 +491,13 @@ export type TeamsThreadParticipationResult =
   | { ok: false; error: string }
 
 /**
- * Tells control-api whom a channel message names and reads the bot's state in its thread.
+ * Tells control-api whom a channel message names and who sent it, and reads the bot's
+ * state in its thread.
  * `waitMs` is what is left of the request's own time; the exchange, its body included,
  * takes no longer than that or `controlApiTimeoutMs`. A value of 0 or less sends no
  * request. A refusal, a timeout and an answer without a known `threadState` are failures,
- * never `none`. Each failure is logged here, once, without any id of the message.
+ * never `none`. Each failure is logged here, once, without any id of the message or its
+ * sender.
  */
 export async function recordTeamsThreadParticipation(
   cfg: ReaderConfig,
@@ -506,6 +509,7 @@ export async function recordTeamsThreadParticipation(
     namesThisBot: boolean
     namesAnotherBot: boolean
     opensThread: boolean
+    sender: TeamsSenderIdentity
     waitMs: number
   }
 ): Promise<TeamsThreadParticipationResult> {
@@ -541,6 +545,7 @@ export async function recordTeamsThreadParticipation(
           namesThisBot: params.namesThisBot,
           namesAnotherBot: params.namesAnotherBot,
           opensThread: params.opensThread,
+          sender: params.sender,
         }),
       },
       timeoutMs,

@@ -1,6 +1,11 @@
 import { isApprovalTextCommand } from './approvalTextCommand.js'
 import type { ThreadState } from './controlApiClient.js'
-import { isTeamsActionText, teamsHasUsableIdentity, teamsPressAction } from './decisionHandler.js'
+import {
+  type TeamsSenderIdentity,
+  isTeamsActionText,
+  teamsPressAction,
+  teamsSenderIdentity,
+} from './decisionHandler.js'
 import {
   type TeamsNaming,
   teamsCleanText,
@@ -11,7 +16,7 @@ import {
 const VERIFY_COMMAND_RE = /^\/?verify\s+\d{6}$/i
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** What control-api is asked about one channel message: its thread, and whom it names. */
+/** What control-api is asked about one channel message: its thread, whom it names, and who sent it. */
 export type TeamsThreadQuestion = {
   channelId: string
   /** The id of the thread's first message; a top-level post is the root of its own thread. */
@@ -23,6 +28,8 @@ export type TeamsThreadQuestion = {
   namesAnotherBot: boolean
   /** An own mention with anything but a command or a typed action, or with nothing else. */
   opensThread: boolean
+  /** Its `providerChannelId` can differ from `channelId`, which never has a `;messageid=`. */
+  sender: TeamsSenderIdentity
 }
 
 export type TeamsMessagePlan = {
@@ -84,7 +91,8 @@ export function teamsConversationMessageId(payload: unknown): string {
 function teamsThreadQuestion(
   payload: unknown,
   naming: TeamsNaming,
-  texts: string[]
+  texts: string[],
+  sender: TeamsSenderIdentity
 ): TeamsThreadQuestion | null {
   if (naming.kind !== 'channel') return null
   const activityId = teamsActivityId(payload)
@@ -104,13 +112,15 @@ function teamsThreadQuestion(
     namesThisBot: naming.ownMention,
     namesAnotherBot: naming.namesAnotherBot,
     opensThread: naming.ownMention && !isCommandOrAction,
+    sender,
   }
 }
 
 export function planTeamsActivity(payload: unknown): TeamsActivityPlan {
   const type = asString(asRecord(payload).type)
   if (type !== 'message' && type !== 'invoke') return { kind: 'ignored' }
-  if (!teamsHasUsableIdentity(payload)) return { kind: 'invalid' }
+  const sender = teamsSenderIdentity(payload)
+  if (!sender) return { kind: 'invalid' }
   if (type === 'invoke' || teamsPressAction(payload)) return { kind: 'button' }
   const naming = teamsNaming(payload)
   const text = teamsCleanText(payload)
@@ -123,7 +133,7 @@ export function planTeamsActivity(payload: unknown): TeamsActivityPlan {
     naming,
     text,
     textWithoutMentions,
-    thread: teamsThreadQuestion(payload, naming, [text, textWithoutMentions]),
+    thread: teamsThreadQuestion(payload, naming, [text, textWithoutMentions], sender),
   }
 }
 
