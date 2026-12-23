@@ -592,6 +592,14 @@ function isBoundedString(value: unknown, maxChars: number): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= maxChars
 }
 
+/**
+ * A bounded id that can be one segment of a Graph path. `encodeURIComponent` leaves
+ * `.` and `..` as they are, and a URL drops them together with the segments around.
+ */
+function isGraphPathId(value: unknown, maxChars: number): value is string {
+  return isBoundedString(value, maxChars) && value !== '.' && value !== '..'
+}
+
 /** The value when it has exactly the fields of a `TeamsThreadSender`, else null. */
 function teamsThreadSender(value: unknown): TeamsThreadSender | null {
   const sender = recordWithFields(value, TEAMS_THREAD_SENDER_FIELDS)
@@ -614,8 +622,8 @@ function teamsThreadMessage(value: unknown): TeamsThreadMessage | null {
   const body = recordWithFields(value, TEAMS_THREAD_MESSAGE_FIELDS)
   if (!body) return null
   const { channelId, rootId, teamGroupId, namesThisBot, namesAnotherBot, opensThread } = body
-  if (!isBoundedString(channelId, TEAMS_CHANNEL_ID_MAX_CHARS)) return null
-  if (!isBoundedString(rootId, TEAMS_THREAD_ROOT_ID_MAX_CHARS)) return null
+  if (!isGraphPathId(channelId, TEAMS_CHANNEL_ID_MAX_CHARS)) return null
+  if (!isGraphPathId(rootId, TEAMS_THREAD_ROOT_ID_MAX_CHARS)) return null
   if (teamGroupId !== null && !(typeof teamGroupId === 'string' && UUID_RE.test(teamGroupId))) {
     return null
   }
