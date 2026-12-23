@@ -410,23 +410,20 @@ async function rollbackPrunedContextCreate(
 }
 
 /**
- * Return true if the CC spec has at least one non-empty provider array
- * (telegram, slack, teams, or email). These are the providers that require a
- * credentials Secret to function; a CC without any provider is valid
- * (e.g. a bare hostRef-only CC for future configuration).
+ * Return true if the CC spec has at least one provider: a non-empty telegram,
+ * teams or email array, or the settings of Telegram, Slack or Teams. The
+ * providers require a credentials Secret to function; a CC without any provider
+ * is valid (e.g. a bare hostRef-only CC for future configuration).
  */
 function ccSpecHasProvider(spec: Record<string, unknown>): boolean {
   const telegramSettings = recordValue(spec.telegramSettings)
-  const slackSettings = recordValue(spec.slackSettings)
   const teamsSettings = recordValue(spec.teamsSettings)
   return (
     (Array.isArray(spec.telegram) && spec.telegram.length > 0) ||
-    (Array.isArray(spec.slack) && spec.slack.length > 0) ||
     (Array.isArray(spec.teams) && spec.teams.length > 0) ||
     (Array.isArray(spec.email) && spec.email.length > 0) ||
     !!telegramSettings?.botHandle ||
-    !!slackSettings?.workspaceId ||
-    !!slackSettings?.botHandle ||
+    ccSpecHasSlackProvider(spec) ||
     !!teamsSettings?.appName ||
     !!teamsSettings?.appId ||
     !!teamsSettings?.tenantId
@@ -438,13 +435,10 @@ function ccSpecHasTelegramProvider(spec: Record<string, unknown>): boolean {
   return (Array.isArray(spec.telegram) && spec.telegram.length > 0) || !!telegramSettings?.botHandle
 }
 
+/** The settings decide. A stored `spec.slack` list does not turn Slack on. */
 function ccSpecHasSlackProvider(spec: Record<string, unknown>): boolean {
   const slackSettings = recordValue(spec.slackSettings)
-  return (
-    (Array.isArray(spec.slack) && spec.slack.length > 0) ||
-    !!slackSettings?.workspaceId ||
-    !!slackSettings?.botHandle
-  )
+  return !!slackSettings?.workspaceId || !!slackSettings?.botHandle
 }
 
 /**
