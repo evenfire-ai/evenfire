@@ -520,15 +520,20 @@ describe('Marketplace connector presentation', () => {
     )
   })
 
-  it('searches friendly names and raw identifiers, retaining both versions', async () => {
+  it('deduplicates multiple versions to the latest and searches friendly names and raw identifiers', async () => {
     mockApiSuccess([sheets, { ...sheets, id: 'second-version', version: '2.0.0' }])
     render(<RegistryCatalog />)
-    await screen.findAllByText('Google Sheets')
+    const name = await screen.findByText('Google Sheets')
+    expect(screen.getAllByText('Google Sheets')).toHaveLength(1)
+    fireEvent.click(name)
+    expect(navigation.push).toHaveBeenCalledWith(
+      '/marketplace/entries/%40evenfire%2Fmcp-google-sheets/2.0.0'
+    )
     const search = screen.getByPlaceholderText('Search connectors...')
     fireEvent.change(search, { target: { value: 'Google Sheets' } })
-    expect(screen.getAllByText('Google Sheets')).toHaveLength(2)
+    expect(screen.getAllByText('Google Sheets')).toHaveLength(1)
     fireEvent.change(search, { target: { value: '@evenfire/mcp-google-sheets' } })
-    expect(screen.getAllByText('Google Sheets')).toHaveLength(2)
+    expect(screen.getAllByText('Google Sheets')).toHaveLength(1)
   })
 
   it('keeps installation bound to the scoped registry name', async () => {
