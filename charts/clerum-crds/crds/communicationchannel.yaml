@@ -350,9 +350,9 @@ spec:
                     replyOnlyWhenMentioned:
                       type: boolean
                       description: >
-                        Deprecated: no longer decides whether a message is answered. The Teams
-                        reader does not read it and processes Teams messages as if it were true.
-                        A stored value is kept for a previous release, which still reads it.
+                        Deprecated: no longer decides whether a message is answered, and the
+                        Teams reader does not read it. A stored value is kept for a previous
+                        release, which still reads it.
             status:
               type: object
               description: Observed state written by host-context-controller.

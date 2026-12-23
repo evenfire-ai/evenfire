@@ -1702,7 +1702,7 @@ User (Telegram)          channel-reader              mcp-host
      |<-- final response -----|                         |
 ```
 
-In a Telegram group or supergroup the prompt shows the commands with the bot username instead: "Send /approve@<bot username> or /deny@<bot username>, or use the buttons." See [Connect Telegram](../how-to/connect-telegram.md#approvals-over-telegram).
+In a Telegram group or supergroup the prompt shows the commands with the bot username instead: "Send /approve@<bot username> or /deny@<bot username>, or use the buttons." See [Connect Telegram](../how-to/connect-telegram.md#approvals-over-telegram). In a Teams channel or group chat the prompt names no command and says "Use the approval buttons to continue or cancel."; a scheduled task's prompt still names the commands. See [Connect Teams](../how-to/connect-teams.md#approvals-over-teams).
 
 All three calls carry the `x-clerum-edge-*` caller headers (`x-clerum-edge-caller: channel-reader`, `x-clerum-edge-host-ref: <host>`).
 

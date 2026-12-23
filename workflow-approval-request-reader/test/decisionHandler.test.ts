@@ -14,6 +14,7 @@ import {
   normalizeTeamsFileConsent,
   normalizeTeamsMessage,
   normalizeTelegramDecision,
+  teamsPressAction,
 } from '../src/decisionHandler.js'
 import { TEAMS_FIXTURE, teamsDecisionActivity } from './fixtures/teamsActivity.js'
 
@@ -24,6 +25,17 @@ const RUNTIME_ROUTE_ALIAS = createHash('sha256')
   .update('sandbox-recipes/runtime-recipe')
   .digest('hex')
   .slice(0, 16)
+/** The `<at>evenfire</at>` of a text, as the entity Teams sends for a mention of the bot. */
+const TEAMS_OWN_MENTION = {
+  recipient: { id: '28:evenfire-bot' },
+  entities: [
+    {
+      type: 'mention',
+      mentioned: { id: '28:evenfire-bot', name: 'evenfire' },
+      text: '<at>evenfire</at>',
+    },
+  ],
+}
 
 describe('decisionHandler', () => {
   it('normalizes generic provider payloads', () => {
@@ -260,6 +272,7 @@ describe('decisionHandler', () => {
       type: 'message',
       id: 'activity-1',
       text: '<at>evenfire</at> verify 123456',
+      ...TEAMS_OWN_MENTION,
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
       from: { id: 'teams-user-1' },
       conversation: {
@@ -291,6 +304,7 @@ describe('decisionHandler', () => {
         type: 'message',
         id: 'activity-1',
         text: '<at>evenfire</at> verify 123456',
+        ...TEAMS_OWN_MENTION,
         serviceUrl: 'https://smba.trafficmanager.net/amer/',
         from: { id: 'teams-user-1', name: 'Josue Sosa' },
         conversation: {
@@ -638,8 +652,7 @@ describe('decisionHandler', () => {
     ).toBeNull()
   })
 
-  it.each(['c', 's'])('normalizes a Teams tool:%s payload and hands it off', async code => {
-    const { teamsIsToolApprovalAction } = await import('../src/server.js')
+  it.each(['c', 's'])('normalizes a Teams tool:%s payload and hands it off', code => {
     const action = `tool:${code}:abcdefghijklmnop`
     const payload = {
       type: 'message',
@@ -661,8 +674,8 @@ describe('decisionHandler', () => {
     }
     const labeled = { ...payload, text: 'Allow this command' }
 
-    expect(teamsIsToolApprovalAction(payload)).toBe(true)
-    expect(teamsIsToolApprovalAction(labeled)).toBe(true)
+    expect(teamsPressAction(payload)).toBe(action)
+    expect(teamsPressAction(labeled)).toBe(action)
     expect(normalizeTeamsMessage(payload)?.content).toBe(action)
     expect(normalizeTeamsMessage(labeled)?.content).toBe(action)
   })

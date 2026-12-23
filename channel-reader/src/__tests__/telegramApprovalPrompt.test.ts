@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
-  TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
+  APPROVAL_BUTTONS_ONLY_SENTENCE,
   parseApprovalTextCommand,
   telegramGroupApprovalCommands,
   telegramGroupPromptForReceivingBot,
@@ -537,14 +537,18 @@ function taughtCommands(prompt: string): string[] {
   return [...prompt.matchAll(/\/(?:approve|deny)(?:@[A-Za-z0-9_]+)?/g)].map(match => match[0])
 }
 
-function slackHandoff(eventSuffix: string, content: string): SlackMessageHandoff {
+function slackHandoff(
+  eventSuffix: string,
+  content: string,
+  channelId = 'C0FIXTURE'
+): SlackMessageHandoff {
   return {
     kind: 'slack.message',
     content,
     providerUserId: 'U0FIXTUREUSER',
     providerWorkspaceId: 'T0FIXTURE',
-    providerChannelId: 'C0FIXTURE',
-    providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventSuffix}`,
+    providerChannelId: channelId,
+    providerEventId: `slack:T0FIXTURE:${channelId}:${eventSuffix}`,
     providerMessageTs: '1764500000.000100',
     responseThreadTs: '1764500000.000001',
     providerTarget: {
@@ -624,16 +628,22 @@ describe('S4: the fallback prompt names the commands for its conversation', () =
       sentence: 'Reply /approve or /deny to this message.',
     },
     {
-      name: 'Slack',
+      name: 'Slack channel',
       channelType: 'slack',
       deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool')),
+      sentence: 'Use the approval buttons to continue or cancel.',
+    },
+    {
+      name: 'Slack 1:1 direct message',
+      channelType: 'slack',
+      deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool', 'D0FIXTURE')),
       sentence: 'Reply \\approve or \\deny to this message.',
     },
     {
-      name: 'Teams',
+      name: 'Teams channel',
       channelType: 'teams',
       deliver: h => h.reader.handleTeamsHandoff(teamsHandoff('prime', 'run the tool')),
-      sentence: 'Reply approve or deny to this message.',
+      sentence: 'Use the approval buttons to continue or cancel.',
     },
   ]
   for (const row of rows) {
@@ -802,16 +812,26 @@ describe('S5: the shell-card sentence names the command for its conversation', (
     name: string
     channelType: 'slack' | 'teams'
     deliver: (h: Harness) => Promise<unknown>
+    /** False where the prompt keeps the server text and teaches the buttons only. */
+    teachesCommand: boolean
   }> = [
     {
-      name: 'Slack',
+      name: 'Slack channel',
       channelType: 'slack',
       deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool')),
+      teachesCommand: false,
     },
     {
-      name: 'Teams',
+      name: 'Slack 1:1 direct message',
+      channelType: 'slack',
+      deliver: h => h.reader.handleSlackHandoff(slackHandoff('prime', 'run the tool', 'D0FIXTURE')),
+      teachesCommand: true,
+    },
+    {
+      name: 'Teams channel',
       channelType: 'teams',
       deliver: h => h.reader.handleTeamsHandoff(teamsHandoff('prime', 'run the tool')),
+      teachesCommand: false,
     },
   ]
   for (const channel of otherChannels) {
@@ -832,6 +852,13 @@ describe('S5: the shell-card sentence names the command for its conversation', (
             shellCard: SHELL_CARD,
           }
         )
+        if (!channel.teachesCommand) {
+          expect(prompt.content).toBe(serverText)
+          // Witness: the buttons it leaves as the only way are there.
+          const buttons = prompt.options?.slackBlocks ?? prompt.options?.teamsActions
+          expect(buttons?.length).toBeGreaterThan(0)
+          return
+        }
         expect(shellSentenceCount(prompt.content)).toBe(1)
         expect(prompt.content.endsWith(' /approve allows this command once.')).toBe(true)
       })
@@ -1210,7 +1237,7 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
     expect(telegramGroupWorkflowApprovalSentence(fixture.botUsername)).toBe(
       fixture.workflowSentence
     )
-    expect(TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE).toBe(fixture.buttonsOnlySentence)
+    expect(APPROVAL_BUTTONS_ONLY_SENTENCE).toBe(fixture.buttonsOnlySentence)
   })
 
   for (const form of [

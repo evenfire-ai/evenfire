@@ -23,8 +23,9 @@ import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOp
  * External channel identities (migration 0163_external_channel_identities): one
  * active identity maps an external channel key (Slack workspace and user,
  * Teams tenant and directory object id) to one Evenfire user. This module holds
- * the sender resolve (`resolveExternalChannelSender`, extracted from the
- * mcp-host resolve route), the email match, the store that remembers what the
+ * the sender resolve (`resolveExternalChannelSender`, for the mcp-host resolve
+ * route and the Teams thread-participation route of the workflow approval
+ * reader), the email match, the store that remembers what the
  * lookup of an unlinked sender found (`external_channel_unmatched_senders`),
  * the key-wide disable the unlink and retire paths share, and the account-row
  * disable of a deleted channel.
@@ -117,11 +118,16 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
 }
 
 /**
- * Resolves a sender of a medium with an adapter to an Evenfire user for the
- * mcp-host resolve route. Every provider-specific read goes through `adapter`.
+ * Resolves a sender of a medium with an adapter to an Evenfire user. Every
+ * provider-specific read goes through `adapter`.
  *
- * The route has already refused a `providerTarget.hostRef` that is not one of
- * the caller's `hostRefs`. First, an active email link of the key whose last
+ * It has two callers, and neither passes on a `providerTarget.hostRef` it has
+ * not checked. The mcp-host resolve route has already refused one that is not
+ * among the caller's `hostRefs`. The Teams thread-participation route of the
+ * workflow approval reader takes it from the channel resource, not from its
+ * caller.
+ *
+ * First, an active email link of the key whose last
  * check is a day old is checked with the provider again
  * (`recheckEmailLinkIfDue`), so a link that check ends is not found below. Then,
  * in order:

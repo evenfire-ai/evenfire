@@ -1,4 +1,5 @@
 import type { ReaderConfig } from './config.js'
+import type { TeamsSenderIdentity } from './decisionHandler.js'
 import { fetchAndReadWithTimeout, fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
 import { readerLogger } from './logger.js'
 
@@ -26,8 +27,13 @@ export type SlackBotIdentityRequest = 'required' | 'not_required'
  * The receiving bot's state in the message's thread, as control-api reads it from the
  * thread participation table: `none` (no row), `sole` (its row, no sharing), `shared`.
  */
-export type SlackThreadState = 'none' | 'sole' | 'shared'
-const SLACK_THREAD_STATES: ReadonlySet<string> = new Set(['none', 'sole', 'shared'])
+export type ThreadState = 'none' | 'sole' | 'shared'
+export type SlackThreadState = ThreadState
+const THREAD_STATES: ReadonlySet<string> = new Set(['none', 'sole', 'shared'])
+
+function isThreadState(value: unknown): value is ThreadState {
+  return typeof value === 'string' && THREAD_STATES.has(value)
+}
 
 /**
  * The verified target. `botUserId` is the target bot's Slack user id, the id inside
@@ -380,7 +386,7 @@ export async function verifySlackTargetSignature(
     let threadState: SlackThreadState | null = null
     if (params.opensThread !== undefined) {
       const answered = body.threadState
-      if (typeof answered !== 'string' || !SLACK_THREAD_STATES.has(answered)) {
+      if (!isThreadState(answered)) {
         log.error('control-api slack target signature verify returned no thread state', {
           targetId: params.targetId,
         })
@@ -388,7 +394,7 @@ export async function verifySlackTargetSignature(
         refusal = { status: 502, error: 'slack_thread_state_missing' }
         return { ok: false, status: 502, error: 'slack_thread_state_missing' }
       }
-      threadState = answered as SlackThreadState
+      threadState = answered
     }
 
     outcome = 'ok'
@@ -478,6 +484,94 @@ export async function resolveTeamsTarget(
   if (incomplete) return incomplete
 
   return { ok: true, ...target }
+}
+
+export type TeamsThreadParticipationResult =
+  | { ok: true; threadState: ThreadState }
+  | { ok: false; error: string }
+
+/**
+ * Tells control-api whom a channel message names and who sent it, and reads the bot's
+ * state in its thread.
+ * `waitMs` is what is left of the request's own time; the exchange, its body included,
+ * takes no longer than that or `controlApiTimeoutMs`. A value of 0 or less sends no
+ * request. A refusal, a timeout and an answer without a known `threadState` are failures,
+ * never `none`. Each failure is logged here, once, without any id of the message or its
+ * sender.
+ */
+export async function recordTeamsThreadParticipation(
+  cfg: ReaderConfig,
+  params: {
+    targetId: string
+    channelId: string
+    rootId: string
+    teamGroupId: string | null
+    namesThisBot: boolean
+    namesAnotherBot: boolean
+    opensThread: boolean
+    sender: TeamsSenderIdentity
+    waitMs: number
+  }
+): Promise<TeamsThreadParticipationResult> {
+  const failure = (error: string, status?: number): { ok: false; error: string } => {
+    log.error('control-api teams thread participation failed', {
+      targetId: params.targetId,
+      error,
+      ...(status === undefined ? {} : { status }),
+    })
+    return { ok: false, error }
+  }
+  if (!cfg.controlApiBaseUrl || !cfg.controlApiToken) return failure('control_api_not_configured')
+  const timeoutMs = Math.min(cfg.controlApiTimeoutMs, params.waitMs)
+  if (timeoutMs <= 0) return failure('teams_thread_state_deadline')
+  const url = new URL(
+    `/api/v1/internal/workflow-approval-reader/teams-targets/${encodeURIComponent(params.targetId)}/thread-participation`,
+    cfg.controlApiBaseUrl.replace(/\/+$/, '')
+  )
+  try {
+    return await fetchAndReadWithTimeout<TeamsThreadParticipationResult>(
+      url.toString(),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-service-token': 'workflow-approval-reader',
+          Authorization: `Bearer ${cfg.controlApiToken}`,
+        },
+        body: JSON.stringify({
+          channelId: params.channelId,
+          rootId: params.rootId,
+          teamGroupId: params.teamGroupId,
+          namesThisBot: params.namesThisBot,
+          namesAnotherBot: params.namesAnotherBot,
+          opensThread: params.opensThread,
+          sender: params.sender,
+        }),
+      },
+      timeoutMs,
+      async (response, signal) => {
+        // A body that is not JSON reads as empty, so it has no thread state and fails
+        // below; an abort of the body read is the timeout and reaches the catch.
+        const body = (await response.json().catch(err => {
+          if (signal.aborted) throw err
+          return {}
+        })) as { threadState?: unknown; error?: unknown } | null
+        if (!response.ok) {
+          return failure(
+            readString(body?.error) || 'teams_thread_participation_refused',
+            response.status
+          )
+        }
+        const threadState = body?.threadState
+        if (!isThreadState(threadState)) {
+          return failure('teams_thread_state_missing', response.status)
+        }
+        return { ok: true, threadState }
+      }
+    )
+  } catch (err) {
+    return failure(timeoutErrorName(err))
+  }
 }
 
 /** A response field as a trimmed string; anything that is not a string reads as empty. */
