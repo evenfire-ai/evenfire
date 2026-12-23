@@ -156,7 +156,8 @@ When a Slack, Teams or Telegram channel refuses a message because of its
 sender, Evenfire stores the message for the operator. To see the refused
 messages of a channel, open **External Channels**, then the row menu of the
 channel, then **Refusals** (`/external-channels/<name>/refusals`). The person
-gets the same answer as before: the page changes nothing for them.
+gets the same answer as before. It can arrive later, because Evenfire stores the
+message first.
 
 The page has two tables:
 
@@ -180,8 +181,11 @@ The text can contain personal data:
 - Only the first 300 characters of each message are stored, as Evenfire
   received them. A Teams message arrives in one line, without the mention of the
   bot; other people it mentions stay as `@Name`. Nothing is filtered: a password
-  that someone types in those characters is stored too. The text is not written
-  to the logs.
+  that someone types in those characters is stored too, and so is a link code
+  that is not sent exactly as its page shows it. The text is not written to the
+  logs.
+- A Slack message forwarded without a comment is stored with the text that the
+  other person wrote, under the account that forwarded it.
 - A message that does not name the bot is stored when the bot would have
   answered it. This covers every message of a person without access in a
   Telegram group whose **Reply behavior** is **All messages**, and every reply
@@ -203,10 +207,12 @@ These are not listed:
   messages in a private chat or a group that is not one of the channel's
   conversations, and messages of a sender who is missing from the `userIds` of
   the conversation, when the manifest of the channel sets them.
-- Button presses.
+- Button presses. A press on a Teams card that Evenfire did not send can arrive
+  as a message, and is then listed.
 - Messages refused before the release that added the page.
-- Messages above the daily limit. A channel stores 1,000 refused messages per
-  UTC day, over all its providers. The page marks a day that reached the limit.
+- Messages above the daily limit. A channel stores about 1,000 refused messages
+  per UTC day, over all its providers: messages refused at the same moment can
+  pass the limit by a few. The page marks a day that reached the limit.
 - A message that could not be stored, for example because the database did not
   answer. Control API logs a warning without the text.
 
@@ -223,7 +229,8 @@ These are not listed:
 | Conversation not in the channel | The person has a linked Telegram account, but the conversation was removed from the channel a moment before.                                       | Someone who can use the channel sends a `/verify` code in that conversation. The confirmed ones are listed on the page of the channel, step **Provider**, under **Confirmed conversations**.                                                                                                                                                                                                                                      |
 | Bot handle does not match       | The message came through a Telegram bot whose username is not the one set in the channel.                                                          | **External Channels**: open the channel, step **Provider**, and set **Telegram bot handle** to the bot whose token is saved.                                                                                                                                                                                                                                                                                                      |
 
-A reason that has no label is shown as its code.
+A reason that has no label is shown as its code. A refused message stays listed
+with its first reason, also when the same message is accepted later.
 
 ## How it is wired
 
