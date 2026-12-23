@@ -22,7 +22,8 @@ const MARGIN_FENCE = /^ ?[`~]/
  * after a list or quote marker, or further in, is not seen, and then the fence that
  * closes its block looks like an opening. So the text is read a second time with
  * what stands before each fence set aside, and a block counts only when both
- * readings find it. A block that only the first one finds is left as text.
+ * readings find it. A block that only the first one finds is left as text. When the
+ * second one is still inside a block, the blocks after it can be left as text too.
  */
 export function markdownTokens(text: string): Array<{ code: boolean; text: string }> {
   const agreed = new Set(fenceSpans(text, true).map(span => `${span.start}:${span.end}`))

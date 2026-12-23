@@ -1684,10 +1684,12 @@ sent without the quote.
 
 In Slack and Teams, channel-reader treats a code block as one only when it can tell
 where the block starts and ends. It cannot when, for example, the opening is on the
-line of a list marker (`1.`, `-`) or the closing is indented by four or more spaces.
-That block is then sent as text, and a cut can fall inside it. Before, Slack took
-the closing line of such a block for the start of another one, and in an answer
-over 12,000 characters it could upload the text after it as a file.
+line of a list marker (`1.`, `-`), or a block indented by two or three spaces has a
+closing line indented by four or more. That block, and sometimes the ones after it,
+are then sent as text, and a cut can fall inside them. Before, the text after such a
+block could be read as code, and in an answer over 12,000 characters Slack could
+upload it as a file. That can still happen after a block that is not indented and
+whose closing line is indented by four or more spaces.
 
 **Rolling back.** Roll back in the reverse order. The previous channel-reader and
 control-api read `spec.teams[].replyInThreads` again; a conversation that was
