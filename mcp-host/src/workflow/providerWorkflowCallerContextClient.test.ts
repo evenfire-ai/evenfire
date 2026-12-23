@@ -1,4 +1,6 @@
 import { type Mock, afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { IncomingMessage } from '../server'
 import { resolveProviderWorkflowCallerContext } from './providerWorkflowCallerContextClient'
 
@@ -383,6 +385,30 @@ describe('the channel profile of a resolve answer', () => {
     const { resolution } = await resolveWith({ userId: USER_ID }, true)
     expect(resolution.callerContext?.targetUserId).toBe(USER_ID)
     expect(resolution).not.toHaveProperty('channelProfile')
+  })
+
+  it('reads the answer control-api recorded', async () => {
+    const { cases } = JSON.parse(
+      readFileSync(
+        resolve(__dirname, '../../../tests/contracts/control-api-resolve-response-bodies.json'),
+        'utf8'
+      )
+    ) as { cases: { case: string; status: number; body: Record<string, unknown> }[] }
+    const recorded = cases.find(
+      entry => entry.case === 'linked sender with the channel profile requested'
+    )
+    if (!recorded) throw new Error('control-api recorded no answer with a channel profile')
+    expect(recorded.status).toBe(200)
+
+    const { resolution } = await resolveWith(recorded.body, true)
+    expect(resolution.channelProfile).toEqual({
+      personName: 'Member U Fixture',
+      appName: 'scout',
+      audience: 'selected',
+    })
+    // No field of the recorded profile is dropped.
+    expect(resolution.channelProfile).toEqual(recorded.body.channelProfile)
+    expect(resolution.callerContext?.targetUserId).toBe(recorded.body.userId)
   })
 
   it('returns the profile beside the caller context', async () => {
