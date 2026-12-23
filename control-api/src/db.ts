@@ -19,6 +19,10 @@ import {
   applyExternalChannelLinkRevalidation,
 } from './migrations/externalChannelLinkRevalidation.js'
 import {
+  EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
+  applyExternalChannelRefusedMessages,
+} from './migrations/externalChannelRefusedMessages.js'
+import {
   EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
   applyExternalChannelRememberedSenders,
 } from './migrations/externalChannelRememberedSenders.js'
@@ -7130,6 +7134,10 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     version: EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
     apply: applyExternalChannelLinkRevalidation,
     lockRetries: 2,
+  },
+  {
+    version: EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
+    apply: applyExternalChannelRefusedMessages,
   },
 ]
 

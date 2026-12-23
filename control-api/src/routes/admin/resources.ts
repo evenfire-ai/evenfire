@@ -37,6 +37,7 @@ import {
   writeCommunicationChannel,
 } from '../../services/communicationChannelGrantCarrier.js'
 import { disableCommunicationChannelAccounts } from '../../services/externalChannelIdentityService.js'
+import { deleteRefusedMessagesOfChannel } from '../../services/externalChannelRefusedMessages.js'
 import { buildApprovalChangeSummary } from '../../services/hostApprovalAudit.js'
 import { ApprovalRequiresVersionError } from '../../services/hostApprovalRules.js'
 import {
@@ -66,6 +67,7 @@ import {
   sendSlackAppCheckRefusal,
   validateCommunicationChannelCredentials,
 } from './communicationChannelCredentials.js'
+import { registerCommunicationChannelRefusedMessagesRoute } from './communicationChannelRefusedMessages.js'
 import {
   ccCredentialsSecretName,
   communicationChannelCredentialsSecretRefError,
@@ -1674,11 +1676,14 @@ export function createAdminResourcesRouter(
       // this channel's, so it is neither read nor deleted.
       let ccSecretRefName: string | undefined
       let foreignSecretRefName: string | undefined
+      let ccUid: string | undefined
       if (plural === 'communicationchannels') {
         try {
-          const { spec } = (await gateway.getResource(plural, name, ns)) as {
+          const { metadata, spec } = (await gateway.getResource(plural, name, ns)) as {
+            metadata?: { uid?: string }
             spec?: { credentialsSecretRef?: { name?: string } }
           }
+          ccUid = metadata?.uid
           const storedRefName = spec?.credentialsSecretRef?.name
           if (storedRefName && communicationChannelCredentialsSecretRefError(name, spec)) {
             foreignSecretRefName = storedRefName
@@ -1758,6 +1763,9 @@ export function createAdminResourcesRouter(
           { communicationChannelRef: `${ns}/${name}`, disabledAccounts },
           'Disabled the deleted CommunicationChannel account rows'
         )
+        // By the uid read before the delete: a channel created again with this
+        // name has another uid and keeps its own refused messages.
+        if (ccUid) await deleteRefusedMessagesOfChannel(ccUid)
       }
 
       res.status(200).json(deleted)
@@ -1765,6 +1773,7 @@ export function createAdminResourcesRouter(
   )
 
   registerCommunicationChannelCredentialsRoutes(router, gateway)
+  registerCommunicationChannelRefusedMessagesRoute(router, gateway)
 
   // ── LlmHook guardrail CRs: read + delete only (see LLMHOOK_PATTERN) ──────────
   router.use(LLMHOOK_PATTERN, (req: Request, _res: Response, next: NextFunction) => {

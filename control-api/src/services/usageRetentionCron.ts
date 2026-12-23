@@ -1,11 +1,15 @@
 /**
- * Retention cron for LLM-usage tables. One daily tick prunes each rollup
- * tier once it ages out:
+ * Retention cron for LLM-usage tables and for the refused messages of External
+ * channels. One daily tick prunes each rollup tier once it ages out:
  *
  *   usage_events  — ts < NOW() - 48 hours    (raw events; rollups have already absorbed them)
  *   usage_5min    — bucket < NOW() - 7 days  (covers the "Last 24 h" view)
  *   usage_hourly  — bucket < NOW() - 30 days (covers the "Last 7 d" view)
  *   usage_daily   — never pruned             (covers "Last 30 d" and beyond, kept indefinitely)
+ *
+ * External channel refused messages older than 30 days are deleted at each tick
+ * and also when the cron starts: the first tick comes one interval after the
+ * start, and a deployment that is replaced every day would never reach it.
  *
  * The DELETEs are independent and idempotent: running twice in the same
  * day is a no-op the second time, and a missed run catches up on the
@@ -16,6 +20,7 @@
  */
 import { type DbClient, pool } from '../db.js'
 import { rootLogger } from '../observability/logger.js'
+import { pruneRefusedMessages } from './externalChannelRefusedMessages.js'
 
 const log = rootLogger.child({ service: 'usage_retention' })
 
@@ -60,11 +65,35 @@ export async function pruneUsageRetention(db: DbClient = pool): Promise<Retentio
   return results
 }
 
+async function pruneRefusedMessagesRetention(): Promise<void> {
+  const table = 'external_channel_refused_messages'
+  try {
+    const rowsDeleted = await pruneRefusedMessages()
+    if (rowsDeleted > 0) {
+      log.info(
+        { event: 'usage_retention_pruned', table, rowsDeleted },
+        `pruned ${rowsDeleted} rows from ${table}`
+      )
+    }
+  } catch (err) {
+    log.error(
+      {
+        event: 'usage_retention_error',
+        table,
+        err: err instanceof Error ? err.message : String(err),
+      },
+      `failed to prune ${table}`
+    )
+  }
+}
+
 let intervalHandle: ReturnType<typeof setInterval> | null = null
 
 export function startUsageRetentionCron(intervalMs: number): void {
   if (intervalHandle) return
+  void pruneRefusedMessagesRetention()
   intervalHandle = setInterval(() => {
+    void pruneRefusedMessagesRetention()
     void pruneUsageRetention().catch(err => {
       log.error(
         {

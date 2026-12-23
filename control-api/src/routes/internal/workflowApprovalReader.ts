@@ -766,8 +766,8 @@ async function teamsThreadParticipation(input: {
           providerError: access.error,
         })
       default: {
-        const unhandled: never = access.error
-        throw new Error(`Unhandled sender resolve error: ${String(unhandled)}`)
+        const unhandled: never = access
+        throw new Error(`Unhandled sender resolve error: ${(unhandled as { error: string }).error}`)
       }
     }
   }

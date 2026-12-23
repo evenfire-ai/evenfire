@@ -27,8 +27,8 @@ export type CommunicationChannelOwnerReadOutcome =
   | { kind: 'not_found' }
   /** The CommunicationChannel exists and its `spec.hostRef` is missing, not a string or blank. */
   | { kind: 'no_owner' }
-  /** The trimmed `spec.hostRef`. */
-  | { kind: 'owner'; owner: string }
+  /** The trimmed `spec.hostRef`, and the `metadata.uid` of the same read. */
+  | { kind: 'owner'; owner: string; uid: string | undefined }
 
 /**
  * Whether a CommunicationChannel ref is exactly `namespace/name` without
@@ -51,14 +51,17 @@ export async function readCommunicationChannelOwner(params: {
     return { kind: 'malformed' }
   }
   const parts = params.communicationChannelRef.split('/')
-  const channel = await readCommunicationChannelOrNull<{ spec?: { hostRef?: unknown } }>({
+  const channel = await readCommunicationChannelOrNull<{
+    metadata?: { uid?: string }
+    spec?: { hostRef?: unknown }
+  }>({
     gateway: params.gateway,
     channelName: parts[1],
     channelNamespace: parts[0],
   })
   if (channel === null) return { kind: 'not_found' }
   const owner = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
-  return owner === '' ? { kind: 'no_owner' } : { kind: 'owner', owner }
+  return owner === '' ? { kind: 'no_owner' } : { kind: 'owner', owner, uid: channel.metadata?.uid }
 }
 
 /** Whether the CommunicationChannel `ns/name` exists and its `spec.hostRef` is `hostRef`, read live. */

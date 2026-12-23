@@ -3,8 +3,10 @@ import { config } from '../config.js'
 import { pool } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import {
+  type CommunicationChannelAccessResult,
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
+  readCommunicationChannelAccessResult,
 } from './communicationChannelAccess.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { type VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
@@ -226,23 +228,24 @@ export async function resolveTelegramProviderEventTarget(params: {
   })
 }
 
-export async function userCanAccessTelegramCommunicationChannel(params: {
+export async function readTelegramCommunicationChannelAccess(params: {
   gateway: K8sGateway
   userId: string
   hostRef: string
   channelName: string
   channelNamespace: string
-}): Promise<boolean> {
+}): Promise<CommunicationChannelAccessResult> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: params.channelName,
     channelNamespace: params.channelNamespace,
   })
-  if (!channel) return false
+  if (!channel) return { allowed: false, accessRefusal: null }
   const target = projectTarget(channel)
-  if (!target || target.agentName !== params.hostRef) return false
-  const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return checkCommunicationChannelAccess(channel.spec, subject) === null
+  if (!target || target.agentName !== params.hostRef) {
+    return { allowed: false, accessRefusal: null }
+  }
+  return readCommunicationChannelAccessResult(channel.spec, params.userId)
 }
 
 export async function createTelegramProviderEventChallenge(params: {

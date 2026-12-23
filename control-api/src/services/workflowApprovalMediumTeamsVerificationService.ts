@@ -2,8 +2,10 @@ import { isDeepStrictEqual } from 'node:util'
 import type { K8sGateway } from '../k8s.js'
 import { decodeTeamsTargetId, encodeTeamsTargetId } from '../utils/teamsTargetId.js'
 import {
+  type CommunicationChannelAccessResult,
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
+  readCommunicationChannelAccessResult,
 } from './communicationChannelAccess.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getUserAgents } from './directory/index.js'
@@ -245,29 +247,30 @@ export async function resolveTeamsCommunicationChannelTarget(params: {
 
 /**
  * Teams access check for the shared external-channel functions, with the
- * contract of `userCanAccessSlackCommunicationChannel`: a missing channel
- * (Kubernetes 404) is false, every other read error propagates, a channel
- * without a Teams projection is false, and the person must pass
- * `checkCommunicationChannelAccess`.
+ * contract of `readSlackCommunicationChannelAccess`: a missing channel
+ * (Kubernetes 404) is refused with a null `accessRefusal`, and so is a channel
+ * without a Teams projection; every other read error propagates; and the person
+ * must pass `checkCommunicationChannelAccess`, whose refusal is kept.
  * This is not the code-confirm validator: it never throws `teams_target_*`.
  */
-export async function userCanAccessTeamsCommunicationChannel(params: {
+export async function readTeamsCommunicationChannelAccess(params: {
   gateway: K8sGateway
   userId: string
   hostRef: string
   channelName: string
   channelNamespace: string
-}): Promise<boolean> {
+}): Promise<CommunicationChannelAccessResult> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: params.channelName,
     channelNamespace: params.channelNamespace,
   })
-  if (!channel) return false
+  if (!channel) return { allowed: false, accessRefusal: null }
   const target = projectTarget(channel)
-  if (!target || target.agentName !== params.hostRef) return false
-  const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return checkCommunicationChannelAccess(channel.spec, subject) === null
+  if (!target || target.agentName !== params.hostRef) {
+    return { allowed: false, accessRefusal: null }
+  }
+  return readCommunicationChannelAccessResult(channel.spec, params.userId)
 }
 
 /**
