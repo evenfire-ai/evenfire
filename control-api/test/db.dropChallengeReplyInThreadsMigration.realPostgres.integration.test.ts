@@ -125,7 +125,7 @@ describeRealPostgres('drop of the challenge reply_in_threads column (real Postgr
             statements.push(text)
             return client.query(text, values)
           },
-          release: () => client.release(),
+          release: (destroy?: boolean) => client.release(destroy),
         }
       },
     } as unknown as Parameters<typeof initDb>[0])
