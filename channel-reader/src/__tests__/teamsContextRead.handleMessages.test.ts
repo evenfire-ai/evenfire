@@ -137,7 +137,7 @@ describe('reads the conversation of a question', () => {
     expect(h.forwarded()[0]!.channelContext).toMatchObject({ scope: 'chat', messages: SHOWN })
   })
 
-  it('checks the authors in the channel of the question, and shows the newest messages', async () => {
+  it('checks the authors in the channel of the question, and shows its quote and the newest messages', async () => {
     const colleagueId = '00000000-0000-4000-8000-0000000000c4'
     const colleague = graphUser(colleagueId, 'Bob')
     const h = await teamsReadHarness({
@@ -152,7 +152,16 @@ describe('reads the conversation of a question', () => {
       member: aadObjectId =>
         Response.json({ aadObjectId, tenantId: TEAMS_GRAPH.tenantId, userRole: 'user' }),
     })
-    const handoff = teamsQuestion('thread')
+    const handoff = teamsQuestion('thread', {
+      providerQuotes: [
+        {
+          messageId: '1699999999000',
+          author: 'sender',
+          name: TEAMS_GRAPH.senderName,
+          text: 'B or C?',
+        },
+      ],
+    })
     await ask(h, handoff)
 
     expect(h.of('senders').map(call => call.body)).toEqual([
@@ -184,6 +193,15 @@ describe('reads the conversation of a question', () => {
       ],
       omittedOutside: 0,
       omittedEarlier: 1,
+      quoted: [
+        {
+          ts: '1699999999000',
+          author: 'member',
+          authorId: TEAMS_GRAPH.senderId,
+          authorName: TEAMS_GRAPH.senderName,
+          text: 'B or C?',
+        },
+      ],
     })
   })
 })
