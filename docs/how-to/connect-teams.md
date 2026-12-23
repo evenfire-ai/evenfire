@@ -384,18 +384,30 @@ another bot does not address it. The agent reads those other names as `@Name`.
 When you quote a message, the agent gets what you typed, not the quoted text.
 A message that holds only the bot's mention gets no answer.
 
-**The bot follows a channel thread** once someone mentions it there, or when
-people reply under a post the bot wrote. From then on, replies in that thread
-need no mention. An approval command or a `verify` code does not make the bot
-follow a thread, although it mentions the bot. A mention with nothing else in
-the message does.
+**The bot follows a channel thread** once a person who has access to the bot
+mentions it there, or when people reply under a post the bot wrote. From then
+on, replies in that thread need no mention. A mention by a person without access
+does not make the bot follow the thread. If the message holds more than the
+mention, that person can get the notice described under
+[Confirm your Teams identity](#confirm-your-teams-identity). An approval command
+or a `verify` code does not make the bot follow a thread, although it mentions
+the bot. A mention with nothing else in the message does.
+
+If Evenfire cannot check the person's access or record the mention in time, a
+message that names no other bot is still handled, but the bot may not follow the
+thread. A later mention by a person with access makes the bot follow it.
 
 **Naming another bot stops the follow-up.** Once a message in a thread the bot
 follows names another bot, the thread is shared: that message is answered only
 if it also mentions this bot, and from then on every reply in the thread needs a
-mention. The thread stays shared for good. A thread is also shared when two bots
-that are both connected to this Evenfire installation follow it. Another bot
-that was named before this bot joined the thread does not count.
+mention. This holds whoever writes the message, with or without access to the
+bot. A first message that mentions this bot and another bot starts the thread
+already shared. The thread stays shared for good. A thread is also shared when
+two bots that are both connected to this Evenfire installation follow it.
+Another bot that was named before this bot joined the thread does not count. If
+the message that names the other bot could not be processed and Teams does not
+deliver it again, the thread is not shared, and the bot goes on answering
+replies there until another bot is named again.
 
 The bot does not follow a group chat. Each message there needs a mention or a
 quote.

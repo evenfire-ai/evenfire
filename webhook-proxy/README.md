@@ -167,8 +167,9 @@ Raise a limit when Teams traffic makes its log line appear:
   so that one bot cannot use up the total of the others.
 - `concurrency_limited: path=reader`: raise
   `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS`. For a channel message that
-  mentions the bot or is a reply in a thread, the reader asks control-api about
-  the thread before it answers, and the request counts until then. Check first
+  mentions the bot, and for most other replies in a thread, the reader asks
+  control-api about the thread before it answers, and the request counts until
+  then. Check first
   that the reader and control-api answer at their usual speed: a slow
   control-api fills this limit without more traffic.
 

@@ -101,17 +101,24 @@ Normalized payloads become one of:
   the bot's own mention; anywhere else, or next to somebody else's mention, it
   is ignored and never reaches the agent. A typed action value (`approve:<uuid>`,
   `tool:…`, `workflow_result_run:<uuid>`) acts only in a personal chat or when
-  the message names the bot. A message that is only a mention is ignored.
+  the message names the bot. A message that is only a mention is not handed
+  off; in a channel it can still make the bot follow the thread.
 
-  For a channel message with the bot's own mention, and for every reply in a
-  channel thread, the reader calls control-api's
+  For a channel message with the bot's own mention, and for every other reply in
+  a channel thread except a button press and a typed approval command that does
+  not name the bot, the reader calls control-api's
   `teams-targets/:targetId/thread-participation` once, which records what the
-  message means for the thread and answers its state. The call takes at most
+  message means for the thread and answers its state. The request carries the
+  sender of the activity (`from.id`, `from.aadObjectId`, the conversation id and
+  the service URL): a mention starts the follow-up only when its sender has
+  access to the bot, and control-api checks that. The call takes at most
   `WORKFLOW_APPROVAL_READER_CONTROL_API_TIMEOUT_MS`, and ends within 9.5 s of the
   request's arrival (`TEAMS_THREAD_STATE_DEADLINE_MS`). When it fails, a message
   that names this bot and no other bot is still acted on; any other is answered
   `502 teams_thread_participation_failed`, spends no rate limit and is not
-  marked as seen.
+  marked as seen. A mention that is acted on after a failed call may not be
+  recorded; the thread is then not followed until a later mention by a person
+  with access.
 
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
