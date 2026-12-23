@@ -214,6 +214,14 @@ or a screenshot.
 
 ## Install the app in Teams
 
+**For a channel or a group chat, add the two permissions first.** The bot answers in a
+channel only when the app has `ChannelMessage.Read.Group`, and in a group chat only
+when it has `ChatMessage.Read.Chat`. Add them to the manifest as described in
+[Let the bot receive messages that do not mention it](#let-the-bot-receive-messages-that-do-not-mention-it).
+If you install the app without them, you have to publish a new version later, and
+someone in each team and group chat has to accept the update. A 1:1 chat does not
+need them.
+
 Open the install link, add the app, and optionally add it to a channel.
 
 **A freshly created app is not in the catalog yet.** Teams publishes it on its
@@ -233,8 +241,8 @@ teams app package download YOUR_CLIENT_ID
 
 Then in Teams: **Apps > Manage your apps > Upload an app > Upload a custom
 app**, pick the generated `.zip`, and choose the channel during install rather
-than adding it afterwards. Build the package _after_ the `supportsFiles` update
-above, so the uploaded manifest already carries it.
+than adding it afterwards. Build the package _after_ the `supportsFiles` update and
+the permissions above, so the uploaded manifest already carries them.
 
 ## Any cluster (CRD path)
 
@@ -373,6 +381,8 @@ tenant. Retiring the user ends it as well.
 ## Talk to the agent
 
 Message the bot in a 1:1 chat, or mention it in a channel or a group chat. In a
+channel or a group chat it answers only when the app has
+[the permission for it](#let-the-bot-receive-messages-that-do-not-mention-it). In a
 channel the reply arrives in a thread. Tool progress appears as the agent works, and a failed tool renders as a short sentence rather than a raw
 error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`
