@@ -533,11 +533,6 @@ function teamsMessageIdentity(payload: unknown): {
   }
 }
 
-/** True when the activity has everything a Teams command needs (`teamsMessageIdentity`). */
-export function teamsHasUsableIdentity(payload: unknown): boolean {
-  return teamsMessageIdentity(payload) !== null
-}
-
 /** Who sent a Teams activity, with the values its hand-off to channel-reader carries. */
 export type TeamsSenderIdentity = {
   providerUserId: string
