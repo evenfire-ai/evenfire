@@ -199,6 +199,29 @@ describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreS
       ])
     })
 
+    it.each(['slack', 'telegram'] as const)(
+      '%s: spaces around the ids, which the length check does not count, are not stored',
+      async medium => {
+        const uid = harness.setChannel()
+        const identity = harness.identity(medium)
+        const spaces = ' '.repeat(1_000)
+
+        await expect(
+          harness.resolveBody({
+            providerIdentity: {
+              ...identity,
+              providerUserId: `${spaces}${SENDERS[medium].id}${spaces}`,
+              providerChannelId: `${spaces}${SENDERS[medium].conversation}${spaces}`,
+            },
+            message: { id: '1', text: 'Hello' },
+          })
+        ).resolves.toEqual(NOT_LINKED)
+        expect(await stored()).toEqual([
+          expectedRow(uid, medium, '1', 'Hello', 'medium_account_not_found'),
+        ])
+      }
+    )
+
     const accessCases: Array<{
       name: string
       agent: boolean

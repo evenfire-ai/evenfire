@@ -109,10 +109,11 @@ export async function recordRefusedMessage(params: {
       [
         channel.uid,
         medium,
-        params.conversationId,
+        // Trimmed, as the route measured them.
+        params.conversationId.trim(),
         params.message.id,
         key.providerScopeId,
-        key.providerAccountId,
+        key.providerAccountId.trim(),
         params.reason,
         // PostgreSQL text cannot hold U+0000.
         params.message.text.replaceAll('\u0000', ''),
