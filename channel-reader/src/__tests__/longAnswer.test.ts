@@ -237,6 +237,24 @@ describe.each(MEDIA)('refused posts of a long %s answer', medium => {
   })
 })
 
+it('a long telegram answer to a deleted question is posted whole, once, without the quote', async () => {
+  const answer = longText(10_000)
+  const h = await readerWith(ChannelReader, 'telegram')
+  const stream = await h.startRun()
+  provider.deleted.add(QUESTION.telegram)
+  h.host.answer = () => completed(answer)
+  await stream.onTerminal({ taskId: 'task-1', status: 'completed' })
+  await vi.advanceTimersByTimeAsync(60_000)
+
+  const [status, ...pieces] = provider.posts()
+  expect(status!.message).toBe(QUESTION.telegram)
+  expect(pieces.map(({ outcome, message }) => ({ outcome, message }))).toEqual(
+    Array(3).fill({ outcome: 'accepted', message: undefined })
+  )
+  expect(words(texts(pieces))).toBe(answer)
+  expect(texts(provider.edits())).toEqual([POINTER])
+})
+
 describe.each(MEDIA)('other senders of a long %s text', medium => {
   const text = longText(Math.round(LIMIT[medium] * 2.5))
   const noPlace = medium === 'telegram' ? {} : { conversation: CHAT.teams }
@@ -371,6 +389,19 @@ describe('a Telegram image with a long text', () => {
     expect(pieces[0]!.text.startsWith('😀 1 2 3')).toBe(true)
     expect(`${photo!.text}${words(texts(pieces))}`).toBe(text)
     expect(provider.maxOpenPosts).toBe(1)
+  })
+
+  it('is sent without the quote when the question was deleted', async () => {
+    const h = await readerWith(ChannelReader, 'telegram')
+    provider.deleted.add(QUESTION.telegram)
+    await h.reader.sendReply(h.message, longText(3_000), [PHOTO])
+
+    expect(
+      provider.calls.map(({ kind, outcome, message }) => ({ kind, outcome, message }))
+    ).toEqual([
+      { kind: 'photo', outcome: 'accepted', message: undefined },
+      { kind: 'post', outcome: 'accepted', message: undefined },
+    ])
   })
 
   it('whose rest is refused gets the notice', async () => {

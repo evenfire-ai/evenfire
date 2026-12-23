@@ -36,6 +36,8 @@ export interface ProviderCall {
   /** The message a post answers, or the message an edit changes. */
   message?: string
   text: string
+  /** A reply to a deleted message, which the provider refuses. */
+  repliesToNothing?: boolean
   /** The values of the buttons, when it has any. */
   buttons?: string[]
   outcome: 'open' | 'accepted' | 'refused'
@@ -48,6 +50,8 @@ export class FakeProvider {
   readonly calls: ProviderCall[] = []
   /** The most posts that were waiting for the provider at the same time. */
   maxOpenPosts = 0
+  /** Messages that people deleted. */
+  readonly deleted = new Set<string>()
   /** Runs before the provider answers a call. A rejection refuses it. */
   answer: (call: ProviderCall) => Promise<void> = async () => undefined
   private ids = 100
@@ -58,6 +62,7 @@ export class FakeProvider {
     const open = this.calls.filter(each => each.kind !== 'edit' && each.outcome === 'open')
     this.maxOpenPosts = Math.max(this.maxOpenPosts, open.length)
     try {
+      if (recorded.repliesToNothing) throw new Error('message to be replied not found')
       await this.answer(recorded)
     } catch (err) {
       recorded.outcome = 'refused'
@@ -82,17 +87,20 @@ export let provider = new FakeProvider()
 export let streams: Array<ProgressStreamOptions & { closed: boolean; steps: ProgressStep[] }> = []
 
 type TelegramOptions = {
-  reply_to_message_id?: number
-  reply_parameters?: { message_id: number }
+  reply_parameters?: { message_id: number; allow_sending_without_reply?: boolean }
   caption?: string
   reply_markup?: { inline_keyboard: Array<Array<{ callback_data: string }>> }
 }
 
 function telegramFields(options: TelegramOptions | undefined) {
-  const message = options?.reply_parameters?.message_id ?? options?.reply_to_message_id
+  const reply = options?.reply_parameters
+  const deleted = reply !== undefined && provider.deleted.has(String(reply.message_id))
+  const message = deleted ? undefined : reply?.message_id
   const buttons = options?.reply_markup?.inline_keyboard.flat().map(button => button.callback_data)
   return {
     ...(message === undefined ? {} : { message: String(message) }),
+    // Telegram refuses a reply to a deleted message unless the call allows it.
+    ...(deleted && !reply.allow_sending_without_reply ? { repliesToNothing: true } : {}),
     // An empty keyboard clears the buttons of the edited message.
     ...(buttons?.length ? { buttons } : {}),
   }

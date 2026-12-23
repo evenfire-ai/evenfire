@@ -1672,7 +1672,8 @@ status message of the run then says
 `The answer is in the following message.` If a later message cannot be sent, the
 ones already sent stay and are not sent again, and the bot ends with
 `⚠️ The rest of this message could not be sent.` If the first one fails, the
-answer is tried again from the start. channel-reader logs
+answer is tried again from the start. In Telegram, an answer to a message that
+was deleted meanwhile is sent without the quote. channel-reader logs
 `message_incomplete` with the number of messages sent. Scheduled results and
 notifications follow the same rule, except a Teams notification shown as a card,
 which stays one message.

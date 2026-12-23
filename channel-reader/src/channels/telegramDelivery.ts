@@ -35,12 +35,25 @@ function telegramInlineKeyboard(
   return inline_keyboard.length > 0 ? { inline_keyboard } : undefined
 }
 
+interface ReplyOptions {
+  reply_parameters?: { message_id: number; allow_sending_without_reply: true }
+}
+
+/**
+ * Answers `replyId`. When that message no longer exists, Telegram posts without the
+ * quote instead of refusing: a deleted question must not lose its answer.
+ */
+function replyOptions(replyId: number | undefined): ReplyOptions {
+  return replyId
+    ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } }
+    : {}
+}
+
 function sendMessageOptions(
   replyId: number | undefined,
   options?: SendMessageOptions,
   includeInlineKeyboard = false
-): {
-  reply_to_message_id?: number
+): ReplyOptions & {
   parse_mode?: 'HTML'
   reply_markup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
 } {
@@ -48,7 +61,7 @@ function sendMessageOptions(
     ? telegramInlineKeyboard(options?.telegramInlineKeyboard)
     : undefined
   return {
-    ...(replyId ? { reply_to_message_id: replyId } : {}),
+    ...replyOptions(replyId),
     ...(options?.parseMode === 'telegram-html' ? { parse_mode: 'HTML' as const } : {}),
     ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
   }
@@ -183,7 +196,7 @@ export async function sendTelegramMessage(
       const { caption, remainder } = splitCaptionAndRemainder(baseCaption || '')
       const firstPhoto = await bot.api.sendPhoto(channelId, inputFiles[0], {
         caption: caption || undefined,
-        reply_to_message_id: replyId,
+        ...replyOptions(replyId),
       })
       const remainingPhotos = inputFiles.slice(1)
       if (remainingPhotos.length > 0) {
@@ -247,7 +260,7 @@ export async function sendTelegramMessage(
         const caption = attachment.caption || `${filename} (${buffer.byteLength} bytes)`
         const sent = await bot.api.sendDocument(channelId, new InputFile(buffer, filename), {
           caption: caption.slice(0, TELEGRAM_MAX_CAPTION_LENGTH),
-          reply_to_message_id: replyId,
+          ...replyOptions(replyId),
         })
         firstDocumentId ??= String(sent.message_id)
       } catch (err) {
