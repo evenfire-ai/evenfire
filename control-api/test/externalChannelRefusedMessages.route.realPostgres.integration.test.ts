@@ -35,10 +35,10 @@ vi.mock('../src/db.js', async importOriginal =>
 )
 
 // The body channel-reader sends to mcp-host for one Slack message. Its test
-// main.refusedMessageCopy.test.ts writes it from the real hand-off code.
-const AUTHORIZE_BODY = JSON.parse(
-  readFileSync(new URL('./fixtures/refusedMessageAuthorizeBody.json', import.meta.url), 'utf8')
-) as {
+// main.refusedMessageCopy.test.ts compares it with the one the real code sends.
+const FIXTURE_NAME = 'refusedMessageAuthorizeBody.json'
+const FIXTURE_TEXT = readFileSync(new URL(`./fixtures/${FIXTURE_NAME}`, import.meta.url), 'utf8')
+const AUTHORIZE_BODY = JSON.parse(FIXTURE_TEXT) as {
   providerIdentity: {
     medium: 'slack'
     providerUserId: string
@@ -51,6 +51,13 @@ const AUTHORIZE_BODY = JSON.parse(
 
 const EMAIL = 'sender@example.test'
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+
+it('uses the same authorize body as channel-reader and mcp-host', () => {
+  for (const service of ['channel-reader', 'mcp-host']) {
+    const copy = new URL(`../../${service}/src/__tests__/fixtures/${FIXTURE_NAME}`, import.meta.url)
+    expect(readFileSync(copy, 'utf8'), service).toBe(FIXTURE_TEXT)
+  }
+})
 
 describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreSQL)', () => {
   let database: RefusedMessagesDatabase
