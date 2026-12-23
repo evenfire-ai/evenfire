@@ -584,4 +584,20 @@ describe('a stored list of Slack conversations', () => {
     ])
     await world.loop.end()
   })
+
+  it('does not find the Host of a hand-off that names none', async () => {
+    const world = await running([SL])
+    const named = slackHandoff('sl', 'C0OLD')
+    await expect(
+      world.reader.handleSlackHandoff({
+        ...named,
+        providerTarget: { ...named.providerTarget, hostRef: '' },
+      })
+    ).resolves.toEqual({ ok: false, status: 400, error: 'invalid_slack_message_handoff' })
+    // The same hand-off with its Host is accepted, so only the Host was missing.
+    await expect(world.reader.handleSlackHandoff(named)).resolves.toEqual({ ok: true })
+    await world.reader.flushConversationQueues()
+    expect(world.rpc.sendMessage).toHaveBeenCalledTimes(1)
+    await world.loop.end()
+  })
 })

@@ -65,6 +65,11 @@ function slackChannelGroups(channels: CommunicationChannelCRD[]): ConfiguredProv
   return groups
 }
 
+/**
+ * The Host of a message: the one its target names, else the one of the channel
+ * that lists the Telegram or Teams conversation. A Slack message always names
+ * its Host: a hand-off without one is refused.
+ */
 export function hostRefForProviderIdentity(
   identity: ProviderIdentity,
   channels: CommunicationChannelCRD[]
@@ -78,14 +83,6 @@ export function hostRefForProviderIdentity(
     if (identity.medium === 'telegram') {
       const group = channelCRD.spec.telegram?.find(
         item => item.channelId === identity.providerChannelId
-      )
-      if (group) return hostRef
-    }
-    if (identity.medium === 'slack') {
-      const group = channelCRD.spec.slack?.find(
-        item =>
-          item.channelId === identity.providerChannelId &&
-          item.workspaceId === identity.providerWorkspaceId
       )
       if (group) return hostRef
     }
