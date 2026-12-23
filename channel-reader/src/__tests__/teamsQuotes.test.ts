@@ -2,7 +2,7 @@
  * The messages that a Teams question quotes: which are shown with their text,
  * which are only counted, and in a 1:1 chat without any read.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readTeamsContext, teamsPersonalContext } from '../teamsContextRead'
 import type {
   TeamsChannelContextV1,
@@ -10,6 +10,7 @@ import type {
   TeamsGraphMessage,
   TeamsQuestionQuote,
 } from '../teamsContextTypes'
+import { teamsQuotesFromHandoff } from '../teamsQuestion'
 import {
   type GraphJson,
   TEAMS_GRAPH,
@@ -18,6 +19,10 @@ import {
   graphQuoteAttachment,
   graphUser,
 } from './fixtures/teamsGraph'
+
+vi.hoisted(() => {
+  process.env.CLERUM_HOST_REF = 'test-host'
+})
 
 const PERSON = graphUser(TEAMS_GRAPH.personId, TEAMS_GRAPH.personName)
 const SENDER = graphUser(TEAMS_GRAPH.senderId, TEAMS_GRAPH.senderName)
@@ -265,5 +270,36 @@ describe('quotes of a 1:1 question', () => {
 
   it('is absent without a quote', () => {
     expect(teamsPersonalContext({ ...input, quotes: [] })).toBeNull()
+  })
+})
+
+describe('a hand-off without the field', () => {
+  it('has no quotes, and neither has one whose field is not a list', () => {
+    for (const value of [undefined, null, 'text', { messageId: '1' }]) {
+      expect(teamsQuotesFromHandoff(value)).toEqual([])
+    }
+  })
+
+  it('keeps an entry with a wrong shape as a quote that can only be counted', () => {
+    const quote = { messageId: '1700000000010', author: 'sender', name: 'Ana', text: 'yes' }
+    const unknown = { messageId: '', author: 'other' }
+
+    expect(
+      teamsQuotesFromHandoff([
+        quote,
+        null,
+        'text',
+        { ...quote, messageId: 7 },
+        { ...quote, author: 'somebody' },
+        { ...quote, name: 7, text: null },
+      ])
+    ).toEqual([
+      quote,
+      unknown,
+      unknown,
+      unknown,
+      unknown,
+      { messageId: quote.messageId, author: quote.author },
+    ])
   })
 })
