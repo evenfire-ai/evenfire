@@ -1068,10 +1068,8 @@ async function validateLlmPolicy(
 export type FixedModeChannel = 'telegram' | 'slack' | 'teams'
 
 /**
- * Channel arrays of a CommunicationChannel whose sessions mcp-host runs at a
- * fixed `allow_all` approval mode: `spec.telegram`, `spec.slack`, `spec.teams`
- * (charts/clerum-crds/crds/communicationchannel.yaml). Email is not one of them.
- * Also the order of their warnings.
+ * The channels whose sessions mcp-host runs at a fixed `allow_all` approval
+ * mode, in the order of their warnings. Email is not one of them.
  */
 const FIXED_MODE_CHANNEL_KEYS: readonly FixedModeChannel[] = ['telegram', 'slack', 'teams']
 
@@ -1230,8 +1228,10 @@ export interface CommunicationChannelLister {
 /**
  * True when a CommunicationChannel in `namespace` belongs to `hostName`
  * (`spec.hostRef` is the Host's metadata.name, as in hostOverviewService) and
- * has a non-empty `spec.telegram`, `spec.slack` or `spec.teams` array. Empty
- * arrays and Email entries do not count.
+ * has a non-empty `spec.telegram` or `spec.teams` array, or a Slack workspace or
+ * bot handle in `spec.slackSettings`, the settings channel-reader starts a Slack
+ * adapter for. Empty arrays, a stored `spec.slack` list and Email entries do not
+ * count.
  *
  * The namespace is required and explicit: `listResource(plural, '*')` skips a
  * namespace whose list fails, while a named namespace lets the error reach the
@@ -1251,11 +1251,21 @@ export async function hasActiveFixedModeChannel(
     if (!isPlainObject(item) || !isPlainObject(item.spec)) return false
     const spec = item.spec
     if (spec.hostRef !== hostName) return false
-    return FIXED_MODE_CHANNEL_KEYS.some(key => {
-      const entries = spec[key]
-      return Array.isArray(entries) && entries.length > 0
-    })
+    return (
+      hasEntries(spec.telegram) || hasSlackAppSettings(spec.slackSettings) || hasEntries(spec.teams)
+    )
   })
+}
+
+function hasEntries(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0
+}
+
+function hasSlackAppSettings(settings: unknown): boolean {
+  if (!isPlainObject(settings)) return false
+  return [settings.workspaceId, settings.botHandle].some(
+    value => typeof value === 'string' && value.trim() !== ''
+  )
 }
 
 export interface HostApprovalCappingInput {

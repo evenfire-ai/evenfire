@@ -1569,6 +1569,35 @@ describe('routes/resources', () => {
       expect(plain.body.warnings).toBeUndefined()
     })
 
+    it('warns about a Slack channel with settings and no confirmed conversation', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-slack' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      const lowerCeiling = { contextRef: 'c1', approval: { modeCeiling: 'manual' } }
+      const seedSlackChannel = (name: string, hostRef: string) =>
+        gateway.createResource(
+          'communicationchannels',
+          { metadata: { name }, spec: { hostRef, slackSettings: { workspaceId: 'T0123ABCD' } } },
+          config.communicationChannelsNamespace
+        )
+
+      await seedSlackChannel('other-slack', 'another-agent')
+      const quiet = await versionedPut(app, gateway, 'agent-slack', lowerCeiling)
+      expect(quiet.body.warnings).toBeUndefined()
+
+      await versionedPut(app, gateway, 'agent-slack', { contextRef: 'c1' })
+      await seedSlackChannel('agent-slack-channel', 'agent-slack')
+      const list = vi.spyOn(gateway, 'listResource')
+      const warned = await versionedPut(app, gateway, 'agent-slack', lowerCeiling)
+      expect(warned.body.warnings).toEqual([ceilingWarning])
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+    })
+
     it('a failed channel list does not stop a lower ceiling: the Host write is accepted with the unchecked-channels warning', async () => {
       const gateway = new FailingChannelListGateway('mcp-server')
       const app = makeApp(gateway)

@@ -796,21 +796,31 @@ describe('hasActiveFixedModeChannel', () => {
     await expect(active()).resolves.toBe(true)
   })
 
-  it('one Slack or Teams entry makes the Host active', async () => {
-    for (const [key, entry] of [
-      ['slack', slackEntry],
-      ['teams', teamsEntry],
-    ] as const) {
-      const gateway = new MockGateway(channelsNamespace)
-      await seedChannel(gateway, `agent-a-${key}`, {
-        hostRef: HOST,
-        email: [emailEntry],
-        [key]: [],
-      })
-      await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(false)
-      await seedChannel(gateway, `agent-a-${key}-confirmed`, { hostRef: HOST, [key]: [entry] })
-      await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(true)
-    }
+  it('one Teams entry makes the Host active', async () => {
+    const gateway = new MockGateway(channelsNamespace)
+    await seedChannel(gateway, 'agent-a-teams', { hostRef: HOST, email: [emailEntry], teams: [] })
+    await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(false)
+    await seedChannel(gateway, 'agent-a-teams-confirmed', { hostRef: HOST, teams: [teamsEntry] })
+    await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(true)
+  })
+
+  it.each([
+    ['a workspace', { slackSettings: { workspaceId: 'T0123ABCD' } }, true],
+    ['a bot handle', { slackSettings: { botHandle: 'release-bot' } }, true],
+    [
+      'settings and an old list',
+      { slackSettings: { workspaceId: 'T0123ABCD' }, slack: [slackEntry] },
+      true,
+    ],
+    ['an old list alone', { slack: [slackEntry] }, false],
+    ['blank settings', { slackSettings: { workspaceId: ' ', botHandle: '' } }, false],
+    ['reply settings alone', { slackSettings: { replyInThreads: false } }, false],
+  ])('a Slack channel with %s', async (_name, slackSpec, active) => {
+    const gateway = new MockGateway(channelsNamespace)
+    await seedChannel(gateway, 'agent-a-slack', { hostRef: HOST, ...slackSpec })
+    const list = vi.spyOn(gateway, 'listResource')
+    await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(active)
+    expect(list).toHaveBeenCalledTimes(1)
   })
 
   it('counts a Telegram entry channel-reader would not poll as active (R85)', async () => {
