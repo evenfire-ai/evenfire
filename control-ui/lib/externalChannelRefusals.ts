@@ -16,7 +16,7 @@ export type ExternalChannelRefusedMessage = {
   providerScopeId: string
   providerAccountId: string
   /** The Evenfire user who has the account now, or the one its last lookup matched. */
-  user: { userId: string; name: string; email: string } | null
+  user: { userId: string; name: string | null; email: string } | null
   conversationId: string
   conversationTitle: string | null
   reason: string
