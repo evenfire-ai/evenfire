@@ -533,9 +533,27 @@ function teamsMessageIdentity(payload: unknown): {
   }
 }
 
-/** True when the activity has everything a Teams command needs (`teamsMessageIdentity`). */
-export function teamsHasUsableIdentity(payload: unknown): boolean {
-  return teamsMessageIdentity(payload) !== null
+/** Who sent a Teams activity, with the values its hand-off to channel-reader carries. */
+export type TeamsSenderIdentity = {
+  providerUserId: string
+  /** The sender's directory id; null when the activity carries none. */
+  providerDirectoryUserId: string | null
+  /** The channel, or the whole conversation id when the activity names no channel. */
+  providerChannelId: string
+  serviceUrl: string
+}
+
+/** Null when the activity lacks something a Teams command needs (`teamsMessageIdentity`). */
+export function teamsSenderIdentity(payload: unknown): TeamsSenderIdentity | null {
+  const identity = teamsMessageIdentity(payload)
+  return (
+    identity && {
+      providerUserId: identity.userId,
+      providerDirectoryUserId: identity.directoryUserId,
+      providerChannelId: identity.channelId,
+      serviceUrl: identity.serviceUrl,
+    }
+  )
 }
 
 /** One forwarded message inside a Slack message: an attachment with `is_share: true`. */

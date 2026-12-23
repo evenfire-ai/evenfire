@@ -15,8 +15,8 @@ import {
   normalizeTeamsFileConsent,
   normalizeTeamsMessage,
   teamsAction,
-  teamsHasUsableIdentity,
   teamsPressAction,
+  teamsSenderIdentity,
   teamsSourceMessageId,
 } from '../src/decisionHandler.js'
 import {
@@ -197,8 +197,8 @@ describe('the action of an activity', () => {
   })
 
   it('an activity has a usable identity only with a sender, a conversation and an id', () => {
-    expect(teamsHasUsableIdentity(teamsThreadReply())).toBe(true)
-    expect(teamsHasUsableIdentity(teamsCardPress(TOOL))).toBe(true)
+    expect(teamsSenderIdentity(teamsThreadReply())).not.toBeNull()
+    expect(teamsSenderIdentity(teamsCardPress(TOOL))).not.toBeNull()
     for (const overrides of [
       { from: {} },
       { conversation: {}, channelData: { tenant: { id: TEAMS_ACTIVITY.tenantId } } },
@@ -206,7 +206,7 @@ describe('the action of an activity', () => {
       { type: 'messageUpdate' },
       { from: { id: TEAMS_ACTIVITY.senderId, aadObjectId: 'not-a-guid' } },
     ]) {
-      expect(teamsHasUsableIdentity(teamsThreadReply({ overrides }))).toBe(false)
+      expect(teamsSenderIdentity(teamsThreadReply({ overrides }))).toBeNull()
     }
   })
 })

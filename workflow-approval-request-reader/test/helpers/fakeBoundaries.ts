@@ -94,24 +94,46 @@ const TEAMS_THREAD_KEYS = [
   'namesThisBot',
   'opensThread',
   'rootId',
+  'sender',
   'teamGroupId',
 ]
+const TEAMS_SENDER_KEYS = [
+  'providerChannelId',
+  'providerDirectoryUserId',
+  'providerUserId',
+  'serviceUrl',
+]
+
+function isBoundedString(value: unknown, maxChars: number): boolean {
+  return typeof value === 'string' && value.length >= 1 && value.length <= maxChars
+}
+
+function isTeamsSender(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false
+  const sender = value as Record<string, unknown>
+  return (
+    Object.keys(sender).sort().join() === TEAMS_SENDER_KEYS.join() &&
+    isBoundedString(sender.providerUserId, 256) &&
+    (sender.providerDirectoryUserId === null ||
+      (typeof sender.providerDirectoryUserId === 'string' &&
+        GUID_RE.test(sender.providerDirectoryUserId))) &&
+    isBoundedString(sender.providerChannelId, 256) &&
+    isBoundedString(sender.serviceUrl, 2048)
+  )
+}
 
 /** The body control-api's thread-participation route accepts; anything else is a 400. */
 function isTeamsThreadBody(body: Record<string, unknown>): boolean {
   return (
     Object.keys(body).sort().join() === TEAMS_THREAD_KEYS.join() &&
-    typeof body.channelId === 'string' &&
-    body.channelId.length >= 1 &&
-    body.channelId.length <= 256 &&
-    typeof body.rootId === 'string' &&
-    body.rootId.length >= 1 &&
-    body.rootId.length <= 128 &&
+    isBoundedString(body.channelId, 256) &&
+    isBoundedString(body.rootId, 128) &&
     (body.teamGroupId === null ||
       (typeof body.teamGroupId === 'string' && GUID_RE.test(body.teamGroupId))) &&
     typeof body.namesThisBot === 'boolean' &&
     typeof body.namesAnotherBot === 'boolean' &&
-    typeof body.opensThread === 'boolean'
+    typeof body.opensThread === 'boolean' &&
+    isTeamsSender(body.sender)
   )
 }
 
@@ -314,13 +336,15 @@ export async function startFakeControlApi(params: {
       teamsThreadRequests.push({ targetId, serviceToken: req.headers['x-service-token'], body })
       if (teamsThreadGate) await teamsThreadGate(targetId)
       if (!isTeamsThreadBody(body)) {
-        return send(res, { status: 400, body: { error: 'invalid_thread_participation_payload' } })
+        return send(res, { status: 400, body: { error: 'invalid_teams_thread_message' } })
       }
       const override = teamsThreadOverrides.get(targetId)
       if (override === 'never') return
       if (override) return send(res, override)
       const target = teamsTargets.get(targetId)
-      if (!target) return send(res, { status: 404, body: { error: 'teams_target_not_found' } })
+      if (!target) {
+        throw new Error('fake control-api: thread question for a Teams target no test registered')
+      }
       return send(res, {
         status: 200,
         body: { ok: true, threadState: target.threadState ?? 'none' },
