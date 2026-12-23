@@ -244,9 +244,19 @@ describe('ExternalChannelPeoplePage', () => {
     expect(within(sendersTable()).getByRole('status')).toBeInTheDocument()
   })
 
+  it('shows a stored channel without a spec as one with no provider and no agent', async () => {
+    render(<ExternalChannelPeoplePage />)
+    await answer(read('details'), 200, { metadata: { name: 'support-bot', namespace: 'channels' } })
+
+    expect(header()).toEqual({ providers: [], agent: 'Agent: -', error: null })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it.each([
     [500, { error: 'internal', message: 'The read failed' }, 'The read failed'],
     [200, {}, 'The answer is incomplete'],
+    // No body at all.
+    [200, undefined, 'The answer is incomplete'],
   ])(
     'shows the failure of the header read (%i) next to two loaded tables',
     async (status, body, reason) => {
