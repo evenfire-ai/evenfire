@@ -160,11 +160,14 @@ describe('ExternalChannelRefusalsPage', () => {
     expect(headers(messagesTable())[1]).toBe('Slack account')
   })
 
-  it('shows the labels of the access reasons, and an unknown reason as its code', async () => {
+  it('shows the labels of the other reasons, and an unknown reason as its code', async () => {
     const reasons = [
       'agent_missing',
       'channel_missing',
       'communication_channel_access_denied',
+      'lookup_permission_missing',
+      'communication_channel_not_allowed',
+      'communication_channel_binding_mismatch',
       'a_reason_added_later',
       'constructor',
     ]
@@ -179,6 +182,9 @@ describe('ExternalChannelRefusalsPage', () => {
       'Agent not assigned',
       "Not in the channel's list",
       'No access',
+      'Email linking is off',
+      'Conversation not in the channel',
+      'Bot handle does not match',
       'a_reason_added_later',
       'constructor',
     ]
