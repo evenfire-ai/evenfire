@@ -475,7 +475,8 @@ request.
   it cannot see. In a 1:1 chat only quotes of the bot or of your own messages are
   shown. Teams can cut a long quoted text.
 
-The read stores nothing. Slack has its own rules; see
+Evenfire does not save the messages it reads. When a question waits for an approval,
+the name of the person who asked is saved with it. Slack has its own rules; see
 [Connect Slack](connect-slack.md#what-the-app-reads-before-it-answers).
 
 **When the conversation cannot be read, the agent does not run.** The bot answers
