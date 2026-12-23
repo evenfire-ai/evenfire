@@ -3,6 +3,8 @@ import {
   CHANNEL_CHANGED_WHILE_SAVING,
   EVERYONE_CHANGE_NOT_PROCESSED,
   LIST_CHANGE_NOT_PROCESSED,
+  PROVIDER_HAS_CONVERSATIONS,
+  SETTINGS_BASE_CHANGED,
   accessSubjectsNotFoundText,
 } from '@constants/communicationChannelAccess'
 import {
@@ -68,6 +70,10 @@ export function channelWriteErrorText(
   const body = (apiFailure(error).body ?? {}) as Record<string, unknown>
   if (status === 409 && body.reason === 'access_base_changed') return ACCESS_BASE_CHANGED
   if (status === 409 && body.reason === 'resource_changed') return CHANNEL_CHANGED_WHILE_SAVING
+  if (status === 409 && body.reason === 'settings_base_changed') return SETTINGS_BASE_CHANGED
+  if (status === 409 && body.reason === 'provider_has_conversations') {
+    return PROVIDER_HAS_CONVERSATIONS
+  }
   if (status === 422 && code === 'access_subject_not_found') {
     return accessSubjectsNotFoundText([
       ...idsOf(body.userIds).map(id => nameOf('user', id)),

@@ -4036,7 +4036,20 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     expect(puts()[1]).toEqual(puts()[0])
   })
 
-  it('says that credentials were saved when the channel was not', async () => {
+  it.each([
+    [
+      'access_base_changed',
+      "This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved.",
+    ],
+    [
+      'settings_base_changed',
+      "This channel's settings changed while you were editing, so your version of them was not saved. Reload the page and apply your changes again.",
+    ],
+    [
+      'provider_has_conversations',
+      'Someone confirmed a new conversation while you were editing, so the channel was not saved. Reload the page to see it and make your changes again. To turn the provider off, delete that conversation too.',
+    ],
+  ])('says that credentials were saved when the channel was not: %s', async (reason, text) => {
     const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
     await openAccessStep()
     fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
@@ -4044,10 +4057,10 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     fireEvent.change(screen.getByLabelText('Telegram bot token'), {
       target: { value: 'fake-token' },
     })
-    server.putFailure = failure(409, { error: 'conflict', reason: 'access_base_changed' })
+    server.putFailure = failure(409, { error: 'conflict', reason })
     await pressSave()
     expect((await screen.findByRole('alert')).textContent).toBe(
-      "Credential changes were saved, but channel settings were not: This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved."
+      `Credential changes were saved, but channel settings were not: ${text}`
     )
     expect(puts()).toHaveLength(1)
   })

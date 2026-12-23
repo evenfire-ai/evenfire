@@ -59,6 +59,14 @@
         "code": "slack_email_permission_check_unavailable",
         "error": "control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again."
       }
+    },
+    "settings_base_changed": {
+      "status": 409,
+      "body": { "error": "conflict", "reason": "settings_base_changed" }
+    },
+    "provider_has_conversations": {
+      "status": 409,
+      "body": { "error": "conflict", "reason": "provider_has_conversations" }
     }
   }
 }

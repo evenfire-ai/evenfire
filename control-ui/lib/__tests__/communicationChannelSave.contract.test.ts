@@ -79,6 +79,14 @@ const readings: Record<string, Reading> = {
     message:
       '503 Status - control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
   },
+  settings_base_changed: {
+    failure: 'refused',
+    text: "This channel's settings changed while you were editing, so your version of them was not saved. Reload the page and apply your changes again.",
+  },
+  provider_has_conversations: {
+    failure: 'refused',
+    text: 'Someone confirmed a new conversation while you were editing, so the channel was not saved. Reload the page to see it and make your changes again. To turn the provider off, delete that conversation too.',
+  },
 }
 
 describe('what the page makes of the answers of a channel access save', () => {
