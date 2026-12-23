@@ -127,7 +127,7 @@ describe('ExternalChannelRefusalsPage', () => {
     ).toBeInTheDocument()
     expect(
       screen.getByText(
-        'The newest 200. Kept for 30 days, then deleted. Only the first 300 characters of each message are stored. Button presses are not listed.'
+        'The newest 200. Kept for 30 days, then deleted. Only the first 300 characters of each message are stored. Button presses are not listed. Telegram messages that the bot ignores without an answer are not listed either.'
       )
     ).toBeInTheDocument()
 
