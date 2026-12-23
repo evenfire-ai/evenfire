@@ -336,7 +336,8 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
     expect(sendEphemeral).toHaveBeenCalledWith(
       'C0FIXTURE',
       'U0FIXTUREUSER',
-      expect.stringContaining("I can't accept messages from this Slack account.")
+      expect.stringContaining("I can't accept messages from this Slack account."),
+      null
     )
     expect(notices(sent)).toEqual([])
     expect(rpc.sendApproval).not.toHaveBeenCalled()

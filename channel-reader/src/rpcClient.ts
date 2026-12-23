@@ -235,6 +235,37 @@ export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.free
   ])
 )
 
+/**
+ * The same codes for a Teams confirm: the ones that name Slack are replaced by
+ * their Teams counterparts, and `invalid_provider_directory_user_id` and
+ * `teams_directory_id_missing` are added. As for Slack, any other non-ok answer
+ * leaves the outcome unknown.
+ */
+export const TEAMS_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
+  new Set([
+    'teams_tenant_id_required',
+    'invalid_provider_directory_user_id',
+    'teams_directory_id_missing',
+    'provider_channel_id_required',
+    'communication_channel_ref_required',
+    'invalid_nonce',
+    'link_session_not_found',
+    'link_session_consumed',
+    'link_session_expired',
+    'link_session_workspace_mismatch',
+    'link_session_channel_mismatch',
+    'medium_identity_already_bound',
+    'invalid_communication_channel_ref',
+    'teams_target_not_ready',
+    'teams_target_not_found',
+    'communication_channel_not_found',
+    'channel_host_not_allowed',
+    'link_session_rate_limited',
+    'rate_limit_unavailable',
+    'Too Many Requests',
+  ])
+)
+
 export type TeamsLinkSessionConfirmResponse =
   | {
       ok: true
@@ -1243,13 +1274,15 @@ export class RPCClient {
         ...(body.account !== undefined ? { account: body.account } : {}),
       }
     }
+    const error =
+      body && typeof body === 'object' && 'error' in body && body.error
+        ? String(body.error)
+        : `teams_verification_failed_${response.status}`
     return {
       ok: false,
-      error:
-        body && typeof body === 'object' && 'error' in body && body.error
-          ? String(body.error)
-          : `teams_verification_failed_${response.status}`,
-      refused: response.status === 409,
+      error,
+      // As for Slack: a refusal is a 409 carrying one of the chain's refusal codes.
+      refused: response.status === 409 && TEAMS_LINK_SESSION_REFUSAL_CODES.has(error),
     }
   }
 

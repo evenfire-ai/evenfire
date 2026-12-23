@@ -99,9 +99,11 @@ function buildReader(options: BuildReaderOptions = {}) {
       throw new Error(`send refused (authorization: Bearer ${NOTICE_REFUSAL_TOKEN})`)
     }
   }
-  const sendEphemeral = vi.fn(async (_channelId: string, _userId: string, content: string) => {
-    refuseNotice(content)
-  })
+  const sendEphemeral = vi.fn(
+    async (_channelId: string, _userId: string, content: string, _threadTs: string | null) => {
+      refuseNotice(content)
+    }
+  )
   const sendMessage = vi.fn(async (_channelId: string, content: string, _replyTo?: string) => {
     refuseNotice(content)
     return 'status-message-1'
@@ -222,7 +224,9 @@ describe('authorization-unavailable notice', () => {
       expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(1)
       expect(h.texts()).toHaveLength(1)
       if (medium !== 'telegram') {
-        expect(h.sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
+        expect(h.sendEphemeral.mock.calls).toEqual([
+          ['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE, null],
+        ])
         expect(h.sendMessage).not.toHaveBeenCalled()
       } else {
         expect(h.sendMessage.mock.calls).toEqual([['C1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
