@@ -99,6 +99,11 @@ const withSpec = (channel: CommunicationChannelCRD, spec: Partial<Spec>) => ({
   spec: { ...channel.spec, ...spec },
 })
 
+/** Who may use the channel, as control-api writes it; the reader's spec type has no such field. */
+type Access = { mode: 'workspace' | 'members'; users: string[]; teams: string[] }
+const withAccess = (channel: CommunicationChannelCRD, access: Access) =>
+  withSpec(channel, { access } as Partial<Spec>)
+
 function lines(msg: string): Array<Record<string, unknown>> {
   return output
     .filter(line => line.startsWith('{'))
@@ -540,6 +545,79 @@ describe('a channel change that needs other connections', () => {
     expectSwapped(world)
     await world.loop.end()
   })
+})
+
+describe('an edit of who may use a channel', () => {
+  it.each<[string, Access, Access]>([
+    [
+      'the mode',
+      { mode: 'workspace', users: [], teams: [] },
+      { mode: 'members', users: [], teams: [] },
+    ],
+    [
+      'the selected people',
+      { mode: 'members', users: ['person-1', 'person-2'], teams: [] },
+      { mode: 'members', users: ['person-2'], teams: [] },
+    ],
+    [
+      'the teams',
+      { mode: 'members', users: [], teams: ['team-1'] },
+      { mode: 'members', users: [], teams: ['team-2'] },
+    ],
+  ])(
+    'applies a change of %s to the next message and reconnects no bot',
+    async (_, before, after) => {
+      // The reader does not read the access: mcp-host answers for each message.
+      let admitted = true
+      const rpc = makeRpc({
+        authorizeProviderMessage: vi.fn(async () =>
+          admitted
+            ? { authorized: true }
+            : { authorized: false, reason: 'unresolved', noticeReason: 'missing_channel_grant' }
+        ),
+      })
+      const wide = [TG, SL, MS].map(channel => withAccess(channel, before))
+      const narrow = [TG, SL, MS].map(channel => withAccess(channel, after))
+      const world = await running(wide, rpc)
+      expect(world.before.size).toBe(3)
+      const send = async () => {
+        await expect(world.reader.handleSlackHandoff(slackHandoff('sl', 'C0OLD'))).resolves.toEqual(
+          {
+            ok: true,
+          }
+        )
+        await world.reader.flushConversationQueues()
+      }
+      const expectRunningOn = (view: CommunicationChannelCRD[]) => {
+        const { channels } = internals(world.reader)
+        expect(channels).toHaveLength(view.length)
+        view.forEach((channel, index) => expect(channels[index]).toBe(channel))
+      }
+
+      await send()
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+      fireWatch(narrow)
+      admitted = false
+      await world.loop.cycle()
+      expectKept(world)
+      expectRunningOn(narrow)
+      await send()
+      // Asked again, refused, and no run started.
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+      fireWatch(wide)
+      admitted = true
+      await world.loop.cycle()
+      expectKept(world, 2)
+      expectRunningOn(wide)
+      await send()
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+      await world.loop.end()
+    }
+  )
 })
 
 describe('a stored list of Slack conversations', () => {
