@@ -3,6 +3,7 @@ import {
   isProtectedWorkspacePath,
   protectedWorkspacePathMessage,
 } from '../../workspace/protectedPaths'
+import { isCollectivePath } from '../../workspace/scopedWorkspace'
 import type { Workspace } from '../../workspace/service'
 import { adminManagedIdentityFileMessage, isLockedPath } from '../../workspace/service'
 import { Tool } from '../interfaces'
@@ -86,8 +87,20 @@ export class MemorySearchTool implements Tool {
   }
 }
 
+/** The refusal of a shared write; the tool never redirects it by itself. */
+export const SHARED_MEMORY_CLOSED_TEXT =
+  'Not saved: this conversation holds an answer from the channel directory, and everyone who talks to this agent can read that memory. ' +
+  "Save it with target 'memory_private' instead, and tell the person that it was saved only for them."
+
 export class PersistentMemoryWriteTool implements Tool {
-  constructor(private readonly workspace: Workspace) {}
+  /**
+   * @param sharedMemoryClosed Whether the turn may hold an answer of the
+   *   channel directory. Asked on each write, because it changes inside a turn.
+   */
+  constructor(
+    private readonly workspace: Workspace,
+    private readonly sharedMemoryClosed: () => boolean
+  ) {}
 
   name() {
     return 'memory_write'
@@ -195,6 +208,14 @@ export class PersistentMemoryWriteTool implements Tool {
     if (isProtectedWorkspacePath(filePath)) {
       return {
         content: protectedWorkspacePathMessage(filePath),
+        duration_ms: Date.now() - startTime,
+        is_error: true,
+      }
+    }
+
+    if (isCollectivePath(filePath) && this.sharedMemoryClosed()) {
+      return {
+        content: SHARED_MEMORY_CLOSED_TEXT,
         duration_ms: Date.now() - startTime,
         is_error: true,
       }

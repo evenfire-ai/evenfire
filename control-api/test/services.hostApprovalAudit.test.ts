@@ -482,15 +482,15 @@ describe('buildHostApprovalChange', () => {
       }
     )
 
-    // Measured on this worst case: two more native tools still fit in tier 3;
-    // from the third on, tier 4 cuts native entries and keeps every decision
+    // Measured on this worst case: one more native tool still fits in tier 3;
+    // from the second on, tier 4 cuts native entries and keeps every decision
     // field. A new native tool in mcp-host moves this boundary. Once mcp-host
-    // registers three or more further natives, a worst-case save loses native
+    // registers two or more further natives, a worst-case save loses native
     // entries from the end of their alphabetical order, so `shell_exec` and
     // the `workflow_*` tools go first whether they were tightened or
     // loosened. Before that lands, decide the cut order: for example, cut
     // entries that tighten approval before entries that loosen it.
-    it.each([1, 2])(
+    it.each([1])(
       'tier 3 with %i extra natives keeps every decision field beside the counts',
       extraCount => {
         const extra = Array.from({ length: extraCount }, (_, i) => `synthetic_native_${i}`)
@@ -513,7 +513,7 @@ describe('buildHostApprovalChange', () => {
       }
     )
 
-    it.each([3, 10])(
+    it.each([2, 10])(
       'tier 4 with %i extra natives cuts native entries, never a decision field',
       extraCount => {
         const extra = Array.from({ length: extraCount }, (_, i) => `synthetic_native_${i}`)

@@ -132,6 +132,10 @@ import type { SessionSearchService } from '../core/sessionSearch'
 import { FsSpilloverResolver, SpilloverStorage } from '../core/spillover'
 import { createTokenCounter } from '../core/tokenizer'
 import type { TokenCounter } from '../core/tokenizer/tokenCounter'
+import {
+  CHANNEL_DIRECTORY_TOOL_NAME,
+  type ChannelDirectoryTurn,
+} from '../core/tools/channelDirectory'
 import { registerDesktopTools } from '../core/tools/desktopTools'
 import { NativeToolRegistry } from '../core/tools/nativeToolRegistry'
 import { WorkflowBrokerClient } from '../core/tools/workflowBrokerClient'
@@ -216,6 +220,7 @@ import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
   type ChannelIdentityScopedRecord,
+  allowlistProviderIdentity,
   classifyAuthorizationFailureDetailed,
   communicationChannelRefForIdentity,
   isExternalChannelType,
@@ -231,6 +236,7 @@ import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
 import { namesText, renderChannelContextBlock } from './channelContext'
 import type { CronScheduler } from './cronScheduler'
+import { DirectoryMemory } from './directoryMemory'
 import {
   referencedFilesForTurnContext,
   referencedFoldersForTurnContext,
@@ -545,6 +551,8 @@ export class TaskExecutor {
    * resume that continues the same turn.
    */
   private readonly attachmentReadLedger = new AttachmentReadLedger()
+  /** Whether this turn may hold an answer of the channel directory. */
+  private readonly directoryMemory = new DirectoryMemory()
   /**
    * P2 token budgets (§5.2) — snapshot of the conversation's lifetime token
    * counters captured at task start, used as the per-task brake baseline.
@@ -1052,6 +1060,7 @@ export class TaskExecutor {
       // Restore before legacy renewal or missing-context recovery can re-pause
       // this turn. Those branches must not stamp a fresh attachment budget.
       if (savedApproval) this.restoreAttachmentReadLedger(savedApproval)
+      if (savedApproval) this.directoryMemory.restore(savedApproval)
       mergeCollectedAttachments(this.completedAttachments, savedApproval?.attachments ?? [])
       collectToolAttachments(savedApproval?.completed_results ?? [], this.completedAttachments)
       this.executionBudget.start(this.abortController)
@@ -1652,6 +1661,7 @@ export class TaskExecutor {
         },
       }
     )
+    this.directoryMemory.startFrom(messages)
     // History rehydration + pre-prune compaction are part of the session-load
     // cost the user pays before the first model byte.
     this.turnTiming?.addSessionLoadMs(Date.now() - historyStart)
@@ -1957,6 +1967,7 @@ export class TaskExecutor {
           ...this.executionBudget.pause(),
           attachmentReadLedger,
         }
+        this.directoryMemory.stamp(result.approval)
         // #666 R4-M2 / #1640 X11 — persist the sanitized source message
         // (including linkedUserId, allowlisted providerIdentity, and
         // channelAttachmentIds) so warm/cold resume can verify live identity
@@ -3590,7 +3601,9 @@ export class TaskExecutor {
       this.deps.llmProvider.getProviderType(),
       gfsWorkspace ? { ...gfsWorkspace, deliveryAvailable: gfsDeliveryEligible } : undefined,
       generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath),
-      opts?.toolNameFilter
+      opts?.toolNameFilter,
+      this.channelDirectoryTurn(workflowCallerContext),
+      () => this.directoryMemory.isSharedMemoryClosed()
     )
     await registerDesktopTools(nativeRegistry)
     if (opts) {
@@ -3778,6 +3791,36 @@ export class TaskExecutor {
       key => process.env[key],
       traceContext
     )
+  }
+
+  /**
+   * What the directory tool sends for this turn, or undefined when the turn has
+   * no directory: only a Slack or Teams message of a sender that control-api
+   * resolved to a person has one. The person is the one the turn was admitted
+   * for, not the one the sender resolves to now, so control-api refuses a turn
+   * that resumes after the sender was linked to somebody else. The identity is
+   * the form kept on an approval, so a resume sends the same one.
+   */
+  private channelDirectoryTurn(
+    callerContext: WorkflowCallerContext | null | undefined
+  ): ChannelDirectoryTurn | undefined {
+    const message = this.task.sourceMessage
+    if (message?.channelType !== 'slack' && message?.channelType !== 'teams') return undefined
+    const providerIdentity = allowlistProviderIdentity(message.providerIdentity)
+    if (!callerContext || !this.resolvedLinkedUserId || !providerIdentity) return undefined
+    return {
+      providerIdentity,
+      admittedUserId: this.resolvedLinkedUserId,
+      onLookup: () => {
+        this.directoryMemory.markLookup()
+        // The stored mark closes shared memory for the turns that read this one
+        // back. It holds no text: neither the search nor the answer.
+        this.deps.conversationManager.recordToolCall(this.conversation!, {
+          name: CHANNEL_DIRECTORY_TOOL_NAME,
+          parameters: {},
+        })
+      },
+    }
   }
 
   private async prepareChannelWorkflowCallerContext(): Promise<

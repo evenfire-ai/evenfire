@@ -100,7 +100,7 @@ describe('protected workspace paths', () => {
     fs.writeFileSync(path.join(accountingRoot, 'MEMORY.md'), 'accounting-sentinel', 'utf-8')
     const aliasedWorkspace = new WorkspaceService(accountingRoot)
     const memoryRead = new PersistentMemoryReadTool(aliasedWorkspace)
-    const memoryWrite = new PersistentMemoryWriteTool(aliasedWorkspace)
+    const memoryWrite = new PersistentMemoryWriteTool(aliasedWorkspace, () => false)
 
     await expect(aliasedWorkspace.read('ledger-v1.json')).rejects.toBeInstanceOf(
       GfsDownloadPathError
@@ -146,7 +146,7 @@ describe('protected workspace paths', () => {
   it('blocks direct and symlinked access through memory tools without leaking search results', async () => {
     const workspace = new WorkspaceService(root)
     const read = new PersistentMemoryReadTool(workspace)
-    const write = new PersistentMemoryWriteTool(workspace)
+    const write = new PersistentMemoryWriteTool(workspace, () => false)
     const search = new MemorySearchTool(workspace)
     const tree = new MemoryTreeTool(workspace)
 

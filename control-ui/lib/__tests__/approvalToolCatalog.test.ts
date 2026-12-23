@@ -5,6 +5,7 @@ import { TOOL_PARITY_EXCLUSIONS } from '../../components/HostApprovalSection/con
 import {
   APPROVAL_TOOL_CATALOG,
   type ApprovalToolAsks,
+  CHANNEL_DIRECTORY_REGISTERED_WHEN,
   GFS_DOWNLOAD_REGISTERED_WHEN,
   GFS_UPLOAD_REGISTERED_WHEN,
   neverAskTools,
@@ -111,6 +112,17 @@ describe('APPROVAL_TOOL_CATALOG', () => {
       expect(registeredWhenOf(name)).toBe(GFS_UPLOAD_REGISTERED_WHEN)
     }
   )
+
+  it('clerum__channel_directory is registered exactly on Slack and Teams with the workflow gateway', () => {
+    const contexts = registeredIn('clerum__channel_directory')
+    expect(contexts.length).toBeGreaterThan(0)
+    expect(contexts).toEqual(
+      WIRE.contexts.filter(
+        context => context.workflowTools && ['slack', 'teams'].includes(context.channelType)
+      )
+    )
+    expect(registeredWhenOf('clerum__channel_directory')).toBe(CHANNEL_DIRECTORY_REGISTERED_WHEN)
+  })
 })
 
 describe('neverAskTools', () => {
@@ -145,6 +157,7 @@ describe('neverAskTools', () => {
   it('every conditions text describes the default behaviour, with no override or mode', () => {
     const withText = never.filter(entry => entry.conditions !== undefined)
     expect(withText.map(entry => entry.name)).toEqual([
+      'clerum__channel_directory',
       'clerum__gfs_create_file_from_workspace',
       'clerum__gfs_download',
       'clerum__gfs_write_from_workspace',
