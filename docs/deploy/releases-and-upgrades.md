@@ -1934,11 +1934,16 @@ also exclude a member through the API:
 
 **What the upgrade records.** The migration `0172_external_channel_exclusions`
 creates the table. It also writes one exclusion, with no author, for each member
-an administrator had removed from a Slack workspace or Teams tenant and who is
-not linked there again. Those people can no longer link with a code. The
-migration logs how many it wrote. Revert the exclusions of the people you want
-back. The upgrade records nothing for:
+whose removal from a Slack workspace or Teams tenant the database records as an
+administrator's, and who is not linked there again. Those people can no longer
+link with a code. The migration logs how many it wrote. Revert the exclusions of
+the people you want back. The upgrade records nothing for:
 
+- **Older removals.** v0.14.0 and earlier do not record that an administrator
+  removed a Teams account, and v0.13.0 and earlier do not record it for Slack.
+  A person you removed then can link again. Exclude them through the API.
+- **An account that another member has linked since.** The person it was removed
+  from is not excluded for it. Exclude them through the API.
 - **Telegram removals.** The stored rows do not say who ended them, so a person
   you removed from Telegram can still link with a code. Exclude them through the
   API.
