@@ -13,8 +13,10 @@ import { CommunicationChannelsContent } from '../CommunicationChannelsContent'
 import { CommunicationChannelsTable } from '../CommunicationChannelsTable'
 import { ToastProvider } from '../Toast'
 
+const navigation = vi.hoisted(() => ({ push: vi.fn() }))
+
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: navigation.push }),
 }))
 
 vi.mock('@components/AuthGate', () => ({
@@ -245,6 +247,23 @@ describe('CommunicationChannelsTable — row actions kebab', () => {
 
     fireEvent.click(detailItems[0])
     expect(onOpenChannel).toHaveBeenCalledWith('teams-channel')
+  })
+
+  it('opens the refusals of the channel from its row menu, and nothing else', async () => {
+    vi.mocked(api.apiGet).mockResolvedValue({ items: [teamsChannelItem()] })
+    render(
+      <ToastProvider>
+        <CommunicationChannelsContent provider="teams" />
+      </ToastProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Actions for channel teams-channel' })
+    )
+    expect(screen.getAllByRole('menuitem')[1]).toHaveTextContent('Refusals')
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Refusals' }))
+
+    expect(navigation.push.mock.calls).toEqual([['/external-channels/teams-channel/refusals']])
   })
 
   it('opens the confirm dialog when Delete is clicked on the kebab', () => {
