@@ -24,7 +24,7 @@ send to link your account.
    | Scope                                                              | Used for                                                                                                                                                                                                                                                                                                                                                       |
    | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
    | `app_mentions:read`                                                | receiving `app_mention` events                                                                                                                                                                                                                                                                                                                                 |
-   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a message to the app (`conversations.history`, `conversations.replies`)                                                                                                                                                                                          |
+   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a message to the app (`conversations.history`, `conversations.replies`)                                                                                                                                                                               |
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)                                                                                                                                                                                                                                                                                                |
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)                                                                                                                                                                                                                                                                                            |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)                                                                                                                                                                                                                                                                                                        |
@@ -803,7 +803,11 @@ message, as context only.
   that thread (`conversations.replies`): the root message and the newest replies.
   A top-level mention reads the newest messages of the channel
   (`conversations.history`); a top-level message without a mention reads nothing. A
-  1:1 DM is never read: only the message itself reaches the agent. A read covers
+  1:1 DM is never read: only the message itself reaches the agent. The read runs
+  when the app starts on the message, so it also returns messages posted after
+  that one: when several messages wait behind a running turn, the first of them
+  to run already shows the later ones as context, and each still gets its own
+  turn. A read covers
   at most the newest `CLERUM_SLACK_CONTEXT_MAX_MESSAGES` messages, set on
   `channel-reader` (default and maximum 1000; a value that is not a whole
   number from 1 to 1000 stops the service at startup). The message itself and the root message of a
@@ -1002,7 +1006,7 @@ message, as context only.
 
   | Reason                     | Cause                                                                                                                                                                                                                                                                  |
   | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `rate_limited`             | Slack rate-limited a page of the read. Send the message again later. A rate-limited `users.info` call does not fail the read: its sender is left out and counted (see **What is read**).                                                                                |
+  | `rate_limited`             | Slack rate-limited a page of the read. Send the message again later. A rate-limited `users.info` call does not fail the read: its sender is left out and counted (see **What is read**).                                                                               |
   | `missing_scope`            | The bot token lacks a `*:history` scope or `users:read`. Reinstall the app with the manifest scopes.                                                                                                                                                                   |
   | `not_in_channel`           | The app is not a member of the channel. Invite it.                                                                                                                                                                                                                     |
   | `channel_not_found`        | Slack does not find the channel for this token.                                                                                                                                                                                                                        |
@@ -1228,9 +1232,15 @@ model as `<@U…>`. The release needs no reinstall of the Slack app either.
 The release where a thread reply without a mention reads its thread deploys
 `mcp-host` before `channel-reader` too. An older `mcp-host` that has the
 conversation read uses the thread, but tells the model that the reply mentions
-the app when any mention is listed. One without the conversation read gets such a
-reply the `host_upgrading` text, as a mention does. An older `channel-reader`
-with a newer `mcp-host` runs as before.
+the app when any mention is listed. With an `mcp-host` that does not have the
+conversation read, a new `channel-reader` answers such a reply with the
+`host_upgrading` reply whenever the read finds an earlier message to classify,
+as it does for a mention. In the same way, until the
+`nginx-workflow-approval-gateway` that has the route of the sender check is
+restarted, such a reply gets the `sender_check_unavailable` reply. An upgrade
+that takes the conversation read and this release together therefore also
+restarts the gateway before `channel-reader`. An older `channel-reader` with a
+newer `mcp-host` runs as before.
 
 Any later release that adds an author kind, a notice kind or a mention kind
 deploys `mcp-host` before `channel-reader`: an `mcp-host` that does not know the
@@ -1278,7 +1288,10 @@ happen:
   in a channel or group DM then decides nothing, even when it mentions the bot,
   and the commands `channel-reader` recognises get the mention notice (see
   [Typed approval commands](#typed-approval-commands)). Typed commands in a 1:1
-  DM and the Approve and Deny buttons keep working.
+  DM and the Approve and Deny buttons keep working. A mention inside a thread is
+  read as a reply without one: the model is not told that the message mentions
+  the app, and a failed read asks the person to send the message again instead
+  of mentioning the app again.
 - **New control-ui, reader from before v0.13.0.** An app created from the new
   manifest sends `app_home_opened`, and that reader answers it with
   `400 invalid_decision_payload`, which Slack retries, until the reader is

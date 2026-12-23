@@ -12,7 +12,7 @@
 // and replies, and log the reply class of each post (a context read failure
 // reply or `other`); `chat.postEphemeral` accepts its notices to a sender it
 // refuses. `conversations.history` and `conversations.replies` answer
-// channel-reader's context read of a mention from `context` in envelopes.json,
+// channel-reader's context read from `context` in envelopes.json,
 // and users.info also answers its lookups of the senders mcp-host did not
 // classify and of the names it shows (logged with the user id and the HTTP
 // method). `conversations.info` answers channel-reader's lookup of the name of a
