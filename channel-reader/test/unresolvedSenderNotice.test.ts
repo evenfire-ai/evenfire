@@ -891,7 +891,7 @@ describe('the hourly limit of messages that address the bot', () => {
     message: { ...message, channelId: id },
     identity: { providerChannelId: id },
   })
-  const HOURLY_CAP_LINE = 'Hourly unresolved-sender notice cap'
+  const HOURLY_CAP_LINE = 'addressed_sender_notice_cap_reached'
   const DAILY_CAP_LINE = 'Unresolved-sender notice cap'
 
   type Harness = ReturnType<typeof buildTwoAppReader>

@@ -3566,9 +3566,11 @@ export class ChannelReader {
         // Logged once per episode, for the reason given in claimUnresolvedNotice.
         if (!this.addressedNoticeCapLogged) {
           this.addressedNoticeCapLogged = true
-          console.warn(
-            `[Main] Hourly unresolved-sender notice cap (${ADDRESSED_NOTICE_GLOBAL_CAP}) reached; ` +
-              `suppressing notices to further senders until a record expires.`
+          logCaughtError(
+            'warn',
+            'addressed_sender_notice_cap_reached',
+            new Error('No notice to further senders until a record expires'),
+            { cap: ADDRESSED_NOTICE_GLOBAL_CAP }
           )
         }
         return null
