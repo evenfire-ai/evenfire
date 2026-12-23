@@ -4,6 +4,7 @@ import { Pool } from 'pg'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { type DbClient, initDb } from '../src/db.js'
+import type { Logger } from '../src/observability/logger.js'
 import {
   type ThreadKey,
   insertThreadParticipation,
@@ -51,6 +52,21 @@ const pg = vi.hoisted(() => ({
   /** Runs before the next statement of a kind; each entry is used once. */
   before: [] as Array<{ statement: string; run: () => void | Promise<void> }>,
 }))
+
+const testLog = vi.hoisted(() => ({ route: null as Logger | null }))
+
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const createChild = actual.rootLogger.child.bind(actual.rootLogger)
+  actual.rootLogger.child = ((bindings: Record<string, unknown>) => {
+    const child = createChild(bindings)
+    if (bindings.module === 'workflow-approval-reader-routes') {
+      testLog.route = child as unknown as Logger
+    }
+    return child
+  }) as typeof actual.rootLogger.child
+  return actual
+})
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -268,6 +284,23 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
     return result.rows
   }
 
+  /** The route's info lines from now on. */
+  function routeInfoLines() {
+    if (!testLog.route) throw new Error('the logger of the route was not created')
+    // The logger outlives a test, so the calls of an earlier spy go first.
+    return vi.spyOn(testLog.route, 'info').mockClear()
+  }
+
+  /** The line that says why a mention did not start the follow-up; it names no person. */
+  const notStarted = (reason: string) => [
+    {
+      event: 'teams_thread_follow_up_not_started',
+      communicationChannelRef: appA.ref,
+      reason,
+    },
+    expect.any(String),
+  ]
+
   /** What the last lookup of an unlinked person found, per channel. */
   async function remembered(person: TeamsPerson) {
     const result = await pool.query(
@@ -385,9 +418,11 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
     it('not linked and without a user: none and no row', async () => {
       const root = nextMessageId()
       const person = stranger()
+      const info = routeInfoLines()
       const { response, statements } = await post(mention(root, { sender: person.sender }))
       expect(response.status).toBe(200)
       expect(response.body).toEqual({ ok: true, threadState: 'none' })
+      expect(info.mock.calls).toEqual([notStarted('medium_account_not_found')])
       expect(statements).toEqual(['SELECT'])
       expect(await rows(root)).toEqual([])
       expect(microsoft.memberCalls).toHaveLength(1)
@@ -398,10 +433,13 @@ describeRealPostgres('Teams thread participation of the reader route', () => {
       const root = nextMessageId()
       const person = await linkedWithoutAccess()
       const getResource = vi.spyOn(gateway, 'getResource')
+      const info = routeInfoLines()
       expect(await stateOf(mention(root, { sender: person.sender }))).toBe('none')
+      expect(info.mock.calls).toEqual([notStarted('communication_channel_access_denied')])
       expect(await rows(root)).toEqual([])
       expect(getResource).toHaveBeenCalledTimes(2)
       expect(await stateOf(mention(root))).toBe('sole')
+      expect(info).toHaveBeenCalledTimes(1)
     })
 
     it('linked, with the agent and not listed, in a channel open to the workspace: the thread is followed', async () => {
