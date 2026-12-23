@@ -80,7 +80,6 @@ type Config = {
   hostSecretLabelKey: string
   hostSecretLabelValue: string
   policyAuthAudience: string
-  googleClientId: string
   adminJwtPrivateKey: string
   adminJwtIssuer: string
   adminJwtAudience: string
@@ -933,7 +932,6 @@ export const config: Config = {
   hostSecretLabelKey: process.env.CONTROL_API_HOST_SECRET_LABEL_KEY || 'clerum.io/host-secret',
   hostSecretLabelValue: process.env.CONTROL_API_HOST_SECRET_LABEL_VALUE || 'true',
   policyAuthAudience: process.env.CONTROL_API_POLICY_AUTH_AUDIENCE || 'control-api',
-  googleClientId: requiredOrDevDefault('CONTROL_API_GOOGLE_CLIENT_ID', 'dev-google-client-id'),
   adminJwtPrivateKey: jwtSigningMaterial.admin.privatePem,
   adminJwtIssuer: requiredOrDevDefault('CONTROL_API_ADMIN_JWT_ISSUER', 'control-api'),
   adminJwtAudience: requiredOrDevDefault('CONTROL_API_ADMIN_JWT_AUDIENCE', 'control-ui'),

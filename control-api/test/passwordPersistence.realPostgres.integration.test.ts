@@ -38,6 +38,7 @@ import {
   createPasswordResetInvitation,
   createSilentPasswordResetInvitation,
 } from '../src/services/directory/passwordResetInvitations.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { createPostgresCommitReplyBlackhole } from './helpers/realPostgresCancellation.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
@@ -943,6 +944,7 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
     expect(Number(afterWorkspaceSeed.lifecycle_version)).toBe(Number(before.lifecycle_version) + 1)
 
     await provisionMemberFromAdmin({
+      gateway: fakeChannelGateway({ channels: [] }),
       adminId,
       operatorSub: adminId,
       teamAssignments: [],
@@ -990,7 +992,7 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
       teamAssignments: [],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationForEmail(email, invitation.token, invitation.id)
+    const accepted = await acceptInvitationForEmail([], email, invitation.token, invitation.id)
     expect(accepted).toMatchObject({ data: { accepted: true, userId } })
 
     const lease = await acquirePasswordWork()
@@ -1023,7 +1025,7 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
       teamAssignments: [],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationForEmail(email, invitation.token, invitation.id)
+    const accepted = await acceptInvitationForEmail([], email, invitation.token, invitation.id)
     expect(accepted).toMatchObject({ data: { accepted: true, userId } })
     const before = (
       await holder.pool.query('SELECT password_auth_generation FROM users WHERE id = $1', [userId])
@@ -1059,7 +1061,7 @@ realPg('Spec 043 persistence, migration, atomicity and fencing design acceptance
       email,
     })
 
-    await expect(acceptInvitationForEmail(email, '', invitation.id)).resolves.toEqual({
+    await expect(acceptInvitationForEmail([], email, '', invitation.id)).resolves.toEqual({
       error: 'not_pending',
     })
     expect(

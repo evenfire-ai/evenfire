@@ -52,13 +52,14 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
   router.get('/admin/users', async (req, res, next) => {
     try {
       const q = String(req.query.q || '')
-      res.status(200).json({ items: await listUsers(q, { includeRetired: true }) })
+      const activeOnly = req.query.active === 'true'
+      res.status(200).json({ items: await listUsers(q, { includeRetired: !activeOnly }) })
     } catch (error) {
       next(error)
     }
   })
 
-  router.post('/admin/users', async (req, res, next) => {
+  router.post('/admin/users', async (req: UiAuthedRequest, res, next) => {
     try {
       const email = String(req.body?.email || '')
         .trim()
@@ -68,7 +69,12 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         res.status(400).json({ error: 'email is required' })
         return
       }
-      const user = await createAdminUser(email, name)
+      const user = await createAdminUser({
+        gateway,
+        operatorSub: req.adminAuth!.sub,
+        email,
+        name,
+      })
       res.status(201).json(user)
     } catch (error) {
       const code = (error as { code?: string } | null)?.code

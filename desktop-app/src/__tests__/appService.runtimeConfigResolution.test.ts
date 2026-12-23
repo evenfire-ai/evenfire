@@ -35,7 +35,7 @@ describe('AppService runtime config discovery ownership', () => {
     const app = service as unknown as {
       authClient: {
         getDesktopEnvironment: ReturnType<typeof vi.fn>
-        googleLogin: ReturnType<typeof vi.fn>
+        passwordLogin: ReturnType<typeof vi.fn>
       }
     }
     app.authClient = {
@@ -44,10 +44,10 @@ describe('AppService runtime config discovery ownership', () => {
         rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
         appName: 'Environment A',
       }),
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('session-token-a', me)),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('session-token-a', me)),
     }
 
-    await service.googleLogin('google-token-a')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
     const rpcEnvKey = runtimeConfig.getDesktopRuntimeConfigState().envKey
     const { bindChatStoreForUser } = await import('../chatStoreBinding.js')
@@ -80,7 +80,7 @@ describe('AppService runtime config discovery ownership', () => {
     const app = service as unknown as {
       authClient: {
         getDesktopEnvironment: typeof getDesktopEnvironment
-        googleLogin: ReturnType<typeof vi.fn>
+        passwordLogin: ReturnType<typeof vi.fn>
         health: ReturnType<typeof vi.fn>
       }
       rpcClient: { health: ReturnType<typeof vi.fn> }
@@ -95,7 +95,7 @@ describe('AppService runtime config discovery ownership', () => {
     }
     app.authClient = {
       getDesktopEnvironment,
-      googleLogin: vi
+      passwordLogin: vi
         .fn()
         .mockResolvedValueOnce(testLoginResult('session-token-a', me))
         .mockResolvedValueOnce(testLoginResult('session-token-b', me)),
@@ -112,7 +112,7 @@ describe('AppService runtime config discovery ownership', () => {
     })
     app.rpcClient = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
 
-    await service.googleLogin('google-token-a')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const generation = service.getSessionGeneration()
     const { bindChatStoreForUser } = await import('../chatStoreBinding.js')
     const activeBindingCount = vi.mocked(bindChatStoreForUser).mock.calls.length
@@ -157,7 +157,7 @@ describe('AppService runtime config discovery ownership', () => {
     )
     expect(app.gfsScopeIdentity).toBeNull()
 
-    await service.googleLogin('google-token-b')
+    await service.passwordLogin('user-b@example.test', 'synthetic-password')
     expect(service.tokenStore.setSessionToken).toHaveBeenLastCalledWith(
       'session-token-b',
       rpcConfiguredEnvKey
@@ -267,7 +267,7 @@ describe('AppService runtime config discovery ownership', () => {
     const app = service as unknown as {
       authClient: {
         getDesktopEnvironment: ReturnType<typeof vi.fn>
-        googleLogin: ReturnType<typeof vi.fn>
+        passwordLogin: ReturnType<typeof vi.fn>
         getMe: ReturnType<typeof vi.fn>
         health: ReturnType<typeof vi.fn>
       }
@@ -287,7 +287,7 @@ describe('AppService runtime config discovery ownership', () => {
           rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
           appName: 'Environment A',
         }),
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('session-token-a', testSessionMe())),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('session-token-a', testSessionMe())),
       getMe: vi.fn(() => {
         restoreStarted.resolve()
         return restoredMe.promise
@@ -298,7 +298,7 @@ describe('AppService runtime config discovery ownership', () => {
     const restore = service.getSessionState()
     await restoreStarted.promise
     await app.getDependenciesHealth()
-    await service.googleLogin('google-token-a')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     restoredMe.resolve(testSessionMe())
     await restore
 
@@ -348,11 +348,11 @@ describe('AppService runtime config discovery ownership', () => {
         rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
         appName: 'A',
       })
-    vi.spyOn(AuthClient.prototype, 'googleLogin').mockResolvedValue(testLoginResult())
+    vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue(testLoginResult())
     vi.spyOn(AuthClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
     const { RpcProxyClient } = await import('../rpcProxyClient.js')
     vi.spyOn(RpcProxyClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
-    await service.googleLogin('synthetic-google')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const { AppService } = await import('../appService.js')
     await (service as unknown as InstanceType<typeof AppService>).getDependenciesHealth()
 
@@ -365,18 +365,7 @@ describe('AppService runtime config discovery ownership', () => {
     expect(app.pendingRuntimeConfigDiscovery).toBeNull()
   })
 
-  it.each([
-    [
-      'Google',
-      (service: { googleLogin: (idToken: string) => Promise<unknown> }) =>
-        service.googleLogin('token'),
-    ],
-    [
-      'password',
-      (service: { passwordLogin: (email: string, password: string) => Promise<unknown> }) =>
-        service.passwordLogin('user@example.test', 'password'),
-    ],
-  ])('commits matching discovery after a failed %s login', async (_kind, login) => {
+  it('commits matching discovery after a failed password login', async () => {
     const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
     await runtimeConfig.saveDesktopRuntimeConfig({
       externalRestApiBaseUrl: restA,
@@ -386,7 +375,6 @@ describe('AppService runtime config discovery ownership', () => {
     const app = service as unknown as {
       authClient: {
         getDesktopEnvironment: ReturnType<typeof vi.fn>
-        googleLogin: ReturnType<typeof vi.fn>
         passwordLogin: ReturnType<typeof vi.fn>
       }
       passwordLogin: (email: string, password: string) => Promise<unknown>
@@ -397,11 +385,12 @@ describe('AppService runtime config discovery ownership', () => {
         rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
         appName: 'Environment A',
       }),
-      googleLogin: vi.fn().mockRejectedValue(new Error('Google login rejected')),
       passwordLogin: vi.fn().mockRejectedValue(new Error('password login rejected')),
     }
 
-    await expect(login(app)).rejects.toThrow('login rejected')
+    await expect(app.passwordLogin('user@example.test', 'password')).rejects.toThrow(
+      'login rejected'
+    )
 
     expect(runtimeConfig.config.rpcProxyBaseUrl).toBe('https://rpc-discovered.example.test')
     expect(service.tokenStore.setSessionToken).not.toHaveBeenCalled()

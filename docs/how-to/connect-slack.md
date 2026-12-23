@@ -165,7 +165,18 @@ Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
 6. Back in the still-open form, paste the **Slack signing secret** and the
    **Slack Bot User OAuth token** as write-only credentials. This writes a Secret
    in the `channels` namespace and points `spec.credentialsSecretRef` at it.
-7. Grant access to the users and teams allowed on this channel, and save.
+7. Under "Who can talk to this agent", keep "Everyone in Evenfire", or choose
+   "Only selected members and teams" and review the list. It starts with
+   everyone who has the agent: remove those who should not use the channel, and
+   add others. Then create the channel.
+   Both options give the agent to people: the first to every active Evenfire
+   member and to members who join later, the second to the people and teams you
+   add. Members who join later include anyone that a team Leader or Inviter
+   invites, without an operator's approval. Some new accounts do not get the
+   agent: see
+   [New accounts that do not get the agent](manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+   To limit or undo this, see
+   [Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels).
 
 The Request URLs the manifest carries encode the channel **name**, so the channel
 has to be created under the name you had typed when you copied it. Rename before
@@ -515,6 +526,13 @@ rejected by the CRD's `anyOf`. See the
 [CRD reference](../crds/communicationchannel.md) and
 [examples](../../charts/clerum-crds/examples/channels.yaml).
 
+The example has no `spec.access`, so nobody can talk to the agent yet. List the
+ids of people and teams in `spec.access.users` and `spec.access.teams`; they
+also need the agent. Before you set `spec.access.mode: workspace` with
+`kubectl`, read
+[Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels):
+it opens the channel but gives the agent to nobody.
+
 ## Turn on email linking
 
 Turn on email linking only in Slack workspaces that your company administers:
@@ -528,7 +546,8 @@ these hold:
 
 - the sender's Slack email equals the email of exactly one active Evenfire user;
 - that user can use the channel: they have the channel's agent, directly or
-  through a team, and the channel's access names them or one of their teams.
+  through a team, and, when the channel is for "Only selected members and
+  teams", its list names them or one of their teams.
 
 Slack guests, bots and deactivated accounts are never linked by email, whatever
 email they have. A guest can link with a code
@@ -557,8 +576,8 @@ scope from `auth.test`, and Slack's `users.info` returns no email without it.
 
 Email linking replaces `verify` for new people. The code link
 ([Confirm your Slack identity](#confirm-your-slack-identity)) remains for a
-person whose Slack email differs from their Evenfire email, and for a Slack
-guest.
+person whose Slack email differs from their Evenfire email, for a Slack guest,
+and for a person whose link was removed.
 
 Email linking trusts the email that Slack reports for the account. Whoever
 controls that email in your Slack workspace, its Owners and Admins, SCIM
@@ -683,8 +702,10 @@ The release notes give the order for the rest of the upgrade:
 ## Confirm your Slack identity
 
 **Do this before trying to chat if email linking cannot link you**: your Slack
-email differs from your Evenfire email, your Slack account is a guest, or you
-removed the link. Until a sender
+email differs from your Evenfire email, your Slack account is a guest, or you or
+an administrator removed the link. Where email linking is off, because the Slack
+app does not have the `users:read.email` scope, everyone does this. Anyone else
+just writes to the app: the first message links them. Until a sender
 is linked, the agent answers nothing. `channel-reader` calls
 `authorizeProviderMessage` on every inbound message and drops anything it
 cannot tie to a linked identity, logging
@@ -1268,7 +1289,7 @@ you catch a wrong Request URL.
 | Retrying in Slack changes nothing                                                                | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Nothing arrives at all                                                                           | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Slack cannot verify the Request URL                                                              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `Ignoring unauthorized slack message`                                                            | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, give them access to it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `Ignoring unauthorized slack message`                                                            | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, add them on the channel's page or, if it is open to everyone, give them the agent on the agent's page.                                                                                                                                                                                                                                                                                  |
 | The sender gets "Messages and button clicks sent here are not reaching the assistant right now." | `channel-reader` could not find out whether the sender is authorized, so it did not process the message; the sender has to send it again. Slack shows the notice only to the sender, at most once a minute in each conversation. The log has `provider_authorization_undecided`, with the cause in an earlier line: `provider_authorization_failed` (no usable answer from mcp-host), `provider_authorization_not_ok` (with the HTTP status), or `provider_authorization_body_undecided` (mcp-host answered without a decision: read the mcp-host log). When the sender is not linked yet, check the email lookup too: the channel lacks `users:read.email` (its edit page names the scope), or control-api logs `slack email lookup failed` with the reason in `providerError`                                                                                                                                                                                     |
 | App answers only when tagged                                                                     | In a channel or group DM the app answers a message that mentions it, or a reply in a thread it follows alone. In a thread another of our apps also follows, or in a message that names another bot, mention the app.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Missing message events                                                                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |

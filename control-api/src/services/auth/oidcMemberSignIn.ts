@@ -9,6 +9,12 @@ import {
   type PendingInvitationAcceptance,
   acceptPendingMembershipInvitation,
 } from '../directory/membership.js'
+import {
+  type NewUserChannelGrantsGateway,
+  type OpenChannelAgentsInput,
+  grantOpenChannelAgentsToNewUser,
+  withOpenChannelAgents,
+} from '../directory/newUserChannelGrants.js'
 import type { TeamRole } from '../directory/types.js'
 import {
   type ExternalSessionContract,
@@ -58,6 +64,7 @@ type OidcMemberSignInCompletion =
   | Readonly<{ kind: 'desktop_code'; codeChallenge: string }>
 
 type OidcMemberSignInInput = Readonly<{
+  gateway: NewUserChannelGrantsGateway
   proof: VerifiedOidcIdentityProof
   provider: OidcProviderConfiguration
   policy: OidcMemberSignInPolicy
@@ -248,7 +255,8 @@ async function latestInvitedTeam(
 
 async function signInResolvedMember(
   db: DbTransactionClient,
-  input: OidcMemberSignInInput
+  input: OidcMemberSignInInput,
+  openChannelAgents: OpenChannelAgentsInput
 ): Promise<OidcMemberSignInResult> {
   const context = input.proof.signInContext
   const resolution = await resolveOidcAccount(db, {
@@ -285,6 +293,18 @@ async function signInResolvedMember(
     ? undefined
     : ((await findFirstActiveMembership(db, account.userId)).rows[0] as SessionTeam | undefined)
   const applied = await applyPendingInvitations(db, account)
+  // A person outside the organization, a guest, gets the agents only when an
+  // invitation brought them: that sign-in applies it, whether it started from
+  // the invitation's link or only has its address. Everyone else is a person
+  // the configuration, or the invitation that created the account, let in.
+  if (account.created.account && (!resolution.guest || applied.length > 0)) {
+    await grantOpenChannelAgentsToNewUser({
+      db,
+      userId: account.userId,
+      operatorSub: account.userId,
+      openChannelAgents,
+    })
+  }
   const kept = before?.team_id
     ? await currentMembershipIn(db, account.userId, before.team_id)
     : undefined
@@ -359,6 +379,11 @@ async function signInResolvedMember(
  * account first. PostgreSQL has aborted that transaction, so the whole sign-in
  * runs once more in a new transaction with the same proof (no second provider
  * call). The transaction runner must surface the PostgreSQL error unchanged.
+ *
+ * A sign-in whose new account gets the agents of the open channels also runs
+ * again, once, after they are read (withOpenChannelAgents). Its first transaction has
+ * then rolled back whole, before any session or code. The unique-key rerun is
+ * inside each of those two runs, so it reuses the agents already read.
  */
 export async function signInOidcMember(
   input: OidcMemberSignInInput,
@@ -367,9 +392,11 @@ export async function signInOidcMember(
   const transaction: MemberTransaction =
     deps.transaction ??
     (<T>(work: (db: DbTransactionClient) => Promise<T>) => withTransaction(work))
-  const attempt = async (): Promise<OidcMemberSignInResult> => {
+  const attempt = async (
+    openChannelAgents: OpenChannelAgentsInput
+  ): Promise<OidcMemberSignInResult> => {
     try {
-      return await transaction(db => signInResolvedMember(db, input))
+      return await transaction(db => signInResolvedMember(db, input, openChannelAgents))
     } catch (error) {
       // The invitation that was creating the account no longer qualifies, and
       // the transaction has rolled back. That is the refusal the unlocked read
@@ -378,13 +405,15 @@ export async function signInOidcMember(
       throw error
     }
   }
-  try {
-    return await attempt()
-  } catch (error) {
-    // Only the first unique-key conflict is retried; it is replaced by the
-    // rerun's outcome. Every other error propagates unchanged.
-    if (!isUniqueViolation(error)) throw error
-  }
-  // A second conflict propagates from here.
-  return attempt()
+  return withOpenChannelAgents(input.gateway, async openChannelAgents => {
+    try {
+      return await attempt(openChannelAgents)
+    } catch (error) {
+      // Only the first unique-key conflict is retried; it is replaced by the
+      // rerun's outcome. Every other error propagates unchanged.
+      if (!isUniqueViolation(error)) throw error
+    }
+    // A second conflict propagates from here.
+    return attempt(openChannelAgents)
+  })
 }

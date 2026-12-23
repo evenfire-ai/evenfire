@@ -96,6 +96,7 @@ realPg('R2-M5 password-reset row-lock compatibility on PostgreSQL 16', () => {
       fallbackRole: 'member',
     })
     const accepted = await acceptInvitationForEmail(
+      [],
       email,
       memberInvitation.token,
       memberInvitation.id

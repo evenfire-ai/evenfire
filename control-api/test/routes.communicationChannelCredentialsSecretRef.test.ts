@@ -19,6 +19,7 @@ const gatewayMock = {
   deleteResource: vi.fn(),
   getResource: vi.fn(),
   updateResource: vi.fn(),
+  mutateResource: vi.fn(),
   createSecret: vi.fn(),
   mergeSecret: vi.fn(),
   removeSecretKey: vi.fn(),
@@ -110,6 +111,7 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
         spec: body.spec,
       })
     )
+    gatewayMock.mutateResource.mockResolvedValue({})
     gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
     gatewayMock.createSecret.mockResolvedValue({ name: OWN, ...IDENTITY })
     gatewayMock.mergeSecret.mockResolvedValue({})
@@ -448,7 +450,7 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       expect.soft(res.status).toBe(409)
       expectChannelRead()
       expectNoSecretCall()
-      expect(gatewayMock.updateResource).not.toHaveBeenCalled()
+      expect(gatewayMock.mutateResource).not.toHaveBeenCalled()
       expect(res.body.code).toBe(FOREIGN_REF_CODE)
       expect(res.body.error).toContain(OWN_REF_TEXT)
     })
@@ -517,12 +519,16 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       expect(gatewayMock.createSecret).toHaveBeenCalledWith(
         expect.objectContaining({ name: OWN, namespace: 'channels', stringData: ENVELOPE })
       )
-      expect(gatewayMock.updateResource).toHaveBeenCalledWith(
+      expect(gatewayMock.mutateResource).toHaveBeenCalledExactlyOnceWith(
         'communicationchannels',
         'foo',
-        { spec: { ...BARE_SPEC, credentialsSecretRef: { name: OWN } } },
+        expect.any(Function),
         'channels'
       )
+      const mutate = gatewayMock.mutateResource.mock.calls[0]![2]
+      expect(mutate(storedChannel({ ...BARE_SPEC, ...storedRef }))).toEqual({
+        spec: { ...BARE_SPEC, credentialsSecretRef: { name: OWN } },
+      })
     })
 
     it('credential key DELETE answers 404', async () => {

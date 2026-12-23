@@ -33,7 +33,7 @@ describe('AppService deliberate team transition ownership', () => {
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
     }
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', me)),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', me)),
       decideWorkflowApproval: vi.fn(() => {
         decisionStarted.resolve()
         return decisionResponse.promise
@@ -42,7 +42,7 @@ describe('AppService deliberate team transition ownership', () => {
     app.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {
       logoutCleanupStarted()
     })
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
     const decision = app.decideWorkflowApproval('approval-a', 'approve', undefined, {
       teamId: 'team-a',
@@ -123,7 +123,7 @@ describe('AppService deliberate team transition ownership', () => {
     })
   })
 
-  it('accepts Google login when RPC discovery enriches its captured REST profile', async () => {
+  it('accepts password login when RPC discovery enriches its captured REST profile', async () => {
     const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
     await runtimeConfig.saveDesktopRuntimeConfig({
       externalRestApiBaseUrl: restA,
@@ -148,22 +148,22 @@ describe('AppService deliberate team transition ownership', () => {
       rpcClient: unknown
       getDependenciesHealth(): Promise<unknown>
     }
-    const googleLogin = vi.fn(() => {
+    const passwordLogin = vi.fn(() => {
       loginStarted.resolve()
       return loginResponse.promise
     })
     app.authClient = {
       getDesktopEnvironment,
-      googleLogin,
+      passwordLogin,
       health: vi.fn().mockResolvedValue({ status: 'ok' }),
     }
     app.rpcClient = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
 
-    const login = service.googleLogin('synthetic-google-token')
+    const login = service.passwordLogin('user-a@example.test', 'synthetic-password')
     const healthRequest = app.getDependenciesHealth()
     await discoveryStarted.promise
     await new Promise(resolve => setTimeout(resolve, 0))
-    expect(googleLogin).not.toHaveBeenCalled()
+    expect(passwordLogin).not.toHaveBeenCalled()
     discovery.resolve({
       externalRestApiBaseUrl: restA,
       rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
@@ -269,7 +269,7 @@ describe('AppService deliberate team transition ownership', () => {
     }
     let currentTeamId = 'team-a'
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', meA)),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', meA)),
       switchTeam: vi.fn(async (_token: string, teamId: string) => {
         currentTeamId = teamId
         return testTeamSwitchResult(teamId)
@@ -286,7 +286,7 @@ describe('AppService deliberate team transition ownership', () => {
       clear: vi.fn(),
       getOrIssue: vi.fn().mockResolvedValue({ token: 'synthetic-rpc-token' }),
     }
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     app.workflowTeamByKey.set(app.workflowKey('team-a', 'flow-a'), 'team-b')
     const sessionGeneration = app.getSessionGeneration()
     vi.useFakeTimers()
@@ -327,7 +327,7 @@ describe('AppService deliberate team transition ownership', () => {
     }
     let currentTeamId = 'team-a'
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', meA)),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', meA)),
       switchTeam: vi.fn(async (_token: string, teamId: string) => {
         if (teamId === 'team-a' && currentTeamId === 'team-b') {
           throw new Error('restore rejected')
@@ -344,7 +344,7 @@ describe('AppService deliberate team transition ownership', () => {
       clear: vi.fn(),
       getOrIssue: vi.fn().mockResolvedValue({ token: 'synthetic-rpc-token' }),
     }
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     await service.wakeHost('chatllm')
     expect(wakeHost).toHaveBeenCalledTimes(1)
     app.workflowTeamByKey.set(app.workflowKey('team-a', 'flow-a'), 'team-b')
@@ -360,40 +360,25 @@ describe('AppService deliberate team transition ownership', () => {
     expect(wakeHost).toHaveBeenCalledTimes(2)
   })
 
-  it.each(['Google', 'password'])(
-    '%s login continues when optional RPC discovery fails',
-    async loginMethod => {
-      const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
-      await runtimeConfig.saveDesktopRuntimeConfig({
-        externalRestApiBaseUrl: restA,
-        rpcProxyBaseUrl: '',
-        appName: 'Environment A',
-      })
-      const me = testSessionMe()
-      const getDesktopEnvironment = vi
-        .fn()
-        .mockRejectedValue(new Error('RPC discovery unavailable'))
-      const googleLogin = vi.fn().mockResolvedValue(testLoginResult('google-session-a', me))
-      const passwordLogin = vi.fn().mockResolvedValue(testLoginResult('password-session-a', me))
-      const app = service as unknown as { authClient: unknown }
-      app.authClient = { getDesktopEnvironment, googleLogin, passwordLogin }
+  it('password login continues when optional RPC discovery fails', async () => {
+    const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
+    await runtimeConfig.saveDesktopRuntimeConfig({
+      externalRestApiBaseUrl: restA,
+      rpcProxyBaseUrl: '',
+      appName: 'Environment A',
+    })
+    const me = testSessionMe()
+    const getDesktopEnvironment = vi.fn().mockRejectedValue(new Error('RPC discovery unavailable'))
+    const passwordLogin = vi.fn().mockResolvedValue(testLoginResult('password-session-a', me))
+    const app = service as unknown as { authClient: unknown }
+    app.authClient = { getDesktopEnvironment, passwordLogin }
 
-      const result =
-        loginMethod === 'Google'
-          ? await service.googleLogin('synthetic-google-token')
-          : await service.passwordLogin('user-a@example.test', 'synthetic-password')
+    const result = await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
-      expect(result).toMatchObject({ authenticated: true, me })
-      expect(getDesktopEnvironment).toHaveBeenCalledOnce()
-      if (loginMethod === 'Google') {
-        expect(googleLogin).toHaveBeenCalledWith('synthetic-google-token')
-        expect(passwordLogin).not.toHaveBeenCalled()
-      } else {
-        expect(passwordLogin).toHaveBeenCalledWith('user-a@example.test', 'synthetic-password')
-        expect(googleLogin).not.toHaveBeenCalled()
-      }
-    }
-  )
+    expect(result).toMatchObject({ authenticated: true, me })
+    expect(getDesktopEnvironment).toHaveBeenCalledOnce()
+    expect(passwordLogin).toHaveBeenCalledWith('user-a@example.test', 'synthetic-password')
+  })
 
   it('rejects a stale handoff generation after a public login advances the session', async () => {
     const { service, runtimeConfig, optionA } = await createNativeCommitTestHarness()
@@ -402,10 +387,10 @@ describe('AppService deliberate team transition ownership', () => {
       selectRuntimeConfigForHandoff(optionId: string, generation: number): Promise<unknown>
     }
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-session-a')),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('fixture-session-a')),
     }
     const previousGeneration = service.getSessionGeneration()
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
     await expect(app.selectRuntimeConfigForHandoff(optionA.id, previousGeneration)).rejects.toThrow(
       'stale_session_generation'
@@ -434,12 +419,12 @@ describe('AppService deliberate team transition ownership', () => {
       getDependenciesHealth(): Promise<unknown>
     }
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult()),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult()),
       getDesktopEnvironment,
       health: vi.fn().mockResolvedValue({ status: 'ok' }),
     }
     app.rpcClient = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     await runtimeConfig.saveDesktopRuntimeConfig({
       externalRestApiBaseUrl: restA,
       rpcProxyBaseUrl: '',
@@ -482,9 +467,9 @@ describe('AppService deliberate team transition ownership', () => {
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
     }
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult()),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult()),
     }
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     app.suspendDesktopGfsUploadsForAuthBoundary = vi.fn().mockResolvedValue(undefined)
     const operation = app.runWithTeamContext('team-a', async () => {
       requestStarted.resolve()
@@ -520,7 +505,7 @@ describe('AppService deliberate team transition ownership', () => {
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
     }
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(
+      passwordLogin: vi.fn().mockResolvedValue(
         testLoginResult(
           'synthetic-session-a',
           testSessionMe({
@@ -534,7 +519,7 @@ describe('AppService deliberate team transition ownership', () => {
         return meResponse.promise
       }),
     }
-    await service.googleLogin('synthetic-google-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     app.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => logoutStarted.resolve())
     const operation = vi.fn(async () => 'team result')
     const contextRequest = app.runWithTeamContext('team-a', operation)
@@ -562,7 +547,7 @@ describe('AppService deliberate team transition ownership', () => {
     let issuedToken = 0
     const user = testSessionMe()
     const authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', user)),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', user)),
       switchTeam: vi.fn(async (_token: string, teamId: string) => {
         if (teamId === 'team-b') {
           switchStarted.resolve()
@@ -582,7 +567,7 @@ describe('AppService deliberate team transition ownership', () => {
     }
     const app = service as unknown as {
       authClient: typeof authClient
-      googleLogin: (token: string) => Promise<unknown>
+      passwordLogin: (email: string, password: string) => Promise<unknown>
       switchTeam: (teamId: string) => Promise<unknown>
       readWorkflow: (namespace: string, name: string) => Promise<unknown>
       workflowKey: (namespace: string, name: string) => string
@@ -593,7 +578,7 @@ describe('AppService deliberate team transition ownership', () => {
       gfsTransientTeamHopDepth: number
     }
     app.authClient = authClient
-    await app.googleLogin('synthetic-google-token')
+    await app.passwordLogin('user-a@example.test', 'synthetic-password')
     app.workflowTeamByKey.set(app.workflowKey('workflows', 'approval'), 'team-a')
 
     const switching = app.switchTeam('team-b')

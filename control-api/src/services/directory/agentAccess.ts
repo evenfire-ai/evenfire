@@ -119,6 +119,82 @@ export async function listUsersByAgent(agentName: string) {
   }))
 }
 
+/** Active users without a `user_agents` row for the agent; holding it through a team does not count. */
+export async function countActiveUsersWithoutAgent(agentName: string): Promise<number> {
+  const result = await pool.query(
+    `SELECT count(*)::int AS count
+       FROM users u
+      WHERE u.lifecycle_state = 'active'
+        AND NOT EXISTS (
+          SELECT 1 FROM user_agents ua WHERE ua.user_id = u.id AND ua.agent_name = $1
+        )`,
+    [agentName.trim()]
+  )
+  return (result.rows[0] as { count: number }).count
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+type AgentSubjectIds = { userIds: string[]; teamIds: string[] }
+
+async function selectSubjectIds(sql: string, ids: string[], ...values: string[]) {
+  // A malformed id names nobody, and it would fail the cast of the whole array.
+  const uuids = ids.map(id => id.trim()).filter(id => UUID_PATTERN.test(id))
+  if (uuids.length === 0) return []
+  const result = await pool.query(sql, [uuids, ...values])
+  return result.rows.map(row => (row as { id: string }).id)
+}
+
+/** The ids that name an active user or an existing team, each once and as PostgreSQL writes it. */
+export async function listGrantableSubjects(subjects: AgentSubjectIds): Promise<AgentSubjectIds> {
+  const [userIds, teamIds] = await Promise.all([
+    selectSubjectIds(
+      `SELECT id::text AS id
+         FROM users
+        WHERE id = ANY($1::uuid[]) AND lifecycle_state = 'active'
+     ORDER BY id`,
+      subjects.userIds
+    ),
+    selectSubjectIds(
+      `SELECT id::text AS id FROM teams WHERE id = ANY($1::uuid[]) ORDER BY id`,
+      subjects.teamIds
+    ),
+  ])
+  return { userIds, teamIds }
+}
+
+/** The users and teams of the lists that do not hold the agent directly. */
+export async function listSubjectsWithoutAgent(
+  agentName: string,
+  subjects: AgentSubjectIds
+): Promise<AgentSubjectIds> {
+  const [userIds, teamIds] = await Promise.all([
+    selectSubjectIds(
+      `SELECT u.id::text AS id
+         FROM users u
+        WHERE u.id = ANY($1::uuid[])
+          AND NOT EXISTS (
+            SELECT 1 FROM user_agents ua WHERE ua.user_id = u.id AND ua.agent_name = $2
+          )
+     ORDER BY u.id`,
+      subjects.userIds,
+      agentName
+    ),
+    selectSubjectIds(
+      `SELECT t.id::text AS id
+         FROM teams t
+        WHERE t.id = ANY($1::uuid[])
+          AND NOT EXISTS (
+            SELECT 1 FROM team_agents ta WHERE ta.team_id = t.id AND ta.agent_name = $2
+          )
+     ORDER BY t.id`,
+      subjects.teamIds,
+      agentName
+    ),
+  ])
+  return { userIds, teamIds }
+}
+
 export async function setTeamAgents(
   teamId: string,
   agentNames: string[],

@@ -247,6 +247,9 @@ async function invitationQualifies(
  * `no_account`. If the invitation stops qualifying while the sign-in waits on
  * its lock, this throws OidcInvitationWithdrawnError, so the caller's
  * transaction rolls back whole.
+ *
+ * A created account gets no agents here: the caller grants those of the open
+ * channels after it applied the invitations.
  */
 export async function resolveOidcAccount(
   db: DbTransactionClient,

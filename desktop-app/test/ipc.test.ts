@@ -101,7 +101,6 @@ describe('ipc host status stream handlers', () => {
     getDependenciesHealth: vi.fn(),
     saveRuntimeConfig: vi.fn(),
     deleteRuntimeConfig: vi.fn(),
-    googleLogin: vi.fn(),
     openProfileSettings: vi.fn(),
     logout: vi.fn(),
     listTeams: vi.fn(),
@@ -1490,7 +1489,6 @@ describe('ipc desktop window handlers', () => {
   const desktopService = {
     getSessionState: vi.fn(),
     getDependenciesHealth: vi.fn(),
-    googleLogin: vi.fn(),
     logout: vi.fn(),
     listTeams: vi.fn(),
     switchTeam: vi.fn(),

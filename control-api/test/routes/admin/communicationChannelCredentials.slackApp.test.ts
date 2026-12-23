@@ -199,6 +199,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([aToken, newToken].sort())
     expect(mergeSecret).not.toHaveBeenCalled()
     expect(cluster.gateway.updateResource).not.toHaveBeenCalled()
+    expect(cluster.gateway.mutateResource).not.toHaveBeenCalled()
   })
 
   it('CP2: a credentials PUT whose token belongs to its own app is 200 and merges the Secret', async () => {
@@ -533,6 +534,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
       expect(mergeSecret, label).not.toHaveBeenCalled()
       expect(cluster.gateway.createResource, label).not.toHaveBeenCalled()
       expect(cluster.gateway.updateResource, label).not.toHaveBeenCalled()
+      expect(cluster.gateway.mutateResource, label).not.toHaveBeenCalled()
       // Witnesses: the candidate's Secret read was made and the request's token
       // was asked.
       expect(cluster.gateway.getSecret, label).toHaveBeenCalledWith('cc-a-credentials', 'channels')
@@ -940,6 +942,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(mergeSecret).not.toHaveBeenCalled()
     expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
     expect(cluster.gateway.updateResource).not.toHaveBeenCalled()
+    expect(cluster.gateway.mutateResource).not.toHaveBeenCalled()
     // Witnesses: both tokens were asked and the peer's Secret was read.
     expect(fake.requests.map(entry => entry.token).sort()).toEqual([sentToken, peerToken].sort())
     expect(cluster.gateway.getSecret).toHaveBeenCalledWith('cc-peer-credentials', 'channels')
@@ -1133,6 +1136,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
     expect(mergeSecret).not.toHaveBeenCalled()
     expect(cluster.gateway.createSecret).not.toHaveBeenCalled()
     expect(cluster.gateway.updateResource).not.toHaveBeenCalled()
+    expect(cluster.gateway.mutateResource).not.toHaveBeenCalled()
   })
 
   it('CP8: a foreign credentialsSecretRef is refused before the check and makes no Slack call', async () => {
@@ -1238,17 +1242,18 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
         stringData: { 'slack-bot-token': newToken },
       })
     )
-    expect(cluster.gateway.updateResource).toHaveBeenCalledOnce()
-    expect(cluster.gateway.updateResource).toHaveBeenCalledWith(
+    expect(cluster.gateway.mutateResource).toHaveBeenCalledOnce()
+    expect(cluster.gateway.mutateResource).toHaveBeenCalledWith(
       'communicationchannels',
       'b',
-      expect.objectContaining({
-        spec: expect.objectContaining({
-          credentialsSecretRef: { name: 'cc-b-credentials' },
-          slackSettings: expect.objectContaining({ botHandle: 'Fixture Bot' }),
-        }),
-      }),
+      expect.any(Function),
       'channels'
+    )
+    expect(cluster.channel('b')!.spec).toEqual(
+      expect.objectContaining({
+        credentialsSecretRef: { name: 'cc-b-credentials' },
+        slackSettings: expect.objectContaining({ botHandle: 'Fixture Bot' }),
+      })
     )
     expect(mergeSecret).not.toHaveBeenCalled()
   })
@@ -1303,6 +1308,7 @@ describe('admin communication-channel credentials PUT: one Slack app per Externa
       expect(mergeSecret, label).not.toHaveBeenCalled()
       expect(cluster.gateway.createResource, label).not.toHaveBeenCalled()
       expect(cluster.gateway.updateResource, label).not.toHaveBeenCalled()
+      expect(cluster.gateway.mutateResource, label).not.toHaveBeenCalled()
       // Witnesses: the request's token was asked, the stub received exactly one
       // list request, for the channels namespace, and the failure was logged
       // by name only.

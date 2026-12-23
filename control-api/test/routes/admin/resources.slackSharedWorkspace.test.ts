@@ -1479,7 +1479,7 @@ describe('admin CommunicationChannel saves: one Slack app per External channel',
 
     expect(put.status).toBe(200)
     expect(second.gateway.createSecret).toHaveBeenCalledOnce()
-    expect(second.gateway.updateResource).toHaveBeenCalledOnce()
+    expect(second.gateway.mutateResource).toHaveBeenCalledOnce()
     expect(fake.requests.map(entry => entry.token)).toEqual([putToken])
     expect(second.gateway.listResource).toHaveBeenCalledWith('communicationchannels', 'channels')
 

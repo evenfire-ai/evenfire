@@ -9,6 +9,7 @@ import {
   createExternalOidcProfileFlowRouter,
 } from '../src/routes/external/oidcProfileFlow.js'
 import type { OidcInvitationCheck } from '../src/services/auth/oidcInvitationAttemptCheck.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { createOidcR5ProtocolFixture } from './helpers/oidcR5ProtocolFixture.js'
 
 /** What the route's own logger (component oidc_profile_flow) is asked to write. */
@@ -101,7 +102,7 @@ function appFor(
   engine: object,
   options: { memberSignIn?: boolean; signInMember?: (...args: never[]) => unknown } = {}
 ) {
-  const router = createExternalOidcProfileFlowRouter({
+  const router = createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
     getProvider: () =>
       options.memberSignIn ? { ...provider, memberAuthenticationActivated: true } : provider,
     createEngine: () => engine as never,
@@ -585,7 +586,9 @@ describe('Control API OIDC member sign-in completion', () => {
     }
     let current = generations.a
     // The default createEngine, so the engine the route builds is the real class.
-    const router = createExternalOidcProfileFlowRouter({ getProvider: () => current })
+    const router = createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
+      getProvider: () => current,
+    })
     const app = express()
     app.use(express.json())
     app.use(router)
@@ -655,7 +658,12 @@ describe('Control API OIDC member sign-in completion', () => {
       const createEngine = vi.fn()
       const app = express()
       app.use(express.json())
-      app.use(createExternalOidcProfileFlowRouter({ createEngine, signInMember }))
+      app.use(
+        createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
+          createEngine,
+          signInMember,
+        })
+      )
 
       // Positive control: with the guard acknowledged, the same environment loads.
       stubOidcEnvironment('acknowledged')
@@ -709,7 +717,7 @@ describe('Control API OIDC member sign-in completion', () => {
       // from the environment and builds the engine from it.
       const app = express()
       app.use(express.json())
-      app.use(createExternalOidcProfileFlowRouter())
+      app.use(createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] })))
       const attemptRequiring = (claimName: string) => {
         stubOidcEnvironment('acknowledged')
         vi.stubEnv('CONTROL_API_OIDC_REQUIRED_CLAIM_NAME', claimName)
@@ -769,7 +777,12 @@ describe('Control API OIDC member sign-in completion', () => {
         const createEngine = vi.fn()
         const app = express()
         app.use(express.json())
-        app.use(createExternalOidcProfileFlowRouter({ createEngine, signInMember }))
+        app.use(
+          createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
+            createEngine,
+            signInMember,
+          })
+        )
         const settingEnv = REMOVED_SETTING_ENV[setting]!
         stubOidcEnvironment('acknowledged')
         for (const [name, value] of Object.entries(settingEnv)) vi.stubEnv(name, value)
@@ -821,7 +834,7 @@ describe('Control API OIDC member sign-in completion', () => {
       vi.stubEnv(setting, value)
       const app = express()
       app.use(express.json())
-      app.use(createExternalOidcProfileFlowRouter())
+      app.use(createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] })))
 
       const configuration = await request(app).get('/external/oidc/profile-flow/configuration')
 
@@ -855,7 +868,7 @@ describe('Control API OIDC member sign-in completion', () => {
         expect(process.env[setting]).toBe('')
         const app = express()
         app.use(express.json())
-        app.use(createExternalOidcProfileFlowRouter())
+        app.use(createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] })))
 
         const configuration = await request(app).get('/external/oidc/profile-flow/configuration')
 
@@ -903,7 +916,7 @@ describe('Desktop sign-in at /attempts', () => {
     writeDesktopSignInContext: ((attemptId: string, codeChallenge: string) => Promise<void>) | null,
     options: { memberSignIn?: boolean; events?: string[] } = {}
   ) {
-    const router = createExternalOidcProfileFlowRouter({
+    const router = createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
       getProvider: () => ({
         ...provider,
         memberAuthenticationActivated: options.memberSignIn ?? true,
@@ -1128,7 +1141,7 @@ describe('Invitation link at /attempts', () => {
     dependencies: Dependencies,
     options: { memberSignIn?: boolean; events?: string[] } = {}
   ) {
-    const router = createExternalOidcProfileFlowRouter({
+    const router = createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
       getProvider: () => ({
         ...provider,
         memberAuthenticationActivated: options.memberSignIn ?? true,

@@ -163,7 +163,7 @@ contract; `external-rest-api/test/middleware.rateLimit.test.ts` verifies trusted
 
 Alert #1769 points to error-response handling in
 `control-api/test/passwordResetPayload.externalRest.realPostgres.integration.test.ts`. The test
-mounts `requireInternalToken` and the real `createExternalInvitationsRouter()` on a task-owned
+mounts `requireInternalToken` and the real `createExternalInvitationsRouter` on a task-owned
 Control API Express app, then binds that app to an ephemeral `127.0.0.1` port. The middleware
 validates the bearer token against the service named by `x-service-token` and attaches that service
 identity for downstream authorization. The test also starts its task-local Member Registration

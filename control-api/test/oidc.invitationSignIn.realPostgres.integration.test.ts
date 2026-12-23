@@ -26,6 +26,7 @@ import {
 } from '../src/services/directory/invitationStore.js'
 import { acceptInvitationForEmailInTransaction } from '../src/services/directory/membership.js'
 import type { InviteRole } from '../src/services/directory/types.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import {
   type FakeIdTokenClaims,
   OIDC_MEMBER_SIGN_IN_FAKE_PUBLIC_IP,
@@ -199,6 +200,7 @@ describeRealPostgres('OIDC sign-in from an invitation link on real PostgreSQL', 
   ): Promise<OidcMemberSignInResult> {
     return signInOidcMember(
       {
+        gateway: fakeChannelGateway({ channels: [] }),
         proof,
         provider: fake.provider,
         policy: policyOf(fake),
@@ -960,6 +962,7 @@ describeRealPostgres('OIDC sign-in from an invitation link on real PostgreSQL', 
         // created alice's user and accepted the invitation.
         const byPassword = await acceptInvitationForEmailInTransaction(
           acceptance as unknown as DbClient,
+          [],
           alice,
           invitation.token
         )
@@ -1017,6 +1020,7 @@ describeRealPostgres('OIDC sign-in from an invitation link on real PostgreSQL', 
           await acceptance.query(`SET LOCAL lock_timeout = '5s'`)
           const byPassword = await acceptInvitationForEmailInTransaction(
             acceptance as unknown as DbClient,
+            [],
             alice,
             invitation.token
           )

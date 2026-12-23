@@ -19,6 +19,7 @@ export function SelectionDropdown({
   className,
   disabled = false,
   emptyLabel = 'No options available.',
+  focusSearch = true,
   id,
   inline = false,
   invalid = false,
@@ -120,12 +121,12 @@ export function SelectionDropdown({
 
   useEffect(() => {
     if (menuVisible && searchable) {
-      window.setTimeout(() => searchRef.current?.focus(), 0)
+      if (focusSearch) window.setTimeout(() => searchRef.current?.focus(), 0)
     } else {
       setQuery('')
       onSearchQueryChange?.('')
     }
-  }, [menuVisible, onSearchQueryChange, searchable])
+  }, [focusSearch, menuVisible, onSearchQueryChange, searchable])
 
   function toggleOption(optionValue: string) {
     if (multiple) {
@@ -181,6 +182,11 @@ export function SelectionDropdown({
             const nextQuery = event.target.value
             setQuery(nextQuery)
             onSearchQueryChange?.(nextQuery)
+          }}
+          onKeyDown={event => {
+            // The search only filters the options: Enter in it must not submit
+            // the form around the dropdown.
+            if (event.key === 'Enter') event.preventDefault()
           }}
           placeholder={searchPlaceholder}
           aria-label={searchPlaceholder}
@@ -265,7 +271,13 @@ export function SelectionDropdown({
       )}
 
       {showSelectedChips && multiple && selectedOptions.length > 0 ? (
-        <div className="cu-selection-dropdown__chips" aria-label={selectionLabel}>
+        <div
+          className={cn(
+            'cu-selection-dropdown__chips',
+            inline && 'cu-selection-dropdown__chips--scroll'
+          )}
+          aria-label={selectionLabel}
+        >
           {selectedOptions.map(option => (
             <span className="cu-selection-dropdown__chip" key={option.value}>
               {option.icon}

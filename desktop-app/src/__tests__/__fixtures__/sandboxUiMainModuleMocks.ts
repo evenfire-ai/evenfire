@@ -13,6 +13,9 @@ import { electronMocks } from './sandboxUiElectronFakes.js'
 export const configModule = {
   getActiveEnvKey: () => 'test-env',
   getActiveLegacyEnvKeys: () => [],
+  // An environment is configured, so password sign-in passes its setup check.
+  hydrateDesktopRuntimeConfig: () => undefined,
+  isDesktopRuntimeConfigured: () => true,
   config: {
     rpcProxyBaseUrl: 'https://rpc.example',
     externalRestApiBaseUrl: 'http://rest',

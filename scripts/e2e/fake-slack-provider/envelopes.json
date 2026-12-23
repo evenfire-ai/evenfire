@@ -1,5 +1,5 @@
 {
-  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. No message here is in a one-to-one DM or is only a mention, and the one thread reply (M2) mentions bot A, so the reader hands a person's message or edit to an app when its text mentions that app's bot in any position or is a text approval command, and ignores it otherwise; it does not read the channel's stored replyOnlyWhenMentioned. An app whose bot is mentioned gets the message twice, as a message and as an app_mention, and the reader hands off both: channel-reader accepts the message once per app and logs an accepted: duplicate line for the other copy. expectAcceptDuplicates is the number of those lines in a scenario, and expectProviderEvents the number of Provider Event: lines. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does. The scenarios named M1-M4 run in their own channels and carry the context-read expectations (expectContext, expectSlackCalls, expectReadFailure) that evaluate.cjs checks against the fake pod log and the lane witness lines; see context. expectForwards is the number of forwards channel-reader sends mcp-host for a scenario whose context read must succeed (one per app whose bot is mentioned).",
+  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. No message here is in a one-to-one DM or is only a mention, and the one thread reply (M2) mentions bot A, so the reader hands a person's message or edit to an app when its text mentions that app's bot in any position or is a text approval command, and ignores it otherwise; it does not read the channel's stored replyOnlyWhenMentioned. An app whose bot is mentioned gets the message twice, as a message and as an app_mention, and the reader hands off both: channel-reader accepts the message once per app and logs an accepted: duplicate line for the other copy. expectAcceptDuplicates is the number of those lines in a scenario, and expectProviderEvents the number of Provider Event: lines. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does. The scenarios named M1-M4 run in their own channels and carry the context-read expectations (expectContext, expectSlackCalls, expectReadFailure) that evaluate.cjs checks against the fake pod log and the lane witness lines; see context. expectForwards is the number of forwards channel-reader sends mcp-host for a scenario whose context read must succeed (one per app whose bot is mentioned). admission is not a scenario: it is the synthetic message of the second person (admission.userId), which `server.cjs admission` sends one at a time to one app, with its own ids per message; the lane gives that person an email of its own for each run.",
   "fixtureEpochSeconds": 1700000000,
   "workspace": {
     "teamId": "T00000001",
@@ -10,6 +10,9 @@
     "users": {
       "U00000001": {
         "email": "admin@evenfire.local"
+      },
+      "U00000002": {
+        "email": "slack-lane-member@evenfire.local"
       }
     }
   },
@@ -59,6 +62,63 @@
         "users:read.email",
         "assistant:write"
       ]
+    }
+  },
+  "admission": {
+    "userId": "U00000002",
+    "app": "A",
+    "payload": {
+      "token": "fake-verification-token",
+      "team_id": "T00000001",
+      "context_team_id": "T00000001",
+      "context_enterprise_id": null,
+      "api_app_id": "A0000000A",
+      "event": {
+        "type": "message",
+        "user": "U00000002",
+        "ts": "1700000940.000001",
+        "client_msg_id": "00000000-0000-4000-8000-000000000200",
+        "text": "<@U0000000A> revisa esto",
+        "team": "T00000001",
+        "blocks": [
+          {
+            "type": "rich_text",
+            "block_id": "syn03",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "user",
+                    "user_id": "U0000000A"
+                  },
+                  {
+                    "type": "text",
+                    "text": " revisa esto"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "channel": "C00000001",
+        "event_ts": "1700000940.000001",
+        "channel_type": "group"
+      },
+      "type": "event_callback",
+      "event_id": "Ev00000200",
+      "event_time": 1700000940,
+      "authorizations": [
+        {
+          "enterprise_id": null,
+          "team_id": "T00000001",
+          "user_id": "U0000000A",
+          "is_bot": true,
+          "is_enterprise_install": false
+        }
+      ],
+      "is_ext_shared_channel": false,
+      "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
     }
   },
   "scenarios": [
