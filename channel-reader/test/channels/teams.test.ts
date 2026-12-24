@@ -248,7 +248,7 @@ describe('TeamsAdapter private message', () => {
       'https://smba.trafficmanager.net/amer/'
     )
 
-    await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'only you')
+    await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'only you', null)
 
     expect(posts).toEqual([
       {
@@ -279,7 +279,9 @@ describe('TeamsAdapter private message', () => {
       const { adapter, posts } = await connectedAdapter(async () => new Response(body, { status }))
       adapter.rememberConversation(CONVERSATION, 'https://smba.trafficmanager.net/amer/')
 
-      const error = await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'x').catch(e => e)
+      const error = await adapter
+        .sendEphemeral(CONVERSATION, '29:user-fixture', 'x', null)
+        .catch(e => e)
 
       expect(error).toBeInstanceOf(TeamsActivityError)
       expect(error).toMatchObject({ status, message, providerCode })
@@ -299,7 +301,9 @@ describe('TeamsAdapter private message', () => {
     })
     adapter.rememberConversation(CONVERSATION, 'https://smba.trafficmanager.net/amer/')
 
-    const error = await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'x').catch(e => e)
+    const error = await adapter
+      .sendEphemeral(CONVERSATION, '29:user-fixture', 'x', null)
+      .catch(e => e)
 
     expect(error).toBeInstanceOf(TeamsActivityError)
     expect(error).toMatchObject({ status: null, message: timeout.message })
@@ -310,7 +314,9 @@ describe('TeamsAdapter private message', () => {
   it('an error before the request is not an activity error', async () => {
     const { adapter, posts } = await connectedAdapter(async () => new Response('{}'))
 
-    const error = await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'x').catch(e => e)
+    const error = await adapter
+      .sendEphemeral(CONVERSATION, '29:user-fixture', 'x', null)
+      .catch(e => e)
 
     expect(error.message).toBe(`teams_service_url_missing:${CONVERSATION}`)
     expect(error).not.toBeInstanceOf(TeamsActivityError)

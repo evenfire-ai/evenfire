@@ -498,6 +498,16 @@ describe('Slack channel context in TaskExecutor', () => {
       }
     })
 
+    it('a reply that does not mention the app: the block and the list without the sentence', async () => {
+      const context: ChannelContext = { ...withReadMention(), unmentioned: true }
+      const run = await startSuspended('approval gate', context, OWN_MENTIONS)
+      for (const messages of [run.seen[0], ...(await resume(run, run.executor))]) {
+        expect(blocksIn(messages)).toHaveLength(1)
+        expect(mentionLinesIn(messages)).toEqual([...OWN_LINES, '"@Status Bot": bot'])
+        expect(serialized(messages)).not.toContain(MENTIONED_SENTENCE)
+      }
+    })
+
     it('cold: the resume lists only the mentions of the message', async () => {
       const run = await startSuspended('approval gate', withReadMention(), OWN_MENTIONS)
       const { executor, approval } = await coldExecutor(run)
