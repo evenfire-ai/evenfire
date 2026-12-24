@@ -14,6 +14,7 @@ import type {
 import { IconBroadcast } from '@components/Sidebar/icons'
 import { SlackEmailPermissionNotice } from '@components/SlackEmailPermissionNotice'
 import { useSlackEmailPermission } from '@components/SlackEmailPermissionNotice/hooks'
+import { Button } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { isSilentApiError } from '@lib/api'
 import { communicationChannelProviderLabel } from '@lib/communicationChannelProviders'
@@ -74,6 +75,7 @@ export default function ExternalChannelPeoplePage() {
       : null
   )
   const channelNotFound = channel.status === 'failed' && channel.notFound
+  const backToChannels = () => router.push(CONTROL_ROUTES.externalChannels.root)
 
   return (
     <AuthGate>
@@ -89,17 +91,26 @@ export default function ExternalChannelPeoplePage() {
           channel.status === 'loaded' ? `Agent: ${channel.value.spec?.hostRef || '-'}` : null
         }
         error={
-          channelNotFound
-            ? `Communication channel ${name} was not found.`
-            : channel.status === 'failed'
-              ? `Could not load the channel details: ${channel.message}`
-              : undefined
+          channel.status === 'failed' && !channelNotFound
+            ? `Could not load the channel details: ${channel.message}`
+            : undefined
         }
-        backLabel="Back to channels"
-        onBack={() => router.push(CONTROL_ROUTES.externalChannels.root)}
+        // Without the channel, the notice holds the only way back.
+        backLabel={channelNotFound ? '' : 'Back to channels'}
+        onBack={backToChannels}
         contentMode="plain"
       >
-        {channelNotFound ? null : (
+        {channelNotFound ? (
+          <div className="cu-warning-card" role="alert">
+            <strong>This channel was not found</strong>
+            <span>It may have been deleted, or the link may be wrong.</span>
+            <span>
+              <Button type="button" size="sm" onClick={backToChannels}>
+                Back to channels
+              </Button>
+            </span>
+          </div>
+        ) : (
           <>
             <LinkedPeopleTable state={linkedPeople} />
             <UnlinkedSendersTable

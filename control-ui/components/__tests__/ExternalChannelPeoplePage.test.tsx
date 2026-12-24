@@ -540,11 +540,17 @@ describe('ExternalChannelPeoplePage', () => {
     await answer(read('unlinked-senders'), 404, notFound)
     await answer(read('details'), 404, notFound)
 
-    expect(screen.getAllByRole('alert').map(alert => alert.textContent)).toEqual([
-      'Communication channel support-bot was not found.',
-    ])
+    const notice = screen.getByRole('alert')
+    expect(within(notice).getByText('This channel was not found')).toBeVisible()
+    expect(
+      within(notice).getByText('It may have been deleted, or the link may be wrong.')
+    ).toBeVisible()
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Back to channels' })).toBeInTheDocument()
+    // The only way back on the page: the header does not repeat it.
+    const back = screen.getByRole('button', { name: 'Back to channels' })
+    expect(notice).toContainElement(back)
+    fireEvent.click(back)
+    expect(navigation.push).toHaveBeenCalledWith('/external-channels')
   })
 
   it('says above the senders that the Slack app cannot link by email', async () => {
