@@ -12,6 +12,8 @@ import type {
   UnlinkedSendersTableProps,
 } from '@components/ExternalChannelPeople/types'
 import { IconBroadcast } from '@components/Sidebar/icons'
+import { SlackEmailPermissionNotice } from '@components/SlackEmailPermissionNotice'
+import { useSlackEmailPermission } from '@components/SlackEmailPermissionNotice/hooks'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { isSilentApiError } from '@lib/api'
 import { communicationChannelProviderLabel } from '@lib/communicationChannelProviders'
@@ -51,6 +53,7 @@ export default function ExternalChannelPeoplePage() {
         setState({
           status: 'failed',
           message: error instanceof Error ? error.message : 'The request failed.',
+          notFound: (error as { status?: unknown } | null)?.status === 404,
         })
       }
     }
@@ -61,34 +64,50 @@ export default function ExternalChannelPeoplePage() {
     return () => controller.abort()
   }, [name])
 
+  const providers =
+    channel.status === 'loaded' ? configuredCommunicationChannelProviders(channel.value) : []
+  // Named by the loaded channel: right after `name` changes, the state still
+  // holds the earlier one.
+  const slackEmailPermission = useSlackEmailPermission(
+    channel.status === 'loaded' && providers.includes('slack')
+      ? (channel.value.metadata?.name ?? null)
+      : null
+  )
+  const channelNotFound = channel.status === 'failed' && channel.notFound
+
   return (
     <AuthGate>
       <DetailPageShell
         icon={<IconBroadcast />}
         title={name}
-        titleActions={
-          channel.status === 'loaded'
-            ? configuredCommunicationChannelProviders(channel.value).map(provider => (
-                <span key={provider} className="cu-chip">
-                  {communicationChannelProviderLabel(provider)}
-                </span>
-              ))
-            : null
-        }
+        titleActions={providers.map(provider => (
+          <span key={provider} className="cu-chip">
+            {communicationChannelProviderLabel(provider)}
+          </span>
+        ))}
         subtitle={
           channel.status === 'loaded' ? `Agent: ${channel.value.spec?.hostRef || '-'}` : null
         }
         error={
-          channel.status === 'failed'
-            ? `Could not load the channel details: ${channel.message}`
-            : undefined
+          channelNotFound
+            ? `Communication channel ${name} was not found.`
+            : channel.status === 'failed'
+              ? `Could not load the channel details: ${channel.message}`
+              : undefined
         }
         backLabel="Back to channels"
         onBack={() => router.push(CONTROL_ROUTES.externalChannels.root)}
         contentMode="plain"
       >
-        <LinkedPeopleTable state={linkedPeople} />
-        <UnlinkedSendersTable state={senders} />
+        {channelNotFound ? null : (
+          <>
+            <LinkedPeopleTable state={linkedPeople} />
+            <UnlinkedSendersTable
+              state={senders}
+              notice={<SlackEmailPermissionNotice {...slackEmailPermission} />}
+            />
+          </>
+        )}
       </DetailPageShell>
     </AuthGate>
   )

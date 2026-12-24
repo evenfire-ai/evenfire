@@ -31,7 +31,7 @@ vi.mock('@components/DashboardLayout', () => ({
 type List = 'linked-people' | 'unlinked-senders'
 type HeldRead = {
   channel: string
-  kind: 'details' | List
+  kind: 'details' | 'slack-email-permission' | List
   answer: (status: number, body: unknown) => void
 }
 
@@ -47,14 +47,14 @@ beforeEach(() => {
     'fetch',
     vi.fn((input: RequestInfo | URL) => {
       const match =
-        /\/admin\/communication-channels\/([^/]+)(?:\/(linked-people|unlinked-senders))?$/.exec(
+        /\/admin\/communication-channels\/([^/]+)(?:\/(linked-people|unlinked-senders|slack-email-permission))?$/.exec(
           String(input)
         )
       if (!match) throw new Error(`Unexpected request: ${String(input)}`)
       return new Promise<Response>(resolve => {
         reads.push({
           channel: decodeURIComponent(match[1]),
-          kind: (match[2] as List | undefined) ?? 'details',
+          kind: (match[2] as Exclude<HeldRead['kind'], 'details'> | undefined) ?? 'details',
           answer: (status, body) =>
             resolve(
               new Response(JSON.stringify(body), {
@@ -68,8 +68,11 @@ beforeEach(() => {
   )
 })
 
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  // `apiGet` shares a pending read of the same path, so none may outlive its test.
+  for (const held of reads) held.answer(200, {})
+  await new Promise(resolve => setTimeout(resolve, 0))
   vi.unstubAllGlobals()
   vi.clearAllMocks()
 })
@@ -530,6 +533,57 @@ describe('ExternalChannelPeoplePage', () => {
       'Could not load senders without a link: The answer is incomplete'
     )
     expect(screen.queryByText(/^No /)).not.toBeInTheDocument()
+  })
+
+  it('says only that the channel was not found, without its tables', async () => {
+    render(<ExternalChannelPeoplePage />)
+    const notFound = { error: 'CommunicationChannel "support-bot" not found' }
+    await answer(read('linked-people'), 404, notFound)
+    await answer(read('unlinked-senders'), 404, notFound)
+    await answer(read('details'), 404, notFound)
+
+    expect(screen.getAllByRole('alert').map(alert => alert.textContent)).toEqual([
+      'Communication channel support-bot was not found.',
+    ])
+    expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Back to channels' })).toBeInTheDocument()
+  })
+
+  it('says above the senders that the Slack app cannot link by email', async () => {
+    await open([], [])
+    expect(screen.queryByText('Email linking is off')).not.toBeInTheDocument()
+
+    await answer(read('slack-email-permission'), 200, { state: 'missing' })
+
+    const title = screen.getByText('Email linking is off')
+    expect(title.closest('[role="status"]')).toHaveTextContent('users:read.email')
+    expect(
+      title.compareDocumentPosition(sendersTable()) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy()
+    expect(
+      title.compareDocumentPosition(linkedTable()) & Node.DOCUMENT_POSITION_PRECEDING
+    ).toBeTruthy()
+  })
+
+  it('does not read the Slack permission of a channel without Slack', async () => {
+    render(<ExternalChannelPeoplePage />)
+    await answer(read('details'), 200, details({ telegramSettings: { botHandle: '@support_bot' } }))
+
+    // Witness: the channel is on screen as a Telegram channel.
+    expect(header().providers).toEqual(['Telegram'])
+    expect(reads.map(({ kind }) => kind)).toEqual(['details', 'linked-people', 'unlinked-senders'])
+  })
+
+  it('reads the Slack permission of the loaded channel only, not of the name in the URL', async () => {
+    const page = render(<ExternalChannelPeoplePage />)
+    await answer(read('details'), 200, details())
+    expect(read('slack-email-permission').channel).toBe('support-bot')
+
+    navigation.name = 'sales-bot'
+    page.rerender(<ExternalChannelPeoplePage />)
+    // Witness: the new channel was asked for, and it has not answered.
+    expect(read('details', 2).channel).toBe('sales-bot')
+    expect(reads.filter(({ kind }) => kind === 'slack-email-permission')).toHaveLength(1)
   })
 
   it('refuses a list that does not say whether it was cut', async () => {
