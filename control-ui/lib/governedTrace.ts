@@ -644,6 +644,7 @@ function isTracingOperationsSnapshot(value: unknown): value is TracingOperations
     'prompt_history_disabled',
     'prompt_history_key_unavailable',
     'prompt_history_rejected',
+    'unauthenticated',
   ]
   return value.errors.every(error => {
     if (!isRecord(error) || !reasons.includes(String(error.reason))) return false

@@ -1,3 +1,5 @@
+import { logger } from '../logger'
+
 export type ApprovalPromptHistoryCapture = {
   approvalRequestId: string
   runId: string
@@ -35,6 +37,7 @@ export class ApprovalPromptHistoryClient {
   private readonly maxBytes: number
   private readonly fetchImpl: typeof fetch
   private readonly url: string
+  private refreshInFlight: Promise<void> | null = null
 
   constructor(private readonly options: ApprovalPromptHistoryClientOptions) {
     this.enabled = options.enabled === true
@@ -56,8 +59,11 @@ export class ApprovalPromptHistoryClient {
     if (bytes === 0 || bytes > this.maxBytes) return 'rejected'
     try {
       let response = await this.post({ ...input, prompt })
-      if (response.status === 401 && this.options.refreshOnUnauthorized) {
-        await this.options.refreshOnUnauthorized()
+      if (
+        (response.status === 401 || response.status === 403) &&
+        this.options.refreshOnUnauthorized
+      ) {
+        await this.refreshCoalesced()
         response = await this.post({ ...input, prompt })
       }
       if (response.ok) return 'captured'
@@ -65,6 +71,24 @@ export class ApprovalPromptHistoryClient {
     } catch {
       return 'unavailable'
     }
+  }
+
+  private async refreshCoalesced(): Promise<void> {
+    const refresh = this.options.refreshOnUnauthorized
+    if (!refresh) return
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = Promise.resolve()
+        .then(() => refresh())
+        .catch(err => {
+          const message = err instanceof Error ? err.message : String(err)
+          logger.warn({ err: message }, 'approval prompt history refresh failed')
+          throw err
+        })
+        .finally(() => {
+          this.refreshInFlight = null
+        })
+    }
+    await this.refreshInFlight
   }
 
   private post(input: ApprovalPromptHistoryCapture): Promise<Response> {

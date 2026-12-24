@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { logger } from '../logger'
 import { ApprovalPromptHistoryClient } from './approvalPromptHistoryClient'
 
 const INPUT = {
@@ -60,6 +61,70 @@ describe('ApprovalPromptHistoryClient', () => {
 
     await expect(client.capture({ ...INPUT, prompt: 'x'.repeat(1_025) })).resolves.toBe('rejected')
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('refreshes once on 403 and retries with the current access token', async () => {
+    let token = 'stale'
+    const refreshOnUnauthorized = vi.fn(async () => {
+      token = 'fresh'
+    })
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 202 }))
+    const client = new ApprovalPromptHistoryClient({
+      baseUrl: 'http://control-api',
+      getAccessToken: () => token,
+      refreshOnUnauthorized,
+      enabled: true,
+      fetchImpl: fetchImpl as never,
+    })
+
+    await expect(client.capture(INPUT)).resolves.toBe('captured')
+    expect(refreshOnUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    const second = fetchImpl.mock.calls[1]?.[1] as RequestInit
+    expect(second.headers).toMatchObject({ authorization: 'Bearer fresh' })
+  })
+
+  it('logs a failed refresh and reports unavailable', async () => {
+    const refreshOnUnauthorized = vi.fn(async () => {
+      throw new Error('reIssueTokens: unauthorized')
+    })
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(null, { status: 401 }))
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {})
+    const client = new ApprovalPromptHistoryClient({
+      baseUrl: 'http://control-api',
+      getAccessToken: () => 'runtime-token',
+      refreshOnUnauthorized,
+      enabled: true,
+      fetchImpl: fetchImpl as never,
+    })
+
+    await expect(client.capture(INPUT)).resolves.toBe('unavailable')
+    expect(refreshOnUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(warn).toHaveBeenCalledWith(
+      { err: 'reIssueTokens: unauthorized' },
+      'approval prompt history refresh failed'
+    )
+    warn.mockRestore()
+  })
+
+  it('returns rejected when 403 persists after the one refresh', async () => {
+    const refreshOnUnauthorized = vi.fn(async () => {})
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(null, { status: 403 }))
+    const client = new ApprovalPromptHistoryClient({
+      baseUrl: 'http://control-api',
+      getAccessToken: () => 'runtime-token',
+      refreshOnUnauthorized,
+      enabled: true,
+      fetchImpl: fetchImpl as never,
+    })
+
+    await expect(client.capture(INPUT)).resolves.toBe('rejected')
+    expect(refreshOnUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
 
   it('reports invalid enabled configuration as unavailable without sending', async () => {

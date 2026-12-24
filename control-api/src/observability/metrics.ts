@@ -694,6 +694,7 @@ export const GOVERNED_TRACE_OPERATIONAL_ERROR_REASONS = [
   'prompt_history_disabled',
   'prompt_history_key_unavailable',
   'prompt_history_rejected',
+  'unauthenticated',
 ] as const
 
 export type GovernedTraceOperationalErrorReason =
