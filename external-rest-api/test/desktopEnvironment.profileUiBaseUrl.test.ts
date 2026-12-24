@@ -35,7 +35,37 @@ afterEach(() => {
 })
 
 describe('GET /desktop/environment always carries profileUiBaseUrl, an origin or null', () => {
-  it('always carries the key, null when the variable is absent', async () => {
+  it('derives profile.<host> from an https api.<host> public REST when the variable is absent', async () => {
+    const res = await getEnvironment()
+
+    expect(Object.prototype.hasOwnProperty.call(res.body, 'profileUiBaseUrl')).toBe(true)
+    expect(res.body.profileUiBaseUrl).toBe('https://profile.example.com')
+  })
+
+  it.each([
+    ['prod-shaped host', 'https://api.prod.example.test', 'https://profile.prod.example.test'],
+    ['dev-shaped host', 'https://api.dev.example.test/', 'https://profile.dev.example.test'],
+    [
+      'custom api host and port',
+      'https://api.customer.example:8443/rest',
+      'https://profile.customer.example:8443',
+    ],
+  ])('publishes the same-environment origin for %s', async (_label, publicRest, expected) => {
+    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', publicRest)
+
+    const res = await getEnvironment()
+
+    expect(res.body.profileUiBaseUrl).toBe(expected)
+    expect(res.body.externalRestApiBaseUrl).toBe(publicRest.replace(/\/+$/, ''))
+  })
+
+  it.each([
+    ['non-api host', 'https://rest.customer.example'],
+    ['loopback', 'http://127.0.0.1:8091'],
+    ['plain http api host', 'http://api.customer.example'],
+  ])('publishes null when the public REST cannot be rewritten (%s)', async (_label, publicRest) => {
+    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', publicRest)
+
     const res = await getEnvironment()
 
     expect(Object.prototype.hasOwnProperty.call(res.body, 'profileUiBaseUrl')).toBe(true)
@@ -43,8 +73,6 @@ describe('GET /desktop/environment always carries profileUiBaseUrl, an origin or
   })
 
   it.each([
-    ['empty', ''],
-    ['blank', '   '],
     ['not a URL', 'profile.example.com'],
     ['non-http scheme', 'ftp://profile.example.com'],
     ['userinfo', 'https://operator:hunter2@profile.example.com'],
@@ -86,8 +114,21 @@ describe('profileUiBaseUrl is additive: the other fields keep their exact shape'
     const res = await getEnvironment()
 
     const { profileUiBaseUrl, ...rest } = res.body
-    expect(profileUiBaseUrl).toBeNull()
+    expect(profileUiBaseUrl).toBe('https://profile.example.com')
     expect(rest).toEqual(desktopEnvironmentBeforeProfileUiBase)
+  })
+
+  it('leaves the other fields unchanged when the public REST does not rewrite', async () => {
+    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', 'https://rest.customer.example')
+
+    const res = await getEnvironment()
+
+    const { profileUiBaseUrl, ...rest } = res.body
+    expect(profileUiBaseUrl).toBeNull()
+    expect(rest).toEqual({
+      ...desktopEnvironmentBeforeProfileUiBase,
+      externalRestApiBaseUrl: 'https://rest.customer.example',
+    })
   })
 
   it('does not change the other fields when a base is configured', async () => {
@@ -121,14 +162,37 @@ describe('config.desktopProfileUiBaseUrl at startup: invalid input publishes nul
     ['absent', undefined],
     ['empty', ''],
     ['blank', '  '],
-  ])('treats an %s variable as unset: null and no warning', async (_label, raw) => {
+  ])(
+    'treats an %s variable as unset and derives from the public REST without warning',
+    async (_label, raw) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      vi.stubEnv(ENV_NAME, raw)
+
+      const config = await loadConfig()
+
+      expect(config.desktopProfileUiBaseUrl).toBe('https://profile.example.com')
+      expect(warn).not.toHaveBeenCalled()
+    }
+  )
+
+  it('does not replace an invalid explicit value with the derived origin', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    vi.stubEnv(ENV_NAME, raw)
+    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', 'https://api.prod.example.test')
+    vi.stubEnv(ENV_NAME, 'https://profile.example.com/app')
 
     const config = await loadConfig()
 
     expect(config.desktopProfileUiBaseUrl).toBeNull()
-    expect(warn).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalledOnce()
+  })
+
+  it('keeps an explicit origin ahead of the public-REST derivation', async () => {
+    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', 'https://api.prod.example.test')
+    vi.stubEnv(ENV_NAME, 'https://profile.custom.example')
+
+    const config = await loadConfig()
+
+    expect(config.desktopProfileUiBaseUrl).toBe('https://profile.custom.example')
   })
 
   it('accepts a valid origin without warning', async () => {
