@@ -597,6 +597,9 @@ main() {
     T2_HEALTHCHECK_PENDING=true
   fi
   t2_evidence_init
+  # The planner below repeats this scan after T0; running it first turns a
+  # stale port-forward record into a refusal in seconds, not after the static lane.
+  t2_registered_forward_records_check
 
   run_t1_local_preflight
   run_certification_inputs_preflight

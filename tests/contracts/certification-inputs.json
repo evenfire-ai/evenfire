@@ -112,6 +112,10 @@
       {
         "package": "mcp-host",
         "kind": "canvas"
+      },
+      {
+        "package": "desktop-app",
+        "kind": "chromium"
       }
     ]
   },
