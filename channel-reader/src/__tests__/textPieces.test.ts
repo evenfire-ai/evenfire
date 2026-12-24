@@ -130,6 +130,42 @@ describe('splitMarkdownMessage', () => {
     expect(cutBlocks).toBeGreaterThan(200)
   })
 
+  it('reads on past a closing marker that has text after it, as Markdown does', () => {
+    const opening = '```ts\n'
+    const closing = '\n```'
+    const code = `a = 1\n\`\`\` The value is one.\n${'one two '.repeat(20)}`
+    const text = opening + code
+    expect(markdownTokens(text)).toEqual([{ code: true, text }])
+
+    const pieces = splitMarkdownMessage(text, 60)
+    expect(pieces.length).toBeGreaterThan(2)
+    for (const piece of pieces) {
+      expect(piece.startsWith(opening)).toBe(true)
+      expect(piece.endsWith(closing)).toBe(true)
+    }
+    const sent = pieces.map(piece => piece.slice(opening.length, -closing.length)).join('')
+    expect(sent.replaceAll('\n', '')).toBe(code.replaceAll('\n', ''))
+  })
+
+  it('puts no text that follows a closed block inside a block', () => {
+    const words = (text: string) => text.match(/word/g)?.length ?? 0
+    let cutBlocks = 0
+    for (let codeLines = 1; codeLines <= 12; codeLines += 1) {
+      const block = `\`\`\`ts\n${'x = 1\n'.repeat(codeLines)}\`\`\`\n`
+      const text = block + 'word '.repeat(60)
+      for (let limit = 40; limit <= 90; limit += 1) {
+        const pieces = splitMarkdownMessage(text, limit)
+        const tokens = pieces.flatMap(markdownTokens)
+        const inCode = tokens.filter(token => token.code).map(token => token.text)
+        expect(inCode.join('').match(/x = 1/g)).toHaveLength(codeLines)
+        expect(words(inCode.join(''))).toBe(0)
+        expect(words(pieces.join(''))).toBe(60)
+        if (block.length > limit) cutBlocks += 1
+      }
+    }
+    expect(cutBlocks).toBeGreaterThan(100)
+  })
+
   it('cuts a text without code blocks where splitMessage does', () => {
     const text = 'one two\nthree four five\n    six seven eight'
     for (let limit = 2; limit <= text.length; limit += 1) {
