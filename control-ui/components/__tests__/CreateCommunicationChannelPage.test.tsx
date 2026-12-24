@@ -1365,6 +1365,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(
       await screen.findByText('Could not load how many members would get this agent. Try again.')
     ).toBeVisible()
+    expect(within(screen.getByRole('alert')).getByText('The channel was not saved')).toBeVisible()
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     expect(api.apiSend).not.toHaveBeenCalled()
 

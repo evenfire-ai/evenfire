@@ -116,7 +116,7 @@ type Key = 's1' | 's2'
 type Bot = 'A' | 'B'
 type Gate = 'start' | 'G' | 'L' | 'W' | 'P'
 type DisableReason = 'user_unlink' | 'admin_removal' | 'retire'
-type AccessRefusal = 'agent_missing' | 'channel_missing' | null
+type AccessRefusal = 'excluded' | 'agent_missing' | 'channel_missing' | null
 type Outcome =
   | { ok: true; userId: string }
   | { ok: false; status: number; error: string; accessRefusal?: AccessRefusal }

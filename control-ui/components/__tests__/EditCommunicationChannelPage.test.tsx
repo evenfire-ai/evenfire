@@ -1222,6 +1222,7 @@ describe('EditCommunicationChannelPage Teams name validation', () => {
     expect(
       await screen.findByText('Teams bot name must be 80 characters or fewer.')
     ).toBeInTheDocument()
+    expect(saveTitle()).toBe('The channel was not saved')
     expect(api.apiSend).not.toHaveBeenCalled()
     expect(navigation.push).not.toHaveBeenCalled()
   })
@@ -1301,6 +1302,7 @@ describe('EditCommunicationChannelPage conversation delete validation', () => {
     expect(
       await screen.findByText('Teams bot name must be 80 characters or fewer.')
     ).toBeInTheDocument()
+    expect(saveTitle()).toBe('The channel was not saved')
     // The whole point: this path used to persist a spec Save rejects.
     expect(api.apiSend).not.toHaveBeenCalled()
   })
@@ -2863,6 +2865,16 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
   })
 
+  it('a save whose first read fails names the unsaved channel, not a refresh', async () => {
+    const server = await loadPage()
+    replaceTelegramToken()
+    server.faults.push({ request: 'GET channel', error: new Error('read failed') })
+    await save(server)
+    expect(requests(server, 1)).toEqual(['GET channel'])
+    expect(saveTitle()).toBe('The channel was not saved')
+    expect(saveMessage()).toBe('read failed')
+  })
+
   it('case 13: a refresh-only retry that fails shows the error alone, after a save and after a conversation delete', async () => {
     const server = await loadPage()
     replaceTelegramToken()
@@ -2890,11 +2902,13 @@ describe('EditCommunicationChannelPage combined save order', () => {
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
     await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
     await waitFor(() => expect(saveMessage()).toMatch(/authoritative refresh failed/))
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(afterDelete.log.map(entry => entry.request)).toContain('PUT spec')
 
     afterDelete.faults.push({ request: 'GET channel', error: new Error('read failed again') })
     await save(afterDelete)
     expect(requests(afterDelete, 1)).toEqual(['GET channel'])
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(saveMessage()).toBe('read failed again')
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
   })
@@ -3728,6 +3742,9 @@ describe('EditCommunicationChannelPage combined save order', () => {
     // Witness: the final refresh was sent after the writes.
     expect(sent.lastIndexOf('GET channel')).toBeGreaterThan(sent.indexOf('PUT key slack-bot-token'))
     expect(saveMessage()).toBe(expected)
+    expect(saveTitle()).toBe(
+      cell.startsWith('M12') ? 'The credentials were not saved' : 'Some changes were not saved'
+    )
     if (cell.startsWith('M12')) expect(saveMessage()).not.toContain('Retry Save')
   })
 
@@ -4232,6 +4249,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
       expect(await screen.findByRole('alert')).toHaveTextContent(
         'Could not load how many members would get this agent. Try again.'
       )
+      expect(saveTitle()).toBe('The channel was not saved')
       expect(puts()).toHaveLength(0)
     })
 
@@ -4371,6 +4389,17 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     expect(navigation.push).not.toHaveBeenCalled()
   })
 
+  it('names the unprocessed access change also when the page cannot be refreshed', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    server.processesAccess = false
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    server.readFailures = 1
+    await pressSave()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/authoritative refresh failed/)
+    expect(saveTitle()).toBe('The access change was not processed')
+  })
+
   describe('a channel with email', () => {
     const EMAIL = [{ channelId: 'INBOX', emails: ['someone@example.com'] }]
     /** The rule of the server: an email channel cannot be open to everyone. */
@@ -4419,6 +4448,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
       expect(await screen.findByRole('alert')).toHaveTextContent(
         'A channel with email cannot be open to everyone. Review the members and teams, save, and then delete the conversation.'
       )
+      expect(saveTitle()).toBe('The channel was not saved')
       expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
       expect(puts()).toHaveLength(0)
 
