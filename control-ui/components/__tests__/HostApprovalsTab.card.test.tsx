@@ -2163,27 +2163,6 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
-      it('not_stored, with what is stored now', async () => {
-        const { fake, tab } = await showTab(
-          { defaultPolicy: 'cli_only' },
-          { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
-        )
-        const banner = await stopWith(() => fireEvent.click(channelSwitch('teams')))
-        expect(Array.from(banner.querySelectorAll('p')).map(node => node.textContent)).toEqual([
-          notStoredMessage(['channels.teams.allowModeChange']),
-          storedNowText(['channels.teams.allowModeChange'], {
-            'channels.teams.allowModeChange': true,
-          }),
-        ])
-        expect(storedNowText(['modeCeiling'], { modeCeiling: null })).toBe(
-          'Stored now: modeCeiling: not set'
-        )
-        expect(banner).toHaveFocus()
-        expectEditKept()
-        expect(writes(fake).map(entry => entry.applied)).toEqual([true])
-        tab.unmount()
-      })
-
       it('unsupported: the older-CRD message', async () => {
         const { fake, tab } = await showTab({ defaultPolicy: 'cli_only' }, { crd: 'v0.12.1' })
         const banner = await stopWith(() => {
@@ -2402,6 +2381,37 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(reads(fake), "the card's two reads and the switch's").toHaveLength(3)
         tab.unmount()
       })
+    })
+
+    it('not_stored closes the edit', async () => {
+      const { fake, tab } = await showTab(
+        { defaultPolicy: 'cli_only' },
+        { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
+      )
+      openEdit()
+      fireEvent.click(channelSwitch('teams'))
+      await clickSave()
+      await waitFor(() => expect(cardMessage()).not.toBeNull())
+      await settle()
+
+      const banner = cardMessage() as HTMLElement
+      expect(Array.from(banner.querySelectorAll('p')).map(node => node.textContent)).toEqual([
+        notStoredMessage(['channels.teams.allowModeChange']),
+        storedNowText(['channels.teams.allowModeChange'], {
+          'channels.teams.allowModeChange': true,
+        }),
+      ])
+      expect(storedNowText(['modeCeiling'], { modeCeiling: null })).toBe(
+        'Stored now: modeCeiling: not set'
+      )
+      expect(banner).toHaveFocus()
+      expect(
+        writes(fake).map(entry => [entry.applied, entry.response?.status]),
+        'the PUT was stored without the field'
+      ).toEqual([[true, 200]])
+      expect(editButton(), 'the read view').not.toBeNull()
+      expect(within(card()).queryByRole('button', { name: SAVE_LABEL })).toBeNull()
+      tab.unmount()
     })
 
     describe('B1 Ruling 63: a save that may not have applied leaves Edit, as the per-tool section does (§6.9 step 13)', () => {

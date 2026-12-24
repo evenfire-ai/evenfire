@@ -335,7 +335,8 @@ function messageBody(
  *   success as the read view of that edit session only, with the notice of
  *   step 10 under the title until the next Edit; and every other outcome in
  *   its error banner, which takes the focus. A save that may not have applied
- *   (`maybe`) closes that edit session, as its base is no longer known, and
+ *   (`maybe`), or that was stored without some of its fields (`not_stored`),
+ *   closes that edit session, as its base is no longer what the agent has, and
  *   the next Edit starts from what the tab loads (B1 Ruling 63); every other
  *   stop keeps the draft. A stop at the inheritance check after a
  *   block-creating write of this tab since Save (`ownBlockCreations` above the
@@ -469,9 +470,11 @@ export function ModesCard({
       case 'generation_moved':
         return
       case 'maybe':
-        // The write may have landed, so this edit session's base is no longer
-        // known: close it rather than let Save retry from it, as the per-tool
-        // section does. The next Edit starts from what the tab loads, so a
+      case 'not_stored':
+        // The write may have landed, or landed without some of its fields, so
+        // this edit session's base is no longer what the agent has: close it
+        // rather than let Save retry from it, as the per-tool section does
+        // after a `maybe`. The next Edit starts from what the tab loads, so a
         // first save that did land is not stopped as created elsewhere
         // (B1 Ruling 63). The banner takes the focus.
         card.close(run.editSession)
@@ -486,7 +489,6 @@ export function ModesCard({
       case 'conflict':
       case 'reconfirm':
       case 'switch_ran':
-      case 'not_stored':
       case 'unsupported':
       case 'refused':
       case 'gave_up':
