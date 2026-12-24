@@ -9,24 +9,19 @@ import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
 import { looseningItems } from '@lib/approvalLoosening'
 import { NATIVE_TOOLS } from '@lib/approvalNativeTools'
 import {
-  APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
   approvalWarningSentences,
-  fieldsUnsupportedMessage,
-  notStoredMessage,
   saveTools,
 } from '@lib/hostApprovalSave'
 import { FirstSaveDialog } from './FirstSaveDialog'
 import { LooseningDialog } from './LooseningDialog'
+import { SaveOutcomeBody } from './SaveOutcomeBody'
 import {
-  BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
   CUSTOM_TOOL_HINT,
   EXPLICIT_REQUIRED_NOTES,
   NO_OVERRIDES_TEXT,
-  RECONFIRM_NOT_SENT_MESSAGE,
-  SAVE_REFUSED_TEXT,
   UNSAVED_CHANGES_TEXT,
   looseningItemText,
 } from './constants'
@@ -74,15 +69,6 @@ function validateCustomName(value: string, customNames: readonly string[]): stri
 function rowStateOf(draft: Record<string, boolean>, name: string): RowState {
   if (!Object.hasOwn(draft, name)) return 'default'
   return draft[name] ? 'required' : 'skip'
-}
-
-/** What a `not_stored` field holds now, as the message names it. */
-function liveText(field: string, value: unknown): string {
-  if (field.startsWith('tools.')) {
-    return value === true ? 'Required' : value === false ? 'Skip' : 'Default'
-  }
-  if (value === null || value === undefined) return 'not set'
-  return typeof value === 'string' ? value : JSON.stringify(value)
 }
 
 function DesktopOnlyChip() {
@@ -702,72 +688,6 @@ function OutcomeMessage({
   onRetry,
 }: OutcomeMessageProps) {
   const { outcome, retry, creationsAtSave } = message
-  let body: React.ReactNode
-  switch (outcome.kind) {
-    case 'conflict':
-      body = TOOLS_CHANGED_MESSAGE
-      break
-    case 'created_elsewhere':
-      // Step 3: a block a write of this tab created since Save is not from
-      // elsewhere. Read now, so a creating write whose answer reached the tab
-      // after the stop still counts.
-      body =
-        creations > creationsAtSave
-          ? BLOCK_CREATED_SAVE_AGAIN_TEXT
-          : APPROVAL_CREATED_ELSEWHERE_MESSAGE
-      break
-    case 'reconfirm':
-      body = RECONFIRM_NOT_SENT_MESSAGE
-      break
-    case 'refused':
-      body = (
-        <>
-          <p className="cu-host-approval-section__message-text">{SAVE_REFUSED_TEXT}</p>
-          <ul className="cu-host-approval-section__message-list">
-            {outcome.errors.map(({ field, message: text }) => (
-              <li key={`${field} ${text}`}>{field ? `${field}: ${text}` : text}</li>
-            ))}
-          </ul>
-        </>
-      )
-      break
-    case 'unsupported':
-      // The older-CRD message, in place of the field list (spec §6.4).
-      body = (
-        <p className="cu-host-approval-section__message-text">
-          {fieldsUnsupportedMessage(outcome.fields)}
-        </p>
-      )
-      break
-    case 'not_stored':
-      body = (
-        <>
-          <p className="cu-host-approval-section__message-text">
-            {notStoredMessage(outcome.fields)}
-          </p>
-          <p className="cu-host-approval-section__message-text">
-            {`Stored now: ${outcome.fields
-              .map(field => `${field}: ${liveText(field, outcome.live[field])}`)
-              .join('; ')}`}
-          </p>
-        </>
-      )
-      break
-    case 'error':
-      body = (
-        <>
-          <p className="cu-host-approval-section__message-text">{outcome.message}</p>
-          {retry ? (
-            <Button disabled={retryDisabled} size="sm" variant="ghost" onClick={onRetry}>
-              Retry
-            </Button>
-          ) : null}
-        </>
-      )
-      break
-    default:
-      body = outcome.message
-  }
   return (
     <div
       className="cu-banner cu-banner--error cu-host-approval-section__message"
@@ -775,7 +695,15 @@ function OutcomeMessage({
       role="alert"
       tabIndex={-1}
     >
-      {body}
+      <SaveOutcomeBody
+        conflictText={TOOLS_CHANGED_MESSAGE}
+        // A block a write of this tab created since Save is not from
+        // elsewhere. Read at each render, so a creating write whose answer
+        // reached the tab after the stop still counts.
+        createdHere={creations > creationsAtSave}
+        outcome={outcome}
+        retry={retry ? { disabled: retryDisabled, onRetry } : null}
+      />
     </div>
   )
 }

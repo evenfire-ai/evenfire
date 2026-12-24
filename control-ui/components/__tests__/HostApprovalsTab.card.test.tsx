@@ -35,8 +35,10 @@ import {
   LOOSENING_CONFIRM_LABEL,
   LOOSENING_DIALOG_TITLE,
   RECONFIRM_NOT_SENT_MESSAGE,
+  SAVE_REFUSED_TEXT,
   UNSAVED_CHANGES_TEXT,
 } from '../../components/HostApprovalSection/constants'
+import { storedNowText } from '../../components/HostApprovalSection/outcomeTexts'
 import { ModesCard } from '../../components/HostApprovalsTab/ModesCard'
 import {
   AFTER_SAVE_COLUMN_LABEL,
@@ -89,7 +91,6 @@ import {
   RESULT_SWITCH_OFF,
   RETRY_LABEL,
   SAVE_LABEL,
-  SAVE_REFUSED_TEXT,
   SWITCH_NOTICES,
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
@@ -100,7 +101,6 @@ import {
   listedPeopleNote,
   manifestBannerText,
   manualDescription,
-  storedNowText,
   unknownPolicyChoiceText,
 } from '../../components/HostApprovalsTab/constants'
 import { RESULT_CHANNELS, resultLineOf } from '../../components/HostApprovalsTab/resultLines'

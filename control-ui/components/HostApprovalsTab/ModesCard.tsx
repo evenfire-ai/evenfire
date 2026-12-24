@@ -1,11 +1,8 @@
 'use client'
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import {
-  BLOCK_CREATED_SAVE_AGAIN_TEXT,
-  CLUSTER_DEFAULT_TEXT,
-  RECONFIRM_NOT_SENT_MESSAGE,
-} from '@components/HostApprovalSection/constants'
+import { SaveOutcomeBody } from '@components/HostApprovalSection/SaveOutcomeBody'
+import { CLUSTER_DEFAULT_TEXT } from '@components/HostApprovalSection/constants'
 import { Button } from '@components/ui'
 import type { HostResource } from '@lib/api'
 import {
@@ -17,15 +14,12 @@ import {
 } from '@lib/approvalEffective'
 import { cardLooseningLines, cardLowerings } from '@lib/approvalLoosening'
 import {
-  APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   SWITCH_RAN_MESSAGE,
   type SettingsBase,
   type SettingsSaveOutcome,
   type SwitchMark,
   approvalWarningSentences,
-  fieldsUnsupportedMessage,
   isSettingManual,
-  notStoredMessage,
   saveSettings,
   switchRunsStarted,
 } from '@lib/hostApprovalSave'
@@ -52,13 +46,9 @@ import {
   LOWERED_TO_MANUAL_SENTENCE,
   MODES_CARD_TITLE,
   MODE_LABELS,
-  RETRY_LABEL,
-  SAVE_REFUSED_TEXT,
   WHO_CAN_RAISE_LABEL,
   listedPeopleNote,
   policyText,
-  refusedFieldText,
-  storedNowText,
 } from './constants'
 import type {
   ModesCardDialogState,
@@ -228,73 +218,6 @@ function focusInOrLost(root: HTMLElement | null): boolean {
   const focused = document.activeElement
   if (focused === null || focused === document.body || !focused.isConnected) return true
   return root?.contains(focused) ?? false
-}
-
-/** The error banner's text for each outcome it shows (spec section 6.9 steps 3–14). */
-function messageBody(
-  { outcome, retry, creationsAtSave }: ModesCardMessage,
-  ownBlockCreations: number,
-  retryDisabled: boolean,
-  onRetry: () => void
-): React.ReactElement {
-  switch (outcome.kind) {
-    case 'conflict':
-      return <>{CARD_CONFLICT_MESSAGE}</>
-    case 'created_elsewhere':
-      // Step 3: a block this tab created while the save ran is not from
-      // elsewhere. Read now, so a creating write that reached the tab after
-      // the stop still counts (B1 Ruling 41).
-      return (
-        <>
-          {ownBlockCreations > creationsAtSave
-            ? BLOCK_CREATED_SAVE_AGAIN_TEXT
-            : APPROVAL_CREATED_ELSEWHERE_MESSAGE}
-        </>
-      )
-    case 'reconfirm':
-      // Its edit session ended, so its draft is gone and no dialog can ask.
-      return <>{RECONFIRM_NOT_SENT_MESSAGE}</>
-    case 'switch_ran':
-      return <>{SWITCH_RAN_MESSAGE}</>
-    case 'not_stored':
-      return (
-        <>
-          <p className="cu-host-approvals-tab__card-message-text">
-            {notStoredMessage(outcome.fields)}
-          </p>
-          <p className="cu-host-approvals-tab__card-message-text">
-            {storedNowText(outcome.fields, outcome.live)}
-          </p>
-        </>
-      )
-    case 'unsupported':
-      return <>{fieldsUnsupportedMessage(outcome.fields)}</>
-    case 'refused':
-      return (
-        <>
-          <p className="cu-host-approvals-tab__card-message-text">{SAVE_REFUSED_TEXT}</p>
-          <ul className="cu-host-approvals-tab__card-message-list">
-            {outcome.errors.map(error => (
-              <li key={`${error.field} ${error.message}`}>{refusedFieldText(error)}</li>
-            ))}
-          </ul>
-        </>
-      )
-    case 'error':
-      return (
-        <>
-          <p className="cu-host-approvals-tab__card-message-text">{outcome.message}</p>
-          {retry ? (
-            <Button disabled={retryDisabled} size="sm" variant="ghost" onClick={onRetry}>
-              {RETRY_LABEL}
-            </Button>
-          ) : null}
-        </>
-      )
-    case 'maybe':
-    case 'gave_up':
-      return <>{outcome.message}</>
-  }
 }
 
 /**
@@ -621,7 +544,20 @@ export function ModesCard({
           role="alert"
           tabIndex={-1}
         >
-          {messageBody(message, ownBlockCreations, saving || saveDisabled, handleSave)}
+          {message.outcome.kind === 'switch_ran' ? (
+            SWITCH_RAN_MESSAGE
+          ) : (
+            <SaveOutcomeBody
+              conflictText={CARD_CONFLICT_MESSAGE}
+              // Read at each render, so a creating write of this tab that
+              // reached it after the stop still counts.
+              createdHere={ownBlockCreations > message.creationsAtSave}
+              outcome={message.outcome}
+              retry={
+                message.retry ? { disabled: saving || saveDisabled, onRetry: handleSave } : null
+              }
+            />
+          )}
         </div>
       ) : null}
       {editing ? (
