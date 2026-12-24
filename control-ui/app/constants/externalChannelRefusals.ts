@@ -8,6 +8,7 @@ export const REFUSAL_REASON_LABELS: ReadonlyMap<string, string> = new Map([
   ['medium_account_not_found', 'Sender not linked'],
   ['agent_missing', 'Agent not assigned'],
   ['channel_missing', "Not in the channel's list"],
+  ['excluded', 'Excluded'],
   ['communication_channel_access_denied', 'No access'],
   ['email_lookup_failed', 'Email lookup failed'],
   ['lookup_permission_missing', `Missing ${SLACK_EMAIL_SCOPE}`],

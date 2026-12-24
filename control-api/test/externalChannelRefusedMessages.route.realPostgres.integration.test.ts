@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
 import { initDb } from '../src/db.js'
 import { rootLogger } from '../src/observability/logger.js'
+import { excludeMember } from '../src/services/externalChannelExclusionService.js'
+import type { ExternalChannelExclusionScope } from '../src/services/externalChannelExclusions.js'
 import { capturePinoOutput } from './helpers/pinoOutputCapture.js'
 import {
   INSERT_REFUSED_MESSAGE,
@@ -276,6 +278,58 @@ describe.skipIf(!adminUrl)('refused messages in the resolve route (real PostgreS
           expectedRow(uid, medium, 'm-1', 'Hello', scenario.reason),
           expectedRow(uid, medium, 'm-2', 'Hello', scenario.reason),
         ])
+      })
+    })
+
+    describe('an excluded person', () => {
+      const exclude = async (userId: string, scope: ExternalChannelExclusionScope) =>
+        expect(await excludeMember({ userId, scope, createdBy: 'operator-1' })).toMatchObject({
+          kind: 'excluded',
+        })
+
+      it.each(MEDIA)('%s: whose link the exclusion ended', async medium => {
+        const uid = harness.setChannel({ access: { mode: 'workspace' } })
+        const userId = await harness.addUser({ agent: HOST })
+        await harness.link(medium, userId)
+        await exclude(userId, { kind: 'all_channels' })
+
+        await expect(harness.send(medium, { id: 'm-1', text: 'Hello' })).resolves.toEqual(
+          ACCESS_DENIED
+        )
+        expect(await stored()).toEqual([expectedRow(uid, medium, 'm-1', 'Hello', 'excluded')])
+      })
+
+      it.each(['slack', 'teams'] as const)(
+        '%s: matched by email, at the first lookup and remembered',
+        async medium => {
+          const uid = harness.setChannel({ access: { mode: 'workspace' } })
+          harness.emails[medium] = EMAIL
+          await exclude(await harness.addUser({ email: EMAIL, agent: HOST }), {
+            kind: 'all_channels',
+          })
+
+          for (const id of ['m-1', 'm-2']) {
+            await expect(harness.send(medium, { id, text: 'Hello' })).resolves.toEqual(
+              ACCESS_DENIED
+            )
+          }
+          expect(await stored()).toEqual([
+            expectedRow(uid, medium, 'm-1', 'Hello', 'excluded'),
+            expectedRow(uid, medium, 'm-2', 'Hello', 'excluded'),
+          ])
+        }
+      )
+
+      it('an exclusion of another provider changes nothing', async () => {
+        const uid = harness.setChannel({ access: { mode: 'workspace' } })
+        const userId = await harness.addUser()
+        await harness.link('slack', userId)
+        await exclude(userId, { kind: 'telegram' })
+
+        await expect(harness.send('slack', { id: 'm-1', text: 'Hello' })).resolves.toEqual(
+          ACCESS_DENIED
+        )
+        expect(await stored()).toEqual([expectedRow(uid, 'slack', 'm-1', 'Hello', 'agent_missing')])
       })
     })
 

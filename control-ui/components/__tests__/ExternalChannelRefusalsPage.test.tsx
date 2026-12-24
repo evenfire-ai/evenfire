@@ -168,6 +168,7 @@ describe('ExternalChannelRefusalsPage', () => {
     const reasons = [
       'agent_missing',
       'channel_missing',
+      'excluded',
       'communication_channel_access_denied',
       'lookup_permission_missing',
       'communication_channel_not_allowed',
@@ -185,6 +186,7 @@ describe('ExternalChannelRefusalsPage', () => {
     const labels = [
       'Agent not assigned',
       "Not in the channel's list",
+      'Excluded',
       'No access',
       'Missing users:read.email',
       'Conversation not in the channel',
