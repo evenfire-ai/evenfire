@@ -69,6 +69,7 @@ import { type CommunicationChannelProvider } from '@lib/communicationChannelProv
 import {
   type ChannelSaveError,
   asSentence,
+  channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
   failedSaveOutcome,
@@ -624,10 +625,13 @@ export default function EditCommunicationChannelPage() {
 
     /** What this submit left when at least one of its writes failed. */
     function failedOutcome(): ChannelSaveError['outcome'] {
-      return failedSaveOutcome(
-        credentialsSaved || specOutcome === 'accepted',
+      const unknown =
         specOutcome === 'unknown' || failedCredentials.some(failure => failure.unknown)
-      )
+      // Only credentials were sent, so the title names them and not the channel.
+      if (specOutcome === 'notSent' && !credentialsSaved) {
+        return unknown ? 'credentialsMaybeNotSaved' : 'credentialsNotSaved'
+      }
+      return failedSaveOutcome(credentialsSaved || specOutcome === 'accepted', unknown)
     }
 
     async function readStoredChannel() {
@@ -654,13 +658,13 @@ export default function EditCommunicationChannelPage() {
         successful.push(operation.key)
         credentialsSaved = true
       } catch (error) {
-        // Not dropped: the failure is named in this submit's message with the
-        // error's own text, and the field stays dirty so the next Save sends
+        // Not dropped: the failure is named in this submit's message, with what
+        // to do or else with the error's own text, and the field stays dirty so the next Save sends
         // it again.
         failedCredentials.push({
           label: operation.label,
           kind: operation.kind,
-          text: saveErrorText(error),
+          text: channelRefusalText(error, emailLinkingNoticeShown) ?? saveErrorText(error),
           unknown: channelWriteFailure(error) === 'unknown',
         })
       }

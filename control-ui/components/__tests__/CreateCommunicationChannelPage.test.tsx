@@ -1639,7 +1639,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       503,
       'slack_email_permission_check_unavailable',
       'control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
-      '503 - control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
+      "Evenfire could not check whether this channel's Slack app has the users:read.email permission. Try again in a moment.",
     ],
   ])('says why a create was refused for %s', async (_case, status, code, error, text) => {
     vi.mocked(api.apiSend).mockRejectedValue(apiError(status, { code, error }))

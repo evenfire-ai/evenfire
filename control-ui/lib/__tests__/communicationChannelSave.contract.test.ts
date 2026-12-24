@@ -64,9 +64,7 @@ const readings: Record<string, Reading> = {
   },
   slack_app_check_unavailable: {
     failure: 'refused',
-    text: null,
-    message:
-      '503 Status - control-api could not check that no other External channel uses the same Slack app: Slack gave no usable answer, or control-api could not list the other External channels or read the credentials Secret of one of them. This request saved nothing. Try again.',
+    text: 'Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment.',
   },
   slack_email_permission_required: {
     failure: 'refused',
@@ -74,9 +72,7 @@ const readings: Record<string, Reading> = {
   },
   slack_email_permission_check_unavailable: {
     failure: 'refused',
-    text: null,
-    message:
-      '503 Status - control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
+    text: "Evenfire could not check whether this channel's Slack app has the users:read.email permission. Try again in a moment.",
   },
 }
 
@@ -94,6 +90,38 @@ describe('what the page makes of the answers of a channel access save', () => {
       text
     )
     if (text === null) expect(error.message).toBe(message)
+  })
+
+  // The bodies of `sendSlackAppCheckRefusal`, control-api/src/routes/admin/communicationChannelCredentials.ts.
+  it.each([
+    [
+      'the channel that has the same Slack app',
+      {
+        status: 409,
+        body: {
+          code: 'slack_app_shared',
+          error: 'the text of the server',
+          conflictingChannels: ['channels/sales-slack'],
+        },
+      },
+      'This channel\'s bot token belongs to the same Slack app as the External Channel "sales-slack". Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of "sales-slack".',
+    ],
+    [
+      'the channels the Slack app check got no result for',
+      {
+        status: 503,
+        body: {
+          code: 'slack_app_check_unavailable',
+          error: 'the text of the server',
+          unansweredChannels: ['channels/sales-slack', 'channels/old-slack'],
+        },
+      },
+      'Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment. The check got no result for "sales-slack", "old-slack". If this continues, replace the Slack bot token there or remove Slack from that channel.',
+    ],
+  ])('names %s', (_case, answer, text) => {
+    expect(
+      channelWriteErrorText(caught(answer), (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME, false)
+    ).toBe(text)
   })
 
   // The sentences of control-api/src/routes/admin/resources.ts, which carry no code.

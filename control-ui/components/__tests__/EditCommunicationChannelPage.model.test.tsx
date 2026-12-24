@@ -333,6 +333,16 @@ function checkSaveTitle(entries: Entry[]) {
     case 'The channel was not saved':
       expect(landed).toEqual([])
       break
+    case 'The credentials were not saved':
+      expect(landed).toEqual([])
+      expect(writes.length).toBeGreaterThan(0)
+      expect(writes.some(entry => entry.kind === 'spec')).toBe(false)
+      break
+    case 'The credentials may not have been saved':
+      expect(stored).toEqual([])
+      expect(writes.length).toBeGreaterThan(0)
+      expect(writes.some(entry => entry.kind === 'spec')).toBe(false)
+      break
     case 'Some changes were not saved':
       expect(stored.length).toBeGreaterThan(0)
       expect(landed).toEqual(stored)
@@ -343,7 +353,7 @@ function checkSaveTitle(entries: Entry[]) {
       break
     case 'The channel may not have been saved':
       expect(stored).toEqual([])
-      expect(writes.length).toBeGreaterThan(0)
+      expect(writes.some(entry => entry.kind === 'spec')).toBe(true)
       break
     case 'The page could not be refreshed after saving':
       expect(writes).toEqual(stored)
@@ -1062,6 +1072,8 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     'unknown spec outcome',
     'title The channel was not saved',
     'title The channel may not have been saved',
+    'title The credentials were not saved',
+    'title The credentials may not have been saved',
     'title Some changes were not saved',
     'title Some changes may not have been saved',
     'title The page could not be refreshed after saving',

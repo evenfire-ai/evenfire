@@ -63,6 +63,13 @@ function idsOf(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []
 }
 
+/** The names in a list of channels that control-api sends as `namespace/name`. */
+function quotedChannels(value: unknown): string {
+  return idsOf(value)
+    .map(ref => `"${ref.slice(ref.indexOf('/') + 1)}"`)
+    .join(', ')
+}
+
 /** An error text as a sentence: one final period, never two. */
 export function asSentence(text: string): string {
   return text.endsWith('.') ? text : `${text}.`
@@ -78,9 +85,9 @@ const MISSING_CREDENTIAL =
   /^credentials\["([a-z-]+)"\] is required (?:for this CommunicationChannel provider|to enable the [a-z]+ provider on this CommunicationChannel)$/
 
 /**
- * Why a channel write was refused and what to do, for the refusals that the
- * operator fixes with the Slack app or a credential; `null` for any other
- * error. `emailLinkingNoticeShown`: the page shows "Email linking is off", which
+ * Why a write of a channel or of its credentials was refused and what to do,
+ * for a missing credential and the refusals of the Slack checks; `null` for any
+ * other error. `emailLinkingNoticeShown`: the page shows "Email linking is off", which
  * already names the permission and the steps.
  */
 export function channelRefusalText(
@@ -93,6 +100,20 @@ export function channelRefusalText(
     return emailLinkingNoticeShown
       ? 'The channel cannot be set to "Everyone in Evenfire" until email linking is on. See the notice above.'
       : `"Everyone in Evenfire" needs a Slack app with the ${SLACK_EMAIL_SCOPE} permission. Add the permission, reinstall the app and save its bot token again. In a workspace your company does not administer, choose "Only selected members and teams".`
+  }
+  if (status === 409 && code === 'slack_app_shared') {
+    const channels = quotedChannels(body.conflictingChannels)
+    return `This channel's bot token belongs to the same Slack app as the External Channel ${channels}. Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of ${channels}.`
+  }
+  if (status === 503 && code === 'slack_app_check_unavailable') {
+    const channels = quotedChannels(body.unansweredChannels)
+    const unanswered = channels
+      ? ` The check got no result for ${channels}. If this continues, replace the Slack bot token there or remove Slack from that channel.`
+      : ''
+    return `Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment.${unanswered}`
+  }
+  if (status === 503 && code === 'slack_email_permission_check_unavailable') {
+    return `Evenfire could not check whether this channel's Slack app has the ${SLACK_EMAIL_SCOPE} permission. Try again in a moment.`
   }
   if (status !== 400 || typeof body.error !== 'string') return null
   if (code === 'slack_bot_token_rejected') {

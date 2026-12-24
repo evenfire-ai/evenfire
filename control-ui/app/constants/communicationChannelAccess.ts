@@ -125,6 +125,8 @@ export const CHANNEL_SAVE_TITLES = {
   notSaved: 'The channel was not saved',
   maybeNotSaved: 'The channel may not have been saved',
   maybeCreated: 'The channel may have been created',
+  credentialsNotSaved: 'The credentials were not saved',
+  credentialsMaybeNotSaved: 'The credentials may not have been saved',
   someNotSaved: 'Some changes were not saved',
   someMaybeNotSaved: 'Some changes may not have been saved',
   accessNotProcessed: 'The access change was not processed',
