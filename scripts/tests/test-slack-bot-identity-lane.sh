@@ -98,7 +98,7 @@ chmod +x "$WORK/sbin/kubectl"
 # Provider Event line (scenario 1's) and no duplicate line. S56's fake log adds
 # one context-read failure reply in the identity scenarios' channel. S57's
 # channel-reader log is complete, and its fake log lacks M4's failure reply (the
-# terminal line of the one context scenario that expects a read failure), so
+# terminal line of the last context scenario that expects a read failure), so
 # the context wait never sees M4 end. Built only when S43, S44, S53, S56,
 # S57 or an admission case, which uses S53a's, is selected.
 admission_selected() {
@@ -163,9 +163,9 @@ if want_case S43 || want_case S44 || want_case S53 || want_case S56 || want_case
   for (const name of ["S53a", "S53b", "S56"]) {
     fs.writeFileSync(path.join(outDir, name, "channel-reader.log"), [...lines, ...accepted, ...witnessLines].join(""))
   }
-  const failing = fixture.scenarios.filter(scenario => scenario.expectReadFailure)
-  if (failing.length !== 1) throw new Error(`S57 needs one read-failure scenario, found ${failing.length}`)
-  const failingChannel = failing[0].deliveries[0].payload.event.channel
+  const failing = fixture.scenarios[fixture.scenarios.length - 1]
+  if (!failing.expectReadFailure) throw new Error(`S57 needs ${failing.name} to expect a read failure`)
+  const failingChannel = failing.deliveries[0].payload.event.channel
   const fakeLines = fake.split("\n").filter(line => line !== "")
   const kept = fakeLines.filter(line => {
     const record = JSON.parse(line)
@@ -282,8 +282,8 @@ for shell in $shells; do
     run_case "$shell" 2 'SLACK_LANE_EVIDENCE_DIR does not exist' 0 \
       KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
       SLACK_LANE_EVIDENCE_DIR="$WORK/missing" -- --dry-run
-    run_case "$shell" 0 'replay 31 deliveries in 11 scenarios' 0 $GOOD_ENV -- --dry-run
-    run_case "$shell" 0 'expect 11 Provider Event line(s) in channel-reader-chatllm' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'replay 35 deliveries in 13 scenarios' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'expect 13 Provider Event line(s) in channel-reader-chatllm' 0 $GOOD_ENV -- --dry-run
     run_case "$shell" 0 'dry run: no cluster call made' 0 $GOOD_ENV -- --dry-run
     # S51: the plan names the ConfigMap change, and a missing preload file is
     # refused before any call. The whole copy passes first, so each refusal comes
@@ -1209,7 +1209,7 @@ for shell in $shells; do
     check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S43 scenario 1 is red for the late Provider Event line only' count_is 1 "$CASE/out.txt" \
       'SCENARIO FAIL: a mention of bot A reaches both apps, B first: expected 1 Provider Event line(s), saw 2'
-    check 'S43 one red scenario' has "$CASE/out.txt" 'scenarios: 10 passed, 1 failed'
+    check 'S43 one red scenario' has "$CASE/out.txt" 'scenarios: 12 passed, 1 failed'
     check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S43 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check 'S43 witness: the log is read exactly three times after the replay (log wait, context wait, settle)' \
@@ -1241,7 +1241,7 @@ for shell in $shells; do
     check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S44 M4 is red for the missing Provider Event line only' count_is 1 "$CASE/out.txt" \
       'SCENARIO FAIL: M4 a history read refused with missing_scope fails closed: expected 1 Provider Event line(s), saw 0'
-    check 'S44 one red scenario' has "$CASE/out.txt" 'scenarios: 10 passed, 1 failed'
+    check 'S44 one red scenario' has "$CASE/out.txt" 'scenarios: 12 passed, 1 failed'
     check 'S44 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S44 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check "S44 window reads span at least $((LOG_WAIT + LOG_SETTLE - 2))s" \
@@ -1464,9 +1464,9 @@ for shell in $shells; do
       "revision=rev-before 5 $REV_READ_SUB"
     check 'S53a exit 0' exit_is 0
     check 'S53a no red scenario' lacks "$CASE/out.txt" 'SCENARIO FAIL'
-    check 'S53a every scenario green' has "$CASE/out.txt" 'scenarios: 11 passed, 0 failed'
+    check 'S53a every scenario green' has "$CASE/out.txt" 'scenarios: 13 passed, 0 failed'
     check 'S53a every users.info lookup expected' has "$CASE/out.txt" \
-      'CHECK PASS: every users.info (POST) lookup is an expected account check (58 ids) or a name of an included author (4 ids)'
+      'CHECK PASS: every users.info (POST) lookup is an expected account check (59 ids) or a name of an included author (4 ids)'
     check "S53a witness: the fake provider's log is read by the context wait, after the settle and by the 4 access checks" \
       count_is 6 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
     check 'S53a EMAIL LINK OK' has "$CASE/out.txt" \
@@ -1513,7 +1513,7 @@ for shell in $shells; do
     check 'check 1 passes' verdict_has "ADMISSION PASS: $ADMISSION_1: admitted, linked by email"
     check 'check 2 passes' verdict_has "ADMISSION PASS: $ADMISSION_2: refused, with a notice"
     check 'check 3 passes' verdict_has "ADMISSION PASS: $ADMISSION_3: admitted"
-    check 'check 4 passes' verdict_has "ADMISSION PASS: $ADMISSION_4: refused, without a second notice"
+    check 'check 4 passes' verdict_has "ADMISSION PASS: $ADMISSION_4: refused, with a second notice"
     check 'LANE_EXIT=0' verdict_has 'LANE_EXIT=0'
     check 'the admin operations, in order' admission_is operations \
       '["login","set-access members","set-access workspace","create-user","set-access members","set-access workspace","revoke-agent","retire-user"]'
@@ -1542,8 +1542,9 @@ for shell in $shells; do
 3~,"admissionOutcome":{"3":"refused"}~3~$ADMISSION_3: expected admitted, the message was refused
 4~,"admissionOutcome":{"4":"admitted"}~4~$ADMISSION_4: expected refused, the message was admitted
 read-failed~,"admissionOutcome":{"1":"read-failed"}~1~$ADMISSION_1: expected admitted, the sender was let in and then the context read of the message failed
-no-notice~,"admissionNotice":{"2":false}~2~$ADMISSION_2: expected 1 notice(s) to U00000002 in this run, the fake provider got 0
-second-notice~,"admissionNotice":{"4":true}~4~$ADMISSION_4: expected 1 notice(s) to U00000002 in this run, the fake provider got 2
+no-notice~,"admissionNotices":{"2":0}~2~$ADMISSION_2: expected 1 notice(s) to U00000002 in this run, the fake provider got 0
+no-second-notice~,"admissionNotices":{"4":0}~4~$ADMISSION_4: expected 2 notice(s) to U00000002 in this run, the fake provider got 1
+third-notice~,"admissionNotices":{"4":2}~4~$ADMISSION_4: expected 2 notice(s) to U00000002 in this run, the fake provider got 3
 linked-by-code~,"admissionOrigin":"code"~1~$ADMISSION_1: Slack account U00000002 is not linked to the member by email (origin 'code')
 ROWS
   fi
@@ -1650,14 +1651,14 @@ ROWS
     stub_case "$shell" S56 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
       "revision=rev-before 5 $REV_READ_SUB"
     check 'S56 exit 1' exit_is 1
-    check 'S56 three red scenarios' has "$CASE/out.txt" 'scenarios: 8 passed, 3 failed'
+    check 'S56 three red scenarios' has "$CASE/out.txt" 'scenarios: 10 passed, 3 failed'
     for name in 'a mention of bot A reaches both apps, B first' 'a human mention leads, then a mention of bot A' \
       'a message that mentions both bots'; do
       check "S56 $name is red" prefix_count_is 1 "$CASE/out.txt" "SCENARIO FAIL: $name: "
     done
     check 'S56 the red scenarios name the failure reply' has "$CASE/out.txt" 'context_read_failed:slack_unavailable'
     check 'S56 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
-    check 'S56 witness: the M scenarios stay green' prefix_count_is 4 "$CASE/out.txt" 'SCENARIO PASS: M'
+    check 'S56 witness: the M scenarios stay green' prefix_count_is 6 "$CASE/out.txt" 'SCENARIO PASS: M'
     check 'S56 witness: the context wait read the fake log' \
       count_at_least 1 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
     check 'S56 RESTORED' restored yes

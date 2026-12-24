@@ -54,6 +54,7 @@ function greenRunEvidence(fixture, results, apps) {
         ok: true,
         channel: scenario.channel,
         replyClass: `${READ_FAILED_PREFIX}${scenario.expectReadFailure}`,
+        replyAsk: scenario.expectReplyAsk,
       })
       continue
     }

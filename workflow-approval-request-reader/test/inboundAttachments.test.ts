@@ -2072,6 +2072,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         channelId: 'C123',
         text: `<@U123> ${expectedNotice}`,
         threadTs: '1710000900.000001',
+        noticeKind: 'sender_notice',
       })
       expect(sendTeamsTargetMessage).toHaveBeenCalledWith(expect.any(Object), {
         targetId: TEAMS_TARGET_ID,
@@ -2083,7 +2084,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         text: expectedNotice,
       })
 
-      // 3) Negative assertions with liveness witnesses: HTTP 504 and HTTP 200 do NOT send upgrade notices
+      // 3) HTTP 504 and HTTP 200 do NOT send upgrade notices: the 504 sends the lost-message
+      // notice instead, and the 200 sends nothing.
       sendSlackTargetMessage.mockClear()
       sendTeamsTargetMessage.mockClear()
 
@@ -2197,8 +2199,23 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       await waitForCount(handoff.received, 6)
       await new Promise(resolve => setTimeout(resolve, 25))
       expect(handoff.received).toHaveLength(6)
-      expect(sendSlackTargetMessage).not.toHaveBeenCalled()
-      expect(sendTeamsTargetMessage).not.toHaveBeenCalled()
+      const lostNotice =
+        "Your message may not have reached me. If I don't reply in a minute, send it again."
+      expect(sendSlackTargetMessage.mock.calls).toEqual([
+        [
+          expect.any(Object),
+          expect.objectContaining({
+            text: `<@U123> ${lostNotice}`,
+            threadTs: '1710000900.000003',
+          }),
+        ],
+      ])
+      expect(sendTeamsTargetMessage.mock.calls).toEqual([
+        [
+          expect.any(Object),
+          expect.objectContaining({ text: lostNotice, sourceMessageId: 'teams-br17-act-504' }),
+        ],
+      ])
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
       await handoff.close()
@@ -2271,6 +2288,7 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         channelId: 'C123',
         text: `<@U123> ${expectedNotice}`,
         threadTs: undefined,
+        noticeKind: 'sender_notice',
       })
 
       // 2) A notice send that fails is logged with its status and error.
