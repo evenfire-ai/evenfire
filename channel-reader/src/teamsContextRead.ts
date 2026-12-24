@@ -678,8 +678,10 @@ async function buildContext(
 /**
  * One read for one question: the entries, one sender check (none without a
  * candidate), the member checks and the body. A failure of any step fails the
- * whole read: no partial body. A person the member checks could not decide is
- * not a failure: they are excluded and counted.
+ * whole read: no partial body. That includes a member check that Teams refuses.
+ * A person left without an answer because the checks stopped (their limit, the
+ * time, or a service that cannot serve now) is not a failure: they are excluded
+ * and counted.
  */
 export async function readTeamsContext(
   input: TeamsContextReadInput,
