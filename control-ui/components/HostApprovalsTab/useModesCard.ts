@@ -14,14 +14,15 @@
  * A clean card takes new data as stored, base and draft, and keeps its live
  * draft when the new data seeds the same one; a dirty one updates `stored`
  * only, so a load never moves its base, its generation included.
- * After Edit the base moves only through this instance's own writes: a switch
- * outcome, a block-creating write, a raise-guard stop, and a per-tool save
- * answered by its PUT. In one render the new data is taken first, then the
- * rule for a block-creating write, which changes only a card still dirty;
- * the card applies a switch outcome and a per-tool save after both
- * (`applySwitchOutcome`, `applyOwnToolsWrite`). While a save of the card
- * runs, a block-creating write is held with the Host it stored, and its rule
- * applies once the save has settled (spec section 6.9 step 3).
+ *
+ * Beyond that, the base of a card in Edit moves only through this tab's own
+ * writes, a "Set to Manual now" run or a per-tool save (`applyOwnWrite`), and
+ * a raise-guard stop. In one render the new data is taken first, then the new
+ * writes, in the order they settled. The data of that render can hold a load
+ * as well as the write, and the card cannot tell the two apart, so on a card
+ * in Edit it leaves the base generation alone: only the write's own rule moves
+ * it. While a save of the card runs, the writes are held, each with the Host
+ * it stored, and applied once the save has settled (spec section 6.9 step 3).
  *
  * The card in Edit has one notice: "changed elsewhere" for new data that
  * changed a clean card and came with no write of this tab, or the switch's
@@ -57,8 +58,8 @@ import type {
   ListedPeopleState,
   ModesCard,
   ModesCardInput,
+  ModesCardOwnWrite,
   ModesCardState,
-  ModesCardSwitchEvent,
 } from './types'
 
 export type { CardDraft, ModesCardState } from './types'
@@ -66,34 +67,23 @@ export type { CardDraft, ModesCardState } from './types'
 type Source = ModesCardInput['source']
 
 /**
- * What the rule for a block-creating write reads: the Host the card took with
- * that write, and its settings source's generation.
+ * An own write the card has taken. `foreign` marks a switch event whose stored
+ * Host brought a clean open card another writer's change (B1 Ruling 37): when
+ * it is applied, "changed elsewhere" stays in place of the switch's notice.
  */
-type CreationData = { stored: HostResource | null; generation: number | undefined }
+type TakenWrite = { write: ModesCardOwnWrite; foreign: boolean }
 
 /**
- * The card's state, the source that came with its `stored`, the block
- * creations taken, the number of the last switch event seen, and whether that
- * event's stored Host brought a clean open card another writer's change
- * (B1 Ruling 37): its outcome then leaves "changed elsewhere" in place.
- * One flag is enough for the switch events ModesCard holds during a save,
- * because none of them can set it: `takeData` sets it only on a clean card,
- * and a card is never clean while its save runs. Save needs a change, the
- * card's inputs are disabled while it saves, and the base settings the dirty
- * check compares do not change until the save settles (block-creating writes
- * and switch outcomes are held until then; a per-tool save moves only the
- * base generation). An event that can set the flag is applied in the render
- * that brings it, alone.
- * `heldCreation` is a block-creating write that came while a save of the
- * card ran, with its data; its rule waits for the save to settle.
+ * The card's state, the source that came with its `stored`, the highest `seq`
+ * of the own writes taken, and the writes taken while a save of the card runs,
+ * in order. They are not merged, so a run that created the block keeps its
+ * effect when a later one found Manual.
  */
 type Held = {
   card: ModesCardState
   source: Source
-  creations: number
-  switchSeq: number
-  switchForeign: boolean
-  heldCreation: CreationData | null
+  writeSeq: number
+  heldWrites: readonly TakenWrite[]
 }
 
 /** Telegram, email, Slack and Teams: the channels whose settings the card owns. */
@@ -153,7 +143,8 @@ function settledOn(
   stored: HostResource | null,
   source: Source,
   editing: boolean,
-  editSession: number
+  editSession: number,
+  switchApplied: number
 ): ModesCardState {
   const base = baseOf(stored, source)
   return {
@@ -164,6 +155,7 @@ function settledOn(
     editSession,
     changedElsewhere: false,
     switchNotice: null,
+    switchApplied,
   }
 }
 
@@ -294,60 +286,58 @@ function sameDraft(a: CardDraft, b: CardDraft): boolean {
  * base. When the new data seeds the same draft as the old base did, the card
  * keeps its live draft: a clean draft can differ from that seed only in text
  * that changes no entry, such as the line the admin just started. Otherwise
- * it takes the new draft, and says so when it is open, unless the data comes
- * with a write of this instance (`ownWrite`): that change is not from
- * elsewhere (spec section 6.9). Saying so replaces a switch notice. A dirty
- * card updates `stored` only.
+ * it takes the new draft, and says so when it is open, unless a new own write
+ * created the block: that change is not from elsewhere (spec section 6.9).
+ * Saying so replaces a switch notice. A dirty card updates `stored` only.
  *
- * Data that comes with a switch event (`switchEvent`) is that run's stored
- * Host. It is this tab's own only where it moved what the switch moves: the
- * highest mode, and the policy a block the run created holds
- * (`switchOnlyMoved`). Any other change in it is another writer's, so the
- * open card says "changed elsewhere", and the event's outcome keeps that
- * notice (`switchForeign`; B1 Ruling 37).
+ * `writes` are the own writes that are new in this render. With any, a clean
+ * card in Edit keeps its base generation (see the file's comment). Data that
+ * comes with a switch event is that run's stored Host. It is this tab's own
+ * only where it moved what the switch moves: the highest mode, and the policy
+ * a block the run created holds (`switchOnlyMoved`). Any other change in it is
+ * another writer's, so the open card says "changed elsewhere", and `foreign`
+ * tells the caller to keep that notice when the event is applied
+ * (B1 Ruling 37).
  */
 function takeData(
   held: Held,
   stored: HostResource | null,
   source: Source,
-  ownWrite: boolean,
-  switchEvent: ModesCardSwitchEvent | null
-): Held {
+  writes: readonly ModesCardOwnWrite[]
+): { held: Held; foreign: boolean } {
   const { card } = held
   const name = hostName(stored)
   if (name === null || name !== hostName(card.stored)) {
-    return { ...held, source, card: settledOn(stored, source, false, card.editSession) }
+    const other = settledOn(stored, source, false, card.editSession, card.switchApplied)
+    return { held: { ...held, source, card: other }, foreign: false }
   }
-  if (isDirtyState(card)) return { ...held, source, card: { ...card, stored } }
-  const next = settledOn(stored, source, card.editing, card.editSession)
+  if (isDirtyState(card)) {
+    return { held: { ...held, source, card: { ...card, stored } }, foreign: false }
+  }
+  const settled = settledOn(stored, source, card.editing, card.editSession, card.switchApplied)
+  const next =
+    card.editing && writes.length > 0
+      ? { ...settled, base: { ...settled.base, generation: card.base.generation } }
+      : settled
+  const { changedElsewhere, switchNotice } = card
   if (sameDraft(draftOf(card.base), next.draft)) {
-    return {
-      ...held,
-      source,
-      card: {
-        ...next,
-        draft: card.draft,
-        changedElsewhere: card.changedElsewhere,
-        switchNotice: card.switchNotice,
-      },
-    }
+    const kept = { ...next, draft: card.draft, changedElsewhere, switchNotice }
+    return { held: { ...held, source, card: kept }, foreign: false }
   }
+  const switchEvent = writes.find(write => write.origin === 'switch')
   const elsewhere =
-    switchEvent === null
-      ? !ownWrite
+    switchEvent === undefined
+      ? !writes.some(write => write.created)
       : !switchOnlyMoved(draftOf(card.base), next.draft, switchEvent.created)
   if (card.editing && elsewhere) {
     return {
-      ...held,
-      source,
-      card: { ...next, changedElsewhere: true, switchNotice: null },
-      switchForeign: switchEvent !== null,
+      held: { ...held, source, card: { ...next, changedElsewhere: true, switchNotice: null } },
+      foreign: switchEvent !== undefined,
     }
   }
   return {
-    ...held,
-    source,
-    card: { ...next, changedElsewhere: card.changedElsewhere, switchNotice: card.switchNotice },
+    held: { ...held, source, card: { ...next, changedElsewhere, switchNotice } },
+    foreign: false,
   }
 }
 
@@ -367,83 +357,98 @@ function switchOnlyMoved(before: CardDraft, after: CardDraft, created: boolean):
   )
 }
 
+/** `block` with `key` as `from` has it: its value, or no key when `from` has none. */
+function withKeyOf(
+  block: Record<string, unknown> | undefined,
+  from: Record<string, unknown> | undefined,
+  key: string
+): Record<string, unknown> {
+  const next = { ...block }
+  if (from !== undefined && Object.hasOwn(from, key)) next[key] = from[key]
+  else delete next[key]
+  return next
+}
+
 /**
- * A write of this instance created the block (spec section 6.9, "When a write
- * of this instance creates the block"; owner decision O-1). `from` is the data
- * that came with the write: the render that brings the counter usually brings
- * the write's stored Host as `stored` and `source`. In the display state's
- * late-answer window it brings a newer load instead: the write's answer was
- * older than the load already shown, which found no block. A dirty card then
- * still takes existence from this write while its source has no block, so its
- * next Save stops at the inheritance check and writes nothing (spec section
- * 6.9 step 3).
- * A card that is still dirty after taking that data moves three things in its
- * base: existence, the generation, and `defaultPolicy` (the stored one, or
- * none). Every other base setting stays. The draft keeps every value, except
- * that a policy not chosen takes the stored one.
+ * An own write of this tab on the card in Edit; a card in the read view takes
+ * nothing from it. It is the only place an own write moves the card's base.
+ *
+ * - A write whose Host is older than the base changes nothing: the base
+ *   already holds what was stored after it.
+ * - A switch event (spec section 6.3 B1, D5): the base takes the stored
+ *   `modeCeiling`, and the draft's highest mode becomes the stored one
+ *   (Manual). The card shows the notice of its `kind` in place of any earlier
+ *   one, unless the event is `foreign`: "changed elsewhere" then stays.
+ *   `switchApplied` closes an open confirmation dialog, so the admin never
+ *   confirms a raise the draft no longer holds.
+ * - A write that created the block (spec section 6.9, "When a write of this
+ *   instance creates the block"; O-1): the base takes existence and the
+ *   stored `defaultPolicy` (or none), and a draft with no policy chosen takes
+ *   the stored one. When another writer created the block, the base keeps "no
+ *   block", so the next Save stops at the inheritance check.
+ * - The generation (D3g): the base takes the write's only when the read under
+ *   the write had the base generation, so nothing else changed `spec` in
+ *   between. Otherwise it stays, and the next raise stops at the raise guard.
+ *   An unknown generation equals none.
+ *
+ * Every other base setting and draft value stays.
  */
-function takeOwnBlockCreation(held: Held, from: CreationData): Held {
-  const { card } = held
-  if (!isDirtyState(card)) return held
-  const storedBlock = approvalBlockOf(from.stored)
-  const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
-  if (
-    storedBlock !== undefined &&
-    Object.prototype.hasOwnProperty.call(storedBlock, 'defaultPolicy')
-  ) {
-    block.defaultPolicy = storedBlock.defaultPolicy
-  } else {
-    delete block.defaultPolicy
+function applyOwnWrite(card: ModesCardState, { write, foreign }: TakenWrite): ModesCardState {
+  if (!card.editing) return card
+  const before = card.base.generation
+  const after = generationOf(write.stored)
+  if (before !== undefined && after !== undefined && after < before) return card
+  const storedBlock = approvalBlockOf(write.stored)
+  let { base, draft } = card
+  if (write.origin === 'switch') {
+    base = { ...base, block: withKeyOf(base.block, storedBlock, 'modeCeiling') }
+    draft = { ...draft, highestMode: cardSettingsOf(storedBlock).highestMode }
   }
-  const draft =
-    card.draft.policy === null
-      ? { ...card.draft, policy: policyChoiceOf(cardSettingsOf(storedBlock).policy) }
-      : card.draft
+  if (write.created) {
+    base = {
+      ...base,
+      block: withKeyOf(base.block, storedBlock, 'defaultPolicy'),
+      blockExists: true,
+    }
+    if (draft.policy === null) {
+      draft = { ...draft, policy: policyChoiceOf(cardSettingsOf(storedBlock).policy) }
+    }
+  }
+  if (before !== undefined && after !== undefined && write.readGeneration === before) {
+    base = { ...base, generation: after }
+  }
+  if (write.origin === 'tools') return { ...card, base, draft }
   return {
-    ...held,
-    card: {
-      ...card,
-      base: { block, blockExists: true, generation: from.generation },
-      draft,
-    },
+    ...card,
+    base,
+    draft,
+    changedElsewhere: foreign && card.changedElsewhere,
+    switchNotice: foreign ? null : write.kind,
+    switchApplied: write.seq,
   }
 }
 
-/**
- * The rule for a block-creating write, or for one held while a save ran, once
- * no save of the card runs (spec section 6.9 step 3). A write that comes while
- * a save runs is held with its data, in place of an earlier one: every
- * block-creating write leaves the block existing, and the later one's Host is
- * the newer of this tab's own writes.
- */
-function takeCreations(held: Held, ownWrite: boolean, saving: boolean): Held {
-  const from: CreationData | null = ownWrite
-    ? { stored: held.card.stored, generation: held.source.generation }
-    : held.heldCreation
-  if (from === null) return held
-  if (saving) return { ...held, heldCreation: from }
-  return takeOwnBlockCreation({ ...held, heldCreation: null }, from)
+/** The own writes in `input` not taken yet, in the order they settled. */
+function newWritesOf(writeSeq: number, input: ModesCardInput): ModesCardOwnWrite[] {
+  return [input.switchEvent, input.ownToolsWrite]
+    .filter((write): write is ModesCardOwnWrite => write !== null && write.seq > writeSeq)
+    .sort((a, b) => a.seq - b.seq)
 }
 
+/** The render's step: its data, then the own writes held and new, unless a save runs. */
 function advance(held: Held, input: ModesCardInput): Held {
-  // A counter that moved says this render's data comes with this tab's own
-  // block-creating write.
-  const ownWrite = input.ownBlockCreations > held.creations
-  // A switch event not seen yet comes in the render that brings its stored
-  // Host as new data; its outcome is applied after this (`applySwitchOutcome`).
-  const switchEvent =
-    input.switchEvent !== null && input.switchEvent.seq !== held.switchSeq
-      ? input.switchEvent
-      : null
-  let next =
-    switchEvent === null ? held : { ...held, switchSeq: switchEvent.seq, switchForeign: false }
-  if (held.card.stored !== input.stored || !sameSource(held.source, input.source)) {
-    next = takeData(next, input.stored, input.source, ownWrite, switchEvent)
-  }
-  next = takeCreations(next, ownWrite, input.saving)
-  return next.creations === input.ownBlockCreations
-    ? next
-    : { ...next, creations: input.ownBlockCreations }
+  const writes = newWritesOf(held.writeSeq, input)
+  const moved = held.card.stored !== input.stored || !sameSource(held.source, input.source)
+  const { held: next, foreign } = moved
+    ? takeData(held, input.stored, input.source, writes)
+    : { held, foreign: false }
+  const taken = [
+    ...held.heldWrites,
+    ...writes.map(write => ({ write, foreign: foreign && write.origin === 'switch' })),
+  ]
+  const writeSeq = writes.at(-1)?.seq ?? held.writeSeq
+  if (input.saving) return { ...next, writeSeq, heldWrites: taken }
+  return { ...next, card: taken.reduce(applyOwnWrite, next.card), writeSeq, heldWrites: [] }
 }
 
 /** An edit of the draft, while in Edit; it ends the card's notice, either kind. */
@@ -471,55 +476,38 @@ function withChannel(
   }
 }
 
-/** Sets `key` of `block` to `from`'s, or removes it when `from` has none. */
-function copyKey(
-  block: Record<string, unknown>,
-  from: Record<string, unknown> | undefined,
-  key: string
-): void {
-  if (from !== undefined && Object.prototype.hasOwnProperty.call(from, key)) {
-    block[key] = from[key]
-  } else {
-    delete block[key]
-  }
-}
-
-/** A change of the base while in Edit (the outcomes of this instance's own writes). */
-function withBase(held: Held, change: (card: ModesCardState) => ModesCardState): Held {
-  return held.card.editing ? { ...held, card: change(held.card) } : held
-}
-
 /**
  * The Modes and channels card's state. New input is taken while rendering, so
  * no frame shows the old data with the new input.
  */
 export function useModesCard(input: ModesCardInput): ModesCard {
-  const { stored, source, ownBlockCreations, saving, switchEvent } = input
+  const { stored, source, saving, switchEvent, ownToolsWrite } = input
   const [held, setHeld] = useState<Held>(() => ({
-    card: settledOn(stored, source, false, 0),
+    card: settledOn(stored, source, false, 0, 0),
     source,
-    creations: ownBlockCreations,
-    // An event the card mounts with is not new.
-    switchSeq: switchEvent?.seq ?? 0,
-    switchForeign: false,
-    heldCreation: null,
+    // A write the card mounts with is not new.
+    writeSeq: Math.max(switchEvent?.seq ?? 0, ownToolsWrite?.seq ?? 0),
+    heldWrites: [],
   }))
   if (
     held.card.stored !== stored ||
     !sameSource(held.source, source) ||
-    held.creations !== ownBlockCreations ||
-    (switchEvent !== null && switchEvent.seq !== held.switchSeq) ||
-    (held.heldCreation !== null && !saving)
+    newWritesOf(held.writeSeq, input).length > 0 ||
+    (held.heldWrites.length > 0 && !saving)
   ) {
-    setHeld(previous =>
-      advance(previous, { stored, source, ownBlockCreations, saving, switchEvent })
-    )
+    setHeld(previous => advance(previous, { stored, source, saving, switchEvent, ownToolsWrite }))
   }
 
   const edit = useCallback(() => {
     setHeld(previous => ({
       ...previous,
-      card: settledOn(previous.card.stored, previous.source, true, previous.card.editSession + 1),
+      card: settledOn(
+        previous.card.stored,
+        previous.source,
+        true,
+        previous.card.editSession + 1,
+        previous.card.switchApplied
+      ),
     }))
   }, [])
 
@@ -532,7 +520,8 @@ export function useModesCard(input: ModesCardInput): ModesCard {
               previous.card.stored,
               previous.source,
               false,
-              previous.card.editSession
+              previous.card.editSession,
+              previous.card.switchApplied
             ),
           }
         : previous
@@ -544,7 +533,13 @@ export function useModesCard(input: ModesCardInput): ModesCard {
       previous.card.editing && previous.card.editSession === editSession
         ? {
             ...previous,
-            card: settledOn(previous.card.stored, previous.source, false, editSession),
+            card: settledOn(
+              previous.card.stored,
+              previous.source,
+              false,
+              editSession,
+              previous.card.switchApplied
+            ),
           }
         : previous
     )
@@ -577,83 +572,14 @@ export function useModesCard(input: ModesCardInput): ModesCard {
     )
   }, [])
 
-  /**
-   * A switch outcome of this instance, success or "Already Manual" (spec
-   * section 6.3 B1, D5), while in Edit: the base takes the outcome's
-   * `modeCeiling` and generation, and the draft's highest mode becomes the
-   * outcome's (Manual). When this run created the block, the base takes the
-   * block's existence and the outcome's `defaultPolicy` (none), and a draft
-   * with no policy chosen takes the stored one, "Everyone" (spec section 6.9,
-   * "When a write of this instance creates the block"; O-1). When another
-   * writer created the block, the base keeps "no block", so the next Save
-   * stops at the inheritance check. Every other base setting and draft value
-   * stays. The card shows the notice of `kind` in place of any earlier one,
-   * unless the run's stored Host brought another writer's change to the clean
-   * card (`switchForeign`, B1 Ruling 37): "changed elsewhere" then stays, and the
-   * switch's notice does not show.
-   */
-  const applySwitchOutcome = useCallback(
-    (outcome: HostResource, created: boolean, kind: 'saved' | 'already') => {
-      setHeld(previous =>
-        withBase({ ...previous, switchForeign: false }, card => {
-          const foreign = previous.switchForeign
-          const outcomeBlock = approvalBlockOf(outcome)
-          const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
-          copyKey(block, outcomeBlock, 'modeCeiling')
-          if (created) copyKey(block, outcomeBlock, 'defaultPolicy')
-          const policy =
-            created && card.draft.policy === null
-              ? policyChoiceOf(cardSettingsOf(outcomeBlock).policy)
-              : card.draft.policy
-          return {
-            ...card,
-            base: {
-              block,
-              blockExists: created ? true : card.base.blockExists,
-              generation: generationOf(outcome),
-            },
-            draft: {
-              ...card.draft,
-              highestMode: cardSettingsOf(outcomeBlock).highestMode,
-              policy,
-            },
-            changedElsewhere: foreign && card.changedElsewhere,
-            switchNotice: foreign ? null : kind,
-          }
-        })
-      )
-    },
-    []
-  )
-
-  /**
-   * This instance's per-tool save, answered by its PUT (spec section 6.9, card
-   * state; D3g): when the save's own fresh read had the base generation,
-   * nothing else changed `spec` since the base, so the base generation becomes
-   * the answer's. Otherwise it stays. A save decided by a re-read passes no
-   * read generation, and two unknown generations are not equal ones.
-   */
-  const applyOwnToolsWrite = useCallback(
-    (readGeneration: number | undefined, generation: number | undefined) => {
-      setHeld(previous =>
-        typeof readGeneration === 'number' &&
-        typeof generation === 'number' &&
-        readGeneration === previous.card.base.generation
-          ? {
-              ...previous,
-              card: { ...previous.card, base: { ...previous.card.base, generation } },
-            }
-          : previous
-      )
-    },
-    []
-  )
-
   /** The raise guard stopped a save (spec section 6.9 step 6): the base takes that read's generation. */
   const applyGuardStop = useCallback((generation: number) => {
-    setHeld(previous =>
-      withBase(previous, card => ({ ...card, base: { ...card.base, generation } }))
-    )
+    setHeld(previous => {
+      const { card } = previous
+      return card.editing
+        ? { ...previous, card: { ...card, base: { ...card.base, generation } } }
+        : previous
+    })
   }, [])
 
   const listed = useMemo(() => listedListsOf(held.card), [held.card])
@@ -675,8 +601,6 @@ export function useModesCard(input: ModesCardInput): ModesCard {
     setSwitch,
     setListedText,
     unblock,
-    applySwitchOutcome,
-    applyOwnToolsWrite,
     applyGuardStop,
   }
 }

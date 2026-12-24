@@ -3555,6 +3555,19 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         await settle()
       }
 
+      /** The per-tool save of `perToolSaveHere` with its PUT held at the fake; returns the hold. */
+      async function perToolSaveHeld(fake: FakeControlApi): Promise<FakeHold> {
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const driver = await approvalSettingsDriver()
+        await driver.edit()
+        await driver.editTool('http_request', 'required')
+        await driver.save()
+        await act(async () => {
+          await put.arrived
+        })
+        return put
+      }
+
       /** A spec change outside the card, written elsewhere, then the Host-changed notice it sends. */
       async function contextRefChangedElsewhere(fake: FakeControlApi): Promise<void> {
         fake.writeExternal('foo', spec => {
@@ -3878,6 +3891,267 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
             },
           ],
         ])
+        tab.unmount()
+      })
+
+      describe("another writer's change between the card's data and this tab's write (D3g)", () => {
+        /** A spec change outside the card, written elsewhere with no notice: no load brings it. */
+        function contextRefMoves(fake: FakeControlApi): void {
+          fake.writeExternal('foo', spec => {
+            spec.contextRef = 'ctx-b'
+          })
+        }
+
+        /**
+         * Raises the card's draft to Auto, saves and confirms: the save must
+         * stop at the raise guard after its read, with no card PUT.
+         */
+        async function raiseStopsAtGuard(fake: FakeControlApi): Promise<void> {
+          const puts = writes(fake).length
+          const readsBefore = reads(fake).length
+          fireEvent.click(radio('Auto'))
+          await clickSave()
+          expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
+          await confirmDialog()
+          await waitFor(() =>
+            expect(within(shownDialog()).getByText(RAISE_GUARD_LINE)).toBeVisible()
+          )
+          expect(reads(fake), "the save's read").toHaveLength(readsBefore + 1)
+          expect(writes(fake), 'no card PUT').toHaveLength(puts)
+        }
+
+        it("another writer changed the Host before the switch's read: the base keeps its generation and the next raise stops at the guard", async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+          openEdit()
+          fireEvent.click(radio('Allow all'))
+          fireEvent.click(channelSwitch('slack'))
+          contextRefMoves(fake)
+          await clickSetToManual()
+          await switchEnded()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual' }],
+          ])
+          expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+
+          await raiseStopsAtGuard(fake)
+          tab.unmount()
+        })
+
+        it('another writer changed the Host before the switch created the block: the next raise stops at the guard', async () => {
+          const { fake, tab } = await showTab(undefined)
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          fireEvent.click(channelSwitch('slack'))
+          contextRefMoves(fake)
+          await clickSetToManual()
+          await switchEnded()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual' }],
+          ])
+          expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          expect(manualDetails(), 'the base has the block').toEqual([
+            manualDescription(NO_SKIP_TEXT),
+          ])
+
+          await raiseStopsAtGuard(fake)
+          tab.unmount()
+        })
+
+        it("the same when the switch's PUT answer is lost and a later read decides", async () => {
+          const { fake, tab } = await showTab(undefined)
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          fireEvent.click(channelSwitch('slack'))
+          contextRefMoves(fake)
+          const put = fake.hold({ method: 'PUT', path: FOO })
+          await clickSetToManual()
+          await act(async () => {
+            await put.arrived
+            put.dropResponse()
+          })
+          await waitFor(() => expect(offSwitchResult()).not.toBeNull(), { timeout: 5_000 })
+          await settle()
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.delivered]),
+            'one PUT, stored, its answer lost'
+          ).toEqual([[true, false]])
+          expect(reads(fake), "the PUT's read, and the read that decided").toHaveLength(2)
+          expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          expect(manualDetails(), 'the base has the block').toEqual([
+            manualDescription(NO_SKIP_TEXT),
+          ])
+
+          await raiseStopsAtGuard(fake)
+          tab.unmount()
+        })
+
+        it('another writer changed the Host before a per-tool save created the block: the next raise stops at the guard', async () => {
+          const { fake, tab } = await showTab(undefined)
+          openEdit()
+          fireEvent.click(channelSwitch('slack'))
+          contextRefMoves(fake)
+          await perToolSaveHere()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+          ])
+          expect(checkedIn(WHO_CAN_RAISE_LABEL), 'the policy the save stored').toEqual([
+            'Nobody (Desktop only)',
+          ])
+
+          await raiseStopsAtGuard(fake)
+          tab.unmount()
+        })
+
+        it("a clean card in Edit: the switch after another writer's change keeps the base generation", async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+          openEdit()
+          expect(shownDirty()).toBe(false)
+          contextRefMoves(fake)
+          const load = fake.hold({ method: 'GET', path: FOO_DETAIL })
+          await clickSetToManual()
+          await switchEnded()
+          expect(
+            detailLoads(fake).map(entry => entry.delivered),
+            "the first load, and the switch's held one"
+          ).toEqual([true, false])
+          expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+
+          // The draft changes before that load, so the card is dirty when it
+          // lands. Save waits for the newest load.
+          fireEvent.click(radio('Auto'))
+          await act(async () => {
+            load.deliverNow()
+          })
+          await settle()
+          await raiseStopsAtGuard(fake)
+          tab.unmount()
+        })
+
+        it("known gap: Edit again before the load takes the write's generation", async () => {
+          // The settings source holds the switch's write until the load lands,
+          // so a new Edit starts from its generation, over the other writer's
+          // change: the raise is stored with no guard stop.
+          const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+          openEdit()
+          contextRefMoves(fake)
+          const load = fake.hold({ method: 'GET', path: FOO_DETAIL })
+          await clickSetToManual()
+          await switchEnded()
+          expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+          fireEvent.click(cancelButton())
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          expect(detailLoads(fake).map(entry => entry.delivered)).toEqual([true, false])
+          await act(async () => {
+            load.deliverNow()
+          })
+          await settle()
+
+          await clickSave()
+          await confirmDialog()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status, sent(entry)])
+          ).toEqual([
+            [true, 200, { modeCeiling: 'manual' }],
+            [true, 200, { modeCeiling: 'auto' }],
+          ])
+          tab.unmount()
+        })
+      })
+
+      it('a stale switch event leaves the dialog open; its confirmed raise stops as switch_ran', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+        // The switch reads Manual, and its answer waits.
+        const switchRead = fake.hold({ method: 'GET', path: FOO })
+        await clickSetToManual()
+        await act(async () => {
+          await switchRead.arrived
+        })
+        // A newer load reaches the clean card: its base is newer than that read.
+        openEdit()
+        await contextRefChangedElsewhere(fake)
+        fireEvent.click(radio('Auto'))
+        await clickSave()
+        expect(shownDialog()).toBeVisible()
+
+        await act(async () => {
+          switchRead.deliverNow()
+        })
+        await switchEnded()
+        expect(shownDialog(), 'the dialog stays').toBeVisible()
+        expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft stays').toEqual(['Auto'])
+        expect(editNotices()).toEqual([])
+
+        await confirmDialog()
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+        expect(reads(fake), "the switch's read and the save's").toHaveLength(2)
+        expect(writes(fake), 'no PUT').toEqual([])
+        tab.unmount()
+      })
+
+      it('a dialog the switch closed stays closed after the next load', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        const switchRead = fake.hold({ method: 'GET', path: FOO })
+        await clickSetToManual()
+        await act(async () => {
+          await switchRead.arrived
+        })
+        await clickSave()
+        expect(shownDialog()).toBeVisible()
+        const load = fake.hold({ method: 'GET', path: FOO_DETAIL })
+        await act(async () => {
+          switchRead.deliverNow()
+        })
+        await switchEnded()
+        expect(cardDialog(), 'the switch closed it').toBeNull()
+        expect(shownDirty(), 'the draft is what the switch stored').toBe(false)
+
+        await act(async () => {
+          load.deliverNow()
+        })
+        await settle()
+        expect(detailLoads(fake).map(entry => entry.delivered)).toEqual([true, true])
+        const [put] = writes(fake)
+        expect(put.applied, "the switch's PUT").toBe(true)
+        expect(fake.log.indexOf(put), 'the load follows the PUT').toBeLessThan(
+          fake.log.indexOf(detailLoads(fake)[1])
+        )
+        expect(cardDialog(), 'the load does not bring it back').toBeNull()
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+        expect(saveButton()).toBeDisabled()
+        tab.unmount()
+      })
+
+      it('a block this tab created while the first-save dialog is open: the confirm still stops and says to save again', async () => {
+        const { fake, tab } = await showTab(undefined)
+        const toolsPut = await perToolSaveHeld(fake)
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        fireEvent.click(radio('Everyone'))
+        await clickSave()
+        expect(shownDialog()).toBeVisible()
+
+        await act(async () => {
+          toolsPut.deliverNow()
+        })
+        await settle()
+        expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, true]])
+        expect(shownDialog(), 'the dialog stays').toBeVisible()
+        const readsBefore = reads(fake).length
+
+        await confirmDialog()
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        expect(cardMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+        expect(reads(fake), "the save's read").toHaveLength(readsBefore + 1)
+        expect(writes(fake), 'the per-tool PUT only').toHaveLength(1)
         tab.unmount()
       })
 

@@ -71,13 +71,13 @@ export interface ApprovalsTabView {
    * it (spec section 6.3 B1, D5). Null until one does; a failed run leaves it
    * as it was.
    */
-  switchEvent: ModesCardSwitchEvent | null
+  switchEvent: ModesCardOwnWrite | null
   /**
    * The last per-tool save of this tab that saved while the tab showed this
    * agent, as the Modes and channels card takes it (spec section 6.9, card
    * state; D3g). Null until one does.
    */
-  ownToolsWrite: ModesCardToolsWrite | null
+  ownToolsWrite: ModesCardOwnWrite | null
 }
 
 /** A load's end, as the tab applies it. */
@@ -180,6 +180,13 @@ export type ModesCardState = {
    * elsewhere" (B1 Ruling 37). An edit of the draft ends either.
    */
   switchNotice: 'saved' | 'already' | null
+  /**
+   * The `seq` of the last switch event applied to the card (0 before one). A
+   * confirmation dialog shows only while this is the value it was opened with
+   * (`ModesCardDialogState`), so every new state of the card carries it on. A
+   * per-tool write, and a write that changes nothing, do not move it.
+   */
+  switchApplied: number
 }
 
 /** What the tab passes the card. */
@@ -189,23 +196,19 @@ export type ModesCardInput = {
   /** `view().settingsSource`, from the same `view()` call as `stored`. */
   source: ApprovalDisplayView['settingsSource']
   /**
-   * Block-creating writes of this tab instance so far: the card's own first
-   * saves, the per-tool first saves and the "Set to Manual now" runs that
-   * created the block.
-   */
-  ownBlockCreations: number
-  /**
-   * A save of this card runs. A block-creating write of this tab that comes
-   * meanwhile is held, with its stored Host, and its rule applies once the
-   * save has settled (spec section 6.9 step 3).
+   * A save of this card runs. An own write of this tab that comes meanwhile is
+   * held, with its stored Host, and applied once the save has settled (spec
+   * section 6.9 step 3).
    */
   saving: boolean
   /**
-   * The card's `switchEvent`. A new one comes in the render that brings its
-   * stored Host as new data, which tells this tab's own change from another
-   * writer's (B1 Ruling 37); the card applies its outcome (`applySwitchOutcome`).
+   * This tab's last switch event and its last per-tool save that saved, each
+   * null before one. A new one comes in the render that brings its stored Host
+   * as new data, which tells this tab's own change from another writer's
+   * (B1 Ruling 37). The hook takes each once, by its `seq`.
    */
-  switchEvent: ModesCardSwitchEvent | null
+  switchEvent: ModesCardOwnWrite | null
+  ownToolsWrite: ModesCardOwnWrite | null
 }
 
 /** One message of the "Listed people" parser, on its line (counted from 1, blank lines too). */
@@ -247,43 +250,33 @@ export type ModesCard = {
   setSwitch(channel: MessagingChannel, on: boolean): void
   setListedText(channel: MessagingChannel, text: string): void
   unblock(channel: MessagingChannel): void
-  /**
-   * A switch outcome of this instance (D5): the ceiling and generation, and
-   * existence and the stored policy when created, with the notice of `kind`.
-   */
-  applySwitchOutcome(stored: HostResource, created: boolean, kind: 'saved' | 'already'): void
-  /** This instance's per-tool save answered by its PUT (D3g). */
-  applyOwnToolsWrite(readGeneration: number | undefined, generation: number | undefined): void
   /** A raise-guard stop (§6.9 step 6): the stop's read generation becomes the base's. */
   applyGuardStop(generation: number): void
 }
 
-/** A "Set to Manual now" run of this tab that stored Manual or found it (spec section 6.3 B1). */
-export type ModesCardSwitchEvent = {
-  /** Grows with each run, so the card tells one run from the next. */
-  seq: number
-  stored: HostResource
-  kind: 'saved' | 'already'
-  /** The run's own write created the agent's approval block. */
-  created: boolean
-}
-
 /**
- * A per-tool save of this tab that saved (spec section 6.9, card state, D3g).
- * Only one answered by its PUT carries a read generation, so only that one can
- * move the card's base generation.
+ * A write of this tab that reaches the Modes and channels card: a "Set to
+ * Manual now" run that stored Manual or found it (`origin: 'switch'`, spec
+ * section 6.3 B1), or a per-tool save that saved (`origin: 'tools'`, spec
+ * section 6.9, card state, D3g).
  */
-export type ModesCardToolsWrite = {
-  /** Grows with each save, so the card tells one save from the next. */
+export type ModesCardOwnWrite = {
+  /** One count for both origins, in the order the writes settled. */
   seq: number
+  origin: 'switch' | 'tools'
+  /** `already`: a switch run that found Manual and wrote nothing. */
+  kind: 'saved' | 'already'
+  /** The Host of the write's own answer, or of the read that decided it. */
+  stored: HostResource
+  /** This write created the agent's approval block. */
+  created: boolean
   /**
-   * The generation of the fresh read whose PUT answered
-   * (`ToolsSaveOutcome`'s `readGeneration`); undefined for a save decided by
-   * a re-read, or a read with no generation.
+   * The generation of the read under the PUT whose answer decided; undefined
+   * when a later read decided, or for a read with no generation. For `already`
+   * it is the generation of `stored`. Only a write whose read had the card's
+   * base generation moves that generation.
    */
   readGeneration: number | undefined
-  /** The answer's generation; undefined when unknown. */
-  generation: number | undefined
 }
 
 /** The card's edit view (spec section 6.2, "Edit view"). */
@@ -345,11 +338,14 @@ export type ModesCardSaveRun = {
  * The card's confirmation dialog, for one save; `guard` after a raise-guard
  * stop. `pair` holds the blocks its lines were computed from, which its cells
  * read: the base and the block Save builds, or a `reconfirm`'s own pair.
+ * `switchApplied` is the card's (`ModesCardState`) when the dialog was opened:
+ * once a switch event has been applied, the dialog no longer shows (D5).
  */
 export type ModesCardDialogState = {
   run: ModesCardSaveRun
   guard: boolean
   pair: { before: Record<string, unknown> | undefined; after: Record<string, unknown> }
+  switchApplied: number
 }
 
 /**
@@ -408,9 +404,9 @@ export type ModesCardProps = {
   /** The card's heading, which the tab focuses after a Retry that loads. */
   headingRef?: Ref<HTMLHeadingElement>
   /** The last switch run of this tab that stored Manual or found it; null before one. */
-  switchEvent: ModesCardSwitchEvent | null
+  switchEvent: ModesCardOwnWrite | null
   /** The last per-tool save of this tab that saved; null before one. */
-  ownToolsWrite: ModesCardToolsWrite | null
+  ownToolsWrite: ModesCardOwnWrite | null
   /**
    * Every card save that ends: not a stop whose dialog asks again in the same
    * edit session (`reconfirm`, and the raise guard's `generation_moved`).

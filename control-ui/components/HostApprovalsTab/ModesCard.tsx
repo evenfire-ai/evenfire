@@ -65,7 +65,6 @@ import type {
   ModesCardMessage,
   ModesCardProps,
   ModesCardSaveRun,
-  ModesCardSwitchEvent,
 } from './types'
 import { useModesCard } from './useModesCard'
 
@@ -337,34 +336,22 @@ function messageBody(
  *   its error banner, which takes the focus. A save that may not have applied
  *   (`maybe`) closes that edit session, as its base is no longer known, and
  *   the next Edit starts from what the tab loads (B1 Ruling 63); every other
- *   stop keeps the draft. A stop at
- *   the inheritance check after a block-creating write of this tab since Save
- *   (`ownBlockCreations` above the count taken at Save, read at each render)
- *   says to save again (step 3); the hook applies that write's rule once the
- *   save has settled.
+ *   stop keeps the draft. A stop at the inheritance check after a
+ *   block-creating write of this tab since Save (`ownBlockCreations` above the
+ *   count taken at Save, read at each render) says to save again (step 3).
  *
- * **This tab's per-tool saves** (spec section 6.9, card state; D3g). Each one
- * that saved reaches the card as `ownToolsWrite`, in the render that seeds its
- * stored Host, and the card takes each once, by its number: the base
- * generation follows it only when its read had the base generation
- * (`applyOwnToolsWrite`). A per-tool first save also counts as a
- * block-creating write.
- *
- * **"Set to Manual now" of this tab** (spec section 6.3 B1, D5, D5s). A run
- * that stored Manual or found it reaches the card as a switch event, in the
- * render that brings its stored Host as new data, and the card takes each
- * event once, by its number; one it mounts with is not new. With no save
- * running, an open confirmation dialog closes, and a card in Edit moves its
- * base and draft to the outcome (`applySwitchOutcome`) and shows the
- * outcome's notice; when the run's stored Host brought a clean card another
- * writer's change, "changed elsewhere" shows instead (B1 Ruling 37). A card in
- * the read view takes nothing from it. While a
- * save runs, the save keeps the input it captured at Save, and the card
- * holds the events, in order: once the save has settled, either way, the same
- * rule applies to each if the card is still in Edit. Held events are not
- * merged, so a run that created the block keeps its effect when a later run
- * found Manual. A failed run sends no event, so the card never says that
- * Manual was set after one.
+ * **This tab's own writes.** A per-tool save that saved (`ownToolsWrite`, spec
+ * section 6.9, card state; D3g) and a "Set to Manual now" run that stored
+ * Manual or found it (`switchEvent`, spec section 6.3 B1, D5, D5s) reach the
+ * card in the render that brings their stored Host as new data. The hook takes
+ * each once, applies it to a card in Edit and holds it while a save runs
+ * (`applyOwnWrite` in `useModesCard`); the running save keeps the input it
+ * captured at Save. A card in the read view takes nothing from them. A switch
+ * event that was applied also closes an open confirmation dialog: the dialog
+ * shows only while the card's `switchApplied` is the one it was opened with,
+ * so the admin never confirms a dialog that lists a raise the draft no longer
+ * holds (D5). A per-tool save leaves the dialog open. A failed run sends no
+ * event, so the card never says that Manual was set after one.
  */
 export function ModesCard({
   host,
@@ -379,45 +366,11 @@ export function ModesCard({
 }: ModesCardProps) {
   const titleId = useId()
   const [saving, setSaving] = useState(false)
-  const card = useModesCard({ stored, source, ownBlockCreations, saving, switchEvent })
+  const card = useModesCard({ stored, source, saving, switchEvent, ownToolsWrite })
   const { state, isDirty, saveInput } = card
   const { base, stored: shown, editing } = state
   const [message, setMessage] = useState<ModesCardMessage | null>(null)
   const [dialog, setDialog] = useState<ModesCardDialogState | null>(null)
-
-  // The switch events this card has taken, by number: one it mounts with is
-  // not new. Events that come while a save runs are held, in order, until the
-  // save has settled (D5s). Both are taken while rendering, after the hook has
-  // taken the event's stored Host as new data, so no frame shows that data
-  // without the event's notice. The tab unmounts the card when it shows
-  // another agent, so every event a card takes is of its own agent. The held
-  // list is set from this render's value, not by an updater, so a render
-  // React runs twice holds an event once.
-  const [switchTaken, setSwitchTaken] = useState(switchEvent?.seq ?? 0)
-  const [heldSwitches, setHeldSwitches] = useState<readonly ModesCardSwitchEvent[]>([])
-  const newSwitch = switchEvent !== null && switchEvent.seq !== switchTaken ? switchEvent : null
-  if (newSwitch !== null) setSwitchTaken(newSwitch.seq)
-  if (saving) {
-    if (newSwitch !== null) setHeldSwitches([...heldSwitches, newSwitch])
-  } else {
-    const due = newSwitch === null ? heldSwitches : [...heldSwitches, newSwitch]
-    if (due.length > 0) {
-      if (heldSwitches.length > 0) setHeldSwitches([])
-      // D5: the admin never confirms a dialog that lists a raise the draft no
-      // longer holds. The dialog gives the focus back to its opener.
-      if (dialog !== null) setDialog(null)
-      for (const event of due) card.applySwitchOutcome(event.stored, event.created, event.kind)
-    }
-  }
-
-  // This tab's per-tool saves, taken once each by number, in the render that
-  // brings the stored Host each seeded (D3g); one the card mounts with is not
-  // new. The hook compares the save's read generation with the base's.
-  const [toolsTaken, setToolsTaken] = useState(ownToolsWrite?.seq ?? 0)
-  if (ownToolsWrite !== null && ownToolsWrite.seq !== toolsTaken) {
-    setToolsTaken(ownToolsWrite.seq)
-    card.applyOwnToolsWrite(ownToolsWrite.readGeneration, ownToolsWrite.generation)
-  }
   // Step 10's notice: in this component, not the card's state, so no load
   // clears it; the next Edit does.
   const [notice, setNotice] = useState<readonly string[]>([])
@@ -471,6 +424,7 @@ export function ModesCard({
         run: { ...run, input: { ...run.input, confirmedLines: outcome.lines } },
         guard: false,
         pair: { before: outcome.before, after: outcome.after },
+        switchApplied: current.switchApplied,
       })
       return
     }
@@ -482,6 +436,7 @@ export function ModesCard({
         run: { ...run, input: { ...input, confirmedLines: cardLooseningLines(pair) } },
         guard: true,
         pair,
+        switchApplied: current.switchApplied,
       })
       return
     }
@@ -586,7 +541,7 @@ export function ModesCard({
     }
     // A first save always asks (D4f): the cluster default it replaces cannot be read.
     if (lines.length > 0 || !state.base.blockExists) {
-      setDialog({ run, guard: false, pair })
+      setDialog({ run, guard: false, pair, switchApplied: state.switchApplied })
       return
     }
     void runSave(run)
@@ -611,7 +566,12 @@ export function ModesCard({
 
   const saveDisabled = !editing || !isDirty || saveInput === null || loadPending
   const dialogOpen =
-    dialog !== null && editing && state.editSession === dialog.run.editSession && !saving
+    dialog !== null &&
+    editing &&
+    state.editSession === dialog.run.editSession &&
+    // D5: a switch event applied since then moved the draft the dialog lists.
+    state.switchApplied === dialog.switchApplied &&
+    !saving
   return (
     <section aria-labelledby={titleId} className="cu-host-approvals-tab__group" ref={sectionRef}>
       <div className="cu-host-approvals-tab__card-header">

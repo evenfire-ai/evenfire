@@ -46,9 +46,8 @@ import type {
   HostApprovalsTabProps,
   LoadErrorBannerProps,
   LoadResult,
+  ModesCardOwnWrite,
   ModesCardSettleInfo,
-  ModesCardSwitchEvent,
-  ModesCardToolsWrite,
 } from './types'
 
 /** A new view of `host`: a new display state, loading its first load. */
@@ -187,12 +186,10 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   // and the per-tool section each count from the value they mount with, so
   // the count never resets.
   const [ownBlockCreations, setOwnBlockCreations] = useState(0)
-  // The number of the last switch event (`ApprovalsTabView.switchEvent`): one
-  // count for the instance, so no two events of it share a number.
-  const switchEventsRef = useRef(0)
-  // The number of the last per-tool save event (`ApprovalsTabView.ownToolsWrite`),
-  // counted the same way.
-  const toolsWritesRef = useRef(0)
+  // The number of the last own write sent to the card (`ApprovalsTabView`'s
+  // `switchEvent` and `ownToolsWrite`): one count for the instance and both
+  // kinds, so the card applies them in the order they settled.
+  const ownWritesRef = useRef(0)
   if (view.host !== host) setView(viewOf(host))
 
   // The tab drops the section while the agent it shows has nothing to show and
@@ -353,19 +350,23 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
             const shownNow = shownOf(current.state)
             // The save reaches the card in the render of its seed, so the
             // card takes the stored Host first (spec §6.9, card state; D3g).
-            // Only an answer of this agent carries generations of it.
-            toolsWritesRef.current += 1
-            const ownToolsWrite: ModesCardToolsWrite = {
-              seq: toolsWritesRef.current,
+            // Only an answer of this agent carries generations of it. A first
+            // save created the block.
+            ownWritesRef.current += 1
+            const ownToolsWrite: ModesCardOwnWrite = {
+              seq: ownWritesRef.current,
+              origin: 'tools',
+              kind: 'saved',
+              stored: outcome.stored,
+              created: firstSave,
               readGeneration: outcome.readGeneration,
-              generation: generationOf(outcome.stored),
             }
             setView(shown =>
               shown.state === current.state ? { ...shown, ...shownNow, ownToolsWrite } : shown
             )
           }
-          // A first save created the block: the card's next render takes it
-          // as this tab's own write.
+          // A first save created the block: the card's own-creation text and
+          // the per-tool section count it.
           if (firstSave) setOwnBlockCreations(count => count + 1)
           showToast(TOOLS_SAVED_TOAST, { tone: 'success' })
         }
@@ -407,8 +408,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           // The stored Host seeds the settings group of the display state the
           // tab shows now; an older answer than its source seeds nothing
           // there (lib/hostApprovalDisplay), and the notice's load shows
-          // what is stored. A first save created the block: the card's next
-          // render takes that as this tab's own write.
+          // what is stored. A first save created the block, which the card's
+          // own-creation text and the per-tool section count.
           if (current.state.applyWrite(['settings'], outcome.stored)) {
             const shownNow = shownOf(current.state)
             setView(shown => (shown.state === current.state ? { ...shown, ...shownNow } : shown))
@@ -458,14 +459,18 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         // switch event, in the same render as its seed (spec section 6.3 B1,
         // D5); a failed one does not. A run that created the block is this
         // tab's block-creating write (section 6.9).
-        let switchEvent: ModesCardSwitchEvent | null = null
+        let switchEvent: ModesCardOwnWrite | null = null
         if (outcome.kind !== 'failed') {
-          switchEventsRef.current += 1
+          ownWritesRef.current += 1
           switchEvent = {
-            seq: switchEventsRef.current,
-            stored: outcome.stored,
+            seq: ownWritesRef.current,
+            origin: 'switch',
             kind: outcome.kind,
+            stored: outcome.stored,
             created: outcome.kind === 'saved' && outcome.created,
+            // A run that found Manual wrote nothing: its read is `stored`.
+            readGeneration:
+              outcome.kind === 'saved' ? outcome.readGeneration : generationOf(outcome.stored),
           }
           if (switchEvent.created) setOwnBlockCreations(count => count + 1)
         }
@@ -583,8 +588,9 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       {view.snapshot !== null && view.settingsSource !== null ? (
         // The card's own first saves, the per-tool first saves and the switch
         // runs that created the block count as this tab's block-creating
-        // writes. A switch outcome also reaches it as `switchEvent`, and a
-        // per-tool save that saved as `ownToolsWrite`.
+        // writes, which the card's own-creation text reads. A switch outcome
+        // reaches the card's state as `switchEvent`, and a per-tool save that
+        // saved as `ownToolsWrite`.
         <ModesCard
           headingRef={headingRef}
           host={view.host}

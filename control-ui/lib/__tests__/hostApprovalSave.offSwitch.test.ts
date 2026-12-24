@@ -104,14 +104,20 @@ type SavedManual = Extract<OffSwitchOutcome, { kind: 'saved' }>
 /**
  * A `saved` outcome of the switch over `stored`: by default its answer carried
  * no approval warning (D11) and its write was built on a read that had a
- * block (D6, `created: false`).
+ * block (D6, `created: false`). Its PUT is the one change of `spec` after that
+ * read, so the read's generation is one below the stored one. A run that a
+ * later read decided passes `readGeneration: undefined`.
  */
 function savedManual(stored: unknown, extra: Partial<SavedManual> = {}): SavedManual {
+  const host = stored as SavedManual['stored']
+  const generation = host.metadata?.generation
+  if (generation === undefined) throw new Error('the stored Host has no generation')
   return {
     kind: 'saved',
-    stored: stored as SavedManual['stored'],
+    stored: host,
     warnings: [],
     created: false,
+    readGeneration: generation - 1,
     ...extra,
   }
 }
@@ -508,7 +514,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       const outcome = await drive(switching)
 
       // The read after the lost answer shows Manual: this run's own write.
-      expect(outcome).toEqual(savedManual(fake.stored('foo')))
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, false]])
       expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
       expect(reads(fake)[1].seq).toBeGreaterThan(writes(fake)[0].seq)
@@ -545,7 +551,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.respondWith(200, undefined)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual(savedManual(fake.stored('foo')))
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(
         writes(fake).map(entry => [entry.applied, entry.delivered, entry.response?.status])
       ).toEqual([[true, true, 200]])
@@ -565,7 +571,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual(savedManual(fake.stored('foo')))
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [true, 500],
       ])
@@ -610,7 +616,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       clock.advance(1)
       const outcome = await drive(switching.promise)
 
-      expect(outcome).toEqual(savedManual(fake.stored('foo')))
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(writes(fake).map(entry => entry.delivered)).toEqual([false])
       expect(reads(fake)).toHaveLength(2)
       // The read, the PUT and the second read each ran on an 8 s virtual timer.
@@ -881,7 +887,9 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
       expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
       // A lost answer carries no warning to show.
-      expect(outcome).toEqual(savedManual(fake.stored('foo'), { created: true }))
+      expect(outcome).toEqual(
+        savedManual(fake.stored('foo'), { created: true, readGeneration: undefined })
+      )
     })
 
     // After a lost answer the run cannot tell its own write from another
@@ -931,7 +939,9 @@ describe('Set to Manual now (spec §6.3)', () => {
         })
         expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
         expect(storedApproval(fake)).toEqual(stored)
-        expect(outcome).toEqual(savedManual(fake.stored('foo'), { created: false }))
+        expect(outcome).toEqual(
+          savedManual(fake.stored('foo'), { created: false, readGeneration: undefined })
+        )
       }
     )
 
