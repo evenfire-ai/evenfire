@@ -1,6 +1,6 @@
 /**
- * Slack context read (PR11 X1): what one mention reads from its own thread or
- * channel before the message is handed to mcp-host, and the body it sends.
+ * Slack context read (PR11 X1): what one message reads from its own thread or
+ * channel before it is handed to mcp-host, and the body it sends.
  *
  * This module does no I/O of its own. The Slack pages, the `users.info`
  * account flags and the names come from the adapter (`SlackAdapter.readThread` /
@@ -72,7 +72,7 @@ export const SLACK_CONTEXT_REPLIES_PAGE_LIMIT = 1000
  * Most `conversations.replies` pages one thread read requests. A thread that
  * still has a cursor after the last of them fails the read as
  * `thread_too_long`: replies come oldest first, so a partial read would hold
- * the oldest replies, not the ones near the mention.
+ * the oldest replies, not the ones near the message.
  */
 export const SLACK_CONTEXT_THREAD_MAX_PAGES = 10
 
@@ -152,6 +152,11 @@ export interface SlackChannelContextV1 {
    * from the newest message to the oldest. Absent when none is shown by name.
    */
   mentions?: SlackMention[]
+  /**
+   * The message does not mention this app. Absent means that it does. Set by
+   * `handleMessages`: the read itself does not know it.
+   */
+  unmentioned?: true
 }
 
 /**
@@ -167,9 +172,10 @@ export interface SlackContextRawMessage {
 export type SlackContextReadKind = 'none' | 'thread' | 'channel'
 
 /**
- * What a mention hand-off reads: nothing in a 1:1 DM (a `D…` channel, decided
+ * What a hand-off can read: nothing in a 1:1 DM (a `D…` channel, decided
  * first, whatever the thread ts); its thread when the inbound thread ts is set
- * and is not the message's own ts; otherwise the channel.
+ * and is not the message's own ts; otherwise the channel, which the caller
+ * reads only for a mention.
  */
 export function slackContextReadKind(input: {
   channelId: string
@@ -218,12 +224,17 @@ export function slackContextReadFailureReason(err: unknown): SlackContextReadFai
 
 /**
  * The M-11 reply: fixed English (D3), sent once per failed read. A thread
- * over the page cap gets its own text: mentioning again would fail the same way.
+ * over the page cap gets its own text: a new attempt would fail the same way.
+ * Otherwise the text asks for what the person did: a mention, or only a message.
  */
-export function slackContextFailureReplyText(reason: SlackContextReadFailureReason): string {
+export function slackContextFailureReplyText(
+  reason: SlackContextReadFailureReason,
+  mentioned: boolean
+): string {
   if (reason === 'thread_too_long') {
     return 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
   }
+  if (!mentioned) return `I could not read this conversation (${reason}). Send your message again.`
   return `I could not read this conversation (${reason}). Mention me again.`
 }
 
@@ -690,7 +701,7 @@ async function readWindow(
 }
 
 /**
- * One read for one mention hand-off: the Slack pages, the window, at most one
+ * One read for one hand-off: the Slack pages, the window, at most one
  * classification call (none when the read has no candidate) and one user
  * lookup for the senders it left unclassified (none when it left none), the
  * classification, one name lookup for the included messages and the hand-off

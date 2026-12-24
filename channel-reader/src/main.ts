@@ -3233,15 +3233,16 @@ export class ChannelReader {
         }
         let slackNames: SlackDeliveryNames | null = null
 
-        // Slack context read (PR11): a mention outside a 1:1 DM reads its thread
-        // or channel before the hand-off. A failed read ends the message here:
-        // no turn runs without the context it asked for. The Slack hand-off
-        // builder (`slackMessageFromHandoff`) refuses a body without the target,
-        // the workspace id or the message ts, so every Slack message it returns
-        // carries all three; only a hand-built message can lack them.
+        // Slack context read (PR11): outside a 1:1 DM, a message in a thread reads
+        // that thread before the hand-off, and a mention outside a thread reads the
+        // channel. A failed read ends the message here: no turn runs without its
+        // context. The Slack hand-off builder (`slackMessageFromHandoff`) refuses a
+        // body without the target, the workspace id or the message ts, so every
+        // Slack message it returns carries all three; only a hand-built message can
+        // lack them.
+        const mentioned = msg.mentionedTargetBot === true
         if (
           msg.channelType === 'slack' &&
-          msg.mentionedTargetBot === true &&
           msg.providerIdentity?.providerTarget &&
           typeof msg.providerIdentity.providerWorkspaceId === 'string' &&
           msg.slackMessageTs
@@ -3251,7 +3252,7 @@ export class ChannelReader {
             inboundThreadTs: msg.slackInboundThreadTs,
             messageTs: msg.slackMessageTs,
           })
-          if (readKind !== 'none') {
+          if (readKind === 'thread' || (readKind === 'channel' && mentioned)) {
             const read = await readSlackContext(
               {
                 kind: readKind,
@@ -3283,10 +3284,15 @@ export class ChannelReader {
                 providerEventKey,
                 detail: read.detail,
               })
-              await this.sendReply(msg, slackContextFailureReplyText(read.reason))
+              await this.sendReply(msg, slackContextFailureReplyText(read.reason, mentioned))
               continue
             }
-            runtimeMsg = { ...runtimeMsg, channelContext: read.channelContext }
+            runtimeMsg = {
+              ...runtimeMsg,
+              channelContext: mentioned
+                ? read.channelContext
+                : { ...read.channelContext, unmentioned: true },
+            }
             slackNames = read.names
           }
         }
