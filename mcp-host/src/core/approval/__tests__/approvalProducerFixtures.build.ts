@@ -3,29 +3,29 @@
  * for Control UI, from mcp-host's own code:
  *
  * - the tool table: chat's NativeToolRegistry, constructed as
- *   TaskExecutor.createToolRegistry constructs it (src/agent/taskExecutor.ts:2550,
- *   then `registerDesktopTools` at :2586), over the ToolContext matrix;
+ *   TaskExecutor.createToolRegistry constructs it (src/agent/taskExecutor.ts),
+ *   then `registerDesktopTools`, over the ToolContext matrix;
  * - the asks table: the same registry behind the controller TaskExecutor
  *   builds for the task (ApprovalController over UnifiedApprovalGateController,
  *   or no gate), then decideApproval with the mode effectiveApprovalMode gives.
  *
  * The Host GFS download store is wired as a running Host wires it:
- * - main.ts:2036-2041 (`initializeAgent`) always bootstraps it, and
- *   src/gfsRuntime.ts:49-50 puts the GfsDownloadStore and the
+ * - `initializeAgent` (src/main.ts) always bootstraps it, and
+ *   `bootstrapGfsRuntime` (src/gfsRuntime.ts) puts the GfsDownloadStore and the
  *   ScopedWorkspaceProvider on one Host root; the store is available once its
  *   `initialize()` succeeds;
- * - src/agent/stateMachine.ts:1909-1951 (`createTaskExecutor`) resolves the
+ * - AgentStateMachine.createTaskExecutor (src/agent/stateMachine.ts) resolves the
  *   task's caller root with `resolveCallerRootBinding` when there is a store,
  *   and passes `gfsDownloadStore` and `gfsCallerWorkspacePath`;
- * - taskExecutor.ts:2529-2548 builds `gfsManagedWorkspaceExecution` and
+ * - TaskExecutor.createToolRegistry builds `gfsManagedWorkspaceExecution` and
  *   `gfsWorkspaceExecutionEnabled` (src/agent/gfsExecutionCapability.ts), and
- *   :2583-2584 pass the registry `{ ...gfsWorkspace, deliveryAvailable }` and
+ *   passes the registry `{ ...gfsWorkspace, deliveryAvailable }` and
  *   `generatedOutputsRoot(...)`.
  *
  * Nothing here decides approval. The only logic mirrored is wiring:
- * - which controller a task gets (taskExecutor.ts:2624-2662,
+ * - which controller a task gets (TaskExecutor.createToolRegistry,
  *   `interactiveApprovalApplies` and `cronManageGateApplies`, with approval
- *   enabled), and its live approval tools (:2431-2442 and :2645-2652);
+ *   enabled), and its live approval tools (TaskExecutor.liveApprovalTools);
  * - how admission reads that controller (src/core/orchestration/toolCallPolicy.ts,
  *   `admitToolCall` and `applyApprovalMode`). A task with approval modes (every
  *   task that is not cron-fired) passes the gate's cause to decideApproval, and
@@ -319,7 +319,7 @@ interface GfsRuntimeFixture {
 
 interface BuiltRegistry {
   registry: NativeToolRegistry
-  /** What taskExecutor.ts:2530 computed; undefined without a store. */
+  /** What TaskExecutor.createToolRegistry computed; undefined without a store. */
   gfsWorkspace: GfsManagedWorkspaceExecution | undefined
 }
 
@@ -507,7 +507,7 @@ async function registerDesktopToolsChecked(registry: NativeToolRegistry): Promis
   }
 }
 
-/** The task's caller root, as stateMachine.ts:1919-1921 resolves it for a Host with a store. */
+/** The task's caller root, as AgentStateMachine.createTaskExecutor resolves it for a Host with a store. */
 function callerRoot(runtime: GfsRuntimeFixture, message: IncomingMessage): string {
   const binding = resolveCallerRootBinding(runtime.provider, message)
   if (!binding.root) throw new Error(`caller root not resolved: ${binding.failureCode}`)
@@ -528,9 +528,9 @@ async function buildChatRegistry(
   runtime: GfsRuntimeFixture
 ): Promise<BuiltRegistry> {
   const message = chatMessage(task.inputs.channelType, task.sender, attachment)
-  // TaskExecutorDeps (stateMachine.ts:1944-1952): the store, the caller root
-  // (resolved only for a Host with a store; a failed binding passes none), and
-  // the Host approval block.
+  // TaskExecutorDeps, as AgentStateMachine.createTaskExecutor passes them: the
+  // store, the caller root (resolved only for a Host with a store; a failed
+  // binding passes none), and the Host approval block.
   const store =
     task.store === 'none'
       ? undefined
@@ -543,7 +543,7 @@ async function buildChatRegistry(
     task.store === 'shellExecSkipped'
       ? { ...task.policy, tools: { shell_exec: false } }
       : { ...task.policy }
-  // taskExecutor.ts:2529-2548.
+  // As TaskExecutor.createToolRegistry does.
   const gfsWorkspace = gfsManagedWorkspaceExecution({
     approvalEnabled: true,
     source: 'channel',
@@ -1349,9 +1349,10 @@ function reachBlock(
 
 /**
  * Every input combination of the four readers mcp-host composes for a
- * session's mode (stateMachine.ts:756-768): the ceiling, the channel switch,
- * the policy, the channel block's enabled flag, the session owner and the
- * channel type, each with the mode and the cap that mcp-host computes.
+ * session's mode (AgentStateMachine.sweepEffectiveApprovalModes): the ceiling,
+ * the channel switch, the policy, the channel block's enabled flag, the session
+ * owner and the channel type, each with the mode and the cap that mcp-host
+ * computes.
  */
 export function buildApprovalReachFixture(): ReachFile {
   const rows: ReachRow[] = []
