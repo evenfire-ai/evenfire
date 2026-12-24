@@ -27,6 +27,7 @@ const tokenCounter = {
   countSync: (m: ChatMessage[]) => m.length,
   warmup: async () => {},
   recordObservedUsage: () => {},
+  lastObservedInputTokens: () => null,
 } as unknown as TokenCounter
 
 describe('helper context manager', () => {

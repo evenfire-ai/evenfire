@@ -24,7 +24,11 @@ import { logger } from '../../logger'
 import type { ChatMessage, ToolDefinition } from '../types'
 import { encodeLength } from './encodeLength'
 import { tokenizerFallbackTotal } from './metrics'
-import type { TokenCounter } from './tokenCounter'
+import {
+  type ObservedTokenUsage,
+  type TokenCounter,
+  observedDecisionHeuristic,
+} from './tokenCounter'
 
 /**
  * One-shot guard for the encode-failure warning. `countSync` runs on every
@@ -95,6 +99,7 @@ export class OpenAITokenCounter implements TokenCounter {
   readonly providerName = 'openai' as const
   private encoder: Tiktoken | null = null
   private observed: number | null = null
+  private observedHeuristic: number | null = null
 
   constructor(public readonly modelName: string) {}
 
@@ -148,12 +153,17 @@ export class OpenAITokenCounter implements TokenCounter {
     }
   }
 
-  recordObservedUsage(usage: { input_tokens: number; output_tokens: number }): void {
+  recordObservedUsage(usage: ObservedTokenUsage): void {
     this.observed = usage.input_tokens
+    this.observedHeuristic = observedDecisionHeuristic(usage)
   }
 
   lastObservedInputTokens(): number | null {
     return this.observed
+  }
+
+  lastObservedDecisionHeuristic(): number | null {
+    return this.observedHeuristic
   }
 }
 
