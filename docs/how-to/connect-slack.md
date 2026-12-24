@@ -399,7 +399,7 @@ Here Slack is on when the spec has a non-empty `slack` list or one of the Slack
 settings `workspaceId` or `botHandle`. A save that keeps an open Slack channel on
 the same agent is not checked, and neither is a credentials PUT: when the new
 token of an open channel lacks the permission, the channel stays open and its
-edit page shows the error about `users:read.email`. The token checked is the one
+edit page shows the notice "Email linking is off". The token checked is the one
 sent with a create, or the one in the channel's credentials Secret. The check of
 one Slack app per channel runs first.
 
@@ -571,7 +571,7 @@ also need the agent. Before you set `spec.access.mode: workspace` with
 [Agent access through external channels](manage-users-and-teams.md#agent-access-through-external-channels):
 it opens the channel but gives the agent to nobody. It also does not check that
 the Slack app has `users:read.email`; when the scope is missing, the channel's
-edit page shows an error that names it.
+edit page shows the notice "Email linking is off".
 
 ## Turn on email linking
 
@@ -668,7 +668,7 @@ For each Slack app of a workspace your company administers:
 4. Check that **Features → App Home → Show Tabs → Messages Tab** is on, with
    "Allow users to send Slash commands and messages from the messages tab"
    ticked.
-5. Reload the channel's edit page: the page shows no notice about `users:read.email`.
+5. Reload the channel's edit page: the page shows no notice about email linking.
    Then send the app a test DM from a Slack account whose email is an Evenfire
    user's email, and check that the app answers.
 
@@ -697,12 +697,11 @@ app again to each channel it served if it is no longer a member
 Then save the new bot token in every channel that used the old one.
 
 Check the edit page of every channel whose bot token belongs to that workspace.
-Each page must show the error that starts "This Slack app does not have the
-`users:read.email` permission". A page that shows no notice about the permission
-belongs to an app that holds the scope. The warning "Evenfire cannot verify the
-permission `users:read.email` for this Slack app right now." is not a pass: it
-also appears between the uninstall and the moment you save the new bot token.
-Save the token and reload the page.
+Each page must show the notice "Email linking is off". A page that shows no
+notice about email linking belongs to an app that holds the scope. The notice
+"Email linking could not be checked" is not a pass: it also appears between the
+uninstall and the moment you save the new bot token. Save the token and open the
+page again.
 
 A link written while an app of the workspace held the scope stays active on
 every channel of that workspace that the user can use. For each link written by
@@ -713,7 +712,7 @@ page, tab **Linked accounts**, with **Revoke**.
 
 A channel without the scope also behaves differently in these ways:
 
-- the edit page keeps showing the error about `users:read.email`;
+- the edit page keeps showing the notice "Email linking is off";
 - a sender who is not linked gets "Messages and button clicks sent here are not
   reaching the assistant right now.", which does not mention the code, so tell
   people to link first;

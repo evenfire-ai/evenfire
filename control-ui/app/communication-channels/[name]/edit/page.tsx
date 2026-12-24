@@ -21,6 +21,8 @@ import { CreatePageHeader } from '@components/CreatePageHeader'
 import { CreateStepFlow } from '@components/CreateStepFlow'
 import { DashboardLayout } from '@components/DashboardLayout'
 import { IconBroadcast } from '@components/Sidebar/icons'
+import { SlackEmailPermissionNotice } from '@components/SlackEmailPermissionNotice'
+import { useSlackEmailPermission } from '@components/SlackEmailPermissionNotice/hooks'
 import { useToast } from '@components/Toast'
 import {
   EMAIL_CHANNEL_NEEDS_LIST,
@@ -76,11 +78,6 @@ import {
   teamsWebhookUrlForChannelName,
 } from '@lib/communicationChannels'
 import { teamsAppNameError } from '@lib/teamsSetup'
-import {
-  SlackEmailPermissionNotice,
-  type SlackEmailPermissionView,
-  readSlackEmailPermissionState,
-} from './SlackEmailPermissionNotice'
 
 type ChannelProvider = CommunicationChannelProvider
 type DraftState = CommunicationChannelDraftState
@@ -109,9 +106,6 @@ function extractChannel(response: unknown, name: string): CommunicationChannelIt
 const CREDENTIALS_SHAPE_ERROR = 'The credentials response did not list the stored keys.'
 /** Same, when the request threw something that is not an Error. */
 const CREDENTIALS_REQUEST_ERROR = 'The credentials request failed.'
-/** Reasons shown under "cannot verify" when the permission read itself failed. */
-const SLACK_EMAIL_PERMISSION_SHAPE_ERROR = 'The permission response did not carry a state.'
-const SLACK_EMAIL_PERMISSION_REQUEST_ERROR = 'The permission request failed.'
 
 /** Copy of the "Confirmed conversations" panel and its Delete confirm. */
 const CONFIRMED_CONVERSATIONS_SUBTITLE =
@@ -200,12 +194,10 @@ export default function EditCommunicationChannelPage() {
   const [credentialKeysError, setCredentialKeysError] = useState('')
   // Drops a stale credentials response when the read is retried or `name` changes.
   const credentialsRequestId = useRef(0)
-  // Whether the Slack app holds users:read.email. Read once per load, only for
-  // a stored Slack channel; its own state, so a failure never fails the page.
-  const [slackEmailPermission, setSlackEmailPermission] = useState<SlackEmailPermissionView>({
-    kind: 'none',
-  })
-  const slackEmailPermissionRequestId = useRef(0)
+  // The loaded channel when it is stored with Slack, else null. Its email
+  // permission is read once per load and on Retry; a failure never fails the page.
+  const [storedSlackChannel, setStoredSlackChannel] = useState<string | null>(null)
+  const slackEmailPermission = useSlackEmailPermission(storedSlackChannel)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -254,33 +246,6 @@ export default function EditCommunicationChannelPage() {
     }
   }, [])
 
-  // One auth.test per call on the server, so it runs once per page load and
-  // never from the channels table. A failed read is shown as "cannot verify"
-  // with its reason, never as granted.
-  const loadSlackEmailPermission = useCallback(async (channelName: string) => {
-    const id = ++slackEmailPermissionRequestId.current
-    setSlackEmailPermission({ kind: 'none' })
-    try {
-      const response = await apiGet(
-        `/api/v1/admin/communication-channels/${encodeURIComponent(channelName)}/slack-email-permission`
-      )
-      if (id !== slackEmailPermissionRequestId.current) return
-      const state = readSlackEmailPermissionState(response)
-      setSlackEmailPermission(
-        state
-          ? { kind: 'answered', state }
-          : { kind: 'failed', reason: SLACK_EMAIL_PERMISSION_SHAPE_ERROR }
-      )
-    } catch (error) {
-      // An expired session: the app is already redirecting (as above).
-      if (id !== slackEmailPermissionRequestId.current || isSilentApiError(error)) return
-      setSlackEmailPermission({
-        kind: 'failed',
-        reason: error instanceof Error ? error.message : SLACK_EMAIL_PERMISSION_REQUEST_ERROR,
-      })
-    }
-  }, [])
-
   useEffect(() => {
     let cancelled = false
     async function load() {
@@ -324,12 +289,7 @@ export default function EditCommunicationChannelPage() {
         setHosts(nextHosts)
         // Keyed on the stored channel, not the draft: editing the draft never
         // re-reads it or hides its answer.
-        if (hasSlackSpecConfig(nextDraft)) {
-          void loadSlackEmailPermission(name)
-        } else {
-          slackEmailPermissionRequestId.current += 1
-          setSlackEmailPermission({ kind: 'none' })
-        }
+        setStoredSlackChannel(hasSlackSpecConfig(nextDraft) ? name : null)
       } catch (error) {
         if (isSilentApiError(error)) return
         if (!cancelled) {
@@ -345,7 +305,7 @@ export default function EditCommunicationChannelPage() {
     return () => {
       cancelled = true
     }
-  }, [name, loadCredentialKeys, loadSlackEmailPermission, setAccess])
+  }, [name, loadCredentialKeys, setAccess])
 
   // Every 10 s, re-read the channel for its status conditions only. The poll
   // passes a signal: `apiGet` shares an in-flight read only between reads
@@ -941,7 +901,7 @@ export default function EditCommunicationChannelPage() {
             </div>
           ) : item && draft ? (
             <form ref={formRef} className="cu-channel-create-panel" onSubmit={handleSave}>
-              <SlackEmailPermissionNotice view={slackEmailPermission} />
+              <SlackEmailPermissionNotice {...slackEmailPermission} />
               <p className="cu-muted">
                 Credentials:{' '}
                 {statusError ? (

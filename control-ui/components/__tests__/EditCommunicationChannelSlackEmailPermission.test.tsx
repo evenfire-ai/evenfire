@@ -172,33 +172,48 @@ function selectProvider(name: string) {
   fireEvent.click(screen.getByRole('option', { name }))
 }
 
+const OFF = 'Email linking is off'
+const UNCHECKED = 'Email linking could not be checked'
+
+/** The whole notice with that title: the live region around it. */
+function noticeOf(title: HTMLElement): HTMLElement {
+  const notice = title.closest<HTMLElement>('[role="status"]')
+  if (!notice) throw new Error(`"${title.textContent}" is not inside a role="status" element`)
+  return notice
+}
+
 describe('Slack email permission on the channel edit page', () => {
-  it('missing: an error that names users:read.email and links the email-linking runbook', async () => {
+  it('missing: a warning that names users:read.email and links the email-linking runbook', async () => {
     mockChannel('slack-channel', SLACK_SPEC, { state: 'missing' })
     await renderLoadedPage()
 
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('users:read.email')
-    expect(alert).toHaveTextContent(/does not have the users:read\.email permission/)
-    expect(alert).toHaveTextContent('which email linking requires')
-    expect(alert).toHaveTextContent(
-      'In a workspace your company does not administer, leave the scope out'
+    const notice = noticeOf(await screen.findByText(OFF))
+    expect(notice).toHaveClass('cu-warning-card')
+    expect(notice).toHaveTextContent(/does not have the users:read\.email permission/)
+    expect(notice).toHaveTextContent('People already linked keep working')
+    expect(notice).toHaveTextContent('cannot be opened to "Everyone in Evenfire"')
+    expect(notice).toHaveTextContent('A channel that is already open stays open.')
+    expect(notice).toHaveTextContent(
+      'In a workspace your company does not administer, leave it off'
     )
-    expect(alert).not.toHaveTextContent('every Slack channel requires')
-    expect(within(alert).getByRole('link', { name: 'Turn on email linking' })).toHaveAttribute(
+    expect(within(notice).getByRole('link', { name: 'Turn on email linking' })).toHaveAttribute(
       'href',
       RUNBOOK_URL
     )
-    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+    // The channel works without the permission, so this is not an error.
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText(UNCHECKED)).not.toBeInTheDocument()
     // One email-permission read per page load, to the edit page's admin path.
     expect(readsOf(permissionPath('slack-channel'))).toBe(1)
   })
 
-  it('unknown: "cannot verify the permission", and no error', async () => {
+  it('unknown: "could not be checked", and no error', async () => {
     mockChannel('slack-channel', SLACK_SPEC, { state: 'unknown' })
     await renderLoadedPage()
 
-    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
+    expect(noticeOf(await screen.findByText(UNCHECKED))).toHaveTextContent(
+      'Check that the bot token is saved and that Slack is reachable.'
+    )
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Turn on email linking' })).not.toBeInTheDocument()
     expect(readsOf(permissionPath('slack-channel'))).toBe(1)
@@ -213,30 +228,48 @@ describe('Slack email permission on the channel edit page', () => {
     await waitFor(() => expect(readsOf(permissionPath('slack-channel'))).toBe(1))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
-    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+    expect(screen.queryByText(UNCHECKED)).not.toBeInTheDocument()
   })
 
-  it('a failed read is shown as "cannot verify" with its reason, never as granted', async () => {
+  it('a failed read is shown as "could not be checked" without the raw error, never as granted', async () => {
     mockChannel('slack-channel', SLACK_SPEC, new Error('Request failed with 502'))
     await renderLoadedPage()
 
-    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
-    expect(screen.getByText('Request failed with 502')).toBeInTheDocument()
+    expect(await screen.findByText(UNCHECKED)).toBeInTheDocument()
+    expect(screen.queryByText(/502/)).not.toBeInTheDocument()
     expect(readsOf(permissionPath('slack-channel'))).toBe(1)
   })
 
-  it('a body without a valid state is shown as "cannot verify", never as granted', async () => {
+  it('a body without a valid state is shown as "could not be checked", never as granted', async () => {
     mockChannel('slack-channel', SLACK_SPEC, { state: 'yes' })
     await renderLoadedPage()
 
-    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
-    expect(screen.getByText('The permission response did not carry a state.')).toBeInTheDocument()
+    expect(await screen.findByText(UNCHECKED)).toBeInTheDocument()
+  })
+
+  it('Retry asks again and shows the new answer', async () => {
+    mockChannel('slack-channel', SLACK_SPEC, { state: 'unknown' })
+    await renderLoadedPage()
+    const notice = noticeOf(await screen.findByText(UNCHECKED))
+    const second = deferredPermission()
+    mockChannel('slack-channel', SLACK_SPEC, second.promise)
+
+    fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }))
+
+    // The notice stays while the new check runs, and the check is sent once.
+    expect(within(notice).getByRole('button', { name: 'Checking...' })).toBeDisabled()
+    expect(readsOf(permissionPath('slack-channel'))).toBe(2)
+    await settleRead(() => second.resolve({ state: 'missing' }))
+    expect(screen.getByText(OFF)).toBeInTheDocument()
+    expect(screen.queryByText(UNCHECKED)).not.toBeInTheDocument()
+    // The page itself was not loaded again.
+    expect(readsOf('/api/v1/admin/communication-channels/slack-channel')).toBe(1)
   })
 
   it('saving with missing is not blocked: the PUT is sent', async () => {
     mockChannel('slack-channel', SLACK_SPEC, { state: 'missing' })
     await renderLoadedPage()
-    expect(await screen.findByRole('alert')).toHaveTextContent('users:read.email')
+    expect(await screen.findByText(OFF)).toBeInTheDocument()
 
     selectProvider('Slack')
     fireEvent.change(screen.getByLabelText(/Slack App Name/), { target: { value: 'Ops Bot' } })
@@ -257,7 +290,7 @@ describe('Slack email permission on the channel edit page', () => {
   it('reads the permission once per load: draft edits, steps and tabs do not repeat it', async () => {
     mockChannel('slack-channel', ALL_PROVIDERS_SPEC, { state: 'missing' })
     await renderLoadedPage()
-    expect(await screen.findByRole('alert')).toHaveTextContent('users:read.email')
+    expect(await screen.findByText(OFF)).toBeInTheDocument()
 
     selectProvider('Microsoft Teams')
     selectProvider('Slack')
@@ -266,7 +299,7 @@ describe('Slack email permission on the channel edit page', () => {
 
     expect(readsOf(permissionPath('slack-channel'))).toBe(1)
     // The answer stays on screen through all of that.
-    expect(screen.getByRole('alert')).toHaveTextContent('users:read.email')
+    expect(screen.getByText(OFF)).toBeInTheDocument()
   })
 
   it('a channel that is not Slack is not read', async () => {
@@ -304,12 +337,12 @@ describe('an email-permission answer that arrives after the page moved to anothe
 
     navigate('slack-b')
     expect(await screen.findByText('Slack Support')).toBeInTheDocument()
-    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
+    expect(await screen.findByText(UNCHECKED)).toBeInTheDocument()
 
     await settleRead(() => firstRead.resolve({ state: 'missing' }))
 
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByText(/cannot verify the permission/)).toBeInTheDocument()
+    expect(screen.queryByText(OFF)).not.toBeInTheDocument()
+    expect(screen.getByText(UNCHECKED)).toBeInTheDocument()
     // Witnesses: the second channel is on screen, and each channel was read once.
     expect(screen.getByText('Slack Support')).toBeInTheDocument()
     expect(screen.getByText(SLACK_SUBTITLE)).toBeInTheDocument()
@@ -329,13 +362,12 @@ describe('an email-permission answer that arrives after the page moved to anothe
 
     navigate('slack-b')
     expect(await screen.findByText('Slack Support')).toBeInTheDocument()
-    expect(await screen.findByRole('alert')).toHaveTextContent('users:read.email')
+    expect(await screen.findByText(OFF)).toBeInTheDocument()
 
     await settleRead(() => firstRead.reject(new Error('Request failed with 502')))
 
-    expect(screen.getByRole('alert')).toHaveTextContent('users:read.email')
-    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
-    expect(screen.queryByText('Request failed with 502')).not.toBeInTheDocument()
+    expect(screen.getByText(OFF)).toBeInTheDocument()
+    expect(screen.queryByText(UNCHECKED)).not.toBeInTheDocument()
     // Witnesses: the second channel is on screen, and each channel was read once.
     expect(screen.getByText('Slack Support')).toBeInTheDocument()
     expect(readsOf(permissionPath('slack-a'))).toBe(1)
@@ -362,7 +394,7 @@ describe('an email-permission answer that arrives after the page moved to anothe
 
     await settleRead(() => firstRead.resolve({ state: 'missing' }))
 
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText(OFF)).not.toBeInTheDocument()
     expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
     // Witnesses: the Telegram channel is on screen, and only the Slack channel was read.
     expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
@@ -441,7 +473,7 @@ describe('channels table (no indicator, no request)', () => {
     expect(vi.mocked(api.apiGet)).not.toHaveBeenCalled()
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
-    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+    expect(screen.queryByText(UNCHECKED)).not.toBeInTheDocument()
     fetchSpy.mockRestore()
   })
 })
