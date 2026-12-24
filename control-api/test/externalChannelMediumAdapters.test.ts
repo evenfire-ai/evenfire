@@ -278,6 +278,7 @@ describe('adapter members 4, 5 and 6 delegate to the provider functions', () => 
       hostRef: 'agent-fixture',
       channelName: 'slack-fixture',
       channelNamespace: 'channels',
+      providerScopeId: 'T0FIXTURE1',
     }
     userCanAccessSlackCommunicationChannel.mockResolvedValueOnce(true)
     await expect(slackChannelMediumAdapter.canAccessChannel(accessParams)).resolves.toBe(true)
@@ -311,6 +312,7 @@ describe('adapter members 4, 5 and 6 delegate to the provider functions', () => 
       hostRef: 'agent-fixture',
       channelName: 'teams-fixture',
       channelNamespace: 'channels',
+      providerScopeId: '11111111-1111-4111-8111-111111111111',
     }
     userCanAccessTeamsCommunicationChannel.mockResolvedValueOnce(false)
     await expect(teamsChannelMediumAdapter.canAccessChannel(accessParams)).resolves.toBe(false)
@@ -396,10 +398,11 @@ describe('open channel sender resolution', () => {
     if (/^\s*UPDATE workflow_approval_medium_accounts/.test(sql)) return []
     if (sql.includes('FROM workflow_approval_medium_accounts')) return []
     if (sql.includes('bool_or')) {
-      const blockingReasons = params[3] as string[]
+      const blockingReasons = params[5] as string[]
       return [
         {
           hasActive: linked.has(key),
+          lastHolderExcluded: false,
           hasBlockingEnd: unlinkedKeys.has(key) && blockingReasons.includes('user_unlink'),
         },
       ]
@@ -420,6 +423,7 @@ describe('open channel sender resolution', () => {
       return [{ agent_name: HOST }]
     }
     if (sql.includes('FROM team_members')) return []
+    if (/FROM external_channel_exclusions\s+WHERE user_id = \$1/.test(sql)) return []
     if (/^\s*SELECT pg_advisory_xact_lock/.test(sql)) return []
     if (/^\s*SELECT 1 FROM users/.test(sql)) {
       return usersByEmail.get(String(params[1])) === params[0] ? [{}] : []
@@ -568,7 +572,9 @@ describe('open channel sender resolution', () => {
       'slack',
       WORKSPACE,
       'U0SENDER1',
-      expect.arrayContaining(['user_unlink', 'admin_removal']),
+      'slack_workspace',
+      WORKSPACE,
+      expect.arrayContaining(['user_unlink', 'retire', 'email_revalidation']),
     ])
     expect(agentReads).toEqual([])
     expect(accountRows).toEqual([])

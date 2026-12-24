@@ -119,9 +119,9 @@ export function isChannelMentions(value: unknown): value is ChannelMention[] {
  * `ts` and `authorId` in Slack's id form (so neither can forge a line of the
  * rendered block), the length of each `authorName`, at most one `root` and only on thread scope (the renderer
  * shows one root), at most {@link CHANNEL_CONTEXT_MAX_MESSAGES} messages and
- * {@link CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes of text, and the
- * `mentions` list ({@link isChannelMentions}). Pure: it imports no
- * configuration and no logger, so it can run on any built body.
+ * {@link CHANNEL_CONTEXT_MAX_TEXT_BYTES} UTF-8 bytes of text, the `mentions`
+ * list ({@link isChannelMentions}) and the `unmentioned` flag. Pure: it imports
+ * no configuration and no logger, so it can run on any built body.
  */
 export function validateChannelContext(value: unknown): ChannelContextValidation {
   if (!isRecord(value)) return { ok: false, reason: 'channelContext must be an object' }
@@ -211,6 +211,9 @@ export function validateChannelContext(value: unknown): ChannelContextValidation
       ok: false,
       reason: `channelContext.mentions must be at most ${CHANNEL_MENTIONS_MAX} mentions of a known kind`,
     }
+  }
+  if (value.unmentioned !== undefined && value.unmentioned !== true) {
+    return { ok: false, reason: 'channelContext.unmentioned must be true when present' }
   }
   return { ok: true, value: value as unknown as ChannelContext }
 }

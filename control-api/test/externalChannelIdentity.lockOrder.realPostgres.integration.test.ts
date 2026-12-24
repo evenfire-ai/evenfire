@@ -496,6 +496,7 @@ describeRealPostgres(
         disableVerifiedMediumAccount({
           userId: scene.memberId,
           accountId: required(scene.accountId, 'account row'),
+          removedBy: 'admin-fixture',
         }),
       'a disable by identity id': scene =>
         disableIdentityByIdForUser({
@@ -696,7 +697,7 @@ describeRealPostgres(
         first: 'a code confirm',
         second: 'an admin removal',
         seed: { identity: 'code', account: 'active' },
-        waitsFor: 'key',
+        waitsFor: 'member',
         rest: {
           answers: ['confirmed', 'true'],
           identities: ['member code admin_removal'],
@@ -707,11 +708,11 @@ describeRealPostgres(
         first: 'an admin removal',
         second: 'a code confirm',
         seed: { identity: 'code', account: 'active' },
-        waitsFor: 'key',
+        waitsFor: 'member',
         rest: {
-          answers: ['true', 'confirmed'],
-          identities: ['member code active', 'member code admin_removal'],
-          accounts: ['member a disabled', 'member b active'],
+          answers: ['true', 'refused'],
+          identities: ['member code admin_removal'],
+          accounts: ['member a disabled'],
         },
       },
       {
@@ -847,7 +848,8 @@ describeRealPostgres(
         },
       },
       // A link and an end read the member's row before the key lock and a retire
-      // holds that row, so these two meet there.
+      // holds that row, so these two meet there. An administrator's removal holds
+      // it too, and meets a code confirm there.
       {
         first: 'an email link',
         second: 'a retire',
@@ -902,8 +904,9 @@ describeRealPostgres(
             heldKeyLocks
           )
 
+          // Only a retire of a member without an identity has no key to lock.
+          expect(seen).toBe(first === 'a retire' && seed.identity === null ? 0 : 1)
           if (waitsFor === 'key') {
-            expect(seen).toBe(1)
             expect(secondWait).toMatchObject(keyLockWait(firstWait.pid))
           } else {
             expect(secondWait).toMatchObject({
@@ -911,7 +914,11 @@ describeRealPostgres(
               blockers: [firstWait.pid],
             })
           }
-          expect(answers).toEqual(rest.answers)
+          expect(answers).toEqual(
+            rest.answers.map(answer =>
+              answer === 'refused' ? `${medium}_target_not_found` : answer
+            )
+          )
           expect(await identitiesAtRest()).toEqual(rest.identities)
           expect(await accountsAtRest(medium)).toEqual(rest.accounts)
         })
@@ -990,28 +997,52 @@ describeRealPostgres(
       })
 
       describe('the key ends while an email link of it runs', () => {
+        /**
+         * The held link found no identity of the key and asks the provider; the
+         * member confirms a code meanwhile, which gives the key a row to end.
+         */
+        async function confirmDuringLookup(scene: Scene, code: string): Promise<Scene> {
+          await waitFor(() => (lookupHold!.arrived === 1 ? true : null), 'the email lookup')
+          expect(await confirmCode(medium, code, 'a')).toBe('confirmed')
+          const { rows } = await pool.query<{ id: string }>(
+            `SELECT id FROM workflow_approval_medium_accounts`
+          )
+          expect(rows).toHaveLength(1)
+          return { ...scene, accountId: rows[0]!.id }
+        }
+
         it.each([
-          { writer: 'an unlink', reason: 'user_unlink', linkFirst: false },
-          { writer: 'an unlink', reason: 'user_unlink', linkFirst: true },
-          { writer: 'an admin removal', reason: 'admin_removal', linkFirst: false },
-          { writer: 'an admin removal', reason: 'admin_removal', linkFirst: true },
+          {
+            writer: 'an unlink',
+            reason: 'user_unlink',
+            refused: 'refused 404',
+            linkFirst: false,
+            meet: 'key',
+          },
+          {
+            writer: 'an unlink',
+            reason: 'user_unlink',
+            refused: 'refused 404',
+            linkFirst: true,
+            meet: 'key',
+          },
+          // The removal and the link both lock the member's row before the key.
+          {
+            writer: 'an admin removal',
+            reason: 'admin_removal',
+            refused: 'refused 403',
+            linkFirst: false,
+            meet: 'member',
+          },
         ])(
           '$writer refuses the link (link first: $linkFirst)',
-          async ({ writer, reason, linkFirst }) => {
+          async ({ writer, reason, refused, linkFirst, meet }) => {
             const scene = await seedScene(medium, { identity: null, account: null })
             const code = await createCode(medium, scene.memberId, 'a')
             holdLookups()
             const linking = start('an email link', scene)
             try {
-              // The link found no identity of the key and asks the provider; the
-              // member confirms a code meanwhile, which gives the key a row to end.
-              await waitFor(() => (lookupHold!.arrived === 1 ? true : null), 'the email lookup')
-              expect(await confirmCode(medium, code, 'a')).toBe('confirmed')
-              const { rows } = await pool.query<{ id: string }>(
-                `SELECT id FROM workflow_approval_medium_accounts`
-              )
-              expect(rows).toHaveLength(1)
-              const linked: Scene = { ...scene, accountId: rows[0]!.id }
+              const linked = await confirmDuringLookup(scene, code)
 
               const link = () => {
                 lookupHold!.release()
@@ -1026,13 +1057,80 @@ describeRealPostgres(
               )
 
               expect(seen).toBe(1)
-              expect(secondWait).toMatchObject(keyLockWait(firstWait.pid))
-              expect(answers).toEqual(linkFirst ? ['refused 404', 'true'] : ['true', 'refused 404'])
+              expect(secondWait).toMatchObject(
+                meet === 'key'
+                  ? keyLockWait(firstWait.pid)
+                  : { locktype: 'transactionid', blockers: [firstWait.pid] }
+              )
+              expect(answers).toEqual(linkFirst ? [refused, 'true'] : ['true', refused])
               expect(await identitiesAtRest()).toEqual([`member code ${reason}`])
               expect(await accountsAtRest(medium)).toEqual(['member a disabled'])
             } finally {
               lookupHold!.release()
               await linking
+            }
+          }
+        )
+
+        // The link locks the member's row first, finds the key linked by the code
+        // and commits. It then checks the member's access and writes its account
+        // row in a second transaction, and the removal can go before or after that.
+        it.each([
+          {
+            order: 'before the link writes its row',
+            hold: `LOCK TABLE user_agents IN ACCESS EXCLUSIVE MODE`,
+            linkAhead: false,
+            answer: 'refused 403',
+            accounts: ['member a disabled'],
+          },
+          {
+            order: 'after the link wrote its row',
+            hold: `SELECT 1 FROM users FOR SHARE`,
+            linkAhead: true,
+            answer: 'resolved member',
+            accounts: ['member a disabled', 'member b disabled'],
+          },
+        ])(
+          'an admin removal that waited for the link ends the key $order',
+          async ({ hold, linkAhead, answer, accounts }) => {
+            const scene = await seedScene(medium, { identity: null, account: null })
+            const code = await createCode(medium, scene.memberId, 'a')
+            holdLookups()
+            const linking = start('an email link', scene)
+            const holders: OpenTransaction[] = []
+            let removing: Promise<string> | null = null
+            try {
+              const linked = await confirmDuringLookup(scene, code)
+              const identities = await holdIdentities()
+              holders.push(identities)
+              lookupHold!.release()
+              const linkWait = await nextWait([], 'the link to wait')
+              // The access check of the link reads `user_agents`, the removal does
+              // not. The removal waits for a share lock of the member's row, the
+              // link does not.
+              const behind = await openTransaction()
+              holders.push(behind)
+              await behind.client.query(hold)
+              removing = start('an admin removal', linked)
+              const removalWait = await nextWait([linkWait.pid], 'the removal to wait')
+              expect(removalWait.locktype).toBe('transactionid')
+
+              await identities.commit()
+              expect(await (linkAhead ? linking : removing)).toBe(linkAhead ? answer : 'true')
+              const heldBack = await nextWait([], 'the call that is held back')
+              expect(heldBack.blockers).toEqual([behind.pid])
+              expect(heldBack.pid === removalWait.pid).toBe(linkAhead)
+              await behind.commit()
+
+              expect(await Promise.all([linking, removing])).toEqual([answer, 'true'])
+              expect(await identitiesAtRest()).toEqual(['member code admin_removal'])
+              expect(await accountsAtRest(medium)).toEqual(accounts)
+              expect(await sendMessage(medium)).toBe('refused 403')
+            } finally {
+              lookupHold!.release()
+              for (const holder of holders) await holder.rollback()
+              await linking
+              await removing
             }
           }
         )
@@ -1043,8 +1141,8 @@ describeRealPostgres(
           {
             held: 'an unlink',
             account: 'active' as const,
-            endReason: 'admin_removal',
-            endedBy: 'an admin removal',
+            endReason: 'user_unlink',
+            endedBy: 'an unlink',
             answer: 'false',
           },
           {
@@ -1064,8 +1162,8 @@ describeRealPostgres(
           {
             held: 'a retire',
             account: 'active' as const,
-            endReason: 'admin_removal',
-            endedBy: 'an admin removal',
+            endReason: 'user_unlink',
+            endedBy: 'an unlink',
             answer: 'retired',
           },
         ]

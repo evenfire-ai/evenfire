@@ -237,9 +237,73 @@ there must also be linked to their Evenfire account. See how that works in
 [Teams](connect-teams.md#confirm-your-teams-identity) and
 [Telegram](connect-telegram.md#confirm-your-telegram-identity).
 
-**Keep one person out of an open channel.** Revoke the agent on the agent's
-**Access** tab. If the person also has the agent through a team, they keep it
-until they leave that team or you revoke the team's access.
+**Keep one person out of an open channel.** Exclude the person. An exclusion
+covers one Slack workspace, one Teams tenant, Telegram, or all of them, and it
+lasts until an administrator reverts it. While it lasts, the agents answer none
+of the person's messages there, a new link by email or with a code is refused,
+approval buttons do nothing and no notification is sent. Giving the person an
+agent, adding them to a list or opening a channel again does not let them in.
+They keep their agents in the Desktop App.
+
+- **From the Control UI:** open the person's page, tab **Linked accounts**, and
+  choose **Revoke** on an account, or **Remove** on an identity without a
+  conversation. This ends every link the person has in that Slack workspace or
+  Teams tenant, or in Telegram, and excludes them from it.
+- **Through the API,** also for a person who has no link yet:
+  `POST /api/v1/admin/users/<user id>/external-channel-exclusions`, with one of
+  these scopes in the body `{ "scope": ... }`:
+  - `{ "kind": "all_channels" }`
+  - `{ "kind": "slack_workspace", "providerScopeId": "<workspace id>" }`
+  - `{ "kind": "teams_tenant", "providerScopeId": "<tenant id>" }`
+  - `{ "kind": "telegram" }`
+
+  The API needs the session cookie of an administrator. The
+  [login command](../deploy/workflow-recipes-guide.md#install-a-workflowrecipe-from-the-api-direct)
+  stores it in a file that the next calls send.
+
+While the exclusion lasts, two kinds of account are refused for other members
+too: the Slack and Teams accounts that were last linked to the person, and every
+Telegram account they have linked. If another member uses one of those Telegram
+accounts now, the exclusion ends that member's link too. A person who has never
+linked an account is
+recognized by the email that Slack or Teams reports. Telegram reports none, so a
+Telegram account the person never linked is answered as an account that is not
+linked.
+
+An exclusion follows the person's Evenfire account and the accounts linked to it.
+It does not cover these cases:
+
+- **A Slack or Teams account that is linked to another member now.** The link
+  stays, and the agents answer that account as the other member. To end it,
+  revoke it on the other member's page, which also excludes that member.
+- **An excluded person who has never linked an account** and sends a code that
+  another member gave them. The account is linked to that member, and the agents
+  answer it as that member.
+- **A Telegram account whose link was deleted** before the exclusion. Nothing
+  records that it was the person's.
+
+**Give the account to another member.** While the person who last had a Slack or
+Teams account is excluded, a code from any other member fails there with "Check
+that the code is active and try again". Revert that person's exclusion first. The
+same applies after you choose **Revoke** to free the account. If you do not know
+who it was, the control-api log says it: look for `link code refused`, where
+`lastHolderUserId` is that person's user id.
+
+An exclusion does not stop work that is already running, but the person does not
+get its answer. Scheduled tasks that they created from Slack, Teams or Telegram
+keep running and keep posting their results to that conversation.
+
+**Let the person in again.** The Control UI does not show the exclusions. List
+them with `GET /api/v1/admin/users/<user id>/external-channel-exclusions`, and
+revert each one that applies with `DELETE` on the same path followed by
+`/<exclusion id>`. The list has at most 100 exclusions, the active ones first;
+`"truncated": true` means that there are more. Reverting restores no link. The
+person links again with a code, or with their next Slack or Teams message when
+email linking can link them.
+
+**Take one agent from a person.** Revoke the agent on the agent's **Access**
+tab. If the person also has the agent through a team, they keep it until they
+leave that team or you revoke the team's access.
 
 **Give the agent to few people again.** Restricting or deleting a channel takes
 the agent from nobody, and neither does removing a person from a channel's
@@ -369,7 +433,7 @@ that an email lookup did not link, with its result.
 |---|---|
 | "Not eligible for email linking: …" | The provider's answer cannot be used, for one of the reasons in the text. A person with an Evenfire account can link with a code. |
 | "No single active Evenfire user with this email" | Create the member, or correct the email of the member. When two members have the same email, change one of them. A member can also link with a code. |
-| "Matched an Evenfire user who could not use this channel" | Give that person the agent and, when the channel uses a list, add them to it. |
+| "Matched an Evenfire user who could not use this channel" | Give that person the agent and, when the channel uses a list, add them to it. If an administrator excluded them, revert the exclusion. |
 
 This is not a list of everyone who was refused. It leaves out, for example, the
 senders of Telegram, the ones whose lookup failed or was paused, all of them when
@@ -386,7 +450,9 @@ There is no "deactivate" for members. The options are:
   removed first. If the member was the only person on some teams, you can tick
   **Delete empty teams too**. The account is hard-deleted, or kept as a
   retired record if it was ever linked to a control admin. Its linked accounts
-  are disabled either way.
+  are disabled either way. A hard delete also deletes the person's
+  [exclusions](#agent-access-through-external-channels): if you invite them
+  again, exclude them again.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with
   no active members, and returns `team_not_empty` otherwise. Remove or delete
   its members first. A team referenced by workflow audit history is kept, and

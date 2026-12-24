@@ -189,28 +189,34 @@ describe('provider message authorization over the recorded resolve answers', () 
     })
   })
 
-  it('an access-denied answer is unresolved and its revoke names the receiving CommunicationChannel', async () => {
-    answer = recordedAnswer('matched user without access to the receiving channel')
+  it.each([
+    ['matched user without access to the receiving channel'],
+    ['key disabled by an admin removal'],
+  ])(
+    'a %s answer is unresolved and its revoke names the receiving CommunicationChannel',
+    async caseName => {
+      answer = recordedAnswer(caseName)
 
-    await expect(
-      handleProviderMessageAuthorization({ providerIdentity: identity })
-    ).resolves.toEqual({
-      authorized: false,
-      reason: 'unresolved',
-      noticeReason: 'missing_channel_grant',
-    })
+      await expect(
+        handleProviderMessageAuthorization({ providerIdentity: identity })
+      ).resolves.toEqual({
+        authorized: false,
+        reason: 'unresolved',
+        noticeReason: 'missing_channel_grant',
+      })
 
-    expectOneResolveRequest()
-    expect(reconcile).toHaveBeenCalledTimes(1)
-    expect(reconcile.mock.calls[0]![0]).toStrictEqual({
-      medium: 'slack',
-      workspaceOrTargetKey: 'T_ROUND_TRIP',
-      providerUserId: 'U_ROUND_TRIP',
-      channelScope: 'C_ROUND_TRIP',
-      liveLinkedUserId: null,
-      communicationChannelRef: 'channels/round-trip-slack-a',
-    })
-  })
+      expectOneResolveRequest()
+      expect(reconcile).toHaveBeenCalledTimes(1)
+      expect(reconcile.mock.calls[0]![0]).toStrictEqual({
+        medium: 'slack',
+        workspaceOrTargetKey: 'T_ROUND_TRIP',
+        providerUserId: 'U_ROUND_TRIP',
+        channelScope: 'C_ROUND_TRIP',
+        liveLinkedUserId: null,
+        communicationChannelRef: 'channels/round-trip-slack-a',
+      })
+    }
+  )
 
   it('a first email match is authorized and reconciles with the live user', async () => {
     answer = recordedAnswer('first email match')

@@ -300,7 +300,8 @@ confirmed with a code is not checked.
 
 **Otherwise, link the account once with a code before trying to chat.** You need
 a code when your Teams email differs from your Evenfire email or Teams reports
-none, when you are a guest, or when you or an administrator removed the link.
+none, when you are a guest, or when you removed the link. If an administrator
+removed it, ask them to let you in again first.
 Until the account is linked, the agent will not act on your messages.
 
 1. Open **Profile UI > Settings > Social channels > Teams** and choose
@@ -393,6 +394,10 @@ loaded, **Remove** is refused and the list reloads; the link is then removed
 with that conversation: **Delete connection** in the Profile UI or **Revoke** in
 the Control UI, either of which ends the link for every conversation of that
 tenant. Retiring the user ends it as well.
+
+A removal by an administrator also excludes the person from the tenant: neither
+the email nor a code links them again until an administrator
+[reverts the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
 ## Talk to the agent
 

@@ -94,7 +94,7 @@ function buildLaneObjects(
           ...(key === 'A' ? { readableExternalBots: contextExternalBots } : {}),
         },
         // The identity scenarios' channel, then one channel per context-read
-        // scenario (M1-M4), each for the same person.
+        // scenario (M1-M6), each for the same person.
         slack: [channelId, ...contextChannelIds].map(id => ({
           channelId: id,
           workspaceId: teamId,

@@ -310,17 +310,17 @@ const ADDRESSED_NOTICE_LIMIT = 5
 /**
  * Sent on Slack and Teams when mcp-host answers `missing_channel_grant`, which it
  * does for every `communication_channel_access_denied` of control-api: a known
- * person without access to this conversation, or a Host or channel that does not
- * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_PUBLIC instead: there
+ * person without access to this conversation, one an administrator excluded, or
+ * a Host or channel that does not serve it. Telegram sends UNRESOLVED_NOTICE_COPY_PUBLIC instead: there
  * control-api can deny access after it found a linked account, so this text
  * could tell a group that the sender's account is linked.
  */
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."
 // Slack: one notice for every sender without a linked account here (no matching
-// email, not linked, or removed); it names no email address. Teams recognizes a
-// linked organization account automatically first, and then names the profile
-// button that links one.
+// email, not linked, or unlinked by the person); it names no email address. Teams
+// recognizes a linked organization account automatically first, and then names the
+// profile button that links one.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
   'If you have an Evenfire account, link this Slack account from your Evenfire ' +
@@ -3257,15 +3257,16 @@ export class ChannelReader {
         }
         let slackNames: SlackDeliveryNames | null = null
 
-        // Slack context read (PR11): a mention outside a 1:1 DM reads its thread
-        // or channel before the hand-off. A failed read ends the message here:
-        // no turn runs without the context it asked for. The Slack hand-off
-        // builder (`slackMessageFromHandoff`) refuses a body without the target,
-        // the workspace id or the message ts, so every Slack message it returns
-        // carries all three; only a hand-built message can lack them.
+        // Slack context read (PR11): outside a 1:1 DM, a message in a thread reads
+        // that thread before the hand-off, and a mention outside a thread reads the
+        // channel. A failed read ends the message here: no turn runs without its
+        // context. The Slack hand-off builder (`slackMessageFromHandoff`) refuses a
+        // body without the target, the workspace id or the message ts, so every
+        // Slack message it returns carries all three; only a hand-built message can
+        // lack them.
+        const mentioned = msg.mentionedTargetBot === true
         if (
           msg.channelType === 'slack' &&
-          msg.mentionedTargetBot === true &&
           msg.providerIdentity?.providerTarget &&
           typeof msg.providerIdentity.providerWorkspaceId === 'string' &&
           msg.slackMessageTs
@@ -3275,7 +3276,7 @@ export class ChannelReader {
             inboundThreadTs: msg.slackInboundThreadTs,
             messageTs: msg.slackMessageTs,
           })
-          if (readKind !== 'none') {
+          if (readKind === 'thread' || (readKind === 'channel' && mentioned)) {
             const read = await readSlackContext(
               {
                 kind: readKind,
@@ -3307,10 +3308,15 @@ export class ChannelReader {
                 providerEventKey,
                 detail: read.detail,
               })
-              await this.sendReply(msg, slackContextFailureReplyText(read.reason))
+              await this.sendReply(msg, slackContextFailureReplyText(read.reason, mentioned))
               continue
             }
-            runtimeMsg = { ...runtimeMsg, channelContext: read.channelContext }
+            runtimeMsg = {
+              ...runtimeMsg,
+              channelContext: mentioned
+                ? read.channelContext
+                : { ...read.channelContext, unmentioned: true },
+            }
             slackNames = read.names
           }
         }
