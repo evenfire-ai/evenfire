@@ -352,10 +352,14 @@ export async function verifySlackTargetSignature(
       channelNamespace: readString(body.channelNamespace),
     }
     // Checked before the identity request is looked at, so every Slack payload needs them.
-    const incomplete = refuseIncompleteTarget('control-api slack target signature verify', params.targetId, {
-      hostRef: target.hostRef,
-      communicationChannelRef: target.communicationChannelRef,
-    })
+    const incomplete = refuseIncompleteTarget(
+      'control-api slack target signature verify',
+      params.targetId,
+      {
+        hostRef: target.hostRef,
+        communicationChannelRef: target.communicationChannelRef,
+      }
+    )
     if (incomplete) {
       outcome = 'refused_target'
       refusal = { status: incomplete.status, error: incomplete.error }
@@ -664,6 +668,11 @@ async function postProviderTargetProxy(
   return { ok: true, ts: responseBody.ts ?? null, id: responseBody.id ?? null }
 }
 
+/**
+ * Posts a notice in Slack through control-api, which marks it with its kind for the
+ * later reads of the conversation. A control-api from before `noticeKind` ignores the
+ * field and marks every notice as an approval decision.
+ */
 export function sendSlackTargetMessage(
   cfg: ReaderConfig,
   params: {
@@ -671,6 +680,8 @@ export function sendSlackTargetMessage(
     channelId: string
     text: string
     threadTs?: string | null
+    /** `sender_notice`: about a message that did not reach the agent. */
+    noticeKind: 'approval_decision' | 'sender_notice'
   }
 ): Promise<SlackTargetMessageResult> {
   return postProviderTargetProxy(
@@ -683,6 +694,7 @@ export function sendSlackTargetMessage(
       channelId: params.channelId,
       text: params.text,
       ...(params.threadTs ? { threadTs: params.threadTs } : {}),
+      noticeKind: params.noticeKind,
     }
   ) as Promise<SlackTargetMessageResult>
 }

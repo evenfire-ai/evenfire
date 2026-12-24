@@ -29,7 +29,8 @@ vi.hoisted(() => {
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const SENDER_ID = MEMBER_IDS[0]
-const PLAIN = { mentionedTargetBot: false }
+/** A top-level message without a mention: no read. */
+const PLAIN = { mentionedTargetBot: false, threadTs: null }
 
 function ids(prefix: string, count: number): string[] {
   return Array.from({ length: count }, (_, index) => `U0${prefix}${1000 + index}`)
@@ -78,13 +79,16 @@ describe('the calls of one delivery', () => {
     )
   })
 
-  it('20 account checks leave exactly 30 name calls', async () => {
+  it.each([
+    ['a mention', true],
+    ['a reply without a mention', false],
+  ])('%s: 20 account checks leave exactly 30 name calls', async (_name, mentionedTargetBot) => {
     const people = ids('UNLINKED', 20)
     threadOf(people)
     const mentioned = ids('MENTIONED', 60)
     const { deliver } = await namesReader()
 
-    const message = (await deliver({ content: mention(mentioned) }))!
+    const message = (await deliver({ content: mention(mentioned), mentionedTargetBot }))!
 
     expect(checks()).toHaveLength(20)
     // The sender, then the mentions of the message in their order, which leave no

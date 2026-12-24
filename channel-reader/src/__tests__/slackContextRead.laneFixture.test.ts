@@ -1,5 +1,5 @@
 /**
- * PR11 E2E-0, M1-M4: the Slack bot identity lane's context fixtures
+ * PR11 E2E-0, M1-M6: the Slack bot identity lane's context fixtures
  * (scripts/e2e/fake-slack-provider/envelopes.json), replayed without a cluster.
  * The lane's fake Slack provider (`server.cjs` `serve`) answers over HTTP; a
  * real SlackAdapter per app, with the real Slack WebClient rooted at the fake,
@@ -71,6 +71,7 @@ type ExpectedContext = {
   authors: unknown[]
   omittedOutside: number
   omittedEarlier: number
+  unmentioned?: true
 }
 type Scenario = {
   name: string
@@ -85,6 +86,7 @@ type Scenario = {
     conversation: SlackConversation | null
   }
   expectReadFailure?: string
+  expectReplyAsk?: 'message'
   expectSlackCalls?: { history: number; replies: number; usersInfo: string[] }
 }
 type Fixture = {
@@ -108,6 +110,7 @@ type FakeProvider = {
   ): Delivery['payload']
   slackProviderEventId(payload: Delivery['payload']): string
   replyClass(text: string): string
+  replyAsk(text: string): 'message' | undefined
 }
 
 const LANE_DIR = resolve(__dirname, '../../../scripts/e2e/fake-slack-provider')
@@ -160,8 +163,16 @@ function laneDirectory(app: AppKey): ContextSendersDirectory {
   }
 }
 
-/** The lane-witness shape of a forwarded context (slack-api-redirect.mjs). */
-function witnessContext(context: SlackChannelContextV1): ExpectedContext {
+/** Whether the event mentions the app that got it, as the reader tells channel-reader. */
+function mentionsApp(read: ReadOutcome): boolean {
+  return read.event.text.includes(`<@${fixture.apps[read.app].botUserId}>`)
+}
+
+/**
+ * The lane-witness shape of a forwarded context (slack-api-redirect.mjs);
+ * `main.ts` adds `unmentioned` to what `readSlackContext` returns.
+ */
+function witnessContext(context: SlackChannelContextV1, mentioned: boolean): ExpectedContext {
   return {
     scope: context.scope,
     authors: context.messages.map(message =>
@@ -171,6 +182,7 @@ function witnessContext(context: SlackChannelContextV1): ExpectedContext {
     ),
     omittedOutside: context.omittedOutside,
     omittedEarlier: context.omittedEarlier,
+    ...(mentioned ? {} : { unmentioned: true as const }),
   }
 }
 
@@ -230,7 +242,7 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
           inboundThreadTs: event.thread_ts,
           messageTs: event.ts,
         })
-        if (kind === 'none') throw new Error(`${scenario.name}: a mention with no context read`)
+        if (kind === 'none') throw new Error(`${scenario.name}: a hand-off with no context read`)
         const adapter = adapters.get(delivery.app)!
         const senderCalls: SlackContextSendersRequest[] = []
         const logStart = fakeLog.length
@@ -327,7 +339,7 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
       for (const forward of forwards) {
         if (!forward.result.ok) throw new Error('unreachable: filtered on ok')
         const { channelContext, names } = forward.result
-        expect(witnessContext(channelContext)).toEqual(scenario.expectContext)
+        expect(witnessContext(channelContext, mentionsApp(forward))).toEqual(scenario.expectContext)
         // expectNames, and no mention token left in what the model reads.
         if (scenario.expectNames) {
           expect([
@@ -336,7 +348,7 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
           ]).toEqual([scenario.expectNames.sender, ...scenario.expectNames.authors])
           expect(names.conversation()).toEqual(scenario.expectNames.conversation)
         }
-        expect(forward.event.text).toContain('<@')
+        expect(forward.event.text.includes('<@')).toBe(!scenario.expectContext?.unmentioned)
         for (const text of [
           names.replaceMentions(forward.event.text),
           ...channelContext.messages.map(message => message.text),
@@ -352,9 +364,9 @@ describe('the Slack lane context fixtures through readSlackContext', () => {
         expect(failures).toEqual([scenario.expectReadFailure])
         // The reply channel-reader posts (main.ts sendReply), as the fake's chat
         // log classifies it.
-        expect(provider.replyClass(slackContextFailureReplyText(failures[0]!))).toBe(
-          `context_read_failed:${scenario.expectReadFailure}`
-        )
+        const reply = slackContextFailureReplyText(failures[0]!, mentionsApp(reads[0]!))
+        expect(provider.replyClass(reply)).toBe(`context_read_failed:${scenario.expectReadFailure}`)
+        expect(provider.replyAsk(reply)).toBe(scenario.expectReplyAsk)
         expect(reads.flatMap(read => read.senderCalls)).toEqual([])
       } else {
         expect(failures).toEqual([])

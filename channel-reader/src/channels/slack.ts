@@ -1342,9 +1342,19 @@ export class SlackAdapter implements ChannelAdapter {
   }
 
   /** Rejects when Slack refuses the post or the adapter has no client, so the caller can tell. */
-  async sendEphemeral(channelId: string, userId: string, content: string): Promise<void> {
+  async sendEphemeral(
+    channelId: string,
+    userId: string,
+    content: string,
+    threadTs: string | null
+  ): Promise<void> {
     if (!this.client) throw new Error('slack_not_connected')
-    await this.client.chat.postEphemeral({ channel: channelId, user: userId, text: content })
+    await this.client.chat.postEphemeral({
+      channel: channelId,
+      user: userId,
+      text: content,
+      ...(threadTs !== null ? { thread_ts: threadTs } : {}),
+    })
   }
 
   /** A refusal, a rate limit or a timeout rejects with the SDK's error, which carries the code. */

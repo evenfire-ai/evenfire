@@ -96,11 +96,12 @@ describe('the names of a forwarded Slack message', () => {
     expect(message).not.toHaveProperty('mentions')
   })
 
-  it('a channel message that does not mention the bot has names and no context', async () => {
+  it('a top-level channel message that does not mention the bot has names and no context', async () => {
     slackWorkspace.channelsInfo = async id => channel(id, 'board-only', true)
     const { deliver } = await namesReader()
     const message = (await deliver({
       mentionedTargetBot: false,
+      threadTs: null,
       content: 'see <#C0PRIVATE01> from <#C0FIXTURE>',
     }))!
     expect(message.senderName).toBe('Ana López')

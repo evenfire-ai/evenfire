@@ -29,7 +29,8 @@ vi.hoisted(() => {
 })
 
 const SENDER_ID = MEMBER_IDS[0]
-const PLAIN = { mentionedTargetBot: false }
+/** A top-level message without a mention: no read. */
+const PLAIN = { mentionedTargetBot: false, threadTs: null }
 const mention = (...ids: string[]) => ({ ...PLAIN, content: ids.map(id => `<@${id}>`).join(' ') })
 const nameCalls = () => slackWorkspace.asked('users.info', NAME_CLIENT)
 const checks = () => slackWorkspace.asked('users.info', READ_CLIENT)

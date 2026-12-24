@@ -250,7 +250,7 @@ describe('a failed name lookup', () => {
 
   it('an account check Slack did not answer leaves the names to the kept ones', async () => {
     const { deliver } = await namesReader()
-    await deliver({ mentionedTargetBot: false, content: 'first' })
+    await deliver({ mentionedTargetBot: false, threadTs: null, content: 'first' })
     const asked = slackWorkspace.asked('users.info', NAME_CLIENT)
     expect(asked).toEqual([MEMBER_IDS[0]])
     slackWorkspace.usersInfo = async () => {

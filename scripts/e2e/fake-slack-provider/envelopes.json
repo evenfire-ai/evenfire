@@ -1,5 +1,5 @@
 {
-  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. No message here is in a one-to-one DM or is only a mention, and the one thread reply (M2) mentions bot A, so the reader hands a person's message or edit to an app when its text mentions that app's bot in any position or is a text approval command, and ignores it otherwise; it does not read the channel's stored replyOnlyWhenMentioned. An app whose bot is mentioned gets the message twice, as a message and as an app_mention, and the reader hands off both: channel-reader accepts the message once per app and logs an accepted: duplicate line for the other copy. expectAcceptDuplicates is the number of those lines in a scenario, and expectProviderEvents the number of Provider Event: lines. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does. The scenarios named M1-M4 run in their own channels and carry the context-read expectations (expectContext, expectSlackCalls, expectReadFailure) that evaluate.cjs checks against the fake pod log and the lane witness lines; see context. expectForwards is the number of forwards channel-reader sends mcp-host for a scenario whose context read must succeed (one per app whose bot is mentioned). admission is not a scenario: it is the synthetic message of the second person (admission.userId), which `server.cjs admission` sends one at a time to one app, with its own ids per message; the lane gives that person an email of its own for each run.",
+  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}. No message here is in a one-to-one DM or is only a mention, and of the thread replies M2 mentions bot A while M5 and M6 mention nobody in a thread bot A started, so the reader hands a person's message or edit to an app when its text mentions that app's bot in any position, is a text approval command or replies in a thread that app follows alone (its bot wrote the first post), and ignores it otherwise; it does not read the channel's stored replyOnlyWhenMentioned. An app whose bot is mentioned gets the message twice, as a message and as an app_mention, and the reader hands off both: channel-reader accepts the message once per app and logs an accepted: duplicate line for the other copy. expectAcceptDuplicates is the number of those lines in a scenario, and expectProviderEvents the number of Provider Event: lines. workspace.users gives the email users.info answers per user id, and each app's scopes are the x-oauth-scopes header its auth.test answer carries; users.info omits the email for an app without users:read.email, as Slack does. The scenarios named M1-M6 run in their own channels and carry the context-read expectations (expectContext, expectSlackCalls, expectReadFailure) that evaluate.cjs checks against the fake pod log and the lane witness lines; see context. expectForwards is the number of forwards channel-reader sends mcp-host for a scenario whose context read must succeed (one per app whose bot is mentioned). admission is not a scenario: it is the synthetic message of the second person (admission.userId), which `server.cjs admission` sends one at a time to one app, with its own ids per message; the lane gives that person an email of its own for each run.",
   "fixtureEpochSeconds": 1700000000,
   "workspace": {
     "teamId": "T00000001",
@@ -2306,6 +2306,291 @@
       ]
     },
     {
+      "name": "M5 a reply without a mention in a followed thread reads the thread",
+      "expectNames": {
+        "sender": "Lane Person",
+        "authors": [
+          "fake_bot_a",
+          "Reply Member"
+        ],
+        "channels": [],
+        "lookups": ["U00000001", "U0000000A"],
+        "conversation": { "kind": "channel", "name": "c0ctx0005" },
+        "mentions": {
+          "own": [],
+          "read": []
+        }
+      },
+      "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 0,
+      "expectForwards": 1,
+      "expectContext": {
+        "scope": "thread",
+        "authors": [
+          [
+            "this_bot",
+            "U0000000A",
+            true
+          ],
+          [
+            "workspace_member",
+            "U5FULL"
+          ]
+        ],
+        "omittedOutside": 0,
+        "omittedEarlier": 0,
+        "unmentioned": true
+      },
+      "expectSlackCalls": {
+        "history": 0,
+        "replies": 1,
+        "usersInfo": [
+          "U5FULL"
+        ]
+      },
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000264.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c5",
+              "text": "m5 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx05",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "m5 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0005",
+              "event_ts": "1700000264.000100",
+              "thread_ts": "1700000262.000100",
+              "parent_user_id": "U0000000A",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000032",
+            "event_time": 1700000264,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMENUWDAwMDUifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000264.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c5",
+              "text": "m5 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx05",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "m5 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0005",
+              "event_ts": "1700000264.000100",
+              "thread_ts": "1700000262.000100",
+              "parent_user_id": "U0000000A",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000033",
+            "event_time": 1700000264,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMENUWDAwMDUifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "M6 a refused thread read asks for the message again, not for a mention",
+      "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 0,
+      "expectForwards": 0,
+      "expectReadFailure": "missing_scope",
+      "expectReplyAsk": "message",
+      "expectSlackCalls": {
+        "history": 0,
+        "replies": 1,
+        "usersInfo": []
+      },
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000267.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c6",
+              "text": "m6 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx06",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "m6 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0006",
+              "event_ts": "1700000267.000100",
+              "thread_ts": "1700000266.000100",
+              "parent_user_id": "U0000000A",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000034",
+            "event_time": 1700000267,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMENUWDAwMDYifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000267.000100",
+              "client_msg_id": "00000000-0000-4000-8000-0000000000c6",
+              "text": "m6 context read",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "ctx06",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "m6 context read"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C0CTX0006",
+              "event_ts": "1700000267.000100",
+              "thread_ts": "1700000266.000100",
+              "parent_user_id": "U0000000A",
+              "channel_type": "channel"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000035",
+            "event_time": 1700000267,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMENUWDAwMDYifQ"
+          }
+        }
+      ]
+    },
+    {
       "name": "M4 a history read refused with missing_scope fails closed",
       "expectProviderEvents": 1,
       "expectAcceptDuplicates": 1,
@@ -2492,12 +2777,13 @@
     }
   ],
   "context": {
-    "description": "What the fake answers to conversations.history, conversations.replies, users.info and conversations.info for the context read channel-reader makes before it forwards a mention, and for its name lookups (PR11). channels: per channel id, history (newest first, the trigger included, as Slack returns it), threads (per root ts, oldest first, root and trigger included), generatedHistory (count posts, one per generated user, the first user oldest, one second apart from firstTs, served after history) or error (the Slack error every read of the channel gets). Timestamps are shifted with the run epoch like the envelopes. users: the users.info answer per id: full_member (team_id the workspace), guest (is_restricted), single_channel_guest (is_restricted and is_ultra_restricted), slack_connect (team_id connectTeamId), deleted, bot (is_bot), not_found (user_not_found). generatedUsers: prefix plus a two-digit index, 1..count, one kind each. names: the profile.display_name per id; an id without one answers an empty name. conversations.info answers the name of a channel, or its id in lower case when it has none. readableExternalBots is the allowlist the lane sets on app A's channel. C00000001, the channel of the seven identity scenarios, has an empty history: those mentions forward with an empty context.",
+    "description": "What the fake answers to conversations.history, conversations.replies, users.info and conversations.info for the context read channel-reader makes before it forwards a mention or a reply in a thread, and for its name lookups (PR11). channels: per channel id, history (newest first, the trigger included, as Slack returns it), threads (per root ts, oldest first, root and trigger included), generatedHistory (count posts, one per generated user, the first user oldest, one second apart from firstTs, served after history) or error (the Slack error every read of the channel gets). Timestamps are shifted with the run epoch like the envelopes. users: the users.info answer per id: full_member (team_id the workspace), guest (is_restricted), single_channel_guest (is_restricted and is_ultra_restricted), slack_connect (team_id connectTeamId), deleted, bot (is_bot), not_found (user_not_found). generatedUsers: prefix plus a two-digit index, 1..count, one kind each. names: the profile.display_name per id; an id without one answers an empty name. conversations.info answers the name of a channel, or its id in lower case when it has none. readableExternalBots is the allowlist the lane sets on app A's channel. C00000001, the channel of the seven identity scenarios, has an empty history: those mentions forward with an empty context.",
     "connectTeamId": "T00000002",
     "names": {
       "U1FULL": "Full Member",
       "U1EXTBOT": "Status Bot",
-      "U2FULL": "Thread Owner"
+      "U2FULL": "Thread Owner",
+      "U5FULL": "Reply Member"
     },
     "users": {
       "U1FULL": "full_member",
@@ -2508,7 +2794,8 @@
       "U1GONE": "not_found",
       "U1EXTBOT": "bot",
       "U2FULL": "full_member",
-      "U2GUEST": "guest"
+      "U2GUEST": "guest",
+      "U5FULL": "full_member"
     },
     "generatedUsers": [
       {
@@ -2654,6 +2941,37 @@
         }
       },
       "C0CTX0004": {
+        "error": "missing_scope"
+      },
+      "C0CTX0005": {
+        "threads": {
+          "1700000262.000100": [
+            {
+              "type": "message",
+              "user": "U0000000A",
+              "text": "m5 thread root by bot A",
+              "ts": "1700000262.000100",
+              "thread_ts": "1700000262.000100",
+              "bot_id": "B0000000A"
+            },
+            {
+              "type": "message",
+              "user": "U5FULL",
+              "text": "m5 reply by a full member",
+              "ts": "1700000263.000100",
+              "thread_ts": "1700000262.000100"
+            },
+            {
+              "type": "message",
+              "user": "U00000001",
+              "text": "m5 context read",
+              "ts": "1700000264.000100",
+              "thread_ts": "1700000262.000100"
+            }
+          ]
+        }
+      },
+      "C0CTX0006": {
         "error": "missing_scope"
       }
     }

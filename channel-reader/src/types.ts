@@ -542,8 +542,17 @@ export interface ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<void>
 
-  /** Slack and Teams: post a message visible solely to `userId`. Rejects when it was not posted. */
-  sendEphemeral?(channelId: string, userId: string, content: string): Promise<void>
+  /**
+   * Slack and Teams: post a message visible solely to `userId`. Rejects when it was not posted.
+   * `threadTs` is the ts of the Slack thread's root, or null for the channel itself. Teams gets
+   * null: its `channelId` already names the thread.
+   */
+  sendEphemeral?(
+    channelId: string,
+    userId: string,
+    content: string,
+    threadTs: string | null
+  ): Promise<void>
 
   /**
    * Slack only: set the status Slack shows in a thread while a run works.

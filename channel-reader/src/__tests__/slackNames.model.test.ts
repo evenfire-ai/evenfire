@@ -398,7 +398,7 @@ class Real {
       providerChannelId: CONVERSATIONS[conversation]!,
       providerEventId: delivery.eventId,
       providerMessageTs: `${1764600000 + this.deliveries.length}.000000`,
-      threadTs: ROOT_TS,
+      threadTs: read ? ROOT_TS : null,
       responseThreadTs: null,
       providerTarget: {
         hostRef: 'test-host',
@@ -547,7 +547,7 @@ async function checkAtRest(real: Real): Promise<void> {
     const labels = new Map([[message.sender, message.senderName!]])
     if (!delivery.read) {
       checkLabels(real, tag, labels)
-      if (message.channelContext) real.violations.push(`${tag}: a context without a mention`)
+      if (message.channelContext) real.violations.push(`${tag}: a context without a read`)
       continue
     }
     real.count('read forwarded')

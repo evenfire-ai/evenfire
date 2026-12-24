@@ -418,9 +418,10 @@ sub admission_message {
   $log .= qq({"level":"warn","msg":"slack_context_read_failed","reason":"slack_unavailable","channelId":"C00000001"}\n)
     if $outcome eq 'read-failed';
   if ($outcome eq 'refused') {
-    # One notice per cause, app, person and conversation in 24 hours.
-    my $notice = ($state->{admissionNotice} // {})->{$number} // !$admission->{notices};
-    $admission->{notices} .= qq({"event":"chat.postEphemeral","app":"A","ok":true,"user":"U00000002"}\n) if $notice;
+    # One notice for each refused message: they all mention the bot, and the phase
+    # sends fewer than the hourly limit. A case sets another number.
+    my $notices = ($state->{admissionNotices} // {})->{$number} // 1;
+    $admission->{notices} .= qq({"event":"chat.postEphemeral","app":"A","ok":true,"user":"U00000002"}\n) x $notices;
     $log .= "[Main] Ignoring unauthorized slack message from U00000002 in C00000001\n";
   }
   $admission->{log} .= $log;

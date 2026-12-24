@@ -35,7 +35,8 @@ https.request = function (options, ...rest) {
 //     sender ids asked and the classification answered;
 //   /v1/runtime/messages -> lane_runtime_message: the provider event id, the
 //     channel, mcp-host's HTTP status and success flag, and the channelContext
-//     shape (scope, [author, authorId, root] per message, the omitted counts).
+//     shape (scope, [author, authorId, root] per message, the omitted counts,
+//     and `unmentioned` when channel-reader sent it).
 // Ids and counts only, never message text. The request goes out unchanged and
 // the caller gets mcp-host's own response: the wrapper reads a clone of it.
 const LANE_WITNESS_PATHS = new Map([
@@ -114,6 +115,7 @@ function runtimeMessageWitness(request, answer) {
               : null,
             omittedOutside: context.omittedOutside,
             omittedEarlier: context.omittedEarlier,
+            unmentioned: context.unmentioned,
           }
         : null,
   }

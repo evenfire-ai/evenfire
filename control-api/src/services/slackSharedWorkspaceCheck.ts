@@ -29,10 +29,12 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  * (`checkAttachedSlackApp`, with the bot token that Secret holds). The token
  * is compared with every other Slack channel of the same namespace, through
  * the Secret its ref names, else `cc-<name>-credentials`
- * (`slackChannelSecretName`). Every other save makes no Slack call: a token
- * sent to a channel with Slack off is stored unchecked, and a channel with
- * Slack off is never compared. A create or a PUT of a channel must carry a
- * `spec` object (422 otherwise).
+ * (`slackChannelSecretName`). This check makes no Slack call for any other
+ * save: a token sent to a channel with Slack off is stored unchecked, and a
+ * channel with Slack off is never compared. A save that opens a Slack channel
+ * to everyone asks Slack for the app's email permission on its own
+ * (`slackEmailPermissionForOpening.ts`). A create or a PUT of a channel must
+ * carry a `spec` object (422 otherwise).
  *
  * Sharings these checks do not see:
  * - a token stored before this check existed, or by anything other than the
@@ -87,7 +89,7 @@ function isNotFound(err: unknown): boolean {
  * `slackChannelSecretName`: the name the spec stores, else
  * `cc-<name>-credentials`.
  */
-async function readSlackBotToken(
+export async function readSlackBotToken(
   gateway: K8sGateway,
   secretName: string | null,
   namespace: string
@@ -342,7 +344,7 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
  * `service_unavailable`, `ratelimited`, a workspace migration, and errors the
  * table does not list) says nothing about which app the token belongs to.
  */
-const TOKEN_VERDICT_ERRORS: ReadonlySet<string> = new Set([
+export const TOKEN_VERDICT_ERRORS: ReadonlySet<string> = new Set([
   'invalid_token_format',
   'invalid_auth',
   'not_authed',
