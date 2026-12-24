@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import {
   ACCESS_BASE_CHANGED,
   CHANNEL_CHANGED_WHILE_SAVING,
+  CHANNEL_GONE,
   EVERYONE_CHANGE_NOT_PROCESSED,
   accessSubjectsNotFoundText,
   grantedEveryoneText,
@@ -11,6 +12,7 @@ import {
 import { formatApiError } from '../api'
 import { type ChannelSaveAnswer, NEW_CHANNEL_ACCESS } from '../communicationChannelAccess'
 import {
+  channelNameRefusalText,
   channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
@@ -159,6 +161,64 @@ describe('what the page makes of the answers of a channel access save', () => {
       body: { error: `credentials["${key}"] must be a string` },
     })
     expect(channelRefusalText(invalid, false)).toBeNull()
+  })
+
+  it.each([
+    // `K8sNotFoundError`, control-api/src/services/resourceService.ts.
+    'communicationchannels/sales not found in namespace channels',
+    // The Kubernetes API, when the channel is deleted during the write.
+    'communicationchannels.clerum.io "sales" not found',
+  ])('says that the channel is gone: %s', error => {
+    expect(channelRefusalText(caught({ status: 404, body: { error } }), false)).toBe(CHANNEL_GONE)
+  })
+
+  it('does not say that the channel is gone for the 404 of something else', () => {
+    for (const error of [
+      'credentials_secret_not_found',
+      'secrets "cc-sales-credentials" not found',
+      'namespaces "channels" not found',
+    ]) {
+      expect(channelRefusalText(caught({ status: 404, body: { error } }), false)).toBeNull()
+    }
+  })
+
+  it.each([
+    [
+      'an agent that is gone',
+      [{ field: 'spec.hostRef', message: 'agent "agent-a" does not exist' }],
+      'Agent "agent-a" does not exist. Choose another agent and save again.',
+    ],
+    [
+      'several fields',
+      [
+        { field: 'spec.a', message: 'first is required' },
+        { field: 'spec.b', message: 'Second is wrong.' },
+      ],
+      'First is required. Second is wrong.',
+    ],
+    ['a list without messages', [{ field: 'spec.a' }, null], null],
+    ['no list', undefined, null],
+  ])('reads the field errors of a 422: %s', (_case, errors, text) => {
+    const error = caught({ status: 422, body: { errors } })
+    expect(channelWriteErrorText(error, (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME, true)).toBe(
+      text
+    )
+  })
+
+  it.each(['secrets "cc-sales-credentials"', 'communicationchannels.clerum.io "sales"'])(
+    'reads that the name of a new channel is in use: %s',
+    resource => {
+      const taken = caught({ status: 409, body: { error: `${resource} already exists` } })
+      expect(channelNameRefusalText(taken, 'sales')).toBe(
+        'A channel named "sales" already exists. Choose another name in the Channel step.'
+      )
+    }
+  )
+
+  it('does not read another refusal as a name in use', () => {
+    for (const answer of Object.values(contract.refusals)) {
+      expect(channelNameRefusalText(caught(answer), 'sales')).toBeNull()
+    }
   })
 
   it('reads that the access change was processed and who got the agent', () => {

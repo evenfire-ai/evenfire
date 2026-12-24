@@ -114,6 +114,14 @@ export function accessSubjectsNotFoundText(names: string[]): string {
 export const CHANNEL_CHANGED_WHILE_SAVING =
   'This channel changed while it was being saved. Save again.'
 
+export const CHANNEL_GONE = 'This channel no longer exists. Go back to the External Channels list.'
+
+export const CHANNEL_NAME_TOO_LONG = 'Channel name can have at most 63 characters.'
+
+export function channelNameTakenText(name: string): string {
+  return `A channel named "${name}" already exists. Choose another name in the Channel step.`
+}
+
 export const SAVE_MAY_BE_INCOMPLETE =
   "Reload the page to see the channel's access and who has the agent before saving again."
 

@@ -218,6 +218,29 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
     vi.unstubAllEnvs()
   })
 
+  it('stays in the first step when the name has more than 63 characters', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await waitFor(() => {
+      expect(screen.queryByText('Loading agents...')).not.toBeInTheDocument()
+    })
+    const name = screen.getByPlaceholderText(/channel-name/i)
+    fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
+    fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
+    fireEvent.change(name, { target: { value: 'a'.repeat(64) } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(screen.getByText('Channel name can have at most 63 characters.')).toBeVisible()
+
+    fireEvent.change(name, { target: { value: 'a'.repeat(63) } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(
+      await screen.findByRole('button', { name: 'Communication channel provider' })
+    ).toBeVisible()
+  })
+
   it('shows provider-scoped credentials without route or Email controls', async () => {
     render(
       <ToastProvider>
@@ -1589,6 +1612,12 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       () => apiError(422, { error: 'access_subject_not_found', userIds: ['u1'], teamIds: [] }),
       'The channel was not saved',
       'Person u1 is no longer active or was deleted. Remove them from the list and save again.',
+    ],
+    [
+      'names a channel name that is in use',
+      () => apiError(409, { error: 'secrets "cc-ops-bot-credentials" already exists' }),
+      'The channel was not saved',
+      'A channel named "my-channel" already exists. Choose another name in the Channel step.',
     ],
     [
       'does not claim a result after a server error',

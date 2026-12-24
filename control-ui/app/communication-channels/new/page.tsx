@@ -20,6 +20,7 @@ import { IconBroadcast } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { Button } from '@components/ui'
 import {
+  CHANNEL_NAME_TOO_LONG,
   CHANNEL_SAVE_TITLES,
   CREATE_AND_GIVE_ACCESS,
   CREATE_MAY_BE_INCOMPLETE,
@@ -49,12 +50,13 @@ import {
 } from '@lib/communicationChannelProviders'
 import {
   type ChannelSaveError,
+  channelNameRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
   unprocessedAccessText,
 } from '@lib/communicationChannelSave'
 import type { CommunicationChannelItem } from '@lib/communicationChannels'
-import { toKebabCase } from '@lib/string'
+import { isValidResourceSlug, toKebabCase } from '@lib/string'
 import { teamsAppNameError } from '@lib/teamsSetup'
 
 type ChannelProvider = CommunicationChannelProvider
@@ -252,6 +254,10 @@ export default function CreateCommunicationChannelPage() {
       setError('Channel name is required.')
       return false
     }
+    if (!isValidResourceSlug(normalizedChannelName)) {
+      setError(CHANNEL_NAME_TOO_LONG)
+      return false
+    }
     if (normalizedChannelName !== channelName) setChannelName(normalizedChannelName)
     if (!access.hostRef.trim()) {
       setError('Agent is required.')
@@ -404,6 +410,7 @@ export default function CreateCommunicationChannelPage() {
       setError({
         outcome: channelWriteFailure(createError) === 'unknown' ? 'maybeCreated' : 'notSaved',
         text:
+          channelNameRefusalText(createError, toKebabCase(channelName)) ??
           channelWriteErrorText(
             createError,
             channelAccess.nameOf,

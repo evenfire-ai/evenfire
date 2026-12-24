@@ -2,10 +2,12 @@ import { CHANNEL_CREDENTIAL_FIELDS } from '@components/ChannelCredentialsPanel/c
 import {
   ACCESS_BASE_CHANGED,
   CHANNEL_CHANGED_WHILE_SAVING,
+  CHANNEL_GONE,
   type CHANNEL_SAVE_TITLES,
   EVERYONE_CHANGE_NOT_PROCESSED,
   LIST_CHANGE_NOT_PROCESSED,
   accessSubjectsNotFoundText,
+  channelNameTakenText,
 } from '@constants/communicationChannelAccess'
 import { SLACK_EMAIL_SCOPE } from '@constants/slackEmailPermission'
 import {
@@ -85,10 +87,44 @@ const MISSING_CREDENTIAL =
   /^credentials\["([a-z-]+)"\] is required (?:for this CommunicationChannel provider|to enable the [a-z]+ provider on this CommunicationChannel)$/
 
 /**
+ * The 404 of a channel that was deleted: the sentence of `K8sNotFoundError`, or
+ * the one of the Kubernetes API when it was deleted during the write. Any other
+ * 404, such as a Secret, is not about the channel.
+ */
+const CHANNEL_NOT_FOUND = /^communicationchannels[./].* not found\b/
+
+/** The message for each field of a 422 `{ errors }`, or `null` for another body. */
+function fieldErrorsText(errors: unknown): string | null {
+  if (!Array.isArray(errors)) return null
+  const messages = errors.flatMap((entry: unknown) => {
+    const { field, message } = (entry ?? {}) as { field?: unknown; message?: unknown }
+    if (typeof message !== 'string' || !message) return []
+    const sentence = asSentence(message[0]!.toUpperCase() + message.slice(1))
+    return field === 'spec.hostRef' && message.endsWith(' does not exist')
+      ? [`${sentence} Choose another agent and save again.`]
+      : [sentence]
+  })
+  return messages.length ? messages.join(' ') : null
+}
+
+/**
+ * The text of a create refused because the name is in use, or `null` for any
+ * other error. The Kubernetes API sends this 409, without a code, for the
+ * channel or for its credentials Secret, whose name comes from the channel's.
+ */
+export function channelNameRefusalText(error: unknown, name: string): string | null {
+  const { status, body } = apiFailure(error)
+  const sentence = (body as { error?: unknown } | undefined)?.error
+  return status === 409 && typeof sentence === 'string' && sentence.endsWith(' already exists')
+    ? channelNameTakenText(name)
+    : null
+}
+
+/**
  * Why a write of a channel or of its credentials was refused and what to do,
- * for a missing credential and the refusals of the Slack checks; `null` for any
- * other error. `emailLinkingNoticeShown`: the page shows "Email linking is off", which
- * already names the permission and the steps.
+ * for a missing credential, a deleted channel and the refusals of the Slack
+ * checks; `null` for any other error. `emailLinkingNoticeShown`: the page shows
+ * "Email linking is off", which already names the permission and the steps.
  */
 export function channelRefusalText(
   error: unknown,
@@ -115,7 +151,9 @@ export function channelRefusalText(
   if (status === 503 && code === 'slack_email_permission_check_unavailable') {
     return `Evenfire could not check whether this channel's Slack app has the ${SLACK_EMAIL_SCOPE} permission. Try again in a moment.`
   }
-  if (status !== 400 || typeof body.error !== 'string') return null
+  if (typeof body.error !== 'string') return null
+  if (status === 404 && CHANNEL_NOT_FOUND.test(body.error)) return CHANNEL_GONE
+  if (status !== 400) return null
   if (code === 'slack_bot_token_rejected') {
     return `${asSentence(body.error)} Enter a valid bot token in the Provider step and save again.`
   }
@@ -149,6 +187,10 @@ export function channelWriteErrorText(
       ...idsOf(body.userIds).map(id => nameOf('user', id)),
       ...idsOf(body.teamIds).map(id => nameOf('team', id)),
     ])
+  }
+  if (status === 422) {
+    const fields = fieldErrorsText(body.errors)
+    if (fields) return fields
   }
   if (status === 409 || channelWriteFailure(error) !== 'unknown') return null
   return error instanceof Error && error.message
