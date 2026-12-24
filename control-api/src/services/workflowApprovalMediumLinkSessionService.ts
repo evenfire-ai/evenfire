@@ -338,10 +338,11 @@ async function confirmMediumLinkSessionInTransaction(
 /**
  * The key's identity for a code confirm, before the account write; the caller
  * holds the key lock. Another user's active identity refuses the confirm; this
- * user's email link becomes a code link in place, and a code link is kept; this
- * user's `user_unlink` row is re-activated with `origin = 'code'`; otherwise a
- * new `origin = 'code'` identity is inserted. `written` tells the caller that a
- * row changed: a refused account write then rolls the confirm back, and an
+ * user's email link becomes a code link in place and keeps its date, and a code
+ * link is kept; this user's `user_unlink` row is re-activated with
+ * `origin = 'code'` and, as a new link, with `created_at` set to now; otherwise
+ * a new `origin = 'code'` identity is inserted. `written` tells the caller that
+ * a row changed: a refused account write then rolls the confirm back, and an
  * accepted one is followed by the delete of the key's unmatched rows in every
  * channel.
  */
@@ -369,7 +370,7 @@ async function writeCodeIdentity(
   if (unlinked) {
     await db.query(
       `UPDATE external_channel_identities
-          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code'
+          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code', created_at = now()
         WHERE id = $1`,
       [unlinked.id]
     )

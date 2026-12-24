@@ -65,6 +65,9 @@
 #     Slack on over a stored credentials Secret (auth.test for that token and
 #     for the stored token of each other Slack channel of the namespace); no
 #     other save runs it;
+#   - the email permission check of a create or a spec PUT that opens a channel
+#     with Slack on to everyone, or that moves an open one to another agent
+#     (auth.test for that channel's token);
 #   - the approval reader's verify-signature route (auth.test, for a request
 #     that needs the bot's user id and finds none cached, and users.info for the
 #     ids named in a thread the bot follows alone);
@@ -101,8 +104,10 @@
 #   2. the channel is restricted to an empty list: refused, and the fake provider
 #      gets the notice to the sender;
 #   3. the channel is open again: admitted;
-#   4. the agent is taken from the person: refused. No second notice: channel-reader
-#      sends one in 24 hours per cause, app, person and conversation.
+#   4. the agent is taken from the person: refused, and the sender gets a second
+#      notice. Every message of the phase mentions the bot, and channel-reader
+#      answers up to five such messages an hour per app, person and conversation,
+#      whatever the cause.
 # The verdict of each message comes from the channel-reader lines after its own
 # `Provider Event:` line. channel-reader reads the channel's context after it let
 # the sender in, so a failed read is reported as such and not as a refusal. The
@@ -1010,8 +1015,8 @@ run_admission() {
     admission_abort "$text: cannot remove $HOST_REF from the member"
     return 2
   fi
-  admission_check 4 refused 1 "$text" || return $?
-  admission_say "ADMISSION PASS: $text: refused, without a second notice"
+  admission_check 4 refused 2 "$text" || return $?
+  admission_say "ADMISSION PASS: $text: refused, with a second notice"
 }
 
 if [ "$lane_rc" -eq 0 ]; then

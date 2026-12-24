@@ -66,6 +66,9 @@ const NOTICES: Array<[string, Authorization, string, string]> = [
 const UNLINKED = NOTICES[0]![1]
 const UNDECIDED = NOTICES[2]![1]
 
+/** Typed text that does not name the bot: in a shared conversation, the daily limit applies. */
+const UNNAMED: Partial<TeamsMessageHandoff> = { mentionedTargetBot: false }
+
 let activitySeq = 0
 function handoff(
   conversation: 'channel' | 'groupChat' | 'untyped' | 'personal',
@@ -316,8 +319,66 @@ describe('notices in a Teams shared conversation', () => {
   })
 })
 
+describe('the repeat rule of the unresolved notice on Teams', () => {
+  it.each<[string, Parameters<typeof handoff>[0], Partial<TeamsMessageHandoff>, number]>([
+    ['a channel message that names the bot', 'channel', {}, 5],
+    ['a group chat message that names the bot', 'groupChat', {}, 5],
+    [
+      'a press in a channel',
+      'channel',
+      { mentionedTargetBot: false, providerSourceMessageId: '1764500000003' },
+      5,
+    ],
+    ['a personal chat', 'personal', UNNAMED, 5],
+    ['a channel reply that does not name the bot', 'channel', UNNAMED, 1],
+    ['a group chat message that does not name the bot', 'groupChat', UNNAMED, 1],
+    ['a bare /approve in a channel', 'channel', { ...UNNAMED, content: '/approve' }, 1],
+  ])('%s', async (_name, conversation, overrides, sent) => {
+    const h = await harness(UNLINKED)
+
+    for (let i = 0; i < 6; i += 1) await h.deliver(handoff(conversation, '29:user-a', overrides))
+
+    expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(6)
+    expect(h.posts.map(post => post.text)).toEqual(Array(sent).fill(LINK_NOTICE))
+    // The notice is the person's alone, except in the chat only they are in.
+    expect(h.privatePosts()).toHaveLength(conversation === 'personal' ? 0 : sent)
+  })
+
+  it('a refused private notice posts one public text a day and uses one of the five', async () => {
+    vi.useFakeTimers()
+    const h = await harness(UNLINKED, refused(403))
+
+    for (let i = 0; i < 7; i += 1) await h.deliver(handoff('channel'))
+    expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(7)
+    expect(h.privatePosts()).toHaveLength(5)
+    expect(h.publicPosts().map(post => post.text)).toEqual([NEUTRAL_NOTICE])
+
+    // The next hour has its own five; the public text of the day is spent.
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000)
+    for (let i = 0; i < 7; i += 1) await h.deliver(handoff('channel'))
+    expect(h.privatePosts()).toHaveLength(10)
+    expect(h.publicPosts()).toHaveLength(1)
+
+    await vi.advanceTimersByTimeAsync(23 * 60 * 60 * 1000)
+    await h.deliver(handoff('channel'))
+    expect(h.publicPosts()).toHaveLength(2)
+  })
+
+  it('a private notice with an unknown outcome uses one of the five and holds nothing back', async () => {
+    const h = await harness(UNLINKED, refused(500))
+
+    await h.deliver(handoff('channel'))
+    h.provider.private = posted
+    for (let i = 0; i < 6; i += 1) await h.deliver(handoff('channel'))
+
+    expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(7)
+    expect(h.privatePosts()).toHaveLength(5)
+    expect(h.publicPosts()).toEqual([])
+  })
+})
+
 describe('refused, unknown, not sent', () => {
-  describe.each(NOTICES)('%s notice', (_name, answer, privateText, publicText) => {
+  describe.each(NOTICES)('%s notice', (name, answer, privateText, publicText) => {
     it.each([400, 403, 404])('a %i answer posts one public text', async status => {
       const h = await harness(answer, refused(status))
 
@@ -422,8 +483,9 @@ describe('refused, unknown, not sent', () => {
       await h.deliver(handoff('channel'))
       await h.deliver(handoff('channel'))
 
-      // Witness: the private request was made, once.
-      expect(h.privatePosts()).toHaveLength(1)
+      // Witness: the private request was made. An unknown outcome does not hold back
+      // the next link or grant notice of a message that names the bot.
+      expect(h.privatePosts()).toHaveLength(name === 'authorization' ? 1 : 2)
       expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(2)
       expect(h.publicPosts()).toEqual([])
     })
@@ -448,18 +510,18 @@ describe('refused, unknown, not sent', () => {
     )
   })
 
-  it('an unknown result holds the person for the whole limit, not for the retry minute', async () => {
+  it('an unknown result of an unnamed message holds the person for the whole day, not for the retry minute', async () => {
     vi.useFakeTimers()
     const h = await harness(UNLINKED, refused(500))
 
-    await h.deliver(handoff('channel'))
+    await h.deliver(handoff('channel', '29:user-a', UNNAMED))
     await vi.advanceTimersByTimeAsync(23 * 60 * 60 * 1000)
-    await h.deliver(handoff('channel'))
+    await h.deliver(handoff('channel', '29:user-a', UNNAMED))
     expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(2)
     expect(h.privatePosts()).toHaveLength(1)
 
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000 + 1)
-    await h.deliver(handoff('channel'))
+    await h.deliver(handoff('channel', '29:user-a', UNNAMED))
     expect(h.privatePosts()).toHaveLength(2)
     expect(h.publicPosts()).toEqual([])
   })
@@ -571,7 +633,7 @@ describe('refused, unknown, not sent', () => {
 
     // One private and one public record; the rest are private records.
     for (let i = 0; i < UNRESOLVED_NOTICE_GLOBAL_CAP + 3; i += 1) {
-      await h.deliver(handoff('channel', `29:user-${i}`))
+      await h.deliver(handoff('channel', `29:user-${i}`, UNNAMED))
     }
 
     expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(UNRESOLVED_NOTICE_GLOBAL_CAP + 3)
@@ -585,11 +647,11 @@ describe('refused, unknown, not sent', () => {
   it('a refusal that meets the cap posts no public text', async () => {
     const h = await harness(UNLINKED)
     for (let i = 0; i < UNRESOLVED_NOTICE_GLOBAL_CAP - 1; i += 1) {
-      await h.deliver(handoff('channel', `29:user-${i}`))
+      await h.deliver(handoff('channel', `29:user-${i}`, UNNAMED))
     }
     h.provider.private = refused(403)
 
-    await h.deliver(handoff('channel', '29:user-last'))
+    await h.deliver(handoff('channel', '29:user-last', UNNAMED))
 
     expect(h.privatePosts()).toHaveLength(UNRESOLVED_NOTICE_GLOBAL_CAP)
     expect(h.publicPosts()).toEqual([])

@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ADDRESSED_NOTICE_GLOBAL_CAP,
   AUTHORIZATION_UNAVAILABLE_NOTICE,
   ChannelReader,
   type ChannelReaderOptions,
   UNRESOLVED_NOTICE_GLOBAL_CAP,
 } from '../src/main'
 import { RPCClient } from '../src/rpcClient'
-import type { ChannelAdapter, Message } from '../src/types'
+import type { ChannelAdapter, Message, ProviderIdentity } from '../src/types'
 
 const mockCfg = vi.hoisted(() => ({
   devMode: true,
@@ -164,9 +165,11 @@ function buildReader(options: BuildReaderOptions = {}) {
   // tests that share this hoisted mock config.
   mockCfg.profileUiUrl = options.profileUiUrl
 
-  const sendEphemeral = vi.fn(async (_channelId: string, _userId: string, _content: string) => {
-    if (ephemeralThrows) throw new Error('user_not_in_channel')
-  })
+  const sendEphemeral = vi.fn(
+    async (_channelId: string, _userId: string, _content: string, _threadTs: string | null) => {
+      if (ephemeralThrows) throw new Error('user_not_in_channel')
+    }
+  )
   const sendMessage = vi.fn(async () => {
     if (sendMessageThrows) throw new Error('telegram_send_failed')
   })
@@ -274,7 +277,7 @@ describe('unresolved sender notice', () => {
     vi.useRealTimers()
   })
 
-  it('sends once, and not again for the same user and channel within 24h', async () => {
+  it('a message without a mention: sends once, and not again for the same user and channel within 24h', async () => {
     vi.useFakeTimers()
     const { deliver, sendEphemeral } = buildReader()
     await deliver('C1', 'U1')
@@ -285,13 +288,13 @@ describe('unresolved sender notice', () => {
   it('posts into the conversation the message came from, addressed to its sender', async () => {
     const { deliver, sendEphemeral } = buildReader()
     await deliver('C1', 'U1')
-    // Argument order is load-bearing: sendEphemeral(channelId, userId, content).
+    // Argument order is load-bearing: sendEphemeral(channelId, userId, content, threadTs).
     // Swapped, Slack rejects every post and the sender never learns why the
     // agent is silent, which is the exact failure this feature exists to remove.
-    expect(sendEphemeral).toHaveBeenCalledWith('C1', 'U1', expect.any(String))
+    expect(sendEphemeral).toHaveBeenCalledWith('C1', 'U1', expect.any(String), null)
   })
 
-  it('sends again after the TTL expires and the sweep runs', async () => {
+  it('a message without a mention: sends again after the TTL expires and the sweep runs', async () => {
     vi.useFakeTimers()
     const { deliver, sendEphemeral, runSweep } = buildReader()
     await deliver('C1', 'U1')
@@ -379,7 +382,7 @@ describe('unresolved sender notice', () => {
     await deliver('C1', 'U1')
     // The message reached authorization, so the notice is the reason's doing.
     expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
-    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
+    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE, null]])
   })
 
   it('sends the authorization-unavailable text, never the unresolved one, when the reason is absent', async () => {
@@ -387,7 +390,7 @@ describe('unresolved sender notice', () => {
     await deliver('C1', 'U1')
     // The message reached authorization, so the notice is the reason's doing.
     expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
-    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
+    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE, null]])
   })
 
   it('never sends for email, the one medium the guard excludes', async () => {
@@ -451,13 +454,13 @@ describe('unresolved sender notice on Teams', () => {
     expect(sendMessage.mock.calls[0][2]).toBe('leaf-activity')
   })
 
-  it('sends the Teams notice at most once per user per conversation', async () => {
-    const { deliver, sendEphemeral } = buildReader({ medium: 'teams' })
+  it('sends the Teams notice at most five times an hour per user per conversation', async () => {
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({ medium: 'teams' })
 
-    await deliver()
-    await deliver()
+    for (let i = 0; i < 6; i += 1) await deliver()
 
-    expect(sendEphemeral).toHaveBeenCalledTimes(1)
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(6)
+    expect(sendEphemeral).toHaveBeenCalledTimes(5)
   })
 
   it('delivers the notice of a shared conversation via sendEphemeral, never sendMessage', async () => {
@@ -541,9 +544,11 @@ describe('unresolved sender notice on Telegram', () => {
   })
 })
 
+// The messages of this block do not address the bot, so the daily records and
+// their cap apply.
 describe('unresolved notice global cap', () => {
   it('stops sending notices once the global cap is reached', async () => {
-    const { deliverBatch, sendEphemeral, buildMessage } = buildReader({ medium: 'teams' })
+    const { deliverBatch, sendEphemeral, buildMessage } = buildReader()
 
     // Distinct users so the per-conversation dedup never fires and only the
     // global cap can be what stops the sends.
@@ -561,7 +566,7 @@ describe('unresolved notice global cap', () => {
     // message from every unresolved sender across every provider is loudest in
     // exactly the misconfiguration the cap exists to contain.
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const { deliverBatch, buildMessage } = buildReader({ medium: 'teams' })
+    const { deliverBatch, buildMessage } = buildReader()
 
     const messages = Array.from({ length: UNRESOLVED_NOTICE_GLOBAL_CAP + 5 }, (_, i) =>
       buildMessage('C1', `U${i}`, 'T1')
@@ -580,7 +585,7 @@ describe('unresolved notice global cap', () => {
   it('warns again on a later trip into the cap, once the TTL sweep drains records below it', async () => {
     vi.useFakeTimers()
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const { deliverBatch, buildMessage, runSweep } = buildReader({ medium: 'teams' })
+    const { deliverBatch, buildMessage, runSweep } = buildReader()
 
     const firstBatch = Array.from({ length: UNRESOLVED_NOTICE_GLOBAL_CAP + 5 }, (_, i) =>
       buildMessage('C1', `U${i}`, 'T1')
@@ -629,20 +634,28 @@ const LINK_COPY_START = {
   telegram: "I can't accept messages from this account.",
 }
 const SECOND_MS = 1000
+const MINUTE_MS = 60 * SECOND_MS
+const HOUR_MS = 60 * MINUTE_MS
 const DAY_MS = 24 * 60 * 60 * 1000
+
+/** What a test changes in the message that `buildTwoAppReader` delivers. */
+interface MessageChanges {
+  message?: Partial<Message>
+  identity?: Partial<ProviderIdentity>
+}
 
 /**
  * Two apps of one medium, each bound to its own CommunicationChannel, behind the
  * real RPCClient: mcp-host's answer is the body the test sets. `send` is the call
  * that posts a notice for either app; a test replaces it to refuse or to wait.
+ * Unless a test changes it, a message does not address the bot: it has no mention
+ * and no chat type, and on Teams it is typed text.
  */
 function buildTwoAppReader(medium: (typeof NOTICE_MEDIA)[number]) {
   mockCfg.profileUiUrl = undefined
   const host = { body: '{"authorized":false,"reason":"unresolved"}' }
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => new Response(host.body))
-  )
+  const authorize = vi.fn(async () => new Response(host.body))
+  vi.stubGlobal('fetch', authorize)
   const send = vi.fn(async (_app: string, _content: string): Promise<void> => undefined)
   const adapterOf = (app: string): ChannelAdapter => ({
     channelType: medium,
@@ -654,7 +667,7 @@ function buildTwoAppReader(medium: (typeof NOTICE_MEDIA)[number]) {
       return 'notice-1'
     },
     editMessage: vi.fn(async () => undefined),
-    sendEphemeral: async (_channelId, _userId, content) => send(app, content),
+    sendEphemeral: async (_channelId, _userId, content, _threadTs) => send(app, content),
   })
   const adapters = new Map([
     [`${medium}:channels/app-a`, adapterOf('app-a')],
@@ -668,12 +681,17 @@ function buildTwoAppReader(medium: (typeof NOTICE_MEDIA)[number]) {
   const state = reader as unknown as {
     adapterKeysByCommunicationChannel: Map<string, string>
     unresolvedNoticesSent: Map<string, unknown>
+    addressedNotices: Map<string, unknown>
     cleanupStaleApprovals(): void
   }
   for (const key of adapters.keys()) state.adapterKeysByCommunicationChannel.set(key, key)
 
   let eventSeq = 0
-  const deliver = async (app = 'app-a', userId = 'U1'): Promise<void> => {
+  const deliver = async (
+    app = 'app-a',
+    userId = 'U1',
+    changes: MessageChanges = {}
+  ): Promise<void> => {
     eventSeq += 1
     await reader.handleMessages([
       {
@@ -683,6 +701,8 @@ function buildTwoAppReader(medium: (typeof NOTICE_MEDIA)[number]) {
         content: 'hello',
         timestamp: new Date(),
         messageId: `msg-${eventSeq}`,
+        ...(medium === 'teams' ? { sourceMessageId: `msg-${eventSeq}` } : {}),
+        ...changes.message,
         providerIdentity: {
           medium,
           providerUserId: userId,
@@ -694,15 +714,19 @@ function buildTwoAppReader(medium: (typeof NOTICE_MEDIA)[number]) {
             communicationChannelNamespace: 'channels',
             communicationChannelName: app,
           },
+          ...changes.identity,
         },
       },
     ])
   }
   return {
     adapters,
+    /** Messages mcp-host was asked to authorize: every delivery that reached the notice. */
+    authorizations: () => authorize.mock.calls.length,
     deliver,
     host,
     records: () => state.unresolvedNoticesSent.size,
+    addressedRecords: () => state.addressedNotices.size,
     runSweep: () => state.cleanupStaleApprovals(),
     send,
     texts: () => send.mock.calls.map(([app, content]) => `${app}: ${content}`),
@@ -854,6 +878,330 @@ describe.each(NOTICE_MEDIA)('unresolved notice cause and limiter on %s', medium 
     h.adapters.set(key, adapter)
     await h.deliver()
     expect(h.send).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('the hourly limit of messages that address the bot', () => {
+  const NO_MATCH = '{"authorized":false,"reason":"unresolved","noticeReason":"no_match"}'
+  const NO_GRANT =
+    '{"authorized":false,"reason":"unresolved","noticeReason":"missing_channel_grant"}'
+  const MENTION: MessageChanges = { message: { mentionedTargetBot: true } }
+  const NO_MENTION: MessageChanges = { message: { mentionedTargetBot: false } }
+  const inConversation = (id: string, message: Partial<Message>): MessageChanges => ({
+    message: { ...message, channelId: id },
+    identity: { providerChannelId: id },
+  })
+  const HOURLY_CAP_LINE = 'addressed_sender_notice_cap_reached'
+  const DAILY_CAP_LINE = 'Unresolved-sender notice cap'
+
+  type Harness = ReturnType<typeof buildTwoAppReader>
+  const repeat = async (times: number, run: () => Promise<void>): Promise<void> => {
+    for (let i = 0; i < times; i += 1) await run()
+  }
+  const warnLines = (text: string): string[] =>
+    vi
+      .mocked(console.warn)
+      .mock.calls.map(call => String(call[0]))
+      .filter(line => line.includes(text))
+  /** Messages that name the bot, each from another person, up to the cap. */
+  const fillHourlyCap = (h: Harness, prefix = 'U-'): Promise<void> => {
+    let i = 0
+    return repeat(ADDRESSED_NOTICE_GLOBAL_CAP, () => h.deliver('app-a', `${prefix}${i++}`, MENTION))
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  // Each step: the time, the messages that arrive then, and all the notices sent so far.
+  it.each<[string, Array<[at: number, messages: number, sentSoFar: number]>]>([
+    ['a burst of six gets five', [[0, 6, 5]]],
+    [
+      'the sixth waits until the first is an hour old',
+      [
+        [0, 1, 1],
+        [10 * MINUTE_MS, 4, 5],
+        [HOUR_MS - 1, 1, 5],
+        [HOUR_MS, 3, 6],
+        [HOUR_MS + 10 * MINUTE_MS, 6, 10],
+      ],
+    ],
+    [
+      'notices of the end of one hour count in the next one',
+      [
+        [0, 1, 1],
+        [59 * MINUTE_MS, 4, 5],
+        [61 * MINUTE_MS, 5, 6],
+      ],
+    ],
+  ])('no 60 minutes hold more than five notices: %s', async (_name, steps) => {
+    const h = buildTwoAppReader('slack')
+    let now = 0
+    let messages = 0
+    for (const [at, count, sentSoFar] of steps) {
+      await vi.advanceTimersByTimeAsync(at - now)
+      now = at
+      h.runSweep()
+      await repeat(count, () => h.deliver('app-a', 'U1', MENTION))
+      messages += count
+      // Witness: every message was authorized and logged, with a notice or without.
+      expect(h.authorizations()).toBe(messages)
+      expect(warnLines('Ignoring unauthorized slack message')).toHaveLength(messages)
+      expect(h.send, `at ${at} ms`).toHaveBeenCalledTimes(sentSoFar)
+    }
+  })
+
+  it.each<[string, MessageChanges]>([
+    [
+      'a one-to-one chat, without a mention',
+      inConversation('D1', { mentionedTargetBot: false, slackEventKind: 'event_callback' }),
+    ],
+    [
+      'a press, which has no mention',
+      { message: { mentionedTargetBot: false, slackEventKind: 'block_actions' } },
+    ],
+  ])('a one-to-one message and a press count as addressed: %s', async (_name, changes) => {
+    const h = buildTwoAppReader('slack')
+    await repeat(6, () => h.deliver('app-a', 'U1', changes))
+    expect(h.authorizations()).toBe(6)
+    expect(h.send).toHaveBeenCalledTimes(5)
+  })
+
+  it.each<['slack' | 'teams', string, MessageChanges]>([
+    [
+      'slack',
+      'a reply in a thread',
+      {
+        message: {
+          mentionedTargetBot: false,
+          slackEventKind: 'event_callback',
+          slackInboundThreadTs: '1764500000.000100',
+        },
+      },
+    ],
+    ['slack', 'a message of a reader that omits the flag', {}],
+    ['slack', 'a bare /approve', { message: { mentionedTargetBot: false, content: '/approve' } }],
+    ['teams', 'a reply in a thread', NO_MENTION],
+    ['teams', 'a bare /approve', { message: { mentionedTargetBot: false, content: '/approve' } }],
+  ])(
+    'a message without a mention gets one notice per day: %s, %s',
+    async (medium, _name, changes) => {
+      const h = buildTwoAppReader(medium)
+      await h.deliver('app-a', 'U1', changes)
+      await vi.advanceTimersByTimeAsync(2 * HOUR_MS)
+      await h.deliver('app-a', 'U1', changes)
+      await vi.advanceTimersByTimeAsync(20 * HOUR_MS)
+      await h.deliver('app-a', 'U1', changes)
+      expect(h.authorizations()).toBe(3)
+      expect(h.send).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(2 * HOUR_MS)
+      await h.deliver('app-a', 'U1', changes)
+      expect(h.send).toHaveBeenCalledTimes(2)
+    }
+  )
+
+  it.each([
+    ['the mention second', [NO_MENTION, MENTION]],
+    ['the mention first', [MENTION, NO_MENTION]],
+  ])('a daily record and a mention do not silence each other: %s', async (_name, order) => {
+    const h = buildTwoAppReader('slack')
+    for (const changes of order) await h.deliver('app-a', 'U1', changes)
+    expect(h.authorizations()).toBe(2)
+    expect(h.send).toHaveBeenCalledTimes(2)
+  })
+
+  it.each<[string, number, (h: Harness) => Promise<void>]>([
+    [
+      'two causes share them',
+      5,
+      h => {
+        h.host.body = NO_GRANT
+        return h.deliver('app-a', 'U1', MENTION)
+      },
+    ],
+    [
+      'two threads of one channel share them',
+      5,
+      h =>
+        h.deliver('app-a', 'U1', {
+          message: { mentionedTargetBot: true, slackInboundThreadTs: '1764500000.000200' },
+        }),
+    ],
+    ['two apps do not', 10, h => h.deliver('app-b', 'U1', MENTION)],
+    ['two people do not', 10, h => h.deliver('app-a', 'U2', MENTION)],
+    [
+      'two conversations do not',
+      10,
+      h => h.deliver('app-a', 'U1', inConversation('C2', { mentionedTargetBot: true })),
+    ],
+  ])('what shares the five: %s', async (_name, sent, deliverOther) => {
+    const h = buildTwoAppReader('slack')
+    h.host.body = NO_MATCH
+    await repeat(5, () =>
+      h.deliver('app-a', 'U1', {
+        message: { mentionedTargetBot: true, slackInboundThreadTs: '1764500000.000100' },
+      })
+    )
+    expect(h.send).toHaveBeenCalledTimes(5)
+    await repeat(5, () => deliverOther(h))
+    expect(h.authorizations()).toBe(10)
+    expect(h.send).toHaveBeenCalledTimes(sent)
+  })
+
+  it.each([
+    ['the first of the hour', 0],
+    ['after four that were sent', 4],
+  ])('a failed notice is held a minute and is not counted: %s', async (_name, sentBefore) => {
+    const h = buildTwoAppReader('slack')
+    await repeat(sentBefore, () => h.deliver('app-a', 'U1', MENTION))
+    h.send.mockRejectedValueOnce(new Error('send refused'))
+    await h.deliver('app-a', 'U1', MENTION)
+    const attempts = sentBefore + 1
+    expect(h.send).toHaveBeenCalledTimes(attempts)
+
+    await vi.advanceTimersByTimeAsync(30 * SECOND_MS)
+    await h.deliver('app-a', 'U1', MENTION)
+    expect(h.send).toHaveBeenCalledTimes(attempts)
+
+    await vi.advanceTimersByTimeAsync(31 * SECOND_MS)
+    await h.deliver('app-a', 'U1', MENTION)
+    expect(h.send).toHaveBeenCalledTimes(attempts + 1)
+
+    // Five notices were sent in the hour, besides the failed one.
+    await repeat(6, () => h.deliver('app-a', 'U1', MENTION))
+    expect(h.send).toHaveBeenCalledTimes(1 + 5)
+  })
+
+  it("daily records do not use up the mentions' cap, nor mentions the daily cap", async () => {
+    const daily = buildTwoAppReader('slack')
+    let i = 0
+    await repeat(UNRESOLVED_NOTICE_GLOBAL_CAP, () => daily.deliver('app-a', `U-${i++}`, NO_MENTION))
+    // Witness: the daily cap is reached.
+    await daily.deliver('app-a', 'U-over', NO_MENTION)
+    expect(daily.send).toHaveBeenCalledTimes(UNRESOLVED_NOTICE_GLOBAL_CAP)
+    expect(warnLines(DAILY_CAP_LINE)).toHaveLength(1)
+
+    // The hourly cap has its whole room left.
+    await fillHourlyCap(daily, 'V-')
+    expect(daily.send).toHaveBeenCalledTimes(
+      UNRESOLVED_NOTICE_GLOBAL_CAP + ADDRESSED_NOTICE_GLOBAL_CAP
+    )
+    expect(warnLines(HOURLY_CAP_LINE)).toHaveLength(0)
+
+    const hourly = buildTwoAppReader('slack')
+    await fillHourlyCap(hourly)
+    expect(hourly.send).toHaveBeenCalledTimes(ADDRESSED_NOTICE_GLOBAL_CAP)
+    await hourly.deliver('app-a', 'U-over', NO_MENTION)
+    expect(hourly.send).toHaveBeenCalledTimes(ADDRESSED_NOTICE_GLOBAL_CAP + 1)
+  })
+
+  it("at the mentions' cap a new person gets none, one with a live record still does, and each episode logs once", async () => {
+    const h = buildTwoAppReader('slack')
+    await fillHourlyCap(h)
+    expect(h.send).toHaveBeenCalledTimes(ADDRESSED_NOTICE_GLOBAL_CAP)
+
+    await repeat(3, () => h.deliver('app-a', 'U-over', MENTION))
+    expect(h.authorizations()).toBe(ADDRESSED_NOTICE_GLOBAL_CAP + 3)
+    expect(h.send).toHaveBeenCalledTimes(ADDRESSED_NOTICE_GLOBAL_CAP)
+    expect(warnLines(HOURLY_CAP_LINE)).toHaveLength(1)
+    expect(warnLines(HOURLY_CAP_LINE)[0]).toContain(String(ADDRESSED_NOTICE_GLOBAL_CAP))
+    expect(warnLines(DAILY_CAP_LINE)).toHaveLength(0)
+
+    await h.deliver('app-a', 'U-0', MENTION)
+    expect(h.send).toHaveBeenCalledTimes(ADDRESSED_NOTICE_GLOBAL_CAP + 1)
+
+    // The records expire and the sweep removes them: the episode is over.
+    await vi.advanceTimersByTimeAsync(HOUR_MS)
+    expect(h.addressedRecords()).toBe(ADDRESSED_NOTICE_GLOBAL_CAP)
+    h.runSweep()
+    expect(h.addressedRecords()).toBe(0)
+    await fillHourlyCap(h)
+    await repeat(3, () => h.deliver('app-a', 'U-over', MENTION))
+    expect(h.send).toHaveBeenCalledTimes(2 * ADDRESSED_NOTICE_GLOBAL_CAP + 1)
+    expect(warnLines(HOURLY_CAP_LINE)).toHaveLength(2)
+  })
+
+  it('a failed notice that is still held counts towards the cap, and no longer once the hold ends', async () => {
+    const h = buildTwoAppReader('slack')
+    h.send.mockRejectedValueOnce(new Error('send refused'))
+    await fillHourlyCap(h)
+    await h.deliver('app-a', 'U-over', MENTION)
+    expect(h.send).toHaveBeenCalledTimes(ADDRESSED_NOTICE_GLOBAL_CAP)
+
+    // No sweep has run: the record is still in the map, but it is not live.
+    await vi.advanceTimersByTimeAsync(MINUTE_MS)
+    expect(h.addressedRecords()).toBe(ADDRESSED_NOTICE_GLOBAL_CAP)
+    await h.deliver('app-a', 'U-over', MENTION)
+    expect(h.send).toHaveBeenCalledTimes(ADDRESSED_NOTICE_GLOBAL_CAP + 1)
+  })
+
+  it('a message without an adapter leaves no record', async () => {
+    const h = buildTwoAppReader('slack')
+    const key = 'slack:channels/app-a'
+    const adapter = h.adapters.get(key)!
+    h.adapters.delete(key)
+    await h.deliver('app-a', 'U1', MENTION)
+    // Witness: the notice path ran and reported the missing adapter.
+    expect(warnLines('unresolved_sender_notice_skipped_no_adapter')).toHaveLength(1)
+    expect(h.send).not.toHaveBeenCalled()
+    expect(h.addressedRecords()).toBe(0)
+
+    h.adapters.set(key, adapter)
+    await h.deliver('app-a', 'U1', MENTION)
+    expect(h.send).toHaveBeenCalledTimes(1)
+  })
+
+  it.each<[string, string | null, boolean, number]>([
+    ['a private chat', 'private', false, 5],
+    ['a group', 'group', false, 1],
+    ['a group, with a mention', 'group', true, 1],
+    ['a supergroup, with a mention', 'supergroup', true, 1],
+    ['an unknown chat type', null, false, 1],
+  ])(
+    'Telegram private chats follow the hourly rule, any other chat the daily one: %s',
+    async (_name, providerChannelType, mentionedTargetBot, sent) => {
+      const h = buildTwoAppReader('telegram')
+      await repeat(6, () =>
+        h.deliver('app-a', 'U1', {
+          message: { mentionedTargetBot },
+          identity: { providerChannelType },
+        })
+      )
+      expect(h.authorizations()).toBe(6)
+      expect(h.texts()).toEqual(Array(sent).fill(`app-a: ${TELEGRAM_COPY}`))
+    }
+  )
+
+  it('a refused post in a thread is not sent to the channel', async () => {
+    const h = buildReader({ ephemeralThrows: true })
+    const inThread = (): Message => ({
+      ...h.buildMessage('C1', 'U1'),
+      mentionedTargetBot: true,
+      slackInboundThreadTs: '1764500000.000100',
+      slackMessageTs: '1764500000.000200',
+    })
+    await h.deliverBatch([inThread()])
+    expect(h.sendEphemeral.mock.calls).toEqual([
+      ['C1', 'U1', expect.any(String), '1764500000.000100'],
+    ])
+    expect(h.sendMessage).not.toHaveBeenCalled()
+
+    // It is a failed notice: held for a minute, then tried again, in the thread.
+    await h.deliverBatch([inThread()])
+    expect(h.sendEphemeral).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(MINUTE_MS)
+    await h.deliverBatch([inThread()])
+    expect(h.sendEphemeral.mock.calls.map(call => call[3])).toEqual(
+      Array(2).fill('1764500000.000100')
+    )
+    expect(h.sendMessage).not.toHaveBeenCalled()
   })
 })
 

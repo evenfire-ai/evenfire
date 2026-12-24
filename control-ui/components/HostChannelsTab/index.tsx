@@ -247,6 +247,14 @@ export function HostChannelsTab({ hostName, onActionsChange }: HostChannelsTabPr
                               },
                             },
                             {
+                              key: 'people',
+                              label: 'People',
+                              disabled: !name || isDeleting,
+                              onClick: () => {
+                                if (name) router.push(CONTROL_ROUTES.externalChannels.people(name))
+                              },
+                            },
+                            {
                               key: 'delete',
                               label: isDeleting ? 'Deleting…' : 'Delete channel',
                               danger: true,

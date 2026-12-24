@@ -52,6 +52,10 @@ import {
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
 import {
+  type SlackEmailPermissionVerdict,
+  checkSlackEmailPermissionForOpening,
+} from '../../services/slackEmailPermissionForOpening.js'
+import {
   checkAttachedSlackApp,
   checkSlackAppPerChannel,
   isSlackChannel,
@@ -441,6 +445,67 @@ function ccSpecHasSlackProvider(spec: Record<string, unknown>): boolean {
     !!slackSettings?.workspaceId ||
     !!slackSettings?.botHandle
   )
+}
+
+/**
+ * Whether a save opens a Slack channel to everyone: the channel it leaves runs
+ * Slack and is open, and the stored one (null on a create) did not run Slack,
+ * was not open, or belonged to another agent. Reply flags alone do not run
+ * Slack: channel-reader starts no Slack adapter for them.
+ */
+function opensSlackChannelToEveryone(
+  spec: Record<string, unknown>,
+  storedSpec: Record<string, unknown> | null
+): boolean {
+  const isOpenSlack = (of: Record<string, unknown>): boolean =>
+    ccSpecHasSlackProvider(of) && readCommunicationChannelAccessMode(of) === 'workspace'
+  if (!isOpenSlack(spec)) return false
+  return storedSpec === null || !isOpenSlack(storedSpec) || storedSpec.hostRef !== spec.hostRef
+}
+
+/**
+ * Answers a save that the email permission check refuses, before anything is
+ * written. Returns false when the check lets the save go on.
+ */
+function sendSlackEmailPermissionRefusal(
+  res: Response,
+  verdict: SlackEmailPermissionVerdict
+): boolean {
+  switch (verdict.kind) {
+    case 'granted':
+      return false
+    case 'missing':
+      res.status(409).json({
+        code: 'slack_email_permission_required',
+        error:
+          'The channel was not saved: its Slack app does not have the users:read.email permission, ' +
+          'so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and ' +
+          'save the bot token again. In a workspace your company does not administer, choose "Only ' +
+          'selected members and teams".',
+      })
+      return true
+    case 'noToken':
+      res.status(400).json({
+        error: 'credentials["slack-bot-token"] is required for this CommunicationChannel provider',
+      })
+      return true
+    case 'tokenRejected':
+      res.status(400).json({
+        code: 'slack_bot_token_rejected',
+        error: `Slack rejected this channel's bot token: ${verdict.providerError}.`,
+        providerError: verdict.providerError,
+      })
+      return true
+    case 'unavailable':
+      res.status(503).json({
+        code: 'slack_email_permission_check_unavailable',
+        error:
+          'control-api could not check that the Slack app of this channel has the users:read.email ' +
+          'permission: Slack gave no usable answer, or control-api could not read the credentials ' +
+          'Secret of this channel. This request saved nothing. Try again.',
+      })
+      return true
+  }
 }
 
 function ccSpecHasTeamsProvider(spec: Record<string, unknown>): boolean {
@@ -875,8 +940,8 @@ export function createAdminResourcesRouter(
         res.status(400).json({ error: transitionError })
         return
       }
-      // Only a PUT whose result has Slack on with a Secret reference the
-      // stored channel did not have with Slack on can call Slack.
+      // This check calls Slack only for a PUT whose result has Slack on with a
+      // Secret reference the stored channel did not have with Slack on.
       const attachedVerdict = await checkAttachedSlackApp(
         gateway,
         { namespace: ns, name },
@@ -884,6 +949,14 @@ export function createAdminResourcesRouter(
         snapshot.spec ?? null
       )
       if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
+      if (opensSlackChannelToEveryone(nextSpec, snapshot.spec)) {
+        const verdict = await checkSlackEmailPermissionForOpening(
+          gateway,
+          { namespace: ns, name },
+          nextSpec
+        )
+        if (sendSlackEmailPermissionRefusal(res, verdict)) return
+      }
     }
 
     const prepared = await prepareGrantOrRefuse(gateway, req, res, access.grant)
@@ -1079,6 +1152,14 @@ export function createAdminResourcesRouter(
             null
           )
           if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
+          if (opensSlackChannelToEveryone(body.spec, null)) {
+            const verdict = await checkSlackEmailPermissionForOpening(
+              gateway,
+              { namespace: ns, name: createdName },
+              body.spec
+            )
+            if (sendSlackEmailPermissionRefusal(res, verdict)) return
+          }
         }
       }
 
@@ -1111,6 +1192,15 @@ export function createAdminResourcesRouter(
             botToken
           )
           if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        }
+        if (opensSlackChannelToEveryone(body.spec, null)) {
+          const verdict = await checkSlackEmailPermissionForOpening(
+            gateway,
+            { namespace: ns, name: ccName },
+            body.spec,
+            credentialValidation.values
+          )
+          if (sendSlackEmailPermissionRefusal(res, verdict)) return
         }
         const prepared = await prepareGrantOrRefuse(gateway, req, res, channelGrant)
         if (!prepared) return

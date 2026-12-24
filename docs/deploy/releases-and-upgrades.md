@@ -1909,6 +1909,14 @@ and Telegram channels changes who gets an agent:
 - **Existing channels do not change.** They keep their list, and the upgrade
   gives an agent to nobody. A channel that an API client creates without
   `spec.access.mode` also uses a list.
+- **Opening a Slack channel needs `users:read.email`.** control-api refuses a
+  create or a save that opens a Slack channel to everyone when its Slack app does
+  not have that permission. This also applies to API clients: see the
+  [cases and answers](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone).
+  A channel that is already open stays open. When control-api cannot check the
+  permission, it answers `503 slack_email_permission_check_unavailable` and that
+  request saves nothing. An earlier Control UI does not know this answer, so its
+  message leaves open whether the channel was saved.
 - **Adding to a list gives the agent.** Adding a person or team to a channel's
   list in the Control UI also gives them the agent. Giving someone an agent on
   the agent's, member's or team's page also adds them to the agent's channels that
@@ -1965,7 +1973,11 @@ runs, an open channel behaves as a channel with a list: only the people and
 teams in its stored list can talk to the agent there, and nobody can when that
 list is empty. Nobody loses the agent, but users created meanwhile do not get
 it. After you roll forward, restrict each open channel and save, then open it
-again and save. This also gives the agent back to people you removed. Saving a
+again and save. This also gives the agent back to people you removed. For a Slack
+channel, check first that its page shows no notice about `users:read.email`:
+without that permission the second save is
+[refused](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone)
+and the channel stays restricted. Saving a
 channel that is already open does not repair it. An open channel that you save in
 the earlier Control UI while the earlier control-api runs becomes a channel with
 a list, and stays one after you roll forward: open it again.
