@@ -53,5 +53,24 @@ describe('ModesCardDialog', () => {
       })
       expect(addedText('Slack')).toBe(addedPeopleText(['W0NEW']))
     })
+
+    it('names no one under "Everyone", where a listing gives nothing', () => {
+      const lines = showDialog(
+        { modeCeiling: 'auto', defaultPolicy: 'cli_only' },
+        {
+          modeCeiling: 'auto',
+          defaultPolicy: 'channel_users',
+          channels: { slack: { approvers: ['U0NEW'] } },
+        }
+      )
+
+      expect(lines).toContainEqual({
+        channel: 'slack',
+        owner: 'U0NEW',
+        now: 'manual',
+        after: 'auto',
+      })
+      expect(addedText('Slack')).toBeNull()
+    })
   })
 })

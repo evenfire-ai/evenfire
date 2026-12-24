@@ -53,7 +53,8 @@ type DialogRow = { channel: SessionChannelType; now: string; after: string; adde
  * which the page cannot read (the lines say `cluster_default`). "Added:"
  * names the people whose own line this is and who were not listed before:
  * a person added whose outcome does not rise is no line, and no addition
- * the admin confirms.
+ * the admin confirms. It shows only under "Only listed people": under any
+ * other policy a listing gives nothing.
  *
  * A first save (`before` undefined) is otherwise read as `{}`, the code
  * defaults, as lib/approvalLoosening measures it: Desktop and email read the
@@ -65,13 +66,14 @@ function rowsOf(
   after: Record<string, unknown>
 ): DialogRow[] {
   const listedBefore = effectiveApproval(before ?? {}).channels
+  const listedCounts = effectiveApproval(after).policy === 'designated_approvers'
   return RESULT_CHANNELS.flatMap(channel => {
     const own = lines.filter(line => line.channel === channel)
     if (own.length === 0) return []
     const was: readonly string[] = channel === 'rpc' ? [] : listedBefore[channel].approvers
-    const added = own.flatMap(({ owner }) =>
-      owner !== null && !was.includes(owner) ? [owner] : []
-    )
+    const added = listedCounts
+      ? own.flatMap(({ owner }) => (owner !== null && !was.includes(owner) ? [owner] : []))
+      : []
     const fromClusterDefault = own.some(line => line.now === 'cluster_default')
     return [
       {
