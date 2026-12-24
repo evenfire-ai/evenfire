@@ -249,8 +249,14 @@ describe('ChannelReader provider event idempotency', () => {
     await reader.handleMessages([denied, deniedDuplicate, allowed])
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
-    expect(rpc.authorizeProviderMessage).toHaveBeenNthCalledWith(1, denied.providerIdentity)
-    expect(rpc.authorizeProviderMessage).toHaveBeenNthCalledWith(2, allowed.providerIdentity)
+    expect(rpc.authorizeProviderMessage).toHaveBeenNthCalledWith(1, denied.providerIdentity, {
+      id: '9001',
+      text: denied.content,
+    })
+    expect(rpc.authorizeProviderMessage).toHaveBeenNthCalledWith(2, allowed.providerIdentity, {
+      id: '9002',
+      text: allowed.content,
+    })
     expect(rpc.sendMessage).toHaveBeenCalledOnce()
     expect(rpc.sendMessage).toHaveBeenCalledWith(
       allowed,
@@ -2164,7 +2170,7 @@ describe('ChannelReader shell card choices', () => {
     await reader.handleMessages([source])
 
     // Liveness: the message reached the provider gate, upstream of the code parse.
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(source.providerIdentity)
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(source.providerIdentity, null)
     expect(sent.map(message => message.content)).toEqual(['That approval choice is not supported.'])
     expect(rpc.sendDenial).not.toHaveBeenCalled()
     expect(rpc.sendApproval).not.toHaveBeenCalled()

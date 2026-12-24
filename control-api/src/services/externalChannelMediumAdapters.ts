@@ -1,13 +1,14 @@
 import type { K8sGateway } from '../k8s.js'
+import type { CommunicationChannelAccessResult } from './communicationChannelAccess.js'
 import { lookupSlackSenderEmail } from './externalChannelIdentityService.js'
 import { lookupTeamsMemberEmail } from './teamsMemberLookup.js'
 import {
+  readSlackCommunicationChannelAccess,
   removeSlackAssociations,
-  userCanAccessSlackCommunicationChannel,
 } from './workflowApprovalMediumSlackVerificationService.js'
 import {
+  readTeamsCommunicationChannelAccess,
   removeTeamsAssociations,
-  userCanAccessTeamsCommunicationChannel,
 } from './workflowApprovalMediumTeamsVerificationService.js'
 
 /** The neutral identity key `(medium, providerScopeId, providerAccountId)`. */
@@ -81,7 +82,9 @@ export type ExternalChannelMediumAdapter = {
   medium: ExternalChannelMedium
   identityKey(input: ExternalChannelIdentityInput): ExternalChannelIdentityKey | null
   accountRowKey: ExternalChannelAccountRowKey
-  canAccessChannel(params: ExternalChannelChannelAccessParams): Promise<boolean>
+  readChannelAccess(
+    params: ExternalChannelChannelAccessParams
+  ): Promise<CommunicationChannelAccessResult>
   lookupSenderEmail(ctx: ExternalChannelLookupContext): Promise<ExternalChannelLookupOutcome>
   removeChannelAssociations(params: ExternalChannelRemoveChannelAssociationsParams): Promise<void>
   claimsReflessBindingsByRow: boolean
@@ -108,8 +111,8 @@ export const slackChannelMediumAdapter: ExternalChannelMediumAdapter = {
       return input.providerUserId
     },
   },
-  canAccessChannel(params) {
-    return userCanAccessSlackCommunicationChannel(params)
+  readChannelAccess(params) {
+    return readSlackCommunicationChannelAccess(params)
   },
   async lookupSenderEmail(ctx) {
     const scopeId = trimmed(ctx.providerWorkspaceId)
@@ -175,8 +178,8 @@ export const teamsChannelMediumAdapter: ExternalChannelMediumAdapter = {
       return objectId || null
     },
   },
-  canAccessChannel(params) {
-    return userCanAccessTeamsCommunicationChannel(params)
+  readChannelAccess(params) {
+    return readTeamsCommunicationChannelAccess(params)
   },
   lookupSenderEmail(ctx) {
     return lookupTeamsMemberEmail(ctx)

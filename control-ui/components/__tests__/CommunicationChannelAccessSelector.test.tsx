@@ -36,8 +36,7 @@ vi.mock('../../lib/api', async () => {
 const ALL_SELECTED = /^Everyone who has the agent is selected\. Remove the people and teams/
 const NOBODY = 'Nobody can talk to the agent in this channel until you add a person or a team.'
 const WITHOUT_ACCESS = 'In this channel without direct access to the agent'
-const holdersFailed = (agent: string) =>
-  `Could not load who has the agent ${agent}. Reload the page.`
+const holdersFailed = (agent: string) => `Could not load who has the agent ${agent}.`
 
 function person(id: string): AgentUser {
   return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
@@ -437,6 +436,34 @@ describe('start of the list', () => {
     expect(screen.queryByText(NOBODY)).not.toBeInTheDocument()
   })
 
+  it('loads the holders again with Retry and keeps what was typed', async () => {
+    vi.mocked(getAgentUsers).mockRejectedValueOnce(new Error('holders failed'))
+    render(<Harness stored={listChannel(['a1'])} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(holdersFailed('agent-a'))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search members...' }), {
+      target: { value: 'Person' },
+    })
+    expect(getAgentUsers).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(getAgentUsers).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('textbox', { name: 'Search members...' })).toHaveValue('Person')
+    expect(access.users).toEqual(['a1'])
+  })
+
+  it('sets the consequences of an open channel apart from the lines that explain it', async () => {
+    render(<Harness stored={openChannel()} />)
+    const missing = await screen.findByText(/^3 active members do not have this agent personally/)
+    expect(missing).toHaveClass('cu-banner--warning')
+    expect(screen.getByText(/^Everyone who has the agent agent-a can talk to it here/)).toHaveClass(
+      'cu-muted'
+    )
+    expect(screen.getByText(/^Shared connectors of this agent/)).toHaveClass('cu-muted')
+  })
+
   it('loads the holders again after a reset with the same values and after reopening', async () => {
     render(<Harness stored={openChannel()} />)
     expect(
@@ -483,5 +510,9 @@ describe('approval line', () => {
     render(<Harness stored={openChannel()} host={{ metadata: { name: 'agent-a' }, spec }} />)
     await settled()
     expect(screen.getByText(text)).toBeVisible()
+    // Tools that run without approval are a warning; the usual settings are not.
+    expect(screen.getByText(text)).toHaveClass(
+      text === AGGRESSIVE ? 'cu-banner--warning' : 'cu-muted'
+    )
   })
 })

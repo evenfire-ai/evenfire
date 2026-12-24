@@ -8,10 +8,10 @@ import {
 } from '../src/services/externalChannelMediumAdapters.js'
 
 const lookupSlackSenderEmail = vi.hoisted(() => vi.fn())
-const userCanAccessSlackCommunicationChannel = vi.hoisted(() => vi.fn())
+const readSlackCommunicationChannelAccess = vi.hoisted(() => vi.fn())
 const removeSlackAssociations = vi.hoisted(() => vi.fn())
 const lookupTeamsMemberEmail = vi.hoisted(() => vi.fn())
-const userCanAccessTeamsCommunicationChannel = vi.hoisted(() => vi.fn())
+const readTeamsCommunicationChannelAccess = vi.hoisted(() => vi.fn())
 const removeTeamsAssociations = vi.hoisted(() => vi.fn())
 const slackAuthTest = vi.hoisted(() => vi.fn())
 const slackUsersInfoEmail = vi.hoisted(() => vi.fn())
@@ -38,7 +38,7 @@ vi.mock('../src/services/externalChannelIdentityService.js', () => ({
 
 vi.mock('../src/services/workflowApprovalMediumSlackVerificationService.js', () => ({
   removeSlackAssociations,
-  userCanAccessSlackCommunicationChannel,
+  readSlackCommunicationChannelAccess,
 }))
 
 vi.mock('../src/services/teamsMemberLookup.js', () => ({
@@ -47,7 +47,7 @@ vi.mock('../src/services/teamsMemberLookup.js', () => ({
 
 vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => ({
   removeTeamsAssociations,
-  userCanAccessTeamsCommunicationChannel,
+  readTeamsCommunicationChannelAccess,
 }))
 
 function lookupContext(
@@ -92,12 +92,12 @@ describe('ExternalChannelMediumAdapter members', () => {
   it('each adapter has the eight members', () => {
     const members = [
       'accountRowKey',
-      'canAccessChannel',
       'claimsReflessBindingsByRow',
       'directRefDecisionByRow',
       'identityKey',
       'lookupSenderEmail',
       'medium',
+      'readChannelAccess',
       'removeChannelAssociations',
     ]
     expect(Object.keys(slackChannelMediumAdapter).sort()).toEqual(members)
@@ -280,9 +280,11 @@ describe('adapter members 4, 5 and 6 delegate to the provider functions', () => 
       channelNamespace: 'channels',
       providerScopeId: 'T0FIXTURE1',
     }
-    userCanAccessSlackCommunicationChannel.mockResolvedValueOnce(true)
-    await expect(slackChannelMediumAdapter.canAccessChannel(accessParams)).resolves.toBe(true)
-    expect(userCanAccessSlackCommunicationChannel).toHaveBeenCalledWith(accessParams)
+    readSlackCommunicationChannelAccess.mockResolvedValueOnce({ allowed: true })
+    await expect(slackChannelMediumAdapter.readChannelAccess(accessParams)).resolves.toEqual({
+      allowed: true,
+    })
+    expect(readSlackCommunicationChannelAccess).toHaveBeenCalledWith(accessParams)
 
     const ctx = lookupContext()
     lookupSlackSenderEmail.mockResolvedValueOnce({ kind: 'no_email' })
@@ -314,9 +316,15 @@ describe('adapter members 4, 5 and 6 delegate to the provider functions', () => 
       channelNamespace: 'channels',
       providerScopeId: '11111111-1111-4111-8111-111111111111',
     }
-    userCanAccessTeamsCommunicationChannel.mockResolvedValueOnce(false)
-    await expect(teamsChannelMediumAdapter.canAccessChannel(accessParams)).resolves.toBe(false)
-    expect(userCanAccessTeamsCommunicationChannel).toHaveBeenCalledWith(accessParams)
+    readTeamsCommunicationChannelAccess.mockResolvedValueOnce({
+      allowed: false,
+      accessRefusal: 'agent_missing',
+    })
+    await expect(teamsChannelMediumAdapter.readChannelAccess(accessParams)).resolves.toEqual({
+      allowed: false,
+      accessRefusal: 'agent_missing',
+    })
+    expect(readTeamsCommunicationChannelAccess).toHaveBeenCalledWith(accessParams)
 
     const ctx = lookupContext({
       channelName: 'teams-fixture',
@@ -458,11 +466,11 @@ describe('open channel sender resolution', () => {
       typeof import('../src/services/workflowApprovalMediumTeamsVerificationService.js')
     >('../src/services/workflowApprovalMediumTeamsVerificationService.js')
     lookupSlackSenderEmail.mockImplementation(identity.lookupSlackSenderEmail)
-    userCanAccessSlackCommunicationChannel.mockImplementation(
-      slack.userCanAccessSlackCommunicationChannel
+    readSlackCommunicationChannelAccess.mockImplementation(
+      slack.readSlackCommunicationChannelAccess
     )
-    userCanAccessTeamsCommunicationChannel.mockImplementation(
-      teams.userCanAccessTeamsCommunicationChannel
+    readTeamsCommunicationChannelAccess.mockImplementation(
+      teams.readTeamsCommunicationChannelAccess
     )
   })
 

@@ -60,7 +60,7 @@ export function UserApprovalMediumsTable({
               message="Could not load accounts with a conversation."
             />
           ) : items.length === 0 ? (
-            <TableStateRow colSpan={5} message="No accounts with a conversation." />
+            <TableStateRow colSpan={5} />
           ) : (
             items.map(account => {
               const name = approvalMediumAccountName(account, memberName)

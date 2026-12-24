@@ -36,6 +36,7 @@ export const ACCESS_DENIED = {
   ok: false,
   status: 403,
   error: 'communication_channel_access_denied',
+  accessRefusal: 'excluded',
 } as const
 export const NOT_FOUND = { ok: false, status: 404, error: 'medium_account_not_found' } as const
 

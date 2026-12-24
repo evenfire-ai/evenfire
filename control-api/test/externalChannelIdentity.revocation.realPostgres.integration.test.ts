@@ -912,7 +912,11 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       [
         'admin_removal',
         'the administrator',
-        { status: 403, error: 'communication_channel_access_denied' },
+        {
+          status: 403,
+          error: 'communication_channel_access_denied',
+          accessRefusal: 'excluded',
+        },
       ],
     ] as const)(
       'ends the identity with %s when %s deletes it; no account row changes and the key stays ended',
@@ -2162,7 +2166,12 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
             objectId: TEAMS_OBJECT_ID.toUpperCase(),
             channelName: TEAMS_FIXTURE.teamsChannelName,
           })
-        ).resolves.toEqual({ ok: false, status, error })
+        ).resolves.toEqual({
+          ok: false,
+          status,
+          error,
+          ...(reason === 'admin_removal' ? { accessRefusal: 'excluded' } : {}),
+        })
         expect(reads).toBe(0)
         const beforeLink = await fullIdentityRows()
         expect(beforeLink).toHaveLength(1)

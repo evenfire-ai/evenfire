@@ -39,7 +39,7 @@ describe('authorizeProviderMessage response shape', () => {
       vi.fn(async () => new Response(JSON.stringify({ authorized: false, reason: 'unresolved' })))
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+    expect(await client.authorizeProviderMessage(identity as never, null)).toEqual({
       authorized: false,
       reason: 'unresolved',
     })
@@ -59,7 +59,7 @@ describe('authorizeProviderMessage response shape', () => {
       )
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+    expect(await client.authorizeProviderMessage(identity as never, null)).toEqual({
       authorized: false,
       reason: 'error',
     })
@@ -73,7 +73,7 @@ describe('authorizeProviderMessage response shape', () => {
       })
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+    expect(await client.authorizeProviderMessage(identity as never, null)).toEqual({
       authorized: false,
       reason: 'error',
     })
@@ -85,7 +85,7 @@ describe('authorizeProviderMessage response shape', () => {
       vi.fn(async () => new Response(JSON.stringify({ authorized: false })))
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+    expect(await client.authorizeProviderMessage(identity as never, null)).toEqual({
       authorized: false,
       reason: 'error',
     })
@@ -97,7 +97,7 @@ describe('authorizeProviderMessage response shape', () => {
       vi.fn(async () => new Response(JSON.stringify({ authorized: false, reason: 'banana' })))
     )
     const client = new RPCClient('http://mcp-host.test')
-    const result = await client.authorizeProviderMessage(identity as never)
+    const result = await client.authorizeProviderMessage(identity as never, null)
     expect(result).toEqual({ authorized: false, reason: 'error' })
   })
 
@@ -118,7 +118,7 @@ describe('authorizeProviderMessage response shape', () => {
       vi.fn(async () => new Response(body))
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual(expected)
+    expect(await client.authorizeProviderMessage(identity as never, null)).toEqual(expected)
   })
 
   it('leaves out a noticeReason it does not know and keeps the sender unresolved', async () => {
@@ -130,7 +130,7 @@ describe('authorizeProviderMessage response shape', () => {
       )
     )
     const client = new RPCClient('http://mcp-host.test')
-    expect(await client.authorizeProviderMessage(identity as never)).toEqual({
+    expect(await client.authorizeProviderMessage(identity as never, null)).toEqual({
       authorized: false,
       reason: 'unresolved',
     })

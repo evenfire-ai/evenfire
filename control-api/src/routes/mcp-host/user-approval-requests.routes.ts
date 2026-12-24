@@ -8,6 +8,7 @@ import {
   createRateLimitEnforcer,
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
+import type { CommunicationChannelAccessRefusal } from '../../services/communicationChannelAccess.js'
 import {
   createCommunicationChannelOwnerCache,
   hostOwnsCommunicationChannel,
@@ -17,6 +18,10 @@ import {
 import { isExcludedTelegramAccount } from '../../services/externalChannelExclusions.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
 import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
+import {
+  parseRefusedMessageCopy,
+  recordRefusedMessage,
+} from '../../services/externalChannelRefusedMessages.js'
 import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
@@ -60,7 +65,7 @@ import {
   normalizeTelegramIdentity,
   telegramCodeConfirmSenderKey,
 } from '../../services/workflowApprovalMediumTelegramProviderEventService.js'
-import { userCanAccessTelegramCommunicationChannel } from '../../services/workflowApprovalMediumTelegramVerificationService.js'
+import { readTelegramCommunicationChannelAccess } from '../../services/workflowApprovalMediumTelegramVerificationService.js'
 import { recordProviderApprovalDecision } from '../../services/workflowApprovalProviderDecisionService.js'
 import { verifyTelegramOperationalChannelBinding } from '../../services/workflowApprovalTelegramChannelGateService.js'
 import type { TriggerBody } from '../../services/workflows/types.js'
@@ -1022,6 +1027,10 @@ export function createUserApprovalRequestsRoutes(
           if (!parsedTraceBinding.ok) {
             return res.status(parsedTraceBinding.status).json({ error: parsedTraceBinding.error })
           }
+          const parsedMessage = parseRefusedMessageCopy((req.body as { message?: unknown }).message)
+          if (!parsedMessage.ok) {
+            return res.status(400).json({ error: parsedMessage.error })
+          }
           const {
             medium,
             providerUserId,
@@ -1032,6 +1041,28 @@ export function createUserApprovalRequestsRoutes(
             providerChannelType,
             providerTarget,
           } = parsedIdentity.identity
+
+          // Answers a refused sender. When the request carries the message, it is
+          // stored first, for the Refusals page. The stored reason is the refusal
+          // of the access check when there is one; the answer never names it.
+          const refuse = async (
+            status: 403 | 404 | 502,
+            error: string,
+            accessRefusal: CommunicationChannelAccessRefusal | null
+          ) => {
+            if (parsedMessage.message) {
+              await recordRefusedMessage({
+                gateway,
+                medium,
+                sender: { providerUserId, providerWorkspaceId, providerDirectoryUserId },
+                conversationId: providerChannelId!,
+                target: providerTarget,
+                message: parsedMessage.message,
+                reason: accessRefusal ?? error,
+              })
+            }
+            return res.status(status).json({ error })
+          }
 
           // A caller resolves senders only for a Host it owns: the target Host
           // must be one of the caller's hostRefs, for every medium.
@@ -1060,7 +1091,13 @@ export function createUserApprovalRequestsRoutes(
               adapter
             )
             if (!resolved.ok) {
-              return res.status(resolved.status).json({ error: resolved.error })
+              return await refuse(
+                resolved.status,
+                resolved.error,
+                resolved.error === 'communication_channel_access_denied'
+                  ? resolved.accessRefusal
+                  : null
+              )
             }
             resolvedUserId = resolved.userId
           } else {
@@ -1088,9 +1125,9 @@ export function createUserApprovalRequestsRoutes(
                 medium === 'telegram' &&
                 (await isExcludedTelegramAccount(pool, providerUserId.trim()))
               ) {
-                return res.status(403).json({ error: 'communication_channel_access_denied' })
+                return await refuse(403, 'communication_channel_access_denied', 'excluded')
               }
-              return res.status(404).json({ error: 'medium_account_not_found' })
+              return await refuse(404, 'medium_account_not_found', null)
             }
 
             if (medium === 'telegram') {
@@ -1105,24 +1142,27 @@ export function createUserApprovalRequestsRoutes(
                 requireAccountMatch: false,
               })
               if (!binding.ok) {
-                return res.status(403).json({ error: binding.error })
+                return await refuse(403, binding.error, null)
               }
               const hostRef = providerTarget?.hostRef?.trim() || ''
               const channelName = providerTarget?.communicationChannelName?.trim() || ''
               const channelNamespace = providerTarget?.communicationChannelNamespace?.trim() || ''
-              if (
-                !hostRef ||
-                !channelName ||
-                !channelNamespace ||
-                !(await userCanAccessTelegramCommunicationChannel({
-                  gateway,
-                  userId: account.userId,
-                  hostRef,
-                  channelName,
-                  channelNamespace,
-                }))
-              ) {
-                return res.status(403).json({ error: 'communication_channel_access_denied' })
+              if (!hostRef || !channelName || !channelNamespace) {
+                return await refuse(403, 'communication_channel_access_denied', null)
+              }
+              const access = await readTelegramCommunicationChannelAccess({
+                gateway,
+                userId: account.userId,
+                hostRef,
+                channelName,
+                channelNamespace,
+              })
+              if (!access.allowed) {
+                return await refuse(
+                  403,
+                  'communication_channel_access_denied',
+                  access.accessRefusal
+                )
               }
             }
             resolvedUserId = account.userId
