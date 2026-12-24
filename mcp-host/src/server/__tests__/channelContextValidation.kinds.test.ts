@@ -57,6 +57,8 @@ function quotedLiterals(section: string, label: string): string[] {
 //                           (services/workflowApprovalNotificationDeliveryWorker.ts)
 //   approval_decision       control-api SLACK_NOTICE_MARKER_APPROVAL_DECISION
 //                           (routes/internal/workflowApprovalReader.ts)
+//   sender_notice           control-api SLACK_NOTICE_MARKER_SENDER_NOTICE
+//                           (routes/internal/workflowApprovalReader.ts)
 //   workflow_run_completed  channel-reader slackNoticeSections('workflow_run_completed', …)
 //                           in workflowApprovalNotificationFormatter.ts
 //   plugin_notification     channel-reader slackNoticeSections('plugin_notification', …)

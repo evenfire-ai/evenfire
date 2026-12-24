@@ -359,6 +359,14 @@ const CONTEXT_READ_METHODS = new Set(['conversations.history', 'conversations.re
 const READ_FAILURE_REPLY_RE = /^I could not read this conversation \(([a-z_]+)\)\. (?:Mention me|Send your message) again\.$/
 const THREAD_TOO_LONG_REPLY = 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
 
+// What a failure reply asks for, only when it is the message instead of a mention
+// (the reply to a message that did not mention the app).
+function replyAsk(text) {
+  return typeof text === 'string' && READ_FAILURE_REPLY_RE.test(text) && text.endsWith(' Send your message again.')
+    ? 'message'
+    : undefined
+}
+
 function replyClass(text) {
   if (typeof text !== 'string') return 'none'
   const failure = READ_FAILURE_REPLY_RE.exec(text)
@@ -474,7 +482,7 @@ function postSigned(url, signingSecret, rawBody) {
 }
 
 // The per-scenario context-read expectations evaluate.cjs checks.
-const CONTEXT_EXPECTATION_KEYS = ['expectForwards', 'expectContext', 'expectNames', 'expectSlackCalls', 'expectReadFailure']
+const CONTEXT_EXPECTATION_KEYS = ['expectForwards', 'expectContext', 'expectNames', 'expectSlackCalls', 'expectReadFailure', 'expectReplyAsk']
 
 async function replay(fixture, appsConfig, runEpoch, post = postSigned) {
   const deliveries = []
@@ -596,6 +604,7 @@ function chatAnswer(fixture, appsConfig, method, headers, rawBody, nextTs) {
     channel,
     threadTs: target.thread_ts,
     replyClass: replyClass(target.text),
+    replyAsk: replyAsk(target.text),
     body: { ok: true, channel, ts: method === 'chat.update' ? ts : nextTs() },
   }
 }
@@ -661,7 +670,7 @@ function serve(fixture, appsConfig, port, runEpoch) {
         if (answer.app) {
           line.channel = answer.channel
           if (answer.threadTs) line.thread_ts = answer.threadTs
-          if (event === 'chat.postMessage') line.replyClass = answer.replyClass
+          if (event === 'chat.postMessage') Object.assign(line, { replyClass: answer.replyClass, replyAsk: answer.replyAsk })
           if (event === 'chat.postEphemeral') line.user = answer.user
         }
         console.log(JSON.stringify(line))
@@ -766,6 +775,7 @@ module.exports = {
   contextUserKinds,
   readRunEpoch,
   replyClass,
+  replyAsk,
   requestFields,
   readerVerdict,
   replay,

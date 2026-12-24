@@ -22,10 +22,11 @@ function apiFailure(error: unknown): ApiFailure {
 /**
  * What a failed channel write says about the channel.
  * - `refused`: an answer the route gives before it writes the channel: any 4xx
- *   other than `communication_channel_crd_outdated`, and the 503
- *   `slack_app_check_unavailable` of the Slack app check.
+ *   other than `communication_channel_crd_outdated`, and the 503s of the two
+ *   Slack checks: `slack_app_check_unavailable` and
+ *   `slack_email_permission_check_unavailable`.
  * - `unknown`: no answer arrived (a timeout or a network error throws without
- *   a `status`), a 5xx other than that 503, or the 409
+ *   a `status`), a 5xx other than those 503s, or the 409
  *   `communication_channel_crd_outdated`, which the route sends after the write.
  */
 export function channelWriteFailure(error: unknown): 'refused' | 'unknown' {
@@ -34,7 +35,12 @@ export function channelWriteFailure(error: unknown): 'refused' | 'unknown' {
   if (status >= 400 && status <= 499 && code !== 'communication_channel_crd_outdated') {
     return 'refused'
   }
-  if (status === 503 && code === 'slack_app_check_unavailable') return 'refused'
+  if (
+    status === 503 &&
+    (code === 'slack_app_check_unavailable' || code === 'slack_email_permission_check_unavailable')
+  ) {
+    return 'refused'
+  }
   return 'unknown'
 }
 

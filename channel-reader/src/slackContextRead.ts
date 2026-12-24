@@ -105,6 +105,7 @@ export const SLACK_NOTICE_KINDS = [
   'approval_requested',
   'workflow_event',
   'approval_decision',
+  'sender_notice',
   'workflow_run_completed',
   'plugin_notification',
 ] as const

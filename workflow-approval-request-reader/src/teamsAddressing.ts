@@ -42,6 +42,7 @@ type TeamsActivityOrigin = {
 
 export type TeamsMessagePlan = TeamsActivityOrigin & {
   kind: 'message'
+  sender: TeamsSenderIdentity
   naming: TeamsNaming
   /** The text without the bot's own mention; other people's names stay. */
   text: string
@@ -131,6 +132,7 @@ export function planTeamsActivity(payload: unknown): TeamsActivityPlan {
   return {
     kind: 'message',
     teamGroupId,
+    sender,
     naming,
     text,
     textWithoutMentions,
