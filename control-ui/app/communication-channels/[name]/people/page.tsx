@@ -98,7 +98,7 @@ export default function ExternalChannelPeoplePage() {
         // Without the channel, the notice holds the only way back.
         backLabel={channelNotFound ? '' : 'Back to channels'}
         onBack={backToChannels}
-        contentMode="plain"
+        contentMode={channelNotFound ? 'card' : 'plain'}
       >
         {channelNotFound ? (
           <div className="cu-warning-card" role="alert">
