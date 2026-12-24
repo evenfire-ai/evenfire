@@ -294,11 +294,19 @@ const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 /**
  * One unresolved-sender notice per day for each cause, app, user and
- * conversation (see the key in sendUnresolvedSenderNotice).
+ * conversation, when the message does not address the bot, and one public Teams
+ * text per day for each app and conversation (see sendUnresolvedSenderNotice).
  */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 /** How long a notice that could not be sent holds back the next attempt. */
 const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
+/**
+ * Messages that address the bot get up to ADDRESSED_NOTICE_LIMIT unresolved-sender
+ * notices in any ADDRESSED_NOTICE_WINDOW_MS for each app, user and conversation,
+ * whatever the cause.
+ */
+const ADDRESSED_NOTICE_WINDOW_MS = 60 * 60 * 1000 // 1 hour
+const ADDRESSED_NOTICE_LIMIT = 5
 /**
  * Sent on Slack and Teams when mcp-host answers `missing_channel_grant`, which it
  * does for every `communication_channel_access_denied` of control-api: a known
@@ -346,6 +354,11 @@ const SLACK_ENROLLMENT_UNCONFIRMED_COPY =
   'I could not confirm whether this Slack account was linked. On the profile UI, open ' +
   'Social channels > Slack to check. If it is not linked there, request a new code and ' +
   'send it again.'
+/** The same reply to a Teams enrollment, for the same reason. */
+const TEAMS_ENROLLMENT_UNCONFIRMED_COPY =
+  'I could not confirm whether this Teams account was linked. On the profile UI, open ' +
+  'Social channels > Teams to check. If it is not linked there, request a new code and ' +
+  'send it again.'
 
 /**
  * Profile UI tab that owns the Connect button for a provider.
@@ -387,10 +400,17 @@ export function profileSocialChannelUrl(baseUrl: string, channelType: ChannelTyp
 const UNRESOLVED_NOTICE_COPY_PUBLIC =
   "I can't accept messages from this account. If you think that is wrong, contact your administrator."
 /**
- * Ceiling on live notice records, so a misconfiguration cannot turn the bot
- * into a flooder. Exported so tests assert against the real value.
+ * Ceiling on live daily notice records, public Teams texts included, so a
+ * misconfiguration cannot turn the bot into a flooder. Exported so tests assert
+ * against the real value.
  */
 export const UNRESOLVED_NOTICE_GLOBAL_CAP = 50
+/**
+ * The same ceiling for the live hourly records of messages that address the bot.
+ * Neither kind of record counts towards the other's ceiling. Exported so tests
+ * assert against the real value.
+ */
+export const ADDRESSED_NOTICE_GLOBAL_CAP = 200
 /**
  * Limiter key scope for a provider identity with no workspace/tenant scope.
  * Only Telegram ever reaches this: Slack and Teams identities always carry a
@@ -469,6 +489,51 @@ function isUnnamedTeamsTypedText(msg: Message): boolean {
     msg.mentionedTargetBot !== true &&
     msg.sourceMessageId !== undefined &&
     msg.sourceMessageId === msg.messageId.trim()
+  )
+}
+/**
+ * Whether `msg` was meant for this bot: it names the bot, it is a press on one of
+ * its cards, or it was written in a one-to-one chat. A Telegram group message is
+ * not, even when it names the bot: everybody in the group reads the notice.
+ */
+function senderAddressedBot(msg: Message): boolean {
+  switch (msg.channelType) {
+    case 'slack':
+      return (
+        msg.mentionedTargetBot === true ||
+        isSlackDirectMessageChannel(msg.channelId) ||
+        msg.slackEventKind === 'block_actions'
+      )
+    case 'teams':
+      return !isUnnamedTeamsTypedText(msg)
+    case 'telegram':
+      return msg.providerIdentity?.providerChannelType === 'private'
+    default:
+      return false
+  }
+}
+/**
+ * The root ts of the Slack thread `msg` was written in, or null for a top-level
+ * message, also when it has replies and carries its own ts as the thread's.
+ */
+function slackNoticeThreadTs(msg: Message): string | null {
+  const threadTs = msg.slackInboundThreadTs
+  return threadTs && threadTs !== msg.slackMessageTs ? threadTs : null
+}
+/**
+ * The unresolved-sender notices of the messages with which one person addresses
+ * one app in one conversation: when each was claimed, oldest first, and until when
+ * a failed send holds back the next one.
+ */
+interface AddressedNoticeRecord {
+  sentAt: number[]
+  heldUntil: number
+}
+/** A record that is not live holds nothing back and does not count towards the cap. */
+function isLiveAddressedNoticeRecord(record: AddressedNoticeRecord, now: number): boolean {
+  return (
+    record.heldUntil > now ||
+    record.sentAt.some(sentAt => now - sentAt < ADDRESSED_NOTICE_WINDOW_MS)
   )
 }
 /**
@@ -1190,9 +1255,11 @@ export class ChannelReader {
     CHANNEL_ATTACHMENT_CONCURRENT_TRANSFERS
   )
   /**
-   * Unresolved-sender notice attempts, keyed by cause + sending app + workspace +
-   * user + conversation. An entry holds back the next notice until `expiresAt`;
-   * from then on it counts as absent, and cleanupStaleApprovals removes it.
+   * Attempts of unresolved-sender notices for messages that do not address the
+   * bot, keyed by cause + sending app + workspace + user + conversation, and of
+   * public Teams texts (see publicNoticeKey). An entry holds back the next one
+   * until `expiresAt`; from then on it counts as absent, and
+   * cleanupStaleApprovals removes it.
    */
   private unresolvedNoticesSent: Map<string, { expiresAt: number }> = new Map()
   /**
@@ -1203,10 +1270,18 @@ export class ChannelReader {
    */
   private unresolvedNoticeCapLogged = false
   /**
+   * Unresolved-sender notices of messages that address the bot, keyed by sending
+   * app + workspace + user + conversation. cleanupStaleApprovals removes the
+   * records that are no longer live.
+   */
+  private addressedNotices: Map<string, AddressedNoticeRecord> = new Map()
+  /** As unresolvedNoticeCapLogged, for ADDRESSED_NOTICE_GLOBAL_CAP. */
+  private addressedNoticeCapLogged = false
+  /**
    * Authorization-unavailable notice attempts, by limiter key. Expired records
    * stay until cleanupStaleApprovals removes them. Kept apart from
-   * unresolvedNoticesSent: in one map, an outage notice would suppress the "not
-   * linked" notice for 24 hours, and the reverse.
+   * unresolvedNoticesSent and addressedNotices, so that an outage notice does not
+   * hold back a "not linked" one, nor the reverse.
    */
   private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
   /**
@@ -2511,19 +2586,59 @@ export class ChannelReader {
       await adapter.verifyCredentials()
     }
 
-    const result = await this.rpcClient.confirmTeamsLinkSession({
-      nonce: handoff.nonce,
-      providerUserId: handoff.providerUserId,
-      providerDirectoryUserId: handoff.providerDirectoryUserId ?? undefined,
-      providerWorkspaceId: handoff.providerWorkspaceId,
-      providerChannelId: handoff.providerChannelId,
-      providerChannelType: handoff.providerChannelType ?? null,
-      providerChannelTitle: handoff.providerChannelTitle ?? null,
-      providerTeamId: handoff.providerTeamId ?? null,
-      providerTeamsChannelId: handoff.providerTeamsChannelId ?? null,
-      serviceUrl: handoff.serviceUrl,
-      providerTarget,
-    })
+    let result: Awaited<ReturnType<RPCClient['confirmTeamsLinkSession']>> | null = null
+    try {
+      result = await this.rpcClient.confirmTeamsLinkSession({
+        nonce: handoff.nonce,
+        providerUserId: handoff.providerUserId,
+        providerDirectoryUserId: handoff.providerDirectoryUserId ?? undefined,
+        providerWorkspaceId: handoff.providerWorkspaceId,
+        providerChannelId: handoff.providerChannelId,
+        providerChannelType: handoff.providerChannelType ?? null,
+        providerChannelTitle: handoff.providerChannelTitle ?? null,
+        providerTeamId: handoff.providerTeamId ?? null,
+        providerTeamsChannelId: handoff.providerTeamsChannelId ?? null,
+        serviceUrl: handoff.serviceUrl,
+        providerTarget,
+      })
+    } catch (err) {
+      // The call threw or timed out, possibly after control-api consumed the
+      // nonce: the outcome is unknown, so the reply says so.
+      logCaughtError('error', 'teams_enrollment_confirm_unanswered', err)
+    }
+    const profileUrl = config.profileUiUrl?.trim()
+    const content = result?.ok
+      ? 'Teams identity confirmed.'
+      : !result?.refused
+        ? profileUrl
+          ? `${TEAMS_ENROLLMENT_UNCONFIRMED_COPY} ${profileSocialChannelUrl(profileUrl, 'teams')}`
+          : TEAMS_ENROLLMENT_UNCONFIRMED_COPY
+        : result.error === 'teams_directory_id_missing'
+          ? TEAMS_DIRECTORY_ID_MISSING_TEXT
+          : 'Teams verification failed. Check that the code is active and try again.'
+    // The confirm may have linked the account, so from here on the hand-off is
+    // accepted: a refusal would make the approval reader say that its result is
+    // unknown.
+    try {
+      await this.sendTeamsEnrollmentReply(handoff, adapter, content)
+    } catch (err) {
+      logCaughtError(
+        'error',
+        'teams_enrollment_reply_failed',
+        err,
+        teamsActivityErrorLogFields(err)
+      )
+    }
+    return { ok: true }
+  }
+
+  /** Answer a Teams code in its thread, or at the top level of a channel that replies there. */
+  private async sendTeamsEnrollmentReply(
+    handoff: TeamsEnrollmentHandoff,
+    adapter: ChannelAdapter,
+    content: string
+  ): Promise<void> {
+    const providerTarget = handoff.providerTarget
     const replyAdapter =
       this.adapterForCommunicationChannelRef('teams', {
         namespace: providerTarget.communicationChannelNamespace,
@@ -2556,16 +2671,11 @@ export class ChannelReader {
     }
     await replyAdapter.sendMessage(
       replyChannelId,
-      result.ok
-        ? 'Teams identity confirmed.'
-        : result.refused && result.error === 'teams_directory_id_missing'
-          ? TEAMS_DIRECTORY_ID_MISSING_TEXT
-          : 'Teams verification failed. Check that the code is active and try again.',
+      content,
       repliesInThreads || (inChannel && insideThread)
         ? handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
         : undefined
     )
-    return { ok: true }
   }
 
   /**
@@ -3362,10 +3472,10 @@ export class ChannelReader {
 
   /**
    * Make one attempt to send a notice to the sender of `msg`, and contain its
-   * failure. Slack and Teams shared conversations show it to the sender alone. A
-   * send that throws is `send_failed`, as the Slack one does when Slack refuses
-   * the notice or there is no client; for a private Teams notice see
-   * privateTeamsNoticeOutcome.
+   * failure. Slack and Teams shared conversations show it to the sender alone, in
+   * the thread of `msg` when it has one. A send that throws is `send_failed`, as
+   * the Slack one does when Slack refuses the notice or there is no client; for a
+   * private Teams notice see privateTeamsNoticeOutcome.
    */
   private async deliverSenderNotice(
     msg: Message,
@@ -3380,7 +3490,7 @@ export class ChannelReader {
     try {
       if (teamsShared) {
         if (!adapter.sendEphemeral) return 'unsupported'
-        await adapter.sendEphemeral(this.teamsNoticeConversationId(msg), userId, content)
+        await adapter.sendEphemeral(this.teamsNoticeConversationId(msg), userId, content, null)
       } else if (msg.channelType === 'teams') {
         await adapter.sendMessage(
           channelId,
@@ -3397,7 +3507,7 @@ export class ChannelReader {
         await adapter.sendMessage(channelId, content)
       } else {
         if (!adapter.sendEphemeral) return 'unsupported'
-        await adapter.sendEphemeral(channelId, userId, content)
+        await adapter.sendEphemeral(channelId, userId, content, slackNoticeThreadTs(msg))
       }
       return 'attempted'
     } catch (error) {
@@ -3448,9 +3558,10 @@ export class ChannelReader {
   }
 
   /**
-   * Record an unresolved-sender notice attempt under `key`, unless a live record
-   * holds it back or UNRESOLVED_NOTICE_GLOBAL_CAP live records exist. Returns
-   * whether the caller may send.
+   * Record an attempt of a daily unresolved-sender notice, or of a public Teams
+   * text, under `key`, unless a live record holds it back or
+   * UNRESOLVED_NOTICE_GLOBAL_CAP live records exist. Returns whether the caller may
+   * send.
    */
   private claimUnresolvedNotice(key: string): boolean {
     const now = Date.now()
@@ -3462,9 +3573,9 @@ export class ChannelReader {
     }
     if (liveNotices >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
       // Log only on the transition into the capped state, not on every blocked
-      // send: at the cap, every inbound message from every unresolved sender
-      // across every provider would otherwise emit its own warning, which is
-      // loudest in exactly the misconfiguration this cap exists to contain.
+      // send: at the cap, every unresolved sender's message that does not address
+      // the bot, across every provider, would otherwise emit its own warning, which
+      // is loudest in exactly the misconfiguration this cap exists to contain.
       // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' sweep
       // drains the map back under the cap, so a later trip logs again.
       if (!this.unresolvedNoticeCapLogged) {
@@ -3481,13 +3592,54 @@ export class ChannelReader {
   }
 
   /**
+   * Record an unresolved-sender notice of a message that addresses the bot, and
+   * return its record when the caller may send. Null when a failed send still holds
+   * `key` back, when `key` got ADDRESSED_NOTICE_LIMIT notices in the last
+   * ADDRESSED_NOTICE_WINDOW_MS, or when it has no live record and
+   * ADDRESSED_NOTICE_GLOBAL_CAP live records exist. The messages of one sender in
+   * one conversation are handled one at a time, so until the caller's send ends the
+   * last time in the record is its own.
+   */
+  private claimAddressedNotice(key: string): AddressedNoticeRecord | null {
+    const now = Date.now()
+    const record = this.addressedNotices.get(key) ?? { sentAt: [], heldUntil: 0 }
+    record.sentAt = record.sentAt.filter(sentAt => now - sentAt < ADDRESSED_NOTICE_WINDOW_MS)
+    if (record.heldUntil > now || record.sentAt.length >= ADDRESSED_NOTICE_LIMIT) return null
+    if (record.sentAt.length === 0) {
+      let liveRecords = 0
+      for (const other of this.addressedNotices.values()) {
+        if (isLiveAddressedNoticeRecord(other, now)) liveRecords += 1
+      }
+      if (liveRecords >= ADDRESSED_NOTICE_GLOBAL_CAP) {
+        // Logged once per episode, for the reason given in claimUnresolvedNotice.
+        if (!this.addressedNoticeCapLogged) {
+          this.addressedNoticeCapLogged = true
+          logCaughtError(
+            'warn',
+            'addressed_sender_notice_cap_reached',
+            new Error('No notice to further senders until a record expires'),
+            { cap: ADDRESSED_NOTICE_GLOBAL_CAP }
+          )
+        }
+        return null
+      }
+    }
+    record.sentAt.push(now)
+    this.addressedNotices.set(key, record)
+    return record
+  }
+
+  /**
    * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
-   * them: at most once per UNRESOLVED_NOTICE_TTL_MS for each cause, app, user and
-   * conversation, and never past UNRESOLVED_NOTICE_GLOBAL_CAP live records in
-   * total. A notice that could not be sent is tried again on the sender's next
-   * message once UNRESOLVED_NOTICE_RETRY_MS have passed. When Teams refuses the
-   * private notice, the conversation gets one neutral public text instead, at most
-   * once per UNRESOLVED_NOTICE_TTL_MS and counted towards the same cap.
+   * them. A message that addresses the bot (senderAddressedBot) gets the notice
+   * within the hourly limit of claimAddressedNotice. Any other message gets it at
+   * most once per UNRESOLVED_NOTICE_TTL_MS for each cause, app, user and
+   * conversation, and never past UNRESOLVED_NOTICE_GLOBAL_CAP live daily records in
+   * total. Neither limit holds back the other. A notice that could not be sent is
+   * tried again on the sender's next message once UNRESOLVED_NOTICE_RETRY_MS have
+   * passed. When Teams refuses the private notice, the conversation gets one
+   * neutral public text instead, at most once per UNRESOLVED_NOTICE_TTL_MS and
+   * counted towards the cap of the daily records.
    */
   private async sendUnresolvedSenderNotice(
     msg: Message,
@@ -3514,17 +3666,24 @@ export class ChannelReader {
       return
     }
 
-    // The cause is in the key because on Slack and Teams the two causes ask for
-    // different steps: a sender who links the account and still lacks the grant
-    // is told so. Telegram sends one text for both causes. The
-    // adapter key is in it because each app in a conversation has its own grants
-    // and answers for itself.
-    const key = [cause, adapterKey, target.scope, target.userId, target.conversationId].join(':')
-    // Recorded before the send, so a second message that arrives while the notice
-    // is being sent gets none. A turn with no adapter is not an attempt: it
-    // returned above without a record, and the notice goes out once the
-    // CommunicationChannel has its adapter again.
-    if (!this.claimUnresolvedNotice(key)) return
+    // The adapter key is in both keys because each app in a conversation has its
+    // own grants and answers for itself. The cause is in the daily one because on
+    // Slack and Teams the two causes ask for different steps: a sender who links
+    // the account and still lacks the grant is told so. Telegram sends one text for
+    // both causes.
+    const addressedKey = [adapterKey, target.scope, target.userId, target.conversationId].join(':')
+    const dailyKey = `${cause}:${addressedKey}`
+    // Recorded before the send, so a message handled while the notice is being sent
+    // counts it. A turn with no adapter is not an attempt: it returned above
+    // without a record, and the notice goes out once the CommunicationChannel has
+    // its adapter again.
+    let addressedRecord: AddressedNoticeRecord | null = null
+    if (senderAddressedBot(msg)) {
+      addressedRecord = this.claimAddressedNotice(addressedKey)
+      if (!addressedRecord) return
+    } else if (!this.claimUnresolvedNotice(dailyKey)) {
+      return
+    }
 
     let content: string
     if (msg.channelType === 'telegram') {
@@ -3543,10 +3702,18 @@ export class ChannelReader {
     }
     const outcome = await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
     if (outcome === 'send_failed') {
-      // The sender saw nothing. The record stays, for a minute only: a
-      // conversation the provider keeps rejecting must not produce one outbound
-      // call per inbound message.
-      this.unresolvedNoticesSent.set(key, { expiresAt: Date.now() + UNRESOLVED_NOTICE_RETRY_MS })
+      // A failed notice does not count towards either limit. It holds back the next
+      // one for a minute: a conversation the provider keeps rejecting must not
+      // produce one outbound call per inbound message.
+      const heldUntil = Date.now() + UNRESOLVED_NOTICE_RETRY_MS
+      if (addressedRecord) {
+        // Changed on the record this send claimed, not through the map: the sweep
+        // may have removed it during a long send, and it must not come back.
+        addressedRecord.sentAt.pop()
+        addressedRecord.heldUntil = heldUntil
+      } else {
+        this.unresolvedNoticesSent.set(dailyKey, { expiresAt: heldUntil })
+      }
     } else if (
       outcome === 'refused' &&
       this.claimUnresolvedNotice(this.publicNoticeKey(msg, target))
@@ -5020,6 +5187,11 @@ export class ChannelReader {
         this.unresolvedNoticesSent.delete(key)
       }
     }
+    for (const [key, record] of this.addressedNotices) {
+      if (!isLiveAddressedNoticeRecord(record, now)) {
+        this.addressedNotices.delete(key)
+      }
+    }
     for (const [key, notice] of this.authorizationUnavailableNoticesSent) {
       if (now - notice.seenAt > AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
         this.authorizationUnavailableNoticesSent.delete(key)
@@ -5030,10 +5202,13 @@ export class ChannelReader {
         this.cronResultAttempts.delete(id)
       }
     }
-    // A later trip into the cap must warn again, so once eviction above drains
-    // the map back under it, allow the next crossing to log.
+    // A later trip into a cap must warn again, so once eviction above drains
+    // its map back under it, allow the next crossing to log.
     if (this.unresolvedNoticesSent.size < UNRESOLVED_NOTICE_GLOBAL_CAP) {
       this.unresolvedNoticeCapLogged = false
+    }
+    if (this.addressedNotices.size < ADDRESSED_NOTICE_GLOBAL_CAP) {
+      this.addressedNoticeCapLogged = false
     }
   }
 
