@@ -61,7 +61,10 @@ describe('the scheduler stall', () => {
     }
   )
 
-  it.runIf(!(stallMs > 0))('leaves setImmediate alone when it is off', () => {
-    expect(globalThis.setImmediate).toBe(nodeSetImmediate)
+  // Runs in both modes, so with the stall on every test in this file passes and
+  // none is skipped. The stall workflow pins this file and fails on a skip, which
+  // is what catches a run where the stall was never switched on.
+  it('wraps setImmediate only when the stall is on', () => {
+    expect(globalThis.setImmediate === nodeSetImmediate).toBe(!(stallMs > 0))
   })
 })
