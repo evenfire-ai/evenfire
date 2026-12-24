@@ -107,6 +107,18 @@ describe('what the page makes of the answers of a channel access save', () => {
       'This channel\'s bot token belongs to the same Slack app as the External Channel "sales-slack". Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of "sales-slack".',
     ],
     [
+      'every channel that has the same Slack app',
+      {
+        status: 409,
+        body: {
+          code: 'slack_app_shared',
+          error: 'the text of the server',
+          conflictingChannels: ['channels/sales-slack', 'channels/old-slack'],
+        },
+      },
+      'This channel\'s bot token belongs to the same Slack app as the External Channels "sales-slack", "old-slack". Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of "sales-slack", "old-slack".',
+    ],
+    [
       'the channels the Slack app check got no result for',
       {
         status: 503,
@@ -116,7 +128,7 @@ describe('what the page makes of the answers of a channel access save', () => {
           unansweredChannels: ['channels/sales-slack', 'channels/old-slack'],
         },
       },
-      'Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment. The check got no result for "sales-slack", "old-slack". If this continues, replace the Slack bot token there or remove Slack from that channel.',
+      'Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment. The check got no result for "sales-slack", "old-slack". If this continues, replace the Slack bot token of each one or remove Slack from it.',
     ],
   ])('names %s', (_case, answer, text) => {
     expect(

@@ -3444,7 +3444,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
   })
 
-  it('F1e: a 503 Slack app check on the credentials PUT shows the server text and no Retry Save of the page', async () => {
+  it('F1e: a 503 Slack app check on the credentials PUT says to try again and has no Retry Save of the page', async () => {
     const server = await loadPage()
     replaceSlackToken()
     server.faults.push({

@@ -1072,6 +1072,7 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     'unknown spec outcome',
     'title The channel was not saved',
     'title The channel may not have been saved',
+    'title Some changes were not saved',
     'title Some changes may not have been saved',
     'title The page could not be refreshed after saving',
     'failure with failed refresh',
@@ -1080,6 +1081,29 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     expect(counts[name] ?? 0, name).toBeGreaterThan(0)
   }
 }, 240000)
+
+// The random model reaches these titles in some runs only.
+it.each([
+  ['refused 4xx', 'The credentials were not saved'],
+  ['no answer', 'The credentials may not have been saved'],
+] as const)(
+  'a save of only a token that ends in %s has the title of the credentials',
+  async (ending, title) => {
+    await withFixedModel(async (model, real) => {
+      await applyFixedCommands(
+        [
+          new Replace('telegram-bot-token'),
+          new NextRequestEnds({ kind: 'credential write', ending, lands: false }),
+          new Submit(),
+          new Settle(),
+        ],
+        model,
+        real
+      )
+      expect(saveErrorPart('strong')).toBe(title)
+    })
+  }
+)
 
 it('R68: a failed token write and a refused spec name both, with no Retry Save', async () => {
   await withFixedModel(async (model, real) => {

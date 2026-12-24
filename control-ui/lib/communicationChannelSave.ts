@@ -103,12 +103,12 @@ export function channelRefusalText(
   }
   if (status === 409 && code === 'slack_app_shared') {
     const channels = quotedChannels(body.conflictingChannels)
-    return `This channel's bot token belongs to the same Slack app as the External Channel ${channels}. Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of ${channels}.`
+    return `This channel's bot token belongs to the same Slack app as ${idsOf(body.conflictingChannels).length > 1 ? 'the External Channels' : 'the External Channel'} ${channels}. Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of ${channels}.`
   }
   if (status === 503 && code === 'slack_app_check_unavailable') {
     const channels = quotedChannels(body.unansweredChannels)
     const unanswered = channels
-      ? ` The check got no result for ${channels}. If this continues, replace the Slack bot token there or remove Slack from that channel.`
+      ? ` The check got no result for ${channels}. If this continues, replace the Slack bot token of each one or remove Slack from it.`
       : ''
     return `Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment.${unanswered}`
   }
