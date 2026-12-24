@@ -150,6 +150,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       hostRef: params.hostRef ?? HOST,
       channelName: params.channelName ?? F_S,
       channelNamespace: params.channelNamespace ?? NAMESPACE,
+      providerScopeId: TEAMS_FIXTURE.slackWorkspaceId,
     })
   }
 
@@ -165,6 +166,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       hostRef: params.hostRef ?? HOST,
       channelName: params.channelName ?? F_T,
       channelNamespace: params.channelNamespace ?? NAMESPACE,
+      providerScopeId: TEAMS_FIXTURE.tenantId,
     })
   }
 
@@ -725,7 +727,12 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       const channel = gatewayFake.getChannel(NAMESPACE, channelName)
       return checkCommunicationChannelAccess(
         channel?.spec,
-        await loadCommunicationChannelAccessSubject(userId)
+        await loadCommunicationChannelAccessSubject(userId),
+        {
+          medium,
+          providerScopeId:
+            medium === 'slack' ? TEAMS_FIXTURE.slackWorkspaceId : TEAMS_FIXTURE.tenantId,
+        }
       )
     }
 

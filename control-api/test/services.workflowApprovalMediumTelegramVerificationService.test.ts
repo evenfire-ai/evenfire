@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { pool, withTransaction } from '../src/db.js'
+import { withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { ResourceService } from '../src/services/resourceService.js'
 import {
@@ -17,8 +17,16 @@ import {
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
+const mockedQuery = vi.hoisted(() => vi.fn())
+
 vi.mock('../src/db.js', () => ({
-  pool: { query: vi.fn() },
+  pool: {
+    // Nobody here is excluded; every other statement goes to the double.
+    query: async (sql: string, params?: unknown[]) =>
+      sql.includes('FROM external_channel_exclusions')
+        ? { rows: [], rowCount: 0 }
+        : mockedQuery(sql, params),
+  },
   withTransaction: vi.fn(),
 }))
 
@@ -28,7 +36,6 @@ vi.mock('../src/services/directory/index.js', () => ({
   listTeams: vi.fn(),
 }))
 
-const mockedQuery = vi.mocked(pool.query) as ReturnType<typeof vi.fn>
 const mockedWithTransaction = vi.mocked(withTransaction)
 const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)

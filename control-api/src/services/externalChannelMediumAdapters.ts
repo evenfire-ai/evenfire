@@ -37,6 +37,8 @@ export type ExternalChannelChannelAccessParams = {
   hostRef: string
   channelName: string
   channelNamespace: string
+  /** The workspace or tenant the message or the button came from. */
+  providerScopeId: string | null
 }
 
 /** The inputs of member 5 (`lookupSenderEmail`). */

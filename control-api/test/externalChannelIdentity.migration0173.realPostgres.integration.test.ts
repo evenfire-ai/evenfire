@@ -20,7 +20,7 @@ const PERMISSION_DENIED = '42501'
 const CHECK_VIOLATION = '23514'
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 
-describe.skipIf(!adminUrl)('migration 0172 refused messages schema (real PostgreSQL)', () => {
+describe.skipIf(!adminUrl)('migration 0173 refused messages schema (real PostgreSQL)', () => {
   const databaseName = `refused_${randomBytes(6).toString('hex')}`
   let adminPool: Pool
   let database: RefusedMessagesDatabase

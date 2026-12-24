@@ -1,6 +1,6 @@
 import type { DbClient } from '../db.js'
 
-export const EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION = '0172_external_channel_refused_messages'
+export const EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION = '0173_external_channel_refused_messages'
 
 /**
  * Schema for the messages that an External channel refused, for the Refusals

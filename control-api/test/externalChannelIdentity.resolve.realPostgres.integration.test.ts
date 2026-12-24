@@ -8,6 +8,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import type { Logger } from '../src/observability/logger.js'
 import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
+import { listExclusions, revertExclusion } from '../src/services/externalChannelExclusionService.js'
 import {
   disableCommunicationChannelAccounts,
   matchActiveUserByEmail,
@@ -1422,9 +1423,13 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     )
 
     // Admin unlink of the code row disables the whole key (admin_removal).
-    await expect(disableVerifiedMediumAccount({ userId: ana, accountId: codeRowId })).resolves.toBe(
-      true
-    )
+    await expect(
+      disableVerifiedMediumAccount({
+        userId: ana,
+        accountId: codeRowId,
+        removedBy: 'admin-fixture',
+      })
+    ).resolves.toBe(true)
     expect(await identities()).toEqual([
       { user_id: ana, origin: 'code', disabled_reason: 'admin_removal', active: false },
     ])
@@ -1435,13 +1440,25 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     )
     expect(pref.rows[0]).toEqual({ preferred_account_id: null })
 
-    // Step 2b: the blocked key answers 404 without a lookup.
+    // Step 2b: the key of a removed person answers 403 without a lookup.
     const lookupsBefore = slack.authCalls
-    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 403 })
     expect(slack.authCalls).toBe(lookupsBefore)
     expect(await unmatched()).toEqual([])
 
-    // A code link after an admin removal creates a new identity, as at base.
+    // A code link is refused after an admin removal, until an administrator lets
+    // the person in again; then it creates a new identity.
+    expect(await codeLink(ana, 'slack-a')).toEqual({ ok: false, error: 'slack_target_not_found' })
+    expect(await identities()).toHaveLength(1)
+    const [exclusion, ...others] = (await listExclusions(ana)).items
+    expect(others).toEqual([])
+    expect(exclusion).toMatchObject({
+      scope: { kind: 'slack_workspace', providerScopeId: WORKSPACE },
+      revertedAt: null,
+    })
+    await expect(
+      revertExclusion({ userId: ana, exclusionId: exclusion!.id, revertedBy: 'fixture-admin' })
+    ).resolves.toBe(true)
     expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
     expect((await identities()).map(row => [row.origin, row.active])).toEqual([
       ['code', false],
@@ -1498,7 +1515,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect((await accounts()).every(row => !row.active)).toBe(true)
   })
 
-  it('a key ended with any reason answers 404 without a lookup; a key with no ended identity links', async () => {
+  it('a key ended with any reason answers without a lookup, 403 after an admin removal and else 404; a key with no ended identity links', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
@@ -1516,7 +1533,9 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
         `UPDATE external_channel_identities SET disabled_reason = $2 WHERE id = $1`,
         [seeded.rows[0]!.id, reason]
       )
-      await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+      await expect(resolve('slack-a')).resolves.toMatchObject({
+        status: reason === 'admin_removal' ? 403 : 404,
+      })
       expect(slack.authCalls).toBe(0)
       expect(slack.usersInfoCalls).toBe(0)
       expect(await identities()).toEqual([

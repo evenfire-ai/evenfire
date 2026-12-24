@@ -311,17 +311,17 @@ const ADDRESSED_NOTICE_LIMIT = 5
 /**
  * Sent on Slack and Teams when mcp-host answers `missing_channel_grant`, which it
  * does for every `communication_channel_access_denied` of control-api: a known
- * person without access to this conversation, or a Host or channel that does not
- * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_PUBLIC instead: there
+ * person without access to this conversation, one an administrator excluded, or
+ * a Host or channel that does not serve it. Telegram sends UNRESOLVED_NOTICE_COPY_PUBLIC instead: there
  * control-api can deny access after it found a linked account, so this text
  * could tell a group that the sender's account is linked.
  */
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."
 // Slack: one notice for every sender without a linked account here (no matching
-// email, not linked, or removed); it names no email address. Teams recognizes a
-// linked organization account automatically first, and then names the profile
-// button that links one.
+// email, not linked, or unlinked by the person); it names no email address. Teams
+// recognizes a linked organization account automatically first, and then names the
+// profile button that links one.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
   'If you have an Evenfire account, link this Slack account from your Evenfire ' +

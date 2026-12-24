@@ -9,7 +9,13 @@ import {
 } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
 
 vi.mock('../src/db.js', () => ({
-  pool: { query: vi.fn() },
+  pool: {
+    // Nobody here is excluded; any other statement throws.
+    query: async (sql: string) => {
+      if (sql.includes('FROM external_channel_exclusions')) return { rows: [], rowCount: 0 }
+      throw new Error(`unexpected statement: ${sql}`)
+    },
+  },
   withTransaction: vi.fn(),
 }))
 
@@ -211,6 +217,7 @@ function accessInput(
     hostRef: overrides.hostRef ?? HOST,
     channelName: overrides.channelName ?? TEAMS_CHANNEL,
     channelNamespace: overrides.channelNamespace ?? NAMESPACE,
+    providerScopeId: TENANT,
   }
 }
 

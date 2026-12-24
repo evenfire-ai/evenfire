@@ -85,7 +85,9 @@ distinct from the legacy per-entry `telegram[].userIds` pre-filter.
 
 Telegram gives no email, so nobody is linked automatically. Each person links
 their account with a code in their private chat with the bot, once per bot.
-Until then the agent does not act on their messages there.
+Until then the agent does not act on their messages there. A person whose
+Telegram account an administrator removed cannot link one until an administrator
+[lets them in again](manage-users-and-teams.md#agent-access-through-external-channels).
 
 1. In the Profile UI, open **Social channels**, tab **Telegram**
    (`/channels/telegram`), and choose **Connect Telegram**. You can connect only

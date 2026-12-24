@@ -8,6 +8,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { K8sGateway } from '../src/k8s.js'
+import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import { createAdminExternalChannelPeopleRouter } from '../src/routes/admin/externalChannelPeople.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { insertIdentity } from '../src/services/externalChannelIdentityService.js'
@@ -151,6 +152,11 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
 
   function app() {
     const server = express()
+    // The remove route records which administrator removed the link.
+    server.use((req, _res, next) => {
+      ;(req as UiAuthedRequest).adminAuth = { sub: 'fixture-admin' } as UiAuthedRequest['adminAuth']
+      next()
+    })
     server.use(createAdminExternalChannelPeopleRouter(cluster.gateway))
     server.use(createAdminUsersRouter(cluster.gateway))
     server.use(clerumErrorHandler)
@@ -678,6 +684,11 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         .delete(`/admin/users/${ana}/workflow-approval-mediums/${accountId}`)
         .expect(204)
       expect(await linkedUserIds()).toEqual([])
+      // The removal excluded the person, who can confirm again once it is reverted.
+      const exclusions = `/admin/users/${ana}/external-channel-exclusions`
+      const { body } = await request(app()).get(exclusions).expect(200)
+      expect(body.items).toMatchObject([{ scope: { kind: 'telegram' }, revertedAt: null }])
+      await request(app()).delete(`${exclusions}/${body.items[0].id}`).expect(204)
 
       const before = await databaseNow()
       // The channel kept the entry, so the new confirmation leaves it with its first date.
