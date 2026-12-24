@@ -1318,6 +1318,26 @@ describe('Modes and channels save (spec §6.9)', () => {
         },
       ],
       [
+        'listed people in the order typed',
+        {
+          base: {
+            defaultPolicy: 'designated_approvers',
+            channels: { slack: { approvers: ['U1'] } },
+          },
+          change: d => {
+            d.channels.slack.approvers = ['U3', 'U1', 'U2']
+          },
+          sent: {
+            defaultPolicy: 'designated_approvers',
+            channels: { slack: { approvers: ['U3', 'U1', 'U2'] } },
+          },
+          stored: {
+            defaultPolicy: 'designated_approvers',
+            channels: { slack: { approvers: ['U3', 'U1', 'U2'], allowModeChange: true } },
+          },
+        },
+      ],
+      [
         'a removed person',
         {
           base: {
