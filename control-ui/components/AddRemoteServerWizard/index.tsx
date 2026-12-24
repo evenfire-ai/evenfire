@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useId, useState } from 'react'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreateStepFlow } from '@components/CreateStepFlow'
 import { useToast } from '@components/Toast'
@@ -22,6 +22,7 @@ import {
   mapRemoteInstallError,
   parseRemoteScopesInput,
   remoteCallbackBlocker,
+  remoteInstallProviderMessage,
   remotePreRegisteredRedirectUri,
   remoteScopesOverride,
   requiresPreRegisteredCredentials,
@@ -49,6 +50,7 @@ import {
 import type {
   AddRemoteServerWizardProps,
   AsEndpointHostsSummaryProps,
+  InstallFailure,
   InstalledRedirectUri,
   RedirectUriCopyProps,
 } from './types'
@@ -98,7 +100,8 @@ export function AddRemoteServerWizard({
 
   // Step 2 — install
   const [installing, setInstalling] = useState(false)
-  const [installError, setInstallError] = useState('')
+  const [installFailure, setInstallFailure] = useState<InstallFailure | null>(null)
+  const providerMessageSourceId = useId()
   // A pre-registered install holds here so the operator can copy the redirect URI
   // the AS must hold before leaving the wizard.
   const [installed, setInstalled] = useState<InstalledRedirectUri | null>(null)
@@ -166,6 +169,9 @@ export function AddRemoteServerWizard({
   function canSelectStep(target: number): boolean {
     // Once installed, going back would offer a second install of the same server.
     if (installed) return target === 2
+    // Like Back, the rail is held while an install is in flight: its result belongs
+    // to the values on screen, so they must not change underneath it.
+    if (installing) return target === step
     if (target === 0) return true
     if (target === 1) return Boolean(detected) && identifiersValid
     return step1Valid
@@ -181,6 +187,7 @@ export function AddRemoteServerWizard({
     setTransport(null)
     setCallback(undefined)
     setDiscoverError('')
+    setInstallFailure(null)
     setDetectedAuthorizationServer(undefined)
     setScopesInput('')
     clearUnverifiedConfirmation()
@@ -264,7 +271,7 @@ export function AddRemoteServerWizard({
   async function runInstall() {
     if (!detected || !installMode || confirmationPending) return
     setInstalling(true)
-    setInstallError('')
+    setInstallFailure(null)
     try {
       const body = buildRemoteInstallRequest({
         serverName,
@@ -301,7 +308,10 @@ export function AddRemoteServerWizard({
         setUnverifiedConfirmed(false)
         return
       }
-      setInstallError(mapRemoteInstallError(e, { callbackVariant: callback?.variant }))
+      setInstallFailure({
+        message: mapRemoteInstallError(e, { callbackVariant: callback?.variant }),
+        provider: remoteInstallProviderMessage(e),
+      })
     } finally {
       setInstalling(false)
     }
@@ -385,9 +395,10 @@ export function AddRemoteServerWizard({
                   id="remote-server-name"
                   invalid={Boolean(serverNameError)}
                   monospace
-                  onChange={event =>
+                  onChange={event => {
                     setServerName(event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))
-                  }
+                    setInstallFailure(null)
+                  }}
                   placeholder="example-remote"
                   disabled={detecting}
                   value={serverName}
@@ -558,7 +569,11 @@ export function AddRemoteServerWizard({
                     <TextInput
                       id="remote-client-id"
                       monospace
-                      onChange={event => setClientId(event.target.value)}
+                      onChange={event => {
+                        setClientId(event.target.value)
+                        // A client-ID conflict belongs to the previous credentials.
+                        setInstallFailure(null)
+                      }}
                       placeholder="pre-registered client_id"
                       value={clientId}
                     />
@@ -573,7 +588,10 @@ export function AddRemoteServerWizard({
                       id="remote-client-secret"
                       type="password"
                       autoComplete="off"
-                      onChange={event => setClientSecret(event.target.value)}
+                      onChange={event => {
+                        setClientSecret(event.target.value)
+                        setInstallFailure(null)
+                      }}
                       placeholder="pre-registered client_secret"
                       value={clientSecret}
                     />
@@ -697,9 +715,26 @@ export function AddRemoteServerWizard({
                 </div>
               ) : null}
 
-              {installError ? (
+              {installFailure ? (
                 <div className="cu-banner cu-banner--error" role="alert">
-                  {installError}
+                  <p className="cu-banner__text">{installFailure.message}</p>
+                  {installFailure.provider ? (
+                    // Third-party text, attributed and set apart from the platform's copy.
+                    <figure
+                      aria-labelledby={providerMessageSourceId}
+                      className="cu-provider-message"
+                    >
+                      <figcaption
+                        className="cu-provider-message__source"
+                        id={providerMessageSourceId}
+                      >
+                        Message from {installFailure.provider.source}
+                      </figcaption>
+                      <blockquote className="cu-provider-message__text">
+                        {installFailure.provider.text}
+                      </blockquote>
+                    </figure>
+                  ) : null}
                 </div>
               ) : null}
             </div>
