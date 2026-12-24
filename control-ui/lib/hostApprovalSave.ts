@@ -1161,6 +1161,9 @@ export const EMPTY_SETTINGS_STORED_MESSAGE =
  *   another writer stored exactly `{ modeCeiling: 'manual' }` after the lost
  *   answer, it is still true. That is harmless: the block is the one this run
  *   writes, so the card's base takes nothing another writer changed.
+ *   `readGeneration` is the `metadata.generation` of the read under the PUT
+ *   whose answer decided; undefined when the run's next read decided, or when
+ *   that read had none.
  * - `already`: the run's read found the ceiling Manual, no attempt of this
  *   run may have written, and no card save of this page sent a raising PUT at
  *   that read's version (step 3). `stored` is that read.
@@ -1197,6 +1200,7 @@ export type OffSwitchOutcome =
       manifestBefore?: ManifestSignal
       warnings: ApprovalWarningCode[]
       created: boolean
+      readGeneration: number | undefined
     }
   | { kind: 'already'; stored: HostResource }
   | { kind: 'failed'; message: string; fallback: string | null; mayHaveSaved: boolean }
@@ -1395,7 +1399,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
       // `created` after a lost answer: only a block that is exactly the one
       // the no-block PUT writes can be this run's own.
       const created = run.lastPutNoBlock && isSwitchBlock(fresh.spec.approval)
-      return { kind: 'saved', stored: fresh, warnings: [], created }
+      return { kind: 'saved', stored: fresh, warnings: [], created, readGeneration: undefined }
     }
     return { kind: 'already', stored: fresh }
   }
@@ -1433,7 +1437,13 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     if (ceilingIsManual(approvalBlockOf(stored))) {
       // D11: every approval code of the answer, by code; `stored` is without them.
       const warnings = approvalWarningCodesOf(put.value)
-      return { kind: 'saved', stored, warnings, created: block === undefined }
+      return {
+        kind: 'saved',
+        stored,
+        warnings,
+        created: block === undefined,
+        readGeneration: generationOf(fresh),
+      }
     }
     // This answer is the Host as stored now, and it is not Manual. No earlier
     // PUT of the run can store Manual after it. If this write changed the

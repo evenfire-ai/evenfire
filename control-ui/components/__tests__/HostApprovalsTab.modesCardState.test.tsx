@@ -75,23 +75,44 @@ function tabWith(name: string, generation: number, approval?: Block): ApprovalTa
   return tab
 }
 
+type OwnWrite = NonNullable<CardProps['switchEvent']>
+
 /**
- * What the tab passes the card for `shown`; `switchEvent` comes with a switch
- * run's stored Host; `saving` says a save of the card runs.
+ * What the tab passes the card for `shown`: the last own write of each kind,
+ * none by default, and whether a save of the card runs.
  */
 function propsOf(
   shown: ApprovalDisplayView,
-  ownBlockCreations = 0,
-  switchEvent: CardProps['switchEvent'] = null,
-  saving = false
+  own: Partial<Pick<CardProps, 'switchEvent' | 'ownToolsWrite' | 'saving'>> = {}
 ): CardProps {
   return {
     stored: shown.host,
     source: shown.settingsSource,
-    ownBlockCreations,
-    saving,
-    switchEvent,
+    saving: false,
+    switchEvent: null,
+    ownToolsWrite: null,
+    ...own,
   }
+}
+
+/** A "Set to Manual now" run that stored `stored`; the read under its PUT was at `readGeneration`. */
+function switchRun(
+  seq: number,
+  stored: HostResource,
+  readGeneration: number | undefined,
+  extra: Partial<Pick<OwnWrite, 'kind' | 'created'>> = {}
+): OwnWrite {
+  return { seq, origin: 'switch', kind: 'saved', stored, created: false, readGeneration, ...extra }
+}
+
+/** A per-tool save that stored `stored`; the read under its PUT was at `readGeneration`. */
+function toolsSave(
+  seq: number,
+  stored: HostResource,
+  readGeneration: number | undefined,
+  extra: Partial<Pick<OwnWrite, 'created'>> = {}
+): OwnWrite {
+  return { seq, origin: 'tools', kind: 'saved', stored, created: false, readGeneration, ...extra }
 }
 
 function renderCard(initial: CardProps) {
@@ -139,6 +160,7 @@ describe('useModesCard — new data', () => {
       editSession: 0,
       changedElsewhere: false,
       switchNotice: null,
+      switchApplied: 0,
     })
     expect(result.current.isDirty).toBe(false)
   })
@@ -323,10 +345,9 @@ describe('useModesCard — "These settings were just changed elsewhere"', () => 
     const tab = tabWith('foo', 3)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
-    expect(
-      tab.applyWrite(['tools', 'settings'], at(4, host('foo', { defaultPolicy: 'cli_only' })))
-    ).toBe(true)
-    rerender(propsOf(view(tab), 1))
+    const written = at(4, host('foo', { defaultPolicy: 'cli_only' }))
+    expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
+    rerender(propsOf(view(tab), { ownToolsWrite: toolsSave(1, written, 3, { created: true }) }))
     expect(result.current.state.draft.policy).toBe('cli_only')
     expect(result.current.state.changedElsewhere).toBe(false)
   })
@@ -468,14 +489,15 @@ describe('useModesCard — dirty, and what Save sends', () => {
   })
 })
 
-describe("useModesCard — outcomes of this tab's own writes", () => {
-  it('applySwitchOutcome moves only the ceiling and generation, and existence only when created (D5)', () => {
+describe("useModesCard — this tab's own writes", () => {
+  it('a switch event moves only the ceiling and generation, and existence only when created (D5)', () => {
     const block = {
       modeCeiling: 'auto',
       defaultPolicy: 'designated_approvers',
       channels: { slack: { approvers: ['U1'] } },
     }
-    const { result } = renderCard(propsOf(view(tabWith('foo', 4, block))))
+    const shown = view(tabWith('foo', 4, block))
+    const { result, rerender } = renderCard(propsOf(shown))
     act(() => result.current.edit())
     // A change of the draft the outcome leaves alone.
     act(() => result.current.setSwitch('telegram', false))
@@ -488,7 +510,7 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
         channels: { slack: { approvers: ['U2'] } },
       })
     )
-    act(() => result.current.applySwitchOutcome(outcome, false, 'saved'))
+    rerender(propsOf(shown, { switchEvent: switchRun(1, outcome, 4) }))
 
     expect(result.current.state.base).toEqual({
       block: { ...block, modeCeiling: 'manual' },
@@ -500,20 +522,21 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     expect(result.current.state.draft.channels.slack.listedText).toBe('U1')
   })
 
-  it('applySwitchOutcome on an inheriting base moves existence only when the run created the block (D5, U4b)', () => {
+  it('a switch event on an inheriting base moves existence only when the run created the block (D5, U4b)', () => {
     const shown = view(tabWith('foo', 3))
     const outcome = at(5, host('foo', { modeCeiling: 'manual' }))
 
     const another = renderCard(propsOf(shown))
-    // Outside Edit the outcome changes nothing.
-    act(() => another.result.current.applySwitchOutcome(outcome, false, 'saved'))
+    // Outside Edit the event changes nothing.
+    another.rerender(propsOf(shown, { switchEvent: switchRun(1, outcome, 3) }))
     expect(another.result.current.state.base).toEqual({
       block: undefined,
       blockExists: false,
       generation: 3,
     })
+    expect(another.result.current.state.switchNotice).toBeNull()
     act(() => another.result.current.edit())
-    act(() => another.result.current.applySwitchOutcome(outcome, false, 'saved'))
+    another.rerender(propsOf(shown, { switchEvent: switchRun(2, outcome, 3) }))
     expect(another.result.current.state.base).toEqual({
       block: { modeCeiling: 'manual' },
       blockExists: false,
@@ -523,7 +546,7 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
 
     const created = renderCard(propsOf(shown))
     act(() => created.result.current.edit())
-    act(() => created.result.current.applySwitchOutcome(outcome, true, 'saved'))
+    created.rerender(propsOf(shown, { switchEvent: switchRun(1, outcome, 3, { created: true }) }))
     expect(created.result.current.state.base).toEqual({
       block: { modeCeiling: 'manual' },
       blockExists: true,
@@ -531,62 +554,330 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     })
   })
 
-  it('applySwitchOutcome after a created block, on a clean card the late-answer window left inheriting: the base exists and a draft with no policy takes the stored one (O-1, Task 15 review carry)', () => {
-    // The switch created { modeCeiling: manual } at generation 4. A load of
-    // generation 5, where the block is gone again, landed first, so the
-    // clean card reseeded as inheriting with no policy chosen.
-    const tab = tabWith('foo', 3)
+  describe('a switch outcome older than the base changes nothing', () => {
+    it.each([{ created: true }, { created: false }])(
+      'a clean card that a newer load reseeded (created: $created)',
+      ({ created }) => {
+        // The switch stored Manual at generation 4. A load of generation 5,
+        // where the block is gone again, landed first.
+        const tab = tabWith('foo', 3)
+        const { result, rerender } = renderCard(propsOf(view(tab)))
+        act(() => result.current.edit())
+        rerender(propsOf(load(tab, at(5, host('foo')))))
+        const { base, draft, switchNotice, switchApplied } = result.current.state
+        expect(base).toEqual({ block: undefined, blockExists: false, generation: 5 })
+        expect(draft.policy).toBeNull()
+
+        const stale = at(4, host('foo', { modeCeiling: 'manual' }))
+        rerender(propsOf(view(tab), { switchEvent: switchRun(1, stale, 3, { created }) }))
+
+        expect(result.current.state.base).toEqual(base)
+        expect(result.current.state.draft).toEqual(draft)
+        expect(result.current.state.switchNotice).toBe(switchNotice)
+        expect(result.current.state.switchApplied).toBe(switchApplied)
+
+        // The hook is live: it applies the next event, which is not older.
+        const next = at(6, host('foo', { modeCeiling: 'manual' }))
+        rerender(propsOf(view(tab), { switchEvent: switchRun(2, next, 5, { created: true }) }))
+        expect(result.current.state.base).toEqual({
+          block: { modeCeiling: 'manual' },
+          blockExists: true,
+          generation: 6,
+        })
+        expect(result.current.state.draft.highestMode).toBe('manual')
+        expect(result.current.state.draft.policy).toBe('channel_users')
+        expect(result.current.state.switchNotice).toBe('saved')
+        expect(result.current.state.switchApplied).toBe(2)
+      }
+    )
+
+    it.each([{ created: true }, { created: false }])(
+      'an event held while a save ran, after a raise-guard stop moved the base (created: $created)',
+      ({ created }) => {
+        const block = { modeCeiling: 'auto' }
+        const shown = view(tabWith('foo', 3, block))
+        const { result, rerender } = renderCard(propsOf(shown))
+        act(() => result.current.edit())
+        act(() => result.current.setHighestMode('allow_all'))
+        const stale = at(4, host('foo', { modeCeiling: 'manual' }))
+        const switchEvent = switchRun(1, stale, 3, { created })
+        rerender(propsOf(shown, { switchEvent, saving: true }))
+        act(() => result.current.applyGuardStop(5))
+        const { base, draft } = result.current.state
+        expect(base).toEqual({ block, blockExists: true, generation: 5 })
+
+        rerender(propsOf(shown, { switchEvent }))
+
+        expect(result.current.state.base).toEqual(base)
+        expect(result.current.state.draft).toEqual(draft)
+        expect(result.current.state.draft.highestMode).toBe('allow_all')
+        expect(result.current.state.switchNotice).toBeNull()
+        expect(result.current.state.switchApplied).toBe(0)
+
+        const next = at(6, host('foo', { modeCeiling: 'manual' }))
+        rerender(propsOf(shown, { switchEvent: switchRun(2, next, 5) }))
+        expect(result.current.state.base.generation).toBe(6)
+        expect(result.current.state.draft.highestMode).toBe('manual')
+        expect(result.current.state.switchApplied).toBe(2)
+      }
+    )
+  })
+
+  it.each([{ created: false }, { created: true }])(
+    '"saved" decided by a later read: the values are taken, the generation stays (created: $created)',
+    ({ created }) => {
+      const tab = created ? tabWith('foo', 4) : tabWith('foo', 4, { modeCeiling: 'auto' })
+      const { result, rerender } = renderCard(propsOf(view(tab)))
+      act(() => result.current.edit())
+      act(() => result.current.setHighestMode('allow_all'))
+
+      const stored = at(6, host('foo', { modeCeiling: 'manual', defaultPolicy: 'cli_only' }))
+      expect(tab.applyWrite(['settings'], stored)).toBe(true)
+      rerender(propsOf(view(tab), { switchEvent: switchRun(1, stored, undefined, { created }) }))
+
+      expect(result.current.state.base).toEqual({
+        block: created
+          ? { modeCeiling: 'manual', defaultPolicy: 'cli_only' }
+          : { modeCeiling: 'manual' },
+        blockExists: true,
+        generation: 4,
+      })
+      expect(result.current.state.draft.highestMode).toBe('manual')
+      expect(result.current.state.draft.policy).toBe(created ? 'cli_only' : 'channel_users')
+      expect(result.current.state.switchNotice).toBe('saved')
+    }
+  )
+
+  describe('the hook takes a switch event from its props, once', () => {
+    it('a switch event', () => {
+      const tab = tabWith('foo', 4, { modeCeiling: 'auto' })
+      const { result, rerender } = renderCard(propsOf(view(tab)))
+      act(() => result.current.edit())
+      act(() => result.current.setHighestMode('allow_all'))
+
+      const stored = at(5, host('foo', { modeCeiling: 'manual' }))
+      expect(tab.applyWrite(['settings'], stored)).toBe(true)
+      const props = propsOf(view(tab), { switchEvent: switchRun(7, stored, 4) })
+      rerender(props)
+      expect(result.current.state.draft.highestMode).toBe('manual')
+      expect(result.current.state.base).toEqual({
+        block: { modeCeiling: 'manual' },
+        blockExists: true,
+        generation: 5,
+      })
+      expect(result.current.state.switchNotice).toBe('saved')
+      expect(result.current.state.switchApplied).toBe(7)
+
+      const taken = result.current.state
+      rerender({ ...props })
+      expect(result.current.state).toBe(taken)
+    })
+
+    it('a per-tool save', () => {
+      const shown = view(tabWith('foo', 4, { modeCeiling: 'auto' }))
+      const { result, rerender } = renderCard(propsOf(shown))
+      act(() => result.current.edit())
+      act(() => result.current.setHighestMode('allow_all'))
+
+      const stored = at(5, host('foo', { modeCeiling: 'auto', tools: { http_request: true } }))
+      const props = propsOf(shown, { ownToolsWrite: toolsSave(3, stored, 4) })
+      rerender(props)
+      expect(result.current.state.base.generation).toBe(5)
+      expect(result.current.state.draft.highestMode).toBe('allow_all')
+      expect(result.current.state.switchApplied).toBe(0)
+
+      // Its base moves on; the same write is not taken a second time.
+      act(() => result.current.applyGuardStop(4))
+      const taken = result.current.state
+      rerender({ ...props })
+      expect(result.current.state).toBe(taken)
+      expect(result.current.state.base.generation).toBe(4)
+    })
+  })
+
+  describe('own writes are applied in order', () => {
+    const block = { modeCeiling: 'auto' }
+    const withTools = { ...block, tools: { http_request: true } }
+
+    /** The card in Edit at generation 4, with a changed policy when `dirty`. */
+    function openCard(dirty: boolean) {
+      const tab = tabWith('foo', 4, block)
+      const card = renderCard(propsOf(view(tab)))
+      act(() => card.result.current.edit())
+      if (dirty) act(() => card.result.current.setPolicy('cli_only'))
+      expect(card.result.current.isDirty).toBe(dirty)
+      return { tab, ...card }
+    }
+
+    describe.each([{ dirty: true }, { dirty: false }])('dirty: $dirty', ({ dirty }) => {
+      it('a switch, then a per-tool save, in one render', () => {
+        const { tab, result, rerender } = openCard(dirty)
+        const switched = at(5, host('foo', { modeCeiling: 'manual' }))
+        const saved = at(6, host('foo', { modeCeiling: 'manual', tools: { http_request: true } }))
+        expect(tab.applyWrite(['settings'], switched)).toBe(true)
+        expect(tab.applyWrite(['tools'], saved)).toBe(true)
+        rerender(
+          propsOf(view(tab), {
+            switchEvent: switchRun(1, switched, 4),
+            ownToolsWrite: toolsSave(2, saved, 5),
+          })
+        )
+        expect(result.current.state.base.generation).toBe(6)
+        expect(result.current.state.draft.highestMode).toBe('manual')
+        expect(result.current.state.switchApplied).toBe(1)
+      })
+
+      it('a per-tool save, then a switch, in one render', () => {
+        const { tab, result, rerender } = openCard(dirty)
+        const saved = at(5, host('foo', withTools))
+        const switched = at(6, host('foo', { ...withTools, modeCeiling: 'manual' }))
+        expect(tab.applyWrite(['tools'], saved)).toBe(true)
+        expect(tab.applyWrite(['settings'], switched)).toBe(true)
+        rerender(
+          propsOf(view(tab), {
+            switchEvent: switchRun(2, switched, 5),
+            ownToolsWrite: toolsSave(1, saved, 4),
+          })
+        )
+        expect(result.current.state.base.generation).toBe(6)
+        expect(result.current.state.draft.highestMode).toBe('manual')
+        expect(result.current.state.switchApplied).toBe(2)
+      })
+
+      it("a second per-tool save before the first one's load", () => {
+        const { result, rerender, tab } = openCard(dirty)
+        const first = at(5, host('foo', withTools))
+        expect(tab.applyWrite(['tools'], first)).toBe(true)
+        rerender(propsOf(view(tab), { ownToolsWrite: toolsSave(1, first, 4) }))
+        expect(result.current.state.base.generation).toBe(5)
+
+        const second = at(6, host('foo', { ...block, tools: { http_request: false } }))
+        expect(tab.applyWrite(['tools'], second)).toBe(true)
+        rerender(propsOf(view(tab), { ownToolsWrite: toolsSave(2, second, 5) }))
+        expect(result.current.state.base.generation).toBe(6)
+      })
+    })
+
+    it('per-tool saves and a switch held while a save runs', () => {
+      const { result, rerender, tab } = openCard(true)
+      const before = result.current.state
+      const first = at(5, host('foo', withTools))
+      const switched = at(6, host('foo', { ...withTools, modeCeiling: 'manual' }))
+      const second = at(7, host('foo', { modeCeiling: 'manual', tools: { http_request: false } }))
+      const shown = view(tab)
+      rerender(propsOf(shown, { ownToolsWrite: toolsSave(1, first, 4), saving: true }))
+      const switchEvent = switchRun(2, switched, 5)
+      rerender(propsOf(shown, { ownToolsWrite: toolsSave(1, first, 4), switchEvent, saving: true }))
+      const ownToolsWrite = toolsSave(3, second, 6)
+      rerender(propsOf(shown, { ownToolsWrite, switchEvent, saving: true }))
+      expect(result.current.state, 'nothing moves while the save runs').toEqual(before)
+
+      rerender(propsOf(shown, { ownToolsWrite, switchEvent }))
+      expect(result.current.state.base).toEqual({
+        block: { modeCeiling: 'manual' },
+        blockExists: true,
+        generation: 7,
+      })
+      expect(result.current.state.draft.highestMode).toBe('manual')
+      expect(result.current.state.switchApplied).toBe(2)
+    })
+  })
+
+  it('edit and an own write in one render', () => {
+    const tab = tabWith('foo', 4, { modeCeiling: 'auto' })
+    const { result, rerender } = renderCard(propsOf(view(tab)))
+    // Another writer changed the Host (5) before the switch's read.
+    const stored = at(6, host('foo', { modeCeiling: 'manual' }))
+    expect(tab.applyWrite(['settings'], stored)).toBe(true)
+
+    act(() => {
+      result.current.edit()
+      rerender(propsOf(view(tab), { switchEvent: switchRun(1, stored, 5) }))
+    })
+
+    expect(result.current.state.editing).toBe(true)
+    expect(result.current.state.draft.highestMode).toBe('manual')
+    expect(result.current.state.switchNotice).toBe('saved')
+    expect(result.current.state.base.generation).toBe(4)
+  })
+
+  it('a held creating write older than a guard stop changes nothing', () => {
+    const shown = view(tabWith('foo', 3))
+    const { result, rerender } = renderCard(propsOf(shown))
+    act(() => result.current.edit())
+    act(() => result.current.setHighestMode('auto'))
+    const created = at(4, host('foo', { modeCeiling: 'manual' }))
+    const switchEvent = switchRun(1, created, 3, { created: true })
+    rerender(propsOf(shown, { switchEvent, saving: true }))
+    // Another writer removed the block (5), and the save's read stopped there.
+    act(() => result.current.applyGuardStop(5))
+    const { draft } = result.current.state
+
+    rerender(propsOf(shown, { switchEvent }))
+
+    expect(result.current.state.base).toEqual({
+      block: undefined,
+      blockExists: false,
+      generation: 5,
+    })
+    expect(result.current.state.draft).toEqual(draft)
+    expect(result.current.state.draft.policy).toBeNull()
+    expect(result.current.state.switchNotice).toBeNull()
+    expect(result.current.state.switchApplied).toBe(0)
+
+    // The hook is live: a later write that is not older is applied.
+    const again = at(6, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
+    rerender(
+      propsOf(shown, { switchEvent, ownToolsWrite: toolsSave(2, again, 5, { created: true }) })
+    )
+    expect(result.current.state.base).toEqual({
+      block: { defaultPolicy: 'cli_only' },
+      blockExists: true,
+      generation: 6,
+    })
+    expect(result.current.state.draft.policy).toBe('cli_only')
+  })
+
+  it('a held switch event keeps "changed elsewhere"', () => {
+    const block = { modeCeiling: 'auto', channels: { slack: { approvers: ['U1'] } } }
+    const tab = tabWith('foo', 4, block)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
-    const created = at(4, host('foo', { modeCeiling: 'manual' }))
-    expect(tab.applyLoad(tab.startLoad(), at(5, host('foo')))).toBe(true)
-    expect(tab.applyWrite(['settings'], created)).toBe(true)
-    rerender(propsOf(view(tab), 1))
-    expect(result.current.state.base.blockExists).toBe(false)
-    expect(result.current.state.draft.policy).toBeNull()
+    // The switch's stored Host also holds another writer's Slack list.
+    const stored = at(
+      6,
+      host('foo', { modeCeiling: 'manual', channels: { slack: { approvers: ['U2'] } } })
+    )
+    expect(tab.applyWrite(['settings'], stored)).toBe(true)
+    const switchEvent = switchRun(1, stored, 5)
+    rerender(propsOf(view(tab), { switchEvent, saving: true }))
+    expect(result.current.state.switchApplied, 'held').toBe(0)
 
-    act(() => result.current.applySwitchOutcome(created, true, 'saved'))
+    rerender(propsOf(view(tab), { switchEvent }))
+
+    expect(result.current.state.switchApplied, 'applied').toBe(1)
+    expect(result.current.state.changedElsewhere).toBe(true)
+    expect(result.current.state.switchNotice).toBeNull()
+    expect(result.current.state.draft.highestMode).toBe('manual')
+  })
+
+  it("a creating switch event moves the base's defaultPolicy to the stored one (none) and keeps a chosen policy in the draft (§6.9)", () => {
+    // The card opened on a block with "Nobody (Desktop only)"; another writer
+    // then removed the block, and this tab's switch created a new one.
+    const block = { modeCeiling: 'auto', defaultPolicy: 'cli_only' }
+    const shown = view(tabWith('foo', 4, block))
+    const { result, rerender } = renderCard(propsOf(shown))
+    act(() => result.current.edit())
+    act(() => result.current.setSwitch('slack', false))
+
+    // The switch read the Host without the block, at generation 5.
+    const stored = at(6, host('foo', { modeCeiling: 'manual' }))
+    rerender(propsOf(shown, { switchEvent: switchRun(1, stored, 5, { created: true }) }))
 
     expect(result.current.state.base).toEqual({
       block: { modeCeiling: 'manual' },
       blockExists: true,
       generation: 4,
-    })
-    expect(result.current.state.draft.policy, '"Everyone", the stored policy (none)').toBe(
-      'channel_users'
-    )
-    expect(result.current.state.draft.highestMode).toBe('manual')
-    expect(result.current.saveInput?.policy).toBe('channel_users')
-    expect(result.current.state.switchNotice).toBe('saved')
-
-    // Partner: when another writer created the block, nothing of it moves.
-    const another = renderCard(propsOf(view(tabWith('foo', 3))))
-    act(() => another.result.current.edit())
-    act(() => another.result.current.applySwitchOutcome(created, false, 'saved'))
-    expect(another.result.current.state.base.blockExists).toBe(false)
-    expect(another.result.current.state.draft.policy).toBeNull()
-  })
-
-  it("applySwitchOutcome after a created block moves the base's defaultPolicy to the stored one (none) and keeps a chosen policy in the draft (§6.9)", () => {
-    // The card opened on a block with "Nobody (Desktop only)"; another writer
-    // then removed the block, and this tab's switch created a new one.
-    const block = { modeCeiling: 'auto', defaultPolicy: 'cli_only' }
-    const { result } = renderCard(propsOf(view(tabWith('foo', 4, block))))
-    act(() => result.current.edit())
-    act(() => result.current.setSwitch('slack', false))
-
-    act(() =>
-      result.current.applySwitchOutcome(
-        at(6, host('foo', { modeCeiling: 'manual' })),
-        true,
-        'saved'
-      )
-    )
-
-    expect(result.current.state.base).toEqual({
-      block: { modeCeiling: 'manual' },
-      blockExists: true,
-      generation: 6,
     })
     expect(result.current.state.draft.policy, 'the chosen policy stays').toBe('cli_only')
     expect(result.current.isDirty).toBe(true)
@@ -603,26 +894,27 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     expect(result.current.state.changedElsewhere).toBe(true)
     expect(result.current.state.switchNotice).toBeNull()
 
-    // This tab's switch: its stored Host as new data with its event, then its
-    // outcome. Only the highest mode moved, so its notice takes the slot.
+    // This tab's switch: its stored Host as new data with its event. Only the
+    // highest mode moved, so its notice takes the slot.
     const switched = at(6, host('foo', { modeCeiling: 'manual' }))
     expect(tab.applyWrite(['settings'], switched)).toBe(true)
-    rerender(propsOf(view(tab), 0, { seq: 1, stored: switched, kind: 'saved', created: false }))
-    act(() => result.current.applySwitchOutcome(switched, false, 'saved'))
+    const switchEvent = switchRun(1, switched, 5)
+    rerender(propsOf(view(tab), { switchEvent }))
     expect(result.current.state.changedElsewhere).toBe(false)
     expect(result.current.state.switchNotice).toBe('saved')
 
     // The notice load brings the same values: the notice stays.
-    rerender(propsOf(load(tab, at(6, host('foo', { modeCeiling: 'manual' })))))
+    rerender(propsOf(load(tab, at(6, host('foo', { modeCeiling: 'manual' }))), { switchEvent }))
     expect(result.current.state.switchNotice).toBe('saved')
 
     // Another writer's load again.
-    rerender(propsOf(load(tab, at(7, host('foo', { modeCeiling: 'auto' })))))
+    const other = load(tab, at(7, host('foo', { modeCeiling: 'auto' })))
+    rerender(propsOf(other, { switchEvent }))
     expect(result.current.state.changedElsewhere).toBe(true)
     expect(result.current.state.switchNotice).toBeNull()
 
     const found = at(8, host('foo', { modeCeiling: 'manual' }))
-    act(() => result.current.applySwitchOutcome(found, false, 'already'))
+    rerender(propsOf(other, { switchEvent: switchRun(2, found, 8, { kind: 'already' }) }))
     expect(result.current.state.changedElsewhere).toBe(false)
     expect(result.current.state.switchNotice).toBe('already')
     act(() => result.current.setSwitch('slack', false))
@@ -630,38 +922,41 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     expect(result.current.state.switchNotice).toBeNull()
   })
 
-  it('applyOwnToolsWrite moves the generation only from an equal read generation (D3g)', () => {
-    function dirtyCard(generation: number | undefined) {
+  it('a per-tool save moves the generation only from an equal read generation (D3g)', () => {
+    /** The base generation of a dirty card at `base` after a save that read `read` and stored `stored`. */
+    function generationAfter(
+      base: number | undefined,
+      read: number | undefined,
+      stored: number | undefined
+    ): number | undefined {
       const data = host('foo', { modeCeiling: 'manual' })
       const tab = createApprovalTabState('foo')
-      load(tab, generation === undefined ? data : at(generation, data))
-      const card = renderCard(propsOf(view(tab)))
-      act(() => card.result.current.edit())
-      act(() => card.result.current.setHighestMode('auto'))
-      return card
+      const shown = load(tab, base === undefined ? data : at(base, data))
+      const { result, rerender } = renderCard(propsOf(shown))
+      act(() => result.current.edit())
+      act(() => result.current.setHighestMode('auto'))
+      // The save created a block with "Nobody (Desktop only)": the draft's
+      // policy shows that the card took the write.
+      act(() => result.current.setPolicy('designated_approvers'))
+      const saved = host('foo', { modeCeiling: 'manual', defaultPolicy: 'cli_only' })
+      const write = toolsSave(1, stored === undefined ? saved : at(stored, saved), read, {
+        created: true,
+      })
+      rerender(propsOf(shown, { ownToolsWrite: write }))
+      expect(result.current.state.base.block, 'the card took the write').toEqual({
+        modeCeiling: 'manual',
+        defaultPolicy: 'cli_only',
+      })
+      return result.current.state.base.generation
     }
 
-    const equal = dirtyCard(4)
-    act(() => equal.result.current.applyOwnToolsWrite(4, 5))
-    expect(equal.result.current.state.base.generation).toBe(5)
-
-    const older = dirtyCard(4)
-    act(() => older.result.current.applyOwnToolsWrite(3, 5))
-    expect(older.result.current.state.base.generation).toBe(4)
-
+    expect(generationAfter(4, 4, 5)).toBe(5)
+    expect(generationAfter(4, 3, 5)).toBe(4)
     // A save decided by a re-read carries no read generation.
-    const reread = dirtyCard(4)
-    act(() => reread.result.current.applyOwnToolsWrite(undefined, 5))
-    expect(reread.result.current.state.base.generation).toBe(4)
-
-    const noResponseGeneration = dirtyCard(4)
-    act(() => noResponseGeneration.result.current.applyOwnToolsWrite(4, undefined))
-    expect(noResponseGeneration.result.current.state.base.generation).toBe(4)
-
+    expect(generationAfter(4, undefined, 5)).toBe(4)
+    expect(generationAfter(4, 4, undefined)).toBe(4)
     // Two unknown generations are not equal ones.
-    const unknown = dirtyCard(undefined)
-    act(() => unknown.result.current.applyOwnToolsWrite(undefined, 5))
-    expect(unknown.result.current.state.base.generation).toBeUndefined()
+    expect(generationAfter(undefined, undefined, 5)).toBeUndefined()
   })
 
   it("a raise-guard stop takes the read's generation and keeps the draft", () => {
@@ -677,7 +972,7 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     expect(result.current.state.editing).toBe(true)
   })
 
-  it('ownBlockCreations ends inheriting and shows the stored policy when none was chosen', () => {
+  it('a switch that created the block ends inheriting and shows the stored policy when none was chosen', () => {
     const tab = tabWith('foo', 3)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
@@ -685,16 +980,21 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     expect(result.current.saveInput).toBeNull()
 
     // This tab's switch created the block; the policy stays unset.
-    expect(tab.applyWrite(['settings'], at(4, host('foo', { modeCeiling: 'manual' })))).toBe(true)
-    rerender(propsOf(view(tab), 1))
+    const written = at(4, host('foo', { modeCeiling: 'manual' }))
+    expect(tab.applyWrite(['settings'], written)).toBe(true)
+    rerender(propsOf(view(tab), { switchEvent: switchRun(1, written, 3, { created: true }) }))
 
-    expect(result.current.state.base).toEqual({ block: {}, blockExists: true, generation: 4 })
+    expect(result.current.state.base).toEqual({
+      block: { modeCeiling: 'manual' },
+      blockExists: true,
+      generation: 4,
+    })
     expect(result.current.state.draft.policy).toBe('channel_users')
-    expect(result.current.state.draft.highestMode).toBe('auto')
+    expect(result.current.state.draft.highestMode).toBe('manual')
     expect(result.current.saveInput?.policy).toBe('channel_users')
   })
 
-  it("O-1 ownBlockCreations moves a dirty card's base existence, generation and defaultPolicy to the write's Host, and nothing else", () => {
+  it("O-1 a per-tool first save moves a dirty card's base existence, generation and defaultPolicy to the write's Host, and nothing else", () => {
     const tab = tabWith('foo', 3)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
@@ -703,7 +1003,7 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     // This tab's per-tool first save stored "Nobody (Desktop only)".
     const written = at(4, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
     expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
-    rerender(propsOf(view(tab), 1))
+    rerender(propsOf(view(tab), { ownToolsWrite: toolsSave(1, written, 3, { created: true }) }))
 
     expect(result.current.state.base).toEqual({
       block: { defaultPolicy: 'cli_only' },
@@ -724,7 +1024,7 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
 
     const written = at(4, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
     expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
-    rerender(propsOf(view(tab), 1))
+    rerender(propsOf(view(tab), { ownToolsWrite: toolsSave(1, written, 3, { created: true }) }))
 
     expect(result.current.state.base.block).toEqual({ defaultPolicy: 'cli_only' })
     expect(result.current.state.draft.policy).toBe('channel_users')
@@ -737,11 +1037,11 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     act(() => result.current.edit())
     expect(result.current.isDirty).toBe(false)
 
-    // Data and counter change in one render after a per-tool first save stored cli_only.
+    // Data and write come in one render after a per-tool first save stored cli_only.
     const written = at(4, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
     expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
     const shown = view(tab)
-    rerender(propsOf(shown, 1))
+    rerender(propsOf(shown, { ownToolsWrite: toolsSave(1, written, 3, { created: true }) }))
 
     expect(result.current.isDirty).toBe(false)
     expect(result.current.state.draft.policy).toBe('cli_only')
@@ -755,6 +1055,7 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
       tools: { http_request: true },
     })
   })
+
   it("§6.9 step 3: a block-creating write while a save runs is held, and its rule applies once no save runs, with the write's own Host", () => {
     const tab = tabWith('foo', 3)
     const { result, rerender } = renderCard(propsOf(view(tab)))
@@ -765,21 +1066,16 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
 
     // This tab's per-tool first save stores "Nobody (Desktop only)" while the card's save runs.
     const written = at(4, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
+    const ownToolsWrite = toolsSave(1, written, 3, { created: true })
     expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
-    rerender(propsOf(view(tab), 1, null, true))
+    rerender(propsOf(view(tab), { ownToolsWrite, saving: true }))
     expect(result.current.state.base, 'held while the save runs').toEqual(base)
     // A newer load brings another writer's change before the save settles.
-    rerender(
-      propsOf(
-        load(tab, at(6, host('foo', { defaultPolicy: 'designated_approvers' }))),
-        1,
-        null,
-        true
-      )
-    )
+    const newer = load(tab, at(6, host('foo', { defaultPolicy: 'designated_approvers' })))
+    rerender(propsOf(newer, { ownToolsWrite, saving: true }))
     expect(result.current.state.base).toEqual(base)
 
-    rerender(propsOf(view(tab), 1, null, false))
+    rerender(propsOf(view(tab), { ownToolsWrite }))
     expect(result.current.state.base, "the write's Host, not the newer load's").toEqual({
       block: { defaultPolicy: 'cli_only' },
       blockExists: true,
@@ -798,13 +1094,14 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     act(() => result.current.setPolicy('channel_users'))
 
     const written = at(4, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
+    const ownToolsWrite = toolsSave(1, written, 3, { created: true })
     expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
-    rerender(propsOf(view(tab), 1, null, true))
+    rerender(propsOf(view(tab), { ownToolsWrite, saving: true }))
     // A newer load lands before the save settles, and the save closes the card.
     const newer = load(tab, at(6, host('foo', { defaultPolicy: 'designated_approvers' })))
-    rerender(propsOf(newer, 1, null, true))
+    rerender(propsOf(newer, { ownToolsWrite, saving: true }))
     act(() => result.current.close(result.current.state.editSession))
-    rerender(propsOf(newer, 1, null, false))
+    rerender(propsOf(newer, { ownToolsWrite }))
 
     expect(result.current.state.editing).toBe(false)
     expect(result.current.isDirty).toBe(false)
@@ -817,6 +1114,8 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
 })
 
 describe("useModesCard — the display state's late-answer window (Task 8 carry)", () => {
+  const LATE_WRITE = at(4, host('foo', { modeCeiling: 'manual' }))
+
   /**
    * A load that started before this tab's settings write settled reads
    * generation 5, where the block is gone again; the write's answer, of
@@ -827,7 +1126,7 @@ describe("useModesCard — the display state's late-answer window (Task 8 carry)
   function lateAnswer(tab: ApprovalTabState): ApprovalDisplayView {
     const started = tab.startLoad()
     expect(tab.applyLoad(started, at(5, host('foo')))).toBe(true)
-    expect(tab.applyWrite(['settings'], at(4, host('foo', { modeCeiling: 'manual' })))).toBe(true)
+    expect(tab.applyWrite(['settings'], LATE_WRITE)).toBe(true)
     const shown = view(tab)
     expect(shown.host.spec?.approval).toEqual({})
     expect(shown.settingsSource).toEqual({ blockExists: false, generation: 5 })
@@ -865,12 +1164,11 @@ describe("useModesCard — the display state's late-answer window (Task 8 carry)
     expect(result.current.saveInput).toBeNull()
   })
 
-  it("a dirty card takes existence from this tab's own late write while the source has no block", () => {
-    // The render that brings the counter brings the newer load, not the
-    // write's own Host. The card's base says the block exists while its source
-    // says none, so the next Save stops at the inheritance check and writes
-    // nothing (spec §6.9 step 3 and "When a write of this instance creates the
-    // block").
+  it('a creating switch answer that comes after a newer load is applied to a dirty card', () => {
+    // The card's base is still the data before the switch, so the write is not
+    // older than it. Its own Host gives the base; the source says no block, so
+    // the next Save stops at the inheritance check and writes nothing (spec
+    // §6.9 step 3 and "When a write of this instance creates the block").
     const tab = tabWith('foo', 3)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
@@ -878,29 +1176,37 @@ describe("useModesCard — the display state's late-answer window (Task 8 carry)
     expect(result.current.isDirty).toBe(true)
 
     const shown = lateAnswer(tab)
-    rerender(propsOf(shown, 1))
+    rerender(propsOf(shown, { switchEvent: switchRun(1, LATE_WRITE, 3, { created: true }) }))
 
     expect(shown.settingsSource.blockExists).toBe(false)
-    expect(result.current.state.base).toEqual({ block: {}, blockExists: true, generation: 5 })
-    expect(result.current.state.draft.highestMode).toBe('auto')
+    expect(result.current.state.base).toEqual({
+      block: { modeCeiling: 'manual' },
+      blockExists: true,
+      generation: 4,
+    })
+    expect(result.current.state.draft.highestMode).toBe('manual')
     expect(result.current.state.draft.policy).toBe('channel_users')
+    expect(result.current.state.switchNotice).toBe('saved')
+    expect(result.current.state.changedElsewhere).toBe(false)
   })
 
-  it("a clean card stays inheriting when the late answer is this tab's own block-creating write", () => {
-    // The data and the counter arrive in one render. The card reseeds from the
-    // settings source first, so the own-tab block rule finds it clean.
+  it('a clean card in Edit takes the same answer from the write, not from the newer load', () => {
+    // Load and write come in one render. The data step leaves the base
+    // generation at the one before both, so the write is applied by its own rule.
     const tab = tabWith('foo', 3)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
 
-    rerender(propsOf(lateAnswer(tab), 1))
+    const switchEvent = switchRun(1, LATE_WRITE, 3, { created: true })
+    rerender(propsOf(lateAnswer(tab), { switchEvent }))
 
     expect(result.current.state.base).toEqual({
-      block: undefined,
-      blockExists: false,
-      generation: 5,
+      block: { modeCeiling: 'manual' },
+      blockExists: true,
+      generation: 4,
     })
-    expect(result.current.state.draft.policy).toBeNull()
+    expect(result.current.state.draft.highestMode).toBe('manual')
+    expect(result.current.state.draft.policy).toBe('channel_users')
     expect(result.current.isDirty).toBe(false)
   })
 })
