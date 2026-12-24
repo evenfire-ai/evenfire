@@ -33,6 +33,7 @@ const NOTICE_KINDS: ReadonlySet<ChannelContextNoticeKind> = new Set<ChannelConte
   'approval_requested',
   'workflow_event',
   'approval_decision',
+  'sender_notice',
   'workflow_run_completed',
   'plugin_notification',
 ])

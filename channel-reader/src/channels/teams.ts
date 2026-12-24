@@ -498,8 +498,14 @@ export class TeamsAdapter implements ChannelAdapter {
   /**
    * Post a text only `userId` sees, in a channel, a channel thread (`channelId`
    * with `;messageid=`) or a group chat. Rejects when it was not posted.
+   * `channelId` names the thread, so `_threadTs` is not read.
    */
-  async sendEphemeral(channelId: string, userId: string, content: string): Promise<void> {
+  async sendEphemeral(
+    channelId: string,
+    userId: string,
+    content: string,
+    _threadTs: string | null
+  ): Promise<void> {
     await this.postToActivities(
       channelId,
       { type: 'message', text: content, recipient: { id: userId } },
