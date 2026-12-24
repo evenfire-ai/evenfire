@@ -1347,10 +1347,6 @@ else
     "${PROJECT_DIR}/profile-ui/Dockerfile"
 fi
 
-# Registry now lives in the sibling evenfire-registry repo. Use
-# `make minikube-deploy-evenfire-registry` to build + deploy it. This script
-# only builds clerum-monorepo services.
-
 # MCP servers are distributed through the evenfire registry and installed on
 # demand: a registry install copies the catalog entry's fully-qualified
 # imageRef straight into McpServer.spec.image (control-api/src/routes/admin/
@@ -1415,8 +1411,7 @@ if [ "$SKIP_PUBLIC" = false ]; then
     "postgres:16-alpine"
     "redis:7-alpine"
     "nginx:1.30.7-alpine"
-    # MinIO is not pulled here: nothing in this distribution consumes the
-    # image; the optional sibling evenfire-registry deployment pulls its own.
+    # MinIO is not pulled here: nothing in this distribution consumes the image.
     "axllent/mailpit:latest"
     "mongodb/mongodb-community-server:7.0-ubi8"
     "mongodb/mongodb-mcp-server:latest"

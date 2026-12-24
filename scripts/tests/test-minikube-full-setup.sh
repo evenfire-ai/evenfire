@@ -315,6 +315,21 @@ assert_branch_scoped_minikube_context_is_supported() {
   fi
 }
 
+# Users of this repository have neither the registry nor the member-registration
+# server, so setup must not deploy them, look for them or offer them.
+assert_setup_uses_only_the_remote_registry() {
+  local hits help
+  hits="$(grep -nEi 'evenfire-registry|EVENFIRE_REGISTRY_DIR|registry-api|minikube-seed-registry|deploy-evenfire-member-registration|EVENFIRE_MEMBER_REGISTRATION_DIR' \
+    scripts/minikube/full-setup.sh Makefile docs/deploy/minikube.md | grep -v 'registry-decoupling\|Prereqs: minikube' || true)"
+  help="$(bash scripts/minikube/full-setup.sh --help 2>&1)"
+  if [[ -z "$hits" && "$help" == *"IMAGE_SOURCE"* && "$help" != *REGISTRY* ]] && \
+     grep -Fqx "  CLERUM_REGISTRY_URL: 'https://registry.evenfire.ai'" deploy/overlays/minikube/configmaps/control-api-config.yaml; then
+    pass "minikube setup uses the remote registry and offers no local one"
+  else
+    fail "minikube setup still offers a local registry: $hits"
+  fi
+}
+
 # The extracted production block invokes these stubs and assigns all_ready.
 # shellcheck disable=SC2034,SC2329,SC2154
 assert_mcp_proxy_bootstrap_wait_is_bounded_and_fail_closed() {
@@ -1732,6 +1747,7 @@ assert_healthy_profile_skips_recreate
 assert_branch_profile_deploy_dir_is_used
 assert_member_registration_hmac_is_patched
 assert_branch_scoped_minikube_context_is_supported
+assert_setup_uses_only_the_remote_registry
 assert_gfs_provisioning_follows_migrations_and_core_readiness
 assert_mcp_proxy_bootstrap_wait_is_bounded_and_fail_closed
 assert_full_setup_defaults_to_db_rebuild

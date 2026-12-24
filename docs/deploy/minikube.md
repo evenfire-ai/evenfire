@@ -211,10 +211,14 @@ point back at your own machine. The `member-registration-service` also lives in
 a **separate repository that is not part of this distribution**, so
 `make minikube-setup` cannot deploy it.
 
-`make minikube-setup` prints a harmless warning that
-`evenfire-member-registration` was not found and then continues. Only
-control-api invitation and registration calls fail; everything else in this
-guide works without it.
+Only control-api invitation and registration calls fail; everything else in
+this guide works without it.
+
+### Registry
+
+The minikube overlay points `CLERUM_REGISTRY_URL` at the shared
+`https://registry.evenfire.ai`, so setup does not deploy a registry. To browse
+and install from it, [connect your cluster](../how-to/connect-to-registry.md).
 
 ### After Setup
 

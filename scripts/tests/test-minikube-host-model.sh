@@ -272,7 +272,7 @@ assert_h8_failed_or_unreadable_check_is_host_model_check_failed() {
 
 assert_h9_full_setup_waits_classifies_and_checks_after_the_seed() {
   local source_line resolve_line wait_line state_line heredoc_line seed_line ensure_env_line assert_line
-  local defer_line step10_line
+  local defer_line step8_line
   # shellcheck disable=SC2016
   source_line="$(grep -nF 'source "${SCRIPT_DIR}/host-model.sh"' "$FULL_SETUP" | head -n 1 | cut -d: -f1)"
   resolve_line="$(grep -nE '^resolve_host_model \|\| exit 1$' "$FULL_SETUP" | head -n 1 | cut -d: -f1)"
@@ -280,7 +280,7 @@ assert_h9_full_setup_waits_classifies_and_checks_after_the_seed() {
   # shellcheck disable=SC2016
   state_line="$(grep -nE '^host_model_state "\$RESOLVED_PROVIDER" "\$RESOLVED_MODEL" \|\| exit 1$' "$FULL_SETUP" | head -n 1 | cut -d: -f1)"
   heredoc_line="$(grep -nF 'cat <<HOSTEOF' "$FULL_SETUP" | head -n 1 | cut -d: -f1)"
-  step10_line="$(grep -nF 'step_header 10 ' "$FULL_SETUP" | head -n 1 | cut -d: -f1)"
+  step8_line="$(grep -nF 'step_header 8 ' "$FULL_SETUP" | head -n 1 | cut -d: -f1)"
   # shellcheck disable=SC2016
   ensure_env_line="$(grep -nF 'LLM_ENSURE_HOST_MODEL="${RESOLVED_PROVIDER}/${RESOLVED_MODEL}"' "$FULL_SETUP" | head -n 1 | cut -d: -f1)"
   # shellcheck disable=SC2016
@@ -288,22 +288,22 @@ assert_h9_full_setup_waits_classifies_and_checks_after_the_seed() {
   # shellcheck disable=SC2016
   assert_line="$(grep -nE '^  assert_host_model_allowed "\$RESOLVED_PROVIDER" "\$RESOLVED_MODEL" \|\| exit 1$' "$FULL_SETUP" | tail -n 1 | cut -d: -f1)"
   if [ -n "$source_line" ] && [ -n "$resolve_line" ] && [ -n "$wait_line" ] && [ -n "$state_line" ] &&
-     [ -n "$heredoc_line" ] && [ -n "$step10_line" ] && [ -n "$ensure_env_line" ] && [ -n "$seed_line" ] && [ -n "$assert_line" ] &&
+     [ -n "$heredoc_line" ] && [ -n "$step8_line" ] && [ -n "$ensure_env_line" ] && [ -n "$seed_line" ] && [ -n "$assert_line" ] &&
      [ "$source_line" -lt "$resolve_line" ] && [ "$resolve_line" -lt "$wait_line" ] &&
      [ "$wait_line" -lt "$state_line" ] && [ "$state_line" -lt "$heredoc_line" ] &&
-     [ "$heredoc_line" -lt "$step10_line" ] && [ "$step10_line" -lt "$ensure_env_line" ] &&
+     [ "$heredoc_line" -lt "$step8_line" ] && [ "$step8_line" -lt "$ensure_env_line" ] &&
      [ "$ensure_env_line" -lt "$seed_line" ] && [ "$seed_line" -lt "$assert_line" ]; then
-    pass "H9 full-setup resolves, waits for the catalog, classifies, hands the pair to the Step 10 seed, then checks"
+    pass "H9 full-setup resolves, waits for the catalog, classifies, hands the pair to the Step 8 seed, then checks"
   else
-    fail "H9 order source=${source_line:-none} resolve=${resolve_line:-none} wait=${wait_line:-none} state=${state_line:-none} heredoc=${heredoc_line:-none} step10=${step10_line:-none} env=${ensure_env_line:-none} seed=${seed_line:-none} assert=${assert_line:-none}"
+    fail "H9 order source=${source_line:-none} resolve=${resolve_line:-none} wait=${wait_line:-none} state=${state_line:-none} heredoc=${heredoc_line:-none} step8=${step8_line:-none} env=${ensure_env_line:-none} seed=${seed_line:-none} assert=${assert_line:-none}"
   fi
-  # The hard check lives in the non-deferred branch of Step 10: the deferred
+  # The hard check lives in the non-deferred branch of Step 8: the deferred
   # branch provisions nothing, so 6f only warns there.
-  defer_line="$(awk -v s="${step10_line:-0}" 'NR > s && /^if \[ "\$DEFER_BOOTSTRAP_SEED" = true \]; then$/ {print NR; exit}' "$FULL_SETUP")"
+  defer_line="$(awk -v s="${step8_line:-0}" 'NR > s && /^if \[ "\$DEFER_BOOTSTRAP_SEED" = true \]; then$/ {print NR; exit}' "$FULL_SETUP")"
   if [ -n "$defer_line" ] && [ -n "$assert_line" ] &&
      awk -v d="$defer_line" -v a="$assert_line" 'NR > d && NR < a && /^else$/ {found=1} END {exit !found}' "$FULL_SETUP" &&
      grep -Fq 'HOST_MODEL_PENDING' "$FULL_SETUP"; then
-    pass "H9 the post-seed check runs only when Step 10 seeds; deferred setup warns HOST_MODEL_PENDING"
+    pass "H9 the post-seed check runs only when Step 8 seeds; deferred setup warns HOST_MODEL_PENDING"
   else
     fail "H9 the post-seed check is not confined to the seeding branch (defer=${defer_line:-none} assert=${assert_line:-none})"
   fi
@@ -517,22 +517,22 @@ assert_h18_step_6f_decides_before_the_host_is_applied() {
   # A profile name the seed's name check does not know still provisions: setup
   # hands the seed its own profile as the signal.
   out="$(run_6f clerum-oauth19 unknown true false false)"
-  printf '%s\n' "$out" | grep -qx 'rc=0 calls=' && printf '%s\n' "$out" | grep -Fq 'Step 10 provisions' ||
-    problems+="unknown on a fresh DB of clerum-oauth19 did not defer to Step 10: $(one_line "$out"); "
+  printf '%s\n' "$out" | grep -qx 'rc=0 calls=' && printf '%s\n' "$out" | grep -Fq 'Step 8 provisions' ||
+    problems+="unknown on a fresh DB of clerum-oauth19 did not defer to Step 8: $(one_line "$out"); "
   out="$(run_6f clerum-test unknown false true false)"
   printf '%s\n' "$out" | grep -qx 'rc=0 calls=' && printf '%s\n' "$out" | grep -Fq HOST_MODEL_PENDING ||
     problems+="deferred seed did not only warn: $(one_line "$out"); "
   out="$(run_6f clerum-test disabled false false false)"
   printf '%s\n' "$out" | grep -qx 'rc=1 calls=assert' || problems+="reused disabled did not stop at 6f: $(one_line "$out"); "
   out="$(run_6f clerum-test disabled true false false)"
-  printf '%s\n' "$out" | grep -qx 'rc=0 calls=' || problems+="fresh disabled did not defer to Step 10: $(one_line "$out"); "
+  printf '%s\n' "$out" | grep -qx 'rc=0 calls=' || problems+="fresh disabled did not defer to Step 8: $(one_line "$out"); "
   out="$(run_6f clerum-test unknown false false true)"
   printf '%s\n' "$out" | grep -qx 'rc=1 calls=dismissed' && printf '%s\n' "$out" | grep -Fq 'ERR HOST_MODEL_DISMISSED' ||
     problems+="reused tombstoned pair did not stop at 6f: $(one_line "$out"); "
   out="$(run_6f clerum-test unknown false false false)"
-  printf '%s\n' "$out" | grep -qx 'rc=0 calls=dismissed' || problems+="reused missing pair did not defer to Step 10: $(one_line "$out"); "
+  printf '%s\n' "$out" | grep -qx 'rc=0 calls=dismissed' || problems+="reused missing pair did not defer to Step 8: $(one_line "$out"); "
   if [ -z "$problems" ]; then
-    pass "H18 6f: enabled passes, missing/disabled defer to Step 10 on a fresh DB (any profile name), defer warns, reused disabled or tombstoned stops"
+    pass "H18 6f: enabled passes, missing/disabled defer to Step 8 on a fresh DB (any profile name), defer warns, reused disabled or tombstoned stops"
   else
     fail "H18 $problems"
   fi

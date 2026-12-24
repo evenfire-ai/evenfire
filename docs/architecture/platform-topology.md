@@ -160,7 +160,7 @@ flowchart TB
 | **webhook-ingress** | Public webhook termination                               |     **Yes**      | webhook-proxy (HTTP terminator)                                                                |
 | **gfs**             | GFS (Global File System) data plane                      |     **Yes**      | gfsc file-broker pods reconciled from GlobalFileSystem CRDs                                    |
 | **ingress**         | Public tunnel ingress                                    |     **Yes**      | cloudflared                                                                                    |
-| **registry**        | Recipe registry (declared in the minikube overlay only)  |        No        | registry-api (side-by-side registry server, port 8085)                                         |
+| **registry**        | Maintainer E2E gates (minikube overlay only)             |        No        | empty after setup; clusters use registry.evenfire.ai                                           |
 
 > Namespace names above are the ones declared in `deploy/` (`deploy/base/namespaces.yaml`, plus `deploy/base/ingress/` and `deploy/overlays/minikube/registry/`). The `llm-hooks` deny-all is a static manifest (`llm-hooks-static-default-deny`, labeled `clerum.io/managed-by: llm-hooks`), not an HCC-reconciled L0 policy; HCC adds only the narrow allow policies (§2.2). Diagrams in this document use the historical conceptual names **profile-plane** and **gateway** for the declared namespaces `profiles` and `channels`.
 

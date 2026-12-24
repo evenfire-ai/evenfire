@@ -1271,21 +1271,6 @@ minikube-seed-test-data: ## Seed E2E user + agent + context via canonical-root c
 minikube-seed-sandbox-ui-test-data: ## Seed default sandbox-ui nginx fixture on minikube
 	@CONTEXT=$(MINIKUBE_PROFILE) bash scripts/minikube/seed-sandbox-ui-test-data.sh
 
-.PHONY: minikube-deploy-evenfire-registry
-minikube-deploy-evenfire-registry: ## Build + deploy evenfire-registry side-by-side into the selected minikube profile
-	@if [ -f scripts/minikube/deploy-evenfire-registry.sh ]; then \
-	   MINIKUBE_PROFILE=$(MINIKUBE_PROFILE) SKIP_BUILD="$(SKIP_BUILD)" SKIP_WAIT="$(SKIP_WAIT)" EVENFIRE_REGISTRY_DIR="$(EVENFIRE_REGISTRY_DIR)" bash scripts/minikube/deploy-evenfire-registry.sh; \
-	 else \
-	   echo "skip: scripts/minikube/deploy-evenfire-registry.sh not present (sibling repo not included in this distribution)"; \
-	 fi
-
-.PHONY: minikube-seed-registry
-minikube-seed-registry: ## Seed registry catalog — run seed from your registry server repo
-	@echo "Registry seeding lives in the registry server repo (evenfire-registry or your own implementation)."
-	@echo "First deploy it: make minikube-deploy-evenfire-registry"
-	@echo "Then seed it from your registry server repo: make minikube-seed"
-	@exit 1
-
 .PHONY: backfill-637-secret-ownership
 backfill-637-secret-ownership: ## Issue #637 — back-fill recipe Secret ownership labels (CONTEXT=<ctx>; default DRY-RUN; APPLY=yes to write; CONFIRM=yes required for prod)
 	@test -n "$(CONTEXT)" || { echo "ERROR: set CONTEXT=<allowed kubectl context>"; exit 2; }
@@ -1475,7 +1460,7 @@ test-e2e-sharedfilesystem-rwo: ## Run SharedFileSystem RWO default + truthful st
 .PHONY: test-e2e-registry-decoupling
 test-e2e-registry-decoupling: ## Run registry-decoupling E2E suite (minikube: needs control-api + registry PFs; GKE: set REGISTRY_API)
 	@echo "Running registry-decoupling E2E suite..."
-	@echo "Prereqs: minikube → make minikube-setup + PFs on :8090 (control-api) + :8085 (registry-api)"
+	@echo "Prereqs: minikube → make minikube-setup + registry-api + PFs on :8090 (control-api) + :8085 (registry-api)"
 	@echo "         GKE     → control-api PF + REGISTRY_API=https://example.com"
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-registry-decoupling.sh
 

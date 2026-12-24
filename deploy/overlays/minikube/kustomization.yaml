@@ -16,8 +16,7 @@ resources:
   - fake-telegram/deployment.yaml
   - fake-telegram/service.yaml
   - fake-telegram/networkpolicy.yaml
-  # Local evenfire-registry lives in a sibling repo, but Clerum owns the
-  # consumer egress policies that let control-api/workflow-recipes call it.
+  # Used only by the maintainers' registry E2E gates; setup deploys nothing here.
   - registry/namespace.yaml
   - registry/networkpolicies.yaml
   # Bootstrap admin Secret canary. Operator populates via

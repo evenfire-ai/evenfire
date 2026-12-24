@@ -59,10 +59,9 @@ These gaps are named, not hidden.
 ## Connecting to a registry as a self-hoster
 
 The connector/recipe registry is a separate service that `control-api` reaches
-over HTTP, configured with `CLERUM_REGISTRY_URL`. You can point it at a registry
-you operate, or connect to the shared **`registry.evenfire.ai`** after an
-approval step. Either way, browsing, installing, and publishing happen from your
-own Control UI — evenfire's operators never touch your fleet.
+over HTTP. You connect to the shared **`registry.evenfire.ai`** after an approval
+step. Browsing, installing, and publishing happen from your own Control UI —
+evenfire's operators never touch your fleet.
 
 ## Support
 

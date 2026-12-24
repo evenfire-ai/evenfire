@@ -193,7 +193,7 @@ Options:
                          connector selections remain unchanged. Requires ADMIN_PASSWORD
                          unless --seed-profile=e2e.
   --defer-bootstrap-seed
-                         local branch-E2E mode: skip Step 10's admin/user
+                         local branch-E2E mode: skip Step 8's admin/user
                          seed so the browser owns the one-shot
                          /api/v1/admin/auth/setup bootstrap. Requires
                          IMAGE_SOURCE=local and --seed-profile=minimal.
@@ -246,7 +246,7 @@ Environment:
   order above, picks the provider; with no key the Host gets
   openai/gpt-5.4-mini and the agent does not reply. Setup waits for
   control-api's first LLM catalog sync (CLERUM_CATALOG_WAIT_SECONDS, default
-  180), and Step 10 adds or enables the Host model through the admin API when
+  180), and Step 8 adds or enables the Host model through the admin API when
   the catalog did not (on a reused DB it leaves a row that was already disabled,
   or a pair an operator removed, alone). The pair must then be an enabled
   llm_allowed_models row, or setup exits 1.
@@ -389,7 +389,7 @@ if [ "${T2_SETUP_HANDOFF_REQUIRED}" = true ]; then
     exit 1
   fi
 fi
-TOTAL_STEPS=12
+TOTAL_STEPS=10
 # MINIKUBE_IMAGE_TAG overrides the committed pin AT RENDER TIME ONLY.
 #
 # A stdout filter cannot do this: the overlay is rendered from a DIRECTORY at
@@ -815,7 +815,7 @@ if ! command -v ruby &>/dev/null; then
 fi
 ok "ruby is available"
 
-# Fail here, not at Step 10. Image builds dominate a 5-10 min first run
+# Fail here, not at Step 8. Image builds dominate a 5-10 min first run
 # (README.md:178); aborting after them for a missing .env line is hostile.
 if [ "$SEED_PROFILE" = "minimal" ] && [ "$DEFER_BOOTSTRAP_SEED" != true ] && [ -z "${ADMIN_PASSWORD:-}" ]; then
   err "ADMIN_PASSWORD is not set."
@@ -829,7 +829,7 @@ if [ "$SEED_PROFILE" = "minimal" ] && [ "$DEFER_BOOTSTRAP_SEED" != true ] && [ -
   err "  (which pins a known test password), run: make minikube-setup-e2e"
   exit 1
 fi
-# Reject a too-short/too-long password here rather than at seed time (Step 10).
+# Reject a too-short/too-long password here rather than at seed time (Step 8).
 # control-api enforces 8-256 chars (control-api/src/routes/admin/auth.ts); if we
 # defer, the bootstrap POST fails with "password must be between 8 and 256
 # characters" only AFTER image builds + deploy, and the admin account may still
@@ -1193,7 +1193,7 @@ if [ "$RESET_DB" = true ]; then
 fi
 
 # Whether this run starts the control DB empty: it was just reset, or no volume
-# existed. Step 10 may then re-enable a disabled LLM model row (on an empty DB
+# existed. Step 8 may then re-enable a disabled LLM model row (on an empty DB
 # only the catalog sync can have disabled it); on a reused DB a disabled row may
 # be an operator's choice and is left alone.
 CONTROL_DB_CREATED_BY_RUN=false
@@ -2030,8 +2030,8 @@ fi
 #
 # A fresh DB's allowlist comes only from control-api's catalog sync, so wait for
 # it, then classify the pair. Nothing is written here: no admin exists yet, and
-# logging in before Step 10 stamps last_login_at, which makes the one-shot
-# /admin/auth/setup reject the bootstrap. Step 10 provisions the pair through
+# logging in before Step 8 stamps last_login_at, which makes the one-shot
+# /admin/auth/setup reject the bootstrap. Step 8 provisions the pair through
 # the admin API with the seed's own session, and the hard check follows it.
 resolve_host_model || exit 1
 log "Waiting for control-api's first LLM catalog sync (up to ${CLERUM_CATALOG_WAIT_SECONDS:-180}s)..."
@@ -2045,9 +2045,9 @@ LLM_ENSURE_MINIKUBE_PROFILE="${PROFILE}"
 if [ "$HOST_MODEL_STATE" = enabled ]; then
   ok "Host model ${RESOLVED_PROVIDER}/${RESOLVED_MODEL} is enabled"
 elif [ "$DEFER_BOOTSTRAP_SEED" = true ]; then
-  warn "HOST_MODEL_PENDING: ${RESOLVED_PROVIDER}/${RESOLVED_MODEL} is ${HOST_MODEL_STATE} in llm_allowed_models and Step 10 is deferred, so setup does not provision it. After the browser setup, add or enable it in the Control UI (LLM models); the agent does not reply until then."
+  warn "HOST_MODEL_PENDING: ${RESOLVED_PROVIDER}/${RESOLVED_MODEL} is ${HOST_MODEL_STATE} in llm_allowed_models and Step 8 is deferred, so setup does not provision it. After the browser setup, add or enable it in the Control UI (LLM models); the agent does not reply until then."
 elif [ "$HOST_MODEL_STATE" = disabled ] && [ "$CONTROL_DB_CREATED_BY_RUN" != true ]; then
-  # A reused DB keeps an operator's disable; Step 10 would not undo it.
+  # A reused DB keeps an operator's disable; Step 8 would not undo it.
   assert_host_model_allowed "$RESOLVED_PROVIDER" "$RESOLVED_MODEL" || exit 1
 else
   if [ "$CONTROL_DB_CREATED_BY_RUN" != true ]; then
@@ -2058,7 +2058,7 @@ else
       exit 1
     fi
   fi
-  log "Host model ${RESOLVED_PROVIDER}/${RESOLVED_MODEL} is ${HOST_MODEL_STATE}; Step 10 provisions it through the admin API"
+  log "Host model ${RESOLVED_PROVIDER}/${RESOLVED_MODEL} is ${HOST_MODEL_STATE}; Step 8 provisions it through the admin API"
 fi
 log "Applying Host model ${RESOLVED_PROVIDER}/${RESOLVED_MODEL} (source: ${CLERUM_MODEL_PROVIDER:+CLERUM_MODEL_PROVIDER}${CLERUM_MODEL_PROVIDER:-auto-detected from .env})..."
 cat <<HOSTEOF | $KC apply -f -
@@ -2168,71 +2168,16 @@ fi
 # 6j. Validate McpServer envSecret references before waiting for pods.
 # If a McpServer CRD points at a non-existent Secret, HCC silently hangs
 # and pods never come up — abort early with a clear diagnosis instead of
-# letting Step 8 time out on phantom "pod never ready" errors.
+# letting Step 7 time out on phantom "pod never ready" errors.
 if ! validate_mcpserver_secrets; then
   err "Aborting setup: fix the missing Secret(s) above and re-run."
   exit 1
 fi
 
 # ======================================================================
-# Step 7: Deploy evenfire-registry side-by-side
+# Step 7: Wait + Auto-Recovery
 # ======================================================================
-# evenfire-registry (registry-api + postgres + minio) lives in a sibling
-# repo, not this monorepo. The helper resolves the sibling checkout from normal
-# primary repos and worktrees, then applies the consumer NetworkPolicies from
-# this overlay so control-api/workflow-recipes can reach registry-api.
-step_header 7 $TOTAL_STEPS "evenfire-registry side-by-side deploy"
-
-EVENFIRE_DIR_DEFAULT="$(cd "${PROJECT_DIR}/.." && pwd)/evenfire-registry"
-EVENFIRE_DIR="${EVENFIRE_REGISTRY_DIR:-${EVENFIRE_DIR_DEFAULT}}"
-if [[ -d "${EVENFIRE_DIR}" && -f "${EVENFIRE_DIR}/Dockerfile" ]]; then
-  log "Found evenfire-registry at ${EVENFIRE_DIR} — deploying..."
-  if [ -f "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-registry.sh" ]; then
-    if MINIKUBE_PROFILE="${PROFILE}" EVENFIRE_REGISTRY_DIR="${EVENFIRE_DIR}" \
-         bash "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-registry.sh"; then
-      ok "evenfire-registry deployed"
-    else
-      warn "evenfire-registry deploy failed — registry calls will fail until you fix this."
-      warn "Run manually: make minikube-deploy-evenfire-registry"
-    fi
-  else
-    warn "skip: scripts/minikube/deploy-evenfire-registry.sh not present (sibling repo not included in this distribution)"
-  fi
-else
-  warn "evenfire-registry deploy failed — registry calls will fail until you fix this."
-  warn "Run manually: MINIKUBE_PROFILE=${PROFILE} make minikube-deploy-evenfire-registry"
-  warn "If auto-discovery fails, pass EVENFIRE_REGISTRY_DIR=/absolute/path/to/evenfire-registry"
-fi
-
-# member-registration-service was extracted to a sibling repo too. Build +
-# apply it the same best-effort way so local control-api invitation flows work.
-# Skipped silently if the repo is not checked out locally.
-MEMBER_DIR_DEFAULT="$(cd "${PROJECT_DIR}/.." && pwd)/evenfire-member-registration"
-MEMBER_DIR="${EVENFIRE_MEMBER_REGISTRATION_DIR:-${MEMBER_DIR_DEFAULT}}"
-if [[ -d "${MEMBER_DIR}" && -f "${MEMBER_DIR}/Dockerfile" ]]; then
-  log "Found evenfire-member-registration at ${MEMBER_DIR} — deploying..."
-  if [ -f "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-member-registration.sh" ]; then
-    if MINIKUBE_PROFILE="${PROFILE}" EVENFIRE_MEMBER_REGISTRATION_DIR="${MEMBER_DIR}" \
-         bash "${PROJECT_DIR}/scripts/minikube/deploy-evenfire-member-registration.sh"; then
-      ok "evenfire-member-registration deployed"
-    else
-      warn "evenfire-member-registration deploy failed — invitation/registration calls will fail until you fix this."
-      warn "Run manually: bash scripts/minikube/deploy-evenfire-member-registration.sh"
-    fi
-  else
-    warn "skip: scripts/minikube/deploy-evenfire-member-registration.sh not present (sibling repo not included in this distribution)"
-  fi
-else
-  warn "evenfire-member-registration not found at ${MEMBER_DIR}"
-  warn "control-api invitation flows will fail any registration call until you clone it:"
-  warn "  cd $(dirname "${MEMBER_DIR}") && git clone <evenfire-member-registration-repo> evenfire-member-registration"
-  warn "Then: bash scripts/minikube/deploy-evenfire-member-registration.sh"
-fi
-
-# ======================================================================
-# Step 8: Wait + Auto-Recovery
-# ======================================================================
-step_header 8 $TOTAL_STEPS "Wait + Auto-Recovery"
+step_header 7 $TOTAL_STEPS "Wait + Auto-Recovery"
 
 CORE_DEPLOYS=(
   "control-plane:control-api"
@@ -2242,9 +2187,6 @@ CORE_DEPLOYS=(
   "mcp-host:chatllm"
   "mcp-server:mcp-proxy"
 )
-# registry-api is deployed by Step 7 (side-by-side); failure there is a
-# warning, not blocking — leave it out of the CORE_DEPLOYS readiness gate
-# so a missing evenfire-registry checkout doesn't fail the whole setup.
 
 all_ready=true
 for entry in "${CORE_DEPLOYS[@]}"; do
@@ -2295,41 +2237,9 @@ else
 fi
 
 # ======================================================================
-# Step 9: Seed Registry Catalog
+# Step 8: Seed Test User
 # ======================================================================
-# Populates the registry database with the curated catalog of
-# MCP servers (local + remote) and workflow recipes. Idempotent — entries
-# that already exist return 409 and are skipped. Required for the registry
-# E2E tests and the control-ui "Registry Catalog" tab to show entries on
-# a fresh deploy.
-# ======================================================================
-step_header 9 $TOTAL_STEPS "Seed Registry Catalog"
-
-# Registry seed lives in evenfire-registry (sibling repo). If it's checked
-# out and exposes a `seed-minikube` make target, run it. Otherwise skip
-# loudly — control-ui's "Registry Catalog" tab will be empty but everything
-# else still works.
-EVENFIRE_DIR_DEFAULT="$(cd "${PROJECT_DIR}/.." && pwd)/evenfire-registry"
-EVENFIRE_DIR="${EVENFIRE_REGISTRY_DIR:-${EVENFIRE_DIR_DEFAULT}}"
-if [[ ! -d "${EVENFIRE_DIR}" ]]; then
-  warn "evenfire-registry not found at ${EVENFIRE_DIR} — skipping registry seed"
-elif ! $KC get deployment registry-api -n registry &>/dev/null; then
-  warn "registry-api deployment not found in clerum-test — skipping seed"
-elif ! (cd "${EVENFIRE_DIR}" && make -n minikube-seed >/dev/null 2>&1); then
-  warn "evenfire-registry has no 'minikube-seed' target — skipping seed"
-else
-  log "Running evenfire-registry minikube-seed target..."
-  if (cd "${EVENFIRE_DIR}" && make minikube-seed 2>&1 | tail -25); then
-    ok "Registry catalog seeded"
-  else
-    warn "Registry seed encountered errors — check output above"
-  fi
-fi
-
-# ======================================================================
-# Step 10: Seed Test User
-# ======================================================================
-step_header 10 $TOTAL_STEPS "Seed Test User"
+step_header 8 $TOTAL_STEPS "Seed Test User"
 
 if [ "$DEFER_BOOTSTRAP_SEED" = true ]; then
   # The browser E2E must be the first actor to consume the one-shot
@@ -2437,9 +2347,9 @@ else
 fi
 
 # ======================================================================
-# Step 11: Seed Workflow Trigger Test Data
+# Step 9: Seed Workflow Trigger Test Data
 # ======================================================================
-step_header 11 $TOTAL_STEPS "Seed Workflow Trigger Test Data"
+step_header 9 $TOTAL_STEPS "Seed Workflow Trigger Test Data"
 
 if [ "$SEED_PROFILE" != "e2e" ]; then
   log "Skipping workflow-trigger + sandbox-ui fixtures (SEED_PROFILE=minimal)."
@@ -2466,9 +2376,9 @@ else
 fi
 
 # ======================================================================
-# Step 12: Verify
+# Step 10: Verify
 # ======================================================================
-step_header 12 $TOTAL_STEPS "Verify"
+step_header 10 $TOTAL_STEPS "Verify"
 
 echo ""
 echo -e "${BOLD}  Deployment Status${NC}"
@@ -2539,7 +2449,7 @@ else
 fi
 echo ""
 echo -e "  ${BOLD}Already done by setup:${NC}"
-# Step 10 either owns the normal seed flow or is deliberately deferred so the
+# Step 8 either owns the normal seed flow or is deliberately deferred so the
 # first-run browser setup can consume /api/v1/admin/auth/setup. Keep the
 # summary explicit: deferred is not a successful seed and must never be shown
 # as one.
@@ -2550,20 +2460,20 @@ else
   if [ "${SEED_USER_OK:-true}" = "true" ]; then
     echo -e "    ${GREEN}✓${NC} JWT keys + admin bootstrap (resolved admin credential)"
   else
-    echo -e "    ${RED}✗${NC} Admin bootstrap NOT confirmed — Step 10 (Seed Test User) failed"
+    echo -e "    ${RED}✗${NC} Admin bootstrap NOT confirmed — Step 8 (Seed Test User) failed"
   fi
   if [ "${SEED_PROFILE:-}" = "e2e" ]; then
     if [ "${SEED_USER_OK:-true}" = "true" ]; then
       echo -e "    ${GREEN}✓${NC} Test user seeded (${SEED_USER_EMAIL} → chatllm + context1)"
     else
-      echo -e "    ${RED}✗${NC} Test user seed FAILED (${SEED_USER_EMAIL}) — check Step 10 output above"
+      echo -e "    ${RED}✗${NC} Test user seed FAILED (${SEED_USER_EMAIL}) — check Step 8 output above"
     fi
     echo -e "    ${GREEN}✓${NC} Workflow-trigger E2E recipes seeded"
   else
     if [ "${SEED_USER_OK:-true}" = "true" ]; then
       echo -e "    ${GREEN}✓${NC} Owner user seeded (${SEED_USER_EMAIL} → chatllm + context1)"
     else
-      echo -e "    ${RED}✗${NC} Owner user seed FAILED (${SEED_USER_EMAIL}) — check Step 10 output above"
+      echo -e "    ${RED}✗${NC} Owner user seed FAILED (${SEED_USER_EMAIL}) — check Step 8 output above"
     fi
   fi
 fi
