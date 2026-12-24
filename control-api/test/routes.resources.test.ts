@@ -7,6 +7,7 @@ import { config } from '../src/config.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sConflictError, ResourceService } from '../src/services/resourceService.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
+import { withPersonHoldingAgent } from './helpers/personWithAgent.js'
 import { MockGateway } from './mockGateway.js'
 
 function decodeKubernetesData(snapshot: { data?: Record<string, string> }): Record<string, string> {
@@ -1367,27 +1368,43 @@ describe('routes/resources', () => {
         .post('/admin/communication-channels')
         .send({ metadata: { name: channelName }, spec: { hostRef: hostName, telegram: [] } })
         .expect(201)
-      await addTelegramTargetAssociation(
-        gateway as never,
-        {
-          id: `telegram:${channelName}`,
-          medium: 'telegram',
-          agentName: hostName,
-          channelName,
-          channelNamespace: config.communicationChannelsNamespace,
-          botLabel: 'Release bot',
-          botUsername: null,
-          botDeepLink: null,
-          replyOnlyWhenMentioned: false,
-          status: 'ready',
-        },
-        {
-          userId: 'user-1',
-          providerUserId: 'telegram-user-1',
-          providerChannelId: '-1001234567890',
-          providerChannelType: 'group',
-          providerChannelTitle: 'Release room',
-        }
+      // The credentials and settings saves of an operator make the channel ready.
+      await gateway.mutateResource(
+        'communicationchannels',
+        channelName,
+        current => ({
+          spec: {
+            ...current.spec,
+            access: { mode: 'members', users: ['user-1'], teams: [] },
+            credentialsSecretRef: { name: `cc-${channelName}-credentials` },
+            telegramSettings: { botHandle: '@release_bot' },
+          },
+        }),
+        config.communicationChannelsNamespace
+      )
+      await withPersonHoldingAgent(hostName, () =>
+        addTelegramTargetAssociation(
+          gateway as never,
+          {
+            id: `telegram:${channelName}`,
+            medium: 'telegram',
+            agentName: hostName,
+            channelName,
+            channelNamespace: config.communicationChannelsNamespace,
+            botLabel: 'Release bot',
+            botUsername: null,
+            botDeepLink: null,
+            replyOnlyWhenMentioned: false,
+            status: 'ready',
+          },
+          {
+            userId: 'user-1',
+            providerUserId: 'telegram-user-1',
+            providerChannelId: '-1001234567890',
+            providerChannelType: 'group',
+            providerChannelTitle: 'Release room',
+          }
+        )
       )
     }
 
@@ -1550,6 +1567,35 @@ describe('routes/resources', () => {
         })
         .expect(201)
       expect(plain.body.warnings).toBeUndefined()
+    })
+
+    it('warns about a Slack channel with settings and no confirmed conversation', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-slack' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      const lowerCeiling = { contextRef: 'c1', approval: { modeCeiling: 'manual' } }
+      const seedSlackChannel = (name: string, hostRef: string) =>
+        gateway.createResource(
+          'communicationchannels',
+          { metadata: { name }, spec: { hostRef, slackSettings: { workspaceId: 'T0123ABCD' } } },
+          config.communicationChannelsNamespace
+        )
+
+      await seedSlackChannel('other-slack', 'another-agent')
+      const quiet = await versionedPut(app, gateway, 'agent-slack', lowerCeiling)
+      expect(quiet.body.warnings).toBeUndefined()
+
+      await versionedPut(app, gateway, 'agent-slack', { contextRef: 'c1' })
+      await seedSlackChannel('agent-slack-channel', 'agent-slack')
+      const list = vi.spyOn(gateway, 'listResource')
+      const warned = await versionedPut(app, gateway, 'agent-slack', lowerCeiling)
+      expect(warned.body.warnings).toEqual([ceilingWarning])
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
     })
 
     it('a failed channel list does not stop a lower ceiling: the Host write is accepted with the unchecked-channels warning', async () => {

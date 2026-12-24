@@ -15,7 +15,7 @@ Reads channel config from `CLERUM_CHANNEL` environment variable. No Kubernetes a
 ## How It Works
 
 1. **Loads config**: From Kubernetes CRDs (production) or env var (dev mode)
-2. **Extracts transport filters**: Telegram `userIds` are an optional legacy pre-filter; Email requires `emails` on every group; Slack requires either `userIds` + `workspaceId` (stable identity — the only form usable for workflow approval decisions) or legacy `userNames`. The CRD enforces this (`required`/`anyOf`) and `channelConfigValidation.ts` re-checks it at load
+2. **Extracts transport filters**: Telegram `userIds` are an optional legacy pre-filter; Email requires `emails` on every group. `channelConfigValidation.ts` checks the Telegram, Email and Teams entries at load. Slack has no such filter: a channel serves Slack when `slackSettings` has a `workspaceId` or a `botHandle`, and stored `slack` entries are not checked
 3. **Polls channels**: Connects to messaging platforms and fetches new messages
 4. **Filters transport input**: Applies configured sender pre-filters before forwarding messages to the runtime
 5. **Delegates workflow identity**: Workflow approval commands are authorized later through verified approval-medium accounts and workflow permissions
@@ -94,17 +94,13 @@ The `CLERUM_CHANNEL` JSON matches the CommunicationChannel CRD spec:
       "emails": ["user@example.com"]
     }
   ],
-  "slack": [
-    {
-      "channelId": "C01234567",
-      "workspaceId": "T01234567",
-      "userIds": ["U01234567", "U07654321"]
-    }
-  ]
+  "slackSettings": {
+    "workspaceId": "T01234567"
+  }
 }
 ```
 
-Slack groups must supply either `userIds` + `workspaceId` or the legacy `userNames`. Only the `userIds` + `workspaceId` form is a valid workflow-approval identity; `userNames` is a legacy chat-only allowlist. When `userIds` are set, `channelId` must be a stable Slack channel ID (`C…`, `D…`, or `G…`) and `workspaceId` a team ID (`T…`).
+`slackSettings` turns Slack on: it needs a `workspaceId` (a team ID, `T…`) or a `botHandle`. A `slack` list of conversations does not turn it on and does not decide who is answered. The reader uses a stored list only to find the Slack app of a scheduled result whose job was stored without its channel.
 
 ## Production Mode (Kubernetes)
 
@@ -126,7 +122,7 @@ rules:
 
 host-context-controller rewrites `resourceNames` when a CommunicationChannel of the Host is added or removed, or starts or stops naming its own Secret, and leaves the Secret rule out while no CommunicationChannel of the Host names its own Secret. A CommunicationChannel that names another Secret gets no grant for it. No ClusterRole and no shared reader ServiceAccount are involved.
 
-When a CommunicationChannel names a Secret that is not its own, the reader refuses it without reading the Secret, even if the Role grants that name because another CommunicationChannel of the Host owns it. When the API refuses the read of the own Secret with 403 (for example before the Role lists a newly referenced one), the read is refused too. In both cases the reader leaves that CommunicationChannel out of its channel set, logs `channel_credentials_denied` with the channel and the Secret name, and keeps serving the other channels. It retries a 403 refusal: first after one poll interval, then after a delay that doubles up to 60 seconds. A CommunicationChannel that names another Secret is not retried: it stays out, logged on each pass, until the CommunicationChannel changes. A CommunicationChannel change is applied on the next poll cycle and starts the delay over. A missing Secret (404) is not a refusal: the channel stays in the set without credentials. If every CommunicationChannel that names a Secret is refused at start, or a Secret read fails for any other reason, start fails and the process exits. The reader reads no Secret while none of its channels has an entry for Telegram, email, Slack or Teams, or settings that start the Telegram, Slack or Teams adapter without one, so it then starts whatever the channels name.
+When a CommunicationChannel names a Secret that is not its own, the reader refuses it without reading the Secret, even if the Role grants that name because another CommunicationChannel of the Host owns it. When the API refuses the read of the own Secret with 403 (for example before the Role lists a newly referenced one), the read is refused too. In both cases the reader leaves that CommunicationChannel out of its channel set, logs `channel_credentials_denied` with the channel and the Secret name, and keeps serving the other channels. It retries a 403 refusal: first after one poll interval, then after a delay that doubles up to 60 seconds. A CommunicationChannel that names another Secret is not retried: it stays out, logged on each pass, until the CommunicationChannel changes. A CommunicationChannel change is applied on the next poll cycle and starts the delay over. A missing Secret (404) is not a refusal: the channel stays in the set without credentials. If every CommunicationChannel that names a Secret is refused at start, or a Secret read fails for any other reason, start fails and the process exits. The reader reads no Secret while none of its channels has an entry for Telegram, email or Teams, or settings that start the Telegram, Slack or Teams adapter without one, so it then starts whatever the channels name.
 
 ### Example CommunicationChannel CRD
 
@@ -150,11 +146,8 @@ spec:
     - channelId: INBOX
       emails:
         - user@example.com
-  slack:
-    - channelId: C01234567 # stable channel ID required when userIds are set
-      workspaceId: T01234567
-      userIds:
-        - U01234567
+  slackSettings:
+    workspaceId: T01234567
 ```
 
 When you create, update, or delete this CRD, the channel-reader automatically detects the change and reloads its channels. The adapters are rebuilt only when the set of provider connections changes.

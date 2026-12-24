@@ -462,6 +462,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                                                  |
 | [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                           |
 | [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
+| [Slack conversation lists no longer read](#slack-conversation-lists-no-longer-read)      | You have Slack channels created by an earlier release. A channel that stores a `slack` list and neither a workspace nor an app name in `slackSettings` loses Slack. Find those channels and set one of the two before the upgrade.                                                                                                                                                                                                                                                                          |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
 
@@ -2024,6 +2025,69 @@ versions. What is missing until each one is deployed:
 If you roll control-api back after the migration, the stored messages stay in
 the database, and the expired ones are deleted only when this release runs
 again.
+
+### Slack conversation lists no longer read
+
+From this release, `spec.slackSettings` alone turns Slack on for a
+CommunicationChannel: it needs a `workspaceId` or a `botHandle`. The
+conversations in `spec.slack` no longer count, a Slack confirmation no longer adds
+to them, and the Control UI no longer shows them. Who can talk to the agent does
+not change: `spec.access` and the agent's grants decide it, as before.
+
+**Before the upgrade, find the channels that would lose Slack.** They store a
+`slack` list and have neither setting. No output and no error means that there is
+none in the cluster that `KCTX` names:
+
+```bash
+KCTX='<kubectl context of the cluster you upgrade>'
+kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -o json \
+  | jq -r 'def present: type == "string" and test("\\S");
+      .items[]
+      | select(((.spec.slack // []) | length) > 0
+          and (.spec.slackSettings.workspaceId | present | not)
+          and (.spec.slackSettings.botHandle | present | not))
+      | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+For each one that should keep Slack, open its page in the Control UI, enter the
+Slack App Name and save. Without it, the agent neither receives nor answers Slack
+messages through that channel after the upgrade.
+
+**Then find the channels whose workspace is only in the list.** With an app name,
+Slack stays on for them, but control-api no longer reads the workspace from the
+list:
+
+```bash
+kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -o json \
+  | jq -r 'def present: type == "string" and test("\\S");
+      .items[]
+      | select(any(.spec.slack[]?; .workspaceId | present)
+          and (.spec.slackSettings.workspaceId | present | not))
+      | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+Copy the workspace ID of the list into the settings of each one:
+
+```bash
+kubectl --context "$KCTX" -n '<namespace>' patch communicationchannels.clerum.io '<name>' \
+  --type merge -p '{"spec":{"slackSettings":{"workspaceId":"<workspace id>"}}}'
+```
+
+**Rolling out.** The CRD, control-api, mcp-host, channel-reader and Control UI
+work with the earlier version of each other, so this change needs no order. The
+CRD keeps the `slack` field and loses the "Slack Groups" column of `kubectl get`.
+A migration drops the column `reply_in_threads` of
+`workflow_approval_medium_challenges`. control-api 0.14.0 does not use it and also
+runs on the new schema. control-api 0.13.0 does: on the new schema it cannot
+create or confirm link codes, during the rollout or after a rollback to it.
+Reload the channel pages that were open during the upgrade: until then, a save
+from one of them can still undo a conversation that someone confirmed meanwhile.
+
+**Rolling back.** The stored lists are intact, and the earlier images count them
+again. A channel whose Slack you turned off after the upgrade, and that still
+stores a list, is a Slack channel again: run the first command before the rollback
+to find it. People who confirmed in Slack meanwhile stay linked, without an entry
+in the list.
 
 ### Google ID token sign-in removed
 

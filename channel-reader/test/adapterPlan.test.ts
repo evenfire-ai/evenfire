@@ -251,6 +251,29 @@ describe('planAdapters', () => {
     expect(planned.channelCounts.email).toBe(2)
     expect(planned.emailCredentialConflict).toEqual({ used: 'mail-a', ignored: ['mail-b'] })
   })
+
+  it.each<[string, CommunicationChannelCRD['spec']['slackSettings'], boolean]>([
+    ['no Slack settings', undefined, false],
+    ['blank Slack settings', { workspaceId: ' ', botHandle: '' }, false],
+    ['only reply settings', { replyInThreads: true }, false],
+    ['a workspace', { workspaceId: 'T1' }, true],
+    ['a bot handle', { botHandle: 'evenfire' }, true],
+  ])('decides Slack by the settings of a channel that stores a list: %s', (_, settings, on) => {
+    const stored = entry(
+      'sl-a',
+      {
+        ...(settings ? { slackSettings: settings } : {}),
+        slack: [{ workspaceId: 'T1', channelId: 'C1', userIds: ['U1'] }],
+      },
+      { slackBotToken: 'fixture-sl' }
+    )
+    const planned = plan(stored, telegram('tg-a', 'fixture-tg', ['100']))
+    expect(planned.adapters.map(({ key }) => key)).toEqual([
+      'telegram:channels/tg-a',
+      ...(on ? ['slack:channels/sl-a'] : []),
+    ])
+    expect(planned.channelCounts).toMatchObject({ telegram: 1, slack: on ? 1 : 0 })
+  })
 })
 
 describe('planAdapters against the adapters the reader builds', () => {

@@ -403,12 +403,28 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
   describe('linked people, Telegram', () => {
     const GROUP = '-100200300'
 
+    // A confirmation is stored only while its channel has Telegram on.
+    beforeEach(() => {
+      for (const channel of [CHANNEL, OTHER_CHANNEL]) {
+        cluster.specs.set(channel, {
+          hostRef: `${channel}-host`,
+          access: { mode: 'workspace' },
+          credentialsSecretRef: { name: `cc-${channel}-credentials` },
+          telegramSettings: { botHandle: `@${channel}_bot` },
+        })
+      }
+    })
+
     function telegramEntries(channel: string): Spec[] {
       return cluster.specs.get(channel)?.telegram as Spec[]
     }
 
-    /** The entry that a code confirmation stores in the channel. */
-    function associate(channel: string, userId: string, account: string, group?: string) {
+    /** The entry that a code confirmation stores in the channel, for a person who has its agent. */
+    async function associate(channel: string, userId: string, account: string, group?: string) {
+      await pool.query(
+        `INSERT INTO user_agents(user_id, agent_name) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [userId, `${channel}-host`]
+      )
       return addTelegramTargetAssociation(
         cluster.gateway,
         {

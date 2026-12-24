@@ -99,6 +99,11 @@ const withSpec = (channel: CommunicationChannelCRD, spec: Partial<Spec>) => ({
   spec: { ...channel.spec, ...spec },
 })
 
+/** Who may use the channel, as control-api writes it; the reader's spec type has no such field. */
+type Access = { mode: 'workspace' | 'members'; users: string[]; teams: string[] }
+const withAccess = (channel: CommunicationChannelCRD, access: Access) =>
+  withSpec(channel, { access } as Partial<Spec>)
+
 function lines(msg: string): Array<Record<string, unknown>> {
   return output
     .filter(line => line.startsWith('{'))
@@ -210,6 +215,10 @@ describe('a channel change that needs no other connection', () => {
         }),
         ms!,
       ],
+    ],
+    [
+      'a stored Slack entry has no stable channel id',
+      ([tg, mail, sl, ms]) => [tg!, mail!, withSpec(sl!, { slack: [slackGroup('#general')] }), ms!],
     ],
     [
       'the Slack thread setting changes',
@@ -516,8 +525,8 @@ describe('a channel change that needs other connections', () => {
 
   it('fails on a channel that does not validate, and retries', async () => {
     const world = await running([TG, SL])
-    const invalid = withSpec(SL, { slack: [{ channelId: '', userIds: ['U1'] }] })
-    fireWatch([TG, invalid])
+    const invalid = withSpec(TG, { telegram: [telegramChat('')] })
+    fireWatch([invalid, SL])
     await world.loop.cycle()
 
     const [failed] = world.loop.outcomes
@@ -534,6 +543,139 @@ describe('a channel change that needs other connections', () => {
     await world.loop.cycle()
     expect(world.loop.outcomes[1]).toEqual({ ok: true })
     expectSwapped(world)
+    await world.loop.end()
+  })
+})
+
+describe('an edit of who may use a channel', () => {
+  it.each<[string, Access, Access]>([
+    [
+      'the mode',
+      { mode: 'workspace', users: [], teams: [] },
+      { mode: 'members', users: [], teams: [] },
+    ],
+    [
+      'the selected people',
+      { mode: 'members', users: ['person-1', 'person-2'], teams: [] },
+      { mode: 'members', users: ['person-2'], teams: [] },
+    ],
+    [
+      'the teams',
+      { mode: 'members', users: [], teams: ['team-1'] },
+      { mode: 'members', users: [], teams: ['team-2'] },
+    ],
+  ])(
+    'applies a change of %s to the next message and reconnects no bot',
+    async (_, before, after) => {
+      // The reader does not read the access: mcp-host answers for each message.
+      let admitted = true
+      const rpc = makeRpc({
+        authorizeProviderMessage: vi.fn(async () =>
+          admitted
+            ? { authorized: true }
+            : { authorized: false, reason: 'unresolved', noticeReason: 'missing_channel_grant' }
+        ),
+      })
+      const wide = [TG, SL, MS].map(channel => withAccess(channel, before))
+      const narrow = [TG, SL, MS].map(channel => withAccess(channel, after))
+      const world = await running(wide, rpc)
+      expect(world.before.size).toBe(3)
+      const send = async () => {
+        await expect(world.reader.handleSlackHandoff(slackHandoff('sl', 'C0OLD'))).resolves.toEqual(
+          {
+            ok: true,
+          }
+        )
+        await world.reader.flushConversationQueues()
+      }
+      const expectRunningOn = (view: CommunicationChannelCRD[]) => {
+        const { channels } = internals(world.reader)
+        expect(channels).toHaveLength(view.length)
+        view.forEach((channel, index) => expect(channels[index]).toBe(channel))
+      }
+
+      await send()
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+      fireWatch(narrow)
+      admitted = false
+      await world.loop.cycle()
+      expectKept(world)
+      expectRunningOn(narrow)
+      await send()
+      // Asked again, refused, and no run started.
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+
+      fireWatch(wide)
+      admitted = true
+      await world.loop.cycle()
+      expectKept(world, 2)
+      expectRunningOn(wide)
+      await send()
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+      await world.loop.end()
+    }
+  )
+})
+
+describe('a stored list of Slack conversations', () => {
+  it('starts no Slack adapter for a channel that has only the list', async () => {
+    const listOnly: CommunicationChannelCRD = {
+      name: 'old-list',
+      namespace: 'channels',
+      spec: {
+        hostRef: 'test-host',
+        credentialsSecretRef: { name: ownSecret('old-list') },
+        slack: [slackGroup('C0LIST')],
+      },
+    }
+    const world = await running([listOnly, SL])
+
+    expect([...world.before.keys()]).toEqual(['slack:channels/sl'])
+    // The pass read this channel's credentials too, so a token was there to connect with.
+    expect(secretReads(ownSecret('old-list'))).toBe(1)
+    await expect(
+      world.reader.handleSlackHandoff(slackHandoff('old-list', 'C0LIST'))
+    ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
+    await expect(world.reader.handleSlackHandoff(slackHandoff('sl', 'C0OLD'))).resolves.toEqual({
+      ok: true,
+    })
+    await world.reader.flushConversationQueues()
+    expect(world.rpc.sendMessage).toHaveBeenCalledTimes(1)
+    await world.loop.end()
+  })
+
+  it('does not stop a channel with Slack settings when an entry is invalid', async () => {
+    const invalid = withSpec(SL, { slack: [slackGroup('#general'), { channelId: '' }] })
+    const world = await running([TG, invalid])
+
+    expect([...world.before.keys()]).toEqual(['telegram:channels/tg', 'slack:channels/sl'])
+    await expect(world.reader.handleSlackHandoff(slackHandoff('sl', 'C0ANY'))).resolves.toEqual({
+      ok: true,
+    })
+    await world.reader.flushConversationQueues()
+    const slack = world.before.get('slack:channels/sl')!
+    expect(slack.sendMessage.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['C0ANY', 'fixture reply'],
+    ])
+    await world.loop.end()
+  })
+
+  it('does not find the Host of a hand-off that names none', async () => {
+    const world = await running([SL])
+    const named = slackHandoff('sl', 'C0OLD')
+    await expect(
+      world.reader.handleSlackHandoff({
+        ...named,
+        providerTarget: { ...named.providerTarget, hostRef: '' },
+      })
+    ).resolves.toEqual({ ok: false, status: 400, error: 'invalid_slack_message_handoff' })
+    // The same hand-off with its Host is accepted, so only the Host was missing.
+    await expect(world.reader.handleSlackHandoff(named)).resolves.toEqual({ ok: true })
+    await world.reader.flushConversationQueues()
+    expect(world.rpc.sendMessage).toHaveBeenCalledTimes(1)
     await world.loop.end()
   })
 })

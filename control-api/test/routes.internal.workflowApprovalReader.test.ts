@@ -102,7 +102,11 @@ function slackSignature(secret: string, timestamp: string, body: Buffer): string
 
 async function seedSlackTarget(
   gateway: MockGateway,
-  overrides: { workspaceId?: string | null; name?: string } = {}
+  overrides: {
+    workspaceId?: string | null
+    name?: string
+    slack?: Array<{ workspaceId: string; channelId: string; userIds: string[] }>
+  } = {}
 ): Promise<string> {
   const name = overrides.name ?? 'slack-app'
   const workspaceId = overrides.workspaceId === undefined ? 'T123' : overrides.workspaceId
@@ -118,6 +122,7 @@ async function seedSlackTarget(
           replyOnlyWhenMentioned: true,
           ...(workspaceId ? { workspaceId } : {}),
         },
+        ...(overrides.slack ? { slack: overrides.slack } : {}),
       },
     },
     'channels'
@@ -322,7 +327,7 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
     await gateway.createResource(
       'communicationchannels',
       {
-        metadata: { name: 'slack-a' },
+        metadata: { name: 'channel-a' },
         spec: {
           slack: [{ workspaceId: 'T123', channelId: 'D123', userIds: ['U123'] }],
           telegram: [{ channelId: '456', chatType: 'private', userIds: ['123'] }],
@@ -333,13 +338,13 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
     app = createApp(gateway as never)
   })
 
-  it('resolves Slack provider workspace/channel to the CommunicationChannel ref', async () => {
+  it('does not resolve a Slack conversation, not even one in a stored Slack list', async () => {
     const res = await authedGet(
       app,
       '/api/v1/internal/workflow-approval-reader/channel-ref?medium=slack&providerWorkspaceId=T123&providerChannelId=D123'
     )
-    expect(res.status).toBe(200)
-    expect(res.body).toEqual({ communicationChannelRef: 'channels/slack-a' })
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({ error: 'unsupported_medium' })
   })
 
   it('resolves Telegram provider channel to the CommunicationChannel ref', async () => {
@@ -348,16 +353,16 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
       '/api/v1/internal/workflow-approval-reader/channel-ref?medium=telegram&providerChannelId=456'
     )
     expect(res.status).toBe(200)
-    expect(res.body).toEqual({ communicationChannelRef: 'channels/slack-a' })
+    expect(res.body).toEqual({ communicationChannelRef: 'channels/channel-a' })
   })
 
-  it('fails closed when Slack channel resolution is ambiguous', async () => {
+  it('fails closed when Telegram channel resolution is ambiguous', async () => {
     await gateway.createResource(
       'communicationchannels',
       {
-        metadata: { name: 'slack-b' },
+        metadata: { name: 'channel-b' },
         spec: {
-          slack: [{ workspaceId: 'T123', channelId: 'D123', userIds: ['U456'] }],
+          telegram: [{ channelId: '456', chatType: 'private', userIds: ['456'] }],
         },
       },
       'channels'
@@ -365,7 +370,7 @@ describe('GET /api/v1/internal/workflow-approval-reader/channel-ref', () => {
 
     const res = await authedGet(
       app,
-      '/api/v1/internal/workflow-approval-reader/channel-ref?medium=slack&providerWorkspaceId=T123&providerChannelId=D123'
+      '/api/v1/internal/workflow-approval-reader/channel-ref?medium=telegram&providerChannelId=456'
     )
     expect(res.status).toBe(409)
     expect(res.body).toEqual({ error: 'communication_channel_ambiguous' })
@@ -428,6 +433,79 @@ describe('Slack target proxy routes', () => {
       botUserId: 'U0BOTFIXTURE',
     })
     expect(slackApi.requests).toEqual([{ path: '/api/auth.test', token: 'xoxb-test-token' }])
+  })
+
+  /** Sends an event of `teamId`, signed with the signing secret of every target of this file. */
+  function verifyEventOf(target: string, teamId: string) {
+    const rawBody = Buffer.from(JSON.stringify({ type: 'event_callback', team_id: teamId }))
+    const timestamp = `${Math.floor(Date.now() / 1000)}`
+    return authedPost(
+      app,
+      `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        target
+      )}/verify-signature`,
+      {
+        rawBodyBase64: rawBody.toString('base64'),
+        signature: slackSignature('signing-secret', timestamp, rawBody),
+        timestamp,
+      }
+    )
+  }
+
+  it.each([
+    { stored: 'only settings', slack: undefined },
+    {
+      stored: 'settings and an old Slack list of another workspace',
+      slack: [{ workspaceId: 'T-OLD', channelId: 'D123', userIds: ['U123'] }],
+    },
+  ])(
+    'refuses a signed event of another workspace than the one in the settings: $stored',
+    async ({ slack }) => {
+      const target = await seedSlackTarget(gateway, { name: 'slack-app-bound', slack })
+
+      const refused = await verifyEventOf(target, 'T-OLD')
+      expect(refused.status).toBe(403)
+      expect(refused.body).toEqual({ error: 'slack_workspace_mismatch' })
+
+      // Witness: the same channel answers its own workspace.
+      const own = await verifyEventOf(target, 'T123')
+      expect(own.status).toBe(200)
+      expect(own.body).toMatchObject({
+        communicationChannelRef: 'channels/slack-app-bound',
+        providerWorkspaceId: 'T123',
+      })
+    }
+  )
+
+  it('takes no workspace from an old Slack list: a signed event of any workspace passes, a wrong signature does not', async () => {
+    const target = await seedSlackTarget(gateway, {
+      name: 'slack-app-list-only',
+      workspaceId: null,
+      slack: [{ workspaceId: 'T-OLD', channelId: 'D123', userIds: ['U123'] }],
+    })
+
+    const other = await verifyEventOf(target, 'T-EVENT')
+    expect(other.status).toBe(200)
+    expect(other.body).toMatchObject({
+      communicationChannelRef: 'channels/slack-app-list-only',
+      providerWorkspaceId: 'T-EVENT',
+    })
+
+    const rawBody = Buffer.from(JSON.stringify({ type: 'event_callback', team_id: 'T-EVENT' }))
+    const timestamp = `${Math.floor(Date.now() / 1000)}`
+    const unsigned = await authedPost(
+      app,
+      `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        target
+      )}/verify-signature`,
+      {
+        rawBodyBase64: rawBody.toString('base64'),
+        signature: slackSignature('another-secret', timestamp, rawBody),
+        timestamp,
+      }
+    )
+    expect(unsigned.status).toBe(401)
+    expect(unsigned.body).toEqual({ error: 'invalid_provider_signature' })
   })
 
   it('infers the Slack workspace from a signed event when the target has none configured', async () => {

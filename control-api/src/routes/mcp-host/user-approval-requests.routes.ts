@@ -8,6 +8,7 @@ import {
   createRateLimitEnforcer,
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
+import { rootLogger } from '../../observability/logger.js'
 import type { CommunicationChannelAccessRefusal } from '../../services/communicationChannelAccess.js'
 import {
   createCommunicationChannelOwnerCache,
@@ -56,6 +57,7 @@ import {
   addSlackTargetAssociation,
   resolveSlackCommunicationChannelTarget,
 } from '../../services/workflowApprovalMediumSlackVerificationService.js'
+import type { TargetAssociationRefusal } from '../../services/workflowApprovalMediumTargetAssociationCheck.js'
 import {
   addTeamsTargetAssociation,
   resolveTeamsCommunicationChannelTarget,
@@ -84,6 +86,8 @@ import {
   requireMcpHostControlWorkflowCaller,
 } from '../workflows/shared/auth.js'
 
+const log = rootLogger.child({ module: 'mcp-host-user-approval-requests' })
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const PROVIDER_IDENTITY_PART_MAX = 256
 const WORKFLOW_TRIGGER_RUN_INTENT_MAX_BYTES = 64 * 1024
@@ -91,6 +95,18 @@ const WORKFLOW_TRIGGER_RUN_INTENT_MAX_BYTES = 64 * 1024
 type ParsedWorkflowTriggerRunIntent =
   | { ok: true; body: TriggerBody | null }
   | { ok: false; status: number; error: string }
+
+/** The person is already linked here, so the confirmation still answers with the account. */
+function warnConfirmedCodeNotStored(
+  medium: 'slack' | 'teams',
+  communicationChannelRef: string,
+  reason: TargetAssociationRefusal
+): void {
+  log.warn(
+    { event: 'external_channel_code_confirm_not_stored', communicationChannelRef, medium, reason },
+    'The channel changed while a code was being confirmed'
+  )
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value))
@@ -1564,14 +1580,13 @@ export function createUserApprovalRequestsRoutes(
                   channelNamespace,
                   channelName,
                 }))
-              await addSlackTargetAssociation(gateway, target, {
+              const refusal = await addSlackTargetAssociation(gateway, target, {
                 userId: account.userId,
                 providerUserId: account.providerUserId,
                 providerWorkspaceId: account.providerWorkspaceId,
                 providerChannelId: account.providerChannelId,
-                providerChannelType: nullableString(body.providerChannelType),
-                providerChannelTitle: nullableString(body.providerChannelTitle),
               })
+              if (refusal) warnConfirmedCodeNotStored(medium, communicationChannelRef, refusal)
             }
           }
           if (medium === 'teams' && communicationChannelRef) {
@@ -1600,7 +1615,7 @@ export function createUserApprovalRequestsRoutes(
                   channelNamespace,
                   channelName,
                 }))
-              await addTeamsTargetAssociation(gateway, target, {
+              const refusal = await addTeamsTargetAssociation(gateway, target, {
                 userId: account.userId,
                 providerUserId: account.providerUserId,
                 providerWorkspaceId: account.providerWorkspaceId,
@@ -1611,6 +1626,7 @@ export function createUserApprovalRequestsRoutes(
                 providerTeamsChannelId: nullableString(body.providerTeamsChannelId),
                 serviceUrl: nullableString(body.serviceUrl),
               })
+              if (refusal) warnConfirmedCodeNotStored(medium, communicationChannelRef, refusal)
             }
           }
           return res.status(200).json({ ok: true, account: result.account })

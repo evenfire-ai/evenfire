@@ -15,6 +15,7 @@ import { migrationSessionBoundsSql } from './migrationExecutionPolicy.js'
 import { NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION } from './notificationChannelFallbackDefaultOff.js'
 import { NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION } from './notificationPreferredMediumAllowsTeams.js'
 import { hasPostSchemaWork, preparePr1Migration } from './pr1OnlineIndexPlan.js'
+import { WORKFLOW_APPROVAL_CHALLENGE_DROP_REPLY_IN_THREADS_MIGRATION } from './workflowApprovalChallengeDropReplyInThreads.js'
 import { WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION } from './workflowApprovalLinkCodeLimits.js'
 import { WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION } from './workflowApprovalLinkCodeUnique.js'
 import { WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION } from './workflowApprovalMediumDirectoryUserId.js'
@@ -108,6 +109,7 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
   EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
   EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
+  WORKFLOW_APPROVAL_CHALLENGE_DROP_REPLY_IN_THREADS_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {

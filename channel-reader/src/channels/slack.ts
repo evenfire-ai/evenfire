@@ -312,25 +312,6 @@ function unsupportedAttachmentNote(count: number): string {
   return `${count} ${label} generated but could not be delivered to Slack.`
 }
 
-type SlackConversationMetadata = {
-  providerChannelType?: string | null
-  providerChannelTitle?: string | null
-}
-
-function recordBoolean(record: Record<string, unknown>, key: string): boolean {
-  return record[key] === true
-}
-
-function slackConversationType(channel: Record<string, unknown>): string | null {
-  if (recordBoolean(channel, 'is_im')) return 'im'
-  if (recordBoolean(channel, 'is_mpim')) return 'mpim'
-  if (recordBoolean(channel, 'is_private') || recordBoolean(channel, 'is_group')) {
-    return 'private_channel'
-  }
-  if (recordBoolean(channel, 'is_channel')) return 'channel'
-  return null
-}
-
 /**
  * The messages of one context read page. A page with `ok: true` and no
  * `messages` array, or a message without a string `ts`, refuses the read as
@@ -452,11 +433,6 @@ async function askChannelName(client: WebClient, channelId: string): Promise<Sla
   }
 }
 
-function slackConversationName(channel: Record<string, unknown>): string | null {
-  const name = typeof channel.name === 'string' ? channel.name.trim() : ''
-  return name || null
-}
-
 export class SlackAdapter implements ChannelAdapter {
   readonly channelType = 'slack' as const
 
@@ -479,7 +455,6 @@ export class SlackAdapter implements ChannelAdapter {
   private teamId: string | null = null
   /** The user id this connection posts as, from its `auth.test`; null when not known. */
   private selfUserId: string | null = null
-  private userCache: Map<string, string> = new Map()
   /** `users.info` answers of context reads, `null` = not shown; per connection (X-M12). */
   private contextUserAccounts: Map<
     string,
@@ -505,7 +480,6 @@ export class SlackAdapter implements ChannelAdapter {
     this.botToken = null
     this.teamId = null
     this.selfUserId = null
-    this.userCache.clear()
     this.contextUserAccounts.clear()
     this.names.clear()
     this.channelIdByNameCache.clear()
@@ -554,17 +528,6 @@ export class SlackAdapter implements ChannelAdapter {
       if (firstKey) this.channelIdByNameCache.delete(firstKey)
     }
     this.channelIdByNameCache.set(normalized, id)
-  }
-
-  private cacheUsername(userId: string, username: string): void {
-    if (!userId || !username) return
-    if (this.userCache.has(userId)) {
-      this.userCache.delete(userId)
-    } else if (this.userCache.size >= SLACK_USER_CACHE_MAX) {
-      const firstKey = this.userCache.keys().next().value
-      if (firstKey) this.userCache.delete(firstKey)
-    }
-    this.userCache.set(userId, username)
   }
 
   async connect(credentials?: AdapterCredentials): Promise<void> {
@@ -999,67 +962,6 @@ export class SlackAdapter implements ChannelAdapter {
     }
 
     return null
-  }
-
-  // A users.info failure propagates; the caller decides what a missing name means.
-  private async getUsername(userId: string): Promise<string> {
-    // Check cache
-    const cached = this.userCache.get(userId)
-    if (cached) {
-      return cached
-    }
-
-    const response = await this.client!.users.info({ user: userId })
-    const username = response.user?.name || userId
-    this.cacheUsername(userId, username)
-    return username
-  }
-
-  async getConversationMetadata(
-    channelId: string,
-    providerUserId?: string | null
-  ): Promise<SlackConversationMetadata> {
-    if (!this.client) return {}
-    const resolvedChannelId = await this.resolveChannelId(channelId)
-    if (!resolvedChannelId) return {}
-
-    try {
-      const response = await this.client.conversations.info({ channel: resolvedChannelId })
-      const channel =
-        response.channel && typeof response.channel === 'object'
-          ? (response.channel as Record<string, unknown>)
-          : {}
-      const providerChannelType = slackConversationType(channel)
-      let title: string | null = null
-
-      if (providerChannelType === 'im') {
-        const slackUserId =
-          (typeof channel.user === 'string' ? channel.user.trim() : '') ||
-          providerUserId?.trim() ||
-          ''
-        let username = ''
-        if (slackUserId) {
-          try {
-            username = await this.getUsername(slackUserId)
-          } catch (err) {
-            // The conversation type is known; only the title is lost.
-            logCaughtError('warn', 'slack_username_lookup_failed', err)
-          }
-        }
-        title = username ? `@${username.replace(/^@/, '')}` : null
-      } else {
-        const name = slackConversationName(channel)
-        title = name && providerChannelType !== 'mpim' ? `#${name.replace(/^#/, '')}` : name
-      }
-
-      return {
-        ...(providerChannelType ? { providerChannelType } : {}),
-        ...(title ? { providerChannelTitle: title } : {}),
-      }
-    } catch (err) {
-      logCaughtError('warn', 'slack_conversation_metadata_failed', err, { channelId })
-      return {}
-    }
   }
 
   async sendMessage(

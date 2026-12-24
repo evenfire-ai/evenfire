@@ -53,6 +53,10 @@ import {
   applyNotificationPreferredMediumAllowsTeams,
 } from './migrations/notificationPreferredMediumAllowsTeams.js'
 import {
+  WORKFLOW_APPROVAL_CHALLENGE_DROP_REPLY_IN_THREADS_MIGRATION,
+  applyWorkflowApprovalChallengeDropReplyInThreads,
+} from './migrations/workflowApprovalChallengeDropReplyInThreads.js'
+import {
   WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
   applyWorkflowApprovalLinkCodeLimits,
 } from './migrations/workflowApprovalLinkCodeLimits.js'
@@ -7148,6 +7152,14 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
   {
     version: EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
     apply: applyExternalChannelRefusedMessages,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on
+    // workflow_approval_medium_challenges, which every link code reads and
+    // writes.
+    version: WORKFLOW_APPROVAL_CHALLENGE_DROP_REPLY_IN_THREADS_MIGRATION,
+    apply: applyWorkflowApprovalChallengeDropReplyInThreads,
+    lockRetries: 2,
   },
 ]
 

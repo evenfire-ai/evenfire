@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { parse } from 'yaml'
 import { ToastProvider } from '@components/Toast'
 import EditCommunicationChannelPage from '../../app/communication-channels/[name]/edit/page'
@@ -686,7 +687,7 @@ describe('EditCommunicationChannelPage setup guidance', () => {
     // A bare "No conversations have been confirmed yet." looks like the channel
     // is broken. Only the end user can confirm one, and nothing on this page
     // used to say so.
-    mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
+    mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC)
     await renderLoadedPage()
 
     expect(screen.getByText(EMPTY_CONVERSATIONS_COPY)).toBeInTheDocument()
@@ -1715,26 +1716,6 @@ describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () 
     })
   })
 
-  it('refuses to delete the last Slack conversation of a label-seeded channel', async () => {
-    // The guard used to count the leftover label as a provider while the save
-    // dropped it, so the delete PUT a spec with no provider at all.
-    mockChannel(
-      'slack-label-groups',
-      { slack: [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'General' }] },
-      STALE_SLACK_LABEL
-    )
-    await renderLoadedPage()
-    const user = userEvent.setup()
-
-    await user.click(screen.getByRole('button', { name: 'Actions for General' }))
-    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
-    await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
-
-    // Witness: only draftValidationError produces this copy.
-    expect(await screen.findByText(LAST_PROVIDER_ERROR)).toBeVisible()
-    expect(api.apiSend).not.toHaveBeenCalled()
-  })
-
   it('refuses to save a Telegram channel with a stale Slack label once its bot handle is cleared', async () => {
     mockChannel(LABELLED_TELEGRAM_CHANNEL, LABELLED_TELEGRAM_SPEC, STALE_SLACK_LABEL)
     await renderLoadedPage()
@@ -1744,6 +1725,62 @@ describe('EditCommunicationChannelPage label-seeded Slack channels (R3-M2)', () 
 
     // Witness: only draftValidationError produces this copy.
     expect(await screen.findByText(LAST_PROVIDER_ERROR)).toBeVisible()
+    expect(api.apiSend).not.toHaveBeenCalled()
+  })
+})
+
+describe('EditCommunicationChannelPage with a stored Slack list and no Slack settings', () => {
+  const CHANNEL = 'telegram-old-slack-list'
+  const SLACK_LIST = [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'Alpha' }]
+  const SPEC: ChannelSpec = {
+    telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+    slack: SLACK_LIST,
+  }
+
+  it('sends the list back untouched and adds no Slack settings', async () => {
+    mockChannel(CHANNEL, SPEC)
+    await renderLoadedPage()
+
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), {
+      target: { value: '@next_bot' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(api.apiSend).toHaveBeenCalledTimes(1))
+    const { spec } = vi.mocked(api.apiSend).mock.calls[0][2] as { spec: ChannelSpec }
+    expect(spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+    expect(spec.slack).toEqual(SLACK_LIST)
+    expect(spec).not.toHaveProperty('slackSettings')
+  })
+
+  it('does not count the list as the last provider', async () => {
+    mockChannel(CHANNEL, SPEC)
+    await renderLoadedPage()
+
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    // Witness: only draftValidationError produces this copy.
+    expect(
+      await screen.findByText('Keep at least one channel provider configured before saving.')
+    ).toBeVisible()
+    expect(api.apiSend).not.toHaveBeenCalled()
+  })
+
+  it('accepts no new Slack key for a channel that has only the list', async () => {
+    mockChannel(CHANNEL, SPEC)
+    await renderLoadedPage()
+    selectProvider('Slack')
+
+    fireEvent.change(screen.getByLabelText('Slack Bot User OAuth Token'), {
+      target: { value: 'xoxb-fixture-token' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    // Witness: the credential plan produces this copy.
+    expect(
+      await screen.findByText(/^Credential changes are no longer valid for: .*Slack/)
+    ).toBeVisible()
     expect(api.apiSend).not.toHaveBeenCalled()
   })
 })
@@ -1759,7 +1796,7 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
   /** Written out, not imported: this copy is what the operator sees. */
   const LEGACY_BOT_ID_ERROR =
     "B0LEGACY001 is a bot ID. Use the bot's member ID (U... or W...) from its Slack profile."
-  const SLACK_ALPHA = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'Alpha' }
+  const TELEGRAM_ALPHA = { channelId: 'chat-1', chatType: 'private', title: 'Alpha' }
 
   function readableBotsInput() {
     return screen.getByLabelText('Other bots the app may read')
@@ -1795,6 +1832,37 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
     expect((body.spec.slackSettings as Record<string, unknown>).readableExternalBots).toEqual([
       'U012AB3CD',
     ])
+  })
+
+  it('refuses to save a bot list that no Slack App Name would carry', async () => {
+    mockChannel(CHANNEL, {
+      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+    })
+    await renderLoadedPage()
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), {
+      target: { value: '@next_bot' },
+    })
+    selectProvider('Slack')
+    fireEvent.change(readableBotsInput(), { target: { value: 'U012AB3CD' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    expect(
+      await screen.findByText(
+        'The bots in "Other bots the app may read" are saved only with a Slack App Name. Enter the Slack App Name, or clear that list.',
+        { selector: '[role="alert"] *' }
+      )
+    ).toBeVisible()
+    expect(saveTitle()).toBe('The channel was not saved')
+    expect(api.apiSend).not.toHaveBeenCalled()
+
+    // The name in the text is the label of the field that lets the list be saved.
+    fireEvent.change(screen.getByLabelText(/Slack App Name/), { target: { value: 'Evenfire' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(putCalls()).toHaveLength(1))
+    expect(putCalls()[0][2].spec.slackSettings).toMatchObject({
+      botHandle: 'Evenfire',
+      readableExternalBots: ['U012AB3CD'],
+    })
   })
 
   it('keeps a stored readable bot list when another field is saved', async () => {
@@ -1853,16 +1921,22 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
   })
 
   it('refuses a conversation delete while the list holds a legacy bot id, as Save does', async () => {
-    mockChannel(CHANNEL, { ...SLACK_CHANNEL_SPEC, slack: [SLACK_ALPHA] })
+    mockChannel(CHANNEL, {
+      ...SLACK_CHANNEL_SPEC,
+      telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+      telegram: [TELEGRAM_ALPHA],
+    })
     await renderLoadedPage()
     const user = userEvent.setup()
 
     async function deleteAlpha() {
+      selectProvider('Telegram')
       await user.click(screen.getByRole('button', { name: 'Actions for Alpha' }))
       await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
       await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
     }
 
+    selectProvider('Slack')
     fireEvent.change(readableBotsInput(), { target: { value: 'B0LEGACY001' } })
     await deleteAlpha()
 
@@ -1872,6 +1946,7 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
     ).toBeVisible()
     expect(api.apiSend).not.toHaveBeenCalled()
 
+    selectProvider('Slack')
     fireEvent.change(readableBotsInput(), { target: { value: 'U012AB3CD' } })
     await deleteAlpha()
 
@@ -1879,7 +1954,7 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
     const [method, path, body] = putCalls()[0]
     expect(method).toBe('PUT')
     expect(path).toBe(CHANNEL_PATH)
-    expect(body.spec.slack).toEqual([])
+    expect(body.spec.telegram).toEqual([])
     expect((body.spec.slackSettings as Record<string, unknown>).readableExternalBots).toEqual([
       'U012AB3CD',
     ])
@@ -1887,14 +1962,15 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
 })
 
 describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)', () => {
-  const CHANNEL = 'slack-label-two-groups'
-  const SLACK_ALPHA = { channelId: 'C1', workspaceId: 'T1', userIds: ['U1'], title: 'Alpha' }
-  const SLACK_BETA = { channelId: 'C2', workspaceId: 'T1', userIds: ['U1'], title: 'Beta' }
+  const CHANNEL = 'teams-label-two-groups'
+  const TENANT = '21e08d37-8d53-4144-87cb-557b8298aed3'
+  const TEAMS_ALPHA = { channelId: '19:alpha@thread.tacv2', tenantId: TENANT, title: 'Alpha' }
+  const TEAMS_BETA = { channelId: '19:beta@thread.tacv2', tenantId: TENANT, title: 'Beta' }
 
   /**
    * A server that stores what each PUT writes and answers every later read with
-   * it, as control-api does. The channel has Telegram and two Slack
-   * conversations, the legacy Slack label annotation, and no slackSettings.
+   * it, as control-api does. The channel has Telegram and two Teams
+   * conversations, the legacy Teams name annotation, and no teamsSettings.
    */
   function mockStoredChannel() {
     navigation.params = { name: CHANNEL }
@@ -1903,7 +1979,7 @@ describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)'
       hostRef: 'agent-a',
       telegram: [{ channelId: 'fixture-chat', title: 'Fixture chat', chatType: 'private' }],
       telegramSettings: { botHandle: '@fixture_bot', replyOnlyWhenMentioned: false },
-      slack: [SLACK_ALPHA, SLACK_BETA],
+      teams: [TEAMS_ALPHA, TEAMS_BETA],
     }
     vi.mocked(api.apiGet).mockImplementation(async path => {
       if (path === '/api/v1/admin/hosts') {
@@ -1912,7 +1988,11 @@ describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)'
       if (path === `/api/v1/admin/communication-channels/${CHANNEL}`) {
         return {
           item: {
-            metadata: { name: CHANNEL, namespace: 'channels', annotations: STALE_SLACK_LABEL },
+            metadata: {
+              name: CHANNEL,
+              namespace: 'channels',
+              annotations: { 'clerum.io/teams-app-name': 'Evenfire' },
+            },
             spec: storedSpec,
           },
         }
@@ -1927,7 +2007,7 @@ describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)'
     })
   }
 
-  async function deleteSlackConversation(title: string) {
+  async function deleteTeamsConversation(title: string) {
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: `Actions for ${title}` }))
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
@@ -1948,41 +2028,41 @@ describe('EditCommunicationChannelPage consecutive conversation deletes (R4-L8)'
   async function deleteBothConversations(reloadBetween: boolean): Promise<ChannelSpec[]> {
     mockStoredChannel()
     await renderLoadedPage()
-    selectProvider('Slack')
-    await deleteSlackConversation('Alpha')
+    selectProvider('Microsoft Teams')
+    await deleteTeamsConversation('Alpha')
     if (reloadBetween) {
       cleanup()
       await renderLoadedPage()
-      selectProvider('Slack')
+      selectProvider('Microsoft Teams')
     }
-    await deleteSlackConversation('Beta')
+    await deleteTeamsConversation('Beta')
     await waitFor(() => expect(putSpecs()).toHaveLength(2))
     return putSpecs()
   }
 
-  it('keeps Slack in the second delete of one page session, as a reload between the deletes does', async () => {
+  it('keeps Teams in the second delete of one page session, as a reload between the deletes does', async () => {
     const [firstInSession, secondInSession] = await deleteBothConversations(false)
-    // Witness: the first PUT is the one that writes the label as Slack settings.
-    expect(firstInSession.slack).toEqual([SLACK_BETA])
-    expect(firstInSession).toHaveProperty('slackSettings.botHandle', 'Evenfire')
+    // Witness: the first PUT is the one that writes the label as Teams settings.
+    expect(firstInSession.teams).toEqual([TEAMS_BETA])
+    expect(firstInSession).toHaveProperty('teamsSettings.appName', 'Evenfire')
 
     cleanup()
     vi.clearAllMocks()
     const [, secondAfterReload] = await deleteBothConversations(true)
 
-    expect(secondAfterReload.slack).toEqual([])
-    expect(secondAfterReload).toHaveProperty('slackSettings.botHandle', 'Evenfire')
+    expect(secondAfterReload.teams).toEqual([])
+    expect(secondAfterReload).toHaveProperty('teamsSettings.appName', 'Evenfire')
     expect(secondInSession).toEqual(secondAfterReload)
   })
 
   it('says the delete was saved when the read-back fails', async () => {
     mockStoredChannel()
     await renderLoadedPage()
-    selectProvider('Slack')
+    selectProvider('Microsoft Teams')
     const loadReads = vi.mocked(api.apiGet).mock.calls.length
     vi.mocked(api.apiGet).mockRejectedValueOnce(new Error('read failed'))
 
-    await deleteSlackConversation('Alpha')
+    await deleteTeamsConversation('Alpha')
 
     expect(
       await screen.findByText(
@@ -2894,11 +2974,13 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     cleanup()
     vi.clearAllMocks()
-    const afterDelete = await loadPage()
-    selectProvider('Slack')
+    const afterDelete = await loadPage({
+      ...BASE_SPEC,
+      telegram: [{ channelId: 'chat-1', chatType: 'private', title: 'Telegram alpha' }],
+    })
     afterDelete.faults.push({ request: 'GET channel', error: new Error('read failed') })
     const user = userEvent.setup()
-    await user.click(screen.getByRole('button', { name: 'Actions for Alpha' }))
+    await user.click(screen.getByRole('button', { name: 'Actions for Telegram alpha' }))
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
     await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
     await waitFor(() => expect(saveMessage()).toMatch(/authoritative refresh failed/))
@@ -4067,7 +4149,20 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     expect(puts()[1]).toEqual(puts()[0])
   })
 
-  it('says that credentials were saved when the channel was not', async () => {
+  it.each([
+    [
+      'access_base_changed',
+      "This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved.",
+    ],
+    [
+      'settings_base_changed',
+      "This channel's settings changed while you were editing, so your version of them was not saved. Reload the page and apply your changes again.",
+    ],
+    [
+      'provider_has_conversations',
+      'Someone confirmed a new conversation while you were editing, so the channel was not saved. Reload the page to see it and make your changes again. To turn the provider off, delete that conversation too.',
+    ],
+  ])('says that credentials were saved when the channel was not: %s', async (reason, text) => {
     const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
     await openAccessStep()
     fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
@@ -4075,12 +4170,12 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     fireEvent.change(screen.getByLabelText('Telegram bot token'), {
       target: { value: 'fake-token' },
     })
-    server.putFailure = failure(409, { error: 'conflict', reason: 'access_base_changed' })
+    server.putFailure = failure(409, { error: 'conflict', reason })
     await pressSave()
     await screen.findByRole('alert')
     expect(saveTitle()).toBe('Some changes were not saved')
     expect(saveMessage()).toBe(
-      "Credential changes were saved, but channel settings were not: This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved."
+      `Credential changes were saved, but channel settings were not: ${text}`
     )
     expect(puts()).toHaveLength(1)
   })
@@ -4518,5 +4613,358 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('settings base', () => {
+  const NAME = 'settings-base-channel'
+  const PATH = `/api/v1/admin/communication-channels/${NAME}`
+  const CHANGED_TEXT =
+    "This channel's settings changed while you were editing, so your version of them was not saved. Reload the page and apply your changes again."
+  const SETTINGS = ['telegramSettings', 'slackSettings', 'teamsSettings', 'email'] as const
+  const LISTS = ['telegram', 'slack', 'teams'] as const
+  const SLACK_LIST = [{ channelId: 'C1', workspaceId: 'T1', userIds: ['U1'] }]
+  /** No settings block is what the form would build: one lacks a flag and one is empty. */
+  const STORED: ChannelSpec = {
+    hostRef: 'agent-a',
+    access: { mode: 'members', users: [], teams: [] },
+    telegramSettings: { botHandle: '@ops_bot' },
+    telegram: [
+      { channelId: 'chat-1', chatType: 'private', title: 'Alpha' },
+      { channelId: ' chat-1 ', chatType: 'private', title: 'Beta' },
+    ],
+    teamsSettings: {},
+    slack: SLACK_LIST,
+    email: [{ channelId: 'inbox', emails: ['a1@example.com'] }],
+  }
+
+  type PutBody = {
+    spec: ChannelSpec
+    settingsBase?: ChannelSpec
+    conversationRemoval?: { provider: string; channelId: string }
+  }
+
+  function settingsOf(spec: ChannelSpec): ChannelSpec {
+    return Object.fromEntries(
+      SETTINGS.filter(key => spec[key] !== undefined).map(key => [key, spec[key]])
+    )
+  }
+
+  /**
+   * The channel route. With `settingsBase` it compares the base with the stored
+   * settings, takes the lists from the stored channel and applies
+   * `conversationRemoval`; without it, and in the `old` route that knows neither
+   * field, the lists of the body are stored. It answers the stored channel.
+   */
+  function serveSettings(stored: ChannelSpec = STORED) {
+    navigation.params = { name: NAME }
+    const server = {
+      spec: structuredClone(stored),
+      bodies: [] as PutBody[],
+      old: false,
+      readFailures: 0,
+      /** The next PUT is stored and its answer never arrives. */
+      loseAnswer: false,
+      answersSpec: true,
+    }
+    const channel = () => ({
+      metadata: { name: NAME, namespace: 'channels' },
+      spec: structuredClone(server.spec),
+    })
+    vi.mocked(api.apiGet).mockImplementation(async (path, _query, options) => {
+      if (path === '/api/v1/admin/hosts') return { items: [{ metadata: { name: 'agent-a' } }] }
+      if (path === `${PATH}/credentials`) return { keys: ['telegram-bot-token'] }
+      if (path !== PATH) return { items: [] }
+      // The status poll is the only read with a signal.
+      if (!options?.signal && server.readFailures > 0) {
+        server.readFailures -= 1
+        throw new Error('read failed')
+      }
+      return { item: channel() }
+    })
+    vi.mocked(api.apiSend).mockImplementation(async (method, path, sent) => {
+      if (method !== 'PUT' || path !== PATH) throw new Error(`unexpected ${method} ${path}`)
+      const body = JSON.parse(JSON.stringify(sent)) as PutBody
+      server.bodies.push(body)
+      const next = body.spec
+      if (!server.old && body.settingsBase) {
+        if (!isDeepStrictEqual(body.settingsBase, settingsOf(server.spec))) {
+          throw answer(409, 'Conflict', { error: 'conflict', reason: 'settings_base_changed' })
+        }
+        for (const provider of LISTS) {
+          const list = server.spec[provider] as { channelId: string }[] | undefined
+          const { conversationRemoval: removal } = body
+          const carried =
+            removal?.provider === provider
+              ? list?.filter(entry => entry.channelId !== removal.channelId)
+              : list
+          delete next[provider]
+          if (!carried?.length) continue
+          if (provider !== 'slack' && !next[`${provider}Settings`]) {
+            throw answer(409, 'Conflict', {
+              error: 'conflict',
+              reason: 'provider_has_conversations',
+            })
+          }
+          next[provider] = carried
+        }
+      }
+      server.spec = next
+      if (server.loseAnswer) {
+        server.loseAnswer = false
+        throw new Error(api.REQUEST_TIMED_OUT_MESSAGE)
+      }
+      return { ...(server.answersSpec ? channel() : {}), accessChangeApplied: true }
+    })
+    return server
+  }
+
+  const botHandle = () => screen.getByLabelText(/Telegram bot handle/)
+
+  async function saveHandle(value: string) {
+    fireEvent.change(botHandle(), { target: { value } })
+    await pressSave()
+  }
+
+  async function pressSave() {
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Saving...' })).toBeNull())
+  }
+
+  /** Another page saves a new bot handle. */
+  function saveElsewhere(server: ReturnType<typeof serveSettings>) {
+    server.spec = { ...server.spec, telegramSettings: { botHandle: '@other_bot' } }
+  }
+
+  it('sends the settings blocks as the server gave them, and no block the channel lacks', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+
+    await saveHandle('@next_bot')
+
+    expect(server.bodies).toHaveLength(1)
+    expect(server.bodies[0].settingsBase).toStrictEqual({
+      telegramSettings: { botHandle: '@ops_bot' },
+      teamsSettings: {},
+      email: STORED.email,
+    })
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+    expect(navigation.push).toHaveBeenCalled()
+  })
+
+  it('is refused when another page changed a setting, and keeps the typed value', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    saveElsewhere(server)
+
+    await saveHandle('@next_bot')
+
+    expect(server.bodies).toHaveLength(1)
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+    expect(server.spec).toHaveProperty('telegramSettings', { botHandle: '@other_bot' })
+    expect(botHandle()).toHaveValue('@next_bot')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('comes from the answer of the last save when the read back failed', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    server.readFailures = 1
+    await saveHandle('@next_bot')
+    expect(saveMessage()).toMatch(/authoritative refresh failed/)
+    const stored = settingsOf(server.spec)
+
+    await saveHandle('@third_bot')
+
+    expect(server.bodies).toHaveLength(2)
+    expect(server.bodies[1].settingsBase).toStrictEqual(stored)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@third_bot')
+  })
+
+  it('still notices another save made after that answer', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    server.readFailures = 1
+    await saveHandle('@next_bot')
+    expect(saveMessage()).toMatch(/authoritative refresh failed/)
+    saveElsewhere(server)
+
+    await saveHandle('@third_bot')
+
+    expect(server.bodies).toHaveLength(2)
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@other_bot')
+  })
+
+  it('is refused on a second Save after a stored save whose answer never arrived', async () => {
+    const server = serveSettings()
+    await renderLoadedPage()
+    server.loseAnswer = true
+    await saveHandle('@next_bot')
+    expect(saveTitle()).toBe('The channel may not have been saved')
+    expect(saveMessage()).toMatch(/Reload the page to see/)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+
+    await pressSave()
+
+    expect(server.bodies).toHaveLength(2)
+    expect(server.bodies[1]).toEqual(server.bodies[0])
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+  })
+
+  it('comes from the read back when the answer carries no channel', async () => {
+    const server = serveSettings()
+    server.answersSpec = false
+    await renderLoadedPage()
+    await saveHandle('@next_bot')
+    const stored = settingsOf(server.spec)
+    await saveHandle('@third_bot')
+    expect(server.bodies[1].settingsBase).toStrictEqual(stored)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@third_bot')
+
+    // Neither the answer nor the read back says what is stored now.
+    server.readFailures = 1
+    await saveHandle('@fourth_bot')
+    expect(saveMessage()).toMatch(/authoritative refresh failed/)
+    await saveHandle('@fifth_bot')
+    expect(server.bodies).toHaveLength(4)
+    expect(saveMessage()).toBe(CHANGED_TEXT)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@fourth_bot')
+  })
+
+  it('leaves a save to an older server as it was, stored Slack list included', async () => {
+    const server = serveSettings()
+    server.old = true
+    await renderLoadedPage()
+
+    await saveHandle('@next_bot')
+
+    expect(server.bodies).toHaveLength(1)
+    expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+    expect(server.spec.telegram).toEqual(STORED.telegram)
+    expect(server.spec.slack).toEqual(SLACK_LIST)
+    expect(navigation.push).toHaveBeenCalled()
+  })
+
+  describe('deleting a conversation', () => {
+    const [ALPHA] = STORED.telegram as { channelId: string }[]
+    const GAMMA = { channelId: 'chat-2', chatType: 'private', title: 'Gamma' }
+
+    async function deleteConversation(title: string) {
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('button', { name: `Actions for ${title}` }))
+      await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Saving...' })).toBeNull())
+    }
+
+    it('names it by its exact id, and keeps the one confirmed after the page loaded', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      server.spec.telegram = [...(STORED.telegram as object[]), GAMMA]
+
+      await deleteConversation('Beta')
+
+      expect(await screen.findByText('Gamma')).toBeVisible()
+      expect(server.bodies).toHaveLength(1)
+      expect(server.bodies[0].conversationRemoval).toStrictEqual({
+        provider: 'telegram',
+        channelId: ' chat-1 ',
+      })
+      expect(server.spec.telegram).toEqual([ALPHA, GAMMA])
+      expect(screen.queryByText('Beta')).not.toBeInTheDocument()
+    })
+
+    it('stays deleted after a save from the same page', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      await deleteConversation('Beta')
+      await waitFor(() => expect(screen.queryByText('Beta')).not.toBeInTheDocument())
+
+      await saveHandle('@next_bot')
+
+      expect(server.bodies).toHaveLength(2)
+      expect(server.bodies[1]).not.toHaveProperty('conversationRemoval')
+      expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+      expect(server.spec.telegram).toEqual([ALPHA])
+    })
+
+    it('leaves a current base for the next save when the read back failed', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      fireEvent.change(botHandle(), { target: { value: '@next_bot' } })
+      server.readFailures = 1
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(screen.queryByText('Beta')).not.toBeInTheDocument())
+      expect(server.readFailures).toBe(0)
+      expect(server.bodies).toHaveLength(1)
+
+      await saveHandle('@third_bot')
+
+      expect(server.bodies).toHaveLength(2)
+      expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@third_bot')
+      expect(server.spec.telegram).toEqual([ALPHA])
+    })
+
+    it('saves the unsaved settings of the form too', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      fireEvent.change(botHandle(), { target: { value: '@next_bot' } })
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(server.bodies).toHaveLength(1))
+      expect(server.spec).toHaveProperty('telegramSettings.botHandle', '@next_bot')
+      expect(server.spec.telegram).toEqual([ALPHA])
+    })
+
+    it('deletes nothing when another page changed a setting', async () => {
+      const server = serveSettings()
+      await renderLoadedPage()
+      saveElsewhere(server)
+      fireEvent.change(botHandle(), { target: { value: '@next_bot' } })
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(saveMessage()).toBe(CHANGED_TEXT))
+      expect(server.bodies).toHaveLength(1)
+      expect(server.spec.telegram).toEqual(STORED.telegram)
+      expect(screen.getByText('Beta')).toBeVisible()
+      expect(botHandle()).toHaveValue('@next_bot')
+    })
+
+    it.each([
+      ['telegram', { channelId: 'chat-1', chatType: 'private', title: 'Alpha' }],
+      ['teams', { channelId: '19:a@thread.v2', tenantId: 'fixture-tenant', title: 'Alpha' }],
+    ])('is refused when it would turn off the last provider: %s', async (provider, entry) => {
+      const server = serveSettings({
+        hostRef: 'agent-a',
+        access: STORED.access,
+        [provider]: [entry],
+      })
+      await renderLoadedPage()
+
+      await deleteConversation('Alpha')
+
+      expect(
+        await screen.findByText('Keep at least one channel provider configured before saving.')
+      ).toBeVisible()
+      expect(server.bodies).toHaveLength(0)
+    })
+
+    it('works on an older server, which stores the lists of the body', async () => {
+      const server = serveSettings()
+      server.old = true
+      await renderLoadedPage()
+
+      await deleteConversation('Beta')
+
+      await waitFor(() => expect(screen.queryByText('Beta')).not.toBeInTheDocument())
+      expect(server.bodies).toHaveLength(1)
+      expect(server.spec.telegram).toEqual([ALPHA])
+      expect(server.spec.slack).toEqual(SLACK_LIST)
+    })
   })
 })

@@ -21,6 +21,8 @@ export function createTeamsGatewayFake() {
   const getSecretCalls: Array<{ name: string; namespace: string }> = []
   const listResourceCalls: Array<{ plural: string }> = []
   const mutateResourceCalls: Array<{ plural: string; name: string; namespace?: string }> = []
+  // The channels a mutateResource call stored, one entry per write.
+  const channelWrites: string[] = []
   const failingReads = new Map<string, Error>()
   let mutateError: Error | null = null
   let onGetResource: ((name: string) => Promise<void> | void) | null = null
@@ -59,13 +61,14 @@ export function createTeamsGatewayFake() {
       const key = keyOf(namespace ?? '', name)
       const current = channels.get(key)
       if (!current || plural !== 'communicationchannels') throw notFound()
-      const result = mutate(structuredClone(current))
+      const result = await mutate(structuredClone(current))
       if (result && typeof result === 'object') {
         const next = {
           ...current,
           ...(result as Record<string, unknown>),
         } as CommunicationChannelResource
         channels.set(key, structuredClone(next))
+        channelWrites.push(name)
         return structuredClone(next)
       }
       return structuredClone(current)
@@ -78,6 +81,7 @@ export function createTeamsGatewayFake() {
     getSecretCalls,
     listResourceCalls,
     mutateResourceCalls,
+    channelWrites,
     setChannel(channel: CommunicationChannelResource) {
       const namespace = channel.metadata?.namespace ?? ''
       const name = channel.metadata?.name ?? ''
@@ -120,6 +124,7 @@ export function createTeamsGatewayFake() {
       getSecretCalls.length = 0
       listResourceCalls.length = 0
       mutateResourceCalls.length = 0
+      channelWrites.length = 0
     },
   }
 }

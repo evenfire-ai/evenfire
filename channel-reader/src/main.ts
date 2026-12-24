@@ -2523,17 +2523,9 @@ export class ChannelReader {
     // user, so answering after the confirm only risks a Slack retry of a nonce
     // the confirm already consumed.
     void (async () => {
-      const conversationMetadata =
-        adapter instanceof SlackAdapter
-          ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
-          : {}
-
-      // Checked and written with no await before the confirm call: a hand-off
-      // of the same event accepted while this one read the metadata ends here.
-      // A block that fails before this point leaves no mark, so a later
-      // hand-off of the event runs.
+      // Written with no await after the check above, so a second hand-off of the
+      // same event always finds the mark, also one delivered in the same tick.
       if (enrollmentKey) {
-        if (this.processedProviderEvents.has(enrollmentKey)) return
         this.processedProviderEvents.set(enrollmentKey, { seenAt: Date.now() })
       }
       const profileUrl = config.profileUiUrl?.trim()
@@ -2547,10 +2539,6 @@ export class ChannelReader {
           providerUserId: handoff.providerUserId,
           providerWorkspaceId: handoff.providerWorkspaceId,
           providerChannelId: handoff.providerChannelId,
-          providerChannelType:
-            handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
-          providerChannelTitle:
-            handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
           providerTarget,
         })
       } catch (err) {

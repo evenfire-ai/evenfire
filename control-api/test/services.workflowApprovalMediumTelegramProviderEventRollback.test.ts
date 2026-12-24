@@ -393,20 +393,23 @@ describe('Telegram provider event association rollback', () => {
 
   it('reports no local mutation when a retry observes an association from another writer', async () => {
     const mutateResource = vi.fn(async (_plural, _name, mutate) => {
-      await mutate({ spec: { hostRef: 'agent-a', telegram: [] } })
-      return mutate({
+      const channel = (telegram: unknown[]) => ({
+        metadata: { name: 'agent-a-telegram', namespace: 'channels' },
         spec: {
           hostRef: 'agent-a',
-          telegram: [
-            {
-              channelId: '777',
-              chatType: 'private',
-              confirmedByUserId: '777',
-              userIds: ['777'],
-            },
-          ],
+          access: { users: ['user-1'], teams: [] },
+          credentialsSecretRef: { name: 'agent-a-credentials' },
+          telegramSettings: { botHandle: '@agent_a_bot' },
+          telegram,
         },
       })
+      // Witness: the first attempt had a conversation to write.
+      expect(await mutate(channel([]))).toMatchObject({
+        spec: { telegram: [{ channelId: '777', confirmedByUserId: 'user-1' }] },
+      })
+      return mutate(
+        channel([{ channelId: '777', chatType: 'private', confirmedByUserId: 'user-1' }])
+      )
     })
 
     await expect(
@@ -423,7 +426,7 @@ describe('Telegram provider event association rollback', () => {
           botDeepLink: null,
           status: 'ready',
         },
-        { providerUserId: '777', providerChannelId: '777' }
+        { userId: 'user-1', providerUserId: '777', providerChannelId: '777' }
       )
     ).resolves.toEqual({ changed: false })
   })

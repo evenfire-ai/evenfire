@@ -6,17 +6,100 @@ import {
   type CHANNEL_SAVE_TITLES,
   EVERYONE_CHANGE_NOT_PROCESSED,
   LIST_CHANGE_NOT_PROCESSED,
+  PROVIDER_HAS_CONVERSATIONS,
+  SETTINGS_BASE_CHANGED,
   accessSubjectsNotFoundText,
   channelNameTakenText,
 } from '@constants/communicationChannelAccess'
 import { SLACK_EMAIL_SCOPE } from '@constants/slackEmailPermission'
 import {
+  type ChannelAccessChange,
   type ChannelAccessState,
   type ChannelAccessSubject,
   type ChannelSaveAnswer,
+  type StoredChannelAccess,
   buildAccessChange,
   opensAgentToEveryone,
 } from './communicationChannelAccess'
+import {
+  type CommunicationChannelDraftState,
+  buildCommunicationChannelSpec,
+} from './communicationChannelEdit'
+import type { CommunicationChannelGroup, CommunicationChannelItem } from './communicationChannels'
+
+type StoredSpec = NonNullable<CommunicationChannelItem['spec']>
+
+/** The settings blocks the server compares with the ones it stores. */
+export type ChannelSettingsBase = Pick<
+  StoredSpec,
+  'telegramSettings' | 'slackSettings' | 'teamsSettings' | 'email'
+>
+
+/** A stored conversation. The CRD requires `channelId`, which the group type leaves optional. */
+export type ConversationRemoval = Pick<CommunicationChannelGroup, 'channelId'> & {
+  provider: 'telegram' | 'teams'
+}
+
+type ChannelSaveInput = {
+  /** The channel object the server gave, which the edits of `draft` started from. */
+  stored: CommunicationChannelItem
+  draft: CommunicationChannelDraftState
+  access: StoredChannelAccess
+  accessChange: ChannelAccessChange
+}
+
+/**
+ * The settings blocks of `stored` exactly as the server gave them, never as the
+ * form would build them. A missing key says that the channel has no such block.
+ */
+function channelSettingsBase({ spec = {} }: CommunicationChannelItem): ChannelSettingsBase {
+  const { telegramSettings, slackSettings, teamsSettings, email } = spec
+  return {
+    ...(telegramSettings !== undefined ? { telegramSettings } : {}),
+    ...(slackSettings !== undefined ? { slackSettings } : {}),
+    ...(teamsSettings !== undefined ? { teamsSettings } : {}),
+    ...(email !== undefined ? { email } : {}),
+  }
+}
+
+/** The body of a channel PUT. */
+export function buildChannelSaveBody({ stored, draft, access, accessChange }: ChannelSaveInput) {
+  return {
+    spec: buildCommunicationChannelSpec(draft, access),
+    accessChange,
+    settingsBase: channelSettingsBase(stored),
+  }
+}
+
+/** `draft` without the entries that the server removes for this conversation. */
+export function draftWithoutConversation(
+  draft: CommunicationChannelDraftState,
+  { provider, channelId }: ConversationRemoval
+): CommunicationChannelDraftState {
+  return { ...draft, [provider]: draft[provider].filter(group => group.channelId !== channelId) }
+}
+
+/**
+ * The body of the PUT that deletes one conversation. It names the conversation
+ * by the exact id the server gave, and changes no access. `draft` no longer has
+ * the conversation: a server older than `conversationRemoval` stores its lists.
+ */
+export function buildConversationDeletionBody({
+  conversation: { provider, channelId },
+  ...input
+}: Omit<ChannelSaveInput, 'accessChange'> & { conversation: ConversationRemoval }) {
+  return {
+    ...buildChannelSaveBody({ ...input, accessChange: {} }),
+    conversationRemoval: { provider, channelId },
+  }
+}
+
+/** The stored channel in the answer of an accepted PUT, or `null` when the answer has no `spec`. */
+export function storedChannelOfAnswer(answer: unknown): CommunicationChannelItem | null {
+  if (!answer || typeof answer !== 'object') return null
+  const { metadata, spec, status } = answer as CommunicationChannelItem
+  return spec && typeof spec === 'object' ? { metadata, spec, status } : null
+}
 
 /** The message of a save that did not end well: what it left, and what to do. */
 export type ChannelSaveError = { outcome: keyof typeof CHANNEL_SAVE_TITLES; text: string }
@@ -182,6 +265,10 @@ export function channelWriteErrorText(
   const body = (apiFailure(error).body ?? {}) as Record<string, unknown>
   if (status === 409 && body.reason === 'access_base_changed') return ACCESS_BASE_CHANGED
   if (status === 409 && body.reason === 'resource_changed') return CHANNEL_CHANGED_WHILE_SAVING
+  if (status === 409 && body.reason === 'settings_base_changed') return SETTINGS_BASE_CHANGED
+  if (status === 409 && body.reason === 'provider_has_conversations') {
+    return PROVIDER_HAS_CONVERSATIONS
+  }
   if (status === 422 && code === 'access_subject_not_found') {
     return accessSubjectsNotFoundText([
       ...idsOf(body.userIds).map(id => nameOf('user', id)),

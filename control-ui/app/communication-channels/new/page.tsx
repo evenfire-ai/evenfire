@@ -97,6 +97,9 @@ function credentialLabel(key: keyof CredentialDraft): string {
  * remaining provider on that channel. Sending only the chosen provider keeps a
  * channel's spec an honest description of what it is.
  *
+ * Slack sends only its settings: they turn Slack on, and nothing adds
+ * conversations to `spec.slack`.
+ *
  * This is the create payload, so there is nothing to clear: a POST builds a
  * fresh spec, and control-api validates each array only when it is present
  * (`if (Array.isArray(...))`). An edit flow that has to unset a previously
@@ -116,7 +119,6 @@ function providerSettings(provider: ChannelProvider, draft: ProviderDraft) {
   if (provider === 'slack') {
     const readableExternalBots = slackReadableExternalBotIds(draft.slackReadableExternalBots)
     return {
-      slack: [],
       slackSettings: {
         botHandle: draft.slackBotHandle.trim(),
         replyInThreads: draft.slackReplyInThreads,

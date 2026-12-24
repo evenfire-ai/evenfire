@@ -16,6 +16,7 @@ import {
 } from './workflowApprovalMediumTelegramProviderTarget.js'
 import {
   type TelegramTargetAssociationMutation,
+  type TelegramTargetAssociationRefused,
   addTelegramTargetAssociation,
   removeTelegramTargetAssociation,
 } from './workflowApprovalMediumTelegramTargetAssociationService.js'
@@ -308,7 +309,7 @@ export async function confirmTelegramProviderEventChallenge(params: {
     identity,
   })
   if (!validated.ok) return validated
-  let associationMutation: TelegramTargetAssociationMutation = { changed: false }
+  let associationMutation: TelegramTargetAssociationMutation | TelegramTargetAssociationRefused
   try {
     associationMutation = await addTelegramTargetAssociation(params.gateway, target, {
       ...identity,
@@ -318,6 +319,19 @@ export async function confirmTelegramProviderEventChallenge(params: {
     log.error(
       { err: safeErrorLogMessage(err) },
       '[WorkflowApprovalMedium] Failed to associate Telegram target after provider confirmation:'
+    )
+    return { ok: false, error: 'telegram_target_not_ready' }
+  }
+  if ('refused' in associationMutation) {
+    // The code stays unused, so the person can send it again.
+    log.warn(
+      {
+        event: 'external_channel_code_confirm_not_stored',
+        communicationChannelRef,
+        medium: 'telegram',
+        reason: associationMutation.refused,
+      },
+      'The channel changed while a code was being confirmed'
     )
     return { ok: false, error: 'telegram_target_not_ready' }
   }

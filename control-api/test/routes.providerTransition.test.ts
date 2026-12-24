@@ -253,6 +253,54 @@ describe('admin communicationchannels — provider transition validation (#312)'
     expect(gatewayMock.updateResource).toHaveBeenCalled()
   })
 
+  // ── A STORED SLACK LIST IS NOT A PROVIDER ─────────────────────────────────
+
+  const SLACK_LIST = {
+    slack: [{ channelId: 'C0FIXTURE1', workspaceId: 'T0FIXTURE1', userIds: ['U0FIXTURE1'] }],
+  }
+
+  it('POST with only a Slack list and no credentials → 201', async () => {
+    const spec = { hostRef: 'h1', ...SLACK_LIST }
+    const res = await request(makeApp())
+      .post('/admin/communicationchannels')
+      .send({ metadata: { name: 'jose-list' }, spec })
+
+    expect(res.status).toBe(201)
+    expect(res.body.spec).toEqual(spec)
+  })
+
+  it('PUT adding only a Slack list to a Telegram channel → 200 without the Slack keys', async () => {
+    gatewayMock.getResource.mockResolvedValue(persistedChannel({ ...TELEGRAM_SPEC, ...SECRET_REF }))
+    gatewayMock.getSecret.mockResolvedValue({ data: { 'telegram-bot-token': 'dGc=' } })
+
+    const res = await request(makeApp())
+      .put('/admin/communicationchannels/jose-tg')
+      .send({ spec: { ...TELEGRAM_SPEC, ...SLACK_LIST } })
+
+    expect(res.status).toBe(200)
+    expect(res.body.spec).toEqual({ ...TELEGRAM_SPEC, ...SLACK_LIST, ...SECRET_REF })
+  })
+
+  it('PUT adding Slack settings to a channel stored with only a Slack list → 400', async () => {
+    gatewayMock.getResource.mockResolvedValue(
+      persistedChannel({ ...TELEGRAM_SPEC, ...SLACK_LIST, ...SECRET_REF })
+    )
+    gatewayMock.getSecret.mockResolvedValue({ data: { 'telegram-bot-token': 'dGc=' } })
+
+    const res = await request(makeApp())
+      .put('/admin/communicationchannels/jose-tg')
+      .send({
+        spec: { ...TELEGRAM_SPEC, ...SLACK_LIST, slackSettings: { botHandle: 'Jose Bot' } },
+      })
+
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe(
+      'credentials["slack-bot-token"] is required to enable the slack provider on this CommunicationChannel'
+    )
+    expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
+    expect(gatewayMock.updateResource).not.toHaveBeenCalled()
+  })
+
   // ── FAIL CLOSED ──────────────────────────────────────────────────────────
 
   it('PUT enabling Slack when the Secret read fails with 403 → 400, never a silent 200', async () => {

@@ -11,6 +11,7 @@ import {
 } from '../src/routes/admin/hostSpecValidation.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import type { TelegramApprovalTarget } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import { withPersonHoldingAgent } from './helpers/personWithAgent.js'
 import { MockGateway } from './mockGateway.js'
 
 // While a Host has an active Telegram, Slack or Teams channel, mcp-host
@@ -760,21 +761,30 @@ describe('hasActiveFixedModeChannel', () => {
     })
     await expect(active()).resolves.toBe(false)
 
-    // An Email-only CR: the list is non-empty, and still not active.
-    await seedChannel(gateway, 'agent-a-email', { hostRef: HOST, email: [emailEntry] })
+    // An Email CR that is ready for Telegram and has no confirmed conversation:
+    // the Email list is non-empty, and still not active.
+    await seedChannel(gateway, 'agent-a-email', {
+      hostRef: HOST,
+      access: { mode: 'members', users: ['user-1'], teams: [] },
+      credentialsSecretRef: { name: 'cc-agent-a-email-credentials' },
+      telegramSettings: { botHandle: '@release_bot' },
+      email: [emailEntry],
+    })
     // Three CRs in the channels namespace: agent-b's, and agent-a's empty and Email CRs.
     expect(await gateway.listResource('communicationchannels', channelsNamespace)).toHaveLength(3)
     await expect(active()).resolves.toBe(false)
 
     // The Telegram confirmation producer appends one entry to that same CR, and
     // the result flips: a Telegram-only Host is active.
-    await addTelegramTargetAssociation(gateway as never, telegramTarget('agent-a-email'), {
-      userId: 'user-1',
-      providerUserId: 'telegram-user-1',
-      providerChannelId: '-1001234567890',
-      providerChannelType: 'group',
-      providerChannelTitle: 'Release room',
-    })
+    await withPersonHoldingAgent(HOST, () =>
+      addTelegramTargetAssociation(gateway as never, telegramTarget('agent-a-email'), {
+        userId: 'user-1',
+        providerUserId: 'telegram-user-1',
+        providerChannelId: '-1001234567890',
+        providerChannelType: 'group',
+        providerChannelTitle: 'Release room',
+      })
+    )
     const confirmed = (await gateway.getResource(
       'communicationchannels',
       'agent-a-email',
@@ -786,21 +796,31 @@ describe('hasActiveFixedModeChannel', () => {
     await expect(active()).resolves.toBe(true)
   })
 
-  it('one Slack or Teams entry makes the Host active', async () => {
-    for (const [key, entry] of [
-      ['slack', slackEntry],
-      ['teams', teamsEntry],
-    ] as const) {
-      const gateway = new MockGateway(channelsNamespace)
-      await seedChannel(gateway, `agent-a-${key}`, {
-        hostRef: HOST,
-        email: [emailEntry],
-        [key]: [],
-      })
-      await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(false)
-      await seedChannel(gateway, `agent-a-${key}-confirmed`, { hostRef: HOST, [key]: [entry] })
-      await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(true)
-    }
+  it('one Teams entry makes the Host active', async () => {
+    const gateway = new MockGateway(channelsNamespace)
+    await seedChannel(gateway, 'agent-a-teams', { hostRef: HOST, email: [emailEntry], teams: [] })
+    await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(false)
+    await seedChannel(gateway, 'agent-a-teams-confirmed', { hostRef: HOST, teams: [teamsEntry] })
+    await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(true)
+  })
+
+  it.each([
+    ['a workspace', { slackSettings: { workspaceId: 'T0123ABCD' } }, true],
+    ['a bot handle', { slackSettings: { botHandle: 'release-bot' } }, true],
+    [
+      'settings and an old list',
+      { slackSettings: { workspaceId: 'T0123ABCD' }, slack: [slackEntry] },
+      true,
+    ],
+    ['an old list alone', { slack: [slackEntry] }, false],
+    ['blank settings', { slackSettings: { workspaceId: ' ', botHandle: '' } }, false],
+    ['reply settings alone', { slackSettings: { replyInThreads: false } }, false],
+  ])('a Slack channel with %s', async (_name, slackSpec, active) => {
+    const gateway = new MockGateway(channelsNamespace)
+    await seedChannel(gateway, 'agent-a-slack', { hostRef: HOST, ...slackSpec })
+    const list = vi.spyOn(gateway, 'listResource')
+    await expect(hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)).resolves.toBe(active)
+    expect(list).toHaveBeenCalledTimes(1)
   })
 
   it('counts a Telegram entry channel-reader would not poll as active (R85)', async () => {

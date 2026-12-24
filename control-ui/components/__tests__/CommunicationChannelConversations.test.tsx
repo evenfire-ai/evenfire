@@ -71,10 +71,10 @@ describe('CommunicationChannelConversationsTable', () => {
             confirmedAt: '2026-07-10T12:00:00Z',
           },
           {
-            provider: 'slack',
-            channelId: 'G123',
-            conversationType: 'private_channel',
-            title: '#leadership',
+            provider: 'teams',
+            channelId: '19:chat@thread.v2',
+            conversationType: 'groupChat',
+            title: 'Leadership',
             confirmedAt: '2026-07-10T12:00:00Z',
           },
         ]}
@@ -83,7 +83,7 @@ describe('CommunicationChannelConversationsTable', () => {
 
     expect(screen.getByText('General')).toBeInTheDocument()
     expect(screen.getByText('Channel')).toBeInTheDocument()
-    expect(screen.getByText('#leadership')).toBeInTheDocument()
-    expect(screen.getByText('Private channel')).toBeInTheDocument()
+    expect(screen.getByText('Leadership')).toBeInTheDocument()
+    expect(screen.getByText('Group chat')).toBeInTheDocument()
   })
 })

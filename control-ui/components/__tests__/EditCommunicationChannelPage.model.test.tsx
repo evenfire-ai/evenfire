@@ -385,7 +385,7 @@ function clearInvalidLabels(serverSpec: Spec, submitted: Submitted): string[] {
     const providerStored =
       FIELDS[key].provider === 'Telegram'
         ? Boolean(serverSpec.telegramSettings || (serverSpec as { telegram?: unknown }).telegram)
-        : Boolean(serverSpec.slackSettings || serverSpec.slack)
+        : Boolean(serverSpec.slackSettings)
     if (!providerStored && !submitted.storedKeys.includes(key)) invalid.push(FIELDS[key].label)
   }
   return invalid

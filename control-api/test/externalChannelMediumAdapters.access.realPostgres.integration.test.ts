@@ -914,10 +914,15 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       expect(await accountUsers()).toEqual([user])
       await confirmConversation(user)
       expect(gatewayFake.mutateResourceCalls).toHaveLength(1)
-      expect(gatewayFake.getChannel(NAMESPACE, channelName)?.spec).toMatchObject({
-        access: { mode: 'workspace', users: [user], teams: [] },
-        [medium]: [{ channelId: medium === 'slack' ? 'D0CONV1' : TEAMS_FIXTURE.conversationId }],
-      })
+      if (medium === 'slack') {
+        // The channel already stores its workspace, so the confirm changes nothing.
+        expect(gatewayFake.getChannel(NAMESPACE, channelName)).toEqual(before)
+      } else {
+        expect(gatewayFake.getChannel(NAMESPACE, channelName)?.spec).toMatchObject({
+          access: { mode: 'workspace', users: [user], teams: [] },
+          teams: [{ channelId: TEAMS_FIXTURE.conversationId }],
+        })
+      }
     })
 
     it('propagates a grants read failure and writes nothing', async () => {

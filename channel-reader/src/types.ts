@@ -44,30 +44,26 @@ export interface EmailConfig {
 }
 
 /**
- * Slack channel configuration.
+ * A Slack conversation that an earlier release stored. Only `channelId` is
+ * read, to find the Slack app of a scheduled job that was stored without its
+ * channel. An entry does not turn Slack on, admit anyone or decide who approves.
  */
 export interface SlackConfig {
   channelId: string
-  /**
-   * Stable Slack user IDs allowed for this channel group.
-   * Use Slack IDs such as U0123456789, not display names.
-   */
+  /** Slack user IDs, such as U0123456789, that confirmed the conversation. */
   userIds?: string[]
-  /**
-   * Legacy display-name allowlist kept for non-workflow chat compatibility.
-   * Workflow approval decisions require userIds plus workspaceId.
-   */
+  /** Slack display names of an old allowlist. */
   userNames?: string[]
   /** Stable Slack workspace/team ID, for example T0123456789. */
   workspaceId?: string
-  /** Slack conversation type captured at setup, such as channel, private_channel, im, or mpim. */
+  /** Slack conversation type, such as channel, private_channel, im, or mpim. A confirmation no longer writes it. */
   conversationType?: string
-  /** Slack conversation display name captured at setup. */
+  /** Slack conversation display name. A confirmation no longer writes it. */
   title?: string
   /** User id of the member who verified this Slack conversation for approvals. */
   confirmedByUserId?: string
   confirmedAt?: string
-  /** When true, require Slack app mention <@BOT_USER_ID> in the message text. */
+  /** Deprecated and not read. */
   replyOnlyWhenMentioned?: boolean
 }
 
@@ -92,8 +88,8 @@ export interface TeamsConfig {
 
 /**
  * Communication channel configuration (matches CRD spec).
- * Each channel type is an array of groups, where each group
- * has its own channelId and allowed users.
+ * Telegram, email and Teams list their conversations or mailboxes, each with
+ * its own channelId. Slack is configured by `slackSettings` alone.
  */
 export interface CommunicationChannelSpec {
   hostRef: string
@@ -104,13 +100,14 @@ export interface CommunicationChannelSpec {
   telegram?: TelegramConfig[]
   email?: EmailConfig[]
   slackSettings?: {
-    /** Stable Slack workspace/team ID used while conversations are being confirmed. */
+    /** Slack workspace/team ID of the channel. The first Slack confirmation stores a missing one. */
     workspaceId?: string
     /** Slack App name shown to users during Profile UI setup. */
     botHandle?: string
     replyOnlyWhenMentioned?: boolean
     replyInThreads?: boolean
   }
+  /** Stored by earlier releases; see `SlackConfig` for its one reader. */
   slack?: SlackConfig[]
   teamsSettings?: {
     appName?: string

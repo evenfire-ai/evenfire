@@ -1156,7 +1156,7 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     const [method, path, body] = vi.mocked(api.apiSend).mock.calls[0] as [
       string,
       string,
-      { spec: { slackSettings?: Record<string, unknown> } },
+      { spec: { slack?: unknown; slackSettings?: Record<string, unknown> } },
     ]
     expect(method).toBe('POST')
     expect(path).toBe('/api/v1/admin/communication-channels')
@@ -1164,6 +1164,8 @@ describe('CreateCommunicationChannelPage — new Slack channel settings', () => 
     // threads on, and no reply option key at all.
     expect(body.spec.slackSettings).toEqual({ botHandle: 'Support Bot', replyInThreads: true })
     expect(Object.keys(body.spec.slackSettings ?? {})).not.toContain('replyOnlyWhenMentioned')
+    // Slack sends only its settings, not an empty list of conversations.
+    expect(Object.keys(body.spec)).not.toContain('slack')
   })
 
   it('pre-selects the agent from the ?host= query parameter', async () => {

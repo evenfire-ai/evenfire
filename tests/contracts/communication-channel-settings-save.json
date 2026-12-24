@@ -1,0 +1,134 @@
+{
+  "description": "One visit to the edit page of a channel: the operator loads `stored`, saves the name in `edit`, somebody confirms the conversation `confirmed`, and the operator then deletes the conversation `deleted`. control-ui/lib/__tests__/communicationChannelSave.contract.test.ts builds both bodies with the functions of the page, the second one from the answer to the first. control-api/test/communicationChannelAccessSave.contract.test.ts sends both bodies to the route and gets both answers.",
+  "stored": {
+    "metadata": { "name": "support" },
+    "spec": {
+      "hostRef": "agent-a",
+      "access": {
+        "mode": "members",
+        "users": ["00000000-0000-4000-8000-000000000001"],
+        "teams": []
+      },
+      "credentialsSecretRef": { "name": "cc-support-credentials" },
+      "telegramSettings": { "botHandle": "@ops_bot" },
+      "telegram": [
+        { "channelId": "-1001", "chatType": "group", "title": "Operations" },
+        { "channelId": "-1002", "chatType": "group", "title": "Deliveries" }
+      ],
+      "slackSettings": { "botHandle": "Evenfire", "workspaceId": "T0FIXTURE" }
+    }
+  },
+  "edit": { "telegramBotHandle": "@support_bot" },
+  "save": {
+    "body": {
+      "spec": {
+        "hostRef": "agent-a",
+        "access": {
+          "mode": "members",
+          "users": ["00000000-0000-4000-8000-000000000001"],
+          "teams": []
+        },
+        "credentialsSecretRef": { "name": "cc-support-credentials" },
+        "telegram": [
+          { "channelId": "-1001", "chatType": "group", "title": "Operations" },
+          { "channelId": "-1002", "chatType": "group", "title": "Deliveries" }
+        ],
+        "telegramSettings": { "botHandle": "@support_bot", "replyOnlyWhenMentioned": false },
+        "slackSettings": {
+          "botHandle": "Evenfire",
+          "replyInThreads": false,
+          "workspaceId": "T0FIXTURE"
+        }
+      },
+      "accessChange": {},
+      "settingsBase": {
+        "telegramSettings": { "botHandle": "@ops_bot" },
+        "slackSettings": { "botHandle": "Evenfire", "workspaceId": "T0FIXTURE" }
+      }
+    },
+    "answer": {
+      "status": 200,
+      "body": {
+        "metadata": { "name": "support" },
+        "spec": {
+          "hostRef": "agent-a",
+          "access": {
+            "mode": "members",
+            "users": ["00000000-0000-4000-8000-000000000001"],
+            "teams": []
+          },
+          "credentialsSecretRef": { "name": "cc-support-credentials" },
+          "telegram": [
+            { "channelId": "-1001", "chatType": "group", "title": "Operations" },
+            { "channelId": "-1002", "chatType": "group", "title": "Deliveries" }
+          ],
+          "telegramSettings": { "botHandle": "@support_bot", "replyOnlyWhenMentioned": false },
+          "slackSettings": {
+            "botHandle": "Evenfire",
+            "replyInThreads": false,
+            "workspaceId": "T0FIXTURE"
+          }
+        },
+        "accessChangeApplied": true
+      }
+    }
+  },
+  "confirmed": { "channelId": "-1003", "chatType": "group", "title": "Night shift" },
+  "deleted": { "provider": "telegram", "channelId": "-1001" },
+  "deletion": {
+    "body": {
+      "spec": {
+        "hostRef": "agent-a",
+        "access": {
+          "mode": "members",
+          "users": ["00000000-0000-4000-8000-000000000001"],
+          "teams": []
+        },
+        "credentialsSecretRef": { "name": "cc-support-credentials" },
+        "telegram": [{ "channelId": "-1002", "chatType": "group", "title": "Deliveries" }],
+        "telegramSettings": { "botHandle": "@support_bot", "replyOnlyWhenMentioned": false },
+        "slackSettings": {
+          "botHandle": "Evenfire",
+          "replyInThreads": false,
+          "workspaceId": "T0FIXTURE"
+        }
+      },
+      "accessChange": {},
+      "settingsBase": {
+        "telegramSettings": { "botHandle": "@support_bot", "replyOnlyWhenMentioned": false },
+        "slackSettings": {
+          "botHandle": "Evenfire",
+          "replyInThreads": false,
+          "workspaceId": "T0FIXTURE"
+        }
+      },
+      "conversationRemoval": { "provider": "telegram", "channelId": "-1001" }
+    },
+    "answer": {
+      "status": 200,
+      "body": {
+        "metadata": { "name": "support" },
+        "spec": {
+          "hostRef": "agent-a",
+          "access": {
+            "mode": "members",
+            "users": ["00000000-0000-4000-8000-000000000001"],
+            "teams": []
+          },
+          "credentialsSecretRef": { "name": "cc-support-credentials" },
+          "telegram": [
+            { "channelId": "-1002", "chatType": "group", "title": "Deliveries" },
+            { "channelId": "-1003", "chatType": "group", "title": "Night shift" }
+          ],
+          "telegramSettings": { "botHandle": "@support_bot", "replyOnlyWhenMentioned": false },
+          "slackSettings": {
+            "botHandle": "Evenfire",
+            "replyInThreads": false,
+            "workspaceId": "T0FIXTURE"
+          }
+        },
+        "accessChangeApplied": true
+      }
+    }
+  }
+}

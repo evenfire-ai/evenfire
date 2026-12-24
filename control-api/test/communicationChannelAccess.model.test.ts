@@ -240,6 +240,7 @@ class World {
       'list-two': channel(AGENT_A, { mode: 'members', users: [], teams: [TEAM] }),
     }
     for (const name of CHANNELS) {
+      seeds[name]!.credentialsSecretRef = { name: `cc-${name}-credentials` }
       this.resources.putChannel(name, seeds[name]!)
       this.pages.set(name, seeds[name]!)
     }
@@ -491,15 +492,17 @@ class World {
           await removeTelegramAssociations({ gateway, userId: intent.user, ...conversation })
           return done
         }
-        await addTelegramTargetAssociation(
+        // The confirmation checked the channel as it is when the request starts.
+        const outcome = await addTelegramTargetAssociation(
           gateway,
           {
+            agentName: String(this.stored(intent.channel).hostRef),
             channelName: intent.channel,
             channelNamespace: config.communicationChannelsNamespace,
           } as Parameters<typeof addTelegramTargetAssociation>[1],
           { userId: intent.user, providerUserId: 'telegram-1', ...conversation }
         )
-        return done
+        return { status: 200, body: { outcome } }
       }
       case 'grant':
       case 'revoke': {
@@ -637,6 +640,8 @@ const SITUATIONS = [
   'a commit was applied and its answer lost',
   'a message was admitted',
   'a message was refused',
+  'a confirmed conversation was written',
+  'a confirmed conversation was refused',
   'a failed request was repeated',
 ] as const
 type Witness = (typeof SITUATIONS)[number] | `fault: ${FailurePoint}` | `success: ${Kind}`
@@ -787,12 +792,51 @@ class Reference {
       case 'page save without access':
       case 'conversation deletion':
       case 'credentials save':
+        break
       case 'association write':
+        if (intent.add) this.checkConversationWrite(entry, intent.user, index)
         break
       default:
         this.same('a request that writes no channel', request, 'wrote', 'nothing')
     }
     this.same('the access after a write', request, after, expected)
+  }
+
+  /**
+   * A confirmed conversation is written for the agent of the channel the request
+   * started from, and for a person the channel let in during that attempt: from
+   * its read of the channel to its write.
+   */
+  private checkConversationWrite(entry: WriteEntry, user: string, index: number): void {
+    const { request, channel, before, after } = entry
+    const read = this.entries(request, 'read')
+      .filter(item => item.index < index)
+      .at(-1)!
+    const attempt = this.states.slice(read.index, index)
+    this.same(
+      'who a conversation is written for',
+      request,
+      {
+        agent: accessOf(before).hostRef,
+        admitted: attempt.some(state => admits(state, user, channel)),
+      },
+      { agent: this.states[request.start]!.channels.get(channel)!.hostRef, admitted: true }
+    )
+    const { telegram: earlier, ...kept } = before
+    const { telegram: written, ...rest } = after
+    this.same('what a conversation write keeps', request, rest, kept)
+    this.same(
+      'the conversation of the person',
+      request,
+      (written as Spec[]).filter(group => group.confirmedByUserId === user).length,
+      1
+    )
+    this.same(
+      'the conversations of the others',
+      request,
+      (written as Spec[]).filter(group => group.confirmedByUserId !== user),
+      (earlier as Spec[]).filter(group => group.confirmedByUserId !== user)
+    )
   }
 
   private checkCommit(request: Request, commit: GrantCommit, state: State, index: number): void {
@@ -899,9 +943,22 @@ class Reference {
             this.checkListed(request, intent.agent, commits[0]!)
           }
           break
+        case 'association write':
+          if (ok && intent.add) this.checkConversationAnswer(request, writes.length)
+          break
       }
       if (fault && request.faultHit) this.witness(`fault: ${fault.point}`)
     }
+  }
+
+  /** A refused confirmation leaves the channel as it was. */
+  private checkConversationAnswer(request: Request, writes: number): void {
+    const outcome = request.answer.body.outcome as { changed: boolean } | { refused: string }
+    const refused = 'refused' in outcome
+    const wrote = !refused && outcome.changed
+    this.same('writes of a confirmed conversation', request, writes, wrote ? 1 : 0)
+    if (wrote) this.witness('a confirmed conversation was written')
+    if (refused) this.witness('a confirmed conversation was refused')
   }
 
   private checkSave(

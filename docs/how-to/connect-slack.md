@@ -21,17 +21,17 @@ send to link your account.
    **From scratch**, and pick the workspace.
 2. Under **OAuth & Permissions**, add these **Bot Token Scopes**:
 
-   | Scope                                                              | Used for                                                                                                                                                                                                                                                                                                                                                       |
-   | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `app_mentions:read`                                                | receiving `app_mention` events                                                                                                                                                                                                                                                                                                                                 |
-   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a message to the app (`conversations.history`, `conversations.replies`)                                                                                                                                                                               |
-   | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)                                                                                                                                                                                                                                                                                                |
-   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)                                                                                                                                                                                                                                                                                            |
-   | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)                                                                                                                                                                                                                                                                                                        |
-   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time, and the name of a channel that a message mentions (`conversations.info`)                                                                                                                                                                                                                                           |
-   | `users:read`                                                       | naming DM conversations at link time, telling full members from guests in the conversation read, giving the agent names instead of Slack IDs, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
-   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer)                                                                                                                                                                                                           |
-   | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`)                                                                                                                                                                                                                         |
+   | Scope                                                              | Used for                                                                                                                                                                                                                                                                                                                 |
+   | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+   | `app_mentions:read`                                                | receiving `app_mention` events                                                                                                                                                                                                                                                                                           |
+   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs, and reading the conversation around a message to the app (`conversations.history`, `conversations.replies`)                                                                                                                                         |
+   | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)                                                                                                                                                                                                                                                          |
+   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)                                                                                                                                                                                                                                                      |
+   | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)                                                                                                                                                                                                                                                                  |
+   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading the name of a channel that a message mentions (`conversations.info`), and finding the ID of a channel that is given by name when the app posts to it (`conversations.list`)                                                                                                                                      |
+   | `users:read`                                                       | telling full members from guests in the conversation read, giving the agent names instead of Slack IDs, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
+   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer)                                                                                                                                                                     |
+   | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`)                                                                                                                                                                                   |
 
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
    the `groups` entries if only public channels are in play.
@@ -186,9 +186,9 @@ saving and the app points at a channel that never exists.
 
 Finally, invite the app to the channel you want it in (`/invite @YourApp`).
 
-`spec.slack[]` starts empty. Conversations are added when users confirm them,
-not by hand — which is why an unlinked sender gets the notice described in
-[Confirm your Slack identity](#confirm-your-slack-identity) rather than silence.
+Slack conversations are not listed on the channel: they do not decide who can use
+it. A sender who is not linked yet gets the notice described in
+[Confirm your Slack identity](#confirm-your-slack-identity).
 
 ### Several Slack apps in one workspace
 
@@ -241,9 +241,9 @@ returns for the channel's bot token, not `slackSettings.workspaceId`.
 
 control-api checks this before anything is written (`checkSlackAppPerChannel`),
 and only when a save makes a channel start using a bot token for Slack. A
-channel uses Slack when its spec has a non-empty `slack` list or one of the
-Slack settings `workspaceId`, `botHandle`, `replyOnlyWhenMentioned` or
-`replyInThreads`. The checked saves are:
+channel uses Slack here when its spec has one of the Slack settings
+`workspaceId`, `botHandle`, `replyOnlyWhenMentioned` or `replyInThreads`. The
+checked saves are:
 
 - a create whose `credentials` carry `slack-bot-token` and whose spec uses
   Slack;
@@ -324,7 +324,10 @@ Two limits of these ways out:
 - The Edit page does not remove the last provider of a channel. To remove Slack
   from a Slack-only channel, send
   `PUT /api/v1/admin/communication-channels/<name>` with a spec that has no
-  `slack` and no `slackSettings`.
+  `slack` and no `slackSettings`. This request replaces the whole spec. Send
+  `settingsBase` with it to be refused when the settings changed since you read
+  them: see
+  [Change the settings through control-api](../crds/communicationchannel.md#change-the-settings-through-control-api).
 
 The check does not see every sharing:
 
@@ -395,8 +398,8 @@ the channel open to everyone with Slack on and the stored channel:
 - did not have Slack on; or
 - belonged to another agent.
 
-Here Slack is on when the spec has a non-empty `slack` list or one of the Slack
-settings `workspaceId` or `botHandle`. A save that keeps an open Slack channel on
+Here Slack is on when the spec has one of the Slack settings `workspaceId` or
+`botHandle`. A save that keeps an open Slack channel on
 the same agent is not checked, and neither is a credentials PUT: when the new
 token of an open channel lacks the permission, the channel stays open and its
 edit page shows the notice "Email linking is off". The token checked is the one
@@ -549,18 +552,13 @@ spec:
   credentialsSecretRef:
     name: cc-slack-support-credentials
   slackSettings:
+    workspaceId: 'T0123456789'
     botHandle: 'Evenfire'
     replyInThreads: false
-  slack:
-    - channelId: 'C0123456789' # stable channel ID, not a display name
-      workspaceId: 'T0123456789'
-      userIds:
-        - 'U0123456789'
 ```
 
-Point `Host.spec.channels` at the channel. Every `slack[]` entry needs either
-`userIds` plus `workspaceId`, or the legacy `userNames`; a bare `channelId` is
-rejected by the CRD's `anyOf`. See the
+Point `Host.spec.channels` at the channel. `workspaceId` or `botHandle` turns
+Slack on; a `slack` list of conversations does not. See the
 [CRD reference](../crds/communicationchannel.md) and
 [examples](../../charts/clerum-crds/examples/channels.yaml).
 
@@ -650,6 +648,10 @@ user's page, tab **Linked accounts**, with **Revoke**. That ends every link the
 person has in the Slack workspace and excludes the person from it: neither the
 email nor a code links them again until an administrator
 [reverts the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
+
+To stop a person on one channel only, take away their access to the channel or its
+agent. Their Slack account stays linked, and the agent does not act on their
+messages there.
 
 Deleting a communication channel does not end a link. The link's conversations
 on that channel are removed, and the person's next message through another
@@ -785,8 +787,8 @@ a place is free, and `channel-reader` logs it. The once-a-day notices have their
 own limit of 50 in the same way. All the apps and bots that one `channel-reader`
 serves share both limits.
 
-Slack conversations are bound to a user rather than configured by hand. Each
-person does this once per Slack workspace: the link it writes covers every
+The code links the person's Slack account, not a conversation. Each person does
+this once per Slack workspace: the link it writes covers every
 conversation of that workspace that the app serves.
 
 1. In the Profile UI, open the Slack verification panel
@@ -808,14 +810,14 @@ conversation of that workspace that the app serves.
    [Several Slack apps in one workspace](#several-slack-apps-in-one-workspace)),
    so the code is not checked.
 
-3. The app replies `Slack identity confirmed.` control-api appends the
-   conversation to `spec.slack[]` with your Slack user ID, the workspace ID,
-   the conversation type and title, and who confirmed it, and fills in
-   `slackSettings.workspaceId` if it was empty.
+3. The app replies `Slack identity confirmed.` On the channel, control-api stores
+   only the workspace, in `slackSettings.workspaceId`, and only when it was
+   empty. Before it writes, it checks that the channel still uses Slack and that
+   you can still use it. If not, it leaves the channel as it is, and your account
+   is linked all the same.
 
-Approval decisions in Slack do not read the `userIds` and `workspaceId` recorded
-in `spec.slack[]`; control-api matches the person who decides against its own
-records. When a Slack button names the bot by its alias only and the approval
+For approval decisions in Slack, control-api matches the person who decides
+against its own records, not against anything stored on the channel. When a Slack button names the bot by its alias only and the approval
 request is bound to a CommunicationChannel, control-api matches the clicker's
 Slack link for that workspace. It then requires that the alias names that
 CommunicationChannel, that the CommunicationChannel exists, that its Host is one
@@ -825,8 +827,7 @@ the request was sent to. This is intended: the decision belongs to the person,
 so anyone who may decide the request can do it from any Slack workspace where
 their account is linked, including a channel shared through Slack Connect.
 Every other Slack decision matches the clicker's verified Slack account, which
-the confirmation above also records. Legacy `userNames` groups are a chat-only
-allowlist and are rejected as approval identity.
+the confirmation above also records.
 
 ## Talk to the agent
 

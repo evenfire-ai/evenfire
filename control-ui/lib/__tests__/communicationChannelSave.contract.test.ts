@@ -10,14 +10,32 @@ import {
   grantedEveryoneText,
 } from '@constants/communicationChannelAccess'
 import { formatApiError } from '../api'
-import { type ChannelSaveAnswer, NEW_CHANNEL_ACCESS } from '../communicationChannelAccess'
 import {
+  type ChannelSaveAnswer,
+  NEW_CHANNEL_ACCESS,
+  accessAfterAcceptedSave,
+  buildAccessChange,
+  resetChannelAccess,
+  storedChannelAccess,
+} from '../communicationChannelAccess'
+import {
+  type CommunicationChannelDraftState,
+  buildCommunicationChannelSpec,
+  createCommunicationChannelDraft,
+} from '../communicationChannelEdit'
+import {
+  type ConversationRemoval,
+  buildChannelSaveBody,
+  buildConversationDeletionBody,
   channelNameRefusalText,
   channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
+  draftWithoutConversation,
+  storedChannelOfAnswer,
   unprocessedAccessText,
 } from '../communicationChannelSave'
+import type { CommunicationChannelItem } from '../communicationChannels'
 
 /** control-api's contract test gets the same answers from the route. */
 type Answer = { status: number; body: Record<string, unknown> }
@@ -29,6 +47,20 @@ const contract = JSON.parse(
 ) as {
   accepted: { status: number; body: ChannelSaveAnswer }
   refusals: Record<string, Answer>
+}
+
+/** control-api's contract test sends the same bodies to the route. */
+const visit = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../tests/contracts/communication-channel-settings-save.json'),
+    'utf8'
+  )
+) as {
+  stored: CommunicationChannelItem
+  edit: Partial<CommunicationChannelDraftState>
+  save: { body: unknown; answer: Answer }
+  deleted: ConversationRemoval
+  deletion: { body: unknown }
 }
 
 const UNKNOWN_OUTCOME = 'Reload the page.'
@@ -75,6 +107,14 @@ const readings: Record<string, Reading> = {
   slack_email_permission_check_unavailable: {
     failure: 'refused',
     text: "Evenfire could not check whether this channel's Slack app has the users:read.email permission. Try again in a moment.",
+  },
+  settings_base_changed: {
+    failure: 'refused',
+    text: "This channel's settings changed while you were editing, so your version of them was not saved. Reload the page and apply your changes again.",
+  },
+  provider_has_conversations: {
+    failure: 'refused',
+    text: 'Someone confirmed a new conversation while you were editing, so the channel was not saved. Reload the page to see it and make your changes again. To turn the provider off, delete that conversation too.',
   },
 }
 
@@ -228,5 +268,74 @@ describe('what the page makes of the answers of a channel access save', () => {
     expect(grantedEveryoneText(answer.grantedEveryone!)).toBe('7 members got the agent agent-a.')
     // An answer without the field is the one the page warns about.
     expect(unprocessedAccessText(opened, {})).toBe(EVERYONE_CHANGE_NOT_PROCESSED)
+  })
+})
+
+describe('the body of a channel save and of a conversation deletion', () => {
+  const access = { hostRef: 'agent-a', mode: 'members' as const, users: ['u1'], teams: [] }
+  // No block is what the form would build: one lacks a flag, one is empty.
+  const spec = {
+    hostRef: 'agent-a',
+    access: { mode: 'members' as const, users: ['u1'], teams: [] },
+    telegramSettings: { botHandle: '@ops_bot' },
+    telegram: [
+      { channelId: 'chat-1', chatType: 'private' as const },
+      { channelId: ' chat-1 ', chatType: 'private' as const },
+    ],
+    teamsSettings: {},
+    email: [{ channelId: 'inbox', emails: ['a1@example.com'] }],
+  }
+  const stored = { metadata: { name: 'fixture-channel', namespace: 'channels' }, spec }
+  const draft = createCommunicationChannelDraft(stored)
+
+  it('carries the stored settings blocks as they are and leaves out a missing one', () => {
+    const accessChange = { grantUsers: ['u2'] }
+    const edited = { ...draft, telegramBotHandle: '@next_bot' }
+    const body = buildChannelSaveBody({ stored, draft: edited, access, accessChange })
+
+    expect(body.settingsBase).toStrictEqual({
+      telegramSettings: { botHandle: '@ops_bot' },
+      teamsSettings: {},
+      email: spec.email,
+    })
+    expect(body.spec).toEqual(buildCommunicationChannelSpec(edited, access))
+    expect(body.spec.telegramSettings?.botHandle).toBe('@next_bot')
+    expect(body.accessChange).toBe(accessChange)
+    expect(body).not.toHaveProperty('conversationRemoval')
+  })
+
+  it('names the deleted conversation with its exact id and changes no access', () => {
+    const conversation = { provider: 'telegram' as const, channelId: ' chat-1 ', title: 'Alpha' }
+    const nextDraft = draftWithoutConversation(draft, conversation)
+    const body = buildConversationDeletionBody({ stored, draft: nextDraft, access, conversation })
+
+    expect(body.conversationRemoval).toStrictEqual({ provider: 'telegram', channelId: ' chat-1 ' })
+    expect(body.spec.telegram).toEqual([spec.telegram[0]])
+    expect(body.accessChange).toEqual({})
+    expect(body.settingsBase).toStrictEqual(
+      buildChannelSaveBody({ stored, draft, access, accessChange: {} }).settingsBase
+    )
+  })
+
+  it('is what the route gets from a save and from the deletion that follows it', () => {
+    const { stored, edit, save, deleted, deletion } = visit
+    const accessState = resetChannelAccess(storedChannelAccess(stored), false)
+    const saveBody = buildChannelSaveBody({
+      stored,
+      draft: { ...createCommunicationChannelDraft(stored), ...edit },
+      access: accessAfterAcceptedSave(accessState),
+      accessChange: buildAccessChange(accessState),
+    })
+    // As the request carries it: JSON has no undefined values.
+    expect(JSON.parse(JSON.stringify(saveBody))).toStrictEqual(save.body)
+
+    const answered = storedChannelOfAnswer(save.answer.body)!
+    const deletionBody = buildConversationDeletionBody({
+      stored: answered,
+      draft: draftWithoutConversation(createCommunicationChannelDraft(answered), deleted),
+      access: storedChannelAccess(answered),
+      conversation: deleted,
+    })
+    expect(JSON.parse(JSON.stringify(deletionBody))).toStrictEqual(deletion.body)
   })
 })
