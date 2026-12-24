@@ -126,8 +126,42 @@ export default function RegistryCatalog() {
     }
   }
 
+function compareSemverDesc(left: RegistryEntry, right: RegistryEntry): number {
+  const parse = (v: string) => {
+    const [core] = v.split('-')
+    const parts = core.split('.').map(part => Number.parseInt(part, 10))
+    return parts.every(Number.isFinite) ? parts : null
+  }
+  const leftParts = parse(left.version)
+  const rightParts = parse(right.version)
+  if (leftParts && rightParts) {
+    const len = Math.max(leftParts.length, rightParts.length)
+    for (let i = 0; i < len; i += 1) {
+      const diff = (rightParts[i] ?? 0) - (leftParts[i] ?? 0)
+      if (diff !== 0) return diff
+    }
+    const leftPrerelease = left.version.includes('-')
+    const rightPrerelease = right.version.includes('-')
+    if (leftPrerelease !== rightPrerelease) return leftPrerelease ? 1 : -1
+  }
+  const timeDiff = Date.parse(right.created_at) - Date.parse(left.created_at)
+  if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff
+  return right.version.localeCompare(left.version)
+}
+
+function deduplicateLatestEntries(entries: RegistryEntry[]): RegistryEntry[] {
+  const latestByName = new Map<string, RegistryEntry>()
+  for (const entry of entries) {
+    const existing = latestByName.get(entry.name)
+    if (!existing || compareSemverDesc(entry, existing) < 0) {
+      latestByName.set(entry.name, entry)
+    }
+  }
+  return Array.from(latestByName.values())
+}
+
   const connectorEntries = useMemo(
-    () => entries.filter(entry => entry.entry_type === 'mcp-server'),
+    () => deduplicateLatestEntries(entries.filter(entry => entry.entry_type === 'mcp-server')),
     [entries]
   )
   const filtered = useMemo(() => {
