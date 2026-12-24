@@ -11,6 +11,7 @@ import {
   readActiveExclusions,
   readKeyLinkState,
 } from '../src/services/externalChannelExclusions.js'
+import { lockExternalChannelIdentityKey } from '../src/services/externalChannelIdentityKeyLock.js'
 import {
   ADMIN,
   type EndReason,
@@ -165,6 +166,40 @@ describeRealPostgres('administrator API of the exclusions (real PostgreSQL)', ()
     expect(await db.activeAccounts([linked.accountId])).toEqual([])
   })
 
+  it('a revert waits for an exclusion of the same member that is under way, and covers what it ended', async () => {
+    const ana = await db.member()
+    const key = newKey('slack', WORKSPACE)
+    await db.link(ana, key)
+    const first = await exclude(ana, IN_WORKSPACE).expect(201)
+    // A link that a process without the exclusions could still write.
+    const again = await db.link(ana, key)
+    const holder = await db.begin()
+    let revertBeforeTheExclusionEnds: string
+    let statuses: number[]
+    try {
+      // The second exclusion holds Ana's row and waits for this key.
+      await lockExternalChannelIdentityKey(holder, 'slack', key)
+      const excluded = exclude(ana, IN_WORKSPACE).then(response => response.status)
+      await db.waitForBlocked(1)
+      const reverted = revert(ana, first.body.id).then(response => response.status)
+      revertBeforeTheExclusionEnds = await Promise.race([
+        reverted.then(() => 'done'),
+        db.waitForBlocked(2).then(() => 'waiting'),
+      ])
+      await holder.query('COMMIT')
+      statuses = await Promise.all([excluded, reverted])
+    } finally {
+      holder.release()
+    }
+
+    expect(revertBeforeTheExclusionEnds).toBe('waiting')
+    // The exclusion kept the record that the revert then closed.
+    expect(statuses).toEqual([200, 204])
+    expect(await db.exclusionsOf(ana)).toMatchObject([{ id: first.body.id, active: false }])
+    expect(await db.identityState(again.identityId)).toBe('admin_removal')
+    expect(await readKeyLinkState(db.pool, key)).toEqual(FREE)
+  })
+
   it('a revert frees the key for an email and a code, and links nobody again', async () => {
     const ana = await db.member()
     const linked = await db.link(ana, newKey('slack', WORKSPACE))
@@ -193,6 +228,40 @@ describeRealPostgres('administrator API of the exclusions (real PostgreSQL)', ()
     const next = await exclude(ana, IN_WORKSPACE).expect(201)
     expect(next.body.id).not.toBe(workspace.body.id)
     expect(await readKeyLinkState(db.pool, linked.key)).toMatchObject({ excluded: true })
+  })
+
+  it('excluding again after a revert returns the active record, not the reverted one', async () => {
+    const ana = await db.member()
+    const reverted = await exclude(ana, IN_WORKSPACE).expect(201)
+    await revert(ana, reverted.body.id).expect(204)
+    const active = await exclude(ana, IN_WORKSPACE).expect(201)
+    expect(active.body.id).not.toBe(reverted.body.id)
+
+    const repeated = await exclude(ana, IN_WORKSPACE).expect(200)
+
+    expect(repeated.body).toEqual(active.body)
+  })
+
+  it('clears the preferred account of another member whose Telegram link the exclusion ends', async () => {
+    const [ana, bob] = [await db.member(), await db.member()]
+    const shared = randomUUID()
+    await db.account(ana, { medium: 'telegram', providerUserId: shared, disabled: true })
+    const ended = await db.account(bob, { medium: 'telegram', providerUserId: shared })
+    await db.pool.query(
+      `INSERT INTO user_notification_preferences(user_id, preferred_medium, preferred_account_id)
+       VALUES ($1, 'telegram', $2)`,
+      [bob, ended]
+    )
+
+    await exclude(ana, ON_TELEGRAM).expect(201)
+
+    expect(await db.activeAccounts([ended])).toEqual([])
+    const { rows } = await db.pool.query(
+      `SELECT preferred_medium, preferred_account_id FROM user_notification_preferences
+        WHERE user_id = $1`,
+      [bob]
+    )
+    expect(rows).toEqual([{ preferred_medium: 'telegram', preferred_account_id: null }])
   })
 
   it('each exclusion is reverted on its own', async () => {

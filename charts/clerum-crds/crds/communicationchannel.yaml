@@ -274,8 +274,8 @@ spec:
                       x-kubernetes-list-type: set
                       description: >
                         Slack bot user IDs (U... or W..., the member ID of the bot's profile) whose
-                        posts the app may read as context when it is mentioned in a thread or a
-                        channel. Posts from any other bot that is not an Evenfire bot are left out.
+                        posts the app may read as context in a thread or a channel. Posts from any
+                        other bot that is not an Evenfire bot are left out.
                         A listed bot is only read: its posts never trigger the app.
                       items:
                         type: string

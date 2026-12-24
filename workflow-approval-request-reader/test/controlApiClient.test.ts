@@ -728,7 +728,12 @@ describe('sendSlackTargetMessage', () => {
     )
 
     await expect(
-      sendSlackTargetMessage(cfg(), { targetId: 'slack:target-a', channelId: 'C123', text: 'hi' })
+      sendSlackTargetMessage(cfg(), {
+        targetId: 'slack:target-a',
+        channelId: 'C123',
+        text: 'hi',
+        noticeKind: 'approval_decision',
+      })
     ).resolves.toEqual({ ok: false, status: 502, error: 'slack_send_failed' })
     expect(warnings()).toHaveLength(1)
     expect(warnings()[0]).toMatchObject({

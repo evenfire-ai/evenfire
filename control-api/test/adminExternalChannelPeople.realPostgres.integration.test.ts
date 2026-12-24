@@ -152,9 +152,9 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
 
   function app() {
     const server = express()
-    // An unlink records the administrator who made it.
-    server.use((req: UiAuthedRequest, _res, next) => {
-      req.adminAuth = { sub: randomUUID() } as UiAuthedRequest['adminAuth']
+    // The remove route records which administrator removed the link.
+    server.use((req, _res, next) => {
+      ;(req as UiAuthedRequest).adminAuth = { sub: 'fixture-admin' } as UiAuthedRequest['adminAuth']
       next()
     })
     server.use(createAdminExternalChannelPeopleRouter(cluster.gateway))
@@ -700,6 +700,11 @@ describeRealPostgres('People of an External channel (real PostgreSQL)', () => {
         .delete(`/admin/users/${ana}/workflow-approval-mediums/${accountId}`)
         .expect(204)
       expect(await linkedUserIds()).toEqual([])
+      // The removal excluded the person, who can confirm again once it is reverted.
+      const exclusions = `/admin/users/${ana}/external-channel-exclusions`
+      const { body } = await request(app()).get(exclusions).expect(200)
+      expect(body.items).toMatchObject([{ scope: { kind: 'telegram' }, revertedAt: null }])
+      await request(app()).delete(`${exclusions}/${body.items[0].id}`).expect(204)
 
       const before = await databaseNow()
       // The channel kept the entry, so the new confirmation leaves it with its first date.

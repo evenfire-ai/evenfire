@@ -212,9 +212,11 @@ async function harness(options: { withAdapter?: boolean } = {}) {
     editMessage: vi.fn(async (_channelId: string, messageId: string, content: string) => {
       edits.push({ messageId, content })
     }),
-    sendEphemeral: vi.fn(async (channelId: string, userId: string, content: string) => {
-      ephemeral.push({ channelId, userId, content })
-    }),
+    sendEphemeral: vi.fn(
+      async (channelId: string, userId: string, content: string, _threadTs: string | null) => {
+        ephemeral.push({ channelId, userId, content })
+      }
+    ),
   }
   /**
    * What the user sees: every posted message with its last edit applied. An

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
 import type { DbClient } from '../src/db.js'
+import type { Logger } from '../src/observability/logger.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { excludeMember, revertExclusion } from '../src/services/externalChannelExclusionService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
@@ -28,7 +29,23 @@ import './realPostgres.requirement.ts'
 // A link code of an excluded member, and a code confirmed from the Slack or
 // Teams account of an excluded or removed person, on real PostgreSQL.
 
-const testState = vi.hoisted(() => ({ databasePool: null as unknown }))
+const testState = vi.hoisted(() => ({
+  databasePool: null as unknown,
+  linkSessionLogger: null as Logger | null,
+}))
+
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const createChild = actual.rootLogger.child.bind(actual.rootLogger)
+  actual.rootLogger.child = ((bindings: Record<string, unknown>) => {
+    const child = createChild(bindings)
+    if (bindings.module === 'medium-link-session') {
+      testState.linkSessionLogger = child as unknown as Logger
+    }
+    return child
+  }) as unknown as typeof actual.rootLogger.child
+  return actual
+})
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -183,6 +200,30 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
       await expectLinks(other.userId, key)
     })
 
+    it('logs the last holder whose exclusion refuses another member, without the account or the code', async () => {
+      const earlier = await scenario.member()
+      const excluded = await scenario.member()
+      const other = await scenario.member()
+      const key = newKey(medium)
+      for (const { userId } of [earlier, excluded]) {
+        await expectLinks(userId, key)
+        await scenario.endLink(key, 'user_unlink')
+      }
+      await scenario.exclude(excluded.userId, SCOPE[medium])
+      const info = vi.spyOn(testState.linkSessionLogger!, 'info')
+      try {
+        await expectRefused(other.userId, key)
+        expect(info.mock.calls).toEqual([
+          [
+            { medium, userId: other.userId, lastHolderUserId: excluded.userId },
+            'link code refused: the last member linked to the account is excluded or was removed',
+          ],
+        ])
+      } finally {
+        info.mockRestore()
+      }
+    })
+
     it('refuses an excluded member before it looks at who holds the key', async () => {
       const excluded = await scenario.member()
       const holder = await scenario.member()
@@ -253,7 +294,8 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
   })
 
   // The previous release runs again after a rollback. It does not know the
-  // exclusions table. These are its statements, as that release sends them.
+  // exclusions table. These are the statements v0.14.0 sends for a Slack account;
+  // it writes no identity for a Teams account.
   describe('rows the previous release writes or reads', () => {
     const previousRelease = {
       /** The end of a link, for a removal by an administrator. */
@@ -278,10 +320,10 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
       async link(userId: string, key: Key): Promise<void> {
         const linked = await pool.query(
           `INSERT INTO external_channel_identities
-       (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at)
-     VALUES ($1, $2, $3, $4, $5::text, CASE WHEN $5::text = 'email' THEN now() END)
+       (user_id, medium, provider_scope_id, provider_account_id, origin)
+     VALUES ($1, 'slack', $2, $3, $4)
      ON CONFLICT DO NOTHING`,
-          [userId, key.medium, key.providerScopeId, key.providerAccountId, 'code']
+          [userId, key.providerScopeId, key.providerAccountId, 'code']
         )
         expect(linked.rowCount).toBe(1)
       },
