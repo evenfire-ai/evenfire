@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { Pool } from 'pg'
 import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
 import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from '../src/migrations/deliveryClaimedMedium.js'
+import { EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION } from '../src/migrations/externalChannelExclusions.js'
 import { EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION } from '../src/migrations/externalChannelLinkRevalidation.js'
 import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from '../src/migrations/externalChannelRememberedSenders.js'
 import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrationRunner.js'
@@ -89,6 +90,14 @@ const migration0171 = () => {
   return migration
 }
 
+const migration0172 = () => {
+  const migration = CONTROL_API_MIGRATIONS.find(
+    candidate => candidate.version === EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION
+  )
+  if (!migration) throw new Error('0172 is not registered')
+  return migration
+}
+
 describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL)', () => {
   let adminPool: Pool
   const pools: Pool[] = []
@@ -134,7 +143,8 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
   // need none of the skipped versions. 0165 alters a table 0163 creates, so it
   // is skipped too. 0170 runs after 0163 and rebuilds the indexes 0163 creates,
   // so it is skipped too. 0171 alters the tables 0163 creates and reads the
-  // column 0170 adds, so it is skipped too.
+  // column 0170 adds, so it is skipped too. 0172 reads the identities, so it is
+  // skipped too.
   async function databaseAt0162(prefix: string): Promise<Pool> {
     const pool = await databaseWithout(prefix, [
       migration0163(),
@@ -142,6 +152,7 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
       migration0165(),
       migration0170(),
       migration0171(),
+      migration0172(),
     ])
     const state = await schemaState(pool)
     expect(state).toEqual({

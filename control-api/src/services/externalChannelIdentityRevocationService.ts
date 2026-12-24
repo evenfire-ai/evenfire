@@ -1,4 +1,5 @@
-import { pool, withTransaction } from '../db.js'
+import { type DbClient, pool, withTransaction } from '../db.js'
+import { excludeMember, workspaceExclusionScope } from './externalChannelExclusionService.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import {
   type ExternalChannelDisableReason,
@@ -6,6 +7,7 @@ import {
 } from './externalChannelIdentityService.js'
 import {
   type ExternalChannelAccountRowKey,
+  type ExternalChannelIdentityKey,
   type ExternalChannelMedium,
   type ExternalChannelMediumAdapter,
   externalChannelMediumAdapterFor,
@@ -15,9 +17,10 @@ import {
  * Ending one external channel identity by its id, for the identities no active
  * account row stands for (for example after their channel was deleted, which
  * disables the rows and leaves the identity). The person ends their own with
- * `user_unlink`; an administrator ends one of the user in the path with
- * `admin_removal`. Unlike the key-wide disable of an unlink, this touches only
- * the identity row: no account row and no preference.
+ * `user_unlink`: unlike the key-wide disable of an unlink, this touches only the
+ * identity row, no account row and no preference. An administrator removes one
+ * of the user in the path, which excludes that user from the identity's
+ * workspace or tenant and ends every link they have there (`admin_removal`).
  *
  * An account row stands for an identity when it has the identity's medium, its
  * `provider_workspace_id` is the identity's scope, and the medium adapter's
@@ -171,56 +174,90 @@ export async function listEndedIdentities(userId: string): Promise<EndedExternal
 }
 
 /**
- * Disables one active identity of the user by its id, with the given reason.
- * The key is read from the identity without a lock. The key lock and the
- * identities of the key are taken next, and the identity is checked again:
- * false when it does not exist, belongs to another user or has ended by then.
- * An active account row of the same medium whose scope and account-row key
- * column hold the identity's key (one written after the list was read) refuses
- * the delete with `identity_has_account`, before anything is written.
+ * Ends one active identity of the user by its id. The person's own unlink
+ * (`user_unlink`) ends only that identity and excludes nobody. A removal by an
+ * administrator (`admin_removal`) excludes the user from the identity's
+ * workspace or tenant and ends every link they have there.
+ *
+ * The key is read from the identity without a lock. The locks are taken next,
+ * and the identity is checked again: false when it does not exist, belongs to
+ * another user or has ended by then. An active account row of the same medium
+ * whose scope and account-row key column hold the identity's key (one written
+ * after the list was read) refuses the delete with `identity_has_account`,
+ * before anything is written.
  */
-export async function disableIdentityByIdForUser(params: {
-  userId: string
-  identityId: string
-  reason: 'user_unlink' | 'admin_removal'
-}): Promise<boolean> {
+export async function disableIdentityByIdForUser(
+  params: { userId: string; identityId: string } & (
+    | { reason: 'user_unlink' }
+    | { reason: 'admin_removal'; removedBy: string }
+  )
+): Promise<boolean> {
+  const { userId, identityId } = params
+  const read = await pool.query(
+    `SELECT medium,
+            provider_scope_id AS "providerScopeId",
+            provider_account_id AS "providerAccountId"
+       FROM external_channel_identities
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
+    [identityId, userId]
+  )
+  if ((read.rowCount ?? 0) === 0) return false
+  const { medium, ...key } = read.rows[0] as { medium: string } & ExternalChannelIdentityKey
+  const adapter = externalChannelMediumAdapterFor(medium)
+  if (!adapter) throw new Error(`unsupported_external_channel_medium: ${medium}`)
+
+  if (params.reason === 'admin_removal') {
+    const result = await excludeMember({
+      userId,
+      scope: workspaceExclusionScope(adapter.medium, key.providerScopeId),
+      createdBy: params.removedBy,
+      isStillLinked: db => isRemovableIdentity(db, { adapter, key, userId, identityId }),
+    })
+    return result.kind === 'excluded'
+  }
   return withTransaction(async db => {
-    const read = await db.query(
-      `SELECT medium,
-              provider_scope_id AS "providerScopeId",
-              provider_account_id AS "providerAccountId"
-         FROM external_channel_identities
-        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
-      [params.identityId, params.userId]
-    )
-    if ((read.rowCount ?? 0) === 0) return false
-    const { medium, ...key } = read.rows[0] as {
-      medium: string
-      providerScopeId: string
-      providerAccountId: string
-    }
-    const adapter = externalChannelMediumAdapterFor(medium)
-    if (!adapter) throw new Error(`unsupported_external_channel_medium: ${medium}`)
     await lockExternalChannelIdentityKey(db, adapter.medium, key)
-    const identities = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
-    const stillActive = identities.some(
-      row => row.id === params.identityId && row.userId === params.userId && row.disabledAt === null
-    )
-    if (!stillActive) return false
-    const activeRows = await db.query(
-      `SELECT 1
-         FROM workflow_approval_medium_accounts account
-        WHERE ${activeAccountRowOfKey(adapter, '$1', '$2', '$3')}
-        LIMIT 1`,
-      [adapter.medium, key.providerScopeId, key.providerAccountId]
-    )
-    if ((activeRows.rowCount ?? 0) > 0) throw new Error('identity_has_account')
+    await selectIdentitiesOfKeyForUpdate(db, adapter, key)
+    if (!(await isRemovableIdentity(db, { adapter, key, userId, identityId }))) return false
     await db.query(
       `UPDATE external_channel_identities
-          SET disabled_at = now(), disabled_reason = $2
+          SET disabled_at = now(), disabled_reason = 'user_unlink'
         WHERE id = $1`,
-      [params.identityId, params.reason]
+      [identityId]
     )
     return true
   })
+}
+
+/**
+ * Whether the identity is still an active one of the user. The caller holds the
+ * key lock and the identity row. An active account row that stands for the
+ * identity throws `identity_has_account`.
+ */
+async function isRemovableIdentity(
+  db: DbClient,
+  params: {
+    adapter: ExternalChannelMediumAdapter
+    key: ExternalChannelIdentityKey
+    userId: string
+    identityId: string
+  }
+): Promise<boolean> {
+  const { adapter, key } = params
+  const active = await db.query(
+    `SELECT 1
+       FROM external_channel_identities
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
+    [params.identityId, params.userId]
+  )
+  if ((active.rowCount ?? 0) === 0) return false
+  const activeRows = await db.query(
+    `SELECT 1
+       FROM workflow_approval_medium_accounts account
+      WHERE ${activeAccountRowOfKey(adapter, '$1', '$2', '$3')}
+      LIMIT 1`,
+    [adapter.medium, key.providerScopeId, key.providerAccountId]
+  )
+  if ((activeRows.rowCount ?? 0) > 0) throw new Error('identity_has_account')
+  return true
 }

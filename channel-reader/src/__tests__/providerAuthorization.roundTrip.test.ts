@@ -190,6 +190,7 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
   it.each([
     ['sender whose email matches no user', 404],
     ['matched user without access to the receiving channel', 403],
+    ['key disabled by an admin removal', 403],
   ] as const)(
     'a %s answer sends one notice, caches the event, and drops its redelivery',
     async (caseName, recordedStatus) => {

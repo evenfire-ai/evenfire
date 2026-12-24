@@ -37,11 +37,19 @@ const revocationSvc = vi.hoisted(() => ({
   listEndedIdentities: vi.fn(),
 }))
 
+const exclusionSvc = vi.hoisted(() => ({
+  excludeMember: vi.fn(),
+  listExclusions: vi.fn(),
+  parseExclusionScope: vi.fn(),
+  revertExclusion: vi.fn(),
+}))
+
 vi.mock('../src/services/directory/index.js', () => ({
   ...directorySvc,
   AgentGrantPreconditionError: serviceErrors.AgentGrantPreconditionError,
   DesktopUserRetirementError: serviceErrors.DesktopUserRetirementError,
 }))
+vi.mock('../src/services/externalChannelExclusionService.js', () => exclusionSvc)
 vi.mock('../src/services/externalChannelIdentityRevocationService.js', () => revocationSvc)
 vi.mock('../src/services/workflowApprovalMediumIdentityService.js', () => ({
   disableVerifiedMediumAccount: mediumSvc.disableVerifiedMediumAccount,
@@ -56,6 +64,7 @@ const USER_1 = '77777777-7777-4777-8777-777777777701'
 const TEAM_1 = '77777777-7777-4777-8777-777777777702'
 const ACCOUNT_1 = '77777777-7777-4777-8777-777777777703'
 const IDENTITY_1 = '77777777-7777-4777-8777-777777777704'
+const EXCLUSION_1 = '77777777-7777-4777-8777-777777777705'
 const MALFORMED = 'not-a-uuid'
 
 const gatewayStub = { listResource: vi.fn(async () => []) }
@@ -113,6 +122,7 @@ const rows: Array<[string, Row]> = [
           userId: id,
           identityId: IDENTITY_1,
           reason: 'admin_removal',
+          removedBy: TEST_ADMIN_SUB,
         }),
     },
   ],
@@ -139,6 +149,45 @@ const rows: Array<[string, Row]> = [
         expect(mediumSvc.disableVerifiedMediumAccount).toHaveBeenCalledWith({
           userId: id,
           accountId: ACCOUNT_1,
+          removedBy: TEST_ADMIN_SUB,
+        }),
+    },
+  ],
+  [
+    'GET /admin/users/:userId/external-channel-exclusions',
+    {
+      method: 'get',
+      path: id => `/admin/users/${id}/external-channel-exclusions`,
+      reached: () => exclusionSvc.listExclusions,
+      witness: id => expect(exclusionSvc.listExclusions).toHaveBeenCalledWith(id),
+    },
+  ],
+  [
+    'POST /admin/users/:userId/external-channel-exclusions',
+    {
+      method: 'post',
+      path: id => `/admin/users/${id}/external-channel-exclusions`,
+      body: { scope: { kind: 'telegram' } },
+      reached: () => exclusionSvc.excludeMember,
+      witness: id =>
+        expect(exclusionSvc.excludeMember).toHaveBeenCalledWith({
+          userId: id,
+          scope: { kind: 'telegram' },
+          createdBy: TEST_ADMIN_SUB,
+        }),
+    },
+  ],
+  [
+    'DELETE /admin/users/:userId/external-channel-exclusions/:exclusionId',
+    {
+      method: 'delete',
+      path: id => `/admin/users/${id}/external-channel-exclusions/${EXCLUSION_1}`,
+      reached: () => exclusionSvc.revertExclusion,
+      witness: id =>
+        expect(exclusionSvc.revertExclusion).toHaveBeenCalledWith({
+          userId: id,
+          exclusionId: EXCLUSION_1,
+          revertedBy: TEST_ADMIN_SUB,
         }),
     },
   ],
@@ -255,6 +304,7 @@ describe('routes/admin users: user id and team id format', () => {
     Object.values(directorySvc).forEach(fn => fn.mockReset())
     Object.values(mediumSvc).forEach(fn => fn.mockReset())
     Object.values(revocationSvc).forEach(fn => fn.mockReset())
+    Object.values(exclusionSvc).forEach(fn => fn.mockReset())
     gatewayStub.listResource.mockReset()
     gatewayStub.listResource.mockResolvedValue([])
     directorySvc.listTeams.mockResolvedValue([])
@@ -271,6 +321,10 @@ describe('routes/admin users: user id and team id format', () => {
     revocationSvc.listActiveIdentitiesWithoutAccount.mockResolvedValue([])
     revocationSvc.listEndedIdentities.mockResolvedValue([])
     revocationSvc.disableIdentityByIdForUser.mockResolvedValue(true)
+    exclusionSvc.parseExclusionScope.mockReturnValue({ kind: 'telegram' })
+    exclusionSvc.excludeMember.mockResolvedValue({ kind: 'excluded', exclusion: {}, created: true })
+    exclusionSvc.listExclusions.mockResolvedValue({ items: [], truncated: false })
+    exclusionSvc.revertExclusion.mockResolvedValue(true)
   })
 
   it('covers every route registration of the router that has a user id segment', () => {
@@ -284,7 +338,7 @@ describe('routes/admin users: user id and team id format', () => {
           )
         : []
     )
-    expect(registered).toHaveLength(14)
+    expect(registered).toHaveLength(17)
     expect([...registered].sort()).toEqual(rows.map(([label]) => label).sort())
   })
 
