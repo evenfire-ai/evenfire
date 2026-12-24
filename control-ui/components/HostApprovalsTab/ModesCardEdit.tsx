@@ -39,9 +39,10 @@ import {
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
   WHO_CAN_RAISE_LABEL,
+  listedLinesText,
   unknownPolicyChoiceText,
 } from './constants'
-import type { ModesCard, ModesCardEditProps } from './types'
+import type { ListedPeopleMessage, ModesCard, ModesCardEditProps } from './types'
 
 /**
  * One radio, labelled by the shared Field: the label, the line beside it, and
@@ -190,14 +191,26 @@ function PolicyGroup({ card, saving }: { card: ModesCard; saving: boolean }) {
   )
 }
 
-/** Each distinct message once, in the order they first appear. */
-function distinctMessages(messages: ReadonlyArray<{ message: string }>): string[] {
-  return [...new Set(messages.map(({ message }) => message))]
+/**
+ * Each distinct message once, in the order they first appear, with the lines
+ * it is about: a long list with one mistake repeated shows one item.
+ */
+function messagesByLines(
+  messages: readonly ListedPeopleMessage[]
+): Array<{ message: string; text: string }> {
+  const linesOf = new Map<string, number[]>()
+  for (const { line, message } of messages) {
+    linesOf.set(message, [...(linesOf.get(message) ?? []), line])
+  }
+  return [...linesOf].map(([message, lines]) => ({
+    message,
+    text: listedLinesText(lines, message),
+  }))
 }
 
 /**
  * A channel's "Listed people": its text area, the hint under it, and the
- * errors and hints of a list the admin changed. A channel whose stored
+ * errors and hints of a list the admin changed, each with its lines. A channel whose stored
  * `enabled` is false says so, with "Unblock"; after it, "Unblocked. Save to
  * apply." The people stay listed either way. That state also describes the
  * text area, which takes the focus from Unblock as the button goes, so the
@@ -222,8 +235,8 @@ function ListedPeopleCell({
   const cellRef = useRef<HTMLDivElement | null>(null)
   const { draft } = card.state
   const { errors, hints } = card.listed[channel]
-  const errorTexts = distinctMessages(errors)
-  const hintTexts = distinctMessages(hints)
+  const errorTexts = messagesByLines(errors)
+  const hintTexts = messagesByLines(hints)
   const shown = errorTexts.length + hintTexts.length > 0
   const describedBy = [storedEnabled ? null : stateId, hintId, shown ? messagesId : null]
     .filter(id => id !== null)
@@ -262,13 +275,13 @@ function ListedPeopleCell({
       </span>
       {shown ? (
         <ul className="cu-host-approvals-tab__card-messages" id={messagesId}>
-          {errorTexts.map(text => (
-            <li className="cu-field__error" key={`error:${text}`}>
+          {errorTexts.map(({ message, text }) => (
+            <li className="cu-field__error" key={`error:${message}`}>
               {text}
             </li>
           ))}
-          {hintTexts.map(text => (
-            <li className="cu-field__hint" key={`hint:${text}`}>
+          {hintTexts.map(({ message, text }) => (
+            <li className="cu-field__hint" key={`hint:${message}`}>
               {text}
             </li>
           ))}

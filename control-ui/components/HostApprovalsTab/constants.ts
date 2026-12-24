@@ -751,6 +751,11 @@ export const LISTED_ID_HINTS: Record<MessagingChannel, string> = {
   email: 'This does not look like an email address. It is saved as typed.',
 }
 
+/** A message about the list, with the lines of the text area it is about, blank lines counted. */
+export function listedLinesText(lines: readonly number[], message: string): string {
+  return `${lines.length === 1 ? 'Line' : 'Lines'} ${lines.join(', ')}: ${message}`
+}
+
 /**
  * Shown while the card is open in Edit, clean, and took values that differ
  * from what it showed and that did not come with a write of this tab (spec

@@ -98,6 +98,7 @@ import {
   addedPeopleText,
   cardContinuationToast,
   earlierRaisesNote,
+  listedLinesText,
   listedPeopleNote,
   manifestBannerText,
   manualDescription,
@@ -1114,13 +1115,18 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
         for (const text of ['123456789\n12 34', '123456789\n12​34']) {
           typeListed('telegram', text)
-          expect(listedMessages('telegram').errors).toEqual([LISTED_ID_SPACES_ERROR])
+          expect(listedMessages('telegram').errors).toEqual([
+            listedLinesText([2], LISTED_ID_SPACES_ERROR),
+          ])
           expect(listedArea('telegram')).toHaveAttribute('aria-invalid', 'true')
           expect(saveButton()).toBeDisabled()
         }
 
         typeListed('telegram', '123456789\n555\n555')
-        expect(listedMessages('telegram')).toEqual({ errors: [LISTED_ID_REPEAT_ERROR], hints: [] })
+        expect(listedMessages('telegram')).toEqual({
+          errors: [listedLinesText([3], LISTED_ID_REPEAT_ERROR)],
+          hints: [],
+        })
         expect(saveButton()).toBeDisabled()
 
         typeListed('telegram', '123456789\n555')
@@ -1139,11 +1145,24 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
+      it('each message shows once and names its lines, blank lines counted', async () => {
+        const { tab } = await showTab(SKETCH_BLOCK)
+        openEdit()
+        typeListed('telegram', '1 2\n\n555\n3 4\n555\nabc')
+        expect(listedMessages('telegram')).toEqual({
+          errors: [`Lines 1, 4: ${LISTED_ID_SPACES_ERROR}`, `Line 5: ${LISTED_ID_REPEAT_ERROR}`],
+          hints: [`Lines 1, 4, 6: ${LISTED_ID_HINTS.telegram}`],
+        })
+        tab.unmount()
+      })
+
       it('U33 a list hidden by a change of policy keeps its draft, and its errors block Save only while it shows', async () => {
         const { fake, tab } = await showTab(SKETCH_BLOCK)
         openEdit()
         typeListed('telegram', '12 34')
-        expect(listedMessages('telegram').errors).toEqual([LISTED_ID_SPACES_ERROR])
+        expect(listedMessages('telegram').errors).toEqual([
+          listedLinesText([1], LISTED_ID_SPACES_ERROR),
+        ])
         expect(saveButton()).toBeDisabled()
 
         fireEvent.click(radio('Everyone'))
@@ -1153,7 +1172,9 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
         fireEvent.click(radio('Only listed people'))
         expect(listedArea('telegram')?.value).toBe('12 34')
-        expect(listedMessages('telegram').errors).toEqual([LISTED_ID_SPACES_ERROR])
+        expect(listedMessages('telegram').errors).toEqual([
+          listedLinesText([1], LISTED_ID_SPACES_ERROR),
+        ])
         expect(saveButton()).toBeDisabled()
 
         // The PUT half: hidden again, the list is saved as it is.
@@ -1292,15 +1313,18 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     })
 
     it.each([
-      ['telegram', '123456789\nabc'],
-      ['slack', 'U012AB3CD\nu012ab3cd'],
-      ['teams', 'josé'],
-      ['email', 'ana@example.com\nana'],
-    ] as const)('a hint does not block Save (%s)', async (channel, text) => {
+      ['telegram', '123456789\nabc', 2],
+      ['slack', 'U012AB3CD\nu012ab3cd', 2],
+      ['teams', 'josé', 1],
+      ['email', 'ana@example.com\nana', 2],
+    ] as const)('a hint does not block Save (%s)', async (channel, text, line) => {
       const { tab } = await showTab(SKETCH_BLOCK)
       openEdit()
       typeListed(channel, text)
-      expect(listedMessages(channel)).toEqual({ errors: [], hints: [LISTED_ID_HINTS[channel]] })
+      expect(listedMessages(channel)).toEqual({
+        errors: [],
+        hints: [listedLinesText([line], LISTED_ID_HINTS[channel])],
+      })
       expect(saveButton()).toBeEnabled()
       tab.unmount()
     })
@@ -1391,15 +1415,15 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
       typeListed('telegram', '123, 456')
       expect(listedMessages('telegram')).toEqual({
-        errors: [LISTED_ID_SPACES_ERROR],
-        hints: [LISTED_ID_HINTS.telegram],
+        errors: [listedLinesText([1], LISTED_ID_SPACES_ERROR)],
+        hints: [listedLinesText([1], LISTED_ID_HINTS.telegram)],
       })
       expect(saveButton()).toBeDisabled()
 
       typeListed('telegram', '123,456')
       expect(listedMessages('telegram')).toEqual({
         errors: [],
-        hints: [LISTED_ID_HINTS.telegram],
+        hints: [listedLinesText([1], LISTED_ID_HINTS.telegram)],
       })
       expect(resultText('Telegram')).toBe('Auto for 1 listed person, Manual for everyone else')
       expect(saveButton()).toBeEnabled()
