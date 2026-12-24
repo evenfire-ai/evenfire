@@ -901,20 +901,22 @@ export default function EditCommunicationChannelPage() {
             </div>
           ) : item && draft ? (
             <form ref={formRef} className="cu-channel-create-panel" onSubmit={handleSave}>
-              <SlackEmailPermissionNotice {...slackEmailPermission} />
-              <p className="cu-muted">
-                Credentials:{' '}
-                {statusError ? (
-                  <span
-                    className="cu-connector-badge cu-connector-badge--status-unknown"
-                    title={statusError}
-                  >
-                    Status unavailable
-                  </span>
-                ) : (
-                  <CommunicationChannelCredentialsBadge conditions={statusConditions} />
-                )}
-              </p>
+              <div className="cu-create-content cu-channel-edit-form">
+                <SlackEmailPermissionNotice {...slackEmailPermission} />
+                <p className="cu-muted">
+                  Credentials:{' '}
+                  {statusError ? (
+                    <span
+                      className="cu-connector-badge cu-connector-badge--status-unknown"
+                      title={statusError}
+                    >
+                      Status unavailable
+                    </span>
+                  ) : (
+                    <CommunicationChannelCredentialsBadge conditions={statusConditions} />
+                  )}
+                </p>
+              </div>
               <CreateStepFlow
                 ariaLabel="Channel details steps"
                 currentStep={step}

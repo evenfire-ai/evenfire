@@ -2225,6 +2225,8 @@ describe('EditCommunicationChannelPage credentials badge', () => {
       await renderLoadedPage()
 
       const badge = credentialsBadge(label)
+      // Inside the padded block, not against the edges of the panel.
+      expect(badge.closest('.cu-channel-edit-form')).not.toBeNull()
       expect(badge).toHaveAttribute('title', condition.message)
       expect(badge).toHaveClass(`cu-connector-badge--status-${tone}`)
     }
