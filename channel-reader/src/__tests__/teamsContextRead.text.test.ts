@@ -92,6 +92,9 @@ describe('text of a message', () => {
       'a &amp;&lt;b&gt; &quot;c&quot; &#233;&#xE9;&eacute; &amp;lt; &unknown; &',
       'a &<b> "c" ééé &lt; &unknown; &',
     ],
+    // In HTML an angle bracket that belongs to the text is an entity. It stays in the text.
+    ['<p>see &lt;https://example.com/page&gt; please</p>', 'see <https://example.com/page> please'],
+    ['<p><strong>mail</strong> &lt;ana@example.com&gt; now</p>', 'mail <ana@example.com> now'],
     ['&#0;&#xD800;&#x110000;x', '\ufffd\ufffd\ufffdx'],
     ['1 < 2 <b>and', '1 < 2 and'],
     ['<p title="a > b">shown</p>', 'shown'],
