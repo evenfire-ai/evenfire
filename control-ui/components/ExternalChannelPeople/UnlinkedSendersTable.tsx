@@ -53,7 +53,7 @@ function MatchedUser({ sender }: { sender: ExternalChannelUnlinkedSender }) {
   )
 }
 
-export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
+export function UnlinkedSendersTable({ state, notice }: UnlinkedSendersTableProps) {
   const senders = state.status === 'loaded' ? state.value.items : []
   const showWorkspace = spanWorkspaces(senders)
 
@@ -62,6 +62,7 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
       title="Senders without a link"
       description="Slack and Microsoft Teams accounts recorded in the last 30 days that an email lookup did not link, with its result and the Evenfire user it matched, if any. Some senders are not listed: for example, when the Slack app lacks users:read.email, when the lookup fails, or after a link is removed. Telegram accounts are not listed here."
     >
+      {notice}
       <TableViewport className="cu-table-wrap">
         <DataTable className="eft-table cu-table" aria-label="Senders without a link">
           <thead>
@@ -87,10 +88,7 @@ export function UnlinkedSendersTable({ state }: UnlinkedSendersTableProps) {
                 message={`Could not load senders without a link: ${state.message}`}
               />
             ) : senders.length === 0 ? (
-              <TableStateRow
-                colSpan={COLUMN_COUNT}
-                message="No unlinked senders recorded in the last 30 days."
-              />
+              <TableStateRow colSpan={COLUMN_COUNT} />
             ) : (
               senders.map(sender => (
                 <tr

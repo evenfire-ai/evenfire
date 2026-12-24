@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import {
   ACCESS_BASE_CHANGED,
   CHANNEL_CHANGED_WHILE_SAVING,
+  CHANNEL_GONE,
   EVERYONE_CHANGE_NOT_PROCESSED,
   accessSubjectsNotFoundText,
   grantedEveryoneText,
@@ -26,6 +27,8 @@ import {
   type ConversationRemoval,
   buildChannelSaveBody,
   buildConversationDeletionBody,
+  channelNameRefusalText,
+  channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
   draftWithoutConversation,
@@ -95,21 +98,15 @@ const readings: Record<string, Reading> = {
   },
   slack_app_check_unavailable: {
     failure: 'refused',
-    text: null,
-    message:
-      '503 Status - control-api could not check that no other External channel uses the same Slack app: Slack gave no usable answer, or control-api could not list the other External channels or read the credentials Secret of one of them. This request saved nothing. Try again.',
+    text: 'Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment.',
   },
   slack_email_permission_required: {
     failure: 'refused',
-    text: null,
-    message:
-      '409 Status - The channel was not saved: its Slack app does not have the users:read.email permission, so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+    text: 'The channel cannot be set to "Everyone in Evenfire" until email linking is on. See the notice above.',
   },
   slack_email_permission_check_unavailable: {
     failure: 'refused',
-    text: null,
-    message:
-      '503 Status - control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
+    text: "Evenfire could not check whether this channel's Slack app has the users:read.email permission. Try again in a moment.",
   },
   settings_base_changed: {
     failure: 'refused',
@@ -131,8 +128,137 @@ describe('what the page makes of the answers of a channel access save', () => {
     const error = caught(answer)
     const { failure, text, message } = readings[name]!
     expect(channelWriteFailure(error)).toBe(failure)
-    expect(channelWriteErrorText(error, (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME)).toBe(text)
+    expect(channelWriteErrorText(error, (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME, true)).toBe(
+      text
+    )
     if (text === null) expect(error.message).toBe(message)
+  })
+
+  // The bodies of `sendSlackAppCheckRefusal`, control-api/src/routes/admin/communicationChannelCredentials.ts.
+  it.each([
+    [
+      'the channel that has the same Slack app',
+      {
+        status: 409,
+        body: {
+          code: 'slack_app_shared',
+          error: 'the text of the server',
+          conflictingChannels: ['channels/sales-slack'],
+        },
+      },
+      'This channel\'s bot token belongs to the same Slack app as the External Channel "sales-slack". Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of "sales-slack".',
+    ],
+    [
+      'every channel that has the same Slack app',
+      {
+        status: 409,
+        body: {
+          code: 'slack_app_shared',
+          error: 'the text of the server',
+          conflictingChannels: ['channels/sales-slack', 'channels/old-slack'],
+        },
+      },
+      'This channel\'s bot token belongs to the same Slack app as the External Channels "sales-slack", "old-slack". Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the Provider step and save again, or replace the bot token of "sales-slack", "old-slack".',
+    ],
+    [
+      'the channels the Slack app check got no result for',
+      {
+        status: 503,
+        body: {
+          code: 'slack_app_check_unavailable',
+          error: 'the text of the server',
+          unansweredChannels: ['channels/sales-slack', 'channels/old-slack'],
+        },
+      },
+      'Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment. The check got no result for "sales-slack", "old-slack". If this continues, replace the Slack bot token of each one or remove Slack from it.',
+    ],
+  ])('names %s', (_case, answer, text) => {
+    expect(
+      channelWriteErrorText(caught(answer), (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME, false)
+    ).toBe(text)
+  })
+
+  // The sentences of control-api/src/routes/admin/resources.ts, which carry no code.
+  it.each([
+    ['slack-bot-token', 'Slack Bot User OAuth Token'],
+    ['slack-signing-secret', 'Slack Signing Secret'],
+    ['telegram-bot-token', 'Telegram bot token'],
+    ['teams-app-password', 'CLIENT_SECRET'],
+  ])('names the field of a missing credential %s', (key, label) => {
+    const text = `Enter the ${label} in the Provider step and save again.`
+    const required = `credentials["${key}"] is required`
+    for (const sentence of [
+      `${required} for this CommunicationChannel provider`,
+      `${required} to enable the slack provider on this CommunicationChannel`,
+    ]) {
+      expect(channelRefusalText(caught({ status: 400, body: { error: sentence } }), false)).toBe(
+        text
+      )
+    }
+    // Another 400 about the same field keeps the server's sentence.
+    const invalid = caught({
+      status: 400,
+      body: { error: `credentials["${key}"] must be a string` },
+    })
+    expect(channelRefusalText(invalid, false)).toBeNull()
+  })
+
+  it.each([
+    // `K8sNotFoundError`, control-api/src/services/resourceService.ts.
+    'communicationchannels/sales not found in namespace channels',
+    // The Kubernetes API, when the channel is deleted during the write.
+    'communicationchannels.clerum.io "sales" not found',
+  ])('says that the channel is gone: %s', error => {
+    expect(channelRefusalText(caught({ status: 404, body: { error } }), false)).toBe(CHANNEL_GONE)
+  })
+
+  it('does not say that the channel is gone for the 404 of something else', () => {
+    for (const error of [
+      'credentials_secret_not_found',
+      'secrets "cc-sales-credentials" not found',
+      'namespaces "channels" not found',
+    ]) {
+      expect(channelRefusalText(caught({ status: 404, body: { error } }), false)).toBeNull()
+    }
+  })
+
+  it.each([
+    [
+      'an agent that is gone',
+      [{ field: 'spec.hostRef', message: 'agent "agent-a" does not exist' }],
+      'Agent "agent-a" does not exist. Choose another agent and save again.',
+    ],
+    [
+      'several fields',
+      [
+        { field: 'spec.a', message: 'first is required' },
+        { field: 'spec.b', message: 'Second is wrong.' },
+      ],
+      'First is required. Second is wrong.',
+    ],
+    ['a list without messages', [{ field: 'spec.a' }, null], null],
+    ['no list', undefined, null],
+  ])('reads the field errors of a 422: %s', (_case, errors, text) => {
+    const error = caught({ status: 422, body: { errors } })
+    expect(channelWriteErrorText(error, (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME, true)).toBe(
+      text
+    )
+  })
+
+  it.each(['secrets "cc-sales-credentials"', 'communicationchannels.clerum.io "sales"'])(
+    'reads that the name of a new channel is in use: %s',
+    resource => {
+      const taken = caught({ status: 409, body: { error: `${resource} already exists` } })
+      expect(channelNameRefusalText(taken, 'sales')).toBe(
+        'A channel named "sales" already exists. Choose another name in the Channel step.'
+      )
+    }
+  )
+
+  it('does not read another refusal as a name in use', () => {
+    for (const answer of Object.values(contract.refusals)) {
+      expect(channelNameRefusalText(caught(answer), 'sales')).toBeNull()
+    }
   })
 
   it('reads that the access change was processed and who got the agent', () => {

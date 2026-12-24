@@ -63,7 +63,12 @@ const describeRealPostgres = adminUrl ? describe : describe.skip
 const HOST = TEAMS_FIXTURE.hostRef
 const COVERED = { channelName: 'slack-covered', workspaceId: 'T0FIXTURE1' }
 const ELSEWHERE = { channelName: 'slack-elsewhere', workspaceId: 'T0FIXTURE2' }
-const DENIED = { ok: false, status: 403, error: 'communication_channel_access_denied' }
+const DENIED = {
+  ok: false,
+  status: 403,
+  error: 'communication_channel_access_denied',
+  accessRefusal: 'excluded',
+}
 
 type Person = { userId: string; email: string; slackId: string }
 
@@ -312,9 +317,12 @@ describeRealPostgres('an exclusion from the external channels outlives new grant
   ]
 
   it.each(GRANTS)('$name gives nothing in the excluded workspace', async ({ grant }) => {
-    for (const person of [excluded, other]) {
+    for (const [person, accessRefusal] of [
+      [excluded, 'excluded'],
+      [other, 'agent_missing'],
+    ] as const) {
       expect(await holdsAgent(person)).toBe(false)
-      await expect(message(person, COVERED)).resolves.toEqual(DENIED)
+      await expect(message(person, COVERED)).resolves.toEqual({ ...DENIED, accessRefusal })
     }
 
     await grant(excluded)

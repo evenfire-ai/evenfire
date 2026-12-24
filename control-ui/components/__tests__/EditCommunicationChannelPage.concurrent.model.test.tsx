@@ -97,7 +97,7 @@ const REFUSAL_TEXT: Record<Refusal, string> = {
   resource_changed: 'This channel changed while it was being saved. Save again.',
 }
 const MAY_BE_INCOMPLETE =
-  "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+  "Reload the page to see the channel's access and who has the agent before saving again."
 const REFRESH_FAILED = 'Channel settings were saved, but the authoritative refresh failed.'
 
 /** A change that another person makes to the channel. */

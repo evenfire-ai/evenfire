@@ -1,24 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  type CommunicationChannelAccessResult,
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
   readCommunicationChannelAccessMode,
 } from '../src/services/communicationChannelAccess.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import {
+  readSlackCommunicationChannelAccess,
   resolveSlackProviderEventTarget,
-  userCanAccessSlackCommunicationChannel,
 } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
 import {
   listTeamsApprovalTargets,
+  readTeamsCommunicationChannelAccess,
   resolveTeamsProviderEventTarget,
-  userCanAccessTeamsCommunicationChannel,
 } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
 import {
   listTelegramApprovalTargets,
+  readTelegramCommunicationChannelAccess,
   telegramApprovalTargetIdOrNull,
   telegramProviderEventTargetFromChannel,
-  userCanAccessTelegramCommunicationChannel,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
 import { encodeTeamsTargetId } from '../src/utils/teamsTargetId.js'
@@ -45,7 +46,7 @@ const PROVIDERS = [
     medium: 'slack',
     settings: { slackSettings: { workspaceId: 'T0FIXTURE1' } },
     providerScopeId: 'T0FIXTURE1',
-    canAccess: userCanAccessSlackCommunicationChannel,
+    readAccess: readSlackCommunicationChannelAccess,
   },
   {
     medium: 'teams',
@@ -57,13 +58,13 @@ const PROVIDERS = [
       },
     },
     providerScopeId: '11111111-1111-4111-8111-111111111111',
-    canAccess: userCanAccessTeamsCommunicationChannel,
+    readAccess: readTeamsCommunicationChannelAccess,
   },
   {
     medium: 'telegram',
     settings: { telegramSettings: { botHandle: 'fixture_bot' } },
     providerScopeId: null,
-    canAccess: userCanAccessTelegramCommunicationChannel,
+    readAccess: readTelegramCommunicationChannelAccess,
   },
 ] as const
 
@@ -116,7 +117,7 @@ function channelFixture(provider: (typeof PROVIDERS)[number], spec: Record<strin
 
 function channelAccess(provider: (typeof PROVIDERS)[number], spec: Record<string, unknown>) {
   const getResource = vi.fn(async () => channelFixture(provider, spec))
-  return provider.canAccess({
+  return provider.readAccess({
     gateway: { getResource } as never,
     userId: USER,
     hostRef: String(spec.hostRef ?? ''),
@@ -124,6 +125,15 @@ function channelAccess(provider: (typeof PROVIDERS)[number], spec: Record<string
     channelNamespace: 'channels',
     providerScopeId: provider.providerScopeId,
   })
+}
+
+/** A channel that names no agent belongs to no Host, so its refusal says nothing about the person. */
+function verdict(
+  spec: Record<string, unknown>,
+  refusal: ReturnType<typeof checkCommunicationChannelAccess>
+): CommunicationChannelAccessResult {
+  if (refusal === null) return { allowed: true }
+  return { allowed: false, accessRefusal: String(spec.hostRef ?? '').trim() ? refusal : null }
 }
 
 beforeEach(() => {
@@ -224,13 +234,13 @@ describe('list channels keep the previous verdict', () => {
               const label = JSON.stringify({ medium: provider.medium, holder, spec })
               const expected = reference({ spec }, USER, { agentNames, teamIds: new Set([TEAM]) })
 
-              expect(await channelAccess(provider, spec), label).toBe(expected)
               const refusal = checkCommunicationChannelAccess(
                 spec,
                 await loadCommunicationChannelAccessSubject(USER),
                 receivingFrom(provider)
               )
               expect(refusal === null, label).toBe(expected)
+              expect(await channelAccess(provider, spec), label).toEqual(verdict(spec, refusal))
               if (refusal !== null) {
                 const holdsAgent = holder !== 'none' && host.hostRef === AGENT
                 expect(refusal, label).toBe(holdsAgent ? 'channel_missing' : 'agent_missing')
@@ -283,7 +293,7 @@ describe('open channels ask only for the agent', () => {
     const subject = await loadCommunicationChannelAccessSubject(USER)
     expect(checkCommunicationChannelAccess(spec, subject, RECEIVING)).toBe(refusal)
     for (const provider of PROVIDERS) {
-      expect(await channelAccess(provider, spec), provider.medium).toBe(refusal === null)
+      expect(await channelAccess(provider, spec), provider.medium).toEqual(verdict(spec, refusal))
     }
     expect(getUserAgents).toHaveBeenCalledWith(USER)
     expect(listTeams).toHaveBeenCalledWith(USER, '')
@@ -405,11 +415,15 @@ describe('an exclusion from the external channels', () => {
 
           setExclusions()
           expect(await refusal(), label).toBeNull()
-          expect(await channelAccess(provider, spec), label).toBe(true)
+          expect(await channelAccess(provider, spec), label).toEqual({ allowed: true })
 
           setExclusions(row)
           expect(await refusal(), label).toBe(covers.includes(provider) ? 'excluded' : null)
-          expect(await channelAccess(provider, spec), label).toBe(!covers.includes(provider))
+          expect(await channelAccess(provider, spec), label).toEqual(
+            covers.includes(provider)
+              ? { allowed: false, accessRefusal: 'excluded' }
+              : { allowed: true }
+          )
         }
       }
     }
@@ -453,7 +467,7 @@ describe('an exclusion from the external channels', () => {
     const failure = new Error('exclusions store unavailable fixture')
     setHolder('user')
     for (const provider of PROVIDERS) {
-      expect(await channelAccess(provider, OPEN), provider.medium).toBe(true)
+      expect(await channelAccess(provider, OPEN), provider.medium).toEqual({ allowed: true })
       db.query.mockRejectedValueOnce(failure)
       await expect(channelAccess(provider, OPEN), provider.medium).rejects.toBe(failure)
     }

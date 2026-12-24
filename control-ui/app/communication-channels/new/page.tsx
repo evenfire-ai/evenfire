@@ -20,6 +20,8 @@ import { IconBroadcast } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { Button } from '@components/ui'
 import {
+  CHANNEL_NAME_TOO_LONG,
+  CHANNEL_SAVE_TITLES,
   CREATE_AND_GIVE_ACCESS,
   CREATE_MAY_BE_INCOMPLETE,
   MEMBER_COUNT_UNAVAILABLE,
@@ -46,9 +48,15 @@ import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   type CommunicationChannelProvider,
 } from '@lib/communicationChannelProviders'
-import { channelWriteErrorText, unprocessedAccessText } from '@lib/communicationChannelSave'
+import {
+  type ChannelSaveError,
+  channelNameRefusalText,
+  channelWriteErrorText,
+  channelWriteFailure,
+  unprocessedAccessText,
+} from '@lib/communicationChannelSave'
 import type { CommunicationChannelItem } from '@lib/communicationChannels'
-import { toKebabCase } from '@lib/string'
+import { isValidResourceSlug, toKebabCase } from '@lib/string'
 import { teamsAppNameError } from '@lib/teamsSetup'
 
 type ChannelProvider = CommunicationChannelProvider
@@ -157,7 +165,8 @@ export default function CreateCommunicationChannelPage() {
   const [loadingHosts, setLoadingHosts] = useState(true)
   const [hosts, setHosts] = useState<HostResource[]>([])
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  // A sentence, or the message of a create that failed.
+  const [error, setError] = useState<string | ChannelSaveError>('')
   const [step, setStep] = useState(0)
 
   const [channelName, setChannelName] = useState('')
@@ -245,6 +254,10 @@ export default function CreateCommunicationChannelPage() {
     const normalizedChannelName = toKebabCase(channelName)
     if (!normalizedChannelName) {
       setError('Channel name is required.')
+      return false
+    }
+    if (!isValidResourceSlug(normalizedChannelName)) {
+      setError(CHANNEL_NAME_TOO_LONG)
       return false
     }
     if (normalizedChannelName !== channelName) setChannelName(normalizedChannelName)
@@ -349,7 +362,9 @@ export default function CreateCommunicationChannelPage() {
         // The button is disabled until now, so the dialog could not return the
         // focus to it.
         flushSync(() => {
-          if (decision === 'countUnavailable') setError(MEMBER_COUNT_UNAVAILABLE)
+          if (decision === 'countUnavailable') {
+            setError({ outcome: 'notSaved', text: MEMBER_COUNT_UNAVAILABLE })
+          }
           setSaving(false)
         })
         formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus()
@@ -394,12 +409,20 @@ export default function CreateCommunicationChannelPage() {
       }
       router.push(CONTROL_ROUTES.externalChannels.root)
     } catch (createError) {
-      setError(
-        channelWriteErrorText(createError, channelAccess.nameOf, CREATE_MAY_BE_INCOMPLETE) ??
+      setError({
+        outcome: channelWriteFailure(createError) === 'unknown' ? 'maybeCreated' : 'notSaved',
+        text:
+          channelNameRefusalText(createError, toKebabCase(channelName)) ??
+          channelWriteErrorText(
+            createError,
+            channelAccess.nameOf,
+            CREATE_MAY_BE_INCOMPLETE,
+            false
+          ) ??
           (createError instanceof Error
             ? createError.message
-            : 'Failed to create communication channel')
-      )
+            : 'Failed to create communication channel'),
+      })
     } finally {
       setSaving(false)
     }
@@ -482,7 +505,14 @@ export default function CreateCommunicationChannelPage() {
                 />
               ) : null}
 
-              {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
+              {typeof error === 'object' ? (
+                <div className="cu-warning-card cu-warning-card--error" role="alert">
+                  <strong>{CHANNEL_SAVE_TITLES[error.outcome]}</strong>
+                  <span>{error.text}</span>
+                </div>
+              ) : error ? (
+                <div className="cu-banner cu-banner--error">{error}</div>
+              ) : null}
 
               <div className="cu-create-actions">
                 <Button

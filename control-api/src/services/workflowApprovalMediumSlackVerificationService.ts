@@ -3,8 +3,10 @@ import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
 import {
+  type CommunicationChannelAccessResult,
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
+  readCommunicationChannelAccessResult,
 } from './communicationChannelAccess.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getUserAgents } from './directory/index.js'
@@ -333,29 +335,28 @@ export async function resolveSlackProviderEventTarget(params: {
   return { ...target, providerWorkspaceId }
 }
 
-export async function userCanAccessSlackCommunicationChannel(params: {
+export async function readSlackCommunicationChannelAccess(params: {
   gateway: K8sGateway
   userId: string
   hostRef: string
   channelName: string
   channelNamespace: string
   providerScopeId: string | null
-}): Promise<boolean> {
+}): Promise<CommunicationChannelAccessResult> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: params.channelName,
     channelNamespace: params.channelNamespace,
   })
-  if (!channel) return false
+  if (!channel) return { allowed: false, accessRefusal: null }
   const target = projectTarget(channel)
-  if (!target || target.agentName !== params.hostRef) return false
-  const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return (
-    checkCommunicationChannelAccess(channel.spec, subject, {
-      medium: 'slack',
-      providerScopeId: params.providerScopeId,
-    }) === null
-  )
+  if (!target || target.agentName !== params.hostRef) {
+    return { allowed: false, accessRefusal: null }
+  }
+  return readCommunicationChannelAccessResult(channel.spec, params.userId, {
+    medium: 'slack',
+    providerScopeId: params.providerScopeId,
+  })
 }
 
 export async function resolveSlackCommunicationChannelTarget(params: {

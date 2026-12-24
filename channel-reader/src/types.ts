@@ -150,6 +150,16 @@ export interface ProviderTargetIdentity {
  */
 export type UnresolvedNoticeReason = 'no_match' | 'missing_channel_grant'
 
+/**
+ * The start of a message, sent with its authorization request so that an operator
+ * can see what a refused message was about. mcp-host answers 400 to an `id` that is
+ * not 1 to 256 UTF-16 units long, or a `text` of more than 300. `text` can be empty.
+ */
+export interface ProviderMessageCopy {
+  id: string
+  text: string
+}
+
 export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string

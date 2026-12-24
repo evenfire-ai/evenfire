@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import { type DbClient, initDb } from '../src/db.js'
 import {
+  type CommunicationChannelAccessResult,
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
 } from '../src/services/communicationChannelAccess.js'
@@ -142,8 +143,8 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
     hostRef?: string
     channelName?: string
     channelNamespace?: string
-  }): Promise<boolean> {
-    return slackChannelMediumAdapter.canAccessChannel({
+  }): Promise<CommunicationChannelAccessResult> {
+    return slackChannelMediumAdapter.readChannelAccess({
       gateway: gatewayFake.gateway,
       userId: params.userId,
       hostRef: params.hostRef ?? HOST,
@@ -158,8 +159,8 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
     hostRef?: string
     channelName?: string
     channelNamespace?: string
-  }): Promise<boolean> {
-    return teamsChannelMediumAdapter.canAccessChannel({
+  }): Promise<CommunicationChannelAccessResult> {
+    return teamsChannelMediumAdapter.readChannelAccess({
       gateway: gatewayFake.gateway,
       userId: params.userId,
       hostRef: params.hostRef ?? HOST,
@@ -274,77 +275,93 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
   })
 
   describe('slack member', () => {
-    it('returns false without reading the grants when the channel does not exist', async () => {
+    it('refuses without reading the grants when the channel does not exist', async () => {
       const user = await insertUser('slack-missing-fixture@example.test')
       await grantUserHost(user, HOST)
       gatewayFake.removeChannel(NAMESPACE, F_S)
 
-      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toBe(false)
+      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the Slack projection is null on a Teams-only channel', async () => {
+    it('refuses without reading the grants when the Slack projection is null on a Teams-only channel', async () => {
       const user = await insertUser('slack-teams-only-fixture@example.test')
       await grantUserHost(user, HOST)
 
-      await expect(slackAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(slackAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel belongs to another Host', async () => {
+    it('refuses without reading the grants when the channel belongs to another Host', async () => {
       const user = await insertUser('slack-other-host-fixture@example.test')
       await grantUserHost(user, OTHER_HOST)
       setSlackChannel({ hostRef: OTHER_HOST, accessUsers: [user] })
 
-      await expect(slackAccess({ userId: user, hostRef: HOST, channelName: F_S })).resolves.toBe(
-        false
+      await expect(slackAccess({ userId: user, hostRef: HOST, channelName: F_S })).resolves.toEqual(
+        { allowed: false, accessRefusal: null }
       )
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false after reading the grants when the person holds no grant of the channel Host', async () => {
+    it('refuses after reading the grants when the person holds no grant of the channel Host', async () => {
       const user = await insertUser('slack-no-grant-fixture@example.test')
       setSlackChannel({ accessUsers: [user] })
 
-      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toBe(false)
+      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: 'agent_missing',
+      })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
       expectGrantsReadOnce()
     })
 
-    it('returns false after reading the grants when the person has the grant but no access entry', async () => {
+    it('refuses after reading the grants when the person has the grant but no access entry', async () => {
       const user = await insertUser('slack-no-access-fixture@example.test')
       await grantUserHost(user, HOST)
 
-      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toBe(false)
+      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: 'channel_missing',
+      })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
       expectGrantsReadOnce()
     })
 
-    it('returns true when the person holds the grant and a direct access entry', async () => {
+    it('allows when the person holds the grant and a direct access entry', async () => {
       const user = await insertUser('slack-direct-access-fixture@example.test')
       await grantUserHost(user, HOST)
       setSlackChannel({ accessUsers: [user] })
 
-      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toBe(true)
+      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+        allowed: true,
+      })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
       expectGrantsReadOnce()
     })
 
-    it('returns true when the person reaches the channel only through a team', async () => {
+    it('allows when the person reaches the channel only through a team', async () => {
       const user = await insertUser('slack-team-access-fixture@example.test')
       const teamId = await grantTeamHost(user, HOST)
       setSlackChannel({ accessTeams: [teamId] })
 
-      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toBe(true)
+      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+        allowed: true,
+      })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
       expectGrantsReadOnce({ teamAgents: 1 })
@@ -383,7 +400,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       expectNoGrantsRead()
     })
 
-    it('propagates a grants read failure instead of returning false', async () => {
+    it('propagates a grants read failure instead of refusing', async () => {
       const user = await insertUser('slack-grants-failure-fixture@example.test')
       await grantUserHost(user, HOST)
       setSlackChannel({ accessUsers: [user] })
@@ -401,165 +418,202 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
   })
 
   describe('teams member', () => {
-    it('returns false without reading the grants when the channel does not exist', async () => {
+    it('refuses without reading the grants when the channel does not exist', async () => {
       const user = await insertUser('teams-missing-fixture@example.test')
       await grantUserHost(user, HOST)
       gatewayFake.removeChannel(NAMESPACE, F_T)
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants on a Slack-only channel', async () => {
+    it('refuses without reading the grants on a Slack-only channel', async () => {
       const user = await insertUser('teams-slack-only-fixture@example.test')
       await grantUserHost(user, HOST)
       setSlackChannel({ accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_S })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel has no appName and no annotation', async () => {
+    it('refuses without reading the grants when the channel has no appName and no annotation', async () => {
       const user = await insertUser('teams-no-appname-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({ omitAppName: true, accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel has no appId', async () => {
+    it('refuses without reading the grants when the channel has no appId', async () => {
       const user = await insertUser('teams-no-appid-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({ omitAppId: true, accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel has no tenantId', async () => {
+    it('refuses without reading the grants when the channel has no tenantId', async () => {
       const user = await insertUser('teams-no-tenantid-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({ omitTenantId: true, accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel appId is not a UUID', async () => {
+    it('refuses without reading the grants when the channel appId is not a UUID', async () => {
       const user = await insertUser('teams-bad-appid-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({ appId: 'not-a-guid-fixture', accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel tenantId is not a UUID', async () => {
+    it('refuses without reading the grants when the channel tenantId is not a UUID', async () => {
       const user = await insertUser('teams-bad-tenantid-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({ tenantId: 'not-a-guid-fixture', accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel has no hostRef', async () => {
+    it('refuses without reading the grants when the channel has no hostRef', async () => {
       const user = await insertUser('teams-no-hostref-fixture@example.test')
       await grantUserHost(user, HOST)
       const channel = teamsFixtureChannel({ accessUsers: [user] })
       delete channel.spec!.hostRef
       gatewayFake.setChannel(channel)
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel has no credentials Secret name', async () => {
+    it('refuses without reading the grants when the channel has no credentials Secret name', async () => {
       const user = await insertUser('teams-no-secret-name-fixture@example.test')
       await grantUserHost(user, HOST)
       const channel = teamsFixtureChannel({ accessUsers: [user] })
       delete channel.spec!.credentialsSecretRef!.name
       gatewayFake.setChannel(channel)
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: null,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false without reading the grants when the channel belongs to another Host', async () => {
+    it('refuses without reading the grants when the channel belongs to another Host', async () => {
       const user = await insertUser('teams-other-host-fixture@example.test')
       await grantUserHost(user, OTHER_HOST)
       setTeamsChannel({ hostRef: OTHER_HOST, accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, hostRef: HOST, channelName: F_T })).resolves.toBe(
-        false
+      await expect(teamsAccess({ userId: user, hostRef: HOST, channelName: F_T })).resolves.toEqual(
+        { allowed: false, accessRefusal: null }
       )
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectNoGrantsRead()
     })
 
-    it('returns false after reading the grants when the person holds no grant of the channel Host', async () => {
+    it('refuses after reading the grants when the person holds no grant of the channel Host', async () => {
       const user = await insertUser('teams-no-grant-fixture@example.test')
       setTeamsChannel({ accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: 'agent_missing',
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectGrantsReadOnce()
     })
 
-    it('returns false after reading the grants when the person has the grant but no access entry', async () => {
+    it('refuses after reading the grants when the person has the grant but no access entry', async () => {
       const user = await insertUser('teams-no-access-fixture@example.test')
       await grantUserHost(user, HOST)
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(false)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: 'channel_missing',
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectGrantsReadOnce()
     })
 
-    it('returns true on the appName variant when the person holds the grant and a direct access entry', async () => {
+    it('allows on the appName variant when the person holds the grant and a direct access entry', async () => {
       const user = await insertUser('teams-appname-direct-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({ accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(true)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: true,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectGrantsReadOnce()
     })
 
-    it('returns true on the appName variant when the person reaches the channel only through a team', async () => {
+    it('allows on the appName variant when the person reaches the channel only through a team', async () => {
       const user = await insertUser('teams-appname-team-fixture@example.test')
       const teamId = await grantTeamHost(user, HOST)
       setTeamsChannel({ accessTeams: [teamId] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(true)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: true,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectGrantsReadOnce({ teamAgents: 1 })
     })
 
-    it('returns true on the annotation variant when the person holds the grant and a direct access entry', async () => {
+    it('allows on the annotation variant when the person holds the grant and a direct access entry', async () => {
       const user = await insertUser('teams-annotation-direct-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({
@@ -568,13 +622,15 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
         accessUsers: [user],
       })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(true)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: true,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectGrantsReadOnce()
     })
 
-    it('returns true on the annotation variant when the person reaches the channel only through a team', async () => {
+    it('allows on the annotation variant when the person reaches the channel only through a team', async () => {
       const user = await insertUser('teams-annotation-team-fixture@example.test')
       const teamId = await grantTeamHost(user, HOST)
       setTeamsChannel({
@@ -583,7 +639,9 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
         accessTeams: [teamId],
       })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toBe(true)
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+        allowed: true,
+      })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
       expectGrantsReadOnce({ teamAgents: 1 })
@@ -633,7 +691,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       expectNoGrantsRead()
     })
 
-    it('propagates a grants read failure instead of returning false', async () => {
+    it('propagates a grants read failure instead of refusing', async () => {
       const user = await insertUser('teams-grants-failure-fixture@example.test')
       await grantUserHost(user, HOST)
       setTeamsChannel({ accessUsers: [user] })
@@ -771,7 +829,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       await grantUserHost(user, HOST)
       setOpenChannel({ accessUsers: [randomUUID()], accessTeams: [randomUUID()] })
 
-      await expect(access({ userId: user })).resolves.toBe(true)
+      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
 
       expect(gatewayFake.resourceReads(channelName)).toBe(1)
       expectGrantsReadOnce()
@@ -783,7 +841,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       await grantTeamHost(user, HOST)
       setOpenChannel()
 
-      await expect(access({ userId: user })).resolves.toBe(true)
+      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
 
       expectGrantsReadOnce({ teamAgents: 1 })
       await expect(refusal(user)).resolves.toBeNull()
@@ -794,12 +852,15 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       const teamId = await grantTeamHost(user, OTHER_HOST)
       await grantUserHost(user, HOST)
       setOpenChannel({ accessUsers: [user], accessTeams: [teamId] })
-      await expect(access({ userId: user })).resolves.toBe(true)
+      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
 
       await pool.query(`DELETE FROM user_agents WHERE user_id = $1`, [user])
       recordedStatements.length = 0
 
-      await expect(access({ userId: user })).resolves.toBe(false)
+      await expect(access({ userId: user })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: 'agent_missing',
+      })
       expectGrantsReadOnce({ teamAgents: 1 })
       await expect(refusal(user)).resolves.toBe('agent_missing')
     })
@@ -809,12 +870,15 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       const teamId = await grantTeamHost(user, HOST)
       await grantUserHost(user, HOST)
       setOpenChannel({ accessUsers: [user], accessTeams: [teamId] })
-      await expect(access({ userId: user })).resolves.toBe(true)
+      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
 
       await retireUser(user)
       recordedStatements.length = 0
 
-      await expect(access({ userId: user })).resolves.toBe(false)
+      await expect(access({ userId: user })).resolves.toEqual({
+        allowed: false,
+        accessRefusal: 'agent_missing',
+      })
       expectGrantsReadOnce()
       await expect(refusal(user)).resolves.toBe('agent_missing')
       const rows = await pool.query(
@@ -835,6 +899,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
         ok: false,
         status: 403,
         error: 'communication_channel_access_denied',
+        accessRefusal: 'agent_missing',
       })
       await expect(confirmConversation(user)).rejects.toThrow(`${medium}_target_not_found`)
       expect(grantsTableStatements().length).toBeGreaterThan(0)

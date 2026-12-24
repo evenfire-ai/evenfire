@@ -632,6 +632,10 @@ and `teamsSettings.replyOnlyWhenMentioned` alone makes it a Teams channel
 
 ## Troubleshooting
 
+**The bot refuses someone's messages.** Open **Refusals** in the row menu of the
+channel in the Control UI. It lists them with their sender and the reason: see
+[Refused messages](../surfaces/control-ui.md#refused-messages).
+
 **Nothing arrives, but the channel saved.** Almost always the endpoint. Confirm
 the registered endpoint matches the channel's current name, and that the origin
 is publicly reachable. `teams app doctor YOUR_CLIENT_ID` reports reachability.

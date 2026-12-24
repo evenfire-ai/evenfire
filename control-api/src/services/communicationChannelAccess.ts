@@ -13,6 +13,15 @@ export type CommunicationChannelAccessMode = 'workspace' | 'members'
 export type CommunicationChannelAccessRefusal = 'excluded' | 'agent_missing' | 'channel_missing'
 
 /**
+ * Whether a person may use one channel of a Host. `accessRefusal` is `null` when
+ * the refusal is not about the person: the channel does not exist or belongs to
+ * another Host.
+ */
+export type CommunicationChannelAccessResult =
+  | { allowed: true }
+  | { allowed: false; accessRefusal: CommunicationChannelAccessRefusal | null }
+
+/**
  * The agents a user holds, directly or through a team, the user's teams, and
  * the active exclusions of the user from the external channels.
  */
@@ -85,4 +94,15 @@ export function checkCommunicationChannelAccess(
   if (idList(access.users).includes(subject.userId)) return null
   if (idList(access.teams).some(teamId => subject.teamIds.has(teamId))) return null
   return 'channel_missing'
+}
+
+/** `checkCommunicationChannelAccess` for a user id, as a result that keeps the refusal. */
+export async function readCommunicationChannelAccessResult(
+  spec: unknown,
+  userId: string,
+  receiving: ExternalChannelReceivingScope
+): Promise<CommunicationChannelAccessResult> {
+  const subject = await loadCommunicationChannelAccessSubject(userId)
+  const accessRefusal = checkCommunicationChannelAccess(spec, subject, receiving)
+  return accessRefusal === null ? { allowed: true } : { allowed: false, accessRefusal }
 }

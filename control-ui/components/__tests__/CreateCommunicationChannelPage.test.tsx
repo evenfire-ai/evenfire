@@ -174,7 +174,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
     await submitFromProviderStep()
 
     await waitFor(() => {
-      expect(screen.getByRole('status')).toHaveTextContent('Communication channel created.')
+      expect(screen.getByText('Communication channel created.')).toBeInTheDocument()
     })
   })
 
@@ -216,6 +216,29 @@ describe('CreateCommunicationChannelPage — provider setup', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs()
+  })
+
+  it('stays in the first step when the name has more than 63 characters', async () => {
+    render(
+      <ToastProvider>
+        <CreateCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await waitFor(() => {
+      expect(screen.queryByText('Loading agents...')).not.toBeInTheDocument()
+    })
+    const name = screen.getByPlaceholderText(/channel-name/i)
+    fireEvent.click(screen.getByRole('button', { name: /^agent\b/i }))
+    fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
+    fireEvent.change(name, { target: { value: 'a'.repeat(64) } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(screen.getByText('Channel name can have at most 63 characters.')).toBeVisible()
+
+    fireEvent.change(name, { target: { value: 'a'.repeat(63) } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    expect(
+      await screen.findByRole('button', { name: 'Communication channel provider' })
+    ).toBeVisible()
   })
 
   it('shows provider-scoped credentials without route or Email controls', async () => {
@@ -1254,7 +1277,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
         screen.getByText(
           /^Creating this channel gives the agent agent-a to every active Evenfire member and to members who join later, except guests who sign in without an invitation\./
         )
-      ).toBeVisible()
+      ).toHaveClass('cu-banner--warning')
 
       vi.mocked(api.getAgentUsers).mockClear()
       fireEvent.click(createButton())
@@ -1344,6 +1367,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(
       await screen.findByText('Could not load how many members would get this agent. Try again.')
     ).toBeVisible()
+    expect(within(screen.getByRole('alert')).getByText('The channel was not saved')).toBeVisible()
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     expect(api.apiSend).not.toHaveBeenCalled()
 
@@ -1358,8 +1382,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
   })
 
   it('says that the holders could not be loaded until a load succeeds', async () => {
-    const failed =
-      'Could not load who has the agent agent-a. Go back one step and return to try again.'
+    const failed = 'Could not load who has the agent agent-a.'
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('500 Internal Server Error'))
     renderPage()
     await openAccessStep()
@@ -1457,9 +1480,9 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(await screen.findByRole('alertdialog')).toHaveAccessibleDescription(/^2 members/)
     fireEvent.click(screen.getByRole('button', { name: CONFIRM }))
     await waitFor(() =>
-      expect(screen.getByRole('status')).toHaveTextContent(
-        'Communication channel created. 7 members got the agent agent-a.'
-      )
+      expect(
+        screen.getByText('Communication channel created. 7 members got the agent agent-a.')
+      ).toBeInTheDocument()
     )
   })
 
@@ -1571,7 +1594,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
   })
 
   const MAY_BE_CREATED =
-    'The channel may have been created. Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
+    'Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
   const apiError = (status: number, body: Record<string, unknown>) =>
     api.formatApiError(new Response(null, { status }), JSON.stringify(body))
 
@@ -1584,24 +1607,34 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
           userIds: ['u1'],
           teamIds: ['team-x'],
         }),
-      'The channel was not saved: Person u1, team-x are no longer active or were deleted. Remove them from the list and save again.',
+      'The channel was not saved',
+      'Person u1, team-x are no longer active or were deleted. Remove them from the list and save again.',
     ],
     [
       'names the only person the server refused',
       () => apiError(422, { error: 'access_subject_not_found', userIds: ['u1'], teamIds: [] }),
-      'The channel was not saved: Person u1 is no longer active or was deleted. Remove them from the list and save again.',
+      'The channel was not saved',
+      'Person u1 is no longer active or was deleted. Remove them from the list and save again.',
+    ],
+    [
+      'names a channel name that is in use',
+      () => apiError(409, { error: 'secrets "cc-ops-bot-credentials" already exists' }),
+      'The channel was not saved',
+      'A channel named "my-channel" already exists. Choose another name in the Channel step.',
     ],
     [
       'does not claim a result after a server error',
       () => apiError(500, { error: 'Internal Server Error' }),
+      'The channel may have been created',
       `500 - Internal Server Error. ${MAY_BE_CREATED}`,
     ],
     [
       'does not claim a result when no answer came',
       () => new Error(api.REQUEST_TIMED_OUT_MESSAGE),
+      'The channel may have been created',
       `Request timed out. Check that Control API is reachable. ${MAY_BE_CREATED}`,
     ],
-  ])('%s', async (_label, error, text) => {
+  ])('%s', async (_label, error, title, text) => {
     vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [person('u1')] })
     vi.mocked(api.apiSend).mockRejectedValue(error())
     renderPage()
@@ -1610,6 +1643,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     await waitFor(() => expect(createButton()).toBeEnabled())
     fireEvent.click(createButton())
     expect(await screen.findByText(text)).toBeVisible()
+    expect(within(screen.getByRole('alert')).getByText(title)).toBeVisible()
     expect(posts()).toHaveLength(1)
     expect(mockPush).not.toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Remove Person u1' })).toBeVisible()
@@ -1623,21 +1657,31 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       409,
       'slack_email_permission_required',
       'The channel was not saved: its Slack app does not have the users:read.email permission, so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+      '"Everyone in Evenfire" needs a Slack app with the users:read.email permission. Add the permission, reinstall the app and save its bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+    ],
+    [
+      'a bot token Slack does not accept',
+      400,
+      'slack_bot_token_rejected',
+      "Slack rejected this channel's bot token: token_revoked.",
+      "Slack rejected this channel's bot token: token_revoked. Enter a valid bot token in the Provider step and save again.",
     ],
     [
       'a permission check without an answer',
       503,
       'slack_email_permission_check_unavailable',
       'control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
+      "Evenfire could not check whether this channel's Slack app has the users:read.email permission. Try again in a moment.",
     ],
-  ])('shows the server text of a create refused for %s', async (_case, status, code, error) => {
+  ])('says why a create was refused for %s', async (_case, status, code, error, text) => {
     vi.mocked(api.apiSend).mockRejectedValue(apiError(status, { code, error }))
     renderPage()
     await openAccessStep(fillSlack)
     fireEvent.click(createButton())
     fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
     // The whole text: nothing about a channel that may have been created.
-    expect(await screen.findByText(`${status} - ${error}`)).toBeVisible()
+    expect(await screen.findByText(text)).toBeVisible()
+    expect(within(screen.getByRole('alert')).getByText('The channel was not saved')).toBeVisible()
     expect(posts()).toHaveLength(1)
     expect(mockPush).not.toHaveBeenCalled()
     expect(screen.getByRole('radio', { name: EVERYONE })).toBeEnabled()

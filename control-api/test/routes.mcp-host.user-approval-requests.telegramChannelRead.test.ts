@@ -7,7 +7,7 @@ import { MockGateway } from './mockGateway.js'
 
 // The module mocks of routes.mcp-host.user-approval-requests.test.ts, except the
 // Telegram channel gate (workflowApprovalTelegramChannelGateService) and the
-// Telegram verification module (userCanAccessTelegramCommunicationChannel).
+// Telegram verification module (readTelegramCommunicationChannelAccess).
 // Both run for real against MockGateway here, so a failed CommunicationChannel
 // read reaches the resolve route the way it does in production.
 vi.mock('../src/services/userApprovalRequestService.js')

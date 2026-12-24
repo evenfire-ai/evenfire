@@ -464,7 +464,10 @@ describe('authorizeProviderMessage logs an answer that decides nothing', () => {
   async function authorizeWith(status: number, body: unknown) {
     const fetch = vi.fn(async () => new Response(JSON.stringify(body), { status }))
     vi.stubGlobal('fetch', fetch)
-    const result = await new RPCClient('http://mcp-host.test').authorizeProviderMessage(identity)
+    const result = await new RPCClient('http://mcp-host.test').authorizeProviderMessage(
+      identity,
+      null
+    )
     expect(fetch).toHaveBeenCalledTimes(1)
     return result
   }
