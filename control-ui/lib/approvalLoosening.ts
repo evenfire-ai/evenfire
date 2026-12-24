@@ -19,7 +19,6 @@
  * The per-tool section writes only `tools` and a first save's policy, and the
  * rest of this file is its rule. `looseningItemsConfirmed` is its step 6
  * check: every item at the write must be among the items the admin confirmed.
- * `sameLooseningItems` compares two lists as sets.
  *
  * `__tests__/approvalLoosening.oracle.test.ts` pins the tool rules to
  * mcp-host's own answers (mcp-host/test/fixtures/wire/mcp-host-approval-asks.json).
@@ -292,13 +291,6 @@ export function looseningItemsConfirmed(
 ): boolean {
   const keys = new Set(confirmed.map(itemKey))
   return atWrite.every(item => keys.has(itemKey(item)))
-}
-
-/** Whether two item lists hold the same items, by path and rule, in any order. */
-export function sameLooseningItems(a: LooseningItem[], b: LooseningItem[]): boolean {
-  const left = new Set(a.map(itemKey))
-  const right = new Set(b.map(itemKey))
-  return left.size === right.size && [...left].every(key => right.has(key))
 }
 
 /** owner null = anyone not listed; now 'cluster_default' only on a first save (Telegram, Slack, Teams). */

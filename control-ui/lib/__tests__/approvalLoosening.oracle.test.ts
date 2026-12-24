@@ -76,7 +76,6 @@ import {
   TOOL_LOOSENING_EXCEPTIONS,
   looseningItems,
   looseningItemsConfirmed,
-  sameLooseningItems,
 } from '../approvalLoosening'
 import { NATIVE_TOOLS } from '../approvalNativeTools'
 
@@ -1153,30 +1152,6 @@ describe('looseningItems, first save (spec §6.6)', () => {
         firstSave: true,
       })
     ).toEqual(expected)
-  })
-})
-
-describe('sameLooseningItems', () => {
-  const skip = { path: 'tools.shell_exec', rule: 'tool_to_skip' } as const
-  const custom = { path: 'tools.my_tool', rule: 'custom_row_unknown_default' } as const
-  const policy = { path: 'defaultPolicy', rule: 'policy_open_on_first_save' } as const
-
-  it('compares sets: order does not matter', () => {
-    expect(sameLooseningItems([skip, custom, policy], [policy, skip, custom])).toBe(true)
-    expect(sameLooseningItems([], [])).toBe(true)
-    expect(sameLooseningItems([skip, skip], [skip])).toBe(true)
-  })
-
-  it('differs on a missing or extra item, another rule, or another path', () => {
-    expect(sameLooseningItems([skip, custom], [skip])).toBe(false)
-    expect(sameLooseningItems([skip], [skip, custom])).toBe(false)
-    expect(sameLooseningItems([skip], [{ path: skip.path, rule: 'required_to_default' }])).toBe(
-      false
-    )
-    expect(sameLooseningItems([skip], [{ path: 'tools.http_request', rule: skip.rule }])).toBe(
-      false
-    )
-    expect(sameLooseningItems([skip], [])).toBe(false)
   })
 })
 
