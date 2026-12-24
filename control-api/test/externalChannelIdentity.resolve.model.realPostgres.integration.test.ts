@@ -105,7 +105,7 @@ const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const NUM_RUNS = 200
-const SCENARIO_RUNS = 300
+const SCENARIO_RUNS = 400
 const WORKSPACE = 'T0MODELWS'
 const HOST = 'host-model'
 const NS = 'channels'
@@ -204,6 +204,7 @@ type ModelIdentity = {
   origin: 'email' | 'code'
   active: boolean
   reason: DisableReason | null
+  endedAt: number
 }
 type ModelAccount = { key: Key; bot: Bot; userId: string; active: boolean; projected: boolean }
 // A row of external_channel_unmatched_senders: what one lookup found.
@@ -229,6 +230,8 @@ const EXPIRED = -1
 
 type Model = {
   users: Map<number, ModelUser>
+  // The users an administrator removed: they are excluded from the workspace.
+  excluded: Set<string>
   identities: ModelIdentity[]
   accounts: ModelAccount[]
   unmatched: ModelUnmatched[]
@@ -262,11 +265,26 @@ function keyIsBlocked(m: Model, key: Key): boolean {
   return !rows.some(row => row.active) && rows.some(row => row.reason !== null)
 }
 
-// The access check reads the channel (its grants) before the gate and the
-// user's host agents, which require an active user, after it.
+// The last person who held the key is excluded, however that link ended.
+function keyIsExcluded(m: Model, key: Key): boolean {
+  if (activeIdentity(m, key)) return false
+  const [last] = m.identities
+    .filter(row => row.key === key && row.reason !== null)
+    .sort((a, b) => b.endedAt - a.endedAt)
+  if (!last || !m.excluded.has(last.userId)) return false
+  m.branches.push(`excluded key ended by ${last.reason}`)
+  return true
+}
+
+// The access check reads the channel (its grants) before the gate. After it, it
+// reads the user's exclusions and host agents, which require an active user.
 function channelGrants(m: Model, bot: Bot, userId: string): boolean {
   const user = userById(m, userId)
   return m.channels.has(bot) && !!user && m.grants[bot].has(user.slot)
+}
+
+function userMayUseChannels(m: Model, userId: string): boolean {
+  return !!userById(m, userId)?.active && !m.excluded.has(userId)
 }
 
 function disableKey(m: Model, key: Key, reason: DisableReason): void {
@@ -274,6 +292,7 @@ function disableKey(m: Model, key: Key, reason: DisableReason): void {
     if (row.key === key && row.active) {
       row.active = false
       row.reason = reason
+      row.endedAt = ++m.clock
     }
   }
   for (const row of m.accounts) if (row.key === key && row.active) row.active = false
@@ -329,6 +348,7 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
   if (identity && userById(m, identity.userId)?.active) {
     return yield* finishModel(m, key, bot, identity.userId, false, true)
   }
+  if (keyIsExcluded(m, key)) return ACCESS_DENIED
   if (keyIsBlocked(m, key)) return NOT_FOUND
   const ownedAtRead = m.channels.has(bot)
   yield 'G'
@@ -345,7 +365,7 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
         return NOT_FOUND
       }
       const userId = row.matchedUserId!
-      if (!channelGrants(m, bot, userId) || !userById(m, userId)?.active) {
+      if (!channelGrants(m, bot, userId) || !userMayUseChannels(m, userId)) {
         m.branches.push('remembered match_denied')
         return ACCESS_DENIED
       }
@@ -408,17 +428,26 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
   }
   // The matched user's access read comes before the link transaction: a
   // denied match leaves only the remembered row.
-  if (!channelGrants(m, bot, matched.id)) {
+  if (!channelGrants(m, bot, matched.id) || m.excluded.has(matched.id)) {
+    if (m.excluded.has(matched.id)) m.branches.push('match of an excluded user')
     yield 'W'
     rememberLookup(m, key, bot, { outcome: 'match_denied', matchedUserId: matched.id, lookedUpAt })
     return ACCESS_DENIED
   }
   const active = activeIdentity(m, key)
   if (active) return yield* finishModel(m, key, bot, active.userId, false, false)
+  if (keyIsExcluded(m, key)) return ACCESS_DENIED
   if (m.identities.some(row => row.key === key && row.reason !== null)) return NOT_FOUND
   // One transaction writes the identity and the projected row of the channel.
   deleteUnmatchedOfKey(m, key)
-  m.identities.push({ key, userId: matched.id, origin: 'email', active: true, reason: null })
+  m.identities.push({
+    key,
+    userId: matched.id,
+    origin: 'email',
+    active: true,
+    reason: null,
+    endedAt: 0,
+  })
   if (!m.accounts.some(row => row.active && row.key === key && row.bot === bot)) {
     m.accounts.push({ key, bot, userId: matched.id, active: true, projected: true })
   }
@@ -435,11 +464,13 @@ function* finishModel(
 ): Generator<Gate, Outcome, void> {
   const grants = channelGrants(m, bot, userId)
   if (gatedRead) yield 'G'
-  if (!grants || !userById(m, userId)?.active) return ACCESS_DENIED
+  if (!grants || !userMayUseChannels(m, userId)) return ACCESS_DENIED
   if (stepOneHit) return { ok: true, userId }
   yield 'P'
   const identity = activeIdentity(m, key)
-  if (!identity || identity.userId !== userId) return NOT_FOUND
+  if (!identity || identity.userId !== userId) {
+    return keyIsExcluded(m, key) ? ACCESS_DENIED : NOT_FOUND
+  }
   if (!m.accounts.some(row => row.active && row.key === key && row.bot === bot)) {
     m.accounts.push({ key, bot, userId, active: true, projected: true })
   }
@@ -521,14 +552,22 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
       if (!user) return { applies: false }
       if (!user.active)
         return { applies: true, expected: { ok: false, error: 'link_session_not_found' } }
-      const bound = { ok: false as const, error: 'medium_identity_already_bound' }
       const active = activeIdentity(m, cmd.key)
+      if (m.excluded.has(user.id)) {
+        m.branches.push(`code of an excluded user on a ${active ? 'held' : 'free'} key`)
+        return { applies: true, expected: { ok: false, error: 'slack_target_not_found' } }
+      }
+      const bound = { ok: false as const, error: 'medium_identity_already_bound' }
       if (active && active.userId !== user.id) return { applies: true, expected: bound }
+      if (keyIsExcluded(m, cmd.key)) {
+        return { applies: true, expected: { ok: false, error: 'slack_target_not_found' } }
+      }
       const account = m.accounts.find(
         row => row.active && row.key === cmd.key && row.bot === cmd.bot
       )
       if (account && account.userId !== user.id) return { applies: true, expected: bound }
-      if (!active) {
+      if (active) active.origin = 'code'
+      else {
         const unlinked = [...m.identities]
           .reverse()
           .find(
@@ -545,6 +584,7 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
             origin: 'code',
             active: true,
             reason: null,
+            endedAt: 0,
           })
         }
         deleteUnmatchedOfKey(m, cmd.key)
@@ -561,8 +601,13 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
       return { applies: true, expected: { ok: true } }
     }
     case 'adminUnlink': {
-      if (!m.accounts.some(row => row.key === cmd.key && row.active)) return { applies: false }
-      disableKey(m, cmd.key, 'admin_removal')
+      const removed = m.accounts.find(row => row.key === cmd.key && row.active)
+      if (!removed) return { applies: false }
+      // The removal ends every link of the user in the workspace.
+      for (const row of m.identities.filter(r => r.userId === removed.userId && r.active)) {
+        disableKey(m, row.key, 'admin_removal')
+      }
+      m.excluded.add(removed.userId)
       return { applies: true, expected: null }
     }
     case 'userUnlink': {
@@ -1020,6 +1065,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         const removed = await disableVerifiedMediumAccount({
           userId: rows[0]!.user_id,
           accountId: rows[0]!.id,
+          removedBy: 'admin-fixture',
         })
         if (!removed) throw new Error('model_admin_unlink_disabled_nothing')
         return null
@@ -1092,6 +1138,10 @@ describeRealPostgres('External channel identity resolve, reference model (real P
               disabled_at IS NULL AS active
          FROM workflow_approval_medium_accounts ORDER BY created_at, id`
     )
+    const exclusions = await pool.query<{ userId: string; kind: string; scope: string | null }>(
+      `SELECT user_id AS "userId", scope_kind AS kind, provider_scope_id AS scope
+         FROM external_channel_exclusions WHERE reverted_at IS NULL`
+    )
     const unmatched = await pool.query<{
       communication_channel_ref: string
       provider_account_id: string
@@ -1117,6 +1167,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
          FROM external_channel_lookup_pauses`
     )
     return {
+      exclusions: exclusions.rows,
       pauses: pauses.rows.map(row => ({
         bot: BOT_OF_NAME[row.communication_channel_ref.slice(NS.length + 1)],
         medium: row.medium,
@@ -1158,13 +1209,18 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         )
       )
     return {
+      exclusions: [...m.excluded].map(userId => ({
+        userId,
+        kind: 'slack_workspace',
+        scope: WORKSPACE,
+      })),
       pauses: m.pauses.map(row => ({
         bot: row.bot,
         medium: 'slack',
         cause: row.cause,
         live: row.live,
       })),
-      identities: m.identities.map(row => ({ ...row })),
+      identities: m.identities.map(({ endedAt: _endedAt, ...row }) => row),
       accounts: m.accounts.map(row => ({ ...row })),
       unmatched: sortUnmatched(
         m.unmatched.map(row => ({
@@ -1184,7 +1240,8 @@ describeRealPostgres('External channel identity resolve, reference model (real P
   // Safety at rest: one active identity per key; no active row of a key bound
   // to another user than the key's active identity; no active row without an
   // active identity of its key (I2); no active identity of a missing or
-  // non-active user; no active email identity of a key that has an unlink.
+  // non-active user; no active identity of an excluded user; no active email
+  // identity of a key that has an unlink.
   async function identityInvariantViolations(): Promise<string[]> {
     const checks: Array<[string, string]> = [
       [
@@ -1214,6 +1271,13 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         `SELECT eci.id FROM external_channel_identities eci
            LEFT JOIN users u ON u.id = eci.user_id
           WHERE eci.disabled_at IS NULL AND (u.id IS NULL OR u.lifecycle_state <> 'active')`,
+      ],
+      [
+        'active identity of an excluded user',
+        `SELECT eci.id FROM external_channel_identities eci
+           JOIN external_channel_exclusions e
+             ON e.user_id = eci.user_id AND e.provider_scope_id = eci.provider_scope_id
+          WHERE eci.disabled_at IS NULL AND e.reverted_at IS NULL`,
       ],
       [
         'active email identity of a key that has an ended identity',
@@ -1268,6 +1332,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     env.usersInfoCalls = 0
     const model: Model = {
       users: new Map(),
+      excluded: new Set(),
       identities: [],
       accounts: [],
       unmatched: [],
@@ -1450,7 +1515,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     fc.record({ kind: fc.constant('deleteChannel' as const), bot: botArb }),
     // Applies only after a delete of the same channel.
     {
-      weight: 4,
+      weight: 8,
       arbitrary: fc.record({ kind: fc.constant('recreateChannel' as const), bot: botArb }),
     },
     fc.record({ kind: fc.constant('createUser' as const), slot: slotArb }),
@@ -1518,9 +1583,31 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       { messages: [firstMessage, firstMessage], companions: [] },
       ...rest,
     ])
+  // An administrator removes user 0 from key s1. Slack gives the same address for
+  // key s2, which is free, held by user 1, or ended by user 0 before that.
+  const confirmOf = (slot: number, key: Key): Round => ({
+    messages: [],
+    companions: [{ kind: 'codeConfirm', slot, bot: 'A', key }],
+  })
+  const removedRoundsArb: fc.Arbitrary<Round[]> = fc
+    .tuple(
+      fc.constantFrom<Round[]>(
+        [],
+        [confirmOf(1, 's2')],
+        [confirmOf(0, 's2'), { messages: [], companions: [{ kind: 'userUnlink', key: 's2' }] }]
+      ),
+      fc.array(roundArb, { maxLength: 3 })
+    )
+    .map(([otherKey, rest]) => [
+      confirmOf(0, 's1'),
+      ...otherKey,
+      { messages: [], companions: [{ kind: 'adminUnlink', key: 's1' }] },
+      { messages: [{ key: 's2', bot: 'A' }], companions: confirmOf(0, 's2').companions },
+      ...rest,
+    ])
   const grantsArb = fc.record({ A: fc.subarray([0, 1, 2]), B: fc.subarray([0, 1, 2]) })
-  // Many of the scenarios start with a sender whose email matches a user, and
-  // some with a paused channel.
+  // Many of the scenarios start with a sender whose email matches a user, some
+  // with a paused channel and some with a removed user.
   const scenarioArb: fc.Arbitrary<Scenario> = fc.oneof(
     {
       weight: 1,
@@ -1529,6 +1616,15 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         grants: grantsArb,
         providerEmail: fc.record({ s1: providerEmailArb, s2: providerEmailArb }),
         rounds: pausedRoundsArb,
+      }),
+    },
+    {
+      weight: 1,
+      arbitrary: fc.record({
+        initialSlots: fc.constant<number[]>([0, 1]),
+        grants: fc.constant<Scenario['grants']>({ A: [0, 1], B: [0, 1] }),
+        providerEmail: fc.record({ s1: providerEmailArb, s2: fc.constant(slotEmail(0)) }),
+        rounds: removedRoundsArb,
       }),
     },
     {
@@ -1543,7 +1639,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     {
       weight: 3,
       arbitrary: fc.record({
-        initialSlots: fc.constant([0, 1]),
+        initialSlots: fc.constant<number[]>([0, 1]),
         grants: grantsArb,
         providerEmail: fc.record({
           s1: fc.constant('MEMBER0@fixture.example.test'),
@@ -1606,6 +1702,11 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       'remembered match_denied with access now',
       'stale no_user_match',
       'stale match_denied',
+      'match of an excluded user',
+      'excluded key ended by admin_removal',
+      'excluded key ended by user_unlink',
+      'code of an excluded user on a held key',
+      'code of an excluded user on a free key',
     ]
     expect(exercised.filter(name => !(coverage.get(name)! > 0))).toEqual([])
   }, 900_000)
@@ -1967,7 +2068,11 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     ids: { identityId: string; accountId: string }
   ): Promise<unknown> {
     if (disabler === 'admin unlink') {
-      return disableVerifiedMediumAccount({ userId, accountId: ids.accountId })
+      return disableVerifiedMediumAccount({
+        userId,
+        accountId: ids.accountId,
+        removedBy: 'admin-fixture',
+      })
     }
     if (disabler === 'user unlink') {
       return disableVerifiedMediumAccountWithTelegramAssociations({

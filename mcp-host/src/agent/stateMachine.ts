@@ -1432,8 +1432,9 @@ export class AgentStateMachine extends EventEmitter {
 
   /**
    * Issue #1640 (X11, R74/R80/R82/R85/R88): scoped reconciliation when a
-   * provider identity is unlinked (404 -> workspace/target-wide), loses access
-   * to one channel (403 -> channel-scoped), or relinks to a new linkedUserId.
+   * provider identity is unlinked (404 -> workspace/target-wide), is refused
+   * access (403 -> channel-scoped, also when an administrator excluded the
+   * person from every channel), or relinks to a new linkedUserId.
    *
    * Strict non-dispatching order (the steps keep their earlier numbers; the
    * per-target step is step 4):

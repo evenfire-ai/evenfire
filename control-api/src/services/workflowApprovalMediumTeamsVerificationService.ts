@@ -190,7 +190,15 @@ export async function listTeamsApprovalTargets(params: {
   const items = channels
     .flatMap(channel => {
       const target = projectTarget(channel)
-      if (!target || checkCommunicationChannelAccess(channel.spec, subject) !== null) return []
+      if (
+        !target ||
+        checkCommunicationChannelAccess(channel.spec, subject, {
+          medium: 'teams',
+          providerScopeId: target.providerWorkspaceId,
+        }) !== null
+      ) {
+        return []
+      }
       return [target]
     })
     .sort(
@@ -216,7 +224,12 @@ export async function resolveTeamsProviderEventTarget(params: {
   const target = projectTarget(channel)
   if (!target) throw new Error('teams_target_not_ready')
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  if (checkCommunicationChannelAccess(channel.spec, subject) !== null) {
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'teams',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('teams_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('teams_target_not_found')
@@ -237,7 +250,12 @@ export async function resolveTeamsCommunicationChannelTarget(params: {
   const target = projectTarget(channel)
   if (!target) throw new Error('teams_target_not_ready')
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  if (checkCommunicationChannelAccess(channel.spec, subject) !== null) {
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'teams',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('teams_target_not_found')
   }
   return target
@@ -257,6 +275,7 @@ export async function readAccessibleTeamsChannel(params: {
   hostRef: string
   channelName: string
   channelNamespace: string
+  providerScopeId: string | null
 }): Promise<CommunicationChannelResource | null> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
@@ -267,7 +286,11 @@ export async function readAccessibleTeamsChannel(params: {
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return null
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return checkCommunicationChannelAccess(channel.spec, subject) === null ? channel : null
+  const refusal = checkCommunicationChannelAccess(channel.spec, subject, {
+    medium: 'teams',
+    providerScopeId: params.providerScopeId,
+  })
+  return refusal === null ? channel : null
 }
 
 /**

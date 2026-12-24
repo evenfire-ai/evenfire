@@ -3,6 +3,11 @@ import {
   checkCommunicationChannelAccess,
   readCommunicationChannelAccessMode,
 } from './communicationChannelAccess.js'
+import {
+  type ActiveExternalChannelExclusion,
+  type ExternalChannelReceivingScope,
+  readActiveExclusionsByUser,
+} from './externalChannelExclusions.js'
 
 /**
  * The most people with one agent a channel directory answers for. The access
@@ -13,17 +18,18 @@ export const CHANNEL_DIRECTORY_MAX_PEOPLE = 5_000
 
 type CandidateTeam = { id: string; name: string; hasAgent: boolean }
 
-/** An active person who has the agent, with every active team of theirs. */
+/** An active person who has the agent, with every active team and exclusion of theirs. */
 export type ChannelDirectoryCandidate = {
   id: string
   email: string
   name: string | null
   displayName: string | null
   teams: CandidateTeam[]
+  exclusions: readonly ActiveExternalChannelExclusion[]
 }
 
 /** A person the access rule lets use the channel, with the teams a directory may show. */
-export type ChannelDirectoryMember = Omit<ChannelDirectoryCandidate, 'teams'> & {
+export type ChannelDirectoryMember = Omit<ChannelDirectoryCandidate, 'teams' | 'exclusions'> & {
   teams: Array<{ id: string; name: string }>
 }
 
@@ -31,7 +37,8 @@ export type ChannelDirectoryMember = Omit<ChannelDirectoryCandidate, 'teams'> & 
  * Every active person who has the agent, directly or through an active
  * membership of a team that has it: the people for whom
  * `loadCommunicationChannelAccessSubject` finds the agent, read in one
- * statement. `null` when more than `CHANNEL_DIRECTORY_MAX_PEOPLE` have it.
+ * statement. `null` when more than `CHANNEL_DIRECTORY_MAX_PEOPLE` have it. Their
+ * exclusions come from a second statement.
  */
 export async function loadChannelDirectoryCandidates(
   agentName: string,
@@ -80,17 +87,25 @@ export async function loadChannelDirectoryCandidates(
     [agentName, CHANNEL_DIRECTORY_MAX_PEOPLE + 1]
   )
   if (result.rows.length > CHANNEL_DIRECTORY_MAX_PEOPLE) return null
-  return result.rows as ChannelDirectoryCandidate[]
+  const people = result.rows as Array<Omit<ChannelDirectoryCandidate, 'exclusions'>>
+  const exclusions = await readActiveExclusionsByUser(
+    db,
+    people.map(person => person.id)
+  )
+  return people.map(person => ({ ...person, exclusions: exclusions.get(person.id) ?? [] }))
 }
 
 /**
- * The candidates the channel's access rule includes. Each person's teams are
+ * The candidates the channel's access rule includes, for messages that come from
+ * `receiving`: the workspace or tenant of the person who asks, since a channel
+ * may not say its own. Each person's teams are
  * reduced to the ones that give access to this channel: the listed teams of a
  * `members` channel, the teams that have the agent on a `workspace` channel.
  */
 export function selectChannelDirectoryMembers(
   spec: unknown,
   hostRef: string,
+  receiving: ExternalChannelReceivingScope,
   candidates: readonly ChannelDirectoryCandidate[]
 ): ChannelDirectoryMember[] {
   const agentNames = new Set([hostRef])
@@ -100,20 +115,25 @@ export function selectChannelDirectoryMembers(
   const teamIncluded = (team: CandidateTeam): boolean =>
     workspaceMode
       ? team.hasAgent
-      : checkCommunicationChannelAccess(spec, {
-          userId: '',
-          agentNames,
-          teamIds: new Set([team.id]),
-        }) === null
+      : checkCommunicationChannelAccess(
+          spec,
+          { userId: '', agentNames, teamIds: new Set([team.id]), exclusions: [] },
+          receiving
+        ) === null
 
   return candidates
     .filter(
       candidate =>
-        checkCommunicationChannelAccess(spec, {
-          userId: candidate.id,
-          agentNames,
-          teamIds: new Set(candidate.teams.map(team => team.id)),
-        }) === null
+        checkCommunicationChannelAccess(
+          spec,
+          {
+            userId: candidate.id,
+            agentNames,
+            teamIds: new Set(candidate.teams.map(team => team.id)),
+            exclusions: candidate.exclusions,
+          },
+          receiving
+        ) === null
     )
     .map(candidate => ({
       id: candidate.id,

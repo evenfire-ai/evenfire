@@ -307,6 +307,20 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
     return id
   }
 
+  /** An active exclusion, or a reverted one, as the administrator page writes them. */
+  async function exclude(
+    userId: string,
+    kind: 'all_channels' | 'slack_workspace' | 'teams_tenant' | 'telegram',
+    providerScopeId: string | null = null,
+    reverted = false
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO external_channel_exclusions (user_id, scope_kind, provider_scope_id, reverted_at)
+       VALUES ($1, $2, $3, CASE WHEN $4::boolean THEN now() END)`,
+      [userId, kind, providerScopeId, reverted]
+    )
+  }
+
   async function linkSlack(userId: string, account = SENDER): Promise<void> {
     await pool.query(
       `INSERT INTO external_channel_identities
@@ -755,6 +769,40 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
       }
     })
 
+    it('leaves out the people excluded from where the question comes from, and only them', async () => {
+      const slack = TEAMS_FIXTURE.slackWorkspaceId
+      const people: Record<string, string> = {}
+      for (const name of ['all', 'here', 'other-workspace', 'tenant', 'telegram', 'reverted']) {
+        people[name] = await person({ email: `${name}@example.test`, agent: false })
+      }
+      const holders = await team('Holders', { agent: true, members: Object.values(people) })
+      const alone = await person({ email: 'alone@example.test', agent: false })
+      const onlyExcluded = await team('Only excluded', { agent: true, members: [alone] })
+      await exclude(people['all']!, 'all_channels')
+      await exclude(people['here']!, 'slack_workspace', slack)
+      await exclude(alone, 'slack_workspace', slack)
+      await exclude(people['other-workspace']!, 'slack_workspace', 'T0OTHERWORKSPACE')
+      await exclude(people['tenant']!, 'teams_tenant', 'aaaaaaaa-0000-4000-8000-000000000001')
+      await exclude(people['telegram']!, 'telegram')
+      await exclude(people['reverted']!, 'slack_workspace', slack, true)
+
+      const stillIn = ['asker', 'other-workspace', 'reverted', 'telegram', 'tenant']
+      for (const mode of ['workspace', 'members']) {
+        setAccess({ mode, users: [ASKER, people['here']], teams: [holders, onlyExcluded] })
+        expect(await includedEmails(), mode).toEqual(stillIn.map(name => `${name}@example.test`))
+        expect((await ask({ list: 'teams' })).body.teams, mode).toEqual([{ name: 'Holders' }])
+      }
+    })
+
+    it('refuses an excluded person who asks', async () => {
+      expect((await ask()).status).toBe(200)
+      await exclude(ASKER, 'slack_workspace', TEAMS_FIXTURE.slackWorkspaceId)
+      expect((await ask()).status).toBe(403)
+      // The access rule ran, so the refusal is not a missing link.
+      expect(statementsLike(/FROM external_channel_exclusions/)).toHaveLength(1)
+      expect(statementsLike(CANDIDATES)).toEqual([])
+    })
+
     it('does not read a leftover list on a workspace channel', async () => {
       await person({ email: 'unlisted@example.test' })
       setAccess({ mode: 'workspace', users: [ASKER], teams: [] })
@@ -820,6 +868,7 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
         excluded: 0,
         workspace: 0,
         members: 0,
+        byAdministrator: 0,
         refusedAskers: 0,
         otherAgentTeams: 0,
       }
@@ -837,6 +886,11 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
           await linkSlack(id, `U0PERSON${index}`)
           if (chance(0.35)) await grant(id)
           if (chance(0.2)) await grant(id, OTHER_HOST)
+          if (chance(0.1)) await exclude(id, 'all_channels')
+          if (chance(0.1)) {
+            await exclude(id, 'slack_workspace', TEAMS_FIXTURE.slackWorkspaceId, chance(0.3))
+          }
+          if (chance(0.1)) await exclude(id, 'slack_workspace', 'T0OTHERWORKSPACE')
           if (chance(0.15)) await retire(id)
         }
         const teams: string[] = []
@@ -860,7 +914,12 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
         const included: number[] = []
         for (const [index, id] of people.entries()) {
           const subject = await loadCommunicationChannelAccessSubject(id)
-          if (checkCommunicationChannelAccess(spec, subject) === null) included.push(index)
+          const refusal = checkCommunicationChannelAccess(spec, subject, {
+            medium: 'slack',
+            providerScopeId: TEAMS_FIXTURE.slackWorkspaceId,
+          })
+          if (refusal === null) included.push(index)
+          if (refusal === 'excluded') seen.byAdministrator += 1
         }
         seen.included += included.length
         seen.excluded += people.length - included.length
@@ -884,6 +943,7 @@ describeRealPostgres('channel directory route (real PostgreSQL)', () => {
       expect(seen.members).toBeGreaterThan(2)
       expect(seen.included).toBeGreaterThan(30)
       expect(seen.excluded).toBeGreaterThan(30)
+      expect(seen.byAdministrator).toBeGreaterThan(10)
       expect(seen.refusedAskers).toBeGreaterThan(10)
       expect(seen.otherAgentTeams).toBeGreaterThan(10)
     })

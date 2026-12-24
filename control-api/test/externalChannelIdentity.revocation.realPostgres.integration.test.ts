@@ -12,6 +12,7 @@ import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
 import { EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS } from '../src/services/advisoryLockClasses.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
+import { revertExclusion } from '../src/services/externalChannelExclusionService.js'
 import { lockExternalChannelIdentityKey } from '../src/services/externalChannelIdentityKeyLock.js'
 import {
   disableIdentityByIdForUser,
@@ -176,6 +177,12 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
   function adminApp() {
     const instance = express()
     instance.use(express.json())
+    instance.use((req, _res, next) => {
+      ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = {
+        sub: 'administrator-fixture',
+      }
+      next()
+    })
     instance.use(createAdminUsersRouter(gateway))
     return instance
   }
@@ -596,6 +603,18 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
     return { userId, ref, identityId: identity!.id }
   }
 
+  /** Reverts the one active exclusion that an administrator's removal left on the member. */
+  async function revertOnlyExclusion(userId: string) {
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT id FROM external_channel_exclusions WHERE user_id = $1 AND reverted_at IS NULL`,
+      [userId]
+    )
+    expect(rows).toHaveLength(1)
+    await expect(
+      revertExclusion({ userId, exclusionId: rows[0]!.id, revertedBy: 'administrator-fixture' })
+    ).resolves.toBe(true)
+  }
+
   /** The ISO 8601 creation time of one identity row, as the lists return it. */
   async function identityCreatedAt(identityId: string): Promise<string> {
     const { rows } = await pool.query<{ created_at: Date }>(
@@ -889,11 +908,16 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
 
   describe('delete by identity id', () => {
     it.each([
-      ['user_unlink', 'the person'],
-      ['admin_removal', 'the administrator'],
+      ['user_unlink', 'the person', { status: 404, error: 'medium_account_not_found' }],
+      // The administrator's removal also excludes the person from the workspace.
+      [
+        'admin_removal',
+        'the administrator',
+        { status: 403, error: 'communication_channel_access_denied' },
+      ],
     ] as const)(
       'ends the identity with %s when %s deletes it; no account row changes and the key stays ended',
-      async reason => {
+      async (reason, _who, refusal) => {
         const { userId: ana, identityId } = await identityLeftByChannelDeletion('ana@example.test')
         const rowsBefore = await accountSnapshot()
         expect(rowsBefore).toHaveLength(1)
@@ -918,7 +942,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
         slack.email = 'ana@example.test'
         addChannel('slack-c', [ana])
         const lookups = { auth: slack.authCalls, usersInfo: slack.usersInfoCalls }
-        await expect(resolve('slack-c')).resolves.toMatchObject({ status: 404 })
+        await expect(resolve('slack-c')).resolves.toEqual({ ok: false, ...refusal })
         expect({ auth: slack.authCalls, usersInfo: slack.usersInfoCalls }).toEqual(lookups)
         expect((await identities()).map(row => row.active)).toEqual([false])
       }
@@ -1038,9 +1062,14 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
         .delete(`/admin/users/${ana}/workflow-approval-mediums/identities/${identityId}`)
         .expect(204)
 
-      // Another person links the same key with a code after the removal.
+      // Another person links the same key with a code, which works only after
+      // the exclusion that the removal left is reverted.
       const bob = await insertUser('bob@example.test')
       addChannel('slack-b', [bob])
+      const afterRemoval = await identities()
+      expect(await codeLink(bob, 'slack-b')).toEqual({ ok: false, error: 'slack_target_not_found' })
+      expect(await identities()).toEqual(afterRemoval)
+      await revertOnlyExclusion(ana)
       expect(await codeLink(bob, 'slack-b')).toMatchObject({ ok: true })
       const rowsBefore = await accountSnapshot()
 
@@ -1092,6 +1121,7 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
             userId: ana,
             identityId,
             reason: 'admin_removal',
+            removedBy: 'admin-fixture',
           })
           // Witness: the delete read the identity and stopped at the key lock.
           await vi.waitFor(
@@ -1339,14 +1369,19 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       addChannel('slack-a', [ana])
       expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
       const anaRow = await accountIdOn(ana, `${NS}/slack-a`)
-      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: anaRow })).resolves.toBe(
-        true
-      )
+      await expect(
+        disableVerifiedMediumAccount({ userId: ana, accountId: anaRow, removedBy: 'admin-fixture' })
+      ).resolves.toBe(true)
 
-      // Another person links the key, and that person's channel is then deleted,
-      // so no active row of the key remains.
+      // Another person links the key once the exclusion that the removal left is
+      // reverted, and that person's channel is then deleted, so no active row of
+      // the key remains.
       const bob = await insertUser('bob@example.test')
       const refB = addChannel('slack-b', [bob])
+      const afterRemoval = await identities()
+      expect(await codeLink(bob, 'slack-b')).toEqual({ ok: false, error: 'slack_target_not_found' })
+      expect(await identities()).toEqual(afterRemoval)
+      await revertOnlyExclusion(ana)
       expect(await codeLink(bob, 'slack-b')).toMatchObject({ ok: true })
       channels.delete(refB)
       await expect(disableCommunicationChannelAccounts(refB)).resolves.toBe(1)
@@ -1677,9 +1712,9 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       const rowId = await accountIdOn(ana, ref)
       await rememberUserPreferredAccount(ana, rowId)
 
-      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
-        true
-      )
+      await expect(
+        disableVerifiedMediumAccount({ userId: ana, accountId: rowId, removedBy: 'admin-fixture' })
+      ).resolves.toBe(true)
 
       expect(await fullIdentityRows()).toEqual([
         expect.objectContaining({
@@ -1800,9 +1835,9 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       })
       await rememberUserPreferredAccount(ana, rowId)
 
-      await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
-        true
-      )
+      await expect(
+        disableVerifiedMediumAccount({ userId: ana, accountId: rowId, removedBy: 'admin-fixture' })
+      ).resolves.toBe(true)
 
       expect(await fullIdentityRows()).toEqual([
         expect.objectContaining({
@@ -1944,9 +1979,13 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
           [ana, rowId]
         )
 
-        await expect(disableVerifiedMediumAccount({ userId: ana, accountId: rowId })).resolves.toBe(
-          true
-        )
+        await expect(
+          disableVerifiedMediumAccount({
+            userId: ana,
+            accountId: rowId,
+            removedBy: 'admin-fixture',
+          })
+        ).resolves.toBe(true)
 
         const row = await pool.query<{ disabled_at: Date | null }>(
           `SELECT disabled_at FROM workflow_approval_medium_accounts WHERE id = $1`,
@@ -2093,12 +2132,27 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
       void raceRef
     })
 
-    it.each(['user_unlink', 'admin_removal'] as const)(
-      'Teams key ended by %s treats a mixed-case object id as the same key, refuses with 404 and no lookup, and a new code links it',
-      async reason => {
+    it.each([
+      ['user_unlink', 404, 'medium_account_not_found', 'a new code links it'],
+      [
+        'admin_removal',
+        403,
+        'communication_channel_access_denied',
+        'a new code links it once the exclusion is reverted',
+      ],
+    ] as const)(
+      'Teams key ended by %s treats a mixed-case object id as the same key, refuses with %i %s and no lookup, and %s',
+      async (reason, status, error, _nextLink) => {
         const ana = await insertUser(`r172-${reason}@example.test`)
         addTeamsChannel(TEAMS_FIXTURE.teamsChannelName, { users: [ana] })
-        await insertTeamsIdentity(ana, { reason, origin: 'code' })
+        const identityId = await insertTeamsIdentity(ana, { origin: 'code' })
+        await expect(
+          disableIdentityByIdForUser(
+            reason === 'admin_removal'
+              ? { userId: ana, identityId, reason, removedBy: 'administrator-fixture' }
+              : { userId: ana, identityId, reason }
+          )
+        ).resolves.toBe(true)
         let reads = 0
         beforeGetResource = () => {
           reads += 1
@@ -2109,19 +2163,27 @@ describeRealPostgres('External channel identity revocation (real PostgreSQL)', (
             objectId: TEAMS_OBJECT_ID.toUpperCase(),
             channelName: TEAMS_FIXTURE.teamsChannelName,
           })
-        ).resolves.toEqual({ ok: false, status: 404, error: 'medium_account_not_found' })
+        ).resolves.toEqual({ ok: false, status, error })
         expect(reads).toBe(0)
         const beforeLink = await fullIdentityRows()
         expect(beforeLink).toHaveLength(1)
         expect(beforeLink[0]).toMatchObject({ active: false, disabled_reason: reason })
 
         beforeGetResource = null
-        await expect(
+        const linkByCode = () =>
           teamsCodeLink(ana, {
             objectId: TEAMS_OBJECT_ID.toUpperCase(),
             channelName: TEAMS_FIXTURE.teamsChannelName,
           })
-        ).resolves.toMatchObject({ ok: true })
+        if (reason === 'admin_removal') {
+          await expect(linkByCode()).resolves.toEqual({
+            ok: false,
+            error: 'teams_target_not_found',
+          })
+          expect(await fullIdentityRows()).toEqual(beforeLink)
+          await revertOnlyExclusion(ana)
+        }
+        await expect(linkByCode()).resolves.toMatchObject({ ok: true })
         const afterLink = await fullIdentityRows()
         expect(afterLink.filter(row => row.active)).toEqual([
           expect.objectContaining({

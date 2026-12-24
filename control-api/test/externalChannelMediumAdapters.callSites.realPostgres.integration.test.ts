@@ -425,6 +425,12 @@ describeRealPostgres('external channel medium adapter call sites (real PostgreSQ
       )
     )
     instance.use(createExternalWorkflowApprovalMediumsRouter(recordedGateway))
+    instance.use((req, _res, next) => {
+      ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = {
+        sub: 'administrator-fixture',
+      }
+      next()
+    })
     instance.use(createAdminUsersRouter(recordedGateway))
     instance.use(createInternalWorkflowApprovalReaderRouter(recordedGateway))
     instance.use(

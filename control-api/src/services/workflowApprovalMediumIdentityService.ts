@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { excludeMember, workspaceExclusionScope } from './externalChannelExclusionService.js'
+import type { ExternalChannelExclusionScope } from './externalChannelExclusions.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import {
   disableExternalChannelIdentityKey,
@@ -376,7 +378,7 @@ export async function disableIdentityKeyOfAccount(
     key: ExternalChannelIdentityKey
     userId: string
     accountId: string
-    reason: 'user_unlink' | 'admin_removal'
+    reason: 'user_unlink'
   }
 ): Promise<Awaited<ReturnType<typeof disableExternalChannelIdentityKey>> | null> {
   const { adapter, key } = params
@@ -398,50 +400,70 @@ export async function disableIdentityKeyOfAccount(
   return disableExternalChannelIdentityKey(db, adapter, key, params.reason)
 }
 
+type MediumAccountKeyRow = {
+  medium: string
+  providerWorkspaceId: string | null
+  providerUserId: string
+  providerDirectoryUserId: string | null
+}
+
+/**
+ * What an administrator excludes the member from by removing this account row,
+ * or null for a row that excludes from nothing: a medium that is not an External
+ * channel, a Slack row without a workspace, a Teams row without a directory id.
+ */
+function exclusionScopeOfAccount(row: MediumAccountKeyRow): ExternalChannelExclusionScope | null {
+  if (row.medium === 'telegram') return { kind: 'telegram' }
+  const adapter = externalChannelMediumAdapterFor(row.medium)
+  const key = adapter?.identityKey(row)
+  return adapter && key ? workspaceExclusionScope(adapter.medium, key.providerScopeId) : null
+}
+
+/**
+ * The removal of an account by an administrator. A Slack or Teams account
+ * excludes the member from its workspace or tenant, a Telegram account from
+ * Telegram, and every link the member has there ends. A row that excludes from
+ * nothing is only disabled. False, with nothing written, when the account is
+ * not an active one of the member by the time it is locked.
+ */
 export async function disableVerifiedMediumAccount(params: {
   userId: string
   accountId: string
+  removedBy: string
 }): Promise<boolean> {
+  // This read takes no lock: it only gives the scope. The member and the keys
+  // have to be locked before the row, which is then read again.
+  const selected = await pool.query(
+    `SELECT medium,
+            provider_workspace_id AS "providerWorkspaceId",
+            provider_user_id AS "providerUserId",
+            provider_directory_user_id AS "providerDirectoryUserId"
+       FROM workflow_approval_medium_accounts
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+      LIMIT 1`,
+    [params.accountId, params.userId]
+  )
+  const row = selected.rows[0] as MediumAccountKeyRow | undefined
+  if (!row) return false
+  const scope = exclusionScopeOfAccount(row)
+  if (scope) {
+    const result = await excludeMember({
+      userId: params.userId,
+      scope,
+      createdBy: params.removedBy,
+      isStillLinked: async db => {
+        const active = await db.query(
+          `SELECT 1
+             FROM workflow_approval_medium_accounts
+            WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
+          [params.accountId, params.userId]
+        )
+        return (active.rowCount ?? 0) > 0
+      },
+    })
+    return result.kind === 'excluded'
+  }
   return withTransaction(async db => {
-    // An admin unlink of an identity-medium row removes the key: its identity
-    // (`admin_removal`) and every active row of the key. This read takes no
-    // lock: it only gives the key, which has to be locked before the row.
-    const selected = await db.query(
-      `SELECT medium,
-              provider_workspace_id AS "providerWorkspaceId",
-              provider_user_id AS "providerUserId",
-              provider_directory_user_id AS "providerDirectoryUserId"
-         FROM workflow_approval_medium_accounts
-        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
-        LIMIT 1`,
-      [params.accountId, params.userId]
-    )
-    const row = selected.rows[0] as
-      | {
-          medium: string
-          providerWorkspaceId: string | null
-          providerUserId: string
-          providerDirectoryUserId: string | null
-        }
-      | undefined
-    const adapter = row ? externalChannelMediumAdapterFor(row.medium) : null
-    const key = adapter
-      ? adapter.identityKey({
-          providerWorkspaceId: row!.providerWorkspaceId,
-          providerUserId: row!.providerUserId,
-          providerDirectoryUserId: row!.providerDirectoryUserId,
-        })
-      : null
-    if (adapter && key) {
-      const disabledRows = await disableIdentityKeyOfAccount(db, {
-        adapter,
-        key,
-        userId: params.userId,
-        accountId: params.accountId,
-        reason: 'admin_removal',
-      })
-      return disabledRows !== null
-    }
     const result = await db.query(
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = NOW(), updated_at = NOW()

@@ -617,7 +617,9 @@ scope from `auth.test`, and Slack's `users.info` returns no email without it.
 Email linking replaces `verify` for new people. The code link
 ([Confirm your Slack identity](#confirm-your-slack-identity)) remains for a
 person whose Slack email differs from their Evenfire email, for a Slack guest,
-and for a person whose link was removed.
+and for a person who removed their own link. A person whose link an administrator
+removed is excluded from the workspace and cannot link until an administrator
+[reverts the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
 Email linking trusts the email that Slack reports for the account. Whoever
 controls that email in your Slack workspace, its Owners and Admins, SCIM
@@ -638,12 +640,16 @@ with a code is not checked.
 
 A link also ends when someone removes it. The person removes their
 own Slack link in the Profile UI, page **Social channels**, with **Delete
-connection**. An administrator removes it in the Control UI, under **Users &
-Teams**, on the user's page, tab **Linked accounts**, with **Revoke**. Either
-removal ends the link for every conversation of that Slack workspace. Retiring the user
-ends their links as well. Email linking does not link a Slack account again
-after its link ended in any of these ways; the person can link it again with a
-code.
+connection**, which ends the link for every conversation of that Slack
+workspace. Retiring the user ends their links as well. Email linking does not
+link a Slack account again after its link ended in either of these ways; it can
+be linked again with a code.
+
+An administrator removes it in the Control UI, under **Users & Teams**, on the
+user's page, tab **Linked accounts**, with **Revoke**. That ends every link the
+person has in the Slack workspace and excludes the person from it: neither the
+email nor a code links them again until an administrator
+[reverts the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
 Deleting a communication channel does not end a link. The link's conversations
 on that channel are removed, and the person's next message through another
@@ -709,7 +715,9 @@ every channel of that workspace that the user can use. For each link written by
 email, control-api logs `slack email link created` with the user (`userId`) and
 the workspace (`providerScopeId`), for as long as your logs are kept. Revoke
 each of those links in the Control UI, under **Users & Teams**, on the user's
-page, tab **Linked accounts**, with **Revoke**.
+page, tab **Linked accounts**, with **Revoke**. It also excludes the person from
+the workspace: to let them link again with a code,
+[revert the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
 A channel without the scope also behaves differently in these ways:
 
@@ -753,8 +761,9 @@ The release notes give the order for the rest of the upgrade:
 ## Confirm your Slack identity
 
 **Do this before trying to chat if email linking cannot link you**: your Slack
-email differs from your Evenfire email, your Slack account is a guest, or you or
-an administrator removed the link. Where email linking is off, because the Slack
+email differs from your Evenfire email, your Slack account is a guest, or you
+removed the link. If an administrator removed it, ask them to let you in again
+first. Where email linking is off, because the Slack
 app does not have the `users:read.email` scope, everyone does this. Anyone else
 just writes to the app: the first message links them. Until a sender
 is linked, the agent answers nothing. `channel-reader` calls
@@ -887,8 +896,11 @@ or does not arrive in time is left out, and the message is answered without it.
 
 **Who can use this channel.** When someone asks, the agent lists the people or
 the teams that can use the channel, or looks for one of them by name. The list
-holds only people who have this agent and whom the channel admits. It gives names
-and, for each person, up to 5 of their teams. Emails are given only when someone
+holds only people who have this agent and whom the channel admits, without those
+an administrator
+[excluded](manage-users-and-teams.md#agent-access-through-external-channels) from
+the workspace or from all channels. It gives names and, for each person, up to 5
+of their teams. Emails are given only when someone
 asks for an email. About anyone else the agent says that it has no information in
 this channel, and does not say whether that person exists. The person who asks
 needs an active link and access to the channel at that moment.
@@ -1548,7 +1560,7 @@ you catch a wrong Request URL.
 | Retrying in Slack changes nothing                                                                | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Nothing arrives at all                                                                           | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Slack cannot verify the Request URL                                                              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `Ignoring unauthorized slack message`                                                            | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, add them on the channel's page or, if it is open to everyone, give them the agent on the agent's page.                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `Ignoring unauthorized slack message`                                                            | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the person removed their own link, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when an administrator removed the link or excluded the person, [revert the exclusion](manage-users-and-teams.md#agent-access-through-external-channels); when the linked user may not use this channel, add them on the channel's page or, if it is open to everyone, give them the agent on the agent's page.                                                                                                                                                                                                                                                                                           |
 | The sender gets "Messages and button clicks sent here are not reaching the assistant right now." | `channel-reader` could not find out whether the sender is authorized, so it did not process the message; the sender has to send it again. Slack shows the notice only to the sender, at most once a minute in each conversation. The log has `provider_authorization_undecided`, with the cause in an earlier line: `provider_authorization_failed` (no usable answer from mcp-host), `provider_authorization_not_ok` (with the HTTP status), or `provider_authorization_body_undecided` (mcp-host answered without a decision: read the mcp-host log). When the sender is not linked yet, check the email lookup too: the channel lacks `users:read.email` (its edit page names the scope), or control-api logs `slack email lookup failed` with the reason in `providerError`                                                                                                                                                                                     |
 | App answers only when tagged                                                                     | In a channel or group DM the app answers a message that mentions it, or a reply in a thread it follows alone. In a thread another of our apps also follows, or in a message that names another bot, mention the app.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Missing message events                                                                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |

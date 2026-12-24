@@ -114,6 +114,10 @@ vi.mock('../src/db.js', () => ({
         consumedRefreshJtis.add(jti)
         return { rows: [{ jti }], rowCount: 1 }
       }
+      // No Telegram account belongs to an excluded member.
+      if (/JOIN external_channel_exclusions/.test(text)) {
+        return { rows: [{ excluded: false }], rowCount: 1 }
+      }
       return { rows: [], rowCount: 0 }
     }),
     connect: vi.fn(),

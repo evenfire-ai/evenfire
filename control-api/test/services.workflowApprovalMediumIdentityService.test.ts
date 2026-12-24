@@ -400,15 +400,25 @@ describe('workflowApprovalMediumIdentityService', () => {
         ],
         rowCount: 1,
       } as any)
-      // disable runs inside withTransaction: the identity-medium row read finds
-      // no active account (a Telegram account keeps the one-row disable) ...
-      .mockResolvedValueOnce({ rows: [], rowCount: 0 } as any)
+      // The disable reads the row first: its medium is not an External channel,
+      // so only this row is disabled ...
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            medium: 'discord',
+            providerWorkspaceId: 'guild-1',
+            providerUserId: '123456',
+            providerDirectoryUserId: null,
+          },
+        ],
+        rowCount: 1,
+      } as any)
       // ... UPDATE the account (rowCount 1) ...
       .mockResolvedValueOnce({ rows: [], rowCount: 1 } as any)
       // ... then the preferred_account_id lifecycle cleanup.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 } as any)
-    // disableVerifiedMediumAccount now wraps its work in withTransaction; run the
-    // callback against the same query mock.
+    // disableVerifiedMediumAccount writes inside withTransaction; run the callback
+    // against the same query mock.
     mockedWithTransaction.mockImplementation(async work => work({ query: mockedQuery } as never))
 
     await expect(
@@ -421,9 +431,13 @@ describe('workflowApprovalMediumIdentityService', () => {
     await expect(listVerifiedMediumAccounts('user-1')).resolves.toHaveLength(1)
     expect(String(mockedQuery.mock.calls[1]![0])).toContain('disabled_at IS NULL')
     await expect(
-      disableVerifiedMediumAccount({ userId: 'user-1', accountId: 'account-1' })
+      disableVerifiedMediumAccount({
+        userId: 'user-1',
+        accountId: 'account-1',
+        removedBy: 'administrator-1',
+      })
     ).resolves.toBe(true)
-    // The keyed disable selects the row with its medium and directory id.
+    // The read selects the row with its medium and directory id.
     expect(String(mockedQuery.mock.calls[2]![0])).toContain('provider_directory_user_id')
     // Lifecycle cleanup query targets user_notification_preferences.
     expect(String(mockedQuery.mock.calls[4]![0])).toContain('user_notification_preferences')

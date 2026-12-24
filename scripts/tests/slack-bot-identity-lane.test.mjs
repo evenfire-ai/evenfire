@@ -1565,7 +1565,8 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       senderName: 'Lane Person',
       authorNames: ['Thread Owner', null],
       mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
-      mentionTokens: 2,
+      channelConversation: { kind: 'channel', name: 'lane-thread' },
+      mentionTokens: 3,
       context: {
         scope: 'thread',
         authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],

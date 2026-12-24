@@ -106,11 +106,13 @@ const LOOKUP_PERMISSION_MISSING = 'lookup_permission_missing'
  * Each broker code is bound to the exact HTTP status control-api emits it with.
  * Splits `404 medium_account_not_found` (`account_unresolved`, workspace-wide)
  * from `403 communication_channel_access_denied` (`channel_access_denied`,
- * single-channel), and reports `403 lookup_permission_missing` (the Slack app
- * lacks the `users:read.email` scope) as `configuration`, a failure that lasts
- * until the app is reinstalled. Everything else (5xx, timeouts, unrecognized
- * codes) is `'error'`. Callers treat `configuration` exactly as they treat
- * `'error'`; only the log line differs (`logResolveFailure`).
+ * single-channel). An administrator's exclusion, which covers a whole workspace
+ * or more, is also answered with that `403` and handled as single-channel. It
+ * reports `403 lookup_permission_missing` (the Slack app lacks the
+ * `users:read.email` scope) as `configuration`, a failure that lasts until the
+ * app is reinstalled. Everything else (5xx, timeouts, unrecognized codes) is
+ * `'error'`. Callers treat `configuration` exactly as they treat `'error'`; only
+ * the log line differs (`logResolveFailure`).
  */
 export function classifyAuthorizationFailureDetailed(error: unknown): DetailedAuthorizationFailure {
   if (error instanceof WorkflowBrokerRequestError && error.code) {

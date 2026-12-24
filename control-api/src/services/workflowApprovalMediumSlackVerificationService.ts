@@ -194,7 +194,15 @@ export async function listSlackApprovalTargets(params: {
   // reads to the caller's own channels.
   const candidates = channels.flatMap(channel => {
     const target = projectTarget(channel)
-    if (!target || checkCommunicationChannelAccess(channel.spec, subject) !== null) return []
+    if (
+      !target ||
+      checkCommunicationChannelAccess(channel.spec, subject, {
+        medium: 'slack',
+        providerScopeId: target.providerWorkspaceId,
+      }) !== null
+    ) {
+      return []
+    }
     return [{ channel, target }]
   })
 
@@ -319,7 +327,12 @@ export async function resolveSlackProviderEventTarget(params: {
   const target = projectTarget(channel)
   if (!target) throw new Error('slack_target_not_ready')
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  if (checkCommunicationChannelAccess(channel.spec, subject) !== null) {
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'slack',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('slack_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('slack_target_not_found')
@@ -327,6 +340,15 @@ export async function resolveSlackProviderEventTarget(params: {
     return { ...target, providerWorkspaceId: target.providerWorkspaceId }
   }
   const providerWorkspaceId = await readSlackChannelWorkspace(params.gateway, channel, target)
+  // Only now is the workspace known, so an exclusion from it is checked here.
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'slack',
+      providerScopeId: providerWorkspaceId,
+    }) !== null
+  ) {
+    throw new Error('slack_target_not_found')
+  }
   return { ...target, providerWorkspaceId }
 }
 
@@ -342,6 +364,7 @@ export async function readAccessibleSlackChannel(params: {
   hostRef: string
   channelName: string
   channelNamespace: string
+  providerScopeId: string | null
 }): Promise<CommunicationChannelResource | null> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
@@ -352,7 +375,11 @@ export async function readAccessibleSlackChannel(params: {
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return null
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return checkCommunicationChannelAccess(channel.spec, subject) === null ? channel : null
+  const refusal = checkCommunicationChannelAccess(channel.spec, subject, {
+    medium: 'slack',
+    providerScopeId: params.providerScopeId,
+  })
+  return refusal === null ? channel : null
 }
 
 export async function resolveSlackCommunicationChannelTarget(params: {
@@ -369,7 +396,12 @@ export async function resolveSlackCommunicationChannelTarget(params: {
   const target = projectTarget(channel)
   if (!target) throw new Error('slack_target_not_ready')
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  if (checkCommunicationChannelAccess(channel.spec, subject) !== null) {
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'slack',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('slack_target_not_found')
   }
   return target
