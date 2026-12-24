@@ -265,7 +265,7 @@ export const LISTED_PEOPLE_LABEL = 'Listed people'
 export const LISTED_PEOPLE_HINTS: Readonly<Record<MessagingChannel, string>> = {
   telegram: 'One Telegram user ID per line.',
   slack: 'One Slack member ID per line.',
-  teams: 'One Teams user ID per line, as the bot receives it.',
+  teams: 'One Teams user ID per line, as the bot receives it. It starts with 29:.',
   email: `One address per line, exactly as the From header has it. Capital letters count. ${EMAIL_APPROVER_NOTE}`,
 }
 
@@ -746,7 +746,8 @@ export const LISTED_ID_REPEAT_ERROR = 'This ID is listed twice.'
 export const LISTED_ID_HINTS: Record<MessagingChannel, string> = {
   telegram: 'This does not look like a Telegram user ID. It is saved as typed.',
   slack: 'This does not look like a Slack member ID. It is saved as typed.',
-  teams: 'This does not look like a Teams user ID. It is saved as typed.',
+  teams:
+    'This does not look like a Teams user ID, which starts with 29:. An email address or a Microsoft Entra object ID does not match. It is saved as typed.',
   email: 'This does not look like an email address. It is saved as typed.',
 }
 

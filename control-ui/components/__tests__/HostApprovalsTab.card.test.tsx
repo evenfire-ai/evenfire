@@ -883,7 +883,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       expect(LISTED_PEOPLE_HINTS).toEqual({
         telegram: 'One Telegram user ID per line.',
         slack: 'One Slack member ID per line.',
-        teams: 'One Teams user ID per line, as the bot receives it.',
+        teams: 'One Teams user ID per line, as the bot receives it. It starts with 29:.',
         email:
           'One address per line, exactly as the From header has it. Capital letters count. Anyone who can send mail as this address counts.',
       })

@@ -1298,9 +1298,26 @@ describe('parseListedPeople', () => {
   })
 
   it('Teams: an entry with a character outside ASCII gets the hint', () => {
-    expect(parseListedPeople('29:1aBcD-fixture', 'teams').hints).toEqual([])
+    expect(parseListedPeople('29:1aBcD-fixture', 'teams')).toEqual({
+      entries: ['29:1aBcD-fixture'],
+      errors: [],
+      hints: [],
+    })
     expect(parseListedPeople('29:1ñandú', 'teams').hints).toEqual([
       { line: 1, message: LISTED_ID_HINTS.teams },
     ])
+  })
+
+  it.each([
+    ['an email address', 'ana@example.com'],
+    ['a Microsoft Entra object ID', '00000000-0000-0000-0000-000000000000'],
+    ["a bot's ID", '28:fixture-bot'],
+    ['the prefix alone', '29:'],
+  ])('Teams: %s gets the hint, not the error', (_name, entry) => {
+    expect(parseListedPeople(entry, 'teams')).toEqual({
+      entries: [entry],
+      errors: [],
+      hints: [{ line: 1, message: LISTED_ID_HINTS.teams }],
+    })
   })
 })
