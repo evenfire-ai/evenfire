@@ -90,12 +90,16 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
     let dropped = false
     getExternalChannelRefusals(name).then(
       answer => {
-        if (!dropped) setRead({ name, answer })
+        if (!dropped) setRead({ name, attempt, answer })
       },
       (reason: unknown) => {
         // A silent error is an expired session: the app is already redirecting.
         if (dropped || isSilentApiError(reason)) return
-        setRead({ name, error: reason instanceof Error ? reason.message : String(reason) })
+        setRead({
+          name,
+          attempt,
+          error: reason instanceof Error ? reason.message : String(reason),
+        })
       }
     )
     return () => {
@@ -103,14 +107,11 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
     }
   }, [name, attempt])
 
-  function retry() {
-    setRead(null)
-    setAttempt(value => value + 1)
-  }
-
   const current = read?.name === name ? read : null
   const answer = current && 'answer' in current ? current.answer : null
   const error = current && 'error' in current ? current.error : null
+  // The error stays while Retry reads again, so its button keeps the focus.
+  const retrying = current !== null && current.attempt !== attempt
 
   const rows = useMemo(() => (answer ? dayRows(answer) : []), [answer])
   const reasons = useMemo(() => (answer ? reasonsPresent(answer.days) : []), [answer])
@@ -160,8 +161,14 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
           kind="error"
           message={`Refused messages could not be loaded: ${error}`}
           action={
-            <Button type="button" variant="ghost" size="sm" onClick={retry}>
-              Retry
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-disabled={retrying || undefined}
+              onClick={retrying ? undefined : () => setAttempt(value => value + 1)}
+            >
+              {retrying ? 'Loading...' : 'Retry'}
             </Button>
           }
         />

@@ -8,10 +8,10 @@ export type ExternalChannelRefusalsPageProps = {
   name: string
 }
 
-/** What one read gave, kept with the channel name it was asked for. */
+/** What one read gave, kept with the channel name it was asked for and the number of its attempt. */
 export type ExternalChannelRefusalsRead =
-  | { name: string; answer: ExternalChannelRefusals }
-  | { name: string; error: string }
+  | { name: string; attempt: number; answer: ExternalChannelRefusals }
+  | { name: string; attempt: number; error: string }
 
 /** One row of the table by day: a day, or a day and a provider when there are several. */
 export type ExternalChannelRefusalDayRow = {

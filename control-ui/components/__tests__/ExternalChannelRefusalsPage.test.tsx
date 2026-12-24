@@ -358,19 +358,25 @@ describe('ExternalChannelRefusalsPage', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
-  it('reads again on Retry, and shows the rows', async () => {
+  it('reads again on Retry, which keeps the focus, and shows the rows', async () => {
     vi.mocked(api.apiGet).mockRejectedValueOnce(new Error('502 Bad Gateway'))
     render(<CommunicationChannelRefusalsPage />)
     await act(async () => {})
     const second = deferred<unknown>()
     vi.mocked(api.apiGet).mockReturnValue(second.promise)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    const button = screen.getByRole('button', { name: 'Retry' })
+    button.focus()
+    fireEvent.click(button)
 
-    expect(screen.getAllByRole('status')).toHaveLength(2)
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(button).toHaveFocus()
+    expect(button).toHaveTextContent('Loading...')
+    expect(button).toHaveAttribute('aria-disabled', 'true')
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
     await act(async () => second.resolve(refusals()))
     expect(api.apiGet).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByText('Hello?')).toBeInTheDocument()
   })
 

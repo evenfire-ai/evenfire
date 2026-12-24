@@ -9,7 +9,8 @@ import type { SlackEmailPermissionRead } from './types'
  * and passes the result. The notice disables nothing: the channel works without
  * the permission, and control-api refuses a save that opens the channel to
  * everyone. The fix is outside the page (add the permission, reinstall the app)
- * and ends with saving the bot token.
+ * and ends with saving the bot token. While a check runs, Retry has
+ * `aria-disabled`, not `disabled`, so the admin who pressed it keeps the focus.
  */
 export function SlackEmailPermissionNotice({ view, checking, retry }: SlackEmailPermissionRead) {
   if (view === 'none' || view === 'granted') return null
@@ -42,7 +43,13 @@ export function SlackEmailPermissionNotice({ view, checking, retry }: SlackEmail
       <strong>Email linking could not be checked</strong>
       <span>
         Check that the bot token is saved and that Slack is reachable.{' '}
-        <Button type="button" variant="ghost" size="sm" onClick={retry} disabled={checking}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          aria-disabled={checking || undefined}
+          onClick={checking ? undefined : retry}
+        >
           {checking ? 'Checking...' : 'Retry'}
         </Button>
       </span>

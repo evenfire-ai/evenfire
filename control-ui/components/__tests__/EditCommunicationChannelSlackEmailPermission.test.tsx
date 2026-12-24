@@ -247,17 +247,24 @@ describe('Slack email permission on the channel edit page', () => {
     expect(await screen.findByText(UNCHECKED)).toBeInTheDocument()
   })
 
-  it('Retry asks again and shows the new answer', async () => {
+  it('Retry asks again, keeps the focus and shows the new answer', async () => {
     mockChannel('slack-channel', SLACK_SPEC, { state: 'unknown' })
     await renderLoadedPage()
     const notice = noticeOf(await screen.findByText(UNCHECKED))
     const second = deferredPermission()
     mockChannel('slack-channel', SLACK_SPEC, second.promise)
 
-    fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }))
+    const button = within(notice).getByRole('button', { name: 'Retry' })
+    button.focus()
+    fireEvent.click(button)
 
-    // The notice stays while the new check runs, and the check is sent once.
-    expect(within(notice).getByRole('button', { name: 'Checking...' })).toBeDisabled()
+    // The notice stays while the new check runs, and the check is sent once. A
+    // button with `disabled` would lose the focus.
+    expect(button).toHaveTextContent('Checking...')
+    expect(button).toHaveAttribute('aria-disabled', 'true')
+    expect(button).toBeEnabled()
+    expect(button).toHaveFocus()
+    fireEvent.click(button)
     expect(readsOf(permissionPath('slack-channel'))).toBe(2)
     await settleRead(() => second.resolve({ state: 'missing' }))
     expect(screen.getByText(OFF)).toBeInTheDocument()
