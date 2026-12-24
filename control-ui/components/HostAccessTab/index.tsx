@@ -9,6 +9,7 @@ import { RowActionsMenu } from '@components/RowActionsMenu'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TabBar } from '@components/TabBar'
 import { useToast } from '@components/Toast'
+import { Button } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import {
   AGENT_ACCESS_CHANNELS_NOTE,
@@ -55,24 +56,25 @@ type OpenChannelsRead =
   | { state: 'loaded'; names: string[] }
   | { state: 'failed'; message: string }
 
-const HOLDERS_OUT_OF_DATE =
-  'The list on this page may be out of date: reload the page to see who has the agent now.'
+/**
+ * The result of a grant after which the list of who has the agent could not be
+ * read again. `error` is what is left to say once the list is read: the error of
+ * the grant, or nothing when access was given.
+ */
+type UnreadHolders = { result: string; error: string }
 
-/** `reloaded`: the list of who has the agent was read again after the error. */
-function describeGrantError(
-  error: unknown,
-  subjectName: (id: string) => string,
-  reloaded: boolean
-): string {
+/** Nothing says whether the server gave the access. */
+function grantIsUnanswered(error: unknown): boolean {
   const { status } = error as ApiRequestError
   // An error without a status is a request that got no answer.
-  if (!channelFailureOfAgentGrant(error) && (status === undefined || status >= 500)) {
-    return reloaded
-      ? 'Giving access may not have completed. The list shows who has the agent now. Try again for anyone missing.'
-      : `Giving access may not have completed. ${HOLDERS_OUT_OF_DATE}`
-  }
-  const refusal = describeGrantRefusal(error, subjectName)
-  return reloaded ? refusal : `${refusal.replace(/\.?$/, '.')} ${HOLDERS_OUT_OF_DATE}`
+  return !channelFailureOfAgentGrant(error) && (status === undefined || status >= 500)
+}
+
+/** The error of a grant beside a list that was read after it. */
+function describeGrantError(error: unknown, subjectName: (id: string) => string): string {
+  return grantIsUnanswered(error)
+    ? 'Giving access may not have completed. The list shows who has the agent now. Try again for anyone missing.'
+    : describeGrantRefusal(error, subjectName)
 }
 
 /** The server answered that nobody was given access. */
@@ -114,6 +116,10 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
   const [initialLoading, setInitialLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // Stays until the list is read or another grant starts: the list on screen is
+  // the one from before the grant.
+  const [unreadHolders, setUnreadHolders] = useState<UnreadHolders | null>(null)
+  const [reloadingHolders, setReloadingHolders] = useState(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -156,6 +162,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     loadRequestId.current = requestId
     setInitialLoading(true)
     setError('')
+    setUnreadHolders(null)
     // On its own: the channels only feed a notice, so neither a slow nor a
     // failed read of them may hold back who has access and the actions.
     void loadOpenChannels(requestId)
@@ -254,6 +261,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
   ) {
     setBusy(true)
     setError('')
+    setUnreadHolders(null)
     try {
       await grantAgentAccess(hostName, subjects)
     } catch (e) {
@@ -263,7 +271,14 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       if (!mountedRef.current) return false
       // At once, so that the dialog is usable when the caller returns the focus.
       flushSync(() => {
-        setError(describeGrantError(e, subjectName, reloaded))
+        const grantError = describeGrantError(e, subjectName)
+        if (reloaded) setError(grantError)
+        else {
+          setUnreadHolders({
+            result: grantIsUnanswered(e) ? 'Giving access may not have completed' : grantError,
+            error: grantError,
+          })
+        }
         setBusy(false)
       })
       return false
@@ -272,9 +287,28 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     if (!mountedRef.current) return false
     closeAddAccessDialog()
     if (reloaded) showToast(successMessage, { tone: 'success' })
-    else setError(`${successMessage} ${HOLDERS_OUT_OF_DATE}`)
+    else setUnreadHolders({ result: successMessage, error: '' })
     setBusy(false)
     return true
+  }
+
+  async function retryUnreadHolders(unread: UnreadHolders, button: HTMLButtonElement) {
+    // The read disables the button: the focus stays in the dialog, as in a grant.
+    const dialog = button.closest<HTMLElement>('[role="dialog"]')
+    dialog?.focus()
+    setBusy(true)
+    setReloadingHolders(true)
+    const reloaded = await reloadHolders()
+    if (!mountedRef.current) return
+    flushSync(() => {
+      if (reloaded) {
+        setUnreadHolders(null)
+        setError(unread.error)
+      }
+      setReloadingHolders(false)
+      setBusy(false)
+    })
+    if (!reloaded) button.focus()
   }
 
   function subjectName(id: string) {
@@ -455,8 +489,28 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     return () => onActionsChange(null)
   }, [busy, initialLoading, onActionsChange, subTab])
 
+  const addAccessDialogOpen = showAddUser || showAddTeam
+  // In the dialog while it is open, so that there is one button to reload.
+  const unreadHoldersNotice = unreadHolders ? (
+    <div className="cu-warning-card" role="alert">
+      <strong>{unreadHolders.result}</strong>
+      <span>The list on this page may be out of date. Reload it to see who has the agent now.</span>
+      <span>
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy}
+          onClick={event => void retryUnreadHolders(unreadHolders, event.currentTarget)}
+        >
+          {reloadingHolders ? 'Reloading...' : 'Reload list'}
+        </Button>
+      </span>
+    </div>
+  ) : null
+
   return (
     <section className="cu-access-tab" aria-label="Access">
+      {addAccessDialogOpen ? null : unreadHoldersNotice}
       {error ? (
         <div className="cu-banner cu-banner--error" style={{ marginBottom: '0.75rem' }}>
           {error}
@@ -606,7 +660,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       </div>
 
       <DialogShell
-        open={showAddUser || showAddTeam}
+        open={addAccessDialogOpen}
         title={showAddUser ? 'Add members' : 'Add teams'}
         description={
           showAddUser
@@ -635,7 +689,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
               onClick={event => void submitAddAccessDialog(event.currentTarget)}
               type="button"
             >
-              {busy
+              {busy && !reloadingHolders
                 ? 'Adding…'
                 : showAddUser
                   ? selectedUserIdsToGrant.length > 1
@@ -665,6 +719,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
             disabled={busy}
           />
         </div>
+        {unreadHoldersNotice}
       </DialogShell>
 
       {confirmDialog}

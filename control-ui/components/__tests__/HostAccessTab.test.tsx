@@ -317,45 +317,102 @@ describe('HostAccessTab — extracted access behavior', () => {
   })
 
   const OUT_OF_DATE =
-    'The list on this page may be out of date: reload the page to see who has the agent now.'
+    'The list on this page may be out of date. Reload it to see who has the agent now.'
+  const BOB = { id: 'u2', email: 'bob@example.com', name: null, displayName: 'Bob' }
+  const bobInTheList = () => screen.queryByText('Bob', { selector: 'button.cu-link' })
 
   it.each([
     [
       'without an answer',
       () => new TypeError('Failed to fetch'),
-      `Giving access may not have completed. ${OUT_OF_DATE}`,
+      'Giving access may not have completed',
+      COMPLETION_UNKNOWN,
     ],
     [
       'that was refused',
       () => apiError(503, { error: 'channel_access_propagation_failed', channel: 'support-chat' }),
-      `Nobody was given access: the channel support-chat could not be updated. Try again. ${OUT_OF_DATE}`,
+      'Nobody was given access: the channel support-chat could not be updated. Try again.',
+      'Nobody was given access: the channel support-chat could not be updated. Try again.',
     ],
-  ])('says that the list may be old after a grant %s', async (_name, error, expected) => {
-    vi.mocked(api.grantAgentAccess).mockRejectedValue(error())
+  ])(
+    'reloads only the list from the dialog after a grant %s',
+    async (_name, error, result, afterReload) => {
+      vi.mocked(api.grantAgentAccess).mockRejectedValue(error())
+      render(<HostAccessTab hostName="foo" />)
+      const dialog = await openMembersDialog()
+      fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
+      vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
+
+      const notice = await within(dialog).findByRole('alert')
+      expect(within(notice).getByText(result)).toBeVisible()
+      expect(within(notice).getByText(OUT_OF_DATE)).toBeVisible()
+      expect(api.getAgentUsers).toHaveBeenCalledTimes(2)
+      expect(screen.queryByText('Holders unavailable')).not.toBeInTheDocument()
+
+      // The read fails again: the notice and its button stay, with the focus.
+      const reload = screen.getByRole('button', { name: 'Reload list' })
+      fireEvent.click(reload)
+      expect(reload).toBeDisabled()
+      expect(reload).toHaveTextContent('Reloading...')
+      expect(within(dialog).getByRole('button', { name: 'Add member' })).toBeDisabled()
+      expect(dialog).toHaveFocus()
+      await waitFor(() => expect(reload).toHaveFocus())
+      expect(api.getAgentUsers).toHaveBeenCalledTimes(3)
+      expect(within(notice).getByText(result)).toBeVisible()
+      expect(within(notice).getByText(OUT_OF_DATE)).toBeVisible()
+
+      vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [BOB] as never })
+      fireEvent.click(reload)
+      await waitFor(() => expect(bobInTheList()).toBeInTheDocument())
+      expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Reload list' })).not.toBeInTheDocument()
+      // The error of the grant, the dialog and who was selected stay.
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(afterReload)
+      expect(within(dialog).getByRole('button', { name: 'Remove Bob' })).toBeInTheDocument()
+      expect(within(dialog).getByRole('button', { name: 'Add member' })).toBeEnabled()
+      expect(dialog).toHaveFocus()
+      expect(api.getAdminUsers).toHaveBeenCalledTimes(1)
+      expect(api.grantAgentAccess).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('reloads the list from the page after access was given', async () => {
     render(<HostAccessTab hostName="foo" />)
     const dialog = await openMembersDialog()
     fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
 
-    expect(await within(dialog).findByText(expected)).toBeInTheDocument()
-    expect(api.getAgentUsers).toHaveBeenCalledTimes(2)
+    const notice = await screen.findByRole('alert')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(within(notice).getByText('Bob can now use this agent.')).toBeVisible()
+    expect(within(notice).getByText(OUT_OF_DATE)).toBeVisible()
     expect(screen.queryByText('Holders unavailable')).not.toBeInTheDocument()
+    expect(bobInTheList()).not.toBeInTheDocument()
+
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [BOB] as never })
+    fireEvent.click(within(notice).getByRole('button', { name: 'Reload list' }))
+    await waitFor(() => expect(bobInTheList()).toBeInTheDocument())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText('Bob can now use this agent.')).not.toBeInTheDocument()
+    expect(api.getAdminUsers).toHaveBeenCalledTimes(1)
+    expect(api.grantAgentAccess).toHaveBeenCalledTimes(1)
   })
 
-  it('says on the page that the list may be old after access was given', async () => {
+  it('keeps the notice on the page when the dialog is cancelled', async () => {
+    vi.mocked(api.grantAgentAccess).mockRejectedValue(new TypeError('Failed to fetch'))
     render(<HostAccessTab hostName="foo" />)
     const dialog = await openMembersDialog()
     fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
+    await within(dialog).findByRole('button', { name: 'Reload list' })
 
-    expect(
-      await screen.findByText(`Bob can now use this agent. ${OUT_OF_DATE}`)
-    ).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('dialog')).toBeNull()
-    expect(screen.queryByText('Holders unavailable')).not.toBeInTheDocument()
-    expect(screen.queryByText('Bob can now use this agent.')).not.toBeInTheDocument()
+    expect(screen.getByText('Giving access may not have completed')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Reload list' })).toBeEnabled()
   })
 
   it('says what giving access does to channels and names the channels open to everyone', async () => {
