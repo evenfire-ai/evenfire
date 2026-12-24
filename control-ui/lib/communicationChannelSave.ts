@@ -1,3 +1,4 @@
+import { CHANNEL_CREDENTIAL_FIELDS } from '@components/ChannelCredentialsPanel/constants'
 import {
   ACCESS_BASE_CHANGED,
   CHANNEL_CHANGED_WHILE_SAVING,
@@ -5,6 +6,7 @@ import {
   LIST_CHANGE_NOT_PROCESSED,
   accessSubjectsNotFoundText,
 } from '@constants/communicationChannelAccess'
+import { SLACK_EMAIL_SCOPE } from '@constants/slackEmailPermission'
 import {
   type ChannelAccessState,
   type ChannelAccessSubject,
@@ -54,16 +56,55 @@ export function asSentence(text: string): string {
 }
 
 /**
+ * The 400 of a channel write that needs a credential the channel does not have.
+ * control-api sends no `code` with it, only one of these two sentences
+ * (`resources.ts`: a create or an email permission check, and an edit that
+ * enables a provider).
+ */
+const MISSING_CREDENTIAL =
+  /^credentials\["([a-z-]+)"\] is required (?:for this CommunicationChannel provider|to enable the [a-z]+ provider on this CommunicationChannel)$/
+
+/**
+ * Why a channel write was refused and what to do, for the refusals that the
+ * operator fixes with the Slack app or a credential; `null` for any other
+ * error. `emailLinkingNoticeShown`: the page shows "Email linking is off", which
+ * already names the permission and the steps.
+ */
+export function channelRefusalText(
+  error: unknown,
+  emailLinkingNoticeShown: boolean
+): string | null {
+  const { status, code } = apiFailure(error)
+  const body = (apiFailure(error).body ?? {}) as Record<string, unknown>
+  if (status === 409 && code === 'slack_email_permission_required') {
+    return emailLinkingNoticeShown
+      ? '"Everyone in Evenfire" needs email linking, which is off: see the notice above.'
+      : `"Everyone in Evenfire" needs a Slack app with the ${SLACK_EMAIL_SCOPE} permission. Add the permission, reinstall the app and save its bot token again. In a workspace your company does not administer, choose "Only selected members and teams".`
+  }
+  if (status !== 400 || typeof body.error !== 'string') return null
+  if (code === 'slack_bot_token_rejected') {
+    return `${asSentence(body.error)} Enter a valid bot token in the Provider step and save again.`
+  }
+  const key = MISSING_CREDENTIAL.exec(body.error)?.[1]
+  const field = CHANNEL_CREDENTIAL_FIELDS.find(entry => entry.key === key)
+  return field ? `Enter the ${field.label} in the Provider step and save again.` : null
+}
+
+/**
  * The text of a failed channel write that already says what to do next, or
  * `null` when the error's own message is the one to show. `unknownOutcomeText`
  * is the page's next step when nothing says whether the write was stored; the
- * error's own message goes before it.
+ * error's own message goes before it. `emailLinkingNoticeShown` is the one of
+ * `channelRefusalText`.
  */
 export function channelWriteErrorText(
   error: unknown,
   nameOf: (subject: ChannelAccessSubject, id: string) => string,
-  unknownOutcomeText: string
+  unknownOutcomeText: string,
+  emailLinkingNoticeShown: boolean
 ): string | null {
+  const refusal = channelRefusalText(error, emailLinkingNoticeShown)
+  if (refusal) return `The channel was not saved. ${refusal}`
   const { status, code } = apiFailure(error)
   const body = (apiFailure(error).body ?? {}) as Record<string, unknown>
   if (status === 409 && body.reason === 'access_base_changed') return ACCESS_BASE_CHANGED

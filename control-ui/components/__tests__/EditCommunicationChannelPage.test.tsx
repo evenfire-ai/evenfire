@@ -291,8 +291,8 @@ describe('EditCommunicationChannelPage without the Slack email permission', () =
     )
     await renderLoadedPage()
     const link = await screen.findByRole('link', { name: 'Turn on email linking' })
-    expect(link.closest('[role="alert"]')).toHaveTextContent(
-      'Without it this channel cannot be opened to "Everyone in Evenfire"; a channel that is already open stays open.'
+    expect(link.closest('[role="status"]')).toHaveTextContent(
+      'the channel cannot be opened to "Everyone in Evenfire". A channel that is already open stays open.'
     )
     fireEvent.click(screen.getByRole('button', { name: /Access/ }))
     expect(await screen.findByRole('radio', { name: 'Everyone in Evenfire' })).toBeEnabled()
@@ -2229,6 +2229,8 @@ describe('EditCommunicationChannelPage credentials badge', () => {
       expect(badge.closest('.cu-channel-edit-form')).not.toBeNull()
       expect(badge).toHaveAttribute('title', condition.message)
       expect(badge).toHaveClass(`cu-connector-badge--status-${tone}`)
+      // The message is also text on the page unless the credentials are ready.
+      expect(screen.queryAllByText(condition.message)).toHaveLength(tone === 'ready' ? 0 : 1)
     }
   )
 
@@ -2323,7 +2325,9 @@ describe('EditCommunicationChannelPage credentials status poll', () => {
 
     expect(apiGetCount(CHANNEL_PATH)).toBe(channelReads + 2)
     expect(credentialsBadge('Status unavailable')).toHaveAttribute('title', 'Service unavailable')
+    expect(screen.getByText(/The channel status could not be read\./)).toBeInTheDocument()
     expect(screen.queryByText('Missing Secret')).not.toBeInTheDocument()
+    expect(screen.queryByText(SECRET_NOT_FOUND.message)).not.toBeInTheDocument()
     expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
 
     stored = withNextStatusWrite(stored, SECRET_FOUND)
@@ -3110,27 +3114,57 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
     expect(requests(rejected, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
     expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: 400 Bad Request - ${SLACK_BOT_REJECTED_TEXT}`
+      `Credential changes were saved, but channel settings were not: ${SLACK_BOT_REJECTED_TEXT} ` +
+        'Enter a valid bot token in the Provider step and save again.'
     )
     expect(saveMessage()).not.toContain('Retry Save')
     expect(navigation.push).not.toHaveBeenCalled()
   })
 
+  /** The page's own text for the missing permission, when no notice on the page names it. */
+  const SCOPE_NEEDED =
+    '"Everyone in Evenfire" needs a Slack app with the users:read.email permission. Add the permission, ' +
+    'reinstall the app and save its bot token again. In a workspace your company does not administer, ' +
+    'choose "Only selected members and teams".'
+
+  it('a refusal for the missing permission points to the notice only while the page shows it', async () => {
+    const server = fakeControlApi()
+    const answerOther = vi.mocked(api.apiGet).getMockImplementation()!
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === `${CHANNEL_API}/slack-email-permission` ? { state: 'missing' } : answerOther(path)
+    )
+    await renderLoadedPage()
+    expect(await screen.findByText('Email linking is off')).toBeInTheDocument()
+    changeSetting()
+    server.faults.push({ request: 'PUT spec', error: slackScopeRequired() })
+    await save(server)
+
+    expect(saveMessage()).toBe(
+      'The channel was not saved. "Everyone in Evenfire" needs email linking, which is off: see the notice above.'
+    )
+  })
+
   it.each([
-    ['the missing permission', slackScopeRequired, `409 Conflict - ${SLACK_SCOPE_TEXT}`],
+    [
+      'the missing permission',
+      slackScopeRequired,
+      SCOPE_NEEDED,
+      `The channel was not saved. ${SCOPE_NEEDED}`,
+    ],
     [
       'a permission check without an answer',
       slackScopeCheckUnavailable,
       `503 Service Unavailable - ${SLACK_SCOPE_CHECK_TEXT}`,
+      `503 Service Unavailable - ${SLACK_SCOPE_CHECK_TEXT}`,
     ],
-  ])('a spec PUT refused for %s shows the server text', async (_case, refusal, text) => {
+  ])('a spec PUT refused for %s says why', async (_case, refusal, text, alone) => {
     const server = await loadPage()
     changeSetting()
     server.faults.push({ request: 'PUT spec', error: refusal() })
     await save(server)
 
     expect(requests(server, 1)).toEqual(['PUT spec'])
-    expect(saveMessage()).toBe(text)
+    expect(saveMessage()).toBe(alone)
     expect(navigation.push).not.toHaveBeenCalled()
 
     // A token stored by the same Save stays stored, and the message says so.
@@ -3463,7 +3497,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     return server
   }
 
-  const REQUIRED_TOKEN_ERROR = `400 Bad Request - ${providerRequiredText('slack-bot-token', 'slack')}`
+  const ENTER_TOKEN = 'Enter the Slack Bot User OAuth Token in the Provider step and save again.'
 
   it('BR-1: a bot token the validator refuses shows the server text and no Retry Save', async () => {
     const server = await loadPage()
@@ -3552,7 +3586,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
         'GET keys',
       ])
       expect(saveMessage()).toBe(
-        `Credential changes were saved, but channel settings were not: ${REQUIRED_TOKEN_ERROR}. ` +
+        `Credential changes were saved, but channel settings were not: ${ENTER_TOKEN} ` +
           `Slack Bot User OAuth Token save failed: ${tokenError}`
       )
       expect(saveMessage()).not.toContain('Retry Save')
@@ -3571,7 +3605,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
       'GET keys',
     ])
     expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: ${REQUIRED_TOKEN_ERROR}. ` +
+      `Credential changes were saved, but channel settings were not: ${ENTER_TOKEN} ` +
         `Slack Bot User OAuth Token save failed: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT}`
     )
     expect(saveMessage()).not.toContain('Retry Save')

@@ -393,7 +393,7 @@ export default function CreateCommunicationChannelPage() {
       router.push(CONTROL_ROUTES.externalChannels.root)
     } catch (createError) {
       setError(
-        channelWriteErrorText(createError, channelAccess.nameOf, CREATE_MAY_BE_INCOMPLETE) ??
+        channelWriteErrorText(createError, channelAccess.nameOf, CREATE_MAY_BE_INCOMPLETE, false) ??
           (createError instanceof Error
             ? createError.message
             : 'Failed to create communication channel')

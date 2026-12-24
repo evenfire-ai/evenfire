@@ -67,6 +67,7 @@ import {
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
   asSentence,
+  channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
   unprocessedAccessText,
@@ -74,6 +75,7 @@ import {
 import {
   type CommunicationChannelCondition,
   type CommunicationChannelItem,
+  communicationChannelCredentialsBadge,
   slackWebhookUrlForChannelName,
   teamsWebhookUrlForChannelName,
 } from '@lib/communicationChannels'
@@ -198,6 +200,7 @@ export default function EditCommunicationChannelPage() {
   // permission is read once per load and on Retry; a failure never fails the page.
   const [storedSlackChannel, setStoredSlackChannel] = useState<string | null>(null)
   const slackEmailPermission = useSlackEmailPermission(storedSlackChannel)
+  const emailLinkingNoticeShown = slackEmailPermission.view === 'missing'
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -400,6 +403,15 @@ export default function EditCommunicationChannelPage() {
         )
       : null
 
+  // Why the badge is not "Credentials ready", as text: its tooltip cannot be
+  // reached with the keyboard.
+  const credentialsBadge = communicationChannelCredentialsBadge(statusConditions)
+  const credentialsReason = statusError
+    ? 'The channel status could not be read. The page tries again every 10 seconds.'
+    : credentialsBadge.tone === 'ready'
+      ? undefined
+      : credentialsBadge.title
+
   /** Both Save and conversation deletion validate before writing a full spec. */
   function draftValidationError(nextDraft: DraftState): string | null {
     const spec = buildCommunicationChannelSettings(nextDraft)
@@ -492,8 +504,12 @@ export default function EditCommunicationChannelPage() {
         return true
       }
       setSaveError(
-        channelWriteErrorText(error, channelAccess.nameOf, SAVE_MAY_BE_INCOMPLETE) ??
-          saveErrorText(error)
+        channelWriteErrorText(
+          error,
+          channelAccess.nameOf,
+          SAVE_MAY_BE_INCOMPLETE,
+          emailLinkingNoticeShown
+        ) ?? saveErrorText(error)
       )
       return false
     } finally {
@@ -694,10 +710,14 @@ export default function EditCommunicationChannelPage() {
         const nextStepText = channelWriteErrorText(
           specError,
           channelAccess.nameOf,
-          SAVE_MAY_BE_INCOMPLETE
+          SAVE_MAY_BE_INCOMPLETE,
+          emailLinkingNoticeShown
         )
         const errorText = nextStepText ?? saveErrorText(specError)
-        const errorSentence = asSentence(errorText)
+        // The messages below already say that the settings were not saved.
+        const errorSentence = asSentence(
+          channelRefusalText(specError, emailLinkingNoticeShown) ?? errorText
+        )
         if (specOutcome === 'refused') {
           // The server answered before it wrote the channel, so this message
           // carries no Retry sentence: a refusal such as the 400 for a missing
@@ -914,7 +934,10 @@ export default function EditCommunicationChannelPage() {
                     </span>
                   ) : (
                     <CommunicationChannelCredentialsBadge conditions={statusConditions} />
-                  )}
+                  )}{' '}
+                  {credentialsReason ? (
+                    <span className="cu-field__hint">{credentialsReason}</span>
+                  ) : null}
                 </p>
               </div>
               <CreateStepFlow

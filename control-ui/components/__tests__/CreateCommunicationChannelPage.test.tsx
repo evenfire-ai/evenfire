@@ -1621,21 +1621,30 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
       409,
       'slack_email_permission_required',
       'The channel was not saved: its Slack app does not have the users:read.email permission, so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+      'The channel was not saved. "Everyone in Evenfire" needs a Slack app with the users:read.email permission. Add the permission, reinstall the app and save its bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+    ],
+    [
+      'a bot token Slack does not accept',
+      400,
+      'slack_bot_token_rejected',
+      "Slack rejected this channel's bot token: token_revoked.",
+      "The channel was not saved. Slack rejected this channel's bot token: token_revoked. Enter a valid bot token in the Provider step and save again.",
     ],
     [
       'a permission check without an answer',
       503,
       'slack_email_permission_check_unavailable',
       'control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
+      '503 - control-api could not check that the Slack app of this channel has the users:read.email permission: Slack gave no usable answer, or control-api could not read the credentials Secret of this channel. This request saved nothing. Try again.',
     ],
-  ])('shows the server text of a create refused for %s', async (_case, status, code, error) => {
+  ])('says why a create was refused for %s', async (_case, status, code, error, text) => {
     vi.mocked(api.apiSend).mockRejectedValue(apiError(status, { code, error }))
     renderPage()
     await openAccessStep(fillSlack)
     fireEvent.click(createButton())
     fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
     // The whole text: nothing about a channel that may have been created.
-    expect(await screen.findByText(`${status} - ${error}`)).toBeVisible()
+    expect(await screen.findByText(text)).toBeVisible()
     expect(posts()).toHaveLength(1)
     expect(mockPush).not.toHaveBeenCalled()
     expect(screen.getByRole('radio', { name: EVERYONE })).toBeEnabled()

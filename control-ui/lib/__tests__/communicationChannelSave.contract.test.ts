@@ -11,6 +11,7 @@ import {
 import { formatApiError } from '../api'
 import { type ChannelSaveAnswer, NEW_CHANNEL_ACCESS } from '../communicationChannelAccess'
 import {
+  channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
   unprocessedAccessText,
@@ -69,9 +70,7 @@ const readings: Record<string, Reading> = {
   },
   slack_email_permission_required: {
     failure: 'refused',
-    text: null,
-    message:
-      '409 Status - The channel was not saved: its Slack app does not have the users:read.email permission, so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot token again. In a workspace your company does not administer, choose "Only selected members and teams".',
+    text: 'The channel was not saved. "Everyone in Evenfire" needs email linking, which is off: see the notice above.',
   },
   slack_email_permission_check_unavailable: {
     failure: 'refused',
@@ -91,8 +90,35 @@ describe('what the page makes of the answers of a channel access save', () => {
     const error = caught(answer)
     const { failure, text, message } = readings[name]!
     expect(channelWriteFailure(error)).toBe(failure)
-    expect(channelWriteErrorText(error, (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME)).toBe(text)
+    expect(channelWriteErrorText(error, (kind, id) => `${kind} ${id}`, UNKNOWN_OUTCOME, true)).toBe(
+      text
+    )
     if (text === null) expect(error.message).toBe(message)
+  })
+
+  // The sentences of control-api/src/routes/admin/resources.ts, which carry no code.
+  it.each([
+    ['slack-bot-token', 'Slack Bot User OAuth Token'],
+    ['slack-signing-secret', 'Slack Signing Secret'],
+    ['telegram-bot-token', 'Telegram bot token'],
+    ['teams-app-password', 'CLIENT_SECRET'],
+  ])('names the field of a missing credential %s', (key, label) => {
+    const text = `Enter the ${label} in the Provider step and save again.`
+    const required = `credentials["${key}"] is required`
+    for (const sentence of [
+      `${required} for this CommunicationChannel provider`,
+      `${required} to enable the slack provider on this CommunicationChannel`,
+    ]) {
+      expect(channelRefusalText(caught({ status: 400, body: { error: sentence } }), false)).toBe(
+        text
+      )
+    }
+    // Another 400 about the same field keeps the server's sentence.
+    const invalid = caught({
+      status: 400,
+      body: { error: `credentials["${key}"] must be a string` },
+    })
+    expect(channelRefusalText(invalid, false)).toBeNull()
   })
 
   it('reads that the access change was processed and who got the agent', () => {
