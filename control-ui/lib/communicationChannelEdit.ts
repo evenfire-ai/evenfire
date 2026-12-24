@@ -60,6 +60,7 @@ export type CommunicationChannelDraftState = {
   teamsAppNameFromAnnotation?: boolean
   teamsAppId: string
   teamsTenantId: string
+  teamsReplyInThreads: boolean
   /** The stored `teamsSettings.replyOnlyWhenMentioned`, carried raw like the Slack one. */
   teamsReplyOnlyWhenMentioned?: boolean
   telegram: CommunicationChannelGroup[]
@@ -268,6 +269,7 @@ export function createCommunicationChannelDraft(
     teamsAppNameFromAnnotation: !teamsAppNameFromSpec && Boolean(teamsAppNameFromAnnotation),
     teamsAppId: spec.teamsSettings?.appId || '',
     teamsTenantId: spec.teamsSettings?.tenantId || '',
+    teamsReplyInThreads: spec.teamsSettings?.replyInThreads !== false,
     teamsReplyOnlyWhenMentioned: spec.teamsSettings?.replyOnlyWhenMentioned,
     telegram: spec.telegram || [],
     telegramBotHandle:
@@ -373,6 +375,7 @@ export function buildCommunicationChannelSettings(draft: CommunicationChannelDra
             ...(draft.teamsReplyOnlyWhenMentioned !== undefined
               ? { replyOnlyWhenMentioned: draft.teamsReplyOnlyWhenMentioned }
               : {}),
+            replyInThreads: draft.teamsReplyInThreads,
           },
         }
       : {}),

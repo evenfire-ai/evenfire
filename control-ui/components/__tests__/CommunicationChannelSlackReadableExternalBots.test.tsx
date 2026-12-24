@@ -175,6 +175,7 @@ describe('provider setup input', () => {
     teamsAppName: '',
     teamsAppId: '',
     teamsTenantId: '',
+    teamsReplyInThreads: true,
     telegramBotHandle: '',
     telegramReplyOnlyWhenMentioned: true,
   }

@@ -1285,7 +1285,9 @@ describe('TelegramAdapter — fetchMessages()', () => {
         [
           '111222',
           'Workflow result could not be downloaded.',
-          expect.objectContaining({ reply_to_message_id: 80 }),
+          expect.objectContaining({
+            reply_parameters: { message_id: 80, allow_sending_without_reply: true },
+          }),
         ],
       ])
       const logged = warn.mock.calls
@@ -1342,7 +1344,9 @@ describe('TelegramAdapter — fetchMessages()', () => {
     expect(bot.api.sendMessage).toHaveBeenCalledWith(
       '111222',
       'This result button is missing its workflow run. Trigger the workflow again.',
-      expect.objectContaining({ reply_to_message_id: 79 })
+      expect.objectContaining({
+        reply_parameters: { message_id: 79, allow_sending_without_reply: true },
+      })
     )
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
       text: 'Fetching result...',
@@ -1486,7 +1490,7 @@ describe('TelegramAdapter — sendMessage()', () => {
     expect(bot.api.sendMessage.mock.calls.length).toBeGreaterThan(1)
   })
 
-  it('passes replyToMessageId as reply_to_message_id', async () => {
+  it('replies to replyToMessageId, and still sends when that message was deleted', async () => {
     const adapter = new TelegramAdapter()
     await adapter.connect({ telegramBotToken: TEST_TOKEN })
 
@@ -1494,8 +1498,9 @@ describe('TelegramAdapter — sendMessage()', () => {
 
     const bot = grammy.instances[0]!
     const callArgs = bot.api.sendMessage.mock.calls[0]
-    // telegram.ts uses the legacy reply_to_message_id field (not reply_parameters)
-    expect(callArgs[2]).toMatchObject({ reply_to_message_id: 42 })
+    expect(callArgs[2]).toMatchObject({
+      reply_parameters: { message_id: 42, allow_sending_without_reply: true },
+    })
   })
 
   it('sends workflow artifact documents without a separate text message when content is empty', async () => {
@@ -1522,7 +1527,7 @@ describe('TelegramAdapter — sendMessage()', () => {
     expect(inputFile).toMatchObject({ filename: 'due-diligence.pdf' })
     expect(options).toMatchObject({
       caption: 'due-diligence.pdf (19 bytes)',
-      reply_to_message_id: 42,
+      reply_parameters: { message_id: 42, allow_sending_without_reply: true },
     })
   })
 

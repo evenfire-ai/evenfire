@@ -376,9 +376,9 @@ describe('adapterPlansEqual', () => {
         'ms-a',
         {
           ...ms.channel.spec,
+          teamsSettings: { ...ms.channel.spec.teamsSettings, replyInThreads: false },
           teams: ms.channel.spec.teams!.map(group => ({
             ...group,
-            replyInThreads: false,
             confirmedAt: '2026-12-01T00:00:00.000Z',
           })),
         },

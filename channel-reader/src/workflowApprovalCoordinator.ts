@@ -220,7 +220,7 @@ export class WorkflowApprovalCoordinator {
       const message = formatNotificationDelivery(delivery, {
         communicationChannelRef: `${channelRef.namespace}/${channelRef.name}`,
       })
-      const teamsThreadTarget = this.teamsThreadTarget(delivery, channelRef)
+      const teamsThreadTarget = this.teamsThreadTarget(delivery)
       const sendChannelId = teamsThreadTarget?.conversationId ?? delivery.providerChannelId
       this.rememberTeamsServiceUrl(adapter, delivery, sendChannelId)
       // The delivery id as runId makes the Slack and Telegram adapters throw on
@@ -288,20 +288,12 @@ export class WorkflowApprovalCoordinator {
     if (serviceUrl) adapter.rememberConversation(channelId, serviceUrl)
   }
 
-  private teamsThreadTarget(
-    delivery: NotificationDelivery,
-    channelRef: { namespace: string; name: string }
-  ): TeamsThreadTarget | null {
+  /**
+   * The thread a Teams delivery goes to: the one its payload carries. A run that
+   * was answered at the top level of a channel put none in it.
+   */
+  private teamsThreadTarget(delivery: NotificationDelivery): TeamsThreadTarget | null {
     if (delivery.medium !== 'teams') return null
-    const channel = this.getChannels().find(
-      item => item.namespace === channelRef.namespace && item.name === channelRef.name
-    )
-    const group = channel?.spec.teams?.find(
-      item =>
-        item.channelId === delivery.providerChannelId &&
-        item.tenantId === delivery.providerWorkspaceId
-    )
-    if (group?.replyInThreads === false) return null
 
     if (delivery.eventType === 'approval.requested') {
       const metadata = asRecord(delivery.payload.metadata)

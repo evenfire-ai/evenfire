@@ -86,8 +86,6 @@ export interface TeamsConfig {
   confirmedAt?: string
   title?: string
   replyOnlyWhenMentioned?: boolean
-  /** Defaults to true. False answers a top-level post at the conversation root; a message in a thread stays in it. */
-  replyInThreads?: boolean
 }
 
 /**
@@ -117,6 +115,11 @@ export interface CommunicationChannelSpec {
     appId?: string
     tenantId?: string
     replyOnlyWhenMentioned?: boolean
+    /**
+     * Whether a top-level post in a Teams channel is answered in its thread. Only
+     * `false` turns it off. A message inside a thread always stays in it.
+     */
+    replyInThreads?: boolean
   }
   teams?: TeamsConfig[]
 }
@@ -321,8 +324,8 @@ export interface Message {
   replyToMessageId?: string | null
   /**
    * Teams only: the message this one acts on, which is the pressed card for a
-   * press and the message itself for typed text. Compared with `threadId` to tell
-   * a message inside a thread from a top-level one. Absent means `messageId`.
+   * press and the message itself for typed text. Equal to `messageId` means typed
+   * text; absent means a press that names no card.
    * channel-reader-local, never sent to mcp-host.
    */
   sourceMessageId?: string
@@ -528,6 +531,12 @@ export interface ChannelAdapter {
     attachments?: Attachment[],
     options?: SendMessageOptions
   ): Promise<string | undefined>
+
+  /**
+   * Telegram and Teams: whether one message of the provider takes the whole of
+   * `content`. `sendMessage` sends a longer text in pieces; an edit cannot.
+   */
+  fitsOneMessage?(content: string): boolean
 
   editMessage(
     channelId: string,

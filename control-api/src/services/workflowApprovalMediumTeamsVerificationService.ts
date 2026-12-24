@@ -35,7 +35,6 @@ type TeamsGroup = {
   title?: string
   confirmedByUserId?: string
   confirmedAt?: string
-  replyInThreads?: boolean
 }
 
 export type TeamsApprovalTarget = {
@@ -331,10 +330,7 @@ export async function addTeamsTargetAssociation(
       const existing = existingIndex >= 0 ? nextGroups[existingIndex]! : null
       const userIds = new Set(normalizeStringArray(existing?.userIds))
       userIds.add(identity.providerUserId)
-      // A conversation keeps its stored choice; a new one replies in the thread.
-      const replyInThreads =
-        typeof existing?.replyInThreads === 'boolean' ? existing.replyInThreads : true
-      const nextGroup: TeamsGroup = {
+      const nextGroup: TeamsGroup & { replyInThreads?: unknown } = {
         ...(existing ?? {}),
         channelId: identity.providerChannelId,
         tenantId: identity.providerWorkspaceId,
@@ -348,8 +344,10 @@ export async function addTeamsTargetAssociation(
         userIds: [...userIds],
         confirmedByUserId: identity.userId,
         confirmedAt: existing?.confirmedAt ?? confirmedAt,
-        replyInThreads,
       }
+      // Older releases stored a reply setting per conversation. Nothing reads it:
+      // spec.teamsSettings.replyInThreads decides for the whole CommunicationChannel.
+      delete nextGroup.replyInThreads
       const nextSettings = {
         ...settings,
         tenantId: optionalString(settings.tenantId) ?? identity.providerWorkspaceId,

@@ -126,7 +126,7 @@ type SlackDecisionFeedbackContext = {
 }
 type TeamsDecisionFeedbackContext = {
   targetId: string
-  /** The provider channel id; control-api reads the group's settings with it. */
+  /** The provider channel id: a top-level notice is posted there. */
   conversationId: string
   /** The invoke payload's `conversation.id` (a channel thread carries its root). */
   threadConversationId: string
@@ -675,8 +675,9 @@ async function sendSlackDecisionNotice(
 
 /**
  * Posts a Teams decision notice as a new plain-text message. control-api
- * places it: in the thread of a decision made inside one, and otherwise by the
- * channel's reply-in-threads setting. The reader passes the ids only.
+ * places it: as a reply in a 1:1 or group chat, in the thread of a decision made
+ * inside one, and otherwise by the channel's reply-in-threads setting. The reader
+ * passes the ids only.
  */
 async function sendTeamsDecisionNotice(
   cfg: typeof config,

@@ -1,3 +1,5 @@
+import { markdownTokens } from './markdownFences'
+
 /**
  * Slack text limits that decide how a reply is delivered.
  *
@@ -6,7 +8,8 @@
  * into pieces of at most that length. Each message also carries a plain `text`,
  * which Slack shows where it renders no blocks; `chat.update` rejects one over
  * 4,000 characters with `msg_too_long`, so it is cut there. A fenced block that
- * cannot fit in a piece is left whole and uploaded as a snippet.
+ * `markdownTokens` finds and that cannot fit in a piece is left whole and uploaded
+ * as a snippet.
  *
  * Slack reads `&`, `<` and `>` in message text as control characters
  * (`<!channel>`, `<@U…>`, `<url|label>`). The plain `text` is sent with those
@@ -53,8 +56,8 @@ export function runErrorText(retryable: boolean | undefined): string {
  * Split raw `text` on paragraph, line, or word boundaries.
  * Every piece is measured as the Markdown that is sent (`markdownLength`), so
  * no piece grows past `limit` once its mentions are made inert.
- * A fenced code block is never cut. When the fence itself is longer than
- * `limit` as sent, it is returned as its own piece.
+ * A fenced code block that `markdownTokens` finds is never cut. When the fence
+ * itself is longer than `limit` as sent, it is returned as its own piece.
  * Joining the pieces with '' restores `text`, except for a blank piece that
  * `absorbBlankPieces` had to drop.
  */
@@ -80,7 +83,7 @@ export function splitSlackText(text: string, limit: number): string[] {
     currentSent = 0
   }
 
-  for (const token of tokenize(text)) {
+  for (const token of markdownTokens(text)) {
     if (token.code) {
       const tokenSent = markdownLength(token.text)
       if (tokenSent > limit) {
@@ -280,54 +283,4 @@ function findBoundary(text: string, windowEnd: number): number {
   const word = window.lastIndexOf(' ')
   if (word > 0) return word
   return -1
-}
-
-function tokenize(text: string): Array<{ code: boolean; text: string }> {
-  const tokens: Array<{ code: boolean; text: string }> = []
-  let cursor = 0
-  for (const span of fenceSpans(text)) {
-    if (span.start > cursor) tokens.push({ code: false, text: text.slice(cursor, span.start) })
-    tokens.push({ code: true, text: text.slice(span.start, span.end) })
-    cursor = span.end
-  }
-  if (cursor < text.length) tokens.push({ code: false, text: text.slice(cursor) })
-  return tokens
-}
-
-function fenceSpans(text: string): Array<{ start: number; end: number }> {
-  const spans: Array<{ start: number; end: number }> = []
-  let offset = 0
-  let open: { char: string; length: number; start: number } | null = null
-  while (offset <= text.length) {
-    const nextBreak = text.indexOf('\n', offset)
-    const lineEnd = nextBreak === -1 ? text.length : nextBreak
-    const line = text.slice(offset, lineEnd)
-    if (open && fenceCloses(line, open)) {
-      spans.push({ start: open.start, end: nextBreak === -1 ? lineEnd : nextBreak + 1 })
-      open = null
-    } else if (!open) {
-      const marker = fenceOpens(line)
-      if (marker) open = { ...marker, start: offset }
-    }
-    if (nextBreak === -1) break
-    offset = nextBreak + 1
-  }
-  if (open) spans.push({ start: open.start, end: text.length })
-  return spans
-}
-
-function fenceOpens(line: string): { char: string; length: number } | null {
-  const match = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line)
-  if (!match) return null
-  const token = match[2]!
-  const info = match[3] ?? ''
-  if (token.startsWith('`') && info.includes('`')) return null
-  return { char: token[0]!, length: token.length }
-}
-
-function fenceCloses(line: string, open: { char: string; length: number }): boolean {
-  const match = /^( {0,3})(`{3,}|~{3,})[ \t]*$/.exec(line)
-  if (!match) return false
-  const token = match[2]!
-  return token.startsWith(open.char) && token.length >= open.length
 }

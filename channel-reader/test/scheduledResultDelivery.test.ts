@@ -530,14 +530,27 @@ describe('what counts as posted', () => {
     expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
   })
 
-  it('a long Telegram result with one failed part is not acknowledged', async () => {
+  it('a long Telegram result with a refused later part gets the notice and is not sent again', async () => {
     const h = await setup([scheduled('telegram', 'word '.repeat(1_200))])
     providers.telegram.sendMessage
       .mockResolvedValueOnce({ message_id: 1 })
       .mockRejectedValueOnce(new Error('telegram refused'))
     await h.poll()
 
-    expect(telegramPosts()).toHaveLength(2)
+    expect(telegramPosts()).toHaveLength(3)
+    expect(telegramPosts().at(-1)).toBe('⚠️ The rest of this message could not be sent.')
+    expect(logged('message_incomplete')).toMatchObject([
+      { channelType: 'telegram', piecesSent: 1, piecesTotal: 2 },
+    ])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('a long Telegram result whose first part is refused is not acknowledged', async () => {
+    const h = await setup([scheduled('telegram', 'word '.repeat(1_200))])
+    providers.telegram.sendMessage.mockRejectedValueOnce(new Error('telegram refused'))
+    await h.poll()
+
+    expect(telegramPosts()).toHaveLength(1)
     expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
   })
 

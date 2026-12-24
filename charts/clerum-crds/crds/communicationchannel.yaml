@@ -327,9 +327,10 @@ spec:
                       replyInThreads:
                         type: boolean
                         description: >
-                          If false, a top-level post is answered at the conversation root.
-                          Missing values default to replying in its thread. A message sent
-                          inside a thread is always answered in that thread.
+                          Deprecated and not read: spec.teamsSettings.replyInThreads decides for
+                          every Teams channel of this CommunicationChannel. A stored value is kept
+                          for a previous release, which still reads it, until the conversation is
+                          confirmed again.
                 teamsSettings:
                   type: object
                   description: >
@@ -353,6 +354,14 @@ spec:
                         Deprecated: no longer decides whether a message is answered, and the
                         Teams reader does not read it. A stored value is kept for a previous
                         release, which still reads it.
+                    replyInThreads:
+                      type: boolean
+                      description: >
+                        Whether a top-level post in a Teams channel is answered in its thread.
+                        Missing means true. If false, the answer is a new post at the top level of
+                        the channel, and the top-level posts of one person in one channel share one
+                        session. A message inside a thread is always answered in that thread.
+                        Personal and group chats are not affected.
             status:
               type: object
               description: Observed state written by host-context-controller.

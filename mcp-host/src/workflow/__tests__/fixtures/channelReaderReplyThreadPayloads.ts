@@ -144,6 +144,32 @@ export const TEAMS_CHANNEL_THREAD: Record<string, unknown> = {
   },
 }
 
+/** Teams channel, top-level post answered at the top level; no thread field at all. */
+export const TEAMS_CHANNEL_TOP_LEVEL_MESSAGE: Record<string, unknown> = {
+  content: 'run the report',
+  channelType: 'teams',
+  channelId: '19:channel-1@thread.tacv2',
+  sender: 'teams-user-1',
+  timestamp: '2026-11-30T10:00:00.000Z',
+  messageId: 'activity-3',
+  hostRef: 'test-host',
+  metadata: { serviceUrl: 'https://smba.trafficmanager.net/amer/' },
+  providerIdentity: {
+    medium: 'teams',
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerChannelType: 'channel',
+    providerEventId: 'teams:tenant-1:19:channel-1@thread.tacv2:activity-3',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-cc',
+    },
+  },
+}
+
 /** Teams channel, "Download result" press on a card inside the triggering thread. */
 export const TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST = {
   workflowRunId: '11111111-2222-4333-8444-555555555555',

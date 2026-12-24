@@ -751,7 +751,7 @@ describe('ChannelReader Teams handoff', () => {
     )
   })
 
-  it('posts Teams replies at the conversation root when thread replies are disabled', async () => {
+  it('posts the reply to a Teams message without a reply target at the top level', async () => {
     const sendMessage = vi.fn(async () => 'teams-reply-1')
     const adapter: ChannelAdapter = {
       channelType: 'teams',
@@ -770,13 +770,7 @@ describe('ChannelReader Teams handoff', () => {
           hostRef: 'chatllm',
           // The Teams app identity initializeAdapters needs to bind the channel.
           teamsSettings: { appId: 'fixture-teams-app', tenantId: 'tenant-1' },
-          teams: [
-            {
-              channelId: '19:channel-1@thread.tacv2',
-              tenantId: 'tenant-1',
-              replyInThreads: false,
-            },
-          ],
+          teams: [{ channelId: '19:channel-1@thread.tacv2', tenantId: 'tenant-1' }],
         },
       },
     ]
@@ -789,12 +783,12 @@ describe('ChannelReader Teams handoff', () => {
     await reader.initializeAdapters(channelCredentials(channels))
     const message: Message = {
       channelType: 'teams',
-      channelId: '19:channel-1@thread.tacv2;messageid=post-1',
+      channelId: '19:channel-1@thread.tacv2',
       sender: 'teams-user-1',
       content: 'hello',
       timestamp: new Date(),
       messageId: 'post-1',
-      threadId: 'post-1',
+      replyToMessageId: null,
       providerIdentity: {
         medium: 'teams',
         providerUserId: 'teams-user-1',
@@ -971,7 +965,7 @@ describe('ChannelReader Teams handoff', () => {
 })
 
 describe('ChannelReader Teams final delivery', () => {
-  it('posts the Teams async status at the conversation root when thread replies are disabled', async () => {
+  it('posts the status of a Teams message without a reply target at the top level', async () => {
     vi.mocked(createProgressStream).mockReturnValue({
       close: vi.fn(),
       get steps() {
@@ -1003,13 +997,7 @@ describe('ChannelReader Teams final delivery', () => {
           namespace: 'channels',
           spec: {
             hostRef: 'chatllm',
-            teams: [
-              {
-                channelId: '19:channel-1@thread.tacv2',
-                tenantId: 'tenant-1',
-                replyInThreads: false,
-              },
-            ],
+            teams: [{ channelId: '19:channel-1@thread.tacv2', tenantId: 'tenant-1' }],
           },
         },
       ],
@@ -1021,12 +1009,12 @@ describe('ChannelReader Teams final delivery', () => {
     await handleMessageWithProgress.handleMessageWithProgress(
       {
         channelType: 'teams',
-        channelId: '19:channel-1@thread.tacv2;messageid=post-1',
+        channelId: '19:channel-1@thread.tacv2',
         sender: 'teams-user-1',
         content: 'Hello',
         timestamp: new Date('2026-07-10T17:09:33.539Z'),
         messageId: 'post-1',
-        threadId: 'post-1',
+        replyToMessageId: null,
         providerIdentity: {
           medium: 'teams',
           providerUserId: 'teams-user-1',

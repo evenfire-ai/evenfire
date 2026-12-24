@@ -107,7 +107,7 @@ const CHANNEL_FIELDS_A_CRD_MAY_DROP: Readonly<Record<string, readonly string[]>>
     'replyInThreads',
     'readableExternalBots',
   ],
-  teamsSettings: ['appName', 'appId', 'tenantId', 'replyOnlyWhenMentioned'],
+  teamsSettings: ['appName', 'appId', 'tenantId', 'replyOnlyWhenMentioned', 'replyInThreads'],
 }
 
 type CommunicationChannelSpecSnapshot = {

@@ -139,6 +139,7 @@ async function seedTeamsTarget(
     appId?: string | null
     appPassword?: string | null
     teams?: Array<{ channelId?: string; tenantId?: string; replyInThreads?: boolean }>
+    replyInThreads?: boolean
   } = {}
 ): Promise<string> {
   const name = overrides.name ?? 'teams-bot'
@@ -158,6 +159,9 @@ async function seedTeamsTarget(
           ...(appId ? { appId } : {}),
           appName: 'evenfire',
           replyOnlyWhenMentioned: true,
+          ...(overrides.replyInThreads === undefined
+            ? {}
+            : { replyInThreads: overrides.replyInThreads }),
           ...(tenantId ? { tenantId } : {}),
         },
       },
@@ -996,7 +1000,12 @@ describe('Teams send-message route', () => {
     }
   }
 
-  it('replies in the card thread when the group does not set reply-in-threads', async () => {
+  /** The linked conversation as an older release stored it, with a setting nothing reads. */
+  function linkedWith(replyInThreads: boolean) {
+    return [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }]
+  }
+
+  it('replies in the card thread when the channel does not set reply-in-threads', async () => {
     const fetchMock = stubSuccessfulSend()
     const { app, targetId } = await teamsTargetApp()
 
@@ -1016,22 +1025,9 @@ describe('Teams send-message route', () => {
     })
   })
 
-  it.each([
-    {
-      name: 'the group sets reply-in-threads',
-      teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads: true }],
-    },
-    {
-      name: 'no group matches the conversation',
-      teams: [{ channelId: '19:other@thread.tacv2', tenantId: 'tenant-1', replyInThreads: false }],
-    },
-    {
-      name: 'the only matching channel belongs to another tenant',
-      teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-2', replyInThreads: false }],
-    },
-  ])('replies in the card thread when $name', async ({ teams }) => {
+  it('replies in the card thread when only the linked conversation stores the setting off', async () => {
     const fetchMock = stubSuccessfulSend()
-    const { app, targetId } = await teamsTargetApp({ teams })
+    const { app, targetId } = await teamsTargetApp({ teams: linkedWith(false) })
 
     const res = await authedPost(app, sendPath(targetId), sendBody)
 
@@ -1042,11 +1038,12 @@ describe('Teams send-message route', () => {
     })
   })
 
-  it('posts at the top level of the conversation when the group turns reply-in-threads off', async () => {
+  it.each([
+    { name: 'the conversation is linked', teams: linkedWith(true) },
+    { name: 'no conversation is linked', teams: undefined },
+  ])('posts at the top level with reply-in-threads off when $name', async ({ teams }) => {
     const fetchMock = stubSuccessfulSend()
-    const { app, targetId } = await teamsTargetApp({
-      teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads: false }],
-    })
+    const { app, targetId } = await teamsTargetApp({ replyInThreads: false, teams })
 
     const res = await authedPost(app, sendPath(targetId), sendBody)
 
@@ -1087,11 +1084,9 @@ describe('Teams send-message route', () => {
           : topLevelUrl,
       },
       {
-        name: 'a conversation without a thread root',
+        name: 'a chat, whose conversation has no thread root',
         source: { sourceMessageId: '1700000005555', threadConversationId: CONVERSATION_ID },
-        url: replyInThreads
-          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_CONVERSATION_ID}/activities/${REPLY_TO_ID}`
-          : topLevelUrl,
+        url: `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_CONVERSATION_ID}/activities/${REPLY_TO_ID}`,
       },
       { name: 'a request without the source id', source: {}, url: settingUrl },
       { name: 'an empty source id', source: { sourceMessageId: '' }, url: settingUrl },
@@ -1110,7 +1105,8 @@ describe('Teams send-message route', () => {
     ])('places the notice for $name', async ({ source, url }) => {
       const fetchMock = stubSuccessfulSend()
       const { app, targetId } = await teamsTargetApp({
-        teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }],
+        replyInThreads,
+        teams: linkedWith(!replyInThreads),
       })
 
       const res = await authedPost(app, sendPath(targetId), { ...sendBody, ...source })
@@ -1145,7 +1141,8 @@ describe('Teams send-message route', () => {
     ])('places the notice for a decision typed $name', async ({ typedId, replyToId, threaded }) => {
       const fetchMock = stubSuccessfulSend()
       const { app, targetId } = await teamsTargetApp({
-        teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }],
+        replyInThreads,
+        teams: linkedWith(!replyInThreads),
       })
 
       const res = await authedPost(app, sendPath(targetId), {
@@ -1183,7 +1180,7 @@ describe('Teams send-message route', () => {
   it('builds the activity from the text and card id only', async () => {
     const fetchMock = stubSuccessfulSend()
     const { app, targetId } = await teamsTargetApp({
-      teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads: true }],
+      replyInThreads: true,
     })
 
     const res = await authedPost(app, sendPath(targetId), {

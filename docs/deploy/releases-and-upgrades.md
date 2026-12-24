@@ -1634,6 +1634,72 @@ check time, and an email link that the person confirms with a code through it
 stays an email link, so this release checks both at their next use. The tests
 run that image's statements on the migrated schema; none starts the image.
 
+### Teams reply location and long answers
+
+This release adds `spec.teamsSettings.replyInThreads`, one setting for every
+Teams channel of a CommunicationChannel, and stops cutting long answers in
+Telegram and Teams.
+
+Roll it in this order:
+
+1. The CRDs (`clerum-crds`). On an older CRD, control-api refuses a save that
+   carries the field with `409 communication_channel_crd_outdated` and undoes
+   the write.
+2. control-api.
+3. channel-reader. Wait until every `channel-reader-<host>` Deployment has
+   rolled.
+4. control-ui. It sends the setting with every save of a Teams channel, so it
+   goes after the CRDs and control-api. Until it runs this release, saving a
+   Teams channel in the Control UI removes a value that you set on the resource.
+
+**A stored `spec.teams[].replyInThreads` is no longer read.** Before this
+release it decided per conversation. A channel that answered at the top level
+because a conversation stored `false` answers in threads again, until you set the
+new field: notices about an approval decision from the control-api rollout, and
+everything else from the channel-reader rollout. Before you upgrade, look for
+`replyInThreads: false` under `spec.teams` of each Teams CommunicationChannel.
+
+Then set **Reply location** to "In the conversation" in the Control UI, or
+`spec.teamsSettings.replyInThreads: false` on the resource, once the CRDs are
+applied. The setting covers every Teams channel of that CommunicationChannel.
+
+**Sessions.** With the setting off, the top-level posts of one person in one
+Teams channel share one session. Before, each post had a session of its own.
+Sessions are not migrated: the first top-level post after the change starts the
+shared session. Threads and chats keep their sessions.
+
+**Long answers.** In Telegram, and in Teams when the run used tools, an answer
+longer than 4,096 characters was cut and ended in `...`. Now it is sent whole,
+in messages of up to 4,096 characters in Telegram and 26,000 in Teams. The
+status message of the run then says
+`The answer is in the following message.` If a later message cannot be sent, the
+ones already sent stay and are not sent again, and the bot ends with
+`⚠️ The rest of this message could not be sent.` If the first one fails, the
+answer is tried again from the start. channel-reader logs
+`message_incomplete` with the number of messages sent. Scheduled results and
+notifications follow the same rule, except a Teams notification shown as a card,
+which stays one message.
+
+In Teams, as in Slack, a code block that fits in one message is not cut. In Teams a
+longer one goes on in a new block of the next message. In Telegram a cut can fall
+inside a code block. A Telegram answer to a message that was deleted meanwhile is
+sent without the quote.
+
+In Slack and Teams, channel-reader treats a code block as one only when it can tell
+where the block starts and ends. It cannot when, for example, the opening is on the
+line of a list marker (`1.`, `-`), or a block indented by two or three spaces has a
+closing line indented by four or more. That block, and sometimes the ones after it,
+are then sent as text, and a cut can fall inside them. Before, the text after such a
+block could be read as code, and in an answer over 12,000 characters Slack could
+upload it as a file. That can still happen after a block that is not indented and
+whose closing line is indented by four or more spaces.
+
+**Rolling back.** Roll back in the reverse order. The previous channel-reader and
+control-api read `spec.teams[].replyInThreads` again; a conversation that was
+confirmed with this release has no stored value and is answered in threads. The
+previous control-ui removes `spec.teamsSettings.replyInThreads` from a Teams
+channel when it saves it.
+
 ### Approval mode in Telegram, Slack and Teams
 
 After the mcp-host upgrade, Telegram, Slack and Microsoft Teams sessions run at

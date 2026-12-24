@@ -357,8 +357,9 @@ function isHostDrainingResponseBody(body: unknown): boolean {
  * The `replyThreadId` field of the mcp-host payloads: the reply target of
  * workflow notifications (`Message.replyToMessageId`, `null` = top-level). Sent
  * for Slack and for Teams personal and group chats, which have no session
- * thread. A Teams channel replies in its session thread, so mcp-host uses
- * `threadId` there; Telegram and email send no key either.
+ * thread. A Teams channel message is answered in its session thread, or at the top
+ * level when it has none, so mcp-host uses `threadId` there; Telegram and email
+ * send no key either.
  */
 export function replyThreadIdField(
   message: Message

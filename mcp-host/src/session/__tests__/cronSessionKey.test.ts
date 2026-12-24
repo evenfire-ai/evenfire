@@ -5,6 +5,7 @@ import { CronManageTool } from '../../core/tools/cronManage'
 import { MessageQueue } from '../../queue/messageQueue'
 import type { Task } from '../../queue/types'
 import type { IncomingMessage } from '../../server/types'
+import { TEAMS_CHANNEL_TOP_LEVEL_MESSAGE } from '../../workflow/__tests__/fixtures/channelReaderReplyThreadPayloads'
 import {
   resolveCanonicalSessionKey,
   resolveCronTaskSessionKey,
@@ -207,6 +208,24 @@ describe('a cron job runs in the session of the CommunicationChannel that create
     // identity gates stay off for cron turns, as at the base.
     expect(taskA.sourceMessage?.providerTarget).toEqual(CC_A)
     expect(taskA.sourceMessage?.providerIdentity).toBeUndefined()
+  })
+
+  it('a job created in a Teams post answered at the top level runs in the session of those posts', async () => {
+    const post = TEAMS_CHANNEL_TOP_LEVEL_MESSAGE as unknown as IncomingMessage
+    const task = await createAndFire(post)
+
+    // The origin has no thread, so channel-reader posts the result at the top level.
+    expect(scheduler.getJob(task.cronJobId!)!.origin).toEqual({
+      channelType: 'teams',
+      channelId: '19:channel-1@thread.tacv2',
+      sender: 'teams-user-1',
+      providerTarget: post.providerIdentity!.providerTarget,
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    })
+    expect(resolveTaskSessionKey(task)).toBe(
+      'teams-user-1:teams:19:channel-1@thread.tacv2|cc=channels/teams-cc:default'
+    )
+    expect(resolveTaskSessionKey(task)).toBe(resolveCanonicalSessionKey(post))
   })
 
   it('a job created without a target runs in the base-key session; an origin-less job keeps system:cron:<id>', async () => {
