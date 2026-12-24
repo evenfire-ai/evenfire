@@ -249,7 +249,7 @@ describe('D34 migration execution policy', () => {
       '0170_workflow_approval_medium_directory_user_id',
       '0171_external_channel_link_revalidation',
       '0172_external_channel_exclusions',
-      '0173_workflow_approval_challenge_drop_reply_in_threads',
+      '0174_workflow_approval_challenge_drop_reply_in_threads',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -608,7 +608,7 @@ describe('D34 PR1 migration runner', () => {
     // One transaction per version without post-schema work (0137-0150,
     // 0153-0154, 0157 to 0170_workflow_approval_medium_directory_user_id,
     // 0172_external_channel_exclusions and
-    // 0173_workflow_approval_challenge_drop_reply_in_threads); a version with it
+    // 0174_workflow_approval_challenge_drop_reply_in_threads); a version with it
     // commits its schema, each validation and its receipt separately:
     // 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1,
     // 0171 1 + 2 + 1.
@@ -933,10 +933,10 @@ describe('D34 PR1 migration runner', () => {
       ['0171_external_channel_link_revalidation', 2],
       // 0172's foreign key to users needs the same lock as the OIDC ones.
       ['0172_external_channel_exclusions', 2],
-      // 0173's ALTER TABLE needs an exclusive lock on
+      // 0174's ALTER TABLE needs an exclusive lock on
       // workflow_approval_medium_challenges, which every link code reads and
       // writes.
-      ['0173_workflow_approval_challenge_drop_reply_in_threads', 2],
+      ['0174_workflow_approval_challenge_drop_reply_in_threads', 2],
     ])
   })
 
@@ -1304,7 +1304,7 @@ describe('PR1 earlier-head guard', () => {
       '0170_workflow_approval_medium_directory_user_id',
       '0171_external_channel_link_revalidation',
       '0172_external_channel_exclusions',
-      '0173_workflow_approval_challenge_drop_reply_in_threads',
+      '0174_workflow_approval_challenge_drop_reply_in_threads',
     ])
   })
 })

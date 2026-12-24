@@ -1,7 +1,7 @@
 import type { DbClient } from '../db.js'
 
 export const WORKFLOW_APPROVAL_CHALLENGE_DROP_REPLY_IN_THREADS_MIGRATION =
-  '0173_workflow_approval_challenge_drop_reply_in_threads'
+  '0174_workflow_approval_challenge_drop_reply_in_threads'
 
 /**
  * Drops `workflow_approval_medium_challenges.reply_in_threads`, which no
