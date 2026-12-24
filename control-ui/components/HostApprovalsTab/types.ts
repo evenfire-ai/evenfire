@@ -318,7 +318,11 @@ export type ModesCardSettleInfo = {
   createdHere: boolean
 }
 
-/** One card save, as captured when Save was pressed (spec section 6.9 step 1). */
+/**
+ * One card save, as captured when Save was pressed (spec section 6.9 step 1).
+ * A save confirmed in the dialog runs on the card's base generation at the
+ * confirm, not the captured one.
+ */
 export type ModesCardSaveRun = {
   input: SettingsSaveInput
   /** The block Save builds from the base and the draft (`ModesCard.draftBlock`). */

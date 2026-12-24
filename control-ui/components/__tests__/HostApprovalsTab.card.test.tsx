@@ -4130,6 +4130,36 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
+      it('a per-tool save of this tab settles while the dialog is open: one confirm, one card PUT', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+        const toolsPut = await perToolSaveHeld(fake)
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        await clickSave()
+        expect(shownDialog()).toBeVisible()
+
+        await act(async () => {
+          toolsPut.deliverNow()
+        })
+        await settle()
+        expect(writes(fake).map(entry => [entry.applied, entry.delivered, sent(entry)])).toEqual([
+          [true, true, { modeCeiling: 'manual', tools: { http_request: true } }],
+        ])
+        expect(shownDialog(), 'the dialog stays').toBeVisible()
+
+        await confirmDialog()
+        // The save ends in the read view, or in a raise-guard stop's dialog.
+        await waitFor(() => expect(editButton() ?? cardDialog()).not.toBeNull())
+        expect(cardDialog(), 'no second dialog').toBeNull()
+        expect(editButton()).not.toBeNull()
+        expect(cardMessage()).toBeNull()
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { modeCeiling: 'manual', tools: { http_request: true } }],
+          [true, { modeCeiling: 'auto', tools: { http_request: true } }],
+        ])
+        tab.unmount()
+      })
+
       it('a block this tab created while the first-save dialog is open: the confirm still stops and says to save again', async () => {
         const { fake, tab } = await showTab(undefined)
         const toolsPut = await perToolSaveHeld(fake)

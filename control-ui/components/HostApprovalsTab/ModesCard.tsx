@@ -320,7 +320,8 @@ function messageBody(
  * (section 6.6). It shows the confirmation dialog when a line rises, and on
  * every first save; nothing is sent until the admin confirms there ("Back to
  * editing" gives the focus back to Save). The save runs on the base, draft,
- * confirmed lines and switch mark captured then, one at a time per card:
+ * confirmed lines and switch mark captured then, except the base generation,
+ * which is the card's own at the confirm. One save runs at a time per card:
  * Save, Cancel and every control are disabled while it runs, and a raced
  * second press is refused. When it ends:
  * - a `reconfirm` in the same edit session asks again with its new lines;
@@ -350,8 +351,9 @@ function messageBody(
  * event that was applied also closes an open confirmation dialog: the dialog
  * shows only while the card's `switchApplied` is the one it was opened with,
  * so the admin never confirms a dialog that lists a raise the draft no longer
- * holds (D5). A per-tool save leaves the dialog open. A failed run sends no
- * event, so the card never says that Manual was set after one.
+ * holds (D5). A per-tool save leaves the dialog open, and the confirmed save
+ * runs on the generation it left. A failed run sends no event, so the card
+ * never says that Manual was set after one.
  */
 export function ModesCard({
   host,
@@ -496,6 +498,17 @@ export function ModesCard({
     void unhandled
   }
 
+  /**
+   * The dialog's Confirm. The save runs on the generation the card's base has
+   * now: a per-tool save of this tab moves it while the dialog is open. The
+   * base's block and existence stay the ones the dialog listed.
+   */
+  function confirmDialog({ run }: ModesCardDialogState): void {
+    setDialog(null)
+    const dialogBase = { ...run.input.base, generation: state.base.generation }
+    void runSave({ ...run, input: { ...run.input, base: dialogBase } })
+  }
+
   async function runSave(run: ModesCardSaveRun): Promise<void> {
     // One save at a time: a raced second activation is refused with no state change.
     if (savingRef.current) return
@@ -631,10 +644,7 @@ export function ModesCard({
             setDialog(null)
             focusRef.current = 'save'
           }}
-          onConfirm={() => {
-            setDialog(null)
-            void runSave(dialog.run)
-          }}
+          onConfirm={() => confirmDialog(dialog)}
         />
       ) : null}
     </section>
