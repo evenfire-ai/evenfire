@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  TeamsActivityError,
   TeamsAdapter,
   isAllowedTeamsFileUploadUrl,
   isAllowedTeamsServiceUrl,
 } from '../../src/channels/teams.js'
+import { caughtErrorSummary } from '../../src/safeLog.js'
 
 vi.mock('../../src/config.js', () => ({
   config: {
@@ -206,6 +208,119 @@ describe('TeamsAdapter message without a text', () => {
     expect(withCard.posts).toHaveLength(2)
     expect(withCard.posts[0]!.attachments).toHaveLength(1)
     expect(withCard.posts[1]!.text).toContain('Generated file: first.txt')
+  })
+})
+
+describe('TeamsAdapter private message', () => {
+  const CONVERSATION = '19:channel-fixture@thread.tacv2;messageid=1764500000001'
+
+  /** A connected adapter whose activity request is answered by `answer`. */
+  async function connectedAdapter(answer: () => Promise<Response>) {
+    const posts: Array<{ url: string; body: unknown }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (String(url).includes('/oauth2/')) {
+          return new Response(
+            JSON.stringify({ access_token: 'fixture-access-token', expires_in: 3600 })
+          )
+        }
+        posts.push({ url: String(url), body: JSON.parse(String(init?.body)) })
+        return answer()
+      })
+    )
+    const adapter = new TeamsAdapter()
+    await adapter.connect({
+      teamsAppId: 'app-1',
+      teamsTenantId: 'tenant-1',
+      teamsAppPassword: 'fixture-secret',
+    })
+    return { adapter, posts }
+  }
+
+  it('posts a targeted activity to the thread with the person as recipient', async () => {
+    const { adapter, posts } = await connectedAdapter(
+      async () => new Response(JSON.stringify({ id: 'activity-1' }), { status: 201 })
+    )
+    // The hand-off remembers the channel; the thread resolves through it.
+    adapter.rememberConversation(
+      '19:channel-fixture@thread.tacv2',
+      'https://smba.trafficmanager.net/amer/'
+    )
+
+    await adapter.sendEphemeral(CONVERSATION, '29:user-fixture', 'only you', null)
+
+    expect(posts).toEqual([
+      {
+        url: `https://smba.trafficmanager.net/amer/v3/conversations/${encodeURIComponent(CONVERSATION)}/activities?isTargetedActivity=true`,
+        body: { type: 'message', text: 'only you', recipient: { id: '29:user-fixture' } },
+      },
+    ])
+  })
+
+  it.each([
+    [403, JSON.stringify({ error: 'fixture-refused' }), 'fixture-refused', null],
+    [500, 'not json', 'teams_activity_failed_500', null],
+    [
+      403,
+      JSON.stringify({ error: { code: 'BotNotInConversationRoster', message: 'fixture text' } }),
+      'teams_activity_failed_403',
+      'BotNotInConversationRoster',
+    ],
+    [
+      403,
+      JSON.stringify({ error: { code: 'has spaces <b>', message: 'fixture text' } }),
+      'teams_activity_failed_403',
+      null,
+    ],
+  ])(
+    'a %i answer %s rejects with its status, message and provider code',
+    async (status, body, message, providerCode) => {
+      const { adapter, posts } = await connectedAdapter(async () => new Response(body, { status }))
+      adapter.rememberConversation(CONVERSATION, 'https://smba.trafficmanager.net/amer/')
+
+      const error = await adapter
+        .sendEphemeral(CONVERSATION, '29:user-fixture', 'x', null)
+        .catch(e => e)
+
+      expect(error).toBeInstanceOf(TeamsActivityError)
+      expect(error).toMatchObject({ status, message, providerCode })
+      expect(caughtErrorSummary(error)).toEqual({
+        name: 'TeamsActivityError',
+        code: providerCode ?? 'TeamsActivityError',
+        message,
+      })
+      expect(posts).toHaveLength(1)
+    }
+  )
+
+  it('a request without an answer rejects with no status and keeps the cause', async () => {
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    const { adapter, posts } = await connectedAdapter(async () => {
+      throw timeout
+    })
+    adapter.rememberConversation(CONVERSATION, 'https://smba.trafficmanager.net/amer/')
+
+    const error = await adapter
+      .sendEphemeral(CONVERSATION, '29:user-fixture', 'x', null)
+      .catch(e => e)
+
+    expect(error).toBeInstanceOf(TeamsActivityError)
+    expect(error).toMatchObject({ status: null, message: timeout.message })
+    expect(error.cause).toBe(timeout)
+    expect(posts).toHaveLength(1)
+  })
+
+  it('an error before the request is not an activity error', async () => {
+    const { adapter, posts } = await connectedAdapter(async () => new Response('{}'))
+
+    const error = await adapter
+      .sendEphemeral(CONVERSATION, '29:user-fixture', 'x', null)
+      .catch(e => e)
+
+    expect(error.message).toBe(`teams_service_url_missing:${CONVERSATION}`)
+    expect(error).not.toBeInstanceOf(TeamsActivityError)
+    expect(posts).toHaveLength(0)
   })
 })
 

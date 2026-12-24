@@ -470,6 +470,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     const providerEventId =
       input.providerEventId ?? `slack:${input.s.workspaceId}:${input.s.channelId}:evt-${suffix()}`
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: input.approvalRequestId,
       mediumIdentity: {
         medium: 'slack',
@@ -1048,7 +1049,17 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
   }
 
   it('a CommunicationChannel read error rolls the Slack decision back; a missing channel is still refused', async () => {
-    const setup = await slackDecisionSetup()
+    // The email links were checked just now, so the only channel read is the one
+    // inside the decision transaction.
+    const checkedSetup = async () => {
+      const setup = await slackDecisionSetup()
+      await pool.query(
+        `UPDATE external_channel_identities SET email_checked_at = now() WHERE id = $1`,
+        [setup.identityId]
+      )
+      return setup
+    }
+    const setup = await checkedSetup()
     const evt = `slack:${setup.s.workspaceId}:${setup.s.channelId}:evt-${suffix()}`
 
     // a: the channel read fails with an apiserver 500: the decision rejects and no event row is kept.
@@ -1081,7 +1092,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     expect(status.rows[0].status).toBe('approved')
 
     // c: the channel does not exist (404): the refusal of the base is kept.
-    const fresh = await slackDecisionSetup()
+    const fresh = await checkedSetup()
     const empty = fakeSlackChannelCluster()
     const refused = await decide({ ...fresh, alias: aliasFor(fresh.s.ref), gateway: empty.gateway })
     expect(refused.result).toEqual({
@@ -1115,6 +1126,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     const cluster = fakeSlackChannelCluster()
     const telegramDecision = (providerEventId: string) =>
       recordProviderApprovalDecision({
+        serviceUrl: null,
         approvalRequestId,
         mediumIdentity: {
           medium: 'telegram',

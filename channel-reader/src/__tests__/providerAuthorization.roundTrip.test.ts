@@ -100,7 +100,9 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
   })
 
   function buildReader() {
-    const sendEphemeral = vi.fn(async (_channelId: string, _userId: string, _content: string) => {})
+    const sendEphemeral = vi.fn(
+      async (_channelId: string, _userId: string, _content: string, _threadTs: string | null) => {}
+    )
     const adapter: ChannelAdapter = {
       channelType: 'slack',
       connect: vi.fn(async () => undefined),
@@ -151,6 +153,7 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
         providerChannelId: 'C_ROUND_TRIP',
         providerEventId: eventId,
       },
+      message: { id: `msg-${eventId}`, text: 'hello' },
     })
   }
 
@@ -173,7 +176,7 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
       expectOneAuthorizeRequest('evt-error')
       // Not the unresolved-sender notice: the authorization was not decided.
       expect(sendEphemeral.mock.calls).toEqual([
-        ['C_ROUND_TRIP', 'U_ROUND_TRIP', AUTHORIZATION_UNAVAILABLE_NOTICE],
+        ['C_ROUND_TRIP', 'U_ROUND_TRIP', AUTHORIZATION_UNAVAILABLE_NOTICE, null],
       ])
       expect(processedProviderEvents.size).toBe(0)
 
@@ -188,6 +191,7 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
   it.each([
     ['sender whose email matches no user', 404],
     ['matched user without access to the receiving channel', 403],
+    ['key disabled by an admin removal', 403],
   ] as const)(
     'a %s answer sends one notice, caches the event, and drops its redelivery',
     async (caseName, recordedStatus) => {

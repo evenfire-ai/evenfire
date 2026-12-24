@@ -13,7 +13,7 @@ import { IconUsers } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { Button, Field, TextInput } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { planAgentAccessUpdate } from '@lib/agentAccessCompatibility'
+import { channelFailureOfAgentGrant, planAgentAccessUpdate } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
 import {
   addAdminTeamMember,
@@ -196,31 +196,43 @@ export default function CreateTeamPage() {
       const selectedAgentValues = overrides?.agentNames ?? selectedAgentNames
       // The wizard picks agents; both mappings are written so scope-based and
       // agent-based enforcement agree.
-      const selectedContextValues = planAgentAccessUpdate([], selectedAgentValues, hosts).contextIds
+      const selectedContextValues = planAgentAccessUpdate(
+        [],
+        selectedAgentValues,
+        [],
+        hosts
+      ).contextIds
 
       await Promise.all(
         Object.entries(selectedMemberRoles).map(([userId, role]) =>
           addAdminTeamMember(teamId, userId, role)
         )
       )
-      await Promise.all([
-        selectedContextValues.length > 0
-          ? updateAdminTeamContexts(teamId, selectedContextValues)
-          : Promise.resolve(),
-        selectedAgentValues.length > 0
-          ? updateAdminTeamAgents(teamId, selectedAgentValues, [])
-          : Promise.resolve(),
-      ])
+      // The Contexts follow the agents: a Context stored without its agent would
+      // make the team page show that agent as granted and not offer it.
+      if (selectedAgentValues.length > 0) {
+        await updateAdminTeamAgents(teamId, selectedAgentValues, [])
+      }
+      if (selectedContextValues.length > 0) {
+        await updateAdminTeamContexts(teamId, selectedContextValues)
+      }
       showToast('Team created.', { tone: 'success' })
       router.push(CONTROL_ROUTES.usersAndTeams.teams)
     } catch (createError) {
       if (createdTeamId) {
         setCreatedTeamRecoveryId(createdTeamId)
-        setError(
-          createError instanceof Error
-            ? `Team was created, but setup did not finish: ${createError.message}`
-            : 'Team was created, but setup did not finish.'
-        )
+        const channelFailure = channelFailureOfAgentGrant(createError)
+        if (channelFailure) {
+          setError(
+            `The team was created, but it did not get its agents: ${channelFailure}. Open the team and give access there.`
+          )
+        } else {
+          setError(
+            createError instanceof Error
+              ? `Team was created, but setup did not finish: ${createError.message}`
+              : 'Team was created, but setup did not finish.'
+          )
+        }
       } else {
         setError(createError instanceof Error ? createError.message : 'Failed to create team')
       }

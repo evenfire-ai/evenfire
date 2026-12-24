@@ -19,8 +19,12 @@ import { CheckboxField } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { partitionVisibleAccess } from '@lib/accessVisibility'
 import {
+  AGENT_ACCESS_CHANNELS_NOTE,
   applyAgentAccessCompatibilityUpdate,
+  describeAgentSaveError,
   effectiveAgentNamesForAccess,
+  teamAccessNote,
+  teamsKeepingAgent,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
 import type { DeleteCandidateTeam } from '@lib/profileAdminDelete'
@@ -44,6 +48,7 @@ import {
   getAdminUserContext,
   getAdminUserContexts,
   getAdminUserTeams,
+  getAgentTeams,
   getContexts,
   getHosts,
   updateAdminMemberRole,
@@ -59,10 +64,10 @@ import { formatTeamRole, permissionsForTeamRole } from '../../../../lib/teamRole
 
 type TeamRole = 'admin' | 'inviter' | 'member'
 
-type UserTab = 'contact' | 'approval-dms' | 'communication-channels' | 'teams' | 'agents'
+type UserTab = 'contact' | 'linked-accounts' | 'communication-channels' | 'teams' | 'agents'
 const USER_TABS: UserTab[] = [
   'contact',
-  'approval-dms',
+  'linked-accounts',
   'communication-channels',
   'teams',
   'agents',
@@ -70,7 +75,7 @@ const USER_TABS: UserTab[] = [
 
 const USER_TAB_LABELS: Record<UserTab, string> = {
   contact: 'Contact',
-  'approval-dms': 'Approval DMs',
+  'linked-accounts': 'Linked accounts',
   'communication-channels': 'Communication Channels',
   teams: 'Teams',
   agents: 'Agents',
@@ -94,8 +99,8 @@ export default function UserDetailsPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [initialLoading, setInitialLoading] = useState(true)
-  const [approvalDmsRefreshDisabled, setApprovalDmsRefreshDisabled] = useState(true)
-  const [refreshApprovalDms, setRefreshApprovalDms] = useState<(() => void) | null>(null)
+  const [linkedAccountsRefreshDisabled, setLinkedAccountsRefreshDisabled] = useState(true)
+  const [refreshLinkedAccounts, setRefreshLinkedAccounts] = useState<(() => void) | null>(null)
   const [editingContact, setEditingContact] = useState(false)
   const [contactDialogError, setContactDialogError] = useState('')
   const [showAddAgent, setShowAddAgent] = useState(false)
@@ -117,8 +122,8 @@ export default function UserDetailsPage() {
   const [slackHandlesDraft, setSlackHandlesDraft] = useState<string[]>([])
   const [telegramIdsDraft, setTelegramIdsDraft] = useState<string[]>([])
 
-  const registerApprovalDmsRefresh = useCallback((refresh: (() => void) | null) => {
-    setRefreshApprovalDms(() => refresh)
+  const registerLinkedAccountsRefresh = useCallback((refresh: (() => void) | null) => {
+    setRefreshLinkedAccounts(() => refresh)
   }, [])
   const [contactNameInput, setContactNameInput] = useState('')
   const [contactEmailInput, setContactEmailInput] = useState('')
@@ -212,7 +217,7 @@ export default function UserDetailsPage() {
   }, [params.tab])
 
   useEffect(() => {
-    if (activeTab === 'approval-dms') setApprovalDmsRefreshDisabled(true)
+    if (activeTab === 'linked-accounts') setLinkedAccountsRefreshDisabled(true)
   }, [activeTab])
 
   function userTabHref(tab: UserTab): string {
@@ -470,7 +475,13 @@ export default function UserDetailsPage() {
     }
   }
 
-  async function saveAgents(next: string[], message: string): Promise<boolean> {
+  // `next` holds direct grants only. An Agent shown because of a Context is not
+  // one: sending it would grant it, and add its holder to the Agent's channels.
+  async function saveAgents(
+    next: string[],
+    removedAgentNames: string[],
+    message: string
+  ): Promise<boolean> {
     setBusy(true)
     setError('')
     setAgentAccessDialogError('')
@@ -483,6 +494,7 @@ export default function UserDetailsPage() {
           return Array.isArray(current.contextIds) ? current.contextIds : []
         },
         nextGrantedAgentNames: normalized,
+        removedAgentNames,
         updateAgents: agentNames => updateAdminUserAgents(userId, agentNames, observedAgentNames),
         updateContexts: contextIds => updateAdminUserContexts(userId, contextIds),
       })
@@ -507,7 +519,7 @@ export default function UserDetailsPage() {
       showToast(message, { tone: 'success' })
       return true
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to update member agent access'
+      const message = describeAgentSaveError(e, 'Failed to update member agent access')
       setError(message)
       setAgentAccessDialogError(message)
       return false
@@ -526,23 +538,39 @@ export default function UserDetailsPage() {
 
   async function grantSelectedAgents() {
     const saved = await saveAgents(
-      [...effectiveAgentNames, ...selectedAgentNamesToAdd],
+      [...assignedAgentNames, ...selectedAgentNamesToAdd],
+      [],
       selectedAgentNamesToAdd.length === 1 ? 'Agent access updated.' : 'Agents access updated.'
     )
     if (saved) setShowAddAgent(false)
   }
 
   async function revokeAgentAccess(agentName: string) {
+    let keepingTeams = ''
+    setBusy(true)
+    setError('')
+    try {
+      const agentTeams = await getAgentTeams(agentName)
+      keepingTeams = teamsKeepingAgent(userTeams, agentTeams.items || [])
+    } catch (e) {
+      // Without the agent's teams the dialog could not say what revoking leaves.
+      setError(e instanceof Error ? e.message : 'Failed to load the teams with this agent')
+      return
+    } finally {
+      setBusy(false)
+    }
     const shouldRevoke = await confirm({
       title: 'Revoke Agent Access',
       message: `Revoke ${userName || emailDraft || 'this member'}'s access to ${agentName}?`,
+      details: teamAccessNote(userName || emailDraft || userId, keepingTeams),
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
     if (!shouldRevoke) return
 
     await saveAgents(
-      effectiveAgentNames.filter(name => name !== agentName),
+      assignedAgentNames.filter(name => name !== agentName),
+      [agentName],
       'Agent access updated.'
     )
   }
@@ -635,12 +663,12 @@ export default function UserDetailsPage() {
       >
         Edit
       </button>
-    ) : activeTab === 'approval-dms' ? (
+    ) : activeTab === 'linked-accounts' ? (
       <button
-        aria-label="Reload approval DMs"
+        aria-label="Reload linked accounts"
         className="cu-btn cu-btn--icon cu-btn--ghost"
-        disabled={approvalDmsRefreshDisabled || !refreshApprovalDms}
-        onClick={() => refreshApprovalDms?.()}
+        disabled={linkedAccountsRefreshDisabled || !refreshLinkedAccounts}
+        onClick={() => refreshLinkedAccounts?.()}
         title="Reload"
         type="button"
       >
@@ -760,7 +788,7 @@ export default function UserDetailsPage() {
       subtitle={
         initialLoading
           ? 'Loading member details...'
-          : 'Channels, approval DMs, connector access, teams, and agents.'
+          : 'Channels, linked accounts, connector access, teams, and agents.'
       }
       tabAriaLabel="Member sections"
       tabs={USER_TABS.map(tab => ({
@@ -836,11 +864,12 @@ export default function UserDetailsPage() {
         </>
       )}
 
-      {activeTab === 'approval-dms' && (
+      {activeTab === 'linked-accounts' && (
         <UserApprovalMediumsPanel
-          onRefreshDisabledChange={setApprovalDmsRefreshDisabled}
-          onRefreshHandlerChange={registerApprovalDmsRefresh}
+          onRefreshDisabledChange={setLinkedAccountsRefreshDisabled}
+          onRefreshHandlerChange={registerLinkedAccountsRefresh}
           userId={userId}
+          memberName={userName || emailDraft || 'Member'}
           legacySlackHandles={slackHandlesDraft}
           legacyTelegramIds={telegramIdsDraft}
         />
@@ -1040,6 +1069,7 @@ export default function UserDetailsPage() {
       {activeTab === 'agents' && (
         <>
           <p className="cu-muted cu-detail-section-copy">Agents this member may use.</p>
+          <p className="cu-field__hint">{AGENT_ACCESS_CHANNELS_NOTE}</p>
           {initialLoading ? (
             <TableViewport className="cu-table-wrap">
               <DataTable className="eft-table cu-table">

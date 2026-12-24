@@ -27,6 +27,7 @@ import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilit
 import { HostAccessTab } from '../../../components/HostAccessTab'
 import { HostAdvancedTab } from '../../../components/HostAdvancedTab'
 import { HostApprovalsTab } from '../../../components/HostApprovalsTab'
+import { HostChannelsTab } from '../../../components/HostChannelsTab'
 import type { HostGuardrails } from '../../../components/HostGuardrailsSection/types'
 import { HostIdentityTab } from '../../../components/HostIdentityTab'
 import { HostOverviewTab } from '../../../components/HostOverviewTab'
@@ -96,6 +97,7 @@ const TAB_LABELS: Record<HostTab, string> = {
   approvals: 'Approvals',
   advanced: 'Advanced',
   connectors: 'Connectors',
+  channels: 'Channels',
   access: 'Access',
   identity: 'Identity',
 }
@@ -1781,6 +1783,10 @@ export default function HostDetailsPage() {
           pending={busy}
           error={error}
         />
+
+        {activeTab === 'channels' && (
+          <HostChannelsTab hostName={routeName} onActionsChange={handleSectionActionsChange} />
+        )}
 
         {activeTab === 'identity' && (
           <HostIdentityTab hostName={routeName} onActionsChange={handleSectionActionsChange} />

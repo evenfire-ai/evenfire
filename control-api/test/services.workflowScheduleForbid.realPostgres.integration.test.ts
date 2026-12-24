@@ -135,7 +135,7 @@ const cases: Array<{ name: string; blocks: boolean; fixture: Fixture }> = [
     },
   },
   {
-    name: 'a Running run with NULL max_duration_seconds blocks inside the 24 h cap',
+    name: 'a Running run blocks within 24 h when max_duration_seconds is NULL',
     blocks: true,
     fixture: {
       recipe: 'running-null-within-cap',
@@ -146,7 +146,7 @@ const cases: Array<{ name: string; blocks: boolean; fixture: Fixture }> = [
     },
   },
   {
-    name: 'a Running run with NULL max_duration_seconds does not block past the cap + grace',
+    name: 'a Running run stops blocking after 24 h plus grace when max_duration_seconds is NULL',
     blocks: false,
     fixture: {
       recipe: 'running-null-past-cap',

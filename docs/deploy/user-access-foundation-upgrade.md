@@ -59,7 +59,8 @@ Before step 1:
 For a database below `0130`, from the commit of `0130` in step 1 until the new
 control-api is Ready in step 3, the old control-api cannot start new password
 checks (the #1197 fence). Keep steps 2 and 3 short and use an off-peak window.
-Google sign-in is not fenced.
+Google sign-in is not fenced. A later release
+[removes that sign-in](releases-and-upgrades.md#google-id-token-sign-in-removed).
 
 ## The mixed window
 
@@ -497,7 +498,8 @@ also blocks acceptance even when the 0158 receipt exists.
 - Team budgets no longer cover direct-grant V1 workflow runs. Those runs are
   still recorded and budgeted by user, recipe, Host and LLM secret.
 - A Google user who has only a pending invitation gets a session without a team
-  until they accept the invitation.
+  until they accept the invitation. This applies only until you upgrade to the
+  release that [removes that sign-in](releases-and-upgrades.md#google-id-token-sign-in-removed).
 - Tell users who first set or changed their password within 12 hours before
   the migration (tagged-release installations), or within seven days only if a
   development deployment had adopted #1356 before `0138`, that sessions issued

@@ -241,19 +241,21 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     return teamId
   }
 
+  // An email link checked now: a resolve asks the provider nothing about it.
   async function insertTeamsIdentity(params: {
     userId: string
     workspace?: string
     objectId?: string
     origin?: 'email' | 'code'
-    disabledReason?: 'user_unlink' | 'admin_removal' | 'retire' | null
+    disabledReason?: 'user_unlink' | 'admin_removal' | 'retire' | 'email_revalidation' | null
   }): Promise<string> {
     const disabled = params.disabledReason ?? null
     const { rows } = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
-         (user_id, medium, provider_scope_id, provider_account_id, origin,
+         (user_id, medium, provider_scope_id, provider_account_id, origin, email_checked_at,
           disabled_at, disabled_reason)
-       VALUES ($1, 'teams', $2, $3, $4, CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, $5)
+       VALUES ($1, 'teams', $2, $3, $4::text, CASE WHEN $4::text = 'email' THEN now() END,
+               CASE WHEN $5::text IS NULL THEN NULL ELSE now() END, $5)
        RETURNING id`,
       [
         params.userId,
@@ -324,6 +326,14 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         params.matchedUserId ?? null,
       ]
     )
+  }
+
+  /** Moves the end of every lookup pause into the past, as time does. */
+  async function endLookupPause() {
+    const { rowCount } = await pool.query(
+      `UPDATE external_channel_lookup_pauses SET paused_until = now() - interval '1 second'`
+    )
+    expect(rowCount).toBe(1)
   }
 
   async function identities() {
@@ -463,7 +473,8 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   beforeEach(async () => {
     await pool.query(
       `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, notification_deliveries, user_agents,
                 team_agents, team_members, teams, rate_limit_buckets, users CASCADE`
     )
@@ -479,7 +490,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
     gatewayFake.setSecret(
       TEAMS_FIXTURE.namespace,
       TEAMS_FIXTURE.slackSecretName,
-      slackFixtureSecretData()
+      slackFixtureSecretData(`xoxb-fixture-${randomUUID()}`)
     )
     app = routeApp()
   })
@@ -1146,12 +1157,21 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         expect(gatewayFake.secretReads(TEAMS_FIXTURE.teamsSecretName)).toBe(0)
         expect(botFake.calls.token).toHaveLength(0)
 
-        // Secret holds only the Slack bot token.
+        // The failure paused the channel: with the projection back, the answer
+        // is the same and the Secret is not read.
         setTeamsChannel({ accessUsers: [trap] })
+        expect(await resolveThroughRoute(resolveBodyFor())).toEqual({
+          status: 502,
+          body: { error: 'email_lookup_failed' },
+        })
+        expect(gatewayFake.secretReads(TEAMS_FIXTURE.teamsSecretName)).toBe(0)
+
+        // Secret holds only the Slack bot token.
+        await endLookupPause()
         gatewayFake.setSecret(
           TEAMS_FIXTURE.namespace,
           TEAMS_FIXTURE.teamsSecretName,
-          slackFixtureSecretData()
+          slackFixtureSecretData(`xoxb-fixture-${randomUUID()}`)
         )
         const slackSecret = await resolveThroughRoute(resolveBodyFor())
         expect(slackSecret).toEqual({ status: 502, body: { error: 'email_lookup_failed' } })
@@ -1160,9 +1180,11 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         expect(botFake.calls.member).toHaveLength(0)
 
         // Secret missing entirely.
+        await endLookupPause()
         gatewayFake.setSecret(TEAMS_FIXTURE.namespace, TEAMS_FIXTURE.teamsSecretName, null)
         const missingSecret = await resolveThroughRoute(resolveBodyFor())
         expect(missingSecret).toEqual({ status: 502, body: { error: 'email_lookup_failed' } })
+        expect(gatewayFake.secretReads(TEAMS_FIXTURE.teamsSecretName)).toBe(2)
         expect(botFake.calls.token).toHaveLength(0)
 
         expect(await identities()).toEqual([])
@@ -1341,7 +1363,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
         expect((await remembered())[0]).toMatchObject({
           outcome: 'no_user_match',
           matched_user_id: null,
-          attempt_count: 2,
+          attempt_count: 1,
         })
         expect(
           capture.lines.some(
@@ -1414,9 +1436,14 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('blocked, Host and access', () => {
-    it.each(['user_unlink', 'admin_removal'] as const)(
-      'a key ended with %s answers 404 without a channel or member read and writes nothing',
-      async reason => {
+    it.each([
+      ['user_unlink', 404, 'medium_account_not_found'],
+      ['admin_removal', 403, 'communication_channel_access_denied'],
+      ['retire', 404, 'medium_account_not_found'],
+      ['email_revalidation', 404, 'medium_account_not_found'],
+    ] as const)(
+      'a key ended with %s answers %i without a channel or member read and writes nothing',
+      async (reason, status, error) => {
         const user = await insertUser(`r31-${reason}@example.test`)
         await grantAccess(user, F_T)
         await insertTeamsIdentity({ userId: user, disabledReason: reason })
@@ -1424,7 +1451,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
 
         const answer = await resolveThroughRoute(resolveBodyFor())
 
-        expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+        expect(answer).toEqual({ status, body: { error } })
         expect(gatewayFake.resourceReads(F_T)).toBe(0)
         expect(gatewayFake.secretReads(TEAMS_FIXTURE.teamsSecretName)).toBe(0)
         expect(botFake.calls.token).toHaveLength(0)
@@ -1591,8 +1618,11 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
   })
 
   describe('remembered senders', () => {
-    it('a valid remembered sender answers 404 without a member call and counts the attempt', async () => {
+    it('a valid remembered sender answers 404 without a member call and moves its last seen time', async () => {
       await insertRemembered({ outcome: 'provider_only', attemptCount: 1 })
+      await pool.query(
+        `UPDATE external_channel_unmatched_senders SET last_seen_at = now() - interval '1 hour'`
+      )
 
       const answer = await resolveThroughRoute(resolveBodyFor())
 
@@ -1601,8 +1631,13 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
       expect(botFake.calls.token).toHaveLength(0)
       expect((await remembered())[0]).toMatchObject({
         outcome: 'provider_only',
-        attempt_count: 2,
+        attempt_count: 1,
       })
+      const seen = await pool.query(
+        `SELECT last_seen_at > now() - interval '30 minutes' AS moved
+           FROM external_channel_unmatched_senders`
+      )
+      expect(seen.rows).toEqual([{ moved: true }])
     })
 
     it.each(['no_user_match', 'match_denied'] as const)(
@@ -1641,7 +1676,7 @@ describeRealPostgres('Teams sender resolve (real PostgreSQL)', () => {
 
       expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
       expect(botFake.calls.member).toHaveLength(0)
-      expect((await remembered())[0]).toMatchObject({ attempt_count: 2, outcome: 'provider_only' })
+      expect((await remembered())[0]).toMatchObject({ attempt_count: 1, outcome: 'provider_only' })
     })
 
     it('a remembered match_denied sender whose user now has access passes the access check and makes a new member call', async () => {

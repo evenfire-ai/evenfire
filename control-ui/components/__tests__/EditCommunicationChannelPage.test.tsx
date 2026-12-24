@@ -1,6 +1,6 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -35,6 +35,8 @@ vi.mock('../../lib/api', async () => {
     apiSend: vi.fn().mockResolvedValue({}),
     getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
     getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminTeams: vi.fn().mockResolvedValue({ items: [] }),
+    getAdminUsers: vi.fn().mockResolvedValue({ items: [] }),
   }
 })
 
@@ -46,6 +48,127 @@ afterEach(() => {
 })
 
 type ChannelSpec = Record<string, unknown>
+
+/**
+ * Error fixtures. Each is the status and body a control-api route sends, turned
+ * into the error `apiSend` throws by the real `formatApiError`. The producer is
+ * named beside each fixture; when a route text changes, its control-api test
+ * turns red and the copy here is updated in the same change.
+ */
+function answer(status: number, statusText: string, body: Record<string, unknown>): Error {
+  return api.formatApiError(new Response(null, { status, statusText }), JSON.stringify(body))
+}
+/** F-SHARED: `sendSlackAppCheckRefusal`, control-api/src/routes/admin/communicationChannelCredentials.ts. */
+const SLACK_APP_SHARED_TEXT =
+  'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
+  'Each External channel needs its own Slack app. Enter the bot token of another Slack app in this ' +
+  "channel's credentials and save again, or replace the bot token of the channel named here."
+const slackAppShared = () =>
+  answer(409, 'Conflict', {
+    code: 'slack_app_shared',
+    error: SLACK_APP_SHARED_TEXT,
+    conflictingChannels: ['channels/other-channel'],
+  })
+const SHARED_ERROR =
+  'This channel\'s bot token belongs to the same Slack app as the External Channel "other-channel". ' +
+  'Each External Channel needs its own Slack app. Enter the bot token of another Slack app in the ' +
+  'Provider step and save again, or replace the bot token of "other-channel".'
+/** F-REJECTED: `sendSlackAppCheckRefusal`, same file. */
+const SLACK_BOT_REJECTED_TEXT = "Slack rejected this channel's bot token: token_revoked."
+const slackBotTokenRejected = () =>
+  answer(400, 'Bad Request', {
+    code: 'slack_bot_token_rejected',
+    error: SLACK_BOT_REJECTED_TEXT,
+    providerError: 'token_revoked',
+  })
+const REJECTED_ERROR = `${SLACK_BOT_REJECTED_TEXT} Enter a valid bot token in the Provider step and save again.`
+/** F-UNAVAILABLE: `sendSlackAppCheckRefusal`, same file. */
+const SLACK_APP_CHECK_TEXT =
+  'control-api could not check that no other External channel uses the same Slack app: Slack ' +
+  'gave no usable answer, or control-api could not list the other External channels or read ' +
+  'the credentials Secret of one of them. This request saved nothing. Try again.'
+const slackAppCheckUnavailable = () =>
+  answer(503, 'Service Unavailable', {
+    code: 'slack_app_check_unavailable',
+    error: SLACK_APP_CHECK_TEXT,
+  })
+const APP_CHECK_ERROR =
+  'Evenfire could not check whether another External Channel uses the same Slack app. Try again in a moment.'
+/** F-SCOPE: `sendSlackEmailPermissionRefusal`, control-api/src/routes/admin/resources.ts. */
+const SLACK_SCOPE_TEXT =
+  'The channel was not saved: its Slack app does not have the users:read.email permission, so it ' +
+  'cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and save the bot ' +
+  'token again. In a workspace your company does not administer, choose "Only selected members and teams".'
+const slackScopeRequired = () =>
+  answer(409, 'Conflict', { code: 'slack_email_permission_required', error: SLACK_SCOPE_TEXT })
+/** F-SCOPE-UNAVAILABLE: `sendSlackEmailPermissionRefusal`, same file. */
+const SLACK_SCOPE_CHECK_TEXT =
+  'control-api could not check that the Slack app of this channel has the users:read.email ' +
+  'permission: Slack gave no usable answer, or control-api could not read the credentials Secret of ' +
+  'this channel. This request saved nothing. Try again.'
+const slackScopeCheckUnavailable = () =>
+  answer(503, 'Service Unavailable', {
+    code: 'slack_email_permission_check_unavailable',
+    error: SLACK_SCOPE_CHECK_TEXT,
+  })
+const SCOPE_CHECK_ERROR =
+  "Evenfire could not check whether this channel's Slack app has the users:read.email permission. Try again in a moment."
+/** F-ASCII: `validateCommunicationChannelCredentials`, communicationChannelCredentials.ts. */
+const SLACK_BOT_TOKEN_ASCII_TEXT =
+  'credentials["slack-bot-token"] must contain only printable ASCII characters and no spaces'
+const slackBotTokenNotAscii = () =>
+  answer(400, 'Bad Request', { error: SLACK_BOT_TOKEN_ASCII_TEXT })
+/**
+ * F-FOREIGN: `communicationChannelCredentialsSecretRefError`
+ * (control-api/src/routes/admin/communicationChannelSpecHelpers.ts), sent by
+ * `sendForeignSecretRefError` in communicationChannelCredentials.ts.
+ */
+function foreignSecretRefText(channel: string, refName: string): string {
+  const ownName = `cc-${channel}-credentials`
+  return (
+    `CommunicationChannel "${channel}" must reference the credentials Secret "${ownName}": ` +
+    `"spec.credentialsSecretRef" names "${refName}". The channel reader is granted access to no other ` +
+    'Secret. Set "spec.credentialsSecretRef" to ' +
+    `{"name":"${ownName}"} with a PUT of the channel, after creating that Secret with the ` +
+    'provider credentials of the channel, or omit it on create and supply a "credentials" envelope.'
+  )
+}
+const foreignSecretRef = (channel: string, refName: string) =>
+  answer(409, 'Conflict', {
+    code: 'communication_channel_credentials_secret_ref_foreign',
+    error: foreignSecretRefText(channel, refName),
+  })
+/** F-REQUIRED: `providerTransitionError`, control-api/src/routes/admin/resources.ts. */
+const providerRequiredText = (key: string, provider: string) =>
+  `credentials["${key}"] is required to enable the ${provider} provider on this CommunicationChannel`
+const providerRequired = (key: string, provider: string) =>
+  answer(400, 'Bad Request', { error: providerRequiredText(key, provider) })
+/**
+ * F-CHANGED: the `K8sConflictError` branch of the CommunicationChannel PUT in
+ * resources.ts, sent before anything is stored. The page shows its own text for
+ * the `resource_changed` reason.
+ */
+const resourceChanged = () =>
+  answer(409, 'Conflict', { error: 'conflict', reason: 'resource_changed' })
+const CHANGED_ERROR = 'This channel changed while it was being saved. Save again.'
+/** F-CRD: `sendPrunedProviderSettingError`, resources.ts, sent after the write. */
+const CRD_OUTDATED_TEXT =
+  'CommunicationChannel spec.slackSettings.replyInThreads was not persisted by Kubernetes. ' +
+  'Apply the latest clerum-crds before creating or updating this provider.'
+const crdOutdated = () =>
+  answer(409, 'Conflict', {
+    code: 'communication_channel_crd_outdated',
+    error: CRD_OUTDATED_TEXT,
+  })
+/** F-500: the unhandled-error branch of control-api/src/http/errorHandler.ts (production body). */
+const internalServerError = () =>
+  answer(500, 'Internal Server Error', {
+    error: 'Internal Server Error',
+    correlationId: 'fixture-correlation',
+  })
+const SERVER_ERROR = '500 Internal Server Error - Internal Server Error'
+/** F-TIMEOUT: no answer; the client throws `REQUEST_TIMED_OUT_MESSAGE`. */
+const noAnswer = () => new Error(api.REQUEST_TIMED_OUT_MESSAGE)
 
 const MINIKUBE_CHANNEL = parse(
   readFileSync(
@@ -109,6 +232,24 @@ const STALE_SLACK_LABEL = { 'clerum.io/slack-bot-label': 'Evenfire' }
 const LABELLED_TELEGRAM_REQUEST_URL =
   'https://webhook.example.com/webhooks/slack/slack%3AeyJuYW1lc3BhY2UiOiJjaGFubmVscyIsIm5hbWUiOiJ0ZWxlZ3JhbS1sYWJlbGxlZCJ9'
 
+function saveErrorPart(selector: 'strong' | 'span'): string {
+  const cards = screen
+    .queryAllByRole('alert')
+    .filter(element => !element.closest('.cu-channel-credentials'))
+  expect(cards.length).toBeLessThanOrEqual(1)
+  return cards[0]?.querySelector(selector)?.textContent ?? ''
+}
+
+/** What the save left: the title of its error. */
+function saveTitle(): string {
+  return saveErrorPart('strong')
+}
+
+/** The text of the error, under its title. */
+function saveMessage(): string {
+  return saveErrorPart('span')
+}
+
 describe('EditCommunicationChannelPage', () => {
   it('renders Teams setup details and confirmed conversation metadata', async () => {
     vi.mocked(api.apiGet).mockImplementation(async path => {
@@ -162,6 +303,26 @@ describe('EditCommunicationChannelPage', () => {
     expect(requestUrlValue?.textContent ?? '').toMatch(/\/webhooks\/teams\//)
     expect(screen.getByText('General')).toBeInTheDocument()
     expect(screen.getByRole('cell', { name: 'Channel' })).toBeInTheDocument()
+  })
+})
+
+describe('EditCommunicationChannelPage without the Slack email permission', () => {
+  it('says that the channel cannot be opened to everyone, and disables no option', async () => {
+    mockChannel('slack-channel', SLACK_CHANNEL_SPEC)
+    const answerOther = vi.mocked(api.apiGet).getMockImplementation()!
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === '/api/v1/admin/communication-channels/slack-channel/slack-email-permission'
+        ? { state: 'missing' }
+        : answerOther(path)
+    )
+    await renderLoadedPage()
+    const link = await screen.findByRole('link', { name: 'Turn on email linking' })
+    expect(link.closest('[role="status"]')).toHaveTextContent(
+      'the channel cannot be opened to "Everyone in Evenfire". A channel that is already open stays open.'
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Access/ }))
+    expect(await screen.findByRole('radio', { name: 'Everyone in Evenfire' })).toBeEnabled()
+    expect(screen.getByRole('radio', { name: 'Only selected members and teams' })).toBeEnabled()
   })
 })
 
@@ -417,10 +578,9 @@ describe('EditCommunicationChannelPage channel credentials', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() =>
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        /some credential changes failed: Slack Bot User OAuth Token.*Retry Save/
-      )
+      expect(saveMessage()).toBe('Slack Bot User OAuth Token save failed: bot token write failed.')
     )
+    expect(screen.getByRole('alert')).not.toHaveTextContent('Retry Save')
     expect(api.apiSend).toHaveBeenCalledTimes(2)
     expect(api.apiSend).toHaveBeenNthCalledWith(
       1,
@@ -461,7 +621,8 @@ describe('EditCommunicationChannelPage channel credentials', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
 
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent(/some credential changes failed: Slack Bot User OAuth Token/i)
+    expect(saveTitle()).toBe('The credentials may not have been saved')
+    expect(saveMessage()).toBe('Slack Bot User OAuth Token save failed: credential write failed.')
     expect(alert).not.toHaveTextContent(/channel settings were saved/i)
     expect(api.apiSend).toHaveBeenCalledTimes(1)
     expect(navigation.push).not.toHaveBeenCalled()
@@ -500,8 +661,12 @@ describe('EditCommunicationChannelPage channel credentials', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
 
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent(/credential changes failed for: Slack Bot User OAuth Token/i)
-    expect(alert).toHaveTextContent(/authoritative refresh also failed/i)
+    expect(saveTitle()).toBe('The credentials may not have been saved')
+    expect(saveMessage()).toBe(
+      'The authoritative refresh failed: authoritative channel refresh failed. ' +
+        'Slack Bot User OAuth Token save failed: credential write failed.'
+    )
+    expect(alert).not.toHaveTextContent('Retry Save')
     expect(alert).toHaveTextContent(/authoritative channel refresh failed/i)
     expect(api.apiSend).toHaveBeenCalledTimes(1)
     expect(navigation.push).not.toHaveBeenCalled()
@@ -1057,6 +1222,7 @@ describe('EditCommunicationChannelPage Teams name validation', () => {
     expect(
       await screen.findByText('Teams bot name must be 80 characters or fewer.')
     ).toBeInTheDocument()
+    expect(saveTitle()).toBe('The channel was not saved')
     expect(api.apiSend).not.toHaveBeenCalled()
     expect(navigation.push).not.toHaveBeenCalled()
   })
@@ -1136,6 +1302,7 @@ describe('EditCommunicationChannelPage conversation delete validation', () => {
     expect(
       await screen.findByText('Teams bot name must be 80 characters or fewer.')
     ).toBeInTheDocument()
+    expect(saveTitle()).toBe('The channel was not saved')
     // The whole point: this path used to persist a spec Save rejects.
     expect(api.apiSend).not.toHaveBeenCalled()
   })
@@ -1291,8 +1458,13 @@ describe('prevent removing the last supported channel provider', () => {
     fireEvent.submit(screen.getByRole('button', { name: 'Saving...' }).closest('form')!)
     expect(api.apiSend).toHaveBeenCalledTimes(1)
 
-    failWrite(new Error('fixture write failed'))
-    expect(await screen.findByText('fixture write failed')).toBeVisible()
+    failWrite(
+      api.formatApiError(
+        new Response(null, { status: 400, statusText: 'Bad Request' }),
+        JSON.stringify({ error: 'fixture write failed' })
+      )
+    )
+    expect(await screen.findByText(/fixture write failed/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Actions for Fixture chat' })).toBeEnabled()
     fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value: '' } })
     await user.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
@@ -1392,6 +1564,12 @@ describe('prevent removing the last supported channel provider', () => {
     fireEvent.click(screen.getByRole('button', { name: /Channel.*Name and assign/ }))
     fireEvent.click(screen.getByRole('button', { name: /^Agent\b/i }))
     fireEvent.click(screen.getByRole('option', { name: 'agent-a' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    // Another agent needs another list: this press opens it, the next sends it.
+    await screen.findByRole('tab', { name: /^Members/ })
+    expect(api.apiSend).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled())
+    vi.mocked(api.apiSend).mockResolvedValueOnce({ accessChangeApplied: true })
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
@@ -1603,7 +1781,7 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
 
     // Witness: only draftValidationError puts this copy in the save banner.
     expect(
-      await screen.findByText(LEGACY_BOT_ID_ERROR, { selector: '[role="alert"]' })
+      await screen.findByText(LEGACY_BOT_ID_ERROR, { selector: '[role="alert"] span' })
     ).toBeVisible()
     expect(api.apiSend).not.toHaveBeenCalled()
 
@@ -1690,7 +1868,7 @@ describe('EditCommunicationChannelPage readable bot list (Z-M7)', () => {
 
     // Witness: only draftValidationError puts this copy in the save banner.
     expect(
-      await screen.findByText(LEGACY_BOT_ID_ERROR, { selector: '[role="alert"]' })
+      await screen.findByText(LEGACY_BOT_ID_ERROR, { selector: '[role="alert"] span' })
     ).toBeVisible()
     expect(api.apiSend).not.toHaveBeenCalled()
 
@@ -2073,8 +2251,12 @@ describe('EditCommunicationChannelPage credentials badge', () => {
       await renderLoadedPage()
 
       const badge = credentialsBadge(label)
+      // Inside the padded block, not against the edges of the panel.
+      expect(badge.closest('.cu-channel-edit-form')).not.toBeNull()
       expect(badge).toHaveAttribute('title', condition.message)
       expect(badge).toHaveClass(`cu-connector-badge--status-${tone}`)
+      // The message is also text on the page unless the credentials are ready.
+      expect(screen.queryAllByText(condition.message)).toHaveLength(tone === 'ready' ? 0 : 1)
     }
   )
 
@@ -2169,7 +2351,9 @@ describe('EditCommunicationChannelPage credentials status poll', () => {
 
     expect(apiGetCount(CHANNEL_PATH)).toBe(channelReads + 2)
     expect(credentialsBadge('Status unavailable')).toHaveAttribute('title', 'Service unavailable')
+    expect(screen.getByText(/The channel status could not be read\./)).toBeInTheDocument()
     expect(screen.queryByText('Missing Secret')).not.toBeInTheDocument()
+    expect(screen.queryByText(SECRET_NOT_FOUND.message)).not.toBeInTheDocument()
     expect(screen.getByLabelText('Slack Signing Secret')).toBeInTheDocument()
 
     stored = withNextStatusWrite(stored, SECRET_FOUND)
@@ -2286,44 +2470,6 @@ describe('EditCommunicationChannelPage combined save order', () => {
     slackSettings: ['slack-bot-token', 'slack-signing-secret'],
   }
 
-  /** Answer bodies copied from the control-api routes that send them
-   *  (`control-api/src/routes/admin/resources.ts`: `sendSlackAppCheckRefusal`,
-   *  `sendPrunedProviderSettingError`), turned into the error `apiSend` throws
-   *  by the page's own `formatApiError`. */
-  const SLACK_APP_SHARED_TEXT =
-    'This channel\'s bot token belongs to the same Slack app as the External channel "other-channel". ' +
-    'Each External channel needs its own Slack app. Update the bot token of one of these ' +
-    "channels through its credentials (a credentials update is not refused for this), then save the channel's settings again."
-  /** The 503 text with the X18 sentence. */
-  const SLACK_APP_CHECK_TEXT =
-    'Slack did not answer while this save checked that no other External channel uses the ' +
-    'same Slack app. This request saved nothing. Try again.'
-  const CRD_OUTDATED_TEXT =
-    'CommunicationChannel spec.slackSettings.replyInThreads was not persisted by Kubernetes. ' +
-    'Apply the latest clerum-crds before creating or updating this provider.'
-
-  function answer(status: number, statusText: string, body: Record<string, unknown>): Error {
-    return api.formatApiError(new Response(null, { status, statusText }), JSON.stringify(body))
-  }
-  const slackAppShared = () =>
-    answer(409, 'Conflict', {
-      code: 'slack_app_shared',
-      error: SLACK_APP_SHARED_TEXT,
-      conflictingChannels: ['channels/other-channel'],
-    })
-  const slackAppCheckUnavailable = () =>
-    answer(503, 'Service Unavailable', {
-      code: 'slack_app_check_unavailable',
-      error: SLACK_APP_CHECK_TEXT,
-    })
-  const crdOutdated = () =>
-    answer(409, 'Conflict', {
-      code: 'communication_channel_crd_outdated',
-      error: CRD_OUTDATED_TEXT,
-    })
-  const noAnswer = () => new Error(api.REQUEST_TIMED_OUT_MESSAGE)
-  const SHARED_ERROR = `409 Conflict - ${SLACK_APP_SHARED_TEXT}`
-
   type Fault = { request: string; error?: Error; lands?: boolean }
 
   /**
@@ -2383,9 +2529,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
           for (const [setting, required] of Object.entries(REQUIRED_KEYS)) {
             const missing = required.find(key => !server.keys.has(key))
             if (next[setting] && !server.spec[setting] && missing) {
-              throw answer(400, 'Bad Request', {
-                error: `credentials["${missing}"] is required to enable the ${setting.replace('Settings', '')} provider on this CommunicationChannel`,
-              })
+              throw providerRequired(missing, setting.replace('Settings', ''))
             }
           }
           server.spec = structuredClone(next)
@@ -2437,15 +2581,6 @@ describe('EditCommunicationChannelPage combined save order', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Saving...' })).toBeNull())
   }
 
-  /** The page's save banner; the credentials panel has its own alert for a failed key read. */
-  function saveMessage(): string {
-    const banners = screen
-      .queryAllByRole('alert')
-      .filter(element => !element.closest('.cu-channel-credentials'))
-    expect(banners.length).toBeLessThanOrEqual(1)
-    return banners[0]?.textContent ?? ''
-  }
-
   function changeSetting(value = '@ops_bot_next') {
     selectProvider('Telegram')
     fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value } })
@@ -2490,17 +2625,19 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(navigation.push).toHaveBeenCalledWith('/external-channels')
   })
 
-  it('case 2: a spec refused after the token was stored says only the credentials were saved', async () => {
+  it('case 2: a spec refused after the token was stored says only the credentials were saved, with no Retry Save', async () => {
     const server = await loadPage()
     changeSetting()
     replaceSlackToken()
-    server.faults.push({ request: 'PUT spec', error: slackAppShared() })
+    server.faults.push({ request: 'PUT spec', error: resourceChanged() })
     await save(server)
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveTitle()).toBe('Some changes were not saved')
     expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: ${SHARED_ERROR} Retry Save to apply the channel settings.`
+      `Credential changes were saved, but channel settings were not: ${CHANGED_ERROR}`
     )
+    expect(saveMessage()).not.toContain('Retry Save')
     expect(navigation.push).not.toHaveBeenCalled()
 
     // The stored token is no longer dirty: the retry sends the settings alone.
@@ -2523,27 +2660,54 @@ describe('EditCommunicationChannelPage combined save order', () => {
       'GET channel',
       'GET keys',
     ])
+    expect(saveTitle()).toBe('Some changes may not have been saved')
     expect(saveMessage()).toBe(
-      'Channel settings were saved, but some credential changes failed: Telegram bot token. Retry Save to apply the remaining changes.'
+      'Channel settings were saved, but Telegram bot token save failed: write failed.'
     )
+    expect(saveMessage()).not.toContain('Retry Save')
   })
 
-  it('case 4: a failed Slack token and a refused spec name both, with one period before Retry Save', async () => {
+  it('case 4: a failed Slack token and a refused spec name both, with no Retry Save', async () => {
     const server = await loadPage()
     changeSetting()
     replaceSlackToken()
     await clearSigningSecret()
     server.faults.push(
       { request: 'PUT key slack-bot-token', error: new Error('write failed') },
-      { request: 'PUT spec', error: slackAppShared() }
+      { request: 'PUT spec', error: resourceChanged() }
     )
     await save(server)
 
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
+    expect(saveTitle()).toBe('The channel may not have been saved')
     expect(saveMessage()).toBe(
-      `Some credential changes failed: Slack Bot User OAuth Token, and channel settings were not saved: ${SHARED_ERROR} Retry Save to apply the remaining changes.`
+      `Channel settings were not saved: ${CHANGED_ERROR} Slack Bot User OAuth Token save failed: write failed.`
     )
+    expect(saveMessage()).not.toContain('Retry Save')
     expect(server.keys.has('slack-signing-secret')).toBe(true)
+  })
+
+  it('a failed credential write and a refused spec say the channel settings were not saved', async () => {
+    const server = await loadPage()
+    replaceTelegramToken()
+    changeSetting()
+    server.faults.push(
+      { request: 'PUT key telegram-bot-token', error: internalServerError() },
+      { request: 'PUT spec', error: resourceChanged() }
+    )
+    await save(server)
+
+    expect(requests(server, 1)).toEqual(['PUT key telegram-bot-token', 'PUT spec'])
+    expect(saveMessage()).toBe(
+      `Channel settings were not saved: ${CHANGED_ERROR} Telegram bot token save failed: ${SERVER_ERROR}.`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    // Nothing was saved: the stored spec keeps its handle and the page stays.
+    expect(server.spec.telegramSettings).toEqual({
+      botHandle: '@ops_bot',
+      replyOnlyWhenMentioned: false,
+    })
+    expect(navigation.push).not.toHaveBeenCalled()
   })
 
   it('case 5: sends a clear after the channel settings', async () => {
@@ -2565,11 +2729,12 @@ describe('EditCommunicationChannelPage combined save order', () => {
     const server = await loadPage()
     changeSetting()
     await clearSigningSecret()
-    server.faults.push({ request: 'PUT spec', error: slackAppShared() })
+    server.faults.push({ request: 'PUT spec', error: resourceChanged() })
     await save(server)
 
     expect(requests(server, 1)).toEqual(['PUT spec'])
-    expect(saveMessage()).toBe(SHARED_ERROR)
+    expect(saveTitle()).toBe('The channel was not saved')
+    expect(saveMessage()).toBe(CHANGED_ERROR)
     expect(server.keys.has('slack-signing-secret')).toBe(true)
   })
 
@@ -2634,8 +2799,9 @@ describe('EditCommunicationChannelPage combined save order', () => {
     await save(server)
 
     expect(requests(server, 1)).toEqual(['GET channel'])
+    expect(saveTitle()).toBe('The channel was not saved')
     expect(saveMessage()).toBe(
-      'credential changes are no longer valid for: Slack Bot User OAuth Token.'
+      'Credential changes are no longer valid for: Slack Bot User OAuth Token.'
     )
     expect(server.keys.has('slack-bot-token')).toBe(false)
   })
@@ -2654,24 +2820,24 @@ describe('EditCommunicationChannelPage combined save order', () => {
       'GET channel',
       'GET keys',
     ])
-    expect(saveMessage()).toBe(
-      'some credential changes failed: Slack Bot User OAuth Token. Retry Save to apply the remaining changes.'
-    )
+    expect(saveTitle()).toBe('Some changes may not have been saved')
+    expect(saveMessage()).toBe('Slack Bot User OAuth Token save failed: write failed.')
+    expect(saveMessage()).not.toContain('Retry Save')
   })
 
   it('case 11: a retry refused again shows the server text and never says the settings were saved', async () => {
     const server = await loadPage()
     changeSetting()
     replaceSlackToken()
-    server.faults.push({ request: 'PUT spec', error: slackAppShared() })
+    server.faults.push({ request: 'PUT spec', error: resourceChanged() })
     await save(server)
     expect(saveMessage()).toMatch(/^Credential changes were saved, but channel settings were not/)
 
-    server.faults.push({ request: 'PUT spec', error: slackAppShared() })
+    server.faults.push({ request: 'PUT spec', error: resourceChanged() })
     await save(server)
 
     expect(requests(server, 2)).toEqual(['PUT spec'])
-    expect(saveMessage()).toBe(SHARED_ERROR)
+    expect(saveMessage()).toBe(CHANGED_ERROR)
     expect(saveMessage()).not.toMatch(/Channel settings were saved/i)
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
   })
@@ -2691,11 +2857,22 @@ describe('EditCommunicationChannelPage combined save order', () => {
       'GET channel',
       'GET keys',
     ])
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(saveMessage()).toBe(
       'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
     )
     // The page still owes the refresh: Save stays available with nothing else dirty.
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
+  })
+
+  it('a save whose first read fails names the unsaved channel, not a refresh', async () => {
+    const server = await loadPage()
+    replaceTelegramToken()
+    server.faults.push({ request: 'GET channel', error: new Error('read failed') })
+    await save(server)
+    expect(requests(server, 1)).toEqual(['GET channel'])
+    expect(saveTitle()).toBe('The channel was not saved')
+    expect(saveMessage()).toBe('read failed')
   })
 
   it('case 13: a refresh-only retry that fails shows the error alone, after a save and after a conversation delete', async () => {
@@ -2711,6 +2888,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     server.faults.push({ request: 'GET channel', error: new Error('refresh unavailable again') })
     await save(server)
     expect(requests(server, 2)).toEqual(['GET channel'])
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(saveMessage()).toBe('refresh unavailable again')
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
 
@@ -2724,16 +2902,41 @@ describe('EditCommunicationChannelPage combined save order', () => {
     await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
     await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
     await waitFor(() => expect(saveMessage()).toMatch(/authoritative refresh failed/))
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(afterDelete.log.map(entry => entry.request)).toContain('PUT spec')
 
     afterDelete.faults.push({ request: 'GET channel', error: new Error('read failed again') })
     await save(afterDelete)
     expect(requests(afterDelete, 1)).toEqual(['GET channel'])
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(saveMessage()).toBe('read failed again')
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
   })
 
-  it('case 14: a failed clear is named after the failed replacements, with the prefix only after an accepted spec', async () => {
+  it('case 14: a failed clear says clear failed, after an accepted spec', async () => {
+    const acceptedSpec = await loadPage()
+    changeSetting()
+    await clearSigningSecret()
+    acceptedSpec.faults.push({
+      request: 'DELETE key slack-signing-secret',
+      error: internalServerError(),
+    })
+    await save(acceptedSpec)
+
+    const sent = requests(acceptedSpec, 1)
+    expect(sent.indexOf('DELETE key slack-signing-secret')).toBeGreaterThan(
+      sent.indexOf('PUT spec')
+    )
+    expect(sent.indexOf('PUT spec')).toBeGreaterThanOrEqual(0)
+    expect(saveTitle()).toBe('Some changes may not have been saved')
+    expect(saveMessage()).toBe(
+      `Channel settings were saved, but Slack Signing Secret clear failed: ${SERVER_ERROR}.`
+    )
+
+    // A failed clear is named after the failed replacements, with the prefix
+    // only after an accepted spec.
+    cleanup()
+    vi.clearAllMocks()
     const server = await loadPage()
     changeSetting()
     replaceTelegramToken()
@@ -2752,7 +2955,8 @@ describe('EditCommunicationChannelPage combined save order', () => {
       'GET keys',
     ])
     expect(saveMessage()).toBe(
-      'Channel settings were saved, but some credential changes failed: Telegram bot token, Slack Signing Secret. Retry Save to apply the remaining changes.'
+      'Channel settings were saved, but Telegram bot token save failed: write failed. ' +
+        'Slack Signing Secret clear failed: delete failed.'
     )
 
     cleanup()
@@ -2770,9 +2974,8 @@ describe('EditCommunicationChannelPage combined save order', () => {
       'GET channel',
       'GET keys',
     ])
-    expect(saveMessage()).toBe(
-      'some credential changes failed: Slack Signing Secret. Retry Save to apply the remaining changes.'
-    )
+    expect(saveTitle()).toBe('The credentials may not have been saved')
+    expect(saveMessage()).toBe('Slack Signing Secret clear failed: delete failed.')
   })
 
   type UnknownVariant = 'failed replacement' | 'stored replacement' | 'no credential operation'
@@ -2795,9 +2998,20 @@ describe('EditCommunicationChannelPage combined save order', () => {
     return { server, firstBody: lastSpecPutBody() }
   }
 
+  const INCOMPLETE_SAVE =
+    "Reload the page to see the channel's access and who has the agent before saving again."
+
   function expectedUnknownMessage(variant: UnknownVariant, errorSentence: string): string {
+    if (errorSentence.endsWith(INCOMPLETE_SAVE)) {
+      // Its own next step is to reload, so no "Retry Save" follows it.
+      return variant === 'failed replacement'
+        ? `${errorSentence} Telegram bot token save failed: write failed.`
+        : variant === 'stored replacement'
+          ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}`
+          : errorSentence
+    }
     if (variant === 'failed replacement') {
-      return `Some credential changes failed: Telegram bot token, and channel settings may not have been saved: ${errorSentence} Retry Save to apply the remaining changes.`
+      return `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again. Telegram bot token save failed: write failed.`
     }
     if (variant === 'stored replacement') {
       return `Credential changes were saved, but channel settings may not have been saved: ${errorSentence} Retry Save to send the channel settings again.`
@@ -2818,6 +3032,11 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(sent).toContain('PUT spec')
     expect(afterSpec).toEqual(variant === 'stored replacement' ? ['GET keys'] : [])
     expect(server.keys.has('slack-signing-secret')).toBe(true)
+    expect(saveTitle()).toBe(
+      variant === 'stored replacement'
+        ? 'Some changes may not have been saved'
+        : 'The channel may not have been saved'
+    )
     expect(saveMessage()).toBe(expectedUnknownMessage(variant, errorSentence))
     expect(saveMessage()).not.toMatch(/were not|Channel settings were saved/)
     expect(navigation.push).not.toHaveBeenCalled()
@@ -2837,13 +3056,18 @@ describe('EditCommunicationChannelPage combined save order', () => {
 
   it.each(VARIANTS)('case 15: no answer to the spec PUT, %s', async variant => {
     const { server, firstBody } = await unknownSpecOutcome(variant, noAnswer)
-    await expectUnknownOutcome(server, variant, firstBody, api.REQUEST_TIMED_OUT_MESSAGE)
+    await expectUnknownOutcome(
+      server,
+      variant,
+      firstBody,
+      `Request timed out. Check that Control API is reachable. ${INCOMPLETE_SAVE}`
+    )
   })
 
   /** The two 500 bodies of control-api's error handler (`control-api/src/http/errorHandler.ts`,
    *  unhandled error): production sends no `message`, other environments send the
-   *  error's message. The second body's `message` is synthetic: the status text
-   *  with a final period, to pin the single period before "Retry Save". */
+   *  error's message. The page shows the message as one sentence, so
+   *  both give the same text with one final period. */
   const SERVER_ERROR_BODIES: [string, Record<string, unknown>][] = [
     ['production body', { error: 'Internal Server Error', correlationId: 'fixture-correlation' }],
     [
@@ -2866,7 +3090,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
       server,
       variant as UnknownVariant,
       firstBody,
-      '500 Internal Server Error - Internal Server Error.'
+      `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`
     )
   })
 
@@ -2881,11 +3105,14 @@ describe('EditCommunicationChannelPage combined save order', () => {
     replaceSlackToken()
     server.faults.push({ request: 'PUT spec', error: slackAppCheckUnavailable() })
     await save(server)
+
     expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
     expect(saveMessage()).toBe(
-      `Credential changes were saved, but channel settings were not: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT} Retry Save to apply the channel settings.`
+      `Credential changes were saved, but channel settings were not: ${APP_CHECK_ERROR}`
     )
-    expect(saveMessage()).toContain('This request saved nothing. Try again. Retry Save')
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(saveMessage()).not.toContain('may not')
+    expect(navigation.push).not.toHaveBeenCalled()
 
     cleanup()
     vi.clearAllMocks()
@@ -2897,9 +3124,111 @@ describe('EditCommunicationChannelPage combined save order', () => {
       { request: 'PUT spec', error: slackAppCheckUnavailable() }
     )
     await save(failed)
+
     expect(requests(failed, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
     expect(saveMessage()).toBe(
-      `Some credential changes failed: Slack Bot User OAuth Token, and channel settings were not saved: 503 Service Unavailable - ${SLACK_APP_CHECK_TEXT} Retry Save to apply the remaining changes.`
+      `Channel settings were not saved: ${APP_CHECK_ERROR} ` +
+        'Slack Bot User OAuth Token save failed: write failed.'
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('a refused Slack app check after a stored token says the credential was saved', async () => {
+    const shared = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    shared.faults.push({ request: 'PUT spec', error: slackAppShared() })
+    await save(shared)
+
+    expect(requests(shared, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: ${SHARED_ERROR}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+
+    cleanup()
+    vi.clearAllMocks()
+    const rejected = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    rejected.faults.push({ request: 'PUT spec', error: slackBotTokenRejected() })
+    await save(rejected)
+
+    expect(requests(rejected, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: ${SLACK_BOT_REJECTED_TEXT} ` +
+        'Enter a valid bot token in the Provider step and save again.'
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  /** The page's own text for the missing permission, when no notice on the page names it. */
+  const SCOPE_NEEDED =
+    '"Everyone in Evenfire" needs a Slack app with the users:read.email permission. Add the permission, ' +
+    'reinstall the app and save its bot token again. In a workspace your company does not administer, ' +
+    'choose "Only selected members and teams".'
+
+  it('a refusal for the missing permission points to the notice only while the page shows it', async () => {
+    const server = fakeControlApi()
+    const answerOther = vi.mocked(api.apiGet).getMockImplementation()!
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === `${CHANNEL_API}/slack-email-permission` ? { state: 'missing' } : answerOther(path)
+    )
+    await renderLoadedPage()
+    expect(await screen.findByText('Email linking is off')).toBeInTheDocument()
+    changeSetting()
+    server.faults.push({ request: 'PUT spec', error: slackScopeRequired() })
+    await save(server)
+
+    expect(saveTitle()).toBe('The channel was not saved')
+    expect(saveMessage()).toBe(
+      'The channel cannot be set to "Everyone in Evenfire" until email linking is on. See the notice above.'
+    )
+  })
+
+  it.each([
+    ['the missing permission', slackScopeRequired, SCOPE_NEEDED],
+    ['a permission check without an answer', slackScopeCheckUnavailable, SCOPE_CHECK_ERROR],
+  ])('a spec PUT refused for %s says why', async (_case, refusal, text) => {
+    const server = await loadPage()
+    changeSetting()
+    server.faults.push({ request: 'PUT spec', error: refusal() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual(['PUT spec'])
+    expect(saveTitle()).toBe('The channel was not saved')
+    expect(saveMessage()).toBe(text)
+    expect(navigation.push).not.toHaveBeenCalled()
+
+    // A token stored by the same Save stays stored, and the message says so.
+    cleanup()
+    vi.clearAllMocks()
+    const withToken = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    withToken.faults.push({ request: 'PUT spec', error: refusal() })
+    await save(withToken)
+
+    expect(requests(withToken, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET keys'])
+    expect(saveTitle()).toBe('Some changes were not saved')
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: ${text}`
+    )
+    expect(saveMessage()).not.toContain('may not have been saved')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('a 503 of the spec PUT without a Slack check code is an unknown outcome that says to reload', async () => {
+    const plain503 = () => answer(503, 'Service Unavailable', { error: 'Service Unavailable' })
+    const { server, firstBody } = await unknownSpecOutcome('stored replacement', plain503)
+    await expectUnknownOutcome(
+      server,
+      'stored replacement',
+      firstBody,
+      `503 Service Unavailable - Service Unavailable. ${INCOMPLETE_SAVE}`
     )
   })
 
@@ -2909,7 +3238,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     expect(screen.queryByText('A value is stored. Leave this field blank to keep it.')).toBeNull()
     changeSetting()
     replaceTelegramToken()
-    server.faults.push({ request: 'PUT spec', error: slackAppShared() })
+    server.faults.push({ request: 'PUT spec', error: resourceChanged() })
     await save(server)
 
     expect(requests(server, 1)).toEqual(['PUT key telegram-bot-token', 'PUT spec', 'GET keys'])
@@ -2926,7 +3255,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     changeSetting()
     replaceTelegramToken()
     failedRead.faults.push(
-      { request: 'PUT spec', error: slackAppShared() },
+      { request: 'PUT spec', error: resourceChanged() },
       { request: 'GET keys', error: new Error('secrets is forbidden') }
     )
     await save(failedRead)
@@ -2952,8 +3281,10 @@ describe('EditCommunicationChannelPage combined save order', () => {
     )
     await save(withFailure)
     expect(requests(withFailure, 1)).toContain('PUT spec')
+    expect(saveTitle()).toBe('Some changes may not have been saved')
     expect(saveMessage()).toBe(
-      'Channel settings were saved, but credential changes failed for: Telegram bot token. The authoritative refresh also failed: refresh unavailable. Retry Save to apply remaining changes and refresh.'
+      'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes. ' +
+        'Telegram bot token save failed: write failed.'
     )
 
     // (j): the accepted spec, then the read of step 5 fails.
@@ -2964,6 +3295,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     accepted.faults.push({ request: 'GET channel', error: new Error('read back unavailable') })
     await save(accepted)
     expect(requests(accepted, 1)).toEqual(['PUT spec', 'GET channel'])
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(saveMessage()).toBe(
       'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
     )
@@ -2979,6 +3311,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
     )
     await save(notSent)
     expect(requests(notSent, 1)).toContain('PUT key telegram-bot-token')
+    expect(saveTitle()).toBe('The page could not be refreshed after saving')
     expect(saveMessage()).toBe(
       'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
     )
@@ -2996,16 +3329,1194 @@ describe('EditCommunicationChannelPage combined save order', () => {
     })
     await save(server)
     expect(saveMessage()).toBe(
-      'some credential changes failed: Slack Signing Secret. Retry Save to apply the remaining changes.'
+      `Slack Signing Secret clear failed: ${api.REQUEST_TIMED_OUT_MESSAGE}`
     )
+    expect(saveMessage()).not.toContain('Retry Save')
 
     // Submit 2: another admin removes Slack right after this page's spec PUT.
     changeSetting()
     server.afterSpecPut = stored => ({ ...stored, slackSettings: undefined, slack: undefined })
     await save(server)
     expect(requests(server, 2)).toEqual(['PUT spec', 'GET channel'])
+    expect(saveTitle()).toBe('Some changes were not saved')
     expect(saveMessage()).toBe(
       'Channel settings were saved, but credential changes are no longer valid for: Slack Signing Secret.'
     )
+  })
+
+  it('F1a: a token replacement refused with slack_app_shared says what to do and has no Retry Save', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppShared() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveTitle()).toBe('The credentials were not saved')
+    expect(saveMessage()).toBe(`Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`)
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(saveMessage()).not.toContain('409')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+
+    // The refused field stayed dirty: the next Save sends its PUT again.
+    await save(server)
+    expect(requests(server, 2)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+  })
+
+  it('F1b: a token replacement refused with slack_bot_token_rejected says what to do and has no Retry Save', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackBotTokenRejected() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveTitle()).toBe('The credentials were not saved')
+    expect(saveMessage()).toBe(`Slack Bot User OAuth Token save failed: ${REJECTED_ERROR}`)
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(saveMessage()).not.toContain('400')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+    expect(screen.getByRole('button', { name: 'Restore Slack Bot User OAuth Token' })).toBeEnabled()
+  })
+
+  it('F1c: a refused token with an accepted spec says the settings were saved, then the failure sentence', async () => {
+    const server = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppShared() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'PUT key slack-bot-token',
+      'PUT spec',
+      'GET channel',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveTitle()).toBe('Some changes were not saved')
+    expect(saveMessage()).toBe(
+      `Channel settings were saved, but Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+  })
+
+  it('F1d: a failed Telegram token is named, then the refused Slack token sentence follows', async () => {
+    const server = await loadPage()
+    replaceTelegramToken()
+    replaceSlackToken()
+    server.faults.push(
+      {
+        request: 'PUT key telegram-bot-token',
+        error: answer(500, 'Internal Server Error', {
+          error: 'Internal Server Error',
+          correlationId: 'fixture-correlation',
+        }),
+      },
+      { request: 'PUT key slack-bot-token', error: slackAppShared() }
+    )
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key telegram-bot-token',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(
+      `Telegram bot token save failed: ${SERVER_ERROR}. ` +
+        `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+  })
+
+  it('F1e: a 503 Slack app check on the credentials PUT says to try again and has no Retry Save of the page', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({
+      request: 'PUT key slack-bot-token',
+      error: slackAppCheckUnavailable(),
+    })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(`Slack Bot User OAuth Token save failed: ${APP_CHECK_ERROR}`)
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('a clear the read-back invalidates keeps the failure sentence', async () => {
+    const server = await loadPage()
+    await clearSigningSecret()
+    server.faults.push({
+      request: 'DELETE key slack-signing-secret',
+      error: noAnswer(),
+      lands: true,
+    })
+    await save(server)
+    expect(saveMessage()).toBe(
+      `Slack Signing Secret clear failed: ${api.REQUEST_TIMED_OUT_MESSAGE}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+
+    changeSetting()
+    replaceSlackToken()
+    server.afterSpecPut = stored => {
+      const withoutSlack = { ...stored }
+      delete withoutSlack.slackSettings
+      delete withoutSlack.slack
+      return withoutSlack
+    }
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppShared() })
+    await save(server)
+
+    expect(requests(server, 2)).toEqual(['PUT key slack-bot-token', 'PUT spec', 'GET channel'])
+    expect(saveMessage()).toBe(
+      'Channel settings were saved, but credential changes are no longer valid for: Slack Signing Secret. ' +
+        `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`
+    )
+    expect(saveMessage()).not.toContain('409')
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(`Communication channel ${CHANNEL} updated.`)).not.toBeInTheDocument()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+  })
+
+  /** The credentials `PUT` bodies the page sent, in order. */
+  function credentialPutBodies(): unknown[] {
+    return vi
+      .mocked(api.apiSend)
+      .mock.calls.filter(([method, path]) => method === 'PUT' && path === CREDENTIALS_API)
+      .map(([, , body]) => body)
+  }
+
+  /** A Save that adds Slack to a Telegram-only channel: both Slack keys and the settings. */
+  async function addSlack(token: string) {
+    const server = await loadPage({ ...BASE_SPEC, slackSettings: undefined, slack: undefined }, [
+      'telegram-bot-token',
+    ])
+    selectProvider('Slack')
+    fireEvent.change(screen.getByLabelText(/Slack App Name/), { target: { value: 'Evenfire' } })
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fixture-signing-secret' },
+    })
+    replaceSlackToken(token)
+    return server
+  }
+
+  const ENTER_TOKEN = 'Enter the Slack Bot User OAuth Token in the Provider step and save again.'
+
+  it('BR-1: a bot token the validator refuses shows the server text and no Retry Save', async () => {
+    const server = await loadPage()
+    replaceSlackToken('xoxb-fixture token')
+    server.faults.push(
+      { request: 'PUT key slack-bot-token', error: slackBotTokenNotAscii() },
+      { request: 'PUT key slack-bot-token', error: slackBotTokenNotAscii() }
+    )
+    await save(server)
+
+    expect(saveMessage()).toBe(
+      `Slack Bot User OAuth Token save failed: 400 Bad Request - ${SLACK_BOT_TOKEN_ASCII_TEXT}.`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    // Witnesses: the banner names the field, the field keeps its edit, and the
+    // next Save sends the same request again.
+    expect(saveMessage()).toContain('Slack Bot User OAuth Token')
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture token')
+    await save(server)
+    expect(requests(server, 2)).toContain('PUT key slack-bot-token')
+    const bodies = credentialPutBodies()
+    expect(bodies).toHaveLength(2)
+    expect(bodies[1]).toEqual(bodies[0])
+    expect(bodies[0]).toEqual({ 'slack-bot-token': 'xoxb-fixture token' })
+  })
+
+  it('a token refused with slack_app_shared names the other channel and no status', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppShared() })
+    await save(server)
+
+    expect(saveMessage()).toBe(`Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`)
+    expect(requests(server, 1).filter(request => request.startsWith('PUT'))).toEqual([
+      'PUT key slack-bot-token',
+    ])
+  })
+
+  it('a token refused with slack_bot_token_rejected asks for a valid one and shows no status', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackBotTokenRejected() })
+    await save(server)
+
+    expect(saveMessage()).toBe(`Slack Bot User OAuth Token save failed: ${REJECTED_ERROR}`)
+    expect(requests(server, 1).filter(request => request.startsWith('PUT'))).toEqual([
+      'PUT key slack-bot-token',
+    ])
+  })
+
+  it('a 503 of the Slack app check on the token PUT says to try again', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppCheckUnavailable() })
+    await save(server)
+
+    expect(saveTitle()).toBe('The credentials were not saved')
+    expect(saveMessage()).toBe(`Slack Bot User OAuth Token save failed: ${APP_CHECK_ERROR}`)
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(saveMessage()).toContain('Slack Bot User OAuth Token')
+  })
+
+  it.each([
+    ['slack_app_shared', 'xoxb-fixture-token', slackAppShared, SHARED_ERROR],
+    [
+      'the validator 400',
+      'xoxb-fixture token',
+      slackBotTokenNotAscii,
+      `400 Bad Request - ${SLACK_BOT_TOKEN_ASCII_TEXT}.`,
+    ],
+  ] as const)(
+    'a refused token and the required-key 400 on the spec show both, with no Retry Save (%s)',
+    async (_case, token, refusal, tokenError) => {
+      const server = await addSlack(token)
+      server.faults.push({ request: 'PUT key slack-bot-token', error: refusal() })
+      await save(server)
+
+      expect(requests(server, 1)).toEqual([
+        'PUT key slack-signing-secret',
+        'PUT key slack-bot-token',
+        'PUT spec',
+        'GET keys',
+      ])
+      expect(saveMessage()).toBe(
+        `Credential changes were saved, but channel settings were not: ${ENTER_TOKEN} ` +
+          `Slack Bot User OAuth Token save failed: ${tokenError}`
+      )
+      expect(saveMessage()).not.toContain('Retry Save')
+    }
+  )
+
+  it('a 503 token PUT followed by the required-key 400 has no Retry Save of the page', async () => {
+    const server = await addSlack('xoxb-fixture-token')
+    server.faults.push({ request: 'PUT key slack-bot-token', error: slackAppCheckUnavailable() })
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'PUT key slack-signing-secret',
+      'PUT key slack-bot-token',
+      'PUT spec',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(
+      `Credential changes were saved, but channel settings were not: ${ENTER_TOKEN} ` +
+        `Slack Bot User OAuth Token save failed: ${APP_CHECK_ERROR}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+  })
+
+  it('two failed writes are both named, in send order, with no Retry Save', async () => {
+    const server = await loadPage()
+    selectProvider('Slack')
+    fireEvent.change(screen.getByLabelText('Slack Signing Secret'), {
+      target: { value: 'fixture-signing-secret' },
+    })
+    replaceSlackToken()
+    server.faults.push(
+      { request: 'PUT key slack-signing-secret', error: internalServerError() },
+      { request: 'PUT key slack-bot-token', error: slackAppShared() }
+    )
+    await save(server)
+
+    expect(requests(server, 1)).toEqual([
+      'GET channel',
+      'PUT key slack-signing-secret',
+      'PUT key slack-bot-token',
+      'GET channel',
+      'GET keys',
+    ])
+    expect(saveMessage()).toBe(
+      `Slack Signing Secret save failed: ${SERVER_ERROR}. ` +
+        `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+  })
+
+  it('an unknown spec outcome says to reload and adds the failure sentence', async () => {
+    const server = await loadPage()
+    changeSetting()
+    replaceSlackToken()
+    server.faults.push(
+      { request: 'PUT key slack-bot-token', error: slackAppShared() },
+      { request: 'PUT spec', error: internalServerError() }
+    )
+    await save(server)
+
+    expect(requests(server, 1)).toEqual(['PUT key slack-bot-token', 'PUT spec'])
+    expect(saveMessage()).toBe(
+      `${SERVER_ERROR}. ${INCOMPLETE_SAVE} ` +
+        `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`
+    )
+  })
+
+  it('a credential write with no answer: text shown, no Retry sentence, field dirty, Save enabled', async () => {
+    const server = await loadPage()
+    replaceSlackToken()
+    server.faults.push({ request: 'PUT key slack-bot-token', error: noAnswer() })
+    await save(server)
+
+    expect(saveMessage()).toBe(
+      'Slack Bot User OAuth Token save failed: Request timed out. Check that Control API is reachable.'
+    )
+    expect(saveMessage()).not.toContain('Retry Save')
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
+    selectProvider('Slack')
+    expect(screen.getByLabelText('Slack Bot User OAuth Token')).toHaveValue('xoxb-fixture-token')
+  })
+
+  it.each([
+    [
+      'M10: an accepted spec',
+      true,
+      'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes. ' +
+        `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`,
+    ],
+    [
+      'M11: a clean spec and a stored key',
+      false,
+      'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes. ' +
+        `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`,
+    ],
+    [
+      'M12: a clean spec and no stored key',
+      false,
+      `The authoritative refresh failed: ${SERVER_ERROR}. ` +
+        `Slack Bot User OAuth Token save failed: ${SHARED_ERROR}`,
+    ],
+  ] as const)('a failed write and a failed refresh (%s)', async (cell, dirtySpec, expected) => {
+    const server = await loadPage()
+    if (dirtySpec) changeSetting()
+    if (cell.startsWith('M11')) replaceTelegramToken()
+    replaceSlackToken()
+    server.faults.push(
+      { request: 'PUT key slack-bot-token', error: slackAppShared() },
+      { request: 'GET channel' },
+      { request: 'GET channel', error: internalServerError() }
+    )
+    await save(server)
+
+    const sent = requests(server, 1)
+    // Witness: the final refresh was sent after the writes.
+    expect(sent.lastIndexOf('GET channel')).toBeGreaterThan(sent.indexOf('PUT key slack-bot-token'))
+    expect(saveMessage()).toBe(expected)
+    expect(saveTitle()).toBe(
+      cell.startsWith('M12') ? 'The credentials were not saved' : 'Some changes were not saved'
+    )
+    if (cell.startsWith('M12')) expect(saveMessage()).not.toContain('Retry Save')
+  })
+
+  it('a key write on a channel with a foreign ref shows the server text', async () => {
+    const server = await loadPage({
+      ...BASE_SPEC,
+      credentialsSecretRef: { name: 'shared-credentials' },
+    })
+    replaceTelegramToken()
+    server.faults.push({
+      request: 'PUT key telegram-bot-token',
+      error: foreignSecretRef(CHANNEL, 'shared-credentials'),
+    })
+    await save(server)
+
+    expect(requests(server, 1).filter(request => request.startsWith('PUT'))).toEqual([
+      'PUT key telegram-bot-token',
+    ])
+    expect(saveMessage()).toBe(
+      `Telegram bot token save failed: 409 Conflict - ${foreignSecretRefText(CHANNEL, 'shared-credentials')}`
+    )
+  })
+})
+
+describe('EditCommunicationChannelPage — who can talk to the agent', () => {
+  const NAME = 'access-channel'
+  const PATH = `/api/v1/admin/communication-channels/${NAME}`
+  const EVERYONE = 'Everyone in Evenfire'
+  const SELECTED = 'Only selected members and teams'
+  const CONFIRM = 'Save and give access'
+  const holdersFailed = (agent: string) => `Could not load who has the agent ${agent}.`
+  const INCOMPLETE_SAVE =
+    "Reload the page to see the channel's access and who has the agent before saving again."
+
+  type Access = { mode?: string; users: string[]; teams: string[] }
+  type Base = { hostRef: string; mode: string; users: string[]; teams: string[] }
+  type AccessChange = {
+    base?: Base
+    access?: { mode: string; users?: string[]; teams?: string[] }
+    grantUsers?: string[]
+    grantTeams?: string[]
+  }
+  type PutBody = {
+    spec: ChannelSpec & { hostRef: string; access: Access }
+    accessChange: AccessChange
+  }
+
+  function person(id: string) {
+    return { id, email: `${id}@example.com`, name: null, displayName: `Person ${id}` }
+  }
+  function failure(status: number, body: Record<string, unknown>, statusText = '') {
+    return api.formatApiError(new Response(null, { status, statusText }), JSON.stringify(body))
+  }
+
+  /**
+   * The channel route as the save contract states it: without `access` the
+   * stored agent, mode and list stay; with it they are replaced after `base`
+   * matched. `holders` receives the people of `grantUsers`.
+   */
+  function serveChannel(hostRef: string, access: Access) {
+    const server = {
+      hostRef,
+      access,
+      holders: { 'agent-a': ['a1', 'a2'], 'agent-b': ['b1'] } as Record<string, string[]>,
+      settings: {
+        telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: false },
+        telegram: [{ channelId: 'chat-1', title: 'Fixture chat', chatType: 'private' }],
+      } as ChannelSpec,
+      readFailures: 0,
+      putFailure: null as Error | null,
+      processesAccess: true,
+    }
+    navigation.params = { name: NAME }
+    vi.mocked(api.apiGet).mockImplementation(async (path, _query, options) => {
+      if (path === '/api/v1/admin/hosts') {
+        return { items: ['agent-a', 'agent-b'].map(name => ({ metadata: { name } })) }
+      }
+      if (path === `${PATH}/credentials`) return { keys: ['telegram-bot-token'] }
+      if (path !== PATH) return { items: [] }
+      if (!options?.signal && server.readFailures > 0) {
+        server.readFailures -= 1
+        throw new Error('read failed')
+      }
+      return {
+        item: {
+          metadata: { name: NAME, namespace: 'channels' },
+          spec: structuredClone({
+            ...server.settings,
+            hostRef: server.hostRef,
+            access: server.access,
+          }),
+        },
+      }
+    })
+    vi.mocked(api.apiSend).mockImplementation(async (method, path, body) => {
+      if (method !== 'PUT' || path !== PATH) return {}
+      if (server.putFailure) throw server.putFailure
+      const { spec, accessChange } = structuredClone(body as PutBody)
+      const { hostRef: nextHost, access: nextAccess, ...settings } = spec
+      if (!server.processesAccess) {
+        server.settings = settings
+        server.hostRef = nextHost
+        server.access = nextAccess
+        return {}
+      }
+      const { base, access: chosen, grantUsers = [] } = accessChange
+      let grantedEveryone: { agent: string; users: number } | undefined
+      if (chosen) {
+        const stored = {
+          hostRef: server.hostRef,
+          mode: server.access.mode ?? 'members',
+          users: [...server.access.users].sort(),
+          teams: [...server.access.teams].sort(),
+        }
+        const seen = { ...base!, users: [...base!.users].sort(), teams: [...base!.teams].sort() }
+        if (JSON.stringify(stored) !== JSON.stringify(seen)) {
+          throw failure(409, { error: 'conflict', reason: 'access_base_changed' })
+        }
+        if (chosen.mode === 'workspace') {
+          if (stored.mode !== 'workspace' || stored.hostRef !== nextHost) {
+            grantedEveryone = { agent: nextHost, users: 5 }
+          }
+          const kept = stored.hostRef === nextHost ? server.access : { users: [], teams: [] }
+          server.access = { mode: 'workspace', users: kept.users, teams: kept.teams }
+        } else {
+          server.access = { mode: 'members', users: chosen.users!, teams: chosen.teams! }
+        }
+        server.hostRef = nextHost
+        server.holders[nextHost] = [...new Set([...server.holders[nextHost], ...grantUsers])]
+      }
+      server.settings = settings
+      return { accessChangeApplied: true, ...(grantedEveryone ? { grantedEveryone } : {}) }
+    })
+    vi.mocked(api.getAgentUsers).mockImplementation(async agent => ({
+      items: server.holders[agent].map(person),
+      activeMembersWithoutAgent: 5,
+    }))
+    vi.mocked(api.getAgentTeams).mockResolvedValue({ items: [] })
+    vi.mocked(api.getAdminUsers).mockResolvedValue({
+      items: ['a1', 'a2', 'b1', 'x1'].map(id => ({
+        ...person(id),
+        picture: null,
+        activeTeamCount: 0,
+      })),
+    })
+    vi.mocked(api.getAdminTeams).mockResolvedValue({ items: [] })
+    return server
+  }
+
+  afterEach(() => {
+    vi.mocked(api.apiSend).mockReset().mockResolvedValue({})
+    vi.mocked(api.getAgentUsers).mockReset().mockResolvedValue({ items: [] })
+    vi.mocked(api.getAgentTeams).mockReset().mockResolvedValue({ items: [] })
+    vi.mocked(api.getAdminUsers).mockReset().mockResolvedValue({ items: [] })
+    vi.mocked(api.getAdminTeams).mockReset().mockResolvedValue({ items: [] })
+  })
+
+  function puts(): PutBody[] {
+    return vi
+      .mocked(api.apiSend)
+      .mock.calls.filter(([method, path]) => method === 'PUT' && path === PATH)
+      .map(call => call[2] as PutBody)
+  }
+  const saveButton = () => screen.getByRole('button', { name: 'Save changes' })
+  const openStep = (name: RegExp) => fireEvent.click(screen.getByRole('button', { name }))
+  const AGENT_STEP = /Name and assign/
+  const PROVIDER_STEP = /Connection and credentials/
+  const ACCESS_STEP = /Members and teams/
+  async function openAccessStep() {
+    await renderLoadedPage()
+    openStep(ACCESS_STEP)
+    await screen.findByRole('radiogroup', { name: 'Who can talk to this agent' })
+    await waitFor(() => expect(screen.queryByText('Loading members...')).not.toBeInTheDocument())
+  }
+  function chooseAgent(name: string) {
+    openStep(AGENT_STEP)
+    fireEvent.click(screen.getByRole('button', { name: /^Agent\b/i }))
+    fireEvent.click(screen.getByRole('option', { name }))
+  }
+  function changeSetting(value = '@other_bot') {
+    openStep(PROVIDER_STEP)
+    fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value } })
+  }
+  async function pressSave() {
+    await waitFor(() => expect(saveButton()).toBeEnabled())
+    fireEvent.click(saveButton())
+  }
+  async function deleteFixtureConversation() {
+    openStep(PROVIDER_STEP)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete conversation' }))
+  }
+  const left = () => waitFor(() => expect(navigation.push).toHaveBeenCalledTimes(1))
+
+  it('sends the shown access, the loaded one and the marks after a list edit', async () => {
+    serveChannel('agent-a', { users: ['a1'], teams: ['team-x'] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person x1' }))
+    await pressSave()
+    await left()
+    expect(puts()).toHaveLength(1)
+    expect(puts()[0].accessChange).toEqual({
+      base: { hostRef: 'agent-a', mode: 'members', users: ['a1'], teams: ['team-x'] },
+      access: { mode: 'members', users: ['a1', 'x1'], teams: ['team-x'] },
+      grantUsers: ['x1'],
+      grantTeams: [],
+    })
+    // An older server stores the list from the spec.
+    expect(puts()[0].spec.access).toEqual({
+      mode: 'members',
+      users: ['a1', 'x1'],
+      teams: ['team-x'],
+    })
+  })
+
+  it('does not save with Enter in the search of members', async () => {
+    const user = userEvent.setup()
+    serveChannel('agent-a', { users: ['x1'], teams: [] })
+    await openAccessStep()
+    await user.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+    await waitFor(() => expect(saveButton()).toBeEnabled())
+    await user.type(screen.getByRole('textbox', { name: 'Search members...' }), 'a1{Enter}')
+    expect(puts()).toHaveLength(0)
+
+    // The same form saves with its button.
+    await user.click(saveButton())
+    await left()
+    expect(puts()).toHaveLength(1)
+  })
+
+  it('can save when "Give access" is the only change', async () => {
+    const server = serveChannel('agent-a', { users: ['x1'], teams: [] })
+    await openAccessStep()
+    expect(saveButton()).toBeDisabled()
+    fireEvent.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+    await pressSave()
+    await left()
+    expect(puts()[0].accessChange).toMatchObject({
+      access: { mode: 'members', users: ['x1'], teams: [] },
+      grantUsers: ['x1'],
+    })
+    expect(server.holders['agent-a']).toContain('x1')
+  })
+
+  it('keeps the access another writer stored when only settings were edited', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await renderLoadedPage()
+    server.access = { mode: 'members', users: ['a1', 'a2'], teams: ['team-x'] }
+    changeSetting()
+    await pressSave()
+    await left()
+    expect(puts()[0].accessChange).toEqual({})
+    // The loaded access travels in the spec for an older server only.
+    expect(puts()[0].spec).toMatchObject({
+      hostRef: 'agent-a',
+      access: { mode: 'members', users: ['a1'], teams: [] },
+      telegramSettings: { botHandle: '@other_bot' },
+    })
+    expect(server.access.users).toEqual(['a1', 'a2'])
+  })
+
+  it('asks to reload when the stored access changed under an access edit', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    server.access = { mode: 'members', users: ['x1'], teams: [] }
+    await pressSave()
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved."
+    )
+    expect(puts()).toHaveLength(1)
+    expect(server.access.users).toEqual(['x1'])
+    // The edit stays on the page.
+    expect(screen.getByRole('button', { name: 'Remove Person a2' })).toBeVisible()
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [
+      'the channel changed while saving',
+      () => failure(409, { error: 'conflict', reason: 'resource_changed' }),
+      'The channel was not saved',
+      'This channel changed while it was being saved. Save again.',
+    ],
+    [
+      'a person was deleted',
+      () => failure(422, { error: 'access_subject_not_found', userIds: ['a2'], teamIds: [] }),
+      'The channel was not saved',
+      'Person a2 is no longer active or was deleted. Remove them from the list and save again.',
+    ],
+    [
+      'the server failed',
+      () => failure(500, { error: 'Internal Server Error' }, 'Internal Server Error'),
+      'The channel may not have been saved',
+      `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`,
+    ],
+    [
+      'no answer came',
+      () => new Error(api.REQUEST_TIMED_OUT_MESSAGE),
+      'The channel may not have been saved',
+      `Request timed out. Check that Control API is reachable. ${INCOMPLETE_SAVE}`,
+    ],
+  ])('keeps the edits and says what to do when %s', async (_label, error, title, text) => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    server.putFailure = error()
+    await pressSave()
+    await screen.findByRole('alert')
+    expect(saveTitle()).toBe(title)
+    expect(saveMessage()).toBe(text)
+    expect(navigation.push).not.toHaveBeenCalled()
+    expect(screen.queryByText(/^Communication channel .* updated/)).not.toBeInTheDocument()
+
+    server.putFailure = null
+    await pressSave()
+    await left()
+    expect(puts()[1]).toEqual(puts()[0])
+  })
+
+  it('says that credentials were saved when the channel was not', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    openStep(PROVIDER_STEP)
+    fireEvent.change(screen.getByLabelText('Telegram bot token'), {
+      target: { value: 'fake-token' },
+    })
+    server.putFailure = failure(409, { error: 'conflict', reason: 'access_base_changed' })
+    await pressSave()
+    await screen.findByRole('alert')
+    expect(saveTitle()).toBe('Some changes were not saved')
+    expect(saveMessage()).toBe(
+      "Credential changes were saved, but channel settings were not: This channel's agent, access mode or list changed while you were editing. Reload the page; your changes were not saved."
+    )
+    expect(puts()).toHaveLength(1)
+  })
+
+  describe('deleting a conversation', () => {
+    it('leaves the access edits unsaved, and the next Save sends them', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+      await deleteFixtureConversation()
+      await waitFor(() => expect(screen.queryByText('Fixture chat')).not.toBeInTheDocument())
+      expect(puts()[0]).toMatchObject({
+        spec: { access: { mode: 'members', users: ['a1'], teams: [] } },
+        accessChange: {},
+      })
+      expect(server.access.users).toEqual(['a1'])
+
+      await pressSave()
+      await left()
+      expect(puts()[1].accessChange).toMatchObject({
+        base: { users: ['a1'] },
+        access: { users: ['a1', 'a2'] },
+      })
+    })
+
+    it('shows the cause and to reload when nothing says whether it was stored', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      server.putFailure = failure(500, { error: 'Internal Server Error' }, 'Internal Server Error')
+      await deleteFixtureConversation()
+
+      await screen.findByRole('alert')
+      expect(saveTitle()).toBe('The channel may not have been saved')
+      expect(saveMessage()).toBe(
+        `500 Internal Server Error - Internal Server Error. ${INCOMPLETE_SAVE}`
+      )
+      expect(puts()).toHaveLength(1)
+      expect(screen.getByText('Fixture chat')).toBeInTheDocument()
+    })
+
+    it('does not learn the access another writer stored, so a later edit is refused', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      server.access = { mode: 'members', users: ['x1'], teams: [] }
+      await deleteFixtureConversation()
+      await waitFor(() => expect(screen.queryByText('Fixture chat')).not.toBeInTheDocument())
+      expect(server.access.users).toEqual(['x1'])
+
+      openStep(ACCESS_STEP)
+      fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+      await pressSave()
+      expect(await screen.findByRole('alert')).toHaveTextContent(/Reload the page/)
+      expect(server.access.users).toEqual(['x1'])
+    })
+
+    it.each([true, false])(
+      'keeps the access state when its read-back fails (access edited: %s)',
+      async edited => {
+        const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+        await openAccessStep()
+        if (edited) fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+        server.readFailures = 1
+        // The page falls back to the channel list only on its first load.
+        await deleteFixtureConversation()
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+          /the authoritative refresh failed/
+        )
+        await pressSave()
+        await left()
+        expect(
+          puts()
+            .slice(1)
+            .map(put => put.accessChange.access)
+        ).toEqual(edited ? [{ mode: 'members', users: ['a1', 'a2'], teams: [] }] : [])
+      }
+    )
+  })
+
+  describe('opening to everyone', () => {
+    it('asks first, grants, and reports the number of the answer', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      await pressSave()
+      const dialog = await screen.findByRole('alertdialog', { name: 'Give agent-a to everyone?' })
+      expect(dialog).toHaveAccessibleDescription(/^5 members who do not have the agent agent-a/)
+      expect(puts()).toHaveLength(0)
+      expect(screen.getByRole('radio', { name: SELECTED, hidden: true })).toBeDisabled()
+
+      fireEvent.click(within(dialog).getByRole('button', { name: CONFIRM }))
+      await left()
+      expect(puts()).toHaveLength(1)
+      expect(puts()[0].accessChange).toEqual({
+        base: { hostRef: 'agent-a', mode: 'members', users: ['a1'], teams: [] },
+        access: { mode: 'workspace' },
+      })
+      expect(server.access).toEqual({ mode: 'workspace', users: ['a1'], teams: [] })
+      expect(screen.getByText(/5 members got the agent agent-a\.$/)).toBeInTheDocument()
+    })
+
+    it('drops the failed load of the holders once the question could read them', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('500 Internal Server Error'))
+      await openAccessStep()
+      expect(await screen.findByText(holdersFailed('agent-a'))).toBeVisible()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      await pressSave()
+      fireEvent.click(
+        within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+      )
+      await waitFor(() =>
+        expect(screen.queryByText(holdersFailed('agent-a'))).not.toBeInTheDocument()
+      )
+      expect(saveButton()).toHaveFocus()
+    })
+
+    it('does not load the holders again when they arrived while the question was open', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('500 Internal Server Error'))
+      await openAccessStep()
+      expect(await screen.findByText(holdersFailed('agent-a'))).toBeVisible()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      const holderLoads = () =>
+        vi.mocked(api.getAgentUsers).mock.calls.filter(([, options]) => options?.signal)
+      const cancel = async () =>
+        fireEvent.click(
+          within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+        )
+
+      // The first question starts a retry, held until the second one is open.
+      const answer = await vi.mocked(api.getAgentUsers)('agent-a')
+      let arrive!: (value: typeof answer) => void
+      await pressSave()
+      await screen.findByRole('alertdialog')
+      vi.mocked(api.getAgentUsers).mockReturnValueOnce(
+        new Promise(resolve => {
+          arrive = resolve
+        })
+      )
+      await cancel()
+      await waitFor(() => expect(holderLoads()).toHaveLength(2))
+      await pressSave()
+      await screen.findByRole('alertdialog')
+      expect(screen.getByText(holdersFailed('agent-a'))).toBeInTheDocument()
+      await act(async () => arrive(answer))
+      expect(screen.queryByText(holdersFailed('agent-a'))).not.toBeInTheDocument()
+
+      await cancel()
+      await waitFor(() => expect(saveButton()).toHaveFocus())
+      expect(holderLoads()).toHaveLength(2)
+    })
+
+    it('sends nothing when cancelled or when the count is missing', async () => {
+      serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      await pressSave()
+      fireEvent.click(
+        within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Cancel' })
+      )
+      await waitFor(() => expect(saveButton()).toHaveFocus())
+      expect(screen.getByRole('radio', { name: EVERYONE })).toBeChecked()
+
+      vi.mocked(api.getAgentUsers).mockResolvedValueOnce({ items: [] })
+      await pressSave()
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Could not load how many members would get this agent. Try again.'
+      )
+      expect(saveTitle()).toBe('The channel was not saved')
+      expect(puts()).toHaveLength(0)
+    })
+
+    it('names the agent an open channel leaves', async () => {
+      const server = serveChannel('agent-a', { mode: 'workspace', users: ['old'], teams: [] })
+      await renderLoadedPage()
+      chooseAgent('agent-b')
+      await pressSave()
+      const dialog = await screen.findByRole('alertdialog', { name: 'Give agent-b to everyone?' })
+      expect(dialog).toHaveAccessibleDescription(/Members keep the access they have to agent-a\.$/)
+      fireEvent.click(within(dialog).getByRole('button', { name: CONFIRM }))
+      await left()
+      expect(puts()[0].spec).toMatchObject({
+        hostRef: 'agent-b',
+        access: { mode: 'workspace', users: [], teams: [] },
+      })
+      expect(server.access.users).toEqual([])
+    })
+
+    it('says who can talk in a channel that is already open, and does not ask again', async () => {
+      serveChannel('agent-a', { mode: 'workspace', users: [], teams: [] })
+      await openAccessStep()
+      expect(
+        screen.getByText(/^Everyone who has the agent agent-a can talk to it here/)
+      ).toBeVisible()
+      expect(
+        screen.getByText('5 active members do not have this agent and cannot talk here.')
+      ).toBeVisible()
+      changeSetting()
+      await pressSave()
+      await left()
+      expect(puts()[0].accessChange).toEqual({})
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    })
+  })
+
+  it('opens the access step instead of saving a list nobody has seen', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await renderLoadedPage()
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
+    chooseAgent('agent-b')
+    await pressSave()
+
+    expect(
+      await screen.findByRole('radiogroup', { name: 'Who can talk to this agent' })
+    ).toBeVisible()
+    expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Remove Person b1' })).toBeVisible()
+    expect(puts()).toHaveLength(0)
+
+    await pressSave()
+    await left()
+    expect(puts()[0].accessChange).toEqual({
+      base: { hostRef: 'agent-a', mode: 'members', users: ['a1'], teams: [] },
+      access: { mode: 'members', users: ['b1'], teams: [] },
+    })
+    expect(server.hostRef).toBe('agent-b')
+  })
+
+  it('cannot save a list that could not be started', async () => {
+    serveChannel('agent-a', { users: ['a1'], teams: [] })
+    await renderLoadedPage()
+    chooseAgent('agent-b')
+    vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('holders failed'))
+    await pressSave()
+    expect(await screen.findByText(holdersFailed('agent-b'))).toBeVisible()
+    expect(saveButton()).toBeDisabled()
+    fireEvent.submit(saveButton().closest('form')!)
+    expect(puts()).toHaveLength(0)
+  })
+
+  describe('after an accepted save whose read-back failed', () => {
+    it('grants nobody again on the second Save', async () => {
+      const server = serveChannel('agent-a', { users: ['x1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(await screen.findByRole('button', { name: 'Give access to Person x1' }))
+      vi.mocked(api.getAgentUsers).mockClear()
+      server.readFailures = 1
+      await pressSave()
+      expect(await screen.findByRole('alert')).toHaveTextContent(/authoritative refresh failed/)
+      expect(server.holders['agent-a']).toContain('x1')
+      await waitFor(() => expect(api.getAgentUsers).toHaveBeenCalledTimes(1))
+
+      // Another administrator takes the agent from that person meanwhile.
+      server.holders['agent-a'] = ['a1']
+      await pressSave()
+      await left()
+      expect(puts()).toHaveLength(1)
+      expect(server.holders['agent-a']).toEqual(['a1'])
+    })
+
+    it('starts a restriction with the people the opening gave the agent to', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      await openAccessStep()
+      fireEvent.click(screen.getByRole('radio', { name: EVERYONE }))
+      server.readFailures = 1
+      await pressSave()
+      server.holders['agent-a'] = ['a1', 'a2', 'x1']
+      fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(/authoritative refresh failed/)
+
+      fireEvent.click(await screen.findByRole('radio', { name: SELECTED }))
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      await pressSave()
+      await left()
+      expect(puts()[1].accessChange).toEqual({
+        base: { hostRef: 'agent-a', mode: 'workspace', users: ['a1'], teams: [] },
+        access: { mode: 'members', users: ['a1', 'a2', 'x1'], teams: [] },
+      })
+    })
+  })
+
+  it.each([
+    [
+      SELECTED,
+      { mode: 'workspace', users: [], teams: [] },
+      'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.',
+    ],
+    [
+      EVERYONE,
+      { users: ['a1'], teams: [] },
+      'The server saved the channel but did not give the agent to anyone. Set the channel to selected members, save, then set it to Everyone again.',
+    ],
+  ])('warns when an older server did not process a change to "%s"', async (mode, stored, text) => {
+    const server = serveChannel('agent-a', stored)
+    server.processesAccess = false
+    await openAccessStep()
+    fireEvent.click(screen.getByRole('radio', { name: mode }))
+    await pressSave()
+    if (mode === EVERYONE) {
+      fireEvent.click(await screen.findByRole('button', { name: CONFIRM }))
+    }
+    await screen.findByRole('alert')
+    expect(saveTitle()).toBe('The access change was not processed')
+    expect(saveMessage()).toBe(text)
+    expect(puts()).toHaveLength(1)
+    expect(navigation.push).not.toHaveBeenCalled()
+  })
+
+  it('names the unprocessed access change also when the page cannot be refreshed', async () => {
+    const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+    server.processesAccess = false
+    await openAccessStep()
+    fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+    server.readFailures = 1
+    await pressSave()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/authoritative refresh failed/)
+    expect(saveTitle()).toBe('The access change was not processed')
+  })
+
+  describe('a channel with email', () => {
+    const EMAIL = [{ channelId: 'INBOX', emails: ['someone@example.com'] }]
+    /** The rule of the server: an email channel cannot be open to everyone. */
+    function refuseOpenEmail(server: ReturnType<typeof serveChannel>) {
+      const accept = vi.mocked(api.apiSend).getMockImplementation()!
+      vi.mocked(api.apiSend).mockImplementation(async (method, path, body, ...rest) => {
+        const { spec, accessChange } = body as PutBody
+        const mode = accessChange.access?.mode ?? server.access.mode
+        if (spec.email && mode === 'workspace') throw failure(422, { error: 'open email channel' })
+        return accept(method, path, body, ...rest)
+      })
+    }
+
+    it('works as a list, with no mode to choose', async () => {
+      const server = serveChannel('agent-a', { users: ['a1'], teams: [] })
+      server.settings.email = EMAIL
+      refuseOpenEmail(server)
+      await renderLoadedPage()
+      openStep(ACCESS_STEP)
+      fireEvent.click(await screen.findByRole('option', { name: 'Person a2' }))
+      expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+      await pressSave()
+      await left()
+      expect(puts()[0].accessChange.access).toEqual({
+        mode: 'members',
+        users: ['a1', 'a2'],
+        teams: [],
+      })
+      expect(puts()[0].spec.email).toEqual(EMAIL)
+    })
+
+    it('is saved as a list when it was stored open, and keeps the other edits', async () => {
+      const server = serveChannel('agent-a', { mode: 'workspace', users: ['old'], teams: [] })
+      server.settings.email = EMAIL
+      refuseOpenEmail(server)
+      await renderLoadedPage()
+      changeSetting()
+
+      // Neither action may send the open access the server refuses.
+      await pressSave()
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+      openStep(PROVIDER_STEP)
+      fireEvent.click(screen.getByRole('button', { name: 'Actions for Fixture chat' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'A channel with email cannot be open to everyone. Review the members and teams, save, and then delete the conversation.'
+      )
+      expect(saveTitle()).toBe('The channel was not saved')
+      expect(await screen.findByText(/^Everyone who has the agent is selected/)).toBeVisible()
+      expect(puts()).toHaveLength(0)
+
+      await pressSave()
+      await left()
+      expect(puts()).toHaveLength(1)
+      expect(puts()[0]).toMatchObject({
+        spec: { email: EMAIL, telegramSettings: { botHandle: '@other_bot' } },
+        accessChange: {
+          base: { mode: 'workspace', users: ['old'] },
+          access: { mode: 'members', users: ['a1', 'a2'], teams: [] },
+        },
+      })
+
+      // The channel is a list now, so the deletion goes through.
+      await deleteFixtureConversation()
+      await waitFor(() => expect(puts()).toHaveLength(2))
+      expect(puts()[1].accessChange).toEqual({})
+      expect(server.settings.telegram).toEqual([])
+    })
+  })
+
+  it('shows the holders of after a save when an earlier read is still pending', async () => {
+    const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    const server = serveChannel('agent-a', { mode: 'workspace', users: [], teams: [] })
+    // The real reads, with only the network replaced: the reuse of a pending
+    // read happens inside them.
+    const requests: Array<{ users: string[]; signal?: AbortSignal | null; answer: () => void }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!String(input).includes('/users')) return Response.json({ items: [] })
+        const users = [...server.holders['agent-a']]
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('cancelled', 'AbortError'))
+          )
+          requests.push({
+            users,
+            signal: init?.signal,
+            answer: () =>
+              resolve(Response.json({ items: users.map(person), activeMembersWithoutAgent: 3 })),
+          })
+        })
+      })
+    )
+    vi.mocked(api.getAgentUsers).mockImplementation(actual.getAgentUsers)
+    vi.mocked(api.getAgentTeams).mockImplementation(actual.getAgentTeams)
+    try {
+      await renderLoadedPage()
+      openStep(ACCESS_STEP)
+      await waitFor(() => expect(requests).toHaveLength(1))
+      changeSetting()
+      server.holders['agent-a'] = ['a1', 'a2', 'x1']
+      await pressSave()
+      await left()
+
+      openStep(ACCESS_STEP)
+      await waitFor(() => expect(requests).toHaveLength(2))
+      expect(requests[0].signal?.aborted).toBe(true)
+      await act(async () => {
+        requests[0].answer()
+        requests[1].answer()
+      })
+      fireEvent.click(screen.getByRole('radio', { name: SELECTED }))
+      expect(await screen.findByRole('button', { name: 'Remove Person x1' })).toBeVisible()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

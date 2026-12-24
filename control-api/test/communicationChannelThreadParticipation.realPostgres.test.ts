@@ -121,17 +121,17 @@ describeRealPostgres('Slack thread participation states (S2)', () => {
       const root = nextTs()
       expect(await readThreadState(pool, key(refA, root))).toBe('none')
       expect(await rows(root)).toEqual([])
-      await insertThreadParticipation(pool, key(refA, root))
-      await insertThreadParticipation(pool, key(refA, root))
+      await insertThreadParticipation(pool, key(refA, root), { shared: false })
+      await insertThreadParticipation(pool, key(refA, root), { shared: false })
       expect(await rows(root)).toEqual([{ ref: refA, shared: false }])
       expect(await readThreadState(pool, key(refA, root))).toBe('sole')
     })
 
     it('another channel row makes it shared for both; no row stays none (R19, R47, R50)', async () => {
       const root = nextTs()
-      await insertThreadParticipation(pool, key(refB, root))
+      await insertThreadParticipation(pool, key(refB, root), { shared: false })
       expect(await readThreadState(pool, key(refB, root))).toBe('sole')
-      await insertThreadParticipation(pool, key(refA, root))
+      await insertThreadParticipation(pool, key(refA, root), { shared: false })
       expect(await rows(root)).toEqual([
         { ref: refA, shared: false },
         { ref: refB, shared: false },
@@ -143,11 +143,11 @@ describeRealPostgres('Slack thread participation states (S2)', () => {
 
     it('shared_since makes it shared and is never cleared (R15, R54)', async () => {
       const root = nextTs()
-      await insertThreadParticipation(pool, key(refA, root))
+      await insertThreadParticipation(pool, key(refA, root), { shared: false })
       await markThreadShared(pool, key(refA, root))
       expect(await rows(root)).toEqual([{ ref: refA, shared: true }])
       expect(await readThreadState(pool, key(refA, root))).toBe('shared')
-      await insertThreadParticipation(pool, key(refA, root))
+      await insertThreadParticipation(pool, key(refA, root), { shared: false })
       await markThreadShared(pool, key(refA, root))
       expect(await rows(root)).toEqual([{ ref: refA, shared: true }])
       expect(await readThreadState(pool, key(refA, root))).toBe('shared')
@@ -162,13 +162,13 @@ describeRealPostgres('Slack thread participation states (S2)', () => {
 
     it('another conversation with the same root is another thread', async () => {
       const root = nextTs()
-      await insertThreadParticipation(pool, key(refB, root))
+      await insertThreadParticipation(pool, key(refB, root), { shared: false })
       const other: ThreadKey = {
         communicationChannelRef: refA,
         conversationId: 'C0CHANNEL02',
         threadRootId: root,
       }
-      await insertThreadParticipation(pool, other)
+      await insertThreadParticipation(pool, other, { shared: false })
       expect(await readThreadState(pool, other)).toBe('sole')
       expect(await rows(root, 'C0CHANNEL02')).toEqual([{ ref: refA, shared: false }])
     })
@@ -202,14 +202,14 @@ describeRealPostgres('Slack thread participation states (S2)', () => {
     it('control_api_runtime inserts, reads and marks shared, and cannot delete', async () => {
       const root = nextTs()
       const states = await asRole('control_api_runtime', async db => {
-        await insertThreadParticipation(db, key(refA, root))
+        await insertThreadParticipation(db, key(refA, root), { shared: false })
         const before = await readThreadState(db, key(refA, root))
         await markThreadShared(db, key(refA, root))
         const after = await readThreadState(db, key(refA, root))
         return { before, after }
       })
       expect(states).toEqual({ before: 'sole', after: 'shared' })
-      await insertThreadParticipation(pool, key(refA, root))
+      await insertThreadParticipation(pool, key(refA, root), { shared: false })
       const deleted = await asRole('control_api_runtime', db =>
         db.query(
           'DELETE FROM communication_channel_thread_participation WHERE thread_root_id = $1',
@@ -373,11 +373,27 @@ describeRealPostgres('Slack thread participation states (S2)', () => {
       expect(await stateOf(appB, reply(root, 'ok', PERSON), true)).toBe('shared')
     })
 
-    it('R88, R89: under a post by A where another bot was addressed before, A follows alone', async () => {
+    it('R88, R89: a bot addressed before A followed the thread does not share it; A follows alone', async () => {
       const root = nextTs()
-      // B (or a bot of another installation) was addressed before the deploy
-      // and has no row; nobody names it again.
+      // B (or a bot of another installation) was addressed before A followed the
+      // thread and has no row; nobody names it again.
       expect(await stateOf(appA, reply(root, 'any update here?', BOT_A), true)).toBe('sole')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(fake.usersInfoCalls()).toHaveLength(0)
+    })
+
+    it('R89 (E1): <@C> summarize, <@A> you too, thanks is none -> sole -> sole with C a bot without a channel here', async () => {
+      const root = nextTs()
+      // C is a bot of another installation; it has no channel here.
+      const botC = 'U0BOTC00003'
+      fake.user(appA.token, botC, { kind: 'user', isBot: true })
+      expect(
+        await stateOf(appA, slackMessage({ ts: root, text: `<@${botC}> summarize` }), true)
+      ).toBe('none')
+      expect(await rows(root)).toEqual([])
+      expect(await stateOf(appA, reply(root, `<@${BOT_A}> you too`, PERSON), true)).toBe('sole')
+      expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(await stateOf(appA, reply(root, 'thanks', PERSON), true)).toBe('sole')
       expect(await rows(root)).toEqual([{ ref: appA.ref, shared: false }])
       expect(fake.usersInfoCalls()).toHaveLength(0)
     })

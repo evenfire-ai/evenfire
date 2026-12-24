@@ -1,11 +1,14 @@
 'use client'
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { AuthGate } from '@components/AuthGate'
 import { ChannelCredentialsPanel } from '@components/ChannelCredentialsPanel'
 import type { CredentialDraft } from '@components/ChannelCredentialsPanel/types'
+import { useGrantEveryoneDialog } from '@components/ChannelGrantEveryoneDialog'
 import { CommunicationChannelAccessSelector } from '@components/CommunicationChannelAccessSelector'
+import { useChannelAccess } from '@components/CommunicationChannelAccessSelector/hooks'
 import { CommunicationChannelIdentity } from '@components/CommunicationChannelIdentity'
 import { CommunicationChannelProviderSetup } from '@components/CommunicationChannelProviderSetup'
 import type { ProviderDraft } from '@components/CommunicationChannelProviderSetup/types'
@@ -16,10 +19,27 @@ import { DashboardLayout } from '@components/DashboardLayout'
 import { IconBroadcast } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { Button } from '@components/ui'
+import {
+  CHANNEL_NAME_TOO_LONG,
+  CHANNEL_SAVE_TITLES,
+  CREATE_AND_GIVE_ACCESS,
+  CREATE_MAY_BE_INCOMPLETE,
+  MEMBER_COUNT_UNAVAILABLE,
+  grantedEveryoneText,
+} from '@constants/communicationChannelAccess'
 import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicationChannelFlow'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { apiGet, apiSend } from '@lib/api'
+import { type HostResource, apiGet, apiSend } from '@lib/api'
 import type { ChannelType } from '@lib/channelTypes'
+import {
+  type ChannelSaveAnswer,
+  accessAfterAcceptedSave,
+  buildAccessChange,
+  changeAccessAgent,
+  copiedChannelAccess,
+  opensAgentToEveryone,
+  storedChannelAccess,
+} from '@lib/communicationChannelAccess'
 import {
   slackReadableExternalBotIds,
   slackReadableExternalBotsError,
@@ -28,21 +48,21 @@ import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   type CommunicationChannelProvider,
 } from '@lib/communicationChannelProviders'
+import {
+  type ChannelSaveError,
+  channelNameRefusalText,
+  channelWriteErrorText,
+  channelWriteFailure,
+  unprocessedAccessText,
+} from '@lib/communicationChannelSave'
 import type { CommunicationChannelItem } from '@lib/communicationChannels'
-import { toKebabCase } from '@lib/string'
+import { isValidResourceSlug, toKebabCase } from '@lib/string'
 import { teamsAppNameError } from '@lib/teamsSetup'
-
-type HostItem = {
-  metadata?: { name?: string }
-}
 
 type ChannelProvider = CommunicationChannelProvider
 
-type DraftState = ProviderDraft & {
-  accessTeamIds: string[]
-  accessUserIds: string[]
-  hostRef: string
-}
+/** Long enough to read a warning that the channels list does not repeat. */
+const UNPROCESSED_ACCESS_TOAST_MS = 20_000
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -83,7 +103,7 @@ function credentialLabel(key: keyof CredentialDraft): string {
  * configured provider needs its own explicit empty array and must not rely on
  * this helper.
  */
-function providerSettings(provider: ChannelProvider, draft: DraftState) {
+function providerSettings(provider: ChannelProvider, draft: ProviderDraft) {
   if (provider === 'telegram') {
     return {
       telegram: [],
@@ -138,21 +158,25 @@ export default function CreateCommunicationChannelPage() {
   const { showToast } = useToast()
   const copyFrom = searchParams.get('copyFrom')?.trim() || ''
   const copyProvider = providerFromParam(searchParams.get('provider'))
+  const initialHost = searchParams.get('host')?.trim() || ''
 
   const [loadingHosts, setLoadingHosts] = useState(true)
-  const [hosts, setHosts] = useState<HostItem[]>([])
+  const [hosts, setHosts] = useState<HostResource[]>([])
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  // A sentence, or the message of a create that failed.
+  const [error, setError] = useState<string | ChannelSaveError>('')
   const [step, setStep] = useState(0)
 
   const [channelName, setChannelName] = useState('')
   const [activeProvider, setActiveProvider] = useState<ChannelProvider>(
     () => copyProvider || 'telegram'
   )
-  const [draft, setDraft] = useState<DraftState>({
-    accessTeamIds: [],
-    accessUserIds: [],
-    hostRef: '',
+  const channelAccess = useChannelAccess(step === 2, initialHost)
+  const { access, setAccess } = channelAccess
+  const { confirmGrantEveryone, grantEveryoneDialog } =
+    useGrantEveryoneDialog(CREATE_AND_GIVE_ACCESS)
+  const formRef = useRef<HTMLFormElement | null>(null)
+  const [draft, setDraft] = useState<ProviderDraft>({
     slackBotHandle: '',
     slackReplyInThreads: true,
     slackReadableExternalBots: [],
@@ -173,7 +197,7 @@ export default function CreateCommunicationChannelPage() {
       setLoadingHosts(true)
       setError('')
       try {
-        const response = (await apiGet('/api/v1/admin/hosts')) as { items?: HostItem[] }
+        const response = (await apiGet('/api/v1/admin/hosts')) as { items?: HostResource[] }
         setHosts(response.items || [])
       } catch (loadError) {
         setError(loadError instanceof Error ? loadError.message : 'Failed to load hosts')
@@ -207,17 +231,11 @@ export default function CreateCommunicationChannelPage() {
           setError(`Communication channel ${copyFrom} was not found.`)
           return
         }
-        const spec = source.spec || {}
         setChannelName('')
         setStep(0)
         setActiveProvider(copyProvider)
         setPendingCredentials({})
-        setDraft(current => ({
-          ...current,
-          accessTeamIds: spec.access?.teams || [],
-          accessUserIds: spec.access?.users || [],
-          hostRef: spec.hostRef || '',
-        }))
+        setAccess(copiedChannelAccess(storedChannelAccess(source)))
       } catch (copyError) {
         setError(
           copyError instanceof Error
@@ -228,16 +246,7 @@ export default function CreateCommunicationChannelPage() {
     }
 
     void loadCopySource()
-  }, [copyFrom, copyProvider])
-
-  function updateHostRef(hostRef: string) {
-    setDraft(current => ({
-      ...current,
-      accessTeamIds: current.hostRef === hostRef ? current.accessTeamIds : [],
-      accessUserIds: current.hostRef === hostRef ? current.accessUserIds : [],
-      hostRef,
-    }))
-  }
+  }, [copyFrom, copyProvider, setAccess])
 
   function validateIdentityStep() {
     const normalizedChannelName = toKebabCase(channelName)
@@ -245,8 +254,12 @@ export default function CreateCommunicationChannelPage() {
       setError('Channel name is required.')
       return false
     }
+    if (!isValidResourceSlug(normalizedChannelName)) {
+      setError(CHANNEL_NAME_TOO_LONG)
+      return false
+    }
     if (normalizedChannelName !== channelName) setChannelName(normalizedChannelName)
-    if (!draft.hostRef.trim()) {
+    if (!access.hostRef.trim()) {
       setError('Agent is required.')
       return false
     }
@@ -325,6 +338,7 @@ export default function CreateCommunicationChannelPage() {
   }
 
   async function handleCreateChannel() {
+    if (saving || !channelAccess.ready) return
     if (!validateIdentityStep()) {
       setStep(0)
       return
@@ -336,6 +350,25 @@ export default function CreateCommunicationChannelPage() {
 
     setSaving(true)
     setError('')
+    // Everything below uses the values of this press: the form is disabled
+    // until the channel is created or the operator cancels.
+    if (opensAgentToEveryone(access)) {
+      const decision = await confirmGrantEveryone({ agent: access.hostRef, previousAgent: null })
+      // The dialog has just read who has the agent, so that works again.
+      if (decision !== 'countUnavailable') channelAccess.retryFailedHolders()
+      if (decision !== 'confirmed') {
+        // The button is disabled until now, so the dialog could not return the
+        // focus to it.
+        flushSync(() => {
+          if (decision === 'countUnavailable') {
+            setError({ outcome: 'notSaved', text: MEMBER_COUNT_UNAVAILABLE })
+          }
+          setSaving(false)
+        })
+        formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus()
+        return
+      }
+    }
     try {
       const normalizedChannelName = toKebabCase(channelName)
       const cleanedCredentials: CredentialDraft = {}
@@ -346,28 +379,48 @@ export default function CreateCommunicationChannelPage() {
         if (trimmed.length > 0) cleanedCredentials[key] = trimmed
       }
 
-      await apiSend('POST', '/api/v1/admin/communication-channels', {
+      const created = accessAfterAcceptedSave(access)
+      const answer = (await apiSend('POST', '/api/v1/admin/communication-channels', {
         metadata: {
           name: normalizedChannelName,
         },
         spec: {
-          hostRef: draft.hostRef.trim(),
-          access: {
-            users: draft.accessUserIds,
-            teams: draft.accessTeamIds,
-          },
+          hostRef: created.hostRef.trim(),
+          access: { mode: created.mode, users: created.users, teams: created.teams },
           ...providerSettings(activeProvider, draft),
         },
+        accessChange: buildAccessChange(access),
         credentials: cleanedCredentials,
-      })
-      showToast('Communication channel created.', { tone: 'success' })
+      })) as ChannelSaveAnswer | undefined
+      const unprocessed = unprocessedAccessText(access, answer)
+      if (unprocessed) {
+        // The channel exists, so this form cannot be sent again.
+        showToast(unprocessed, { tone: 'warning', durationMs: UNPROCESSED_ACCESS_TOAST_MS })
+      } else {
+        const granted = answer?.grantedEveryone
+        showToast(
+          granted
+            ? `Communication channel created. ${grantedEveryoneText(granted)}`
+            : 'Communication channel created.',
+          { tone: 'success' }
+        )
+      }
       router.push(CONTROL_ROUTES.externalChannels.root)
     } catch (createError) {
-      setError(
-        createError instanceof Error
-          ? createError.message
-          : 'Failed to create communication channel'
-      )
+      setError({
+        outcome: channelWriteFailure(createError) === 'unknown' ? 'maybeCreated' : 'notSaved',
+        text:
+          channelNameRefusalText(createError, toKebabCase(channelName)) ??
+          channelWriteErrorText(
+            createError,
+            channelAccess.nameOf,
+            CREATE_MAY_BE_INCOMPLETE,
+            false
+          ) ??
+          (createError instanceof Error
+            ? createError.message
+            : 'Failed to create communication channel'),
+      })
     } finally {
       setSaving(false)
     }
@@ -381,14 +434,14 @@ export default function CreateCommunicationChannelPage() {
             <CreatePageHeader
               icon={<IconBroadcast />}
               title="Create communication channel"
-              subtitle="Define a bot channel and grant agent-scoped chat access."
+              subtitle="Define a bot channel and choose who can talk to its agent."
               backLabel="Back to channels"
               onBack={() => router.push(CONTROL_ROUTES.externalChannels.root)}
               backDisabled={saving}
             />
           }
         >
-          <form className="cu-channel-create-panel" onSubmit={handleSubmit}>
+          <form ref={formRef} className="cu-channel-create-panel" onSubmit={handleSubmit}>
             <CreateStepFlow
               ariaLabel="Create channel steps"
               currentStep={step}
@@ -407,8 +460,10 @@ export default function CreateCommunicationChannelPage() {
                 <CommunicationChannelIdentity
                   channelName={channelName}
                   onNameChange={setChannelName}
-                  agentName={draft.hostRef}
-                  onAgentChange={updateHostRef}
+                  agentName={access.hostRef}
+                  onAgentChange={hostRef =>
+                    setAccess(current => changeAccessAgent(current, hostRef))
+                  }
                   agentOptions={hosts
                     .map(host => host.metadata?.name || '')
                     .filter(Boolean)
@@ -441,22 +496,21 @@ export default function CreateCommunicationChannelPage() {
               </div>
               {step === 2 ? (
                 <CommunicationChannelAccessSelector
-                  showHeader={false}
-                  agentName={draft.hostRef}
+                  editor={channelAccess}
+                  agentHost={hosts.find(host => host.metadata?.name === access.hostRef)}
                   disabled={saving}
-                  inlineDropdowns
-                  selectedTeamIds={draft.accessTeamIds}
-                  selectedUserIds={draft.accessUserIds}
-                  onSelectedTeamIdsChange={accessTeamIds =>
-                    setDraft(current => ({ ...current, accessTeamIds }))
-                  }
-                  onSelectedUserIdsChange={accessUserIds =>
-                    setDraft(current => ({ ...current, accessUserIds }))
-                  }
+                  provider={activeProvider}
                 />
               ) : null}
 
-              {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
+              {typeof error === 'object' ? (
+                <div className="cu-warning-card cu-warning-card--error" role="alert">
+                  <strong>{CHANNEL_SAVE_TITLES[error.outcome]}</strong>
+                  <span>{error.text}</span>
+                </div>
+              ) : error ? (
+                <div className="cu-banner cu-banner--error">{error}</div>
+              ) : null}
 
               <div className="cu-create-actions">
                 <Button
@@ -474,7 +528,12 @@ export default function CreateCommunicationChannelPage() {
                 >
                   {step === 0 ? 'Cancel' : 'Back'}
                 </Button>
-                <Button type="submit" variant="primary" size="sm" disabled={saving}>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={saving || (step === 2 && !channelAccess.ready)}
+                >
                   {step < 2 ? 'Continue' : saving ? 'Creating...' : 'Create channel'}
                 </Button>
               </div>
@@ -482,6 +541,7 @@ export default function CreateCommunicationChannelPage() {
           </form>
         </CreateFlowPanel>
       </DashboardLayout>
+      {grantEveryoneDialog}
     </AuthGate>
   )
 }

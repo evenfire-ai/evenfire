@@ -1114,7 +1114,8 @@ describe('reader credential denial', () => {
     expect(channelNames(reader)).toEqual(['c1'])
     expect(state.errorsBySecret.has(S2)).toBe(true)
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ providerChannelId: 'chat-c2' })
+      expect.objectContaining({ providerChannelId: 'chat-c2' }),
+      { id: 'm1', text: 'message m1' }
     )
   })
 

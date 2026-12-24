@@ -16,7 +16,10 @@
 #     fake provider's log that the lane's own producers build once per run;
 #   - the email link and the access of the lane channels (S53) and the
 #     control-postgres preconditions (S54): the stub answers the lane's psql
-#     reads, the fixture user's id included, and its cleanup delete.
+#     reads, the fixture user's id included, and its cleanup delete;
+#   - the access checks (the admission cases): the stub plays control-api's admin
+#     API, the second person's messages and channel-reader's answers to them. What
+#     the admin programs send is tested in slack-bot-identity-lane.test.mjs.
 # Also checks the stateful stub's own answers to a create over an existing
 # object and to a read of a missing channel, against kubectl's text, and
 # checks the Makefile target and the image the fake provider reuses.
@@ -39,9 +42,10 @@ fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
 # (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43
-# S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57); the other checks always run. An unknown
-# name is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57 '
+# S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57 admission admission-red admission-silent
+# admission-harness); the other checks always run. An unknown name
+# is refused, so a mistyped selection cannot pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57 admission admission-red admission-silent admission-harness '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -94,10 +98,13 @@ chmod +x "$WORK/sbin/kubectl"
 # Provider Event line (scenario 1's) and no duplicate line. S56's fake log adds
 # one context-read failure reply in the identity scenarios' channel. S57's
 # channel-reader log is complete, and its fake log lacks M4's failure reply (the
-# terminal line of the one context scenario that expects a read failure), so
-# the context wait never sees M4 end. Built only when S43, S44, S53, S56 or
-# S57 is selected.
-if want_case S43 || want_case S44 || want_case S53 || want_case S56 || want_case S57; then
+# terminal line of the last context scenario that expects a read failure), so
+# the context wait never sees M4 end. Built only when S43, S44, S53, S56,
+# S57 or an admission case, which uses S53a's, is selected.
+admission_selected() {
+  want_case admission || want_case admission-red || want_case admission-silent || want_case admission-harness
+}
+if want_case S43 || want_case S44 || want_case S53 || want_case S56 || want_case S57 || admission_selected; then
   reader_service="$(awk -F= '$1 == "READER_SERVICE" { print $2; exit }' "$LANE")"
   reader_ns="$(awk -F= '$1 == "CHANNELS_NS" { print $2; exit }' "$LANE")"
   reader_port="$(awk -F= '$1 == "READER_PORT" { print $2; exit }' "$LANE")"
@@ -156,9 +163,9 @@ if want_case S43 || want_case S44 || want_case S53 || want_case S56 || want_case
   for (const name of ["S53a", "S53b", "S56"]) {
     fs.writeFileSync(path.join(outDir, name, "channel-reader.log"), [...lines, ...accepted, ...witnessLines].join(""))
   }
-  const failing = fixture.scenarios.filter(scenario => scenario.expectReadFailure)
-  if (failing.length !== 1) throw new Error(`S57 needs one read-failure scenario, found ${failing.length}`)
-  const failingChannel = failing[0].deliveries[0].payload.event.channel
+  const failing = fixture.scenarios[fixture.scenarios.length - 1]
+  if (!failing.expectReadFailure) throw new Error(`S57 needs ${failing.name} to expect a read failure`)
+  const failingChannel = failing.deliveries[0].payload.event.channel
   const fakeLines = fake.split("\n").filter(line => line !== "")
   const kept = fakeLines.filter(line => {
     const record = JSON.parse(line)
@@ -222,7 +229,8 @@ run_case() {
 }
 
 mkdir "$WORK/lane-copy"
-cp "$LANE" "$ROOT/scripts/e2e/e2e-lib.sh" "$WORK/lane-copy/"
+cp "$LANE" "$ROOT/scripts/e2e/e2e-lib.sh" "$ROOT/scripts/e2e/load-dotenv.sh" \
+  "$ROOT/scripts/e2e/admin-credentials.sh" "$WORK/lane-copy/"
 cp -R "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/lane-copy/fake-slack-provider"
 LANE_COPY="$WORK/lane-copy/e2e-slack-bot-identity.sh"
 
@@ -238,7 +246,8 @@ if want_case S57; then
     exit 1
   fi
   mkdir "$WORK/lane-context-wait"
-  cp "$ROOT/scripts/e2e/e2e-lib.sh" "$WORK/lane-context-wait/"
+  cp "$ROOT/scripts/e2e/e2e-lib.sh" "$ROOT/scripts/e2e/load-dotenv.sh" \
+    "$ROOT/scripts/e2e/admin-credentials.sh" "$WORK/lane-context-wait/"
   cp -R "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/lane-context-wait/fake-slack-provider"
   LANE_CONTEXT_WAIT="$WORK/lane-context-wait/e2e-slack-bot-identity.sh"
   awk -v short="$CONTEXT_WAIT_SHORT" \
@@ -273,17 +282,19 @@ for shell in $shells; do
     run_case "$shell" 2 'SLACK_LANE_EVIDENCE_DIR does not exist' 0 \
       KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
       SLACK_LANE_EVIDENCE_DIR="$WORK/missing" -- --dry-run
-    run_case "$shell" 0 'replay 31 deliveries in 11 scenarios' 0 $GOOD_ENV -- --dry-run
-    run_case "$shell" 0 'expect 11 Provider Event line(s) in channel-reader-chatllm' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'replay 35 deliveries in 13 scenarios' 0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'expect 13 Provider Event line(s) in channel-reader-chatllm' 0 $GOOD_ENV -- --dry-run
     run_case "$shell" 0 'dry run: no cluster call made' 0 $GOOD_ENV -- --dry-run
     # S51: the plan names the ConfigMap change, and a missing preload file is
     # refused before any call. The whole copy passes first, so each refusal comes
     # from the one file that was removed.
     run_case "$shell" 0 'add NODE_OPTIONS (Slack Web API redirect to fake-slack-provider) to configmap clerum-channel-reader-config in channels; removed on exit' \
       0 $GOOD_ENV -- --dry-run
+    run_case "$shell" 0 'then check who lane-slack-a lets in, with one message at a time from Slack user U00000002' \
+      0 $GOOD_ENV -- --dry-run
     LANE="$LANE_COPY"
     run_case "$shell" 0 'dry run: no cluster call made' 0 $GOOD_ENV -- --dry-run
-    for file in slack-api-redirect.mjs reader-preload.cjs; do
+    for file in slack-api-redirect.mjs reader-preload.cjs admin-operations.cjs; do
       mv "$WORK/lane-copy/fake-slack-provider/$file" "$WORK/$file.moved"
       run_case "$shell" 2 "fake-slack-provider/$file" 0 $GOOD_ENV -- --dry-run
       mv "$WORK/$file.moved" "$WORK/lane-copy/fake-slack-provider/$file"
@@ -469,6 +480,15 @@ L_DB_USERS="${L_PSQL}SELECT count(*) FROM users WHERE lower(email) = lower('admi
 L_DB_USER_ID="${L_PSQL}SELECT id FROM users WHERE lower(email) = lower('admin@evenfire.local') AND lifecycle_state = 'active'"
 L_DB_LINK="${L_PSQL}SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id WHERE i.medium = 'slack' AND i.provider_scope_id = 'T00000001' AND i.provider_account_id = 'U00000001' AND i.disabled_at IS NULL AND lower(u.email) = lower('admin@evenfire.local')"
 L_DB_CLEANUP="${L_PSQL}DELETE FROM external_channel_identities WHERE provider_scope_id = 'T00000001'; DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = 'T00000001'; DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = 'T00000001' AND projected"
+L_ADMIN='-n control-plane exec deployment/control-api -i -c control-api -- node -'
+L_DB_GRANTS="${L_PSQL}DELETE FROM user_agents WHERE agent_name = 'chatllm' AND created_at >= '2026-12-21 21:55:33.674092+00'; DELETE FROM user_contexts WHERE context_id = 'context1' AND created_at >= '2026-12-21 21:55:33.674092+00'"
+L_DB_MEMBER="${L_PSQL}SELECT origin FROM external_channel_identities WHERE medium = 'slack' AND provider_scope_id = 'T00000001' AND provider_account_id = 'U00000002' AND user_id = '00000000-0000-4000-8000-000000000002' AND disabled_at IS NULL"
+# The texts of the four access checks, and the lane's bound of each wait.
+ADMISSION_1='open channel with an empty list, a member created while it is open'
+ADMISSION_2='channel restricted to an empty list'
+ADMISSION_3='channel open again'
+ADMISSION_4='open channel, the agent taken from the member'
+ADMISSION_WAIT=90
 # The lane's bound of the email-link read, written here on purpose so that a
 # lane edit of it turns S53b red.
 EMAIL_LINK_WAIT=30
@@ -482,16 +502,20 @@ LOG_SETTLE=10
 # after the log wait's 5 s sleep would end, before the settle sleep does.
 LATE_AFTER=8
 
+ADMIN_FIXTURE=fixture-admin-password
+
 # stub_case <shell> <name> <mode> <state json> [action lines...]
-# Runs the lane once against the stateful stub. Sets CASE (its directory),
+# Runs the lane once against the stateful stub. Mode C takes its files from the
+# case of the same name, or from MODE_C_FILES. The admin password is a fixture one
+# and the developer's .env is not read. Sets CASE (its directory),
 # CASE_RC, CASE_SECS, CALLS (the stub log without the context) and CLEANUP_LOG.
 stub_case() {
   local shell="$1" name="$2" mode="$3" state="$4" action start rc=0 runs
   shift 4
   CASE="$WORK/cases/$(printf '%s' "$shell" | tr / _)-$name"
-  mkdir "$CASE" "$CASE/stub" "$CASE/evidence"
+  mkdir "$CASE" "$CASE/stub" "$CASE/evidence" "$CASE/tmp"
   printf '%s\n' "$state" >"$CASE/stub/state.json"
-  if [ "$mode" = C ]; then cp "$WORK/mode-c/$name/"* "$CASE/stub/"; fi
+  if [ "$mode" = C ]; then cp "$WORK/mode-c/${MODE_C_FILES:-$name}/"* "$CASE/stub/"; fi
   : >"$CASE/stub/actions"
   for action in "$@"; do
     printf '%s\n' "$action" >>"$CASE/stub/actions"
@@ -500,6 +524,7 @@ stub_case() {
   env -i HOME="$HOME" PATH="$WORK/sbin:$PATH" SLACK_LANE_STUB_DIR="$CASE/stub" \
     SLACK_LANE_STUB_TABLE="$PROBE_TABLE" SLACK_LANE_STUB_MODE="$mode" SLACK_LANE_STUB_IMAGE="$fake_image" \
     KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
+    E2E_DISABLE_CANONICAL_DOTENV=true ADMIN_PASSWORD="$ADMIN_FIXTURE" TMPDIR="$CASE/tmp/" \
     SLACK_LANE_EVIDENCE_DIR="$CASE/evidence" "$shell" "$LANE" </dev/null >"$CASE/out.txt" 2>&1 || rc=$?
   CASE_RC=$rc
   CASE_SECS=$((SECONDS - start))
@@ -515,6 +540,16 @@ stub_case() {
     : >"$CLEANUP_LOG"
     CASE_FAILED=1
   fi
+}
+
+# admission_case <shell> <name> <extra state fields> [action lines...]: a mode C
+# run whose scenarios and email link are green, so the access checks run.
+admission_case() {
+  local shell="$1" name="$2" extra="$3"
+  shift 3
+  MODE_C_FILES=S53a stub_case "$shell" "$name" C \
+    "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"nodeOptions\":\"\",$BOTS,\"counters\":{}$extra}" \
+    "revision=rev-lane 3 $REV_READ_SUB" "revision=rev-before 5 $REV_READ_SUB" ${@+"$@"}
 }
 
 check() {
@@ -583,6 +618,36 @@ before() {
 state_get() {
   node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify(s[process.argv[2]]))' \
     "$CASE/stub/state.json" "$1"
+}
+# admission_get <field>: a field of the stub's `admission` state (undefined: absent).
+admission_get() {
+  node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(JSON.stringify((s.admission||{})[process.argv[2]]))' \
+    "$CASE/stub/state.json" "$1"
+}
+admission_is() { [ "$(admission_get "$1")" = "$2" ]; }
+# messages_sent_is <n>: messages of the second person the fake provider sent.
+messages_sent_is() { prefix_count_is "$1" "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs admission '; }
+# no_secret_kept: neither the admin password nor the admin session is in the
+# lane's output, its evidence, its temporary directory or a kubectl command line.
+no_secret_kept() {
+  ! grep -rFq -e "$ADMIN_FIXTURE" -e fixture-admin-session "$CASE/out.txt" "$CASE/evidence" "$CASE/tmp" "$CALLS"
+}
+verdict_has() { find "$CASE/evidence" -name verdict.txt -exec grep -Fxq -- "$1" {} +; }
+# admission_removed: cleanup removed what the access checks left: the second
+# person, after the lane's channels and before control-api rolls out again, the
+# grants, and the private directory with the admin session.
+admission_removed() {
+  admission_is member undefined && admission_is openedAt undefined &&
+    before "done $L_DEL_B" "done $L_ADMIN" && before "done $L_ADMIN" "done $L_UNSET" &&
+    count_is 1 "$CALLS" "done $L_DB_GRANTS" && [ -z "$(ls -A "$CASE/tmp")" ]
+}
+admission_cleanup_checks() {
+  check "cleanup retired the person, deleted the grants and the session" admission_removed
+  check "no secret is kept" no_secret_kept
+  check "RESTORED" restored yes
+  check "no FAIL line" lacks "$CLEANUP_LOG" "$FAIL_LINE"
+  check "witness: cleanup ran" has "$CLEANUP_LOG" "$RESTORING"
+  check "the stub modelled every call" no_unknown_calls
 }
 state_is() { [ "$(state_get "$1")" = "$2" ]; }
 # db_cleanups_is <n>: the stub ran the lane's cleanup delete n times.
@@ -1144,7 +1209,7 @@ for shell in $shells; do
     check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S43 scenario 1 is red for the late Provider Event line only' count_is 1 "$CASE/out.txt" \
       'SCENARIO FAIL: a mention of bot A reaches both apps, B first: expected 1 Provider Event line(s), saw 2'
-    check 'S43 one red scenario' has "$CASE/out.txt" 'scenarios: 10 passed, 1 failed'
+    check 'S43 one red scenario' has "$CASE/out.txt" 'scenarios: 12 passed, 1 failed'
     check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S43 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check 'S43 witness: the log is read exactly three times after the replay (log wait, context wait, settle)' \
@@ -1176,7 +1241,7 @@ for shell in $shells; do
     check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
     check 'S44 M4 is red for the missing Provider Event line only' count_is 1 "$CASE/out.txt" \
       'SCENARIO FAIL: M4 a history read refused with missing_scope fails closed: expected 1 Provider Event line(s), saw 0'
-    check 'S44 one red scenario' has "$CASE/out.txt" 'scenarios: 10 passed, 1 failed'
+    check 'S44 one red scenario' has "$CASE/out.txt" 'scenarios: 12 passed, 1 failed'
     check 'S44 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S44 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check "S44 window reads span at least $((LOG_WAIT + LOG_SETTLE - 2))s" \
@@ -1399,11 +1464,11 @@ for shell in $shells; do
       "revision=rev-before 5 $REV_READ_SUB"
     check 'S53a exit 0' exit_is 0
     check 'S53a no red scenario' lacks "$CASE/out.txt" 'SCENARIO FAIL'
-    check 'S53a every scenario green' has "$CASE/out.txt" 'scenarios: 11 passed, 0 failed'
+    check 'S53a every scenario green' has "$CASE/out.txt" 'scenarios: 13 passed, 0 failed'
     check 'S53a every users.info lookup expected' has "$CASE/out.txt" \
-      'CHECK PASS: every users.info (POST) lookup is expected (58 ids)'
-    check "S53a witness: the fake provider's log is read by the context wait and after the settle" \
-      count_is 2 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
+      'CHECK PASS: every users.info (POST) lookup is an expected account check (59 ids) or a name of an included author (4 ids)'
+    check "S53a witness: the fake provider's log is read by the context wait, after the settle and by the 4 access checks" \
+      count_is 6 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
     check 'S53a EMAIL LINK OK' has "$CASE/out.txt" \
       'EMAIL LINK OK: Slack account U00000001 of T00000001 is linked to admin@evenfire.local by email'
     check 'S53a LANE_EXIT=0' has "$CASE/out.txt" 'LANE_EXIT=0'
@@ -1430,12 +1495,96 @@ for shell in $shells; do
     check 'S53b EMAIL LINK FAIL names the origin' has "$CASE/out.txt" \
       "EMAIL LINK FAIL: Slack account U00000001 of T00000001 has no active identity of admin@evenfire.local with origin email after ${EMAIL_LINK_WAIT}s (origin 'code')"
     check 'S53b LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
+    check 'S53b the access checks do not run' verdict_has 'ADMISSION NOT RUN: a scenario or the email link is red'
+    check 'S53b no admin call' count_is 0 "$CALLS" "start $L_ADMIN"
     check 'S53b email-link.txt records code' email_link_is code
     check 'S53b witness: the email-link read ran more than once' count_at_least 2 "$CALLS" "done $L_DB_LINK"
     check 'S53b cleanup deleted the team rows once' count_is 1 "$CALLS" "done $L_DB_CLEANUP"
     check 'S53b RESTORED' restored yes
     check 'S53b no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S53b the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  # The four access checks, green.
+  if want_case admission; then
+    admission_case "$shell" admission ''
+    check 'exit 0' exit_is 0
+    check 'check 1 passes' verdict_has "ADMISSION PASS: $ADMISSION_1: admitted, linked by email"
+    check 'check 2 passes' verdict_has "ADMISSION PASS: $ADMISSION_2: refused, with a notice"
+    check 'check 3 passes' verdict_has "ADMISSION PASS: $ADMISSION_3: admitted"
+    check 'check 4 passes' verdict_has "ADMISSION PASS: $ADMISSION_4: refused, with a second notice"
+    check 'LANE_EXIT=0' verdict_has 'LANE_EXIT=0'
+    check 'the admin operations, in order' admission_is operations \
+      '["login","set-access members","set-access workspace","create-user","set-access members","set-access workspace","revoke-agent","retire-user"]'
+    check 'witness: four messages were sent' messages_sent_is 4
+    check 'witness: the identity was read' count_is 1 "$CALLS" "done $L_DB_MEMBER"
+    admission_cleanup_checks
+    case_end
+  fi
+
+  # Each check turns red when channel-reader logs the other line for its message,
+  # when the notices differ, or when the account is not linked by email. The phase
+  # ends there and the lane exits 1.
+  if want_case admission-red; then
+    while IFS='~' read -r name extra sent line; do
+      admission_case "$shell" "admission-red-$name" "$extra"
+      check 'exit 1' exit_is 1
+      check 'the red line' verdict_has "ADMISSION FAIL: $line"
+      check 'LANE_EXIT=1' verdict_has 'LANE_EXIT=1'
+      check "witness: $sent message(s) were sent" messages_sent_is "$sent"
+      check 'the checks before it passed' prefix_count_is "$((sent - 1))" "$CASE/out.txt" 'ADMISSION PASS: '
+      admission_cleanup_checks
+      case_end
+    done <<ROWS
+1~,"admissionOutcome":{"1":"refused"}~1~$ADMISSION_1: expected admitted, the message was refused
+2~,"admissionOutcome":{"2":"admitted"}~2~$ADMISSION_2: expected refused, the message was admitted
+3~,"admissionOutcome":{"3":"refused"}~3~$ADMISSION_3: expected admitted, the message was refused
+4~,"admissionOutcome":{"4":"admitted"}~4~$ADMISSION_4: expected refused, the message was admitted
+read-failed~,"admissionOutcome":{"1":"read-failed"}~1~$ADMISSION_1: expected admitted, the sender was let in and then the context read of the message failed
+no-notice~,"admissionNotices":{"2":0}~2~$ADMISSION_2: expected 1 notice(s) to U00000002 in this run, the fake provider got 0
+no-second-notice~,"admissionNotices":{"4":0}~4~$ADMISSION_4: expected 2 notice(s) to U00000002 in this run, the fake provider got 1
+third-notice~,"admissionNotices":{"4":2}~4~$ADMISSION_4: expected 2 notice(s) to U00000002 in this run, the fake provider got 3
+linked-by-code~,"admissionOrigin":"code"~1~$ADMISSION_1: Slack account U00000002 is not linked to the member by email (origin 'code')
+ROWS
+  fi
+
+  # channel-reader logs the message and never says what it did with it: the wait
+  # ends at its bound and the check is red. Without the bound the 45th read of the
+  # pod log (about 30 fit in the bound) ends the lane.
+  if want_case admission-silent; then
+    admission_case "$shell" admission-silent ',"admissionOutcome":{"1":"none"}' 'fail=97 45 logs channel-reader-pod'
+    check 'exit 1' exit_is 1
+    check 'the red line' verdict_has \
+      "ADMISSION FAIL: $ADMISSION_1: expected admitted, no answer in the channel-reader-chatllm log after ${ADMISSION_WAIT}s"
+    # From the first read after the replay: the settle sleep, then the wait.
+    check "the wait lasted at least ${ADMISSION_WAIT}s" window_span_at_least $((ADMISSION_WAIT + LOG_SETTLE - 2))
+    check 'witness: the message was sent' messages_sent_is 1
+    admission_cleanup_checks
+    case_end
+  fi
+
+  # The admin API refuses the restriction (the fifth admin call: login, two saves
+  # and the user create come first). The lane exits 2 and still removes the person.
+  if want_case admission-harness; then
+    admission_case "$shell" admission-harness-save '' "fail=1 5 exec deployment/control-api -i"
+    check 'exit 2' exit_is 2
+    check 'the harness line' verdict_has "ADMISSION HARNESS FAIL: $ADMISSION_2: cannot save lane-slack-a"
+    check 'LANE_EXIT=2' verdict_has 'LANE_EXIT=2'
+    check 'witness: the first check passed' verdict_has "ADMISSION PASS: $ADMISSION_1: admitted, linked by email"
+    check 'witness: the failed call ran' count_is 1 "$CALLS" "fail $L_ADMIN"
+    admission_cleanup_checks
+    case_end
+
+    # The retire call of cleanup (the eighth admin call) fails: cleanup says so.
+    admission_case "$shell" admission-harness-retire '' "fail=1 8 exec deployment/control-api -i"
+    check 'exit 2' exit_is 2
+    check 'witness: the person is still there' has "$CASE/stub/state.json" '"member" : "slack-lane-member-'
+    check 'cleanup names the person' has "$CLEANUP_LOG" 'cleanup: cannot confirm that the user slack-lane-member-'
+    check 'FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'witness: the four checks passed' prefix_count_is 4 "$CASE/out.txt" 'ADMISSION PASS: '
+    check 'the grants are deleted' admission_is openedAt undefined
+    check 'no secret is kept' no_secret_kept
     case_end
   fi
 
@@ -1468,7 +1617,7 @@ for shell in $shells; do
         "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"nodeOptions\":\"\",\"counters\":{},\"db\":{\"fixtureUsers\":$users}}"
       check "S54 users $users: exit 2" exit_is 2
       check "S54 users $users: die message" has "$CASE/out.txt" \
-        "FAIL: exactly one active Evenfire user must have the fixture email admin@evenfire.local, found '$users'; the lane creates no user"
+        "FAIL: exactly one active Evenfire user must have the fixture email admin@evenfire.local, found '$users'; the lane does not create that user"
       check "S54 users $users: no create, apply, set or delete" no_change_calls
       check "S54 users $users: no FAIL line" lacks "$CLEANUP_LOG" "$FAIL_LINE"
       check "S54 users $users: witness: the refusing read ran" count_is 1 "$CALLS" "done $L_DB_USERS"
@@ -1502,14 +1651,14 @@ for shell in $shells; do
     stub_case "$shell" S56 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
       "revision=rev-before 5 $REV_READ_SUB"
     check 'S56 exit 1' exit_is 1
-    check 'S56 three red scenarios' has "$CASE/out.txt" 'scenarios: 8 passed, 3 failed'
+    check 'S56 three red scenarios' has "$CASE/out.txt" 'scenarios: 10 passed, 3 failed'
     for name in 'a mention of bot A reaches both apps, B first' 'a human mention leads, then a mention of bot A' \
       'a message that mentions both bots'; do
       check "S56 $name is red" prefix_count_is 1 "$CASE/out.txt" "SCENARIO FAIL: $name: "
     done
     check 'S56 the red scenarios name the failure reply' has "$CASE/out.txt" 'context_read_failed:slack_unavailable'
     check 'S56 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
-    check 'S56 witness: the M scenarios stay green' prefix_count_is 4 "$CASE/out.txt" 'SCENARIO PASS: M'
+    check 'S56 witness: the M scenarios stay green' prefix_count_is 6 "$CASE/out.txt" 'SCENARIO PASS: M'
     check 'S56 witness: the context wait read the fake log' \
       count_at_least 1 "$CALLS" 'done -n channels logs fake-slack-provider-pod -c server'
     check 'S56 RESTORED' restored yes

@@ -9,6 +9,27 @@ import { encodeTeamsTargetId } from '../src/utils/teamsTargetId.js'
 import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSlackAuthTest.js'
 import { MockGateway } from './mockGateway.js'
 
+const routeLog = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}))
+
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const rootLogger = new Proxy(actual.rootLogger, {
+    get(target, prop, receiver) {
+      if (prop !== 'child') return Reflect.get(target, prop, receiver)
+      return (bindings: Record<string, unknown>, options?: object) =>
+        bindings?.module === 'workflow-approval-reader-routes'
+          ? routeLog
+          : target.child(bindings, options)
+    },
+  })
+  return { ...actual, rootLogger }
+})
+
 const READER_TOKEN = 'dev-wa-reader-token'
 // The 200 body the Teams target resolve route returns for `seedTeamsTarget`'s
 // defaults. workflow-approval-request-reader's `producerContracts.test.ts` reads
@@ -612,6 +633,83 @@ describe('Slack target proxy routes', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0]?.[0]).toContain('/chat.postMessage')
   })
+
+  it('send-message and update-message answer 502 invalid_token_format for a header-refused token and log no token', async () => {
+    const tokenMarker = 'fixture-reader-route-marker'
+    const refusedToken = `${['xoxb', 'fixture', tokenMarker].join('-')}\n${'more'}`
+    const goodToken = ['xoxb', 'fixture', 'good-token'].join('-')
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ ok: true, ts: '1710000000.000003' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const routes = [
+      {
+        route: 'send-message',
+        error: 'slack_send_failed',
+        slackMethod: '/chat.postMessage',
+        body: { channelId: 'C123', text: 'agent reply' },
+      },
+      {
+        route: 'update-message',
+        error: 'slack_update_failed',
+        slackMethod: '/chat.update',
+        body: { channelId: 'C123', messageTs: '1710000000.000002', text: 'agent reply' },
+      },
+    ] as const
+
+    for (const row of routes) {
+      for (const fn of Object.values(routeLog)) fn.mockClear()
+      fetchMock.mockClear()
+      gateway.seedSecret('slack-app-credentials', 'channels', {
+        data: {
+          'slack-bot-token': b64(refusedToken),
+          'slack-signing-secret': b64('signing-secret'),
+        },
+      })
+
+      const refused = await postSlackProxy(row.route, row.body)
+
+      expect(refused.status, row.route).toBe(502)
+      expect(refused.body, row.route).toEqual({
+        error: row.error,
+        providerError: 'invalid_token_format',
+      })
+      expect(fetchMock, row.route).not.toHaveBeenCalled()
+      // Witness: the warning line is captured with the route name.
+      expect(routeLog.warn, row.route).toHaveBeenCalledOnce()
+      expect(routeLog.warn.mock.calls[0]![0]).toEqual({
+        event: 'slack_bot_token_invalid_format',
+        route: row.route,
+      })
+      // Negative: no captured log line holds any part of the token.
+      const logged = JSON.stringify([
+        routeLog.warn.mock.calls,
+        routeLog.error.mock.calls,
+        routeLog.info.mock.calls,
+        routeLog.debug.mock.calls,
+      ])
+      expect(logged, row.route).not.toContain(refusedToken)
+      expect(logged, row.route).not.toContain(tokenMarker)
+
+      // Witness: a well-formed stored token calls fetch once for the same route.
+      for (const fn of Object.values(routeLog)) fn.mockClear()
+      fetchMock.mockClear()
+      gateway.seedSecret('slack-app-credentials', 'channels', {
+        data: {
+          'slack-bot-token': b64(goodToken),
+          'slack-signing-secret': b64('signing-secret'),
+        },
+      })
+      const accepted = await postSlackProxy(row.route, row.body)
+      expect(accepted.status, row.route).toBe(200)
+      expect(fetchMock, row.route).toHaveBeenCalledTimes(1)
+      expect(String(fetchMock.mock.calls[0]![0]), row.route).toContain(row.slackMethod)
+    }
+  })
 })
 
 describe('Teams target proxy routes', () => {
@@ -831,18 +929,22 @@ describe('Teams update-message route refusals', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  it('answers 502 when Bot Framework refuses the update', async () => {
+  it.each([
+    [{}, 'http_403'],
+    [{ error: { code: 'BotNotInConversationRoster', message: 'x' } }, 'BotNotInConversationRoster'],
+    [{ error: { message: 'x' } }, 'http_403'],
+  ])('answers 502 when Bot Framework refuses the update with %j', async (answer, providerError) => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(teamsTokenAnswer())
-      .mockResolvedValueOnce(teamsProviderAnswer(403, {}))
+      .mockResolvedValueOnce(teamsProviderAnswer(403, answer))
     vi.stubGlobal('fetch', fetchMock)
     const { app, targetId } = await teamsTargetApp()
 
     const res = await authedPost(app, updatePath(targetId), updateBody)
 
     expect(res.status).toBe(502)
-    expect(res.body).toEqual({ error: 'teams_update_failed', providerError: 'http_403' })
+    expect(res.body).toEqual({ error: 'teams_update_failed', providerError })
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })
@@ -1201,23 +1303,26 @@ describe('Teams send-message route', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  it('answers 502 when Bot Framework refuses the message', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(teamsTokenAnswer())
-      .mockResolvedValueOnce(teamsProviderAnswer(403, { error: 'BotNotInConversationRoster' }))
-    vi.stubGlobal('fetch', fetchMock)
-    const { app, targetId } = await teamsTargetApp()
+  it.each([['BotNotInConversationRoster'], [{ code: 'BotNotInConversationRoster', message: 'x' }]])(
+    'answers 502 when Bot Framework refuses the message with %j',
+    async error => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(teamsTokenAnswer())
+        .mockResolvedValueOnce(teamsProviderAnswer(403, { error }))
+      vi.stubGlobal('fetch', fetchMock)
+      const { app, targetId } = await teamsTargetApp()
 
-    const res = await authedPost(app, sendPath(targetId), sendBody)
+      const res = await authedPost(app, sendPath(targetId), sendBody)
 
-    expect(res.status).toBe(502)
-    expect(res.body).toEqual({
-      error: 'teams_send_failed',
-      providerError: 'BotNotInConversationRoster',
-    })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-  })
+      expect(res.status).toBe(502)
+      expect(res.body).toEqual({
+        error: 'teams_send_failed',
+        providerError: 'BotNotInConversationRoster',
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    }
+  )
 })
 
 describe('Teams service URL check on the update and send routes', () => {

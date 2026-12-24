@@ -32,9 +32,10 @@ export interface ProviderIdentity {
   providerEventId?: string
   /**
    * Teams Bot Connector address of the delivery. The Host forwards it to
-   * control-api on resolve and code-confirm calls, copies it into a workflow
-   * trigger's `providerBinding.serviceUrl` (stored by control-api with the
-   * approval request) and into a cron job's in-memory `origin.serviceUrl`.
+   * control-api on resolve, code-confirm and workflow approval decision calls,
+   * copies it into a workflow trigger's `providerBinding.serviceUrl` (stored by
+   * control-api with the approval request) and into a cron job's in-memory
+   * `origin.serviceUrl`.
    * `allowlistProviderIdentity` drops it from the identity kept on approvals,
    * tasks and pending results.
    */
@@ -110,6 +111,7 @@ export type ChannelContextNoticeKind =
   | 'approval_requested'
   | 'workflow_event'
   | 'approval_decision'
+  | 'sender_notice'
   | 'workflow_run_completed'
   | 'plugin_notification'
 
@@ -117,6 +119,8 @@ export interface ChannelContextMessage {
   ts: string
   author: ChannelContextAuthor
   authorId: string
+  /** The name channel-reader shows for `authorId`. Other people choose it: quote it. */
+  authorName?: string
   text: string
   /**
    * The notice kind channel-reader read from an Evenfire notice marker; it
@@ -128,9 +132,25 @@ export interface ChannelContextMessage {
 }
 
 /**
- * The Slack conversation a mention was sent in, read by channel-reader before
- * the hand-off. Only included senders' text is present; excluded senders are
- * counted in `omittedOutside`. The Host renders it as model-only input.
+ * What a mention in a channel message is, as the provider reports it. `self` is
+ * the account this Host answers as.
+ */
+export type ChannelMentionKind = 'person' | 'bot' | 'self' | 'channel' | 'user_group' | 'unknown'
+
+/**
+ * One mention channel-reader replaced: `text` is what the model reads in its
+ * place, such as `@Ana` or `#general`. Other people choose it: quote it.
+ */
+export interface ChannelMention {
+  kind: ChannelMentionKind
+  text: string
+}
+
+/**
+ * The Slack conversation a message was sent in, read by channel-reader before
+ * the hand-off: for a mention, and for a thread reply without one. Only included
+ * senders' text is present; excluded senders are counted in `omittedOutside`. The
+ * Host renders it as model-only input.
  */
 export interface ChannelContext {
   kind: 'slack.context.v1'
@@ -140,13 +160,37 @@ export interface ChannelContext {
   omittedOutside: number
   /** Included messages left out at the character stop or the read bound. */
   omittedEarlier: number
+  /** What the mentions in the texts of `messages` are. */
+  mentions?: ChannelMention[]
+  /**
+   * The message does not mention this Host's app. Absent means that it does: a
+   * channel-reader that does not know this field reads only for a mention.
+   */
+  unmentioned?: true
 }
 
 export interface IncomingMessage {
   content: string
+  /**
+   * `content` with Slack mentions replaced by names, for people and the model to
+   * read. Commands, access checks and workflow targets read `content`. Accepted
+   * under the same condition as `channelContext`.
+   */
+  readableContent?: string
+  /**
+   * What the mentions in `readableContent` are, for the model only: no check
+   * reads it. Accepted under the same condition as `channelContext`.
+   */
+  mentions?: ChannelMention[]
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
   channelId: string
   sender: string
+  /**
+   * The name channel-reader shows for `sender`, which stays the identity. The
+   * person chooses it: quote it. Accepted under the same condition as
+   * `channelContext`.
+   */
+  senderName?: string
   timestamp: string
   messageId: string
   hostRef: string
@@ -170,7 +214,7 @@ export interface IncomingMessage {
    */
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
   /**
-   * The Slack conversation of a mention, read by channel-reader. Accepted only
+   * The Slack conversation of the message, read by channel-reader. Accepted only
    * from the `channel-reader` caller on a Slack message with `providerIdentity`
    * (`validateChannelContext`); refused on every other caller and channel. It
    * reaches the model only through the loop's model-only projection; the
@@ -513,8 +557,22 @@ export interface ProviderWorkflowResultRequest {
     threadId?: string
   }
 }
+/**
+ * The start of a message, for the operator who looks at the messages a channel refused.
+ * `id` has 1 to 256 UTF-16 units and `text` at most 300; `text` can be empty.
+ */
+export interface ProviderMessageCopy {
+  id: string
+  text: string
+}
 export interface ProviderMessageAuthorization {
   providerIdentity: ProviderIdentity
+  /**
+   * Absent for a button press, for a message without a usable id, and from an older
+   * channel-reader. Passed on to control-api only: its text is never logged, traced
+   * or stored here.
+   */
+  message?: ProviderMessageCopy
 }
 export type WorkflowApprovalNotificationMedium = 'telegram' | 'slack' | 'teams'
 export interface WorkflowApprovalNotificationClaim {
@@ -607,8 +665,8 @@ export interface ProviderMessageAuthorizationResult {
   /**
    * Why an `unresolved` sender was refused, so channel-reader can word its notice:
    * the account is not linked (`no_match`), or control-api denied access to this channel
-   * (`missing_channel_grant`): the person has no grant for it, or the Host or channel does
-   * not serve it. Absent for every other answer.
+   * (`missing_channel_grant`): the person has no grant for it, an administrator excluded
+   * them, or the Host or channel does not serve it. Absent for every other answer.
    */
   noticeReason?: 'no_match' | 'missing_channel_grant'
 }

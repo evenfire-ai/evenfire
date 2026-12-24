@@ -211,9 +211,12 @@ export type ResumeFileAttachment = Omit<Attachment, 'dataBase64'> & { kind: 'fil
 export type ResumeSourceMessage = Pick<
   HostIncomingMessage,
   | 'content'
+  | 'readableContent'
+  | 'mentions'
   | 'channelType'
   | 'channelId'
   | 'sender'
+  | 'senderName'
   | 'timestamp'
   | 'messageId'
   | 'hostRef'

@@ -16,6 +16,7 @@ export const HOST_TABS = [
   'identity',
   'model',
   'connectors',
+  'channels',
   'access',
   'approvals',
   'advanced',
@@ -30,6 +31,7 @@ export const HOST_TAB_SLUGS: Record<HostTab, string> = {
   approvals: 'approval-settings',
   advanced: 'advanced',
   connectors: 'connectors',
+  channels: 'channels',
   access: 'access',
   identity: 'identity',
 }

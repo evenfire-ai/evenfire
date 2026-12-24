@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
+import { EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS } from '../src/services/advisoryLockClasses.js'
 import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import {
   confirmMediumLinkSessionFromReader,
@@ -214,9 +215,11 @@ describe('workflowApprovalMediumLinkSessionService', () => {
     expect(mockedWithTransaction).not.toHaveBeenCalled()
   })
 
-  // The confirm reads the session unlocked, locks the session's user, re-reads
-  // the session `FOR UPDATE`, then writes the key identity before the account.
-  // The fake answers by statement so each test names what it returns.
+  // The confirm reads the session unlocked, locks the session's user, takes the
+  // key lock, re-reads the session `FOR UPDATE`, reads the exclusions of the
+  // member and of the key, then writes the key identity,
+  // the account and last the delete of the remembered senders. The fake answers
+  // by statement so each test names what it returns.
   function scriptedConfirmDb(answers: {
     sessionWorkspace: string | null
     sessionChannelRef?: string | null
@@ -239,9 +242,18 @@ describe('workflowApprovalMediumLinkSessionService', () => {
         return { rows: [{ id: 'session-1', userId: 'user-1' }], rowCount: 1 }
       }
       if (sql.includes('FROM users WHERE id = $1')) return { rows: [{}], rowCount: 1 }
+      if (sql.includes('pg_advisory_xact_lock')) return { rows: [{}], rowCount: 1 }
       if (sql.includes('FROM workflow_approval_medium_challenges')) {
         return { rows: [session], rowCount: 1 }
       }
+      // Nobody is excluded, and no administrator removed the key.
+      if (sql.includes('"hasActive"')) {
+        return {
+          rows: [{ hasActive: false, lastHolderExcluded: false, hasBlockingEnd: false }],
+          rowCount: 1,
+        }
+      }
+      if (sql.includes('FROM external_channel_exclusions')) return { rows: [], rowCount: 0 }
       if (sql.includes('FROM external_channel_identities') && sql.includes('FOR UPDATE')) {
         return { rows: answers.identities ?? [], rowCount: (answers.identities ?? []).length }
       }
@@ -298,9 +310,11 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       })
     ).resolves.toEqual({ ok: false, error: 'link_session_workspace_mismatch' })
 
-    // Witness: the locked session read ran; nothing after it did.
+    // Witness: the locked session read ran, after the session peek, the user
+    // lock and the key lock; nothing after it did.
     expect(callsMatching(db, 'FOR UPDATE')).toHaveLength(1)
-    expect(db.query).toHaveBeenCalledTimes(3)
+    expect(callsMatching(db, 'pg_advisory_xact_lock')).toHaveLength(1)
+    expect(db.query).toHaveBeenCalledTimes(4)
     expect(callsMatching(db, 'external_channel_identities')).toHaveLength(0)
   })
 
@@ -348,6 +362,42 @@ describe('workflowApprovalMediumLinkSessionService', () => {
     expect(callsMatching(db, 'UPDATE workflow_approval_medium_challenges')[0]?.[1]).toEqual([
       'session-1',
     ])
+  })
+
+  it('takes its locks in the order every writer of an identity key follows', async () => {
+    const db = scriptedConfirmDb({ sessionWorkspace: 'T123', insertedAccount: slackAccount })
+    mockedWithTransaction.mockImplementation(async callback => callback(db as never))
+
+    await expect(
+      confirmMediumLinkSessionFromReader({
+        nonce: '123456',
+        identity: {
+          medium: 'slack',
+          providerUserId: 'U123',
+          providerWorkspaceId: 'T123',
+          providerChannelId: 'D123',
+          communicationChannelRef: 'channels/slack-a',
+        },
+        adapter: slackChannelMediumAdapter,
+      })
+    ).resolves.toEqual({ ok: true, account: slackAccount })
+
+    expect(callsMatching(db, 'pg_advisory_xact_lock').map(call => call[1])).toEqual([
+      [EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS, 'slack:T123:U123'],
+    ])
+    const lockSteps = [
+      'FOR SHARE',
+      'pg_advisory_xact_lock',
+      'FROM workflow_approval_medium_challenges',
+      'FROM external_channel_identities',
+      'INSERT INTO workflow_approval_medium_accounts',
+      'DELETE FROM external_channel_unmatched_senders',
+    ]
+    // The first statement is the unlocked session peek.
+    const statements = db.query.mock.calls.slice(1).map(call => String(call[0]))
+    const positions = lockSteps.map(step => statements.findIndex(sql => sql.includes(step)))
+    expect(positions).not.toContain(-1)
+    expect(positions).toEqual([...positions].sort((a, b) => a - b))
   })
 
   it.each([

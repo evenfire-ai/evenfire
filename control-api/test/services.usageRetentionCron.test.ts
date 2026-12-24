@@ -4,8 +4,20 @@ import {
   startUsageRetentionCron,
   stopUsageRetentionCron,
 } from '../src/services/usageRetentionCron.js'
+import { capturePinoOutput } from './helpers/pinoOutputCapture.js'
 
-const mockQuery = vi.fn()
+const mockQuery = vi.hoisted(() => vi.fn())
+vi.mock('../src/db.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/db.js')>()),
+  pool: { query: mockQuery },
+}))
+
+const DAY_MS = 86_400_000
+const REFUSED = 'external_channel_refused_messages'
+
+/** The tables of the DELETEs sent so far, in order. */
+const prunedTables = () =>
+  mockQuery.mock.calls.map(([sql]) => /^DELETE FROM (\w+)/.exec(String(sql))?.[1])
 
 describe('usageRetentionCron', () => {
   beforeEach(() => {
@@ -82,10 +94,50 @@ describe('usageRetentionCron', () => {
       vi.useRealTimers()
     })
 
-    it('does not fire before the first interval elapses', () => {
-      startUsageRetentionCron(86_400_000)
-      // Cron is purely interval-based; nothing fires synchronously.
-      expect(mockQuery).not.toHaveBeenCalled()
+    it('prunes only the refused messages at the start, and every table at each tick', async () => {
+      startUsageRetentionCron(DAY_MS)
+      await vi.advanceTimersByTimeAsync(DAY_MS - 1)
+      expect(prunedTables()).toEqual([REFUSED])
+      expect(String(mockQuery.mock.calls[0]![0])).toMatch(
+        /WHERE refused_at < now\(\) - INTERVAL '30 days'$/
+      )
+
+      for (const tick of [1, 2]) {
+        mockQuery.mockClear()
+        await vi.advanceTimersByTimeAsync(tick === 1 ? 1 : DAY_MS)
+        expect(prunedTables().sort(), `tick ${tick}`).toEqual([
+          REFUSED,
+          'usage_5min',
+          'usage_events',
+          'usage_hourly',
+        ])
+      }
+    })
+
+    it('logs a failed prune of the refused messages, prunes the rest and tries again', async () => {
+      const output = capturePinoOutput()
+      try {
+        mockQuery.mockImplementation(async (sql: string) => {
+          if (sql.includes(REFUSED)) throw new Error('fixture lock timeout')
+          return { rows: [], rowCount: 0 }
+        })
+        startUsageRetentionCron(DAY_MS)
+        await vi.advanceTimersByTimeAsync(DAY_MS)
+      } finally {
+        output.restore()
+      }
+
+      expect(prunedTables().sort()).toEqual([
+        REFUSED,
+        REFUSED,
+        'usage_5min',
+        'usage_events',
+        'usage_hourly',
+      ])
+      expect(output.records().filter(record => record.event === 'usage_retention_error')).toEqual([
+        expect.objectContaining({ table: REFUSED, err: 'fixture lock timeout' }),
+        expect.objectContaining({ table: REFUSED, err: 'fixture lock timeout' }),
+      ])
     })
 
     it('is idempotent — second start is a no-op', () => {

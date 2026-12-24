@@ -1,10 +1,10 @@
 /**
- * Slack context read (PR11 X1): what one mention reads from its own thread or
- * channel before the message is handed to mcp-host, and the body it sends.
+ * Slack context read (PR11 X1): what one message reads from its own thread or
+ * channel before it is handed to mcp-host, and the body it sends.
  *
- * This module does no I/O of its own. The Slack pages and the `users.info`
- * account flags come from the adapter (`SlackAdapter.readThread` /
- * `readHistory` / `readUserAccounts`) and the sender classification from
+ * This module does no I/O of its own. The Slack pages, the `users.info`
+ * account flags and the names come from the adapter (`SlackAdapter.readThread` /
+ * `readHistory` / `readUserAccounts` / `lookUpNames`) and the sender classification from
  * mcp-host (`RPCClient.contextSenders`), all passed in by the caller.
  *
  * Only the text of an included sender (a linked member, a full member of the
@@ -20,12 +20,22 @@
  * answers cached, asks about it.
  */
 import { slackErrorCode } from './channels/slackDelivery'
+import {
+  SLACK_READABLE_TEXT_MAX_CHARS,
+  SLACK_SLACKBOT_USER_ID,
+  type SlackDeliveryNames,
+  type SlackMention,
+  type SlackNameLookup,
+  type SlackUserLookupBudget,
+  nameSlackDelivery,
+  newSlackUserLookupBudget,
+} from './slackNames'
 import type { ProviderTargetIdentity } from './types'
 
 export const SLACK_CONTEXT_KIND = 'slack.context.v1' as const
 
 /** Included text a body may carry, in UTF-16 code units (`String.length`). */
-export const SLACK_CONTEXT_MAX_TEXT_CHARS = 256_000
+export const SLACK_CONTEXT_MAX_TEXT_CHARS = SLACK_READABLE_TEXT_MAX_CHARS
 
 /** Highest N (`CLERUM_SLACK_CONTEXT_MAX_MESSAGES`); config refuses a larger value at startup. */
 export const MAX_SLACK_CONTEXT_MAX_MESSAGES = 1000
@@ -62,7 +72,7 @@ export const SLACK_CONTEXT_REPLIES_PAGE_LIMIT = 1000
  * Most `conversations.replies` pages one thread read requests. A thread that
  * still has a cursor after the last of them fails the read as
  * `thread_too_long`: replies come oldest first, so a partial read would hold
- * the oldest replies, not the ones near the mention.
+ * the oldest replies, not the ones near the message.
  */
 export const SLACK_CONTEXT_THREAD_MAX_PAGES = 10
 
@@ -89,6 +99,7 @@ export const SLACK_NOTICE_KINDS = [
   'approval_requested',
   'workflow_event',
   'approval_decision',
+  'sender_notice',
   'workflow_run_completed',
   'plugin_notification',
 ] as const
@@ -96,15 +107,6 @@ export type SlackNoticeKind = (typeof SLACK_NOTICE_KINDS)[number]
 
 /** The `block_id` prefix Evenfire notices carry (D1). */
 export const SLACK_NOTICE_BLOCK_ID_PREFIX = 'evenfire_notice:'
-
-/**
- * Slackbot's user id. Slack answers `users.info` for it with the workspace's
- * team and `is_bot: false`, so a lookup would make it a `workspace_member`; a
- * context read never looks it up. Its messages are excluded and counted, except
- * a post with `bot_id` when `readableExternalBots` lists the id: that one is
- * read as `external_bot`.
- */
-export const SLACK_SLACKBOT_USER_ID = 'USLACKBOT'
 
 /**
  * `member` is a sender linked to an active Evenfire user; `workspace_member` a
@@ -125,6 +127,8 @@ export interface SlackChannelContextMessageV1 {
   ts: string
   author: SlackContextAuthor
   authorId: string
+  /** The author's label (SlackDeliveryNames.labelOf). */
+  authorName: string
   text: string
   noticeKind?: SlackNoticeKind
   root?: true
@@ -143,6 +147,16 @@ export interface SlackChannelContextV1 {
   omittedOutside: number
   /** Included messages left out by the character stop, and thread replies older than the window. */
   omittedEarlier: number
+  /**
+   * What the mentions in the texts of `messages` are: the root's first, then
+   * from the newest message to the oldest. Absent when none is shown by name.
+   */
+  mentions?: SlackMention[]
+  /**
+   * The message does not mention this app. Absent means that it does. Set by
+   * `handleMessages`: the read itself does not know it.
+   */
+  unmentioned?: true
 }
 
 /**
@@ -158,9 +172,10 @@ export interface SlackContextRawMessage {
 export type SlackContextReadKind = 'none' | 'thread' | 'channel'
 
 /**
- * What a mention hand-off reads: nothing in a 1:1 DM (a `D…` channel, decided
+ * What a hand-off can read: nothing in a 1:1 DM (a `D…` channel, decided
  * first, whatever the thread ts); its thread when the inbound thread ts is set
- * and is not the message's own ts; otherwise the channel.
+ * and is not the message's own ts; otherwise the channel, which the caller
+ * reads only for a mention.
  */
 export function slackContextReadKind(input: {
   channelId: string
@@ -209,12 +224,17 @@ export function slackContextReadFailureReason(err: unknown): SlackContextReadFai
 
 /**
  * The M-11 reply: fixed English (D3), sent once per failed read. A thread
- * over the page cap gets its own text: mentioning again would fail the same way.
+ * over the page cap gets its own text: a new attempt would fail the same way.
+ * Otherwise the text asks for what the person did: a mention, or only a message.
  */
-export function slackContextFailureReplyText(reason: SlackContextReadFailureReason): string {
+export function slackContextFailureReplyText(
+  reason: SlackContextReadFailureReason,
+  mentioned: boolean
+): string {
   if (reason === 'thread_too_long') {
     return 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
   }
+  if (!mentioned) return `I could not read this conversation (${reason}). Send your message again.`
   return `I could not read this conversation (${reason}). Mention me again.`
 }
 
@@ -414,7 +434,7 @@ export function isFullWorkspaceMember(
  * and only these, are looked up with `users.info`. Order: the thread root's
  * sender first, then the window's senders newest first, by the newest message
  * each has in the window; each id once. The lookup asks at most
- * SLACK_CONTEXT_USER_LOOKUP_MAX_PER_READ uncached senders in this order
+ * SLACK_USER_LOOKUP_MAX_PER_DELIVERY uncached senders in this order
  * (C-UI1) and stops at a failure, so the senders the cap leaves out are the
  * oldest repliers, whose messages the character stop drops first, never the
  * root's sender, whose message a thread read keeps outside N. A call Slack does
@@ -482,10 +502,55 @@ function noticeKindOf(message: SlackContextRawMessage): SlackNoticeKind | null {
   return null
 }
 
+/** One message of the window whose sender is included. */
+interface IncludedMessage {
+  message: SlackContextRawMessage
+  author: IncludedAuthor
+  sender: string
+}
+
+/** The included messages of a window, newest first, and how many messages are left out. */
+export interface SlackContextIncluded {
+  root: IncludedMessage | null
+  newestFirst: IncludedMessage[]
+  omittedOutside: number
+  /** `omittedEarlier` of the window. */
+  omittedEarlier: number
+}
+
+/**
+ * Who is included, decided once and before any name is looked up. With `answer`
+ * null (no candidate) every message is excluded. `workspaceMembers` holds the
+ * unclassified senders `users.info` showed to be full members of the receiving
+ * workspace (`workspace_member`).
+ */
+export function slackContextIncluded(
+  window: SlackContextWindow,
+  answer: SlackContextSendersAnswer | null,
+  workspaceMembers: ReadonlySet<string>
+): SlackContextIncluded {
+  const classify = classifier(answer, workspaceMembers)
+  let omittedOutside = 0
+  const included = (message: SlackContextRawMessage): IncludedMessage | null => {
+    const sender = senderOf(message)
+    const author = classify(message, sender)
+    if (author && sender) return { message, author, sender }
+    omittedOutside += 1
+    return null
+  }
+  const root = window.root ? included(window.root) : null
+  const newestFirst: IncludedMessage[] = []
+  for (let index = window.messages.length - 1; index >= 0; index -= 1) {
+    const entry = included(window.messages[index]!)
+    if (entry) newestFirst.push(entry)
+  }
+  return { root, newestFirst, omittedOutside, omittedEarlier: window.omittedEarlier }
+}
+
 function bodyMessage(
-  message: SlackContextRawMessage,
-  author: IncludedAuthor,
-  sender: string,
+  { message, author, sender }: IncludedMessage,
+  text: string,
+  names: SlackDeliveryNames,
   root: boolean
 ): SlackChannelContextMessageV1 {
   // The marker is read only on an Evenfire bot's post, so a member or an
@@ -496,71 +561,61 @@ function bodyMessage(
     ts: message.ts,
     author: noticeKind ? 'evenfire_notice' : author,
     authorId: sender,
-    text: textOf(message),
+    authorName: names.labelOf(sender),
+    text,
     ...(noticeKind ? { noticeKind } : {}),
     ...(root ? { root: true as const } : {}),
   }
 }
 
 /**
- * The body of a read: classification applied, notices relabelled, then the
- * character stop. The root, when included, is kept first and its text
- * counted; then, newest first, an included message is kept while the kept
- * text stays within SLACK_CONTEXT_MAX_TEXT_CHARS. The first included message
- * that does not fit and every older included message go to `omittedEarlier`.
- * With `answer` null (no candidate) every message is excluded.
- * `workspaceMembers` holds the unclassified senders `users.info` showed to be
- * full members of the receiving workspace (`workspace_member`).
+ * The body of a read: names in place of Slack's codes, notices relabelled, then
+ * the character stop, which counts the text as it is sent, with its mentions
+ * replaced. The root, when included, is kept first and its text counted; then,
+ * newest first, an included message is kept while the kept text stays within
+ * SLACK_CONTEXT_MAX_TEXT_CHARS. The first included message that does not fit
+ * and every older included message go to `omittedEarlier`. `mentions` says what
+ * the mentions of the kept messages are.
  */
 export function buildSlackChannelContext(
   scope: 'thread' | 'channel',
-  window: SlackContextWindow,
-  answer: SlackContextSendersAnswer | null,
-  workspaceMembers: ReadonlySet<string>
+  included: SlackContextIncluded,
+  names: SlackDeliveryNames
 ): SlackChannelContextV1 {
-  const classify = classifier(answer, workspaceMembers)
-  let omittedOutside = 0
-  let omittedEarlier = window.omittedEarlier
+  const { root, newestFirst, omittedOutside } = included
+  let omittedEarlier = included.omittedEarlier
   let keptChars = 0
+  /** The kept texts as Slack sent them, in the order they are kept. */
+  const originals: string[] = []
   let rootEntry: SlackChannelContextMessageV1 | null = null
-
-  if (window.root) {
-    const sender = senderOf(window.root)
-    const author = classify(window.root, sender)
-    if (author && sender) {
-      rootEntry = bodyMessage(window.root, author, sender, true)
-      keptChars += rootEntry.text.length
-    } else {
-      omittedOutside += 1
-    }
+  if (root) {
+    const original = textOf(root.message)
+    rootEntry = bodyMessage(root, names.replaceMentions(original), names, true)
+    keptChars += rootEntry.text.length
+    originals.push(original)
   }
 
   const keptNewestFirst: SlackChannelContextMessageV1[] = []
-  let stopped = false
-  for (let index = window.messages.length - 1; index >= 0; index -= 1) {
-    const message = window.messages[index]
-    const sender = senderOf(message)
-    const author = classify(message, sender)
-    if (!author || !sender) {
-      omittedOutside += 1
-      continue
+  for (const [index, entry] of newestFirst.entries()) {
+    const original = textOf(entry.message)
+    const text = names.replaceMentions(original)
+    if (keptChars + text.length > SLACK_CONTEXT_MAX_TEXT_CHARS) {
+      omittedEarlier += newestFirst.length - index
+      break
     }
-    const textLength = textOf(message).length
-    if (stopped || keptChars + textLength > SLACK_CONTEXT_MAX_TEXT_CHARS) {
-      stopped = true
-      omittedEarlier += 1
-      continue
-    }
-    keptChars += textLength
-    keptNewestFirst.push(bodyMessage(message, author, sender, false))
+    keptChars += text.length
+    originals.push(original)
+    keptNewestFirst.push(bodyMessage(entry, text, names, false))
   }
 
+  const mentions = names.mentionsIn(originals)
   return {
     kind: SLACK_CONTEXT_KIND,
     scope,
     messages: [...(rootEntry ? [rootEntry] : []), ...keptNewestFirst.reverse()],
     omittedOutside,
     omittedEarlier,
+    ...(mentions.length > 0 ? { mentions } : {}),
   }
 }
 
@@ -579,6 +634,9 @@ export interface SlackContextReadInput {
   maxMessages: number
   providerTarget: ProviderTargetIdentity
   providerWorkspaceId: string
+  /** The sender of the hand-off and its forwarded text: their names are looked up with the read's. */
+  senderId: string
+  text: string
 }
 
 export interface SlackContextReadSources {
@@ -603,17 +661,18 @@ export interface SlackContextReadSources {
    * `users.info` for the senders the classification left unclassified, given
    * in slackContextUnresolvedSenders order (the thread root's sender first,
    * then newest first): a key per id answered, `null` when Slack does not show the
-   * user. An id with no key (past the adapter's per-read cap, C-UI1, a call
+   * user. An id with no key (past the delivery's budget, C-UI1, a call
    * Slack did not answer, or not asked after such a call) is not checked on
    * this read and is excluded. Rejects when a lookup fails in any other way.
    */
   userAccounts?: (
-    userIds: readonly string[]
+    userIds: readonly string[],
+    budget: SlackUserLookupBudget
   ) => Promise<ReadonlyMap<string, SlackContextUserAccount | null>>
 }
 
 export type SlackContextReadResult =
-  | { ok: true; channelContext: SlackChannelContextV1 }
+  | { ok: true; channelContext: SlackChannelContextV1; names: SlackDeliveryNames }
   | {
       ok: false
       reason: SlackContextReadFailureReason
@@ -642,18 +701,23 @@ async function readWindow(
 }
 
 /**
- * One read for one mention hand-off: the Slack pages, the window, at most one
+ * One read for one hand-off: the Slack pages, the window, at most one
  * classification call (none when the read has no candidate) and one user
  * lookup for the senders it left unclassified (none when it left none), the
- * classification, the character stop and the body. It stores nothing. A
- * failure of any step fails the whole read: no partial body. A sender whose
- * `users.info` call Slack did not answer is not a failure of the lookup: the
- * adapter gives it no key, so it is excluded and counted in omittedOutside.
+ * classification, one name lookup for the included messages and the hand-off
+ * itself, the character stop and the body. It stores nothing. A failure of any
+ * step fails the whole read: no partial body. The name lookup does not fail
+ * for a name it did not learn: that id is shown as unnamed. A sender whose
+ * `users.info` call Slack did not answer is not a failure of the user lookup:
+ * the adapter gives it no key, so it is excluded and counted in
+ * omittedOutside.
  */
 export async function readSlackContext(
   input: SlackContextReadInput,
-  sources: SlackContextReadSources
+  sources: SlackContextReadSources,
+  lookUpNames: SlackNameLookup
 ): Promise<SlackContextReadResult> {
+  const budget = newSlackUserLookupBudget()
   try {
     const window = await readWindow(input, sources)
     const senderIds = slackContextCandidates(window)
@@ -688,9 +752,9 @@ export async function readSlackContext(
           throw new SlackContextReadError('slack_unavailable', 'the adapter cannot look up users')
         }
         // A rejection propagates to the catch below, which names its reason.
-        const accounts = await sources.userAccounts(unresolved)
+        const accounts = await sources.userAccounts(unresolved, budget)
         // A key missing from the answer reads as null: the sender is excluded.
-        // That is a sender past the lookup's per-read cap (C-UI1), one whose
+        // That is a sender past the delivery's lookup budget (C-UI1), one whose
         // call Slack did not answer, or one not asked after such a call: it is
         // counted in omittedOutside on this read.
         workspaceMembers = new Set(
@@ -700,9 +764,22 @@ export async function readSlackContext(
         )
       }
     }
+    const included = slackContextIncluded(window, answer, workspaceMembers)
+    const shown = [...(included.root ? [included.root] : []), ...included.newestFirst]
+    const names = await nameSlackDelivery(
+      {
+        senderId: input.senderId,
+        authorIds: shown.map(entry => entry.sender),
+        texts: [input.text, ...shown.map(entry => textOf(entry.message))],
+        readChannelId: input.channelId,
+      },
+      lookUpNames,
+      budget
+    )
     return {
       ok: true,
-      channelContext: buildSlackChannelContext(input.kind, window, answer, workspaceMembers),
+      channelContext: buildSlackChannelContext(input.kind, included, names),
+      names,
     }
   } catch (err) {
     return {

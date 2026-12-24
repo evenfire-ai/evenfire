@@ -68,7 +68,7 @@ vi.mock(
   }
 )
 vi.mock('../src/services/workflowApprovalMediumTelegramVerificationService.js', () => ({
-  userCanAccessTelegramCommunicationChannel: vi.fn(),
+  readTelegramCommunicationChannelAccess: vi.fn(),
 }))
 vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => ({
   addTeamsTargetAssociation: vi.fn(),
@@ -113,6 +113,10 @@ vi.mock('../src/db.js', () => ({
         if (consumedRefreshJtis.has(jti)) return { rows: [], rowCount: 0 }
         consumedRefreshJtis.add(jti)
         return { rows: [{ jti }], rowCount: 1 }
+      }
+      // No Telegram account belongs to an excluded member.
+      if (/JOIN external_channel_exclusions/.test(text)) {
+        return { rows: [{ excluded: false }], rowCount: 1 }
       }
       return { rows: [], rowCount: 0 }
     }),
@@ -222,8 +226,8 @@ describe('User Approval Request Routes', () => {
       workflowApprovalTelegramChannelGateService.verifyTelegramOperationalChannelBinding
     ).mockResolvedValue({ ok: true })
     vi.mocked(
-      workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
-    ).mockResolvedValue(true)
+      workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
+    ).mockResolvedValue({ allowed: true })
     gateway = new MockGateway('mcp-server')
     app = createApp(gateway as never)
     await seedAutonomousWorkflowRecipe(gateway)
@@ -1501,6 +1505,43 @@ describe('User Approval Request Routes', () => {
       )
     })
 
+    it.each([
+      [
+        'a service address, trimmed',
+        { serviceUrl: ' https://smba.example.test/emea/ ' },
+        'https://smba.example.test/emea/',
+      ],
+      ['no service address', {}, null],
+      ['a blank service address', { serviceUrl: '   ' }, null],
+      ['a service address that is not a string', { serviceUrl: 42 }, null],
+    ])('delegates a Teams decision with %s', async (_label, address, expected) => {
+      vi.mocked(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).mockResolvedValueOnce({ ok: true, duplicate: false } as never)
+
+      const res = await request(app)
+        .post(`/api/v1/workflow-approvals/${APPROVAL_ID}/provider-decision`)
+        .set('Authorization', `Bearer ${issueProviderDecisionControlToken()}`)
+        .send({
+          decision: 'approve',
+          providerIdentity: {
+            medium: 'teams',
+            providerUserId: '29:sender',
+            providerWorkspaceId: 'tenant-1',
+            providerChannelId: 'conversation-1',
+            providerEventId: 'teams:tenant-1:conversation-1:42',
+            ...address,
+          },
+        })
+
+      expect(res.status).toBe(200)
+      const calls = vi.mocked(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).mock.calls
+      expect(calls).toHaveLength(1)
+      expect(calls[0]![0].serviceUrl).toBe(expected)
+    })
+
     it('requires stable provider channel identity before delegating provider decisions', async () => {
       const token = issueProviderDecisionControlToken()
 
@@ -1644,8 +1685,8 @@ describe('User Approval Request Routes', () => {
         disabledAt: null,
       })
       vi.mocked(
-        workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
-      ).mockResolvedValueOnce(false)
+        workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
+      ).mockResolvedValueOnce({ allowed: false, accessRefusal: 'agent_missing' })
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1749,8 +1790,8 @@ describe('User Approval Request Routes', () => {
           disabledAt: null,
         })
         vi.mocked(
-          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
-        ).mockResolvedValue(false)
+          workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
+        ).mockResolvedValue({ allowed: false, accessRefusal: 'agent_missing' })
 
         const res = await request(app)
           .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1780,7 +1821,7 @@ describe('User Approval Request Routes', () => {
           workflowApprovalTelegramChannelGateService.verifyTelegramOperationalChannelBinding
         ).toHaveBeenCalledTimes(1)
         expect(
-          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
+          workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
         ).toHaveBeenCalledTimes(1)
       }
     )

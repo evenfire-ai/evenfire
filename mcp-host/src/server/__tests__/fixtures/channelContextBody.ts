@@ -3,10 +3,10 @@
  * message with a context read: the field set of `RPCClient.sendMessage` in
  * `channel-reader/src/rpcClient.ts`, plus `channelContext`.
  *
- * The `channelContext` value is a verbatim copy of RECORDED_CHANNEL_CONTEXT in
- * `channel-reader/src/__tests__/slackContextRead.producerBody.test.ts`, which
- * checks that the real read and `RPCClient.sendMessage` put exactly this value
- * on the wire. Change both copies together.
+ * This is the body of a channel-reader that does not send names: the value of
+ * RECORDED_CHANNEL_CONTEXT in
+ * `channel-reader/src/__tests__/fixtures/channelContextBody.ts` without
+ * `authorName`. `readableNamesBody.ts` holds the body with names.
  */
 import type { ChannelContext } from '../../types'
 

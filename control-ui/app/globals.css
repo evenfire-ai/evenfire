@@ -113,6 +113,10 @@
   --cu-space-05: 0.25rem; /*  4px */
   --cu-space-6: 1.5rem; /* 24px */
   --cu-space-7: 2rem; /* 32px */
+  /* Sidebar dimensions match the compact onboarding mockup. */
+  --cu-sidebar-width: 15.5rem;
+  --cu-sidebar-row-padding: 0.40625rem;
+  --cu-sidebar-nav-gap: 0.0625rem;
 
   /* ---- Radius -------------------------------------------------------- */
   --cu-radius-xs: 4px; /* names the 4px literals and calc(-2px) hacks; --cu-radius-pill already exists above */
@@ -2218,6 +2222,45 @@ textarea.cu-input {
 .cu-external-channels-table {
   min-width: 48rem;
   table-layout: fixed;
+}
+
+.cu-refusals-days-table {
+  min-width: 40rem;
+}
+
+.cu-refusals-messages-table {
+  min-width: 60rem;
+}
+
+/* Room for the limit notice under the day. */
+.cu-refusals-days-table__day {
+  min-width: 14rem;
+}
+
+.cu-refusals-messages-table__time {
+  white-space: nowrap;
+}
+
+/* Room for a Slack or Telegram id in one line beside a long text. */
+.cu-refusals-messages-table__id {
+  min-width: 9rem;
+}
+
+/* The text of a refused message, with the line breaks it was stored with. */
+.cu-refusals-messages-table__text {
+  min-width: 18rem;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.cu-refusals-limit {
+  display: block;
+  color: var(--cu-warning);
+  font-size: var(--cu-font-size-xs);
+}
+
+.cu-refusals-more {
+  padding: var(--cu-space-3) var(--cu-space-4);
 }
 
 .cu-connectors-table-wrap,
@@ -5570,7 +5613,10 @@ td.cu-registry-description {
 }
 
 /* Retry while a load runs: disabled with aria-disabled, so it keeps the focus. */
-.cu-host-approvals-tab__error .cu-btn[aria-disabled='true'] {
+.cu-host-approvals-tab__error .cu-btn[aria-disabled='true'],
+.cu-access-section .cu-btn[aria-disabled='true'],
+.cu-refusals-days-table .cu-btn[aria-disabled='true'],
+.cu-warning-card .cu-btn[aria-disabled='true'] {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -7842,6 +7888,15 @@ td.cu-registry-description {
   border: 0;
   background: transparent;
   box-shadow: none;
+}
+
+/* The search and the options come after the chips: many chips scroll in their own
+   area instead of pushing the search down. Focusing the button of a chip scrolls
+   to it. */
+.cu-selection-dropdown__chips--scroll {
+  max-height: min(8rem, 24vh);
+  overflow-y: auto;
+  scrollbar-color: var(--cu-border-hover) var(--cu-surface);
 }
 
 .cu-selection-dropdown--inline .cu-selection-dropdown__chips + .cu-selection-dropdown__menu {
@@ -11362,6 +11417,12 @@ td.cu-registry-description {
   line-height: 1.55;
 }
 
+.cu-warning-card--error {
+  background: rgba(var(--cu-danger-rgb), 0.12);
+  border-color: rgba(var(--cu-danger-rgb), 0.45);
+  color: var(--cu-danger);
+}
+
 .cu-section-editor {
   border: 1px solid var(--cu-border);
   border-radius: var(--cu-radius-sm);
@@ -11639,13 +11700,11 @@ td.cu-registry-description {
 }
 
 .cu-sidebar {
-  width: 16rem;
+  width: var(--cu-sidebar-width);
   flex-shrink: 0;
-  background:
-    linear-gradient(150deg, rgba(var(--cu-edge-rgb), 0.08), transparent 42%),
-    linear-gradient(180deg, rgba(var(--cu-edge-rgb), 0.05), transparent 52%), var(--cu-surface);
+  background: var(--cu-surface);
   border-right: 1px solid var(--cu-border);
-  padding: 1.5rem 1rem;
+  padding: var(--cu-space-3);
   display: flex;
   flex-direction: column;
   position: sticky;
@@ -11664,7 +11723,9 @@ td.cu-registry-description {
 }
 
 .cu-sidebar__brand {
-  margin-bottom: 2rem;
+  margin-bottom: var(--cu-space-4);
+  padding: var(--cu-space-0) var(--cu-space-1) var(--cu-space-3);
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -11732,8 +11793,8 @@ td.cu-registry-description {
 .cu-sidebar__nav {
   display: flex;
   flex-direction: column;
-  gap: 0.35rem;
-  margin-bottom: 0.5rem;
+  gap: var(--cu-sidebar-nav-gap);
+  margin-bottom: var(--cu-space-2);
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -11742,9 +11803,11 @@ td.cu-registry-description {
 .cu-sidebar__item {
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: 0.65rem 0.85rem;
-  font-size: 0.875rem;
+  gap: calc(var(--cu-space-2) + var(--cu-space-0));
+  padding: var(--cu-sidebar-row-padding) calc(var(--cu-space-2) + var(--cu-space-0));
+  flex-shrink: 0;
+  line-height: var(--cu-line-height-normal);
+  font-size: var(--cu-font-size-sm);
   font-weight: 500;
   font-family: inherit;
   border-radius: var(--cu-radius-sm);
@@ -11760,6 +11823,21 @@ td.cu-registry-description {
   text-align: left;
 }
 
+/* Compact separators between the three destination groups. */
+.cu-sidebar__nav > [data-section-start='true'] {
+  position: relative;
+  margin-top: var(--cu-space-05);
+}
+
+.cu-sidebar__nav > [data-section-start='true']::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: calc(-1 * var(--cu-space-05));
+  border-top: 1px solid var(--cu-border-subtle);
+  pointer-events: none;
+}
+
 .cu-sidebar__item:hover {
   background: var(--cu-surface-hover);
   color: var(--cu-text);
@@ -11768,7 +11846,8 @@ td.cu-registry-description {
 .cu-sidebar__item[data-active='true'] {
   background: var(--cu-accent-muted);
   color: var(--cu-text);
-  border-color: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+  font-weight: var(--cu-font-weight-semibold);
 }
 
 .cu-sidebar__icon {
@@ -11777,6 +11856,11 @@ td.cu-registry-description {
   justify-content: center;
   flex-shrink: 0;
   color: var(--cu-text);
+}
+
+.cu-sidebar__icon svg {
+  width: var(--cu-space-4);
+  height: var(--cu-space-4);
 }
 
 .cu-sidebar__item:hover .cu-sidebar__icon {
@@ -11809,8 +11893,9 @@ td.cu-registry-description {
 
 .cu-sidebar__footer {
   margin-top: auto;
+  padding-top: var(--cu-space-2);
   display: grid;
-  gap: var(--cu-space-1);
+  gap: var(--cu-sidebar-nav-gap);
   flex: 0 0 auto;
 }
 
@@ -11824,7 +11909,7 @@ td.cu-registry-description {
 
 .cu-sidebar__group {
   display: grid;
-  gap: var(--cu-space-1);
+  gap: var(--cu-sidebar-nav-gap);
 }
 
 .cu-sidebar__item--expandable {
@@ -11842,17 +11927,18 @@ td.cu-registry-description {
 
 .cu-sidebar__subnav {
   display: grid;
-  gap: var(--cu-space-1);
+  gap: var(--cu-sidebar-nav-gap);
 }
 
 .cu-sidebar__subitem {
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: var(--cu-space-1) 0.85rem;
+  gap: calc(var(--cu-space-2) + var(--cu-space-0));
+  padding: var(--cu-sidebar-row-padding) calc(var(--cu-space-2) + var(--cu-space-0));
+  line-height: var(--cu-line-height-normal);
   border-radius: var(--cu-radius-sm);
   color: var(--cu-text-soft);
-  font-size: 0.875rem;
+  font-size: var(--cu-font-size-sm);
   text-decoration: none;
 }
 
@@ -11860,17 +11946,17 @@ td.cu-registry-description {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  width: 18px;
-  height: 18px;
-  padding-left: 5px;
+  width: var(--cu-space-4);
+  height: var(--cu-space-4);
+  padding-left: var(--cu-space-05);
   box-sizing: border-box;
-  flex: 0 0 18px;
+  flex: 0 0 var(--cu-space-4);
   color: var(--cu-text-muted);
 }
 
 .cu-sidebar__subitem-icon svg {
-  width: 14px;
-  height: 14px;
+  width: var(--cu-space-3);
+  height: var(--cu-space-3);
   flex-shrink: 0;
   stroke-width: 1.5;
 }
@@ -11986,10 +12072,27 @@ td.cu-registry-description {
 }
 
 .cu-channel-provider-panel__head,
-.cu-channel-access__header {
+.cu-channel-access__picker-head {
   display: flex;
   justify-content: space-between;
   gap: var(--cu-space-3);
+}
+
+.cu-channel-access__picker-head {
+  align-items: center;
+}
+
+.cu-channel-access__entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cu-space-2);
+}
+
+.cu-channel-access__entry-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .cu-channel-access__content {
@@ -15859,7 +15962,7 @@ button.cu-gfs-tree__button:focus-visible,
 
 .cu-settings-menu__popover .cu-sidebar__item {
   width: 100%;
-  font-size: var(--cu-font-size-md);
+  font-size: var(--cu-font-size-sm);
 }
 
 .cu-settings-menu__logout,

@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react'
 import Image from 'next/image'
+import { useRouter } from 'next/navigation'
 import {
   DataTable,
   TableRow,
@@ -20,6 +21,7 @@ import {
   type CommunicationChannelCondition,
   type CommunicationChannelItem,
   communicationChannelCredentialsBadge,
+  configuredCommunicationChannelProviders,
 } from '@lib/communicationChannels'
 import { apiSend } from '../lib/api'
 import { useConfirmDialog } from './ConfirmDialog'
@@ -67,41 +69,8 @@ const COMMUNICATION_CHANNEL_COLUMNS: TableHeaderColumn[] = [
   { key: 'actions', width: '3.5rem', align: 'right', ariaLabel: 'Actions' },
 ]
 
-function hasConversationEntries(
-  conversations: NonNullable<CommunicationChannelItem['spec']>['telegram']
-): boolean {
-  return Array.isArray(conversations) && conversations.length > 0
-}
-
-function hasNonEmptyString(value: unknown): boolean {
-  return typeof value === 'string' && value.trim().length > 0
-}
-
 function configuredProviders(item: CommunicationChannelItem): Set<CommunicationChannelProvider> {
-  const spec = item.spec || {}
-  const providers = new Set<CommunicationChannelProvider>()
-  if (
-    hasConversationEntries(spec.telegram) ||
-    hasNonEmptyString(spec.telegramSettings?.botHandle)
-  ) {
-    providers.add('telegram')
-  }
-  if (
-    hasConversationEntries(spec.slack) ||
-    hasNonEmptyString(spec.slackSettings?.botHandle) ||
-    hasNonEmptyString(spec.slackSettings?.workspaceId)
-  ) {
-    providers.add('slack')
-  }
-  if (
-    hasConversationEntries(spec.teams) ||
-    hasNonEmptyString(spec.teamsSettings?.appName) ||
-    hasNonEmptyString(spec.teamsSettings?.appId) ||
-    hasNonEmptyString(spec.teamsSettings?.tenantId)
-  ) {
-    providers.add('teams')
-  }
-  return providers
+  return new Set(configuredCommunicationChannelProviders(item))
 }
 
 function copyTargetsForChannel(item: CommunicationChannelItem): CommunicationChannelProvider[] {
@@ -119,6 +88,7 @@ export function CommunicationChannelsTable({
   onCreateChannel,
   onCopyChannel,
   onOpenChannel,
+  onOpenRefusals,
   provider,
 }: {
   provider?: CommunicationChannelProvider
@@ -130,7 +100,9 @@ export function CommunicationChannelsTable({
   onCreateChannel?: () => void
   onCopyChannel?: (name: string, provider: CommunicationChannelProvider) => void
   onOpenChannel?: (name: string) => void
+  onOpenRefusals?: (name: string) => void
 }) {
+  const router = useRouter()
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
@@ -193,7 +165,7 @@ export function CommunicationChannelsTable({
 
     const ok = await confirm({
       title: 'Delete Communication Channel',
-      message: `Delete communication channel ${key}?`,
+      message: `Delete communication channel ${key}? Deleting it does not remove anyone's access to the agent.`,
       confirmLabel: 'Delete',
       tone: 'danger',
     })
@@ -348,6 +320,21 @@ export function CommunicationChannelsTable({
                                     },
                                   ]
                                 : []),
+                              ...(onOpenRefusals
+                                ? [
+                                    {
+                                      key: 'refusals',
+                                      label: 'Refusals',
+                                      onClick: () => onOpenRefusals(name),
+                                    },
+                                  ]
+                                : []),
+                              {
+                                key: 'people',
+                                label: 'People',
+                                onClick: () =>
+                                  router.push(CONTROL_ROUTES.externalChannels.people(name)),
+                              },
                               ...copyTargetsForChannel(item).map(provider => ({
                                 key: `copy-${provider}`,
                                 label: `Copy config into ${communicationChannelProviderLabel(provider)}`,

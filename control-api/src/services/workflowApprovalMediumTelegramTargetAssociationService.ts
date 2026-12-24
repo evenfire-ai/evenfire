@@ -1,16 +1,17 @@
 import { pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { getUserAgents } from './directory/index.js'
-import {
-  disableExternalChannelIdentityKey,
-  selectIdentitiesOfKeyForUpdate,
-} from './externalChannelIdentityService.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
+import { selectIdentitiesOfKeyForUpdate } from './externalChannelIdentityService.js'
 import {
   type ExternalChannelIdentityKey,
   type ExternalChannelMediumAdapter,
   externalChannelMediumAdapterFor,
 } from './externalChannelMediumAdapters.js'
-import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
+import {
+  type VerifiedMediumAccount,
+  disableIdentityKeyOfAccount,
+} from './workflowApprovalMediumIdentityService.js'
 import { removeSlackAssociations } from './workflowApprovalMediumSlackVerificationService.js'
 import { removeTeamsAssociations } from './workflowApprovalMediumTeamsVerificationService.js'
 import {
@@ -304,8 +305,9 @@ export async function attachTelegramTargetsToAccounts(
  * with workspace, a Teams row with object id). When no active account row of
  * the key remains, matched on the adapter's account-row key column, and the
  * key's active identity is this user's, that identity ends with
- * `user_unlink`. The identities of the key are locked first, as the key-wide
- * disable does; the identity of another user is never changed.
+ * `user_unlink`. The key lock is taken first, then the identities of the key;
+ * the delete then checks the row's owner and state again. The identity of
+ * another user is never changed.
  */
 async function deleteDisabledRowAndEndIdentity(params: {
   adapter: ExternalChannelMediumAdapter
@@ -315,6 +317,7 @@ async function deleteDisabledRowAndEndIdentity(params: {
 }): Promise<boolean> {
   const { adapter } = params
   return withTransaction(async db => {
+    await lockExternalChannelIdentityKey(db, adapter.medium, params.key)
     const identities = await selectIdentitiesOfKeyForUpdate(db, adapter, params.key)
     const deleted = await db.query(
       `DELETE FROM workflow_approval_medium_accounts
@@ -350,6 +353,8 @@ export async function disableVerifiedMediumAccountWithTelegramAssociations(param
   userId: string
   accountId: string
 }): Promise<boolean> {
+  // Read without a lock: it only gives the key, which has to be locked before
+  // the row. Each write below checks the row's owner and state again.
   const current = await pool.query(
     `SELECT id,
             medium,
@@ -404,9 +409,15 @@ export async function disableVerifiedMediumAccountWithTelegramAssociations(param
     // row's channel association with that row's sender id.
     const providerWorkspaceId = row.providerWorkspaceId
     const keyRows = await withTransaction(db =>
-      disableExternalChannelIdentityKey(db, adapter, key, 'user_unlink')
+      disableIdentityKeyOfAccount(db, {
+        adapter,
+        key,
+        userId: params.userId,
+        accountId: params.accountId,
+        reason: 'user_unlink',
+      })
     )
-    if (!keyRows.some(disabledRow => disabledRow.id === params.accountId)) return false
+    if (!keyRows) return false
     for (const disabledRow of keyRows) {
       if (disabledRow.userId !== params.userId || !disabledRow.providerChannelId) continue
       await adapter.removeChannelAssociations({

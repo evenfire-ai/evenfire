@@ -88,14 +88,12 @@ vi.mock('../src/db.js', async importOriginal => {
   }
 })
 
-vi.mock('../src/services/directory/index.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../src/services/directory/index.js')>()
+vi.mock('../src/services/directory/index.js', () => {
   const record = (call: string) => {
     if (!model.directory) throw new Error('model_directory_not_bound')
     model.directory(call)
   }
   return {
-    ...actual,
     getUserAgents: async (userId: string) => {
       record(`getUserAgents ${userId}`)
       return { agentNames: [model.HOST_A, model.HOST_B] }
@@ -232,6 +230,9 @@ function classify(text: string): string {
     return 'lookup'
   if (text.includes('FROM workflow_approval_medium_challenges c') && text.includes('FOR UPDATE'))
     return 'challenge_lock'
+  if (text.includes('JOIN external_channel_exclusions')) return 'account_exclusion'
+  if (/FROM external_channel_exclusions\s+WHERE user_id = \$1 AND reverted_at IS NULL/.test(text))
+    return 'member_exclusions'
   if (text.includes('FROM workflow_approval_medium_accounts') && text.includes('user_id <> $3'))
     return 'account_conflict'
   if (text.includes('SET consumed_at = NOW()')) return 'consume'
@@ -370,6 +371,11 @@ function newWorld(scheduler: Sched, hide: Hide | null): World {
           for (const row of world.challenges) if (row.id === id) row.consumed = true
           return result([])
         }
+        // No member of this model is excluded.
+        case 'member_exclusions':
+          return result([])
+        case 'account_exclusion':
+          return result([{ excluded: false }])
         case 'account_conflict':
           return result(
             world.accounts.filter(account => account.userId !== params[2]).map(() => ({ id: 'x' }))

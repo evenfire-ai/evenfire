@@ -43,6 +43,7 @@ const mediumSvc = vi.hoisted(() => ({
 const revocationSvc = vi.hoisted(() => ({
   disableIdentityByIdForUser: vi.fn(),
   listActiveIdentitiesWithoutAccount: vi.fn(),
+  listEndedIdentities: vi.fn(),
 }))
 
 vi.mock('../src/services/directory/index.js', () => directorySvc)
@@ -57,6 +58,7 @@ vi.mock('../src/services/workflowApprovalMediumPreferenceService.js', () => ({
 
 const USER_1 = '55555555-5555-4555-8555-555555555501'
 const USER_2 = '55555555-5555-4555-8555-555555555502'
+const ADMIN = '55555555-5555-4555-8555-555555555503'
 
 describe('routes/admin user workflow approval media', () => {
   const gatewayStub = {
@@ -75,6 +77,10 @@ describe('routes/admin user workflow approval media', () => {
   function app() {
     const instance = express()
     instance.use(express.json())
+    instance.use((req, _res, next) => {
+      ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = { sub: ADMIN }
+      next()
+    })
     instance.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
     return instance
   }
@@ -84,9 +90,10 @@ describe('routes/admin user workflow approval media', () => {
     Object.values(mediumSvc).forEach(fn => fn.mockReset())
     Object.values(revocationSvc).forEach(fn => fn.mockReset())
     revocationSvc.listActiveIdentitiesWithoutAccount.mockResolvedValue([])
+    revocationSvc.listEndedIdentities.mockResolvedValue([])
   })
 
-  it('lists identities without an account row next to the account rows', async () => {
+  it('lists identities without an account row and ended identities next to the account rows', async () => {
     const identityId = '22222222-2222-4222-8222-222222222222'
     directorySvc.getAdminUserContext.mockResolvedValue({ id: USER_1 })
     mediumSvc.listVerifiedMediumAccountsWithPreference.mockResolvedValue([])
@@ -97,13 +104,21 @@ describe('routes/admin user workflow approval media', () => {
       createdAt: '2026-12-01T10:00:00.000Z',
     }
     revocationSvc.listActiveIdentitiesWithoutAccount.mockResolvedValue([identity])
+    const ended = {
+      id: '44444444-4444-4444-8444-444444444444',
+      medium: 'teams',
+      reason: 'email_revalidation',
+      endedAt: '2026-12-02T10:00:00.000Z',
+    }
+    revocationSvc.listEndedIdentities.mockResolvedValue([ended])
 
     const listed = await request(app())
       .get(`/admin/users/${USER_1}/workflow-approval-mediums`)
       .expect(200)
 
-    expect(listed.body).toEqual({ items: [], identities: [identity] })
+    expect(listed.body).toEqual({ items: [], identities: [identity], endedIdentities: [ended] })
     expect(revocationSvc.listActiveIdentitiesWithoutAccount).toHaveBeenCalledWith(USER_1)
+    expect(revocationSvc.listEndedIdentities).toHaveBeenCalledWith(USER_1)
   })
 
   it('ends an identity of the user in the path by its id as an administrator removal', async () => {
@@ -117,6 +132,7 @@ describe('routes/admin user workflow approval media', () => {
       userId: USER_1,
       identityId,
       reason: 'admin_removal',
+      removedBy: ADMIN,
     })
     // The account-row delete is a different route and is not reached.
     expect(mediumSvc.disableVerifiedMediumAccount).not.toHaveBeenCalled()
@@ -129,6 +145,7 @@ describe('routes/admin user workflow approval media', () => {
       userId: USER_2,
       identityId,
       reason: 'admin_removal',
+      removedBy: ADMIN,
     })
   })
 
@@ -149,6 +166,7 @@ describe('routes/admin user workflow approval media', () => {
       userId,
       identityId,
       reason: 'admin_removal',
+      removedBy: ADMIN,
     })
   })
 
@@ -189,6 +207,7 @@ describe('routes/admin user workflow approval media', () => {
       userId: USER_1,
       identityId,
       reason: 'admin_removal',
+      removedBy: ADMIN,
     })
   })
 
@@ -241,6 +260,7 @@ describe('routes/admin user workflow approval media', () => {
     expect(mediumSvc.disableVerifiedMediumAccount).toHaveBeenCalledWith({
       userId: USER_1,
       accountId,
+      removedBy: ADMIN,
     })
     expect(directorySvc.updateAdminUserContext).not.toHaveBeenCalled()
   })

@@ -732,6 +732,84 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
       expect(shared.statements).toEqual(['SELECT'])
       expect(fake.usersInfoCalls()).toHaveLength(1)
     })
+
+    it('naming rule: a bot answer decides shared whatever the other answers (D4)', async () => {
+      // Case 1: X is ratelimited and BOT1 is a bot, X named first.
+      const X1 = 'U0PERSON003'
+      const BOT1 = 'U0BOTC00003'
+      fake.user(appA.token, X1, { kind: 'error', error: 'ratelimited' })
+      fake.user(appA.token, BOT1, { kind: 'user', isBot: true })
+      const root1 = await soleThread()
+      const case1 = await verify(appA, reply(root1, `<@${X1}> <@${BOT1}>`, PERSON), true)
+      expect(case1.response.status).toBe(200)
+      expect(case1.response.body.threadState).toBe('shared')
+      expect(case1.statements).toEqual(['SELECT', 'UPDATE'])
+      expect(await rows(root1)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(fake.usersInfoCalls(X1)).toHaveLength(1)
+      expect(fake.usersInfoCalls(BOT1)).toHaveLength(1)
+
+      // Case 2: the reverse mention order gives the same result.
+      const X2 = 'U0PERSON004'
+      const BOT2 = 'U0BOTC00004'
+      fake.user(appA.token, X2, { kind: 'error', error: 'ratelimited' })
+      fake.user(appA.token, BOT2, { kind: 'user', isBot: true })
+      const root2 = await soleThread()
+      const case2 = await verify(appA, reply(root2, `<@${BOT2}> <@${X2}>`, PERSON), true)
+      expect(case2.response.status).toBe(200)
+      expect(case2.response.body.threadState).toBe('shared')
+      expect(case2.statements).toEqual(['SELECT', 'UPDATE'])
+      expect(await rows(root2)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(fake.usersInfoCalls(X2)).toHaveLength(1)
+      expect(fake.usersInfoCalls(BOT2)).toHaveLength(1)
+
+      // Case 3: a thrown network error and a bot answer.
+      const X3 = 'U0PERSON005'
+      const BOT3 = 'U0BOTC00005'
+      fake.user(appA.token, X3, { kind: 'destroy' })
+      fake.user(appA.token, BOT3, { kind: 'user', isBot: true })
+      const root3 = await soleThread()
+      const case3 = await verify(appA, reply(root3, `<@${X3}> <@${BOT3}>`, PERSON), true)
+      expect(case3.response.status).toBe(200)
+      expect(case3.response.body.threadState).toBe('shared')
+      expect(case3.statements).toEqual(['SELECT', 'UPDATE'])
+      expect(await rows(root3)).toEqual([{ ref: appA.ref, shared: true }])
+      expect(fake.usersInfoCalls(X3)).toHaveLength(1)
+      expect(fake.usersInfoCalls(BOT3)).toHaveLength(1)
+
+      // Case 4: no bot, one ratelimited and one "not a bot": 502 with the first failure.
+      const X4 = 'U0PERSON006'
+      const Y4 = 'U0PERSON007'
+      fake.user(appA.token, X4, { kind: 'error', error: 'ratelimited' })
+      fake.user(appA.token, Y4, { kind: 'user', isBot: false })
+      const root4 = await soleThread()
+      const case4 = await verify(appA, reply(root4, `<@${X4}> <@${Y4}>`, PERSON), true)
+      expect(case4.response.status).toBe(502)
+      expect(case4.response.body).toEqual({
+        error: 'slack_users_info_failed',
+        providerError: 'ratelimited',
+      })
+      expect(case4.statements).toEqual(['SELECT'])
+      expect(await rows(root4)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(fake.usersInfoCalls(X4)).toHaveLength(1)
+      expect(fake.usersInfoCalls(Y4)).toHaveLength(1)
+
+      // Case 5: two failed answers, the first in otherIds order decides.
+      const X5 = 'U0PERSON008'
+      const Y5 = 'U0PERSON009'
+      fake.user(appA.token, X5, { kind: 'error', error: 'ratelimited' })
+      fake.user(appA.token, Y5, { kind: 'error', error: 'missing_scope' })
+      const root5 = await soleThread()
+      const case5 = await verify(appA, reply(root5, `<@${X5}> <@${Y5}>`, PERSON), true)
+      expect(case5.response.status).toBe(502)
+      expect(case5.response.body).toEqual({
+        error: 'slack_users_info_failed',
+        providerError: 'ratelimited',
+      })
+      expect(case5.statements).toEqual(['SELECT'])
+      expect(await rows(root5)).toEqual([{ ref: appA.ref, shared: false }])
+      expect(fake.usersInfoCalls(X5)).toHaveLength(1)
+      expect(fake.usersInfoCalls(Y5)).toHaveLength(1)
+    })
   })
 
   /**
@@ -908,6 +986,29 @@ describeRealPostgres('verify-signature thread participation (S3, S4)', () => {
       expect(named.response.body.threadState).toBe('shared')
       expect(usersInfoCallsFor(withBot)).toBe(50)
       expect(await rows(botRoot)).toEqual([{ ref: appA.ref, shared: true }])
+    })
+
+    it('two concurrent verify requests for the same sole thread message naming 50 ids make 50 users.info calls', async () => {
+      const fifty = people('M', 50)
+      for (const id of fifty) {
+        fake.user(appA.token, id, { kind: 'user', isBot: false, delayMs: 50 })
+      }
+      const root = await soleThread()
+      const payload = reply(root, naming(fifty), PERSON)
+      const [first, second] = await Promise.all([
+        verifySlackEvent(app, appA, payload, { opensThread: true }),
+        verifySlackEvent(app, appA, payload, { opensThread: true }),
+      ])
+      expect(first.status).toBe(200)
+      expect(second.status).toBe(200)
+      expect(first.body).toEqual({
+        ...verifiedBody(appA),
+        botUserId: BOT_A,
+        threadState: 'sole',
+      })
+      expect(second.body).toEqual(first.body)
+      expect(usersInfoCallsFor(fifty)).toBe(50)
+      expect(fake.usersInfoCalls()).toHaveLength(50)
     })
   })
 })

@@ -13,8 +13,10 @@ import { CommunicationChannelsContent } from '../CommunicationChannelsContent'
 import { CommunicationChannelsTable } from '../CommunicationChannelsTable'
 import { ToastProvider } from '../Toast'
 
+const push = vi.hoisted(() => vi.fn())
+
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push }),
 }))
 
 vi.mock('@components/AuthGate', () => ({
@@ -247,6 +249,42 @@ describe('CommunicationChannelsTable — row actions kebab', () => {
     expect(onOpenChannel).toHaveBeenCalledWith('teams-channel')
   })
 
+  it('opens the refusals of the channel from its row menu, and nothing else', async () => {
+    vi.mocked(api.apiGet).mockResolvedValue({ items: [teamsChannelItem()] })
+    render(
+      <ToastProvider>
+        <CommunicationChannelsContent provider="teams" />
+      </ToastProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Actions for channel teams-channel' })
+    )
+    expect(screen.getAllByRole('menuitem')[1]).toHaveTextContent('Refusals')
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Refusals' }))
+
+    expect(push.mock.calls).toEqual([['/external-channels/teams-channel/refusals']])
+  })
+
+  it('opens the People page of the channel from its row menu', () => {
+    const onOpenChannel = vi.fn()
+    render(
+      <ToastProvider>
+        <CommunicationChannelsTable
+          items={[teamsChannelItem()]}
+          onChanged={vi.fn().mockResolvedValue(undefined)}
+          onOpenChannel={onOpenChannel}
+        />
+      </ToastProvider>
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for channel teams-channel' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'People' }))
+
+    expect(push.mock.calls).toEqual([['/external-channels/teams-channel/people']])
+    expect(onOpenChannel).not.toHaveBeenCalled()
+  })
+
   it('opens the confirm dialog when Delete is clicked on the kebab', () => {
     render(
       <ToastProvider>
@@ -264,6 +302,9 @@ describe('CommunicationChannelsTable — row actions kebab', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
 
     expect(screen.getByRole('alertdialog')).toHaveTextContent(/Delete communication channel/)
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(
+      "Deleting it does not remove anyone's access to the agent."
+    )
   })
 
   it('still renders the kebab without a detail action when row navigation is omitted', () => {

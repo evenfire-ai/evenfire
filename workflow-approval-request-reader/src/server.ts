@@ -1,6 +1,8 @@
 import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
+import { isApprovalTextCommand } from './approvalTextCommand.js'
 import {
+  type ChannelReaderHandoffFailure,
   type ChannelReaderHandoffResult,
   type SlackTargetHandoffContext,
   type TeamsTargetHandoffContext,
@@ -14,12 +16,15 @@ import {
   SLACK_ACK_BUDGET_MS,
   SLACK_HANDOFF_RESERVE_MS,
   SLACK_LAST_RETRY_NUM,
+  TEAMS_THREAD_STATE_DEADLINE_MS,
   config,
 } from './config.js'
 import {
   type SlackTargetMessageResult,
   type SlackThreadState,
   type TeamsTargetMessageResult,
+  type ThreadState,
+  recordTeamsThreadParticipation,
   resolveTeamsTarget,
   sendSlackTargetMessage,
   sendTeamsTargetMessage,
@@ -31,6 +36,7 @@ import { planDecisionFeedback } from './decisionFeedback.js'
 import {
   type ReaderEnrollmentCommand,
   type ReaderMessageCommand,
+  type TeamsSenderIdentity,
   normalizeProviderDecision,
   normalizeProviderEnrollment,
   normalizeProviderMessage,
@@ -42,6 +48,9 @@ import {
   normalizeTeamsFileConsent,
   slackEventIsVerifyCommand,
   slackEventReadsBotUserId,
+  teamsAction,
+  teamsActivityId,
+  teamsConversationMessageId,
   teamsSourceMessageId,
 } from './decisionHandler.js'
 import { readerLogger } from './logger.js'
@@ -52,13 +61,22 @@ import {
 } from './mcpHostClient.js'
 import { slackEditCheck, slackEventFields, slackEventIsInThread } from './slackEventFields.js'
 import { mentionsOwnBot, scanSlackMentions, withoutOwnMentions } from './slackMention.js'
+import {
+  type TeamsMessagePlan,
+  type TeamsThreadQuestion,
+  planTeamsActivity,
+  teamsMessageIsForBot,
+  teamsQuestionIsOptional,
+} from './teamsAddressing.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
-import { isToolApprovalActionValue } from './toolApprovalAction.js'
+import { teamsNaming } from './teamsNaming.js'
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
 const ATTACHMENTS_UPGRADING_NOTICE =
   'File attachments are temporarily unavailable while the assistant service is upgrading. Please resend your message in a moment.'
+/** How long one claim of a sender notice lasts (claimSenderNotice). */
+const SENDER_NOTICE_INTERVAL_MS = 60_000
 const log = readerLogger.child({ module: 'server' })
 type RequestStage =
   | 'route'
@@ -66,6 +84,7 @@ type RequestStage =
   | 'provider_auth'
   | 'parse'
   | 'normalize'
+  | 'thread_participation'
   | 'mcp_host'
   | 'slack_handoff'
   | 'background_message'
@@ -79,10 +98,18 @@ let rateLimitSweepAt = 0
 // write no entry: every usable Slack delivery is handed off, and channel-reader decides
 // whether its event was already accepted.
 const processedProviderEvents = new Map<string, number>()
-const TEAMS_WORKFLOW_APPROVAL_ACTION_RE =
-  /^(?:approve|deny|approved|denied|reject|rejected):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?::sandbox-recipes\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)?(?::[0-9a-f]{16})?$/i
-const TEAMS_COMPACT_WORKFLOW_APPROVAL_ACTION_RE =
-  /^(?:a|d):[A-Za-z0-9_-]{22}:(?:~[0-9a-f]{16}|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9a-f]{16})?$/i
+// The sender notices of the last SENDER_NOTICE_INTERVAL_MS (claimSenderNotice). Each entry
+// is its expiry time.
+const senderNoticesSent = new Map<string, number>()
+
+/**
+ * What the reader tells the sender of a message or a `verify` command that did not reach
+ * the agent:
+ * - `lost`: the hand-off of a message failed and no delivery of it follows;
+ * - `unconfirmed`: the same for a `verify` command, whose code may have been used;
+ * - `empty`: the message holds the bot's mention and nothing the agent could read.
+ */
+type SenderNoticeKind = 'lost' | 'unconfirmed' | 'empty'
 
 type SlackTargetContext = SlackTargetHandoffContext
 type TeamsTargetContext = TeamsTargetHandoffContext & {
@@ -257,26 +284,7 @@ function teamsWorkspaceFromPayload(payload: unknown): string | null {
   return asString(tenant.id) || asString(conversation.tenantId) || null
 }
 
-function teamsConversationType(payload: unknown): string | null {
-  return asString(asRecord(asRecord(payload).conversation).conversationType) || null
-}
-
-function teamsActivityId(payload: unknown): string | null {
-  return asString(asRecord(payload).id) || null
-}
-
-function teamsConversationMessageId(payload: unknown): string | null {
-  const conversationId = asString(asRecord(asRecord(payload).conversation).id)
-  const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
-  if (!match?.[1]) return null
-  try {
-    return decodeURIComponent(match[1])
-  } catch {
-    return match[1]
-  }
-}
-
-function teamsReplyToMessageId(payload: unknown): string | null {
+function teamsReplyToMessageId(payload: unknown): string {
   const body = asRecord(payload)
   const channelData = teamsChannelData(payload)
   return (
@@ -288,53 +296,27 @@ function teamsReplyToMessageId(payload: unknown): string | null {
   )
 }
 
-function teamsMessageHasMention(payload: unknown): boolean {
-  const body = asRecord(payload)
-  if (/<at>.*?<\/at>/i.test(asString(body.text))) return true
-  const entities = Array.isArray(body.entities) ? body.entities : []
-  return entities.some(entity => asString(asRecord(entity).type).toLowerCase() === 'mention')
-}
-
-function teamsActionValue(payload: unknown): string {
-  const body = asRecord(payload)
-  const value = asRecord(body.value)
-  const direct = asString(value.action) || asString(value.value)
-  if (direct) return direct
-  const teams = asRecord(value.msteams)
-  const nestedValue = asRecord(teams.value)
-  return asString(nestedValue.action) || asString(teams.text) || asString(body.text)
-}
-
 /**
- * A run-id download click (`workflow_result_run:<uuid>`). Teams sends it as a
- * `messageBack` activity without a mention, so it passes the filter that otherwise
- * needs a mention outside a personal chat (`teamsCanUseMessage`).
+ * Asks control-api for the bot's state in the message's thread. `failed` is true when
+ * there is no answer and the message needs one: it names another bot, or does not name
+ * this one. A message that names only this bot goes on without the state.
  */
-function teamsIsWorkflowResultAction(payload: unknown): boolean {
-  return /^workflow_result_run:[0-9a-f-]{36}$/i.test(teamsActionValue(payload))
-}
-
-export function teamsIsToolApprovalAction(payload: unknown): boolean {
-  return isToolApprovalActionValue(teamsActionValue(payload))
-}
-
-function teamsIsWorkflowApprovalAction(payload: unknown): boolean {
-  const value = teamsActionValue(payload)
-  return (
-    TEAMS_WORKFLOW_APPROVAL_ACTION_RE.test(value) ||
-    TEAMS_COMPACT_WORKFLOW_APPROVAL_ACTION_RE.test(value)
-  )
-}
-
-/**
- * A Teams activity the reader acts on: an `invoke` (a card button), a message in a
- * personal chat, or a message that mentions the bot. The stored `replyOnlyWhenMentioned`
- * is not read.
- */
-function teamsCanUseMessage(payload: unknown): boolean {
-  const type = asString(asRecord(payload).type)
-  if (type === 'invoke') return true
-  return teamsConversationType(payload) === 'personal' || teamsMessageHasMention(payload)
+async function readTeamsThreadState(
+  cfg: typeof config,
+  targetId: string,
+  question: TeamsThreadQuestion,
+  deadline: number
+): Promise<{ failed: boolean; threadState: ThreadState | null }> {
+  if (question.teamGroupId === null) {
+    log.warn('teams channel message without a team group id', { targetId })
+  }
+  const answer = await recordTeamsThreadParticipation(cfg, {
+    targetId,
+    ...question,
+    waitMs: deadline - Date.now(),
+  })
+  if (answer.ok) return { failed: false, threadState: answer.threadState }
+  return { failed: !teamsQuestionIsOptional(question), threadState: null }
 }
 
 function isSlackEventCallback(payload: unknown): boolean {
@@ -344,10 +326,6 @@ function isSlackEventCallback(payload: unknown): boolean {
 function isSlackBlockActions(payload: unknown): boolean {
   return asString(asRecord(payload).type) === 'block_actions'
 }
-
-const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
-  /^[\\/](?:approve|deny)\s+([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$/i
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * The text a command is read from: the message text with every mention of
@@ -371,28 +349,12 @@ function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boole
   return mentionsOwnBot(slackEventFields(payload).text, botUserId)
 }
 
-/**
- * The text approval commands channel-reader acts on, read from the command text:
- * the six fixed commands, and `/approve <workflow>` or `/deny <workflow>` (with
- * `\` in place of `/`) where the workflow name is neither `always` nor a UUID.
- */
+/** True when the command text is a text approval command (`isApprovalTextCommand`). */
 export function slackEventIsInlineApprovalCommand(
   payload: unknown,
   botUserId: string | null
 ): boolean {
-  const text = slackCommandText(payload, botUserId).toLowerCase()
-  if (
-    text === '/approve' ||
-    text === '/approve always' ||
-    text === '/deny' ||
-    text === '\\approve' ||
-    text === '\\approve always' ||
-    text === '\\deny'
-  ) {
-    return true
-  }
-  const target = SLACK_APPROVAL_COMMAND_WITH_TARGET_RE.exec(text)?.[1]
-  return !!target && target !== 'always' && !UUID_RE.test(target)
+  return isApprovalTextCommand(slackCommandText(payload, botUserId))
 }
 
 /**
@@ -437,7 +399,7 @@ const SLACK_OPENS_THREAD_OTHER_ID_LIMIT = 2
  * the bot's; control-api, which knows the bot's id, reads a `false` as `true` when the
  * text mentions another id.
  */
-function slackOpensThread(payload: unknown): boolean {
+export function slackOpensThread(payload: unknown): boolean {
   const { otherIds } = scanSlackMentions(
     slackEventFields(payload).text,
     null,
@@ -470,6 +432,51 @@ function markProviderEventSeen(communicationChannelRef: string, providerEventId:
 
 function providerEventKey(communicationChannelRef: string, providerEventId: string): string {
   return `${communicationChannelRef}\n${providerEventId}`
+}
+
+/**
+ * Claims one notice of `kind` per SENDER_NOTICE_INTERVAL_MS; false when it is already
+ * taken. `lost` and `unconfirmed` are claimed for each person in a conversation, so that
+ * one person's notice does not leave another without an answer; `empty` is claimed for the
+ * whole conversation. Called right before the send, whose outcome does not change the
+ * claim.
+ */
+function claimSenderNotice(
+  kind: SenderNoticeKind,
+  communicationChannelRef: string,
+  sender: { providerUserId: string; providerChannelId: string }
+): boolean {
+  const now = Date.now()
+  for (const [key, expiresAt] of senderNoticesSent) {
+    if (expiresAt <= now) senderNoticesSent.delete(key)
+  }
+  const person = kind === 'empty' ? '' : sender.providerUserId
+  const key = [kind, communicationChannelRef, sender.providerChannelId, person].join('\n')
+  if (senderNoticesSent.has(key)) return false
+  senderNoticesSent.set(key, now + SENDER_NOTICE_INTERVAL_MS)
+  return true
+}
+
+function senderNoticeText(kind: SenderNoticeKind, provider: 'Slack' | 'Teams'): string {
+  switch (kind) {
+    case 'lost':
+      return "Your message may not have reached me. If I don't reply in a minute, send it again."
+    case 'unconfirmed':
+      return `I could not confirm whether this ${provider} account was linked. On the profile UI, open Social channels > ${provider} to check. If it is not linked there, request a new code and send it again.`
+    case 'empty':
+      return 'Tell me what you need in the same message as the mention.'
+  }
+}
+
+/** True for a failed hand-off that has a notice of its own, so no sender notice is sent. */
+function handoffFailureHasOwnNotice(result: { status?: number; error: string }): boolean {
+  // 429: channel-reader tells the sender that their queue is full.
+  return result.status === 429 || isUnsupportedHandoffKind(result)
+}
+
+/** The answer of a channel-reader that predates attachment hand-offs. */
+function isUnsupportedHandoffKind(result: { status?: number; error: string }): boolean {
+  return result.status === 400 && result.error === 'unsupported_handoff_kind'
 }
 
 /** Deletes every expired entry. */
@@ -520,6 +527,131 @@ function slackNoticeThreadTs(message: {
   return inThread || (message.replyInThreads ? message.messageTs : undefined)
 }
 
+/** The Slack message a notice is about; the notice is addressed to its sender. */
+type SlackNoticeSubject = {
+  providerUserId: string
+  providerChannelId: string
+  messageTs: string
+  threadTs?: string | null
+}
+
+/**
+ * Sends a notice about a Slack message to its sender. Slack is already answered by then, so
+ * it runs in the background: both failure paths are logged as `logName` and never reject.
+ */
+async function sendSlackNotice(
+  cfg: typeof config,
+  slackTarget: SlackTargetContext,
+  subject: SlackNoticeSubject,
+  text: string,
+  logName: string,
+  logFields: Record<string, unknown>
+): Promise<void> {
+  try {
+    const noticeResult = await sendSlackTargetMessage(cfg, {
+      targetId: slackTarget.targetId,
+      channelId: subject.providerChannelId,
+      text: `<@${subject.providerUserId}> ${text}`,
+      threadTs: slackNoticeThreadTs({
+        messageTs: subject.messageTs,
+        threadTs: subject.threadTs,
+        replyInThreads: slackTarget.replyInThreads,
+      }),
+      noticeKind: 'sender_notice',
+    })
+    if (!noticeResult.ok) {
+      log.warn(`${logName} failed`, {
+        ...logFields,
+        status: noticeResult.status,
+        error: noticeResult.error,
+      })
+    }
+  } catch (err) {
+    log.warn(`${logName} threw`, {
+      ...logFields,
+      error: err instanceof Error ? err.name : 'unknown_error',
+    })
+  }
+}
+
+/** Sends a sender notice about a Slack message, at most one per claim (claimSenderNotice). */
+async function sendSlackSenderNotice(
+  cfg: typeof config,
+  slackTarget: SlackTargetContext,
+  subject: SlackNoticeSubject,
+  kind: SenderNoticeKind,
+  logFields: Record<string, unknown>
+): Promise<void> {
+  if (!claimSenderNotice(kind, slackTarget.communicationChannelRef, subject)) return
+  await sendSlackNotice(
+    cfg,
+    slackTarget,
+    subject,
+    senderNoticeText(kind, 'Slack'),
+    'slack sender notice',
+    { kind, ...logFields }
+  )
+}
+
+/**
+ * Sends a notice about a Teams message where the message was written. control-api places
+ * it; the reader passes the ids only. Teams is already answered by then, so it runs in the
+ * background: both failure paths are logged as `logName` and never reject.
+ */
+async function sendTeamsNotice(
+  cfg: typeof config,
+  teamsTarget: TeamsTargetContext,
+  payload: unknown,
+  place: { providerChannelId: string; serviceUrl: string },
+  text: string,
+  logName: string,
+  logFields: Record<string, unknown>
+): Promise<void> {
+  try {
+    const noticeResult = await sendTeamsTargetMessage(cfg, {
+      targetId: teamsTarget.targetId,
+      conversationId: place.providerChannelId,
+      threadConversationId: asString(asRecord(asRecord(payload).conversation).id),
+      replyToId: teamsReplyToMessageId(payload),
+      sourceMessageId: teamsSourceMessageId(payload),
+      serviceUrl: place.serviceUrl,
+      text,
+    })
+    if (!noticeResult.ok) {
+      log.warn(`${logName} failed`, {
+        ...logFields,
+        status: noticeResult.status,
+        error: noticeResult.error,
+      })
+    }
+  } catch (err) {
+    log.warn(`${logName} threw`, {
+      ...logFields,
+      error: err instanceof Error ? err.name : 'unknown_error',
+    })
+  }
+}
+
+/** Sends a sender notice about a Teams message, at most one per claim (claimSenderNotice). */
+async function sendTeamsSenderNotice(
+  cfg: typeof config,
+  teamsTarget: TeamsTargetContext,
+  payload: unknown,
+  sender: TeamsSenderIdentity,
+  kind: SenderNoticeKind
+): Promise<void> {
+  if (!claimSenderNotice(kind, teamsTarget.communicationChannelRef, sender)) return
+  await sendTeamsNotice(
+    cfg,
+    teamsTarget,
+    payload,
+    sender,
+    senderNoticeText(kind, 'Teams'),
+    'teams sender notice',
+    { kind, activityId: teamsActivityId(payload) }
+  )
+}
+
 async function sendSlackDecisionNotice(
   cfg: typeof config,
   command: ProviderDecisionCommand,
@@ -532,6 +664,7 @@ async function sendSlackDecisionNotice(
     channelId: feedback.channelId,
     text: `<@${command.providerUserId}> ${text}`,
     threadTs: slackNoticeThreadTs(feedback),
+    noticeKind: 'approval_decision',
   })
   await logSlackDecisionFeedbackFailure(sendResult, {
     approvalRequestId: command.approvalRequestId,
@@ -882,7 +1015,9 @@ export function createServer(cfg = config): http.Server {
   return http.createServer(async (req, res) => {
     // A Slack request is answered within SLACK_ACK_BUDGET_MS of its arrival, before
     // Slack's own 3-second acknowledgement limit. Other media do not read it.
-    const slackDeadline = Date.now() + SLACK_ACK_BUDGET_MS
+    const arrivedAt = Date.now()
+    const slackDeadline = arrivedAt + SLACK_ACK_BUDGET_MS
+    const teamsThreadStateDeadline = arrivedAt + TEAMS_THREAD_STATE_DEADLINE_MS
     let stage: RequestStage = 'route'
     let medium = ''
     try {
@@ -928,23 +1063,27 @@ export function createServer(cfg = config): http.Server {
         writeJson(res, auth.status, { error: auth.error })
         return
       }
-      // No request consumes a rate-limit bucket before it authenticates. A Teams or
-      // Telegram request consumes once, here, whatever the reader then does with it. Its
-      // key is the Teams target that resolved and authenticated, or the medium for
-      // Telegram, whose single webhook secret names no target.
-      if (medium === 'teams' || medium === 'telegram') {
-        let rateLimitKey: string
-        if (medium === 'teams' && auth.teamsTarget) {
-          rateLimitKey = `teams:${auth.teamsTarget.targetId}`
-        } else if (medium === 'telegram') {
-          rateLimitKey = 'telegram'
-        } else {
-          throw new Error('rate_limit_key_without_authenticated_target')
-        }
-        if (!rateLimitAllowed(cfg, rateLimitKey)) {
-          writeJson(res, 429, { error: 'rate_limited' })
-          return
-        }
+      // No request consumes a rate-limit bucket before it authenticates. A Telegram
+      // request consumes once, here, whatever the reader then does with it. Its key is the
+      // medium, because the single webhook secret names no target.
+      if (medium === 'telegram' && !rateLimitAllowed(cfg, 'telegram')) {
+        writeJson(res, 429, { error: 'rate_limited' })
+        return
+      }
+      // A Teams request consumes its target's bucket once, and only where the reader acts
+      // on it: right before a hand-off or a decision submission, and before the seen mark,
+      // so a refused activity is handled when it is delivered again. A mention that opens a
+      // thread consumes it earlier, before control-api is asked: the question records the
+      // follow-up, which a refused mention must not start. Activities the reader ignores
+      // spend nothing, except such a mention without any other content.
+      let teamsRateLimitCharged = false
+      const teamsRateLimited = (): boolean => {
+        if (!auth.teamsTarget) throw new Error('teams_rate_limit_without_authenticated_target')
+        if (teamsRateLimitCharged) return false
+        teamsRateLimitCharged = true
+        if (rateLimitAllowed(cfg, `teams:${auth.teamsTarget.targetId}`)) return false
+        writeJson(res, 429, { error: 'rate_limited' })
+        return true
       }
       // A Slack request consumes its channel's bucket after authentication, once, and only
       // where the reader acts on it: right before a handoff or a decision submission. The
@@ -1015,9 +1154,12 @@ export function createServer(cfg = config): http.Server {
         }
       }
       stage = 'normalize'
+      // Set for a Teams message that is not a button press or an unaddressed command.
+      let teamsMessagePlan: TeamsMessagePlan | null = null
       if (medium === 'teams' && auth.teamsTarget) {
         const fileConsent = normalizeTeamsFileConsent(payload)
         if (fileConsent) {
+          if (teamsRateLimited()) return
           if (
             !markProviderEventSeen(
               auth.teamsTarget.communicationChannelRef,
@@ -1028,7 +1170,8 @@ export function createServer(cfg = config): http.Server {
             return
           }
           stage = 'background_message'
-          void handoffTeamsFileConsentToChannelReader(cfg, auth.teamsTarget, fileConsent)
+          const teamsTarget = auth.teamsTarget
+          void handoffTeamsFileConsentToChannelReader(cfg, teamsTarget, fileConsent)
             .then(result => {
               if (!result.ok) {
                 log.warn('teams file consent handoff failed', {
@@ -1040,11 +1183,49 @@ export function createServer(cfg = config): http.Server {
             })
             .catch(err => {
               log.error('teams file consent handoff crashed', {
+                targetId: teamsTarget.targetId,
+                providerEventId: fileConsent.providerEventId,
                 error: err instanceof Error ? err.name : 'unknown_error',
               })
             })
           writeJson(res, 200, { ok: true })
           return
+        }
+        const plan = planTeamsActivity(payload)
+        if (plan.kind === 'ignored') {
+          writeJson(res, 200, { ok: true, ignored: true })
+          return
+        }
+        if (plan.kind === 'invalid') {
+          writeJson(res, 400, { error: 'invalid_decision_payload' })
+          return
+        }
+        if (plan.kind === 'message') {
+          teamsMessagePlan = plan
+          let threadState: ThreadState | null = null
+          if (plan.thread !== null) {
+            if (plan.thread.opensThread && teamsRateLimited()) return
+            stage = 'thread_participation'
+            const read = await readTeamsThreadState(
+              cfg,
+              auth.teamsTarget.targetId,
+              plan.thread,
+              teamsThreadStateDeadline
+            )
+            if (read.failed) {
+              writeJson(res, 502, { error: 'teams_thread_participation_failed' })
+              return
+            }
+            threadState = read.threadState
+          }
+          // No `await` from here to the start of the hand-off or the submission: the
+          // seen mark and the act, and the charge unless it was made above, are one step
+          // for overlapping deliveries.
+          stage = 'normalize'
+          if (!teamsMessageIsForBot(plan, threadState)) {
+            writeJson(res, 200, { ok: true, ignored: true })
+            return
+          }
         }
       }
       if (medium === 'slack' && auth.slackTarget) {
@@ -1056,16 +1237,17 @@ export function createServer(cfg = config): http.Server {
         // earlier delivery of the event was accepted is read from channel-reader's log.
         // `retryNum` is null for a `block_actions` delivery, which Slack never retries, so a
         // click is never capped. Any other end answers 200. A definitive refusal is never
-        // retried.
+        // retried. Returns the failure after which no delivery of the event follows, and
+        // null for a success or a 503.
         const answerSlackHandoff = (
           result: ChannelReaderHandoffResult,
           retryNum: number | null,
           failureMessage: string,
           context: Record<string, unknown>
-        ): void => {
+        ): ChannelReaderHandoffFailure | null => {
           if (result.ok) {
             writeJson(res, 200, { ok: true })
-            return
+            return null
           }
           if (result.retryable) {
             if (retryNum !== null && retryNum >= SLACK_LAST_RETRY_NUM) {
@@ -1075,7 +1257,7 @@ export function createServer(cfg = config): http.Server {
                 ...context,
               })
               writeJson(res, 200, { ok: true })
-              return
+              return result
             }
             log.warn('slack_handoff_transient', {
               status: result.status,
@@ -1083,10 +1265,11 @@ export function createServer(cfg = config): http.Server {
               ...context,
             })
             writeJson(res, 503, { error: 'channel_reader_retry' })
-            return
+            return null
           }
           log.warn(failureMessage, { status: result.status, error: result.error, ...context })
           writeJson(res, 200, { ok: true })
+          return result
         }
         // P-504: one duration record per Slack hand-off call. `waitMs` is read once and is
         // the wait the hand-off gets; `crashed` stays when `send` throws into the caller's
@@ -1123,13 +1306,18 @@ export function createServer(cfg = config): http.Server {
             })
           }
         }
+        // `addressed`: the event, when it mentions the target bot or is in a one-to-one chat:
+        // its sender is told about a final failure. Null for every other event and for a
+        // button press.
         const handoffSlackEnrollment = async (
           enrollment: ReaderEnrollmentCommand,
           messageTs: string | null,
           threadTs: string | null,
-          retryNum: number | null
+          retryNum: number | null,
+          addressed: SlackNoticeSubject | null
         ): Promise<void> => {
           stage = 'slack_handoff'
+          const logFields = { providerEventId: enrollment.providerEventId }
           let result: ChannelReaderHandoffResult
           try {
             result = await timedSlackHandoff('enrollment', waitMs =>
@@ -1149,49 +1337,26 @@ export function createServer(cfg = config): http.Server {
               error: err instanceof Error ? err.name : 'unknown_error',
             })
             writeJson(res, 200, { ok: true })
+            if (addressed) {
+              void sendSlackSenderNotice(cfg, slackTarget, addressed, 'unconfirmed', logFields)
+            }
             return
           }
-          answerSlackHandoff(result, retryNum, 'slack enrollment handoff failed', {
+          const failure = answerSlackHandoff(result, retryNum, 'slack enrollment handoff failed', {
             providerChannelId: enrollment.providerChannelId,
           })
-        }
-        // A channel-reader that predates attachment hand-offs refuses the kind with 400
-        // `unsupported_handoff_kind`. Slack is already answered by then, so the notice is
-        // sent in the background; both failure paths are logged and never reject.
-        const sendSlackAttachmentsUpgradingNotice = async (
-          message: ReaderMessageCommand
-        ): Promise<void> => {
-          try {
-            const noticeResult = await sendSlackTargetMessage(cfg, {
-              targetId: slackTarget.targetId,
-              channelId: message.providerChannelId,
-              text: `<@${message.providerUserId}> ${ATTACHMENTS_UPGRADING_NOTICE}`,
-              threadTs: slackNoticeThreadTs({
-                messageTs: message.providerMessageTs,
-                threadTs: message.threadTs,
-                replyInThreads: slackTarget.replyInThreads,
-              }),
-            })
-            if (!noticeResult.ok) {
-              log.warn('slack attachment upgrade notice failed', {
-                providerEventId: message.providerEventId,
-                status: noticeResult.status,
-                error: noticeResult.error,
-              })
-            }
-          } catch (err) {
-            log.warn('slack attachment upgrade notice threw', {
-              providerEventId: message.providerEventId,
-              error: err instanceof Error ? err.name : 'unknown_error',
-            })
+          if (failure && addressed && !handoffFailureHasOwnNotice(failure)) {
+            void sendSlackSenderNotice(cfg, slackTarget, addressed, 'unconfirmed', logFields)
           }
         }
         const handoffSlackMessage = async (
           message: ReaderMessageCommand,
           mentionedTargetBot: boolean,
-          retryNum: number | null
+          retryNum: number | null,
+          addressed: SlackNoticeSubject | null
         ): Promise<void> => {
           stage = 'slack_handoff'
+          const logFields = { providerEventId: message.providerEventId }
           let result: ChannelReaderHandoffResult
           try {
             result = await timedSlackHandoff('message', waitMs =>
@@ -1210,13 +1375,33 @@ export function createServer(cfg = config): http.Server {
               error: err instanceof Error ? err.name : 'unknown_error',
             })
             writeJson(res, 200, { ok: true })
+            if (addressed) {
+              void sendSlackSenderNotice(cfg, slackTarget, addressed, 'lost', logFields)
+            }
             return
           }
-          answerSlackHandoff(result, retryNum, 'slack message handoff failed', {
-            providerEventId: message.providerEventId,
-          })
-          if (!result.ok && result.status === 400 && result.error === 'unsupported_handoff_kind') {
-            void sendSlackAttachmentsUpgradingNotice(message)
+          const failure = answerSlackHandoff(
+            result,
+            retryNum,
+            'slack message handoff failed',
+            logFields
+          )
+          if (failure && isUnsupportedHandoffKind(failure)) {
+            void sendSlackNotice(
+              cfg,
+              slackTarget,
+              {
+                providerUserId: message.providerUserId,
+                providerChannelId: message.providerChannelId,
+                messageTs: message.providerMessageTs,
+                threadTs: message.threadTs,
+              },
+              ATTACHMENTS_UPGRADING_NOTICE,
+              'slack attachment upgrade notice',
+              logFields
+            )
+          } else if (failure && addressed && !handoffFailureHasOwnNotice(failure)) {
+            void sendSlackSenderNotice(cfg, slackTarget, addressed, 'lost', logFields)
           }
         }
 
@@ -1224,6 +1409,15 @@ export function createServer(cfg = config): http.Server {
         // bot's user id for it, and only this branch reads mentions.
         if (auth.slackMessage !== null) {
           const { botUserId, threadState } = auth.slackMessage
+          const fields = slackEventFields(payload)
+          const mentionsBot = slackEventMentionsTargetBot(payload, botUserId)
+          const subject: SlackNoticeSubject = {
+            providerUserId: fields.user,
+            providerChannelId: fields.channel,
+            messageTs: fields.ts,
+            threadTs: fields.threadTs,
+          }
+          const addressed = mentionsBot || fields.channel.startsWith('D') ? subject : null
           const enrollment = normalizeSlackEventEnrollment(payload, { botUserId })
           if (enrollment) {
             // A `verify` command passes the same gate as a message.
@@ -1232,12 +1426,12 @@ export function createServer(cfg = config): http.Server {
               return
             }
             if (slackRateLimited(slackRetryNum)) return
-            const fields = slackEventFields(payload)
             await handoffSlackEnrollment(
               enrollment,
               fields.ts || null,
               fields.threadTs || null,
-              slackRetryNum
+              slackRetryNum,
+              addressed
             )
             return
           }
@@ -1253,14 +1447,19 @@ export function createServer(cfg = config): http.Server {
               ? { ...message, content: slackCommandText(payload, botUserId) }
               : message
             if (slackRateLimited(slackRetryNum)) return
-            await handoffSlackMessage(
-              handoffMessage,
-              slackEventMentionsTargetBot(payload, botUserId),
-              slackRetryNum
-            )
+            await handoffSlackMessage(handoffMessage, mentionsBot, slackRetryNum, addressed)
             return
           }
           writeJson(res, 200, { ok: true, ignored: true })
+          // Only the bot's mention: the sender is asked for the request. The `app_mention`
+          // copy gets no notice, because it can lack the files its `message` event carries.
+          // A `verify` command that is no enrollment (an edit, a reply also sent to the
+          // channel) holds text, so the notice would be false.
+          if (fields.type === 'message' && mentionsBot && !slackEventIsVerifyCommand(payload)) {
+            void sendSlackSenderNotice(cfg, slackTarget, subject, 'empty', {
+              messageTs: fields.ts,
+            })
+          }
           return
         }
         // Branch 2: every other Slack event subscription arrives as an `event_callback`,
@@ -1290,6 +1489,7 @@ export function createServer(cfg = config): http.Server {
             actionEnrollment,
             slackActionMessageTs(payload),
             slackActionThreadTs(payload),
+            null,
             null
           )
           return
@@ -1297,17 +1497,21 @@ export function createServer(cfg = config): http.Server {
         const actionMessage = normalizeSlackActionMessage(payload)
         if (actionMessage) {
           if (slackRateLimited(null)) return
-          await handoffSlackMessage(actionMessage, false, null)
+          await handoffSlackMessage(actionMessage, false, null, null)
           return
         }
       } else {
+        // Whom a failed Teams hand-off is reported to: the sender of a message in a personal
+        // chat or that names the bot, a `verify` command included; nobody otherwise.
+        const teamsAddressedSender =
+          teamsMessagePlan !== null &&
+          (teamsMessagePlan.naming.kind === 'personal' || teamsMessagePlan.naming.named)
+            ? teamsMessagePlan.sender
+            : null
         const enrollment = normalizeProviderEnrollment(medium, payload)
         if (enrollment) {
           if (medium === 'teams' && auth.teamsTarget) {
-            if (!teamsCanUseMessage(payload)) {
-              writeJson(res, 200, { ok: true, ignored: true })
-              return
-            }
+            if (teamsRateLimited()) return
             if (
               enrollment.providerEventId &&
               !markProviderEventSeen(
@@ -1319,25 +1523,46 @@ export function createServer(cfg = config): http.Server {
               return
             }
             stage = 'background_message'
+            const teamsTarget = auth.teamsTarget
             void handoffTeamsEnrollmentToChannelReader(
               cfg,
-              auth.teamsTarget,
+              teamsTarget,
               enrollment,
               teamsActivityId(payload)
             )
-              .then(result => {
+              .then(async result => {
                 if (!result.ok) {
                   log.warn('teams enrollment handoff failed', {
                     status: result.status,
                     error: result.error,
                     providerChannelId: enrollment.providerChannelId,
                   })
+                  if (teamsAddressedSender && !handoffFailureHasOwnNotice(result)) {
+                    await sendTeamsSenderNotice(
+                      cfg,
+                      teamsTarget,
+                      payload,
+                      teamsAddressedSender,
+                      'unconfirmed'
+                    )
+                  }
                 }
               })
-              .catch(err => {
+              .catch(async err => {
                 log.error('teams enrollment handoff crashed', {
+                  targetId: teamsTarget.targetId,
+                  providerEventId: enrollment.providerEventId,
                   error: err instanceof Error ? err.name : 'unknown_error',
                 })
+                if (teamsAddressedSender) {
+                  await sendTeamsSenderNotice(
+                    cfg,
+                    teamsTarget,
+                    payload,
+                    teamsAddressedSender,
+                    'unconfirmed'
+                  )
+                }
               })
             writeJson(res, 200, { ok: true })
             return
@@ -1349,19 +1574,11 @@ export function createServer(cfg = config): http.Server {
           return
         }
         if (medium === 'teams' && auth.teamsTarget) {
-          const isWorkflowApprovalAction = teamsIsWorkflowApprovalAction(payload)
-          const message = isWorkflowApprovalAction
-            ? null
-            : normalizeProviderMessage(medium, payload)
+          // Null for a workflow decision, which is submitted below, and for a message
+          // without text or attachment.
+          const message = normalizeProviderMessage(medium, payload)
           if (message) {
-            if (
-              !teamsCanUseMessage(payload) &&
-              !teamsIsWorkflowResultAction(payload) &&
-              !teamsIsToolApprovalAction(payload)
-            ) {
-              writeJson(res, 200, { ok: true, ignored: true })
-              return
-            }
+            if (teamsRateLimited()) return
             if (
               !markProviderEventSeen(
                 auth.teamsTarget.communicationChannelRef,
@@ -1373,7 +1590,12 @@ export function createServer(cfg = config): http.Server {
             }
             stage = 'background_message'
             const teamsTarget = auth.teamsTarget
-            void handoffTeamsMessageToChannelReader(cfg, teamsTarget, message)
+            void handoffTeamsMessageToChannelReader(
+              cfg,
+              teamsTarget,
+              message,
+              teamsNaming(payload).named
+            )
               .then(async result => {
                 if (!result.ok) {
                   log.warn('teams message handoff failed', {
@@ -1381,44 +1603,64 @@ export function createServer(cfg = config): http.Server {
                     error: result.error,
                     providerEventId: message.providerEventId,
                   })
-                  if (
-                    result.status === 400 &&
-                    result.error === 'unsupported_handoff_kind' &&
-                    message.serviceUrl
-                  ) {
-                    try {
-                      const noticeResult = await sendTeamsTargetMessage(cfg, {
-                        targetId: teamsTarget.targetId,
-                        conversationId: message.providerChannelId,
-                        threadConversationId:
-                          message.providerConversationId ?? message.providerChannelId,
-                        replyToId: message.providerReplyToMessageId ?? message.providerMessageTs,
-                        sourceMessageId: teamsSourceMessageId(payload),
-                        serviceUrl: message.serviceUrl,
-                        text: ATTACHMENTS_UPGRADING_NOTICE,
-                      })
-                      if (!noticeResult.ok) {
-                        log.warn('teams attachment upgrade notice failed', {
-                          providerEventId: message.providerEventId,
-                          status: noticeResult.status,
-                          error: noticeResult.error,
-                        })
-                      }
-                    } catch (err) {
-                      log.warn('teams attachment upgrade notice threw', {
-                        providerEventId: message.providerEventId,
-                        error: err instanceof Error ? err.name : 'unknown_error',
-                      })
+                  if (isUnsupportedHandoffKind(result)) {
+                    if (message.serviceUrl) {
+                      await sendTeamsNotice(
+                        cfg,
+                        teamsTarget,
+                        payload,
+                        {
+                          providerChannelId: message.providerChannelId,
+                          serviceUrl: message.serviceUrl,
+                        },
+                        ATTACHMENTS_UPGRADING_NOTICE,
+                        'teams attachment upgrade notice',
+                        { providerEventId: message.providerEventId }
+                      )
                     }
+                  } else if (teamsAddressedSender && !handoffFailureHasOwnNotice(result)) {
+                    await sendTeamsSenderNotice(
+                      cfg,
+                      teamsTarget,
+                      payload,
+                      teamsAddressedSender,
+                      'lost'
+                    )
                   }
                 }
               })
-              .catch(err => {
+              .catch(async err => {
                 log.error('teams message handoff crashed', {
+                  targetId: teamsTarget.targetId,
+                  providerEventId: message.providerEventId,
                   error: err instanceof Error ? err.name : 'unknown_error',
                 })
+                if (teamsAddressedSender) {
+                  await sendTeamsSenderNotice(
+                    cfg,
+                    teamsTarget,
+                    payload,
+                    teamsAddressedSender,
+                    'lost'
+                  )
+                }
               })
             writeJson(res, 200, { ok: true })
+            return
+          }
+          if (asString(asRecord(payload).type) === 'message' && !teamsAction(payload)) {
+            // No text and no attachment: nothing is handed off. When the message holds the
+            // bot's mention, its sender is asked for the request.
+            writeJson(res, 200, { ok: true, ignored: true })
+            if (teamsMessagePlan?.naming.ownMention && teamsMessagePlan.text === '') {
+              void sendTeamsSenderNotice(
+                cfg,
+                auth.teamsTarget,
+                payload,
+                teamsMessagePlan.sender,
+                'empty'
+              )
+            }
             return
           }
         }
@@ -1453,6 +1695,7 @@ export function createServer(cfg = config): http.Server {
       }
 
       if (medium === 'teams' && auth.teamsTarget) {
+        if (teamsRateLimited()) return
         stage = 'background_message'
         submitTeamsDecisionInBackground(
           cfg,

@@ -5,6 +5,7 @@ import type { K8sGateway } from '../src/k8s.js'
 import { createAdminTeamsRouter } from '../src/routes/admin/teams.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { MAX_DELETED_ACCESS_HISTORY } from '../src/services/directory/accessReconciliation.js'
+import { createInMemoryResources } from './helpers/inMemoryResources.js'
 
 const svc = vi.hoisted(() => ({
   addMemberToTeam: vi.fn(),
@@ -50,20 +51,27 @@ vi.mock('../src/services/directory/index.js', () => ({
   AgentGrantPreconditionError: serviceErrors.AgentGrantPreconditionError,
 }))
 
+const agentAccess = vi.hoisted(() => ({ listGrantableSubjects: vi.fn() }))
+
+vi.mock('../src/services/directory/agentAccess.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/directory/agentAccess.js')>()),
+  ...agentAccess,
+}))
+
 const TEST_ADMIN_SUB = '11111111-1111-4111-8111-111111111111'
 // User ids in the path are UUIDs: the admin users router refuses any other value.
 const USER_1 = '66666666-6666-4666-8666-666666666601'
 const gatewayStub = { listResource: vi.fn(async () => []) }
 
-function createApp() {
+function createApp(gateway = gatewayStub as unknown as K8sGateway) {
   const app = express()
   const router = express.Router()
   router.use((req, _res, next) => {
     ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = { sub: TEST_ADMIN_SUB }
     next()
   })
-  router.use(createAdminUsersRouter(gatewayStub as unknown as K8sGateway))
-  router.use(createAdminTeamsRouter(gatewayStub as unknown as K8sGateway))
+  router.use(createAdminUsersRouter(gateway))
+  router.use(createAdminTeamsRouter(gateway))
   app.use(express.json())
   app.use(router)
   return app
@@ -72,6 +80,9 @@ function createApp() {
 describe('routes/admin agent grants', () => {
   beforeEach(() => {
     Object.values(svc).forEach(fn => fn.mockReset())
+    // Unless a test says otherwise, every subject is an active user or an existing team.
+    agentAccess.listGrantableSubjects.mockReset()
+    agentAccess.listGrantableSubjects.mockImplementation(async (subjects: unknown) => subjects)
     gatewayStub.listResource.mockReset()
     gatewayStub.listResource.mockResolvedValue([])
   })
@@ -210,6 +221,103 @@ describe('routes/admin agent grants', () => {
       expect(responses.map(response => response.status).sort()).toEqual([200, 412])
       expect(current).toEqual(['agent-deleted'])
     }
+  })
+
+  it.each([
+    [`/admin/users/${USER_1}/agents`, svc.getUserAgents, svc.setUserAgents, 'users', USER_1],
+    ['/admin/teams/t1/agents', svc.getTeamAgents, svc.setTeamAgents, 'teams', 't1'],
+  ] as const)(
+    'lists only the added agents of %s in their channels, before the grant',
+    async (path, getCurrent, replace, list, id) => {
+      const cluster = createInMemoryResources()
+      cluster.putHost('agent-kept', { enabled: true })
+      cluster.putHost('agent-new', { enabled: true })
+      const members = { mode: 'members', users: [], teams: [] }
+      cluster.putChannel('of-kept', { hostRef: 'agent-kept', access: members })
+      cluster.putChannel('of-new', { hostRef: 'agent-new', access: members })
+      getCurrent.mockResolvedValue({ agentNames: ['agent-kept', 'agent-old'] })
+      const accessAtGrant: unknown[] = []
+      replace.mockImplementation(async (_id: string, agentNames: string[]) => {
+        accessAtGrant.push(cluster.channelSpec('of-new')?.access)
+        return { agentNames }
+      })
+      const app = createApp(cluster.gateway)
+      const expectedCurrentAgentNames = ['agent-kept', 'agent-old']
+
+      // A stale snapshot is refused before any channel is read.
+      await request(app)
+        .put(path)
+        .send({ agentNames: ['agent-new'], expectedCurrentAgentNames: [] })
+        .expect(412)
+      expect(getCurrent).toHaveBeenCalledOnce()
+      expect(cluster.channelCalls('list')).toEqual([])
+
+      await request(app)
+        .put(path)
+        .send({ agentNames: ['agent-kept', 'agent-new'], expectedCurrentAgentNames })
+        .expect(200)
+      expect(accessAtGrant).toEqual([{ ...members, [list]: [id] }])
+      expect(cluster.channelCalls('replace')).toEqual(['of-new'])
+    }
+  )
+
+  it.each([
+    [
+      `/admin/users/${USER_1}/agents`,
+      svc.getUserAgents,
+      svc.setUserAgents,
+      USER_1,
+      { userIds: [USER_1], teamIds: [] },
+    ],
+    [
+      '/admin/teams/t1/agents',
+      svc.getTeamAgents,
+      svc.setTeamAgents,
+      't1',
+      { userIds: [], teamIds: ['t1'] },
+    ],
+  ] as const)(
+    'writes no channel through %s for a subject that is not an active user or an existing team',
+    async (path, getCurrent, replace, id, subjects) => {
+      const cluster = createInMemoryResources()
+      cluster.putHost('agent-new', { enabled: true })
+      const members = { mode: 'members', users: [], teams: [] }
+      cluster.putChannel('of-new', { hostRef: 'agent-new', access: members })
+      getCurrent.mockResolvedValue({ agentNames: [] })
+      replace.mockResolvedValue({ agentNames: ['agent-new'] })
+      agentAccess.listGrantableSubjects.mockResolvedValue({ userIds: [], teamIds: [] })
+
+      await request(createApp(cluster.gateway))
+        .put(path)
+        .send({ agentNames: ['agent-new'], expectedCurrentAgentNames: [] })
+        .expect(200)
+
+      expect(replace).toHaveBeenCalledOnce()
+      expect(replace).toHaveBeenCalledWith(id, ['agent-new'], TEST_ADMIN_SUB, [])
+      expect(agentAccess.listGrantableSubjects).toHaveBeenCalledOnce()
+      expect(agentAccess.listGrantableSubjects).toHaveBeenCalledWith(subjects)
+      expect(cluster.channelCalls('replace')).toEqual([])
+      expect(cluster.channelSpec('of-new')?.access).toEqual(members)
+    }
+  )
+
+  it('answers 500 when the grant fails after the channel writes, and completes when repeated', async () => {
+    const cluster = createInMemoryResources()
+    cluster.putHost('agent-new', { enabled: true })
+    cluster.putChannel('of-new', { hostRef: 'agent-new', access: { users: [] } })
+    svc.getUserAgents.mockResolvedValue({ agentNames: [] })
+    svc.setUserAgents.mockRejectedValueOnce(new Error('db connection lost'))
+    svc.setUserAgents.mockResolvedValueOnce({ agentNames: ['agent-new'] })
+    const app = createApp(cluster.gateway)
+    const send = () =>
+      request(app)
+        .put(`/admin/users/${USER_1}/agents`)
+        .send({ agentNames: ['agent-new'], expectedCurrentAgentNames: [] })
+
+    await send().expect(500)
+    expect(cluster.channelSpec('of-new')?.access).toEqual({ users: [USER_1] })
+    await send().expect(200)
+    expect(cluster.channelCalls('replace')).toEqual(['of-new'])
   })
 
   it('maps deleted-history overflow and the locked setter precondition to the public contract', async () => {

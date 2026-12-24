@@ -1,13 +1,14 @@
 import type { K8sGateway } from '../k8s.js'
+import type { CommunicationChannelAccessResult } from './communicationChannelAccess.js'
 import { lookupSlackSenderEmail } from './externalChannelIdentityService.js'
 import { lookupTeamsMemberEmail } from './teamsMemberLookup.js'
 import {
+  readSlackCommunicationChannelAccess,
   removeSlackAssociations,
-  userCanAccessSlackCommunicationChannel,
 } from './workflowApprovalMediumSlackVerificationService.js'
 import {
+  readTeamsCommunicationChannelAccess,
   removeTeamsAssociations,
-  userCanAccessTeamsCommunicationChannel,
 } from './workflowApprovalMediumTeamsVerificationService.js'
 
 /** The neutral identity key `(medium, providerScopeId, providerAccountId)`. */
@@ -36,6 +37,8 @@ export type ExternalChannelChannelAccessParams = {
   hostRef: string
   channelName: string
   channelNamespace: string
+  /** The workspace or tenant the message or the button came from. */
+  providerScopeId: string | null
 }
 
 /** The inputs of member 5 (`lookupSenderEmail`). */
@@ -56,7 +59,8 @@ export type ExternalChannelLookupContext = {
 }
 
 export type ExternalChannelLookupOutcome =
-  | { kind: 'failed' }
+  /** `retryAfterSeconds`: the wait the provider asked for, when it named one. */
+  | { kind: 'failed'; retryAfterSeconds?: number | null }
   | { kind: 'permission_missing' }
   | { kind: 'refused_unremembered' }
   | { kind: 'refused_remembered' }
@@ -78,7 +82,9 @@ export type ExternalChannelMediumAdapter = {
   medium: ExternalChannelMedium
   identityKey(input: ExternalChannelIdentityInput): ExternalChannelIdentityKey | null
   accountRowKey: ExternalChannelAccountRowKey
-  canAccessChannel(params: ExternalChannelChannelAccessParams): Promise<boolean>
+  readChannelAccess(
+    params: ExternalChannelChannelAccessParams
+  ): Promise<CommunicationChannelAccessResult>
   lookupSenderEmail(ctx: ExternalChannelLookupContext): Promise<ExternalChannelLookupOutcome>
   removeChannelAssociations(params: ExternalChannelRemoveChannelAssociationsParams): Promise<void>
   claimsReflessBindingsByRow: boolean
@@ -105,8 +111,8 @@ export const slackChannelMediumAdapter: ExternalChannelMediumAdapter = {
       return input.providerUserId
     },
   },
-  canAccessChannel(params) {
-    return userCanAccessSlackCommunicationChannel(params)
+  readChannelAccess(params) {
+    return readSlackCommunicationChannelAccess(params)
   },
   async lookupSenderEmail(ctx) {
     const scopeId = trimmed(ctx.providerWorkspaceId)
@@ -122,15 +128,17 @@ export const slackChannelMediumAdapter: ExternalChannelMediumAdapter = {
         ref: ctx.communicationChannelRef,
       },
       ctx.providerUserId,
-      scopeId
+      scopeId,
+      null
     )
     switch (outcome.kind) {
       case 'failed':
-        return { kind: 'failed' }
+        return { kind: 'failed', retryAfterSeconds: outcome.retryAfterSeconds }
       case 'permission_missing':
         return { kind: 'permission_missing' }
       case 'workspace_mismatch':
         return { kind: 'refused_unremembered' }
+      case 'sender_not_found':
       case 'external_team':
       case 'not_email_linkable':
       case 'no_email':
@@ -170,8 +178,8 @@ export const teamsChannelMediumAdapter: ExternalChannelMediumAdapter = {
       return objectId || null
     },
   },
-  canAccessChannel(params) {
-    return userCanAccessTeamsCommunicationChannel(params)
+  readChannelAccess(params) {
+    return readTeamsCommunicationChannelAccess(params)
   },
   lookupSenderEmail(ctx) {
     return lookupTeamsMemberEmail(ctx)

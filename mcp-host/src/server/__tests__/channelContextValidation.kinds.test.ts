@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { renderChannelContextBlock } from '../../agent/channelContext'
-import { isChannelContextNoticeKind, validateChannelContext } from '../channelContextValidation'
+import {
+  CHANNEL_MENTIONS_MAX,
+  CHANNEL_NAME_MAX_CODE_POINTS,
+  isChannelContextNoticeKind,
+  validateChannelContext,
+} from '../channelContextValidation'
 import { slackChannelContext } from './fixtures/channelContextBody'
 
 // The producer's lists come from channel-reader's source, and mcp-host's closed sets from
@@ -14,6 +19,7 @@ const CHANNEL_READER_CONTEXT_READ = resolve(
   __dirname,
   '../../../../channel-reader/src/slackContextRead.ts'
 )
+const CHANNEL_READER_NAMES = resolve(__dirname, '../../../../channel-reader/src/slackNames.ts')
 const MCP_HOST_VALIDATION = resolve(__dirname, '../channelContextValidation.ts')
 
 /** The text between `start` and the first `end` after it; throws when either is missing. */
@@ -42,6 +48,8 @@ function quotedLiterals(section: string, label: string): string[] {
 //                           (services/workflowApprovalNotificationDeliveryWorker.ts)
 //   approval_decision       control-api SLACK_NOTICE_MARKER_APPROVAL_DECISION
 //                           (routes/internal/workflowApprovalReader.ts)
+//   sender_notice           control-api SLACK_NOTICE_MARKER_SENDER_NOTICE
+//                           (routes/internal/workflowApprovalReader.ts)
 //   workflow_run_completed  channel-reader slackNoticeSections('workflow_run_completed', …)
 //                           in workflowApprovalNotificationFormatter.ts
 //   plugin_notification     channel-reader slackNoticeSections('plugin_notification', …)
@@ -54,6 +62,13 @@ const READER_AUTHORS = quotedLiterals(
   sourceSection(CHANNEL_READER_CONTEXT_READ, 'export type SlackContextAuthor =', '\n\n'),
   'channel-reader SlackContextAuthor'
 )
+// SlackMentionKind is SlackUserKind and more kinds, so both types are read.
+const READER_MENTION_KINDS = ['SlackUserKind', 'SlackMentionKind'].flatMap(name =>
+  quotedLiterals(
+    sourceSection(CHANNEL_READER_NAMES, `export type ${name} =`, '\n\n'),
+    `channel-reader ${name}`
+  )
+)
 const HOST_NOTICE_KINDS = quotedLiterals(
   sourceSection(MCP_HOST_VALIDATION, 'const NOTICE_KINDS: ReadonlySet', '])'),
   'mcp-host NOTICE_KINDS'
@@ -61,6 +76,10 @@ const HOST_NOTICE_KINDS = quotedLiterals(
 const HOST_AUTHORS = quotedLiterals(
   sourceSection(MCP_HOST_VALIDATION, 'const AUTHORS: ReadonlySet', '])'),
   'mcp-host AUTHORS'
+)
+const HOST_MENTION_KINDS = quotedLiterals(
+  sourceSection(MCP_HOST_VALIDATION, 'const MENTION_KINDS: ReadonlySet', '])'),
+  'mcp-host MENTION_KINDS'
 )
 
 // Every character of CHANNEL_CONTEXT_LINE_BREAK that JSON does not escape.
@@ -94,6 +113,19 @@ describe("mcp-host's closed sets match channel-reader's kinds", () => {
     expect([...HOST_AUTHORS].sort()).toEqual([...READER_AUTHORS].sort())
   })
 
+  it('MENTION_KINDS holds exactly the mention kinds channel-reader emits', () => {
+    expect([...HOST_MENTION_KINDS].sort()).toEqual([...READER_MENTION_KINDS].sort())
+  })
+
+  it('accepts as many mentions and as long a name as channel-reader sends at most', async () => {
+    const module = pathToFileURL(CHANNEL_READER_NAMES).href
+    const names = await import(/* @vite-ignore */ module)
+    expect(names.SLACK_MENTIONS_MAX).toBeGreaterThan(0)
+    expect(names.SLACK_NAME_MAX_CODE_POINTS).toBeGreaterThan(0)
+    expect(CHANNEL_MENTIONS_MAX).toBe(names.SLACK_MENTIONS_MAX)
+    expect(CHANNEL_NAME_MAX_CODE_POINTS).toBe(names.SLACK_NAME_MAX_CODE_POINTS)
+  })
+
   it.each(READER_AUTHORS)('accepts the author kind %s', author => {
     const fields: Record<string, unknown> = { author }
     if (author !== 'evenfire_notice') fields.noticeKind = undefined
@@ -110,7 +142,7 @@ describe('validateChannelContext: notice kinds', () => {
     )
     expect(validation.ok).toBe(true)
     if (!validation.ok) return
-    const block = renderChannelContextBlock(validation.value, 1_000_000)
+    const block = renderChannelContextBlock(validation.value, 1_000_000, [])
     expect(block).toContain(`evenfire_notice (${kind}) `)
   })
 

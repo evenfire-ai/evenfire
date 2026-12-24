@@ -30,7 +30,6 @@ vi.mock('../src/services/rateLimiterService.js', () => ({
 const directory = vi.hoisted(() => ({
   getTeamAgents: vi.fn(),
   getUserAgents: vi.fn(),
-  googleLoginData: vi.fn(),
   passwordLoginData: vi.fn(),
   requestProfilePasswordReset: vi.fn(async () => undefined),
 }))

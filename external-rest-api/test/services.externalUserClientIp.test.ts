@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  loginWithGoogle,
   loginWithPassword,
   logoutUserSession,
   renewUserSession,
@@ -23,26 +22,18 @@ describe('external-user client identity forwarding', () => {
     client.controlApiRequest.mockReset()
   })
 
-  it('sends no extra header from the four auth service calls', async () => {
+  it('sends no extra header from the three auth service calls', async () => {
     client.controlApiRequest
-      .mockResolvedValueOnce({ token: 'synthetic-google-session' })
       .mockResolvedValueOnce({ token: 'synthetic-password-session' })
       .mockResolvedValueOnce({ token: 'synthetic-renewed-session', expiresInSeconds: 3600 })
       .mockResolvedValueOnce({ revoked: true })
 
-    await loginWithGoogle({ idToken: 'synthetic-google-id-token' })
     await loginWithPassword('user@example.invalid', 'synthetic-password', 'v2')
     await renewUserSession('synthetic-session-token')
     await logoutUserSession('synthetic-session-token')
 
     expect(client.controlApiRequest).toHaveBeenNthCalledWith(
       1,
-      'POST',
-      '/external/auth/google-login',
-      { body: { idToken: 'synthetic-google-id-token' } }
-    )
-    expect(client.controlApiRequest).toHaveBeenNthCalledWith(
-      2,
       'POST',
       '/external/auth/password-login',
       {
@@ -54,13 +45,13 @@ describe('external-user client identity forwarding', () => {
       }
     )
     expect(client.controlApiRequest).toHaveBeenNthCalledWith(
-      3,
+      2,
       'POST',
       '/external/auth/session/renew',
       { userSessionToken: 'synthetic-session-token' }
     )
     expect(client.controlApiRequest).toHaveBeenNthCalledWith(
-      4,
+      3,
       'POST',
       '/external/auth/session/logout',
       { userSessionToken: 'synthetic-session-token' }

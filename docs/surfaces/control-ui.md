@@ -126,22 +126,22 @@ caveat to the heading: the `GlobalFileSystem` CRD itself is applied out of band
 (kustomize), and the Global File System screen only manages the brokered gfs
 resources and grants inside it — it never writes that CR.
 
-| Sidebar label         | Route                                                                                    | CRD / control-api resource                            |
-| --------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Users & Teams         | `/users-and-teams/users`                                                                 | users/teams (non-CRD)                                 |
-| Agents                | `/agents`                                                                                | `Host` (plus a private `Context` created per agent)   |
-| Marketplace           | `/marketplace/connectors`; your org's entries and credentials under `/marketplace/org/*` | registry (non-CRD)                                    |
-| Installed Connectors  | `/connectors`                                                                            | `McpServer`                                           |
-| Installed Plugins     | `/plugins`                                                                               | `WorkflowRecipe`                                      |
-| Installed Guardrails  | `/guardrails`                                                                            | `LlmHook`                                             |
-| Files                 | `/agent-files`                                                                           | `SharedFileSystem`                                    |
-| Files › EvenDrive     | `/global-file-system`                                                                    | gfs resources & grants (non-CRD)                      |
-| Files › Agent Outputs | `/agent-outputs/recipe-artifacts`                                                        | outputs (non-CRD)                                     |
-| External Channels     | `/external-channels`                                                                     | `CommunicationChannel`                                |
-| LLM Models            | `/llm-models`, `/llm-models/discovery`                                                   | tabbed model allowlist and discovery review (non-CRD) |
-| Secrets               | `/secrets/llm`                                                                           | secrets (non-CRD)                                     |
-| Cost & Usage          | `/cost-and-usage/usage`, `/cost-and-usage/llm-prices`, `/cost-and-usage/token-budgets`   | cost (non-CRD)                                        |
-| Settings              | `/settings/ui`                                                                           | settings (non-CRD)                                    |
+| Sidebar label         | Route                                                                                          | CRD / control-api resource                                       |
+| --------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Users & Teams         | `/users-and-teams/users`                                                                       | users/teams (non-CRD)                                            |
+| Agents                | `/agents`                                                                                      | `Host` (plus a private `Context` created per agent)              |
+| Marketplace           | `/marketplace/connectors`; your org's entries and credentials under `/marketplace/org/*`       | registry (non-CRD)                                               |
+| Installed Connectors  | `/connectors`                                                                                  | `McpServer`                                                      |
+| Installed Plugins     | `/plugins`                                                                                     | `WorkflowRecipe`                                                 |
+| Installed Guardrails  | `/guardrails`                                                                                  | `LlmHook`                                                        |
+| Files                 | `/agent-files`                                                                                 | `SharedFileSystem`                                               |
+| Files › EvenDrive     | `/global-file-system`                                                                          | gfs resources & grants (non-CRD)                                 |
+| Files › Agent Outputs | `/agent-outputs/recipe-artifacts`                                                              | outputs (non-CRD)                                                |
+| External Channels     | `/external-channels`, `/external-channels/<name>/people`, `/external-channels/<name>/refusals` | `CommunicationChannel`; People and Refusals page data is non-CRD |
+| LLM Models            | `/llm-models`, `/llm-models/discovery`                                                         | tabbed model allowlist and discovery review (non-CRD)            |
+| Secrets               | `/secrets/llm`                                                                                 | secrets (non-CRD)                                                |
+| Cost & Usage          | `/cost-and-usage/usage`, `/cost-and-usage/llm-prices`, `/cost-and-usage/token-budgets`         | cost (non-CRD)                                                   |
+| Settings              | `/settings/ui`                                                                                 | settings (non-CRD)                                               |
 
 Contexts no longer have their own screen: the agent wizard creates a private
 `Context` per agent, connector installs create their own private access scope,
@@ -151,6 +151,89 @@ section (`/traces/*`) exists but is hidden from the sidebar.
 
 Secret **values are write-only from the UI**: the Secrets screen lets an
 admin create or replace a value, but never displays one back.
+
+## Refused messages
+
+When a Slack, Teams or Telegram channel refuses a message because of its
+sender, Evenfire stores the message for the operator. To see the refused
+messages of a channel, open **External Channels**, then the row menu of the
+channel, then **Refusals** (`/external-channels/<name>/refusals`). The person
+gets the same answer as before. It can arrive later, because Evenfire stores the
+message first.
+
+The page has two tables:
+
+- **Refused messages by day**: how many messages the channel refused on each
+  UTC day of the last 30, by reason. A channel that uses several providers has
+  one row per day and provider. A Slack message that is edited and refused again
+  counts again, and has its own row in the other table.
+- **Refused messages**: the newest 200, with the time, the account in Slack,
+  Teams or Telegram, the Evenfire user, the conversation, the reason and the
+  text. **Evenfire user** is the person who has that account now, or the one
+  that the last lookup by email matched. It is not a record of who had the
+  account when the message was refused.
+
+### What is stored, and who can read it
+
+Every Control UI administrator can read the refused messages of every channel.
+The text can contain personal data:
+
+- Messages of guests, of external people and of private chats with the bot are
+  included.
+- Only the first 300 characters of each message are stored, as Evenfire
+  received them. A Teams message arrives in one line, without the mention of the
+  bot; other people it mentions stay as `@Name`. Nothing is filtered: a password
+  that someone types in those characters is stored too, and so is a link code
+  that is not sent exactly as its page shows it. The text is not written to the
+  logs.
+- A Slack message forwarded without a comment is stored with the text that the
+  other person wrote, under the account that forwarded it.
+- A message that does not name the bot is stored when the bot would have
+  answered it. This covers every message of a person without access in a
+  Telegram group whose **Reply behavior** is **All messages**, and every reply
+  of such a person in a Slack or Teams thread that the bot follows alone.
+- Attachments and their names are not stored. A message with attachments and no
+  text is listed as **No text**.
+
+Messages are kept for 30 days and then deleted. Control API deletes the expired
+ones when it starts and then every `USAGE_RETENTION_INTERVAL_MS`, 24 hours by
+default.
+Deleting the channel in Control UI deletes its refused messages too. When a
+channel is deleted with `kubectl`, or that cleanup fails, they stay in the
+database until they expire, but no page shows them: a new channel with the same
+name starts with an empty list.
+
+These are not listed:
+
+- Telegram messages that the bot ignores before Evenfire checks who sent them:
+  messages in a private chat or a group that is not one of the channel's
+  conversations, and messages of a sender who is missing from the `userIds` of
+  the conversation, when the manifest of the channel sets them.
+- Button presses. A press on a Teams card that Evenfire did not send can arrive
+  as a message, and is then listed.
+- Messages refused before the release that added the page.
+- Messages above the daily limit. A channel stores about 1,000 refused messages
+  per UTC day, over all its providers: messages refused at the same moment can
+  pass the limit by a few. The page marks a day that reached the limit.
+- A message that could not be stored, for example because the database did not
+  answer. Control API logs a warning without the text.
+
+### What each reason means and where to fix it
+
+| Reason                          | What it means                                                                                                                                                                                        | Where to fix it                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sender not linked               | The account is not linked to an Evenfire user.                                                                                                                                                       | The person links it with a code in the Profile UI, page **Social channels**: [Slack](../how-to/connect-slack.md#confirm-your-slack-identity), [Teams](../how-to/connect-teams.md#confirm-your-teams-identity), [Telegram](../how-to/connect-telegram.md#confirm-your-telegram-identity). Slack and Teams also link by email: compare **Primary email** in **Users & Teams**, on the person's page, with the email of the account. |
+| Agent not assigned              | The person does not have the agent of the channel, directly or through a team.                                                                                                                       | **Users & Teams**: on the person's page, tab **Agents**, **Grant agent**; or on a team's page, tab **Agents**, **Add agent**.                                                                                                                                                                                                                                                                                                     |
+| Not in the channel's list       | The person has the agent, but the channel is for **Only selected members and teams** and its list names neither the person nor one of their teams.                                                   | **External Channels**: open the channel, step **Access**, and add the person or a team of theirs.                                                                                                                                                                                                                                                                                                                                 |
+| Excluded                        | The person is excluded from this Slack workspace or Teams tenant, from Telegram, or from every external channel. When the exclusion ended their link, the page shows the account and not the person. | If the person should have access again, revert the exclusion: [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels), **Let the person in again**. An account that an administrator removed before this feature can be refused without an exclusion in that list: exclude the person, then revert that exclusion.                                                   |
+| No access                       | The person may not use the channel, and Evenfire could not tell which of the three reasons above applies.                                                                                            | Check the three places above.                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Email lookup failed             | Evenfire could not read the sender's email from Slack or Teams, or lookups through the channel are paused after a failure.                                                                           | If it repeats, check the credentials of the channel: **External Channels**, open the channel, step **Provider**.                                                                                                                                                                                                                                                                                                                  |
+| Missing users:read.email        | The Slack app does not have the `users:read.email` scope, so nobody new is linked by email.                                                                                                          | [Turn on email linking](../how-to/connect-slack.md#turn-on-email-linking), or leave the scope out and let people link with a code. The page of the channel shows the notice "Email linking is off" while the scope is missing.                                                                                                                                                                                                    |
+| Conversation not in the channel | The person has a linked Telegram account, but the conversation was removed from the channel a moment before.                                                                                         | Someone who can use the channel sends a `/verify` code in that conversation. The confirmed ones are listed on the page of the channel, step **Provider**, under **Confirmed conversations**.                                                                                                                                                                                                                                      |
+| Bot handle does not match       | The message came through a Telegram bot whose username is not the one set in the channel.                                                                                                            | **External Channels**: open the channel, step **Provider**, and set **Telegram bot handle** to the bot whose token is saved.                                                                                                                                                                                                                                                                                                      |
+
+A reason that has no label is shown as its code. A refused message stays listed
+with its first reason, also when the same message is accepted later.
 
 ## How it is wired
 

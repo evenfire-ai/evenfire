@@ -13,6 +13,7 @@ import type {
   SlackContextSendersRequest,
   SlackContextSendersResult,
 } from './slackContextRead'
+import type { SlackMention } from './slackNames'
 import type { TraceContextV1 } from './traceContext'
 import { Message, ProviderIdentity } from './types'
 import type {
@@ -20,6 +21,7 @@ import type {
   ChannelAttachmentIngestError,
   ChannelAttachmentIngestMetadataV1,
   ChannelAttachmentReceiptV1,
+  ProviderMessageCopy,
   ProviderTargetIdentity,
   UnresolvedNoticeReason,
 } from './types'
@@ -45,8 +47,14 @@ export interface OutgoingMessage {
   replyThreadId?: string | null
   channelAttachmentIds?: string[]
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
-  /** Slack mention hand-offs only: the context read's body (PR11). */
+  /** Slack only, when the hand-off read its thread or channel: the read's body (PR11). */
   channelContext?: SlackChannelContextV1
+  /** Slack only: the sender's label (`Message.senderName`). */
+  senderName?: string
+  /** Slack only: `content` with its mentions as names, when it differs (`Message.readableContent`). */
+  readableContent?: string
+  /** Slack only: what the mentions of `readableContent` are, when it has any by name (`Message.mentions`). */
+  mentions?: SlackMention[]
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
   traceContext?: TraceContextV1
@@ -210,7 +218,9 @@ export type SlackLinkSessionConfirmResponse =
  * each one through as a 409. Any other non-ok answer (any other control-api 5xx, a
  * dynamic error text, mcp-host's own texts and statuses) leaves the outcome
  * unknown. Codes the chain returns only for another medium are not here:
- * channel-reader always confirms with `medium: 'slack'`.
+ * channel-reader always confirms with `medium: 'slack'`. The tests of
+ * control-api and channel-reader compare this set and the Teams one with
+ * `tests/contracts/link-session-refusal-codes.json`.
  */
 export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
   new Set([
@@ -227,6 +237,37 @@ export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.free
     'invalid_communication_channel_ref',
     'slack_target_not_ready',
     'slack_target_not_found',
+    'communication_channel_not_found',
+    'channel_host_not_allowed',
+    'link_session_rate_limited',
+    'rate_limit_unavailable',
+    'Too Many Requests',
+  ])
+)
+
+/**
+ * The same codes for a Teams confirm: the ones that name Slack are replaced by
+ * their Teams counterparts, and `invalid_provider_directory_user_id` and
+ * `teams_directory_id_missing` are added. As for Slack, any other non-ok answer
+ * leaves the outcome unknown.
+ */
+export const TEAMS_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
+  new Set([
+    'teams_tenant_id_required',
+    'invalid_provider_directory_user_id',
+    'teams_directory_id_missing',
+    'provider_channel_id_required',
+    'communication_channel_ref_required',
+    'invalid_nonce',
+    'link_session_not_found',
+    'link_session_consumed',
+    'link_session_expired',
+    'link_session_workspace_mismatch',
+    'link_session_channel_mismatch',
+    'medium_identity_already_bound',
+    'invalid_communication_channel_ref',
+    'teams_target_not_ready',
+    'teams_target_not_found',
     'communication_channel_not_found',
     'channel_host_not_allowed',
     'link_session_rate_limited',
@@ -569,6 +610,9 @@ export class RPCClient {
         ? { attachmentIngestErrors: message.attachmentIngestErrors }
         : {}),
       ...(message.channelContext ? { channelContext: message.channelContext } : {}),
+      ...(message.senderName ? { senderName: message.senderName } : {}),
+      ...(message.readableContent ? { readableContent: message.readableContent } : {}),
+      ...(message.mentions && message.mentions.length > 0 ? { mentions: message.mentions } : {}),
       metadata: message.rawData,
       ...(message.providerIdentity ? { providerIdentity: message.providerIdentity } : {}),
       ...(options?.traceContext ? { traceContext: options.traceContext } : {}),
@@ -665,8 +709,13 @@ export class RPCClient {
    * Ask mcp-host whether this sender may use the agent here. `noticeReason` says
    * why an 'unresolved' sender was refused. It is absent when mcp-host sends
    * none, as older versions do, or a value this version does not know.
+   * `message` is the copy an operator sees when the sender is refused; `null` sends
+   * none.
    */
-  async authorizeProviderMessage(identity: ProviderIdentity): Promise<{
+  async authorizeProviderMessage(
+    identity: ProviderIdentity,
+    message: ProviderMessageCopy | null
+  ): Promise<{
     authorized: boolean
     reason?: 'unresolved' | 'error'
     noticeReason?: UnresolvedNoticeReason
@@ -680,7 +729,7 @@ export class RPCClient {
           channelId: identity.providerChannelId,
           sender: identity.providerUserId,
         }),
-        body: JSON.stringify({ providerIdentity: identity }),
+        body: JSON.stringify({ providerIdentity: identity, ...(message ? { message } : {}) }),
       })
       if (!response.ok) {
         console.warn(
@@ -1243,13 +1292,15 @@ export class RPCClient {
         ...(body.account !== undefined ? { account: body.account } : {}),
       }
     }
+    const error =
+      body && typeof body === 'object' && 'error' in body && body.error
+        ? String(body.error)
+        : `teams_verification_failed_${response.status}`
     return {
       ok: false,
-      error:
-        body && typeof body === 'object' && 'error' in body && body.error
-          ? String(body.error)
-          : `teams_verification_failed_${response.status}`,
-      refused: response.status === 409,
+      error,
+      // As for Slack: a refusal is a 409 carrying one of the chain's refusal codes.
+      refused: response.status === 409 && TEAMS_LINK_SESSION_REFUSAL_CODES.has(error),
     }
   }
 

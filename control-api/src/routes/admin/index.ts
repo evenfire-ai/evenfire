@@ -5,6 +5,7 @@ import { createAdminBudgetsRouter } from './budgets.js'
 import { createAdminCodexSubscriptionRouter } from './codexSubscription.js'
 import { createAdminContextRouter } from './context.js'
 import { createAdminControlAdminsRouter } from './controlAdmins.js'
+import { createAdminExternalChannelPeopleRouter } from './externalChannelPeople.js'
 import { createAdminHostArtifactsRouter } from './hostArtifacts.js'
 import { createAdminHostEnvRouter } from './hostEnv.js'
 import { createAdminHostsOverviewRouter } from './hostsOverview.js'
@@ -34,12 +35,13 @@ export function createAdminRouter(gateway: K8sGateway): Router {
   const router = Router()
   router.use(createAdminSubscriptionCapabilitiesRouter())
   router.use(createAdminHostsOverviewRouter(gateway))
-  router.use(createAdminControlAdminsRouter())
+  router.use(createAdminControlAdminsRouter(gateway))
   router.use(createAdminHostArtifactsRouter(gateway))
   router.use(createAdminHostEnvRouter(gateway))
   router.use(createAdminOutputsRouter(gateway))
   router.use(createAdminSecretsRouter(gateway))
   router.use(createAdminResourcesRouter(gateway))
+  router.use(createAdminExternalChannelPeopleRouter(gateway))
   router.use(createAdminRecipesRouter(gateway))
   router.use(createAdminRecipeOauthRouter(gateway))
   router.use(createAdminRemoteMcpRouter(gateway))
@@ -51,7 +53,7 @@ export function createAdminRouter(gateway: K8sGateway): Router {
   router.use(createAdminUsersRouter(gateway))
   router.use(createAdminTeamsRouter(gateway))
   router.use(createAdminContextRouter())
-  router.use(createAdminAgentsRouter())
+  router.use(createAdminAgentsRouter(gateway))
   router.use(createAdminPersonalizationRouter(gateway))
   router.use(createAdminPluginWorkloadSdkRouter({ gateway }))
   router.use(createAdminUsageRouter())

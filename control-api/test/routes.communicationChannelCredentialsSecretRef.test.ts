@@ -6,19 +6,24 @@ import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
 
-// The channel delete disables the channel's account rows in the database;
-// these route tests have no database, so the service is replaced and its call
-// asserted where the delete succeeds.
+// The channel delete disables the channel's account rows and deletes its
+// refused messages in the database; these route tests have no database, so the
+// services are replaced and their calls asserted where the delete succeeds.
 const identityMocks = vi.hoisted(() => ({
   disableCommunicationChannelAccounts: vi.fn(),
 }))
 vi.mock('../src/services/externalChannelIdentityService.js', () => identityMocks)
+const refusedMessagesMocks = vi.hoisted(() => ({
+  deleteRefusedMessagesOfChannel: vi.fn(),
+}))
+vi.mock('../src/services/externalChannelRefusedMessages.js', () => refusedMessagesMocks)
 
 const gatewayMock = {
   createResource: vi.fn(),
   deleteResource: vi.fn(),
   getResource: vi.fn(),
   updateResource: vi.fn(),
+  mutateResource: vi.fn(),
   createSecret: vi.fn(),
   mergeSecret: vi.fn(),
   removeSecretKey: vi.fn(),
@@ -90,6 +95,7 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
     identityMocks.disableCommunicationChannelAccounts.mockReset().mockResolvedValue(0)
+    refusedMessagesMocks.deleteRefusedMessagesOfChannel.mockReset().mockResolvedValue(0)
     // Every call succeeds, so a request that a route fails to refuse ends in 200 or 201.
     gatewayMock.getResource.mockResolvedValue(storedChannel(BARE_SPEC))
     gatewayMock.getSecret.mockImplementation(async (name: string) => ({
@@ -110,6 +116,7 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
         spec: body.spec,
       })
     )
+    gatewayMock.mutateResource.mockResolvedValue({})
     gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
     gatewayMock.createSecret.mockResolvedValue({ name: OWN, ...IDENTITY })
     gatewayMock.mergeSecret.mockResolvedValue({})
@@ -385,6 +392,9 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
         'channels/foo'
       )
+      expect(refusedMessagesMocks.deleteRefusedMessagesOfChannel).toHaveBeenCalledExactlyOnceWith(
+        'uid-foo'
+      )
       expect(warn).toHaveBeenCalledTimes(1)
       expect(warn).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -394,6 +404,21 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
           reason: 'foreign-credentials-secret-ref',
         }),
         CLEANUP_SKIPPED
+      )
+    })
+
+    it('answers 200 and logs the error when the cleanup of the refused messages fails', async () => {
+      vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+      const error = vi.spyOn(adminResourcesLogger, 'error').mockImplementation(() => undefined)
+      const err = new Error('fixture: the database is gone')
+      refusedMessagesMocks.deleteRefusedMessagesOfChannel.mockRejectedValueOnce(err)
+
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo`)
+
+      expect(res.status).toBe(200)
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        { communicationChannelRef: 'channels/foo', err },
+        'CommunicationChannel delete succeeded but the cleanup of its refused messages failed'
       )
     })
 
@@ -429,6 +454,9 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
     expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
       'channels/foo'
     )
+    expect(refusedMessagesMocks.deleteRefusedMessagesOfChannel).toHaveBeenCalledExactlyOnceWith(
+      'uid-foo'
+    )
     expect(warn).not.toHaveBeenCalled()
   })
 
@@ -448,7 +476,7 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       expect.soft(res.status).toBe(409)
       expectChannelRead()
       expectNoSecretCall()
-      expect(gatewayMock.updateResource).not.toHaveBeenCalled()
+      expect(gatewayMock.mutateResource).not.toHaveBeenCalled()
       expect(res.body.code).toBe(FOREIGN_REF_CODE)
       expect(res.body.error).toContain(OWN_REF_TEXT)
     })
@@ -517,12 +545,16 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       expect(gatewayMock.createSecret).toHaveBeenCalledWith(
         expect.objectContaining({ name: OWN, namespace: 'channels', stringData: ENVELOPE })
       )
-      expect(gatewayMock.updateResource).toHaveBeenCalledWith(
+      expect(gatewayMock.mutateResource).toHaveBeenCalledExactlyOnceWith(
         'communicationchannels',
         'foo',
-        { spec: { ...BARE_SPEC, credentialsSecretRef: { name: OWN } } },
+        expect.any(Function),
         'channels'
       )
+      const mutate = gatewayMock.mutateResource.mock.calls[0]![2]
+      expect(mutate(storedChannel({ ...BARE_SPEC, ...storedRef }))).toEqual({
+        spec: { ...BARE_SPEC, credentialsSecretRef: { name: OWN } },
+      })
     })
 
     it('credential key DELETE answers 404', async () => {

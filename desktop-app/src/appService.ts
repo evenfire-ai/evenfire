@@ -3057,44 +3057,6 @@ export class AppService {
     })
   }
 
-  async googleLogin(idToken: string): Promise<SessionState> {
-    let loginRequest: ReturnType<AuthClient['googleLogin']> | undefined
-    let registered = false
-    try {
-      const sessionGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
-        const sessionGeneration = ++this.sessionGeneration
-        this.interactiveLoginAttempts += 1
-        registered = true
-        return sessionGeneration
-      })
-
-      await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
-      const binding = await this.withNativeAuthEnvironmentCommit(async () => {
-        this.assertSessionGeneration(sessionGeneration)
-        return this.captureAuthEnvironmentBinding()
-      })
-      const dispatch = await this.withNativeAuthEnvironmentCommit(async () => {
-        this.assertSessionGeneration(sessionGeneration)
-        this.assertAuthEnvironmentBinding(binding)
-        return { request: this.authClient.googleLogin(idToken) }
-      })
-      loginRequest = dispatch.request
-      if (!loginRequest) throw new Error('Google login request was not dispatched')
-      const result = await loginRequest
-      return await this.withNativeAuthEnvironmentCommit(async () => {
-        this.assertSessionGeneration(sessionGeneration)
-        this.assertAuthEnvironmentBinding(binding)
-        const session = await this.installAuthenticatedLogin(result, sessionGeneration)
-        this.refreshActiveProfileOrigin()
-        return session
-      })
-    } finally {
-      if (registered) {
-        await this.withNativeAuthEnvironmentCommit(() => this.settleInteractiveLoginAttempt())
-      }
-    }
-  }
-
   /**
    * The settle step of an interactive login (D11). Its caller runs it inside an owner op, once
    * per registered attempt. The last attempt to settle while signed out commits a pending
@@ -3486,7 +3448,7 @@ export class AppService {
    * D11: the acceptance op counts the redeem as an interactive login when it begins it, so setup,
    * the handoff and a restore wait for it as they wait for a password login. Once the install op
    * has run, or the redeem has failed, the `finally` settles the count in its own owner op, as
-   * Google and password login do. A link that redeems nothing is never counted or settled.
+   * password login does. A link that redeems nothing is never counted or settled.
    */
   private async completeDesktopLogin(attemptId: number, link: DesktopLoginLink): Promise<void> {
     const login = { counted: false }
