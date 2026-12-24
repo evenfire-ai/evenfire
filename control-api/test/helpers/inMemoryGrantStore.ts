@@ -265,6 +265,14 @@ export class InMemoryGrantStore {
       return { rows: [...teams].map(id => ({ id, name: id, role: 'member' })) }
     }
 
+    // No request of the model excludes a person from the external channels.
+    if (
+      /^SELECT id, scope_kind .* FROM external_channel_exclusions WHERE user_id = \$1 /.test(sql)
+    ) {
+      await this.beforeStatement('read')
+      return { rows: [] }
+    }
+
     // The setters.
     if (/^SELECT pg_advisory_xact_lock\(hashtext\(\$1\)::bigint\)$/.test(sql)) {
       await this.lock(inTransaction(), `advisory ${String(values[0])}`, 'exclusive')

@@ -3,6 +3,11 @@ import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
+import {
+  isExcludedFrom,
+  isExcludedTelegramAccount,
+  readActiveExclusions,
+} from './externalChannelExclusions.js'
 import { upsertVerifiedTelegramAccount } from './workflowApprovalMediumTelegramAccountService.js'
 import {
   dedupeProviderTargets,
@@ -100,6 +105,22 @@ function validateChallengeCodeForUpdate(
   return { ok: true }
 }
 
+// Call it after loadPendingChallengeForUpdate: that locks the member's `users`
+// row, so an exclusion of the member either is read here or waits for this
+// transaction. There is no lock per Telegram account: an exclusion of another
+// member who linked the account can commit right after this read.
+async function isExcludedFromTelegram(
+  db: DbClient,
+  userId: string,
+  providerUserId: string
+): Promise<boolean> {
+  const exclusions = await readActiveExclusions(db, userId)
+  return (
+    isExcludedFrom(exclusions, { medium: 'telegram', providerScopeId: null }) ||
+    (await isExcludedTelegramAccount(db, providerUserId))
+  )
+}
+
 async function validateChallengeBeforeAssociation(params: {
   challengeId: string
   identity: TelegramIdentity
@@ -109,6 +130,10 @@ async function validateChallengeBeforeAssociation(params: {
     if (!row) return { ok: false, error: 'challenge_not_found' }
     const valid = validateChallengeCodeForUpdate(row)
     if (!valid.ok) return valid
+    // The answer of a member without access to the channel.
+    if (await isExcludedFromTelegram(db, row.userId, params.identity.providerUserId)) {
+      return { ok: false, error: 'telegram_target_not_found' }
+    }
     const existing = await db.query(
       `SELECT id
          FROM workflow_approval_medium_accounts
@@ -142,6 +167,10 @@ async function consumeChallengeAfterAssociation(params: {
     if (!row) return { ok: false, error: 'challenge_not_found' }
     const valid = validateChallengeCodeForUpdate(row)
     if (!valid.ok) return valid
+    // Again: an exclusion can commit while the channel association is written.
+    if (await isExcludedFromTelegram(db, row.userId, params.identity.providerUserId)) {
+      return { ok: false, error: 'telegram_target_not_found' }
+    }
     const account = await upsertVerifiedTelegramAccount(
       db,
       row.userId,

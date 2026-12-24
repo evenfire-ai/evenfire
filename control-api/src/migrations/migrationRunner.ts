@@ -5,6 +5,7 @@ import { OIDC_MEMBER_LINK_MIGRATION } from '../oidc/memberLinkSchema.js'
 import { SESSION_CATALOG_MIGRATION } from '../services/sessionCatalog/sessionCatalogSchema.js'
 import { COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION } from './communicationChannelThreadParticipation.js'
 import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from './deliveryClaimedMedium.js'
+import { EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION } from './externalChannelExclusions.js'
 import { EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION } from './externalChannelLinkRevalidation.js'
 import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from './externalChannelRememberedSenders.js'
 import { GOVERNED_TRACE_RETENTION_MIGRATION } from './governedTraceRetention.js'
@@ -104,6 +105,7 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
   WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
   EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
+  EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {

@@ -181,7 +181,15 @@ export async function listTelegramApprovalTargets(params: {
   const items = channels
     .flatMap(channel => {
       const target = projectTarget(channel)
-      if (!target || checkCommunicationChannelAccess(channel.spec, subject) !== null) return []
+      if (
+        !target ||
+        checkCommunicationChannelAccess(channel.spec, subject, {
+          medium: 'telegram',
+          providerScopeId: null,
+        }) !== null
+      ) {
+        return []
+      }
       return [target]
     })
     .sort(
@@ -201,7 +209,12 @@ export async function telegramProviderEventTargetFromChannel(params: {
   const target = projectTarget(params.channel)
   if (!target) throw new Error('telegram_target_not_ready')
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  if (checkCommunicationChannelAccess(params.channel.spec, subject) !== null) {
+  if (
+    checkCommunicationChannelAccess(params.channel.spec, subject, {
+      medium: 'telegram',
+      providerScopeId: null,
+    }) !== null
+  ) {
     throw new Error('telegram_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('telegram_target_not_found')
@@ -242,7 +255,12 @@ export async function userCanAccessTelegramCommunicationChannel(params: {
   const target = projectTarget(channel)
   if (!target || target.agentName !== params.hostRef) return false
   const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  return checkCommunicationChannelAccess(channel.spec, subject) === null
+  return (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'telegram',
+      providerScopeId: null,
+    }) === null
+  )
 }
 
 export async function createTelegramProviderEventChallenge(params: {
