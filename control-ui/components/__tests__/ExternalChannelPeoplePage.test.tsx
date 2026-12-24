@@ -385,18 +385,16 @@ describe('ExternalChannelPeoplePage', () => {
       table: linkedTable,
       columns: 5,
       items: [person(), person({ providerWorkspaceId: 'T0OTHER' })],
-      empty: 'No linked people in this channel.',
     },
     {
       kind: 'unlinked-senders' as const,
       table: sendersTable,
       columns: 4,
       items: [sender(), sender({ providerWorkspaceId: 'T0OTHER' })],
-      empty: 'No unlinked senders recorded in the last 30 days.',
     },
   ])(
     'spans the whole table of $kind in every state without rows',
-    async ({ kind, table, columns, items, empty }) => {
+    async ({ kind, table, columns, items }) => {
       const page = render(<ExternalChannelPeoplePage />)
       const spanned = () => {
         const [cell, ...others] = within(table()).getAllByRole('cell')
@@ -418,7 +416,7 @@ describe('ExternalChannelPeoplePage', () => {
       navigation.name = 'support-bot'
       page.rerender(<ExternalChannelPeoplePage />)
       await answer(read(kind, 3), 200, { items: [], more: false })
-      expect(within(table()).getByText(empty)).toBeInTheDocument()
+      expect(within(table()).getByText('No data')).toBeInTheDocument()
       expect(spanned()).toEqual([columns, columns])
     }
   )
@@ -437,7 +435,7 @@ describe('ExternalChannelPeoplePage', () => {
       )
     ).toBeInTheDocument()
     expect(within(linkedTable()).getByText('Person One')).toBeInTheDocument()
-    expect(within(sendersTable()).getByText(/^No unlinked senders recorded/)).toBeInTheDocument()
+    expect(within(sendersTable()).getByText('No data')).toBeInTheDocument()
   })
 
   it('opens the linked accounts of a linked person and of a matched user', async () => {

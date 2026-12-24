@@ -52,7 +52,7 @@ export function LinkedPeopleTable({ state }: LinkedPeopleTableProps) {
                 message={`Could not load linked people: ${state.message}`}
               />
             ) : people.length === 0 ? (
-              <TableStateRow colSpan={COLUMN_COUNT} message="No linked people in this channel." />
+              <TableStateRow colSpan={COLUMN_COUNT} />
             ) : (
               people.map(person => (
                 <TableRow

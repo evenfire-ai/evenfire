@@ -44,7 +44,7 @@ describe('UserApprovalMediumsTable state rows', () => {
       table.getByRole('status', { name: 'Loading accounts with a conversation…' })
     ).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
-    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
+    expect(table.queryByText('No data')).not.toBeInTheDocument()
   })
 
   it('shows the empty state row when the user has no account with a conversation', () => {
@@ -52,7 +52,7 @@ describe('UserApprovalMediumsTable state rows', () => {
 
     const table = within(screen.getByRole('table'))
     expect(table.getByRole('columnheader', { name: 'Account' })).toBeInTheDocument()
-    expect(table.getByText('No accounts with a conversation.')).toBeInTheDocument()
+    expect(table.getByText('No data')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
     expect(table.queryByRole('status')).not.toBeInTheDocument()
   })
@@ -64,7 +64,7 @@ describe('UserApprovalMediumsTable state rows', () => {
     expect(table.getByText('Preferred')).toBeInTheDocument()
     expect(table.getByText('slack')).toBeInTheDocument()
     expect(table.queryByRole('status')).not.toBeInTheDocument()
-    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
+    expect(table.queryByText('No data')).not.toBeInTheDocument()
   })
 
   it.each([
@@ -103,7 +103,7 @@ describe('UserApprovalMediumsTable state rows', () => {
       table.getByRole('alert', { name: 'Could not load accounts with a conversation.' })
     ).toHaveTextContent('Could not load accounts with a conversation.')
     expect(table.getAllByRole('row')).toHaveLength(2)
-    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
+    expect(table.queryByText('No data')).not.toBeInTheDocument()
     expect(table.queryByRole('status')).not.toBeInTheDocument()
   })
 
@@ -115,7 +115,7 @@ describe('UserApprovalMediumsTable state rows', () => {
     expect(table.getByText('slack')).toBeInTheDocument()
     expect(table.queryByRole('alert')).not.toBeInTheDocument()
     expect(table.queryByRole('status')).not.toBeInTheDocument()
-    expect(table.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
+    expect(table.queryByText('No data')).not.toBeInTheDocument()
     expect(
       table.queryByText('Could not load accounts with a conversation.')
     ).not.toBeInTheDocument()

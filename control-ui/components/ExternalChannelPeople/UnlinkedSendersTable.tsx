@@ -88,10 +88,7 @@ export function UnlinkedSendersTable({ state, notice }: UnlinkedSendersTableProp
                 message={`Could not load senders without a link: ${state.message}`}
               />
             ) : senders.length === 0 ? (
-              <TableStateRow
-                colSpan={COLUMN_COUNT}
-                message="No unlinked senders recorded in the last 30 days."
-              />
+              <TableStateRow colSpan={COLUMN_COUNT} />
             ) : (
               senders.map(sender => (
                 <tr

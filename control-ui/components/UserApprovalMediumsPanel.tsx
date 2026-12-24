@@ -220,7 +220,7 @@ export function UserApprovalMediumsPanel({
                   message="Could not load identities without a conversation."
                 />
               ) : identities.length === 0 ? (
-                <TableStateRow colSpan={4} message="No identities without a conversation." />
+                <TableStateRow colSpan={4} />
               ) : (
                 identities.map(identity => (
                   <tr key={identity.id}>
@@ -266,7 +266,7 @@ export function UserApprovalMediumsPanel({
               ) : loadFailed && endedIdentities.length === 0 ? (
                 <TableStateRow colSpan={3} kind="error" message="Could not load ended links." />
               ) : endedIdentities.length === 0 ? (
-                <TableStateRow colSpan={3} message="No ended links." />
+                <TableStateRow colSpan={3} />
               ) : (
                 endedIdentities.map(identity => (
                   <tr key={identity.id}>
