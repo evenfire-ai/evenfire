@@ -22,6 +22,7 @@ import {
 } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { MODES_CARD_TITLE, MODE_LABELS } from '../../app/constants/approvals'
 import { type HostResource, formatApiError } from '../../lib/api'
 import { NATIVE_TOOLS } from '../../lib/approvalNativeTools'
 import { CRON_MANAGE_CONDITIONS } from '../../lib/approvalToolCatalog'
@@ -72,7 +73,6 @@ import {
 } from '../HostApprovalSection/constants'
 import { useApprovalToolsSection } from '../HostApprovalSection/hooks'
 import type { HostApprovalSectionProps } from '../HostApprovalSection/types'
-import { MODES_CARD_TITLE, MODE_LABELS } from '../HostApprovalsTab/constants'
 
 type WireAnswer = { status: number; body: unknown }
 

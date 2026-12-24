@@ -2,9 +2,9 @@
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { RecordList, RecordListRow } from '@clerum/frontend-components'
-import { MODES_CARD_TITLE, MODE_LABELS } from '@components/HostApprovalsTab/constants'
 import { IconAlertTriangle, IconX } from '@components/icons'
 import { Button, Field, SelectInput, TextInput } from '@components/ui'
+import { MODES_CARD_TITLE, MODE_LABELS } from '@constants/approvals'
 import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
 import { looseningItems } from '@lib/approvalLoosening'
 import { NATIVE_TOOLS } from '@lib/approvalNativeTools'

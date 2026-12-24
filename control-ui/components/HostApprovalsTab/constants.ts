@@ -5,7 +5,8 @@ import {
   RECONFIRM_NOT_SENT_MESSAGE,
   SAVE_REFUSED_TEXT,
 } from '@components/HostApprovalSection/constants'
-import type { ApprovalCeiling, FirstSavePolicy } from '@components/HostApprovalSection/types'
+import type { FirstSavePolicy } from '@components/HostApprovalSection/types'
+import { MODES_CARD_TITLE, MODE_LABELS } from '@constants/approvals'
 import type {
   EffectiveApproval,
   HighestMode,
@@ -63,16 +64,10 @@ export const NOT_THIS_AGENT_MESSAGE = "the answer did not hold this agent's sett
 
 // ── Modes and channels ─────────────────────────────────────────────────────
 
-/** The card that shows and edits the approval settings (spec section 6.2). */
-export const MODES_CARD_TITLE = 'Modes and channels'
+/** The card's title and the modes' names, which the per-tool section shows too. */
+export { MODES_CARD_TITLE, MODE_LABELS }
 export const EDIT_LABEL = 'Edit'
 export const HIGHEST_MODE_LABEL = 'Highest mode'
-
-export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
-  manual: 'Manual',
-  auto: 'Auto',
-  allow_all: 'Allow all',
-}
 
 /**
  * The highest mode of an agent that stores no `modeCeiling` (or no approval
