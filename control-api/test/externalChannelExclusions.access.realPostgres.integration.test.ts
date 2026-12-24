@@ -49,7 +49,12 @@ const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const HOST = TEAMS_FIXTURE.hostRef
-const DENIED = { ok: false, status: 403, error: 'communication_channel_access_denied' }
+const DENIED = {
+  ok: false,
+  status: 403,
+  error: 'communication_channel_access_denied',
+  accessRefusal: 'excluded',
+}
 
 type Channel = Parameters<TeamsGatewayFake['setChannel']>[0]
 type Person = { userId: string; slackId: string; objectId: string }

@@ -68,7 +68,7 @@ vi.mock(
   }
 )
 vi.mock('../src/services/workflowApprovalMediumTelegramVerificationService.js', () => ({
-  userCanAccessTelegramCommunicationChannel: vi.fn(),
+  readTelegramCommunicationChannelAccess: vi.fn(),
 }))
 vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => ({
   addTeamsTargetAssociation: vi.fn(),
@@ -226,8 +226,8 @@ describe('User Approval Request Routes', () => {
       workflowApprovalTelegramChannelGateService.verifyTelegramOperationalChannelBinding
     ).mockResolvedValue({ ok: true })
     vi.mocked(
-      workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
-    ).mockResolvedValue(true)
+      workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
+    ).mockResolvedValue({ allowed: true })
     gateway = new MockGateway('mcp-server')
     app = createApp(gateway as never)
     await seedAutonomousWorkflowRecipe(gateway)
@@ -1685,8 +1685,8 @@ describe('User Approval Request Routes', () => {
         disabledAt: null,
       })
       vi.mocked(
-        workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
-      ).mockResolvedValueOnce(false)
+        workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
+      ).mockResolvedValueOnce({ allowed: false, accessRefusal: 'agent_missing' })
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1790,8 +1790,8 @@ describe('User Approval Request Routes', () => {
           disabledAt: null,
         })
         vi.mocked(
-          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
-        ).mockResolvedValue(false)
+          workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
+        ).mockResolvedValue({ allowed: false, accessRefusal: 'agent_missing' })
 
         const res = await request(app)
           .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1821,7 +1821,7 @@ describe('User Approval Request Routes', () => {
           workflowApprovalTelegramChannelGateService.verifyTelegramOperationalChannelBinding
         ).toHaveBeenCalledTimes(1)
         expect(
-          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
+          workflowApprovalMediumTelegramVerificationService.readTelegramCommunicationChannelAccess
         ).toHaveBeenCalledTimes(1)
       }
     )

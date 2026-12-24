@@ -49,11 +49,8 @@ export const ALL_HOLDERS_SELECTED_NOTICE =
 export const ACCESS_LIST_NOTICE =
   "Adding a person or team here also gives them the agent: Desktop, MCP tools and files. It does not add them to the agent's other channels; if they are still listed in another channel of this agent, or the agent has a channel open to everyone, they can use that one too. Removing them here removes them from this channel only; they keep the agent."
 
-/** On the create page a reload would discard the form; opening the step again loads again. */
-export function holdersUnavailableText(agent: string, creating: boolean): string {
-  return creating
-    ? `Could not load who has the agent ${agent}. Go back one step and return to try again.`
-    : `Could not load who has the agent ${agent}. Reload the page.`
+export function holdersUnavailableText(agent: string): string {
+  return `Could not load who has the agent ${agent}.`
 }
 
 export const NO_DIRECT_ACCESS_TITLE = 'In this channel without direct access to the agent'
@@ -111,17 +108,38 @@ export function accessSubjectsNotFoundText(names: string[]): string {
     names.length === 1
       ? `${names[0]} is no longer active or was deleted.`
       : `${names.join(', ')} are no longer active or were deleted.`
-  return `The channel was not saved: ${gone} Remove them from the list and save again.`
+  return `${gone} Remove them from the list and save again.`
 }
 
 export const CHANNEL_CHANGED_WHILE_SAVING =
   'This channel changed while it was being saved. Save again.'
 
+export const CHANNEL_GONE = 'This channel no longer exists. Go back to the External Channels list.'
+
+export const CHANNEL_NAME_TOO_LONG = 'Channel name can have at most 63 characters.'
+
+export function channelNameTakenText(name: string): string {
+  return `A channel named "${name}" already exists. Choose another name in the Channel step.`
+}
+
 export const SAVE_MAY_BE_INCOMPLETE =
-  "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+  "Reload the page to see the channel's access and who has the agent before saving again."
 
 export const CREATE_MAY_BE_INCOMPLETE =
-  'The channel may have been created. Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
+  'Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
+
+/** The title of the message of a save that did not end well, by what it left. */
+export const CHANNEL_SAVE_TITLES = {
+  notSaved: 'The channel was not saved',
+  maybeNotSaved: 'The channel may not have been saved',
+  maybeCreated: 'The channel may have been created',
+  credentialsNotSaved: 'The credentials were not saved',
+  credentialsMaybeNotSaved: 'The credentials may not have been saved',
+  someNotSaved: 'Some changes were not saved',
+  someMaybeNotSaved: 'Some changes may not have been saved',
+  accessNotProcessed: 'The access change was not processed',
+  notRefreshed: 'The page could not be refreshed after saving',
+} as const
 
 export const LIST_CHANGE_NOT_PROCESSED =
   'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.'

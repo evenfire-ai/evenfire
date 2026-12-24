@@ -88,6 +88,7 @@ export function CommunicationChannelsTable({
   onCreateChannel,
   onCopyChannel,
   onOpenChannel,
+  onOpenRefusals,
   provider,
 }: {
   provider?: CommunicationChannelProvider
@@ -99,6 +100,7 @@ export function CommunicationChannelsTable({
   onCreateChannel?: () => void
   onCopyChannel?: (name: string, provider: CommunicationChannelProvider) => void
   onOpenChannel?: (name: string) => void
+  onOpenRefusals?: (name: string) => void
 }) {
   const router = useRouter()
   const [deletingKey, setDeletingKey] = useState<string | null>(null)
@@ -315,6 +317,15 @@ export function CommunicationChannelsTable({
                                       key: 'view',
                                       label: 'View details',
                                       onClick: () => onOpenChannel(name),
+                                    },
+                                  ]
+                                : []),
+                              ...(onOpenRefusals
+                                ? [
+                                    {
+                                      key: 'refusals',
+                                      label: 'Refusals',
+                                      onClick: () => onOpenRefusals(name),
                                     },
                                   ]
                                 : []),

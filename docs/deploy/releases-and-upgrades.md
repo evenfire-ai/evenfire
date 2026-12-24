@@ -461,6 +461,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Approval writes through control-api](#approval-writes-through-control-api)                                          | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | [Session catalog rollout](#session-catalog-rollout)                                                                  | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | [Channels open to everyone](#channels-open-to-everyone)                                                              | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| [Refused messages of external channels](#refused-messages-of-external-channels)                                      | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                                                  | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                                                  | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader.                                                                                                                                                                                                                                                                                                                                                          |
 | [Agent identity and channel directory](../how-to/connect-slack.md#what-the-agent-knows-about-itself-and-the-channel) | You upgrade to the release where an agent on Slack or Teams knows who writes and can list who uses the channel. Roll control-api, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll mcp-host. host-context-controller can roll before or after mcp-host. There is no migration and no CRD change. With mcp-host first, messages are answered without the new channel facts and the agent says that the directory is not available yet. Before you roll mcp-host, read the descriptions already stored on your Contexts and connectors (`spec.description` of each Context and McpServer). From this release every agent, on any channel, is given the description of its Context and of its connectors, and can repeat them to anyone who talks to it. See [Context description](../crds/context.md#context-description). |
@@ -1987,6 +1988,43 @@ that an excluded person made in between: their messages are refused, but
 notifications can still reach the conversation, and some approval buttons still
 work. Exclude the person again through the API, which keeps the record and ends
 those links.
+
+### Refused messages of external channels
+
+The release that adds the
+[Refusals page](../surfaces/control-ui.md#refused-messages) stores the messages
+that a Slack, Teams or Telegram channel refuses because of their sender. It
+includes the control-api migration `0173_external_channel_refused_messages`,
+which creates one table and changes no existing one.
+
+The text of those messages, up to 300 characters of each, is kept for 30 days,
+and every Control UI administrator can read it. Read
+[What is stored, and who can read it](../surfaces/control-ui.md#what-is-stored-and-who-can-read-it)
+before you upgrade.
+
+Deploy in this order:
+
+1. control-api, with the migration. It stores the refused messages and answers
+   the page.
+2. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE`). It passes the text of a message from
+   channel-reader to control-api.
+3. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`). It sends the text to
+   mcp-host.
+4. control-ui. It adds the page.
+
+Another order is safe too: a service of the earlier release ignores the new
+field, and people get the same answers in the channels with every mix of
+versions. What is missing until each one is deployed:
+
+- Until control-api, the Host's mcp-host and its channel-reader all run this
+  release, the refused messages of that Host's channels are not stored. The page
+  never lists them later.
+- A new control-ui with an earlier control-api shows an error on the Refusals
+  page. The other pages do not change.
+
+If you roll control-api back after the migration, the stored messages stay in
+the database, and the expired ones are deleted only when this release runs
+again.
 
 ### Google ID token sign-in removed
 

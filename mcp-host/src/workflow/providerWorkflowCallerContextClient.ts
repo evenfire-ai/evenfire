@@ -9,6 +9,7 @@ import {
 import { createWorkflowControlTokenProvider } from '../core/tools/workflowTokenProvider'
 import type { TraceContextV1 } from '../core/types'
 import type { IncomingMessage } from '../server'
+import type { ProviderMessageCopy } from '../server/types'
 
 export interface ProviderCallerOptions {
   /** Asks control-api for the channel profile as well; it answers one for Slack and Teams. */
@@ -102,11 +103,17 @@ function channelProfileOf(value: unknown): ChannelProfile | undefined {
   return Object.keys(profile).length > 0 ? profile : undefined
 }
 
+/**
+ * Asks control-api for the Evenfire user behind a channel message. Only the
+ * authorization of a message passes `messageCopy`, which goes to control-api for the
+ * operator to see if the sender is refused. Every other caller leaves it out.
+ */
 export async function resolveProviderWorkflowCallerContext(
   message: IncomingMessage | undefined,
   options: ProviderCallerOptions,
   getEnv: EnvGetter = defaultEnv,
-  traceContext?: TraceContextV1 | null
+  traceContext?: TraceContextV1 | null,
+  messageCopy?: ProviderMessageCopy
 ): Promise<ProviderCallerResolution> {
   if (
     !message ||
@@ -133,6 +140,7 @@ export async function resolveProviderWorkflowCallerContext(
     method: 'POST',
     body: JSON.stringify({
       providerIdentity,
+      ...(messageCopy ? { message: messageCopy } : {}),
       ...(traceBinding ? { traceBinding } : {}),
       ...(options.channelProfile ? { includeChannelProfile: true } : {}),
     }),

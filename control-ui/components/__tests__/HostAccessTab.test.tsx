@@ -316,16 +316,103 @@ describe('HostAccessTab — extracted access behavior', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('reports a failed reload of the holders beside the error of the grant', async () => {
-    vi.mocked(api.grantAgentAccess).mockRejectedValue(new TypeError('Failed to fetch'))
+  const OUT_OF_DATE =
+    'The list on this page may be out of date. Reload it to see who has the agent now.'
+  const BOB = { id: 'u2', email: 'bob@example.com', name: null, displayName: 'Bob' }
+  const bobInTheList = () => screen.queryByText('Bob', { selector: 'button.cu-link' })
+
+  it.each([
+    [
+      'without an answer',
+      () => new TypeError('Failed to fetch'),
+      'Giving access may not have completed',
+      COMPLETION_UNKNOWN,
+    ],
+    [
+      'that was refused',
+      () => apiError(503, { error: 'channel_access_propagation_failed', channel: 'support-chat' }),
+      'Nobody was given access: the channel support-chat could not be updated. Try again.',
+      'Nobody was given access: the channel support-chat could not be updated. Try again.',
+    ],
+  ])(
+    'reloads only the list from the dialog after a grant %s',
+    async (_name, error, result, afterReload) => {
+      vi.mocked(api.grantAgentAccess).mockRejectedValue(error())
+      render(<HostAccessTab hostName="foo" />)
+      const dialog = await openMembersDialog()
+      fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
+      vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
+
+      const notice = await within(dialog).findByRole('alert')
+      expect(within(notice).getByText(result)).toBeVisible()
+      expect(within(notice).getByText(OUT_OF_DATE)).toBeVisible()
+      expect(api.getAgentUsers).toHaveBeenCalledTimes(2)
+      expect(screen.queryByText('Holders unavailable')).not.toBeInTheDocument()
+
+      // The read fails again: the notice and its button stay, with the focus.
+      const reload = screen.getByRole('button', { name: 'Reload list' })
+      fireEvent.click(reload)
+      expect(reload).toBeDisabled()
+      expect(reload).toHaveTextContent('Reloading...')
+      expect(within(dialog).getByRole('button', { name: 'Add member' })).toBeDisabled()
+      expect(dialog).toHaveFocus()
+      await waitFor(() => expect(reload).toHaveFocus())
+      expect(api.getAgentUsers).toHaveBeenCalledTimes(3)
+      expect(within(notice).getByText(result)).toBeVisible()
+      expect(within(notice).getByText(OUT_OF_DATE)).toBeVisible()
+
+      vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [BOB] as never })
+      fireEvent.click(reload)
+      await waitFor(() => expect(bobInTheList()).toBeInTheDocument())
+      expect(screen.queryByText(OUT_OF_DATE)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Reload list' })).not.toBeInTheDocument()
+      // The error of the grant, the dialog and who was selected stay.
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(afterReload)
+      expect(within(dialog).getByRole('button', { name: 'Remove Bob' })).toBeInTheDocument()
+      expect(within(dialog).getByRole('button', { name: 'Add member' })).toBeEnabled()
+      expect(dialog).toHaveFocus()
+      expect(api.getAdminUsers).toHaveBeenCalledTimes(1)
+      expect(api.grantAgentAccess).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('reloads the list from the page after access was given', async () => {
     render(<HostAccessTab hostName="foo" />)
     const dialog = await openMembersDialog()
     fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
 
-    expect(await within(dialog).findByText(COMPLETION_UNKNOWN)).toBeInTheDocument()
-    expect(screen.getByText('Holders unavailable')).toBeInTheDocument()
+    const notice = await screen.findByRole('alert')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(within(notice).getByText('Bob can now use this agent.')).toBeVisible()
+    expect(within(notice).getByText(OUT_OF_DATE)).toBeVisible()
+    expect(screen.queryByText('Holders unavailable')).not.toBeInTheDocument()
+    expect(bobInTheList()).not.toBeInTheDocument()
+
+    vi.mocked(api.getAgentUsers).mockResolvedValue({ items: [BOB] as never })
+    fireEvent.click(within(notice).getByRole('button', { name: 'Reload list' }))
+    await waitFor(() => expect(bobInTheList()).toBeInTheDocument())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText('Bob can now use this agent.')).not.toBeInTheDocument()
+    expect(api.getAdminUsers).toHaveBeenCalledTimes(1)
+    expect(api.grantAgentAccess).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the notice on the page when the dialog is cancelled', async () => {
+    vi.mocked(api.grantAgentAccess).mockRejectedValue(new TypeError('Failed to fetch'))
+    render(<HostAccessTab hostName="foo" />)
+    const dialog = await openMembersDialog()
+    fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
+    vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
+    await within(dialog).findByRole('button', { name: 'Reload list' })
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByText('Giving access may not have completed')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Reload list' })).toBeEnabled()
   })
 
   it('says what giving access does to channels and names the channels open to everyone', async () => {
@@ -435,13 +522,56 @@ describe('HostAccessTab — extracted access behavior', () => {
     ['the teams', () => vi.mocked(api.getAdminTeams)],
     ['the people with access', () => vi.mocked(api.getAgentUsers)],
     ['the teams with access', () => vi.mocked(api.getAgentTeams)],
-  ])('shows the error of the tab when %s cannot be read', async (_read, accessRead) => {
-    accessRead().mockRejectedValue(new Error('Access unavailable'))
-    const { container } = render(<HostAccessTab hostName="foo" />)
+  ])('says that access was not loaded when %s cannot be read', async (_read, accessRead) => {
+    accessRead().mockRejectedValueOnce(new Error('Access unavailable'))
+    render(<HostAccessTab hostName="foo" />)
 
-    await waitFor(() =>
-      expect(container.querySelector('.cu-banner--error')).toHaveTextContent('Access unavailable')
+    const table = screen.getByRole('table')
+    expect(await within(table).findByRole('alert')).toHaveTextContent(
+      'Who has access could not be loaded: Access unavailable'
     )
+    expect(screen.queryByText('No members have access yet.')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Add member' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('tab', { name: 'Teams' }))
+    expect(within(table).getByRole('alert')).toHaveTextContent('Access unavailable')
+    expect(screen.queryByText('No teams have access yet.')).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: 'Members' }))
+
+    // Retry keeps the focus while it reads, reads once, and shows the list.
+    const reads = vi.mocked(api.getAgentUsers).mock.calls.length
+    const retry = within(table).getByRole('button', { name: 'Retry' })
+    retry.focus()
+    fireEvent.click(retry)
+    expect(retry).toHaveFocus()
+    expect(retry).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(retry)
+    expect(await screen.findByText('Alice')).toBeVisible()
+    expect(within(table).queryByRole('alert')).toBeNull()
+    expect(api.getAgentUsers).toHaveBeenCalledTimes(reads + 1)
+    expect(screen.getByRole('button', { name: 'Add member' })).toBeEnabled()
+  })
+
+  it('does not show the load error of an agent that is no longer shown', async () => {
+    vi.mocked(api.getAgentUsers).mockRejectedValueOnce(new Error('Access unavailable'))
+    const { rerender } = render(<HostAccessTab hostName="foo" />)
+    const table = screen.getByRole('table')
+    expect(await within(table).findByRole('alert')).toBeVisible()
+    let answer: (value: { items: [] }) => void = () => {}
+    vi.mocked(api.getAgentUsers).mockReturnValueOnce(
+      new Promise(resolve => {
+        answer = resolve
+      })
+    )
+
+    rerender(
+      <ToastProvider>
+        <HostAccessTab hostName="bar" />
+      </ToastProvider>
+    )
+
+    expect(within(table).queryByRole('alert')).toBeNull()
+    await act(async () => answer({ items: [] }))
+    expect(screen.getByText('No members have access yet.')).toBeVisible()
   })
 
   it.each([

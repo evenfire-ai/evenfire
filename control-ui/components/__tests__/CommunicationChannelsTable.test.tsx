@@ -249,6 +249,23 @@ describe('CommunicationChannelsTable — row actions kebab', () => {
     expect(onOpenChannel).toHaveBeenCalledWith('teams-channel')
   })
 
+  it('opens the refusals of the channel from its row menu, and nothing else', async () => {
+    vi.mocked(api.apiGet).mockResolvedValue({ items: [teamsChannelItem()] })
+    render(
+      <ToastProvider>
+        <CommunicationChannelsContent provider="teams" />
+      </ToastProvider>
+    )
+
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Actions for channel teams-channel' })
+    )
+    expect(screen.getAllByRole('menuitem')[1]).toHaveTextContent('Refusals')
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Refusals' }))
+
+    expect(push.mock.calls).toEqual([['/external-channels/teams-channel/refusals']])
+  })
+
   it('opens the People page of the channel from its row menu', () => {
     const onOpenChannel = vi.fn()
     render(

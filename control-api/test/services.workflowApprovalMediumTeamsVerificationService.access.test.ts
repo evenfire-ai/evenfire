@@ -5,7 +5,7 @@ import type { VerifiedMediumAccount } from '../src/services/workflowApprovalMedi
 import {
   attachTeamsTargetsToAccounts,
   listTeamsApprovalTargets,
-  readAccessibleTeamsChannel,
+  readTeamsCommunicationChannelAccess,
 } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
 
 vi.mock('../src/db.js', () => ({
@@ -221,7 +221,7 @@ function accessInput(
   }
 }
 
-describe('readAccessibleTeamsChannel', () => {
+describe('readTeamsCommunicationChannelAccess', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     configureDirectory()
@@ -230,7 +230,10 @@ describe('readAccessibleTeamsChannel', () => {
   it('allows a direct user entry on F-T and reads the channel once and the grants once', async () => {
     const fixture = createGateway([fTeamsChannel()])
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).resolves.toEqual(fTeamsChannel())
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
+      allowed: true,
+      channel: fTeamsChannel(),
+    })
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(secretCount(fixture, `${TEAMS_CHANNEL}-credentials`)).toBe(0)
@@ -250,7 +253,10 @@ describe('readAccessibleTeamsChannel', () => {
     channel.spec.access = { teams: [TEAM] }
     const fixture = createGateway([channel])
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).resolves.toEqual(channel)
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
+      allowed: true,
+      channel,
+    })
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(getUserAgents)).toHaveBeenCalledTimes(1)
@@ -259,12 +265,12 @@ describe('readAccessibleTeamsChannel', () => {
     expect(vi.mocked(getTeamAgents)).toHaveBeenCalledTimes(1)
   })
 
-  it('returns null for a missing channel without reading the grants', async () => {
+  it('refuses for a missing channel without reading the grants', async () => {
     const fixture = createGateway([])
 
     await expect(
-      readAccessibleTeamsChannel(accessInput(fixture, { channelName: 'missing-fixture' }))
-    ).resolves.toBeNull()
+      readTeamsCommunicationChannelAccess(accessInput(fixture, { channelName: 'missing-fixture' }))
+    ).resolves.toEqual({ allowed: false, accessRefusal: null })
 
     expect(resourceCount(fixture, 'missing-fixture')).toBe(1)
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
@@ -330,15 +336,15 @@ describe('readAccessibleTeamsChannel', () => {
         return channel
       },
     },
-  ])('returns null without a grants read when $label', async ({ channel }) => {
+  ])('refuses without a grants read when $label', async ({ channel }) => {
     const fixtureChannel = channel()
     const fixture = createGateway([fixtureChannel])
 
     await expect(
-      readAccessibleTeamsChannel(
+      readTeamsCommunicationChannelAccess(
         accessInput(fixture, { channelName: fixtureChannel.metadata.name })
       )
-    ).resolves.toBeNull()
+    ).resolves.toEqual({ allowed: false, accessRefusal: null })
 
     expect(resourceCount(fixture, fixtureChannel.metadata.name)).toBe(1)
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
@@ -351,15 +357,18 @@ describe('readAccessibleTeamsChannel', () => {
 
     // Liveness: the same user and channel accept when the caller names the
     // channel's Host.
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).resolves.toEqual(fTeamsChannel())
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
+      allowed: true,
+      channel: fTeamsChannel(),
+    })
     expect(vi.mocked(getUserAgents)).toHaveBeenCalledTimes(1)
     vi.mocked(getUserAgents).mockClear()
     vi.mocked(listTeams).mockClear()
     vi.mocked(getTeamAgents).mockClear()
 
     await expect(
-      readAccessibleTeamsChannel(accessInput(fixture, { hostRef: OTHER_HOST }))
-    ).resolves.toBeNull()
+      readTeamsCommunicationChannelAccess(accessInput(fixture, { hostRef: OTHER_HOST }))
+    ).resolves.toEqual({ allowed: false, accessRefusal: null })
 
     // The channel's Host grant and access entry are intact; only the named
     // Host differs, and the grants are not read for that refusal.
@@ -369,23 +378,29 @@ describe('readAccessibleTeamsChannel', () => {
     expect(vi.mocked(getTeamAgents)).not.toHaveBeenCalled()
   })
 
-  it('returns null after reading the grants when the person holds no grant of the channel Host', async () => {
+  it('refuses after reading the grants when the person holds no grant of the channel Host', async () => {
     configureDirectory({ directAgents: { [USER]: [] } })
     const fixture = createGateway([fTeamsChannel()])
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).resolves.toBeNull()
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
+      allowed: false,
+      accessRefusal: 'agent_missing',
+    })
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(getUserAgents)).toHaveBeenCalledTimes(1)
     expect(vi.mocked(listTeams)).toHaveBeenCalledTimes(1)
   })
 
-  it('returns null after reading the grants when the person has no access entry', async () => {
+  it('refuses after reading the grants when the person has no access entry', async () => {
     const channel = fTeamsChannel()
     channel.spec.access = { users: ['someone-else-fixture'], teams: [] }
     const fixture = createGateway([channel])
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).resolves.toBeNull()
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
+      allowed: false,
+      accessRefusal: 'channel_missing',
+    })
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(getUserAgents)).toHaveBeenCalledTimes(1)
@@ -399,7 +414,9 @@ describe('readAccessibleTeamsChannel', () => {
     const fixture = createGateway([fTeamsChannel()])
     fixture.setChannelReadError(serverError)
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).rejects.toBe(serverError)
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).rejects.toBe(
+      serverError
+    )
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
@@ -412,7 +429,7 @@ describe('readAccessibleTeamsChannel', () => {
     const fixture = createGateway([fTeamsChannel()])
     fixture.setChannelReadError(timeout)
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).rejects.toBe(timeout)
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).rejects.toBe(timeout)
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
@@ -422,7 +439,7 @@ describe('readAccessibleTeamsChannel', () => {
     const fixture = createGateway([fTeamsChannel()])
 
     await expect(
-      readAccessibleTeamsChannel(accessInput(fixture, { channelNamespace: 'other-ns' }))
+      readTeamsCommunicationChannelAccess(accessInput(fixture, { channelNamespace: 'other-ns' }))
     ).rejects.toThrow('Namespace not allowed: other-ns')
 
     expect(fixture.getResource).toHaveBeenCalledTimes(1)
@@ -430,29 +447,33 @@ describe('readAccessibleTeamsChannel', () => {
     expect(vi.mocked(getUserAgents)).not.toHaveBeenCalled()
   })
 
-  it('propagates a getUserAgents failure and never refuses', async () => {
+  it('propagates a getUserAgents failure and never answers a refusal', async () => {
     const grantsError = new Error('directory unavailable (fixture)')
     vi.mocked(getUserAgents).mockRejectedValue(grantsError)
     const fixture = createGateway([fTeamsChannel()])
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).rejects.toBe(grantsError)
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).rejects.toBe(
+      grantsError
+    )
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(getUserAgents)).toHaveBeenCalledTimes(1)
   })
 
-  it('propagates a listTeams failure and never refuses', async () => {
+  it('propagates a listTeams failure and never answers a refusal', async () => {
     const grantsError = new Error('directory unavailable (fixture)')
     vi.mocked(listTeams).mockRejectedValue(grantsError)
     const fixture = createGateway([fTeamsChannel()])
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).rejects.toBe(grantsError)
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).rejects.toBe(
+      grantsError
+    )
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(listTeams)).toHaveBeenCalledTimes(1)
   })
 
-  it('propagates a getTeamAgents failure and never refuses', async () => {
+  it('propagates a getTeamAgents failure and never answers a refusal', async () => {
     const grantsError = new Error('directory unavailable (fixture)')
     configureDirectory({
       directAgents: { [USER]: [] },
@@ -461,7 +482,9 @@ describe('readAccessibleTeamsChannel', () => {
     vi.mocked(getTeamAgents).mockRejectedValue(grantsError)
     const fixture = createGateway([fTeamsChannel()])
 
-    await expect(readAccessibleTeamsChannel(accessInput(fixture))).rejects.toBe(grantsError)
+    await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).rejects.toBe(
+      grantsError
+    )
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
     expect(vi.mocked(getTeamAgents)).toHaveBeenCalledWith(TEAM)

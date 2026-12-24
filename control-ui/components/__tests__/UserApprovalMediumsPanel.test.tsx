@@ -340,17 +340,17 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
 
     renderPanel()
 
-    expect(await screen.findByText('No identities without a conversation.')).toBeInTheDocument()
+    expect(await within(identitiesTable()).findByText('No data')).toBeInTheDocument()
     expect(mocks.apiGet).toHaveBeenCalledTimes(1)
     expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
     const table = within(identitiesTable())
     for (const header of ['Medium', 'Workspace', 'Created']) {
       expect(table.getByRole('columnheader', { name: header })).toBeInTheDocument()
     }
-    expect(table.getByText('No identities without a conversation.')).toBeInTheDocument()
+    expect(table.getByText('No data')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
-    expect(screen.getByText('No accounts with a conversation.')).toBeInTheDocument()
-    expect(screen.getByText('No ended links.')).toBeInTheDocument()
+    expect(within(accountsTable()).getByText('No data')).toBeInTheDocument()
+    expect(within(endedLinksTable()).getByText('No data')).toBeInTheDocument()
   })
 
   it('shows a loading state row in the identities table while the list loads', async () => {
@@ -446,9 +446,7 @@ describe('UserApprovalMediumsPanel ended links', () => {
     expectEndedLinks()
     expect(within(endedLinksTable()).queryByRole('button')).not.toBeInTheDocument()
     expect(within(rowOf(slackIdentity.providerWorkspaceId)).getByText('slack')).toBeInTheDocument()
-    expect(
-      within(accountsTable()).getByText('No accounts with a conversation.')
-    ).toBeInTheDocument()
+    expect(within(accountsTable()).getByText('No data')).toBeInTheDocument()
   })
 
   it('shows an empty row when the member has no ended links', async () => {
@@ -457,15 +455,13 @@ describe('UserApprovalMediumsPanel ended links', () => {
     renderPanel()
 
     expect(await screen.findByText(slackIdentity.providerWorkspaceId)).toBeInTheDocument()
-    expect(
-      within(accountsTable()).getByText('No accounts with a conversation.')
-    ).toBeInTheDocument()
+    expect(within(accountsTable()).getByText('No data')).toBeInTheDocument()
     expect(screen.getByText('Ended links')).toBeInTheDocument()
     const table = within(endedLinksTable())
     for (const header of ['Medium', 'Reason', 'Ended']) {
       expect(table.getByRole('columnheader', { name: header })).toBeInTheDocument()
     }
-    expect(table.getByText('No ended links.')).toBeInTheDocument()
+    expect(table.getByText('No data')).toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
   })
 
@@ -487,7 +483,7 @@ describe('UserApprovalMediumsPanel ended links', () => {
       'Could not load ended links.'
     )
     expect(table.getAllByRole('row')).toHaveLength(2)
-    expect(table.queryByText('No ended links.')).not.toBeInTheDocument()
+    expect(table.queryByText('No data')).not.toBeInTheDocument()
   })
 
   it('shows a loading row while the ended links reload and keeps them when the reload fails', async () => {
@@ -539,19 +535,19 @@ describe('UserApprovalMediumsPanel list answer', () => {
     expect(
       table.getByRole('alert', { name: 'Could not load identities without a conversation.' })
     ).toHaveTextContent('Could not load identities without a conversation.')
-    expect(table.queryByText('No identities without a conversation.')).not.toBeInTheDocument()
+    expect(table.queryByText('No data')).not.toBeInTheDocument()
     expect(table.queryByRole('button', { name: /identity in workspace/ })).not.toBeInTheDocument()
     expect(table.getAllByRole('row')).toHaveLength(2)
     const accounts = within(accountsTable())
     expect(
       accounts.getByRole('alert', { name: 'Could not load accounts with a conversation.' })
     ).toHaveTextContent('Could not load accounts with a conversation.')
-    expect(accounts.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
+    expect(accounts.queryByText('No data')).not.toBeInTheDocument()
     const endedLinks = within(endedLinksTable())
     expect(
       endedLinks.getByRole('alert', { name: 'Could not load ended links.' })
     ).toHaveTextContent('Could not load ended links.')
-    expect(endedLinks.queryByText('No ended links.')).not.toBeInTheDocument()
+    expect(endedLinks.queryByText('No data')).not.toBeInTheDocument()
   })
 })
 
@@ -696,9 +692,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     expect(
       screen.queryByText('Could not load identities without a conversation.')
     ).not.toBeInTheDocument()
-    expect(screen.queryByText('No accounts with a conversation.')).not.toBeInTheDocument()
-    expect(screen.queryByText('No identities without a conversation.')).not.toBeInTheDocument()
-    expect(screen.queryByText('No ended links.')).not.toBeInTheDocument()
+    expect(screen.queryByText('No data')).not.toBeInTheDocument()
     expect(mocks.showToast).not.toHaveBeenCalledWith('Linked account revoked.', { tone: 'success' })
   })
 })

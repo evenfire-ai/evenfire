@@ -3022,7 +3022,9 @@ export async function handleProviderMessageAuthorization(
         providerIdentity: identity,
       },
       { channelProfile: false },
-      key => process.env[key]
+      key => process.env[key],
+      undefined,
+      input.message
     )
     const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
     if (liveLinkedUserId) {

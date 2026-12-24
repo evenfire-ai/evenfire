@@ -573,8 +573,22 @@ export interface ProviderWorkflowResultRequest {
     threadId?: string
   }
 }
+/**
+ * The start of a message, for the operator who looks at the messages a channel refused.
+ * `id` has 1 to 256 UTF-16 units and `text` at most 300; `text` can be empty.
+ */
+export interface ProviderMessageCopy {
+  id: string
+  text: string
+}
 export interface ProviderMessageAuthorization {
   providerIdentity: ProviderIdentity
+  /**
+   * Absent for a button press, for a message without a usable id, and from an older
+   * channel-reader. Passed on to control-api only: its text is never logged, traced
+   * or stored here.
+   */
+  message?: ProviderMessageCopy
 }
 export type WorkflowApprovalNotificationMedium = 'telegram' | 'slack' | 'teams'
 export interface WorkflowApprovalNotificationClaim {

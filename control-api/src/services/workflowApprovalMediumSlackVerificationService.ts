@@ -4,8 +4,10 @@ import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
 import {
+  type CommunicationChannelAccessWithChannel,
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
+  readCommunicationChannelAccessResult,
 } from './communicationChannelAccess.js'
 import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import { getUserAgents } from './directory/index.js'
@@ -353,33 +355,35 @@ export async function resolveSlackProviderEventTarget(params: {
 }
 
 /**
- * The Slack channel, read once, when the person may talk to its agent. A missing
- * channel (Kubernetes 404), one without a Slack projection, one of another Host
- * and a refusal of `checkCommunicationChannelAccess` are `null`; every other
- * read error propagates.
+ * Reads the Slack channel once and says whether the person may talk to its
+ * agent. A yes carries the channel. A missing channel (Kubernetes 404), one
+ * without a Slack projection and one of another Host are refused with a null
+ * `accessRefusal`; a refusal of `checkCommunicationChannelAccess` is kept; every
+ * other read error propagates.
  */
-export async function readAccessibleSlackChannel(params: {
+export async function readSlackCommunicationChannelAccess(params: {
   gateway: K8sGateway
   userId: string
   hostRef: string
   channelName: string
   channelNamespace: string
   providerScopeId: string | null
-}): Promise<CommunicationChannelResource | null> {
+}): Promise<CommunicationChannelAccessWithChannel<CommunicationChannelResource>> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: params.channelName,
     channelNamespace: params.channelNamespace,
   })
-  if (!channel) return null
+  if (!channel) return { allowed: false, accessRefusal: null }
   const target = projectTarget(channel)
-  if (!target || target.agentName !== params.hostRef) return null
-  const subject = await loadCommunicationChannelAccessSubject(params.userId)
-  const refusal = checkCommunicationChannelAccess(channel.spec, subject, {
+  if (!target || target.agentName !== params.hostRef) {
+    return { allowed: false, accessRefusal: null }
+  }
+  const access = await readCommunicationChannelAccessResult(channel.spec, params.userId, {
     medium: 'slack',
     providerScopeId: params.providerScopeId,
   })
-  return refusal === null ? channel : null
+  return access.allowed ? { allowed: true, channel } : access
 }
 
 export async function resolveSlackCommunicationChannelTarget(params: {

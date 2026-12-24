@@ -52,6 +52,7 @@ import type {
   ModelsListHandler,
   ProgressStreamHandler,
   ProviderMessageAuthorizationHandler,
+  ProviderMessageCopy,
   ProviderWorkflowApprovalDecision,
   ProviderWorkflowApprovalDecisionHandler,
   ProviderWorkflowApprovalResolve,
@@ -1324,6 +1325,18 @@ function isProviderResolveIdentity(
   return true
 }
 
+function isProviderMessageCopy(value: unknown): value is ProviderMessageCopy {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return (
+    typeof record.id === 'string' &&
+    record.id.length >= 1 &&
+    record.id.length <= 256 &&
+    typeof record.text === 'string' &&
+    record.text.length <= 300
+  )
+}
+
 export async function handleProviderMessageAuthorizationRoute(
   req: Request,
   res: Response,
@@ -1339,6 +1352,11 @@ export async function handleProviderMessageAuthorizationRoute(
       badRequest(res, 'providerIdentity is required')
       return
     }
+    const { message } = parsed
+    if (message !== undefined && !isProviderMessageCopy(message)) {
+      badRequest(res, 'message must have an id of 1 to 256 characters and a text of at most 300')
+      return
+    }
     if (
       channelRuntimeSourceMismatch(getRuntimeCallerContext(req), {
         channelType: parsed.providerIdentity.medium,
@@ -1351,6 +1369,7 @@ export async function handleProviderMessageAuthorizationRoute(
     }
     const result = await handlers.providerMessageAuthorizationHandler({
       providerIdentity: parsed.providerIdentity,
+      ...(message ? { message: { id: message.id, text: message.text } } : {}),
     })
     json(res, 200, result)
   } catch (error) {

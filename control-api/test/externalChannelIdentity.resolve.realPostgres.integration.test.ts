@@ -88,6 +88,7 @@ const ACCESS_DENIED = {
   ok: false,
   status: 403,
   error: 'communication_channel_access_denied',
+  accessRefusal: 'channel_missing',
 }
 
 type SlackFake = {
@@ -882,6 +883,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       ok: false,
       status: 403,
       error: 'communication_channel_access_denied',
+      accessRefusal: null,
     })
     expect(gatewayReads.getResource).toBe(1)
 
@@ -895,7 +897,12 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     const ana = await insertUser('ana@example.test')
     slack.email = 'ana@example.test'
     addChannel('slack-b', [ana], 'host-b')
-    const refused = { ok: false, status: 403, error: 'communication_channel_access_denied' }
+    const refused = {
+      ok: false,
+      status: 403,
+      error: 'communication_channel_access_denied',
+      accessRefusal: null,
+    }
 
     // a: a channel that does not exist is refused after one read; no Secret, no Slack call.
     await expect(resolve('slack-missing')).resolves.toEqual(refused)
@@ -1044,7 +1051,11 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
 
     expect(await retireUser(ana)).toMatchObject({ outcome: 'retired' })
-    await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
+    // A retired user holds no agent.
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ...ACCESS_DENIED,
+      accessRefusal: 'agent_missing',
+    })
     expect(slack.usersInfoCalls).toBe(1)
     expect(await remembered()).toEqual([
       { attempt_count: 1, outcome: 'match_denied', matched_user_id: ana },

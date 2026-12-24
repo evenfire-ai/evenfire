@@ -75,6 +75,10 @@ function body(part: Part, stamp: string) {
 function installFetch(model: Reference, real: Real) {
   // The abort signal is ignored: an answer already on its way still arrives.
   vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    // Not one of the page's three reads: its notice has its own tests.
+    if (String(input).endsWith('/slack-email-permission')) {
+      return new Response(JSON.stringify({ state: 'granted' }), { status: 200 })
+    }
     const [channel, part = 'header'] = String(input)
       .split('/communication-channels/')[1]
       .split('/') as [Channel, Part?]

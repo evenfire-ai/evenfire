@@ -4,7 +4,7 @@ import { ResourceService } from '../src/services/resourceService.js'
 import {
   type SlackApprovalTarget,
   addSlackTargetAssociation,
-  readAccessibleSlackChannel,
+  readSlackCommunicationChannelAccess,
   resolveSlackProviderEventTarget,
 } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
 import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
@@ -83,12 +83,14 @@ function accessInput(gateway: never, channelNamespace = 'channels') {
   }
 }
 
-describe('readAccessibleSlackChannel', () => {
+describe('readSlackCommunicationChannelAccess', () => {
   it('only a missing channel means not linked', async () => {
     const missing = gatewayOverCustomApi(async () => {
       throw Object.assign(new Error('HTTP-Code: 404 Message: not found'), { code: 404 })
     })
-    await expect(readAccessibleSlackChannel(accessInput(missing.gateway))).resolves.toBeNull()
+    await expect(
+      readSlackCommunicationChannelAccess(accessInput(missing.gateway))
+    ).resolves.toEqual({ allowed: false, accessRefusal: null })
     expect(missing.getResource).toHaveBeenCalledTimes(1)
     expect(missing.customApi.getNamespacedCustomObject).toHaveBeenCalledTimes(1)
 
@@ -98,21 +100,23 @@ describe('readAccessibleSlackChannel', () => {
     const unavailable = gatewayOverCustomApi(async () => {
       throw serverError
     })
-    await expect(readAccessibleSlackChannel(accessInput(unavailable.gateway))).rejects.toBe(
-      serverError
-    )
+    await expect(
+      readSlackCommunicationChannelAccess(accessInput(unavailable.gateway))
+    ).rejects.toBe(serverError)
     expect(unavailable.getResource).toHaveBeenCalledTimes(1)
 
     const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
     const timedOut = gatewayOverCustomApi(async () => {
       throw timeout
     })
-    await expect(readAccessibleSlackChannel(accessInput(timedOut.gateway))).rejects.toBe(timeout)
+    await expect(readSlackCommunicationChannelAccess(accessInput(timedOut.gateway))).rejects.toBe(
+      timeout
+    )
     expect(timedOut.getResource).toHaveBeenCalledTimes(1)
 
     const outsideNamespace = gatewayOverCustomApi(async () => ({}))
     await expect(
-      readAccessibleSlackChannel(accessInput(outsideNamespace.gateway, 'other-ns'))
+      readSlackCommunicationChannelAccess(accessInput(outsideNamespace.gateway, 'other-ns'))
     ).rejects.toThrow('Namespace not allowed: other-ns')
     expect(outsideNamespace.getResource).toHaveBeenCalledTimes(1)
     expect(outsideNamespace.customApi.getNamespacedCustomObject).not.toHaveBeenCalled()

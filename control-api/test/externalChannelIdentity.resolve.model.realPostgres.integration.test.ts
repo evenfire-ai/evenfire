@@ -116,7 +116,10 @@ type Key = 's1' | 's2'
 type Bot = 'A' | 'B'
 type Gate = 'start' | 'G' | 'L' | 'W' | 'P'
 type DisableReason = 'user_unlink' | 'admin_removal' | 'retire'
-type Outcome = { ok: true; userId: string } | { ok: false; status: number; error: string }
+type AccessRefusal = 'excluded' | 'agent_missing' | 'channel_missing' | null
+type Outcome =
+  | { ok: true; userId: string }
+  | { ok: false; status: number; error: string; accessRefusal?: AccessRefusal }
 
 const PROVIDER_USER: Record<Key, string> = { s1: 'U0MODELONE', s2: 'U0MODELTWO' }
 const KEY_OF_PROVIDER_USER: Record<string, Key> = { U0MODELONE: 's1', U0MODELTWO: 's2' }
@@ -124,11 +127,12 @@ const CHANNEL_NAME: Record<Bot, string> = { A: 'slack-a', B: 'slack-b' }
 const BOT_OF_NAME: Record<string, Bot> = { 'slack-a': 'A', 'slack-b': 'B' }
 
 const NOT_FOUND: Outcome = { ok: false, status: 404, error: 'medium_account_not_found' }
-const ACCESS_DENIED: Outcome = {
+const accessDenied = (accessRefusal: AccessRefusal): Outcome => ({
   ok: false,
   status: 403,
   error: 'communication_channel_access_denied',
-}
+  accessRefusal,
+})
 const LOOKUP_FAILED: Outcome = { ok: false, status: 502, error: 'email_lookup_failed' }
 const PERMISSION_MISSING: Outcome = { ok: false, status: 403, error: 'lookup_permission_missing' }
 
@@ -341,6 +345,13 @@ function endClaimedPause(m: Model, bot: Bot, claim: number | null): void {
 
 // One resolve, as a sequence of segments. Each `yield` is a gate where the
 // real call parks; the model advances one segment when the gate is released.
+/** A missing channel says nothing about the person; a retired user holds no agent. */
+function deniedPerson(m: Model, bot: Bot, userId: string): Outcome {
+  if (!m.channels.has(bot)) return accessDenied(null)
+  if (m.excluded.has(userId)) return accessDenied('excluded')
+  return accessDenied(userById(m, userId)?.active ? 'channel_missing' : 'agent_missing')
+}
+
 function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, void> {
   const stepOne = m.accounts.find(row => row.active && row.key === key && row.bot === bot)
   if (stepOne) return yield* finishModel(m, key, bot, stepOne.userId, true, true)
@@ -348,11 +359,11 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
   if (identity && userById(m, identity.userId)?.active) {
     return yield* finishModel(m, key, bot, identity.userId, false, true)
   }
-  if (keyIsExcluded(m, key)) return ACCESS_DENIED
+  if (keyIsExcluded(m, key)) return accessDenied('excluded')
   if (keyIsBlocked(m, key)) return NOT_FOUND
   const ownedAtRead = m.channels.has(bot)
   yield 'G'
-  if (!ownedAtRead) return ACCESS_DENIED
+  if (!ownedAtRead) return accessDenied(null)
   // A remembered sender answers without a Slack call, unless a user email was
   // set after a lookup that compared emails, or the denied user has access now.
   const row = findUnmatched(m, key, bot)
@@ -367,7 +378,7 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
       const userId = row.matchedUserId!
       if (!channelGrants(m, bot, userId) || !userMayUseChannels(m, userId)) {
         m.branches.push('remembered match_denied')
-        return ACCESS_DENIED
+        return deniedPerson(m, bot, userId)
       }
       m.branches.push('remembered match_denied with access now')
     }
@@ -432,11 +443,11 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
     if (m.excluded.has(matched.id)) m.branches.push('match of an excluded user')
     yield 'W'
     rememberLookup(m, key, bot, { outcome: 'match_denied', matchedUserId: matched.id, lookedUpAt })
-    return ACCESS_DENIED
+    return deniedPerson(m, bot, matched.id)
   }
   const active = activeIdentity(m, key)
   if (active) return yield* finishModel(m, key, bot, active.userId, false, false)
-  if (keyIsExcluded(m, key)) return ACCESS_DENIED
+  if (keyIsExcluded(m, key)) return accessDenied('excluded')
   if (m.identities.some(row => row.key === key && row.reason !== null)) return NOT_FOUND
   // One transaction writes the identity and the projected row of the channel.
   deleteUnmatchedOfKey(m, key)
@@ -464,12 +475,12 @@ function* finishModel(
 ): Generator<Gate, Outcome, void> {
   const grants = channelGrants(m, bot, userId)
   if (gatedRead) yield 'G'
-  if (!grants || !userMayUseChannels(m, userId)) return ACCESS_DENIED
+  if (!grants || !userMayUseChannels(m, userId)) return deniedPerson(m, bot, userId)
   if (stepOneHit) return { ok: true, userId }
   yield 'P'
   const identity = activeIdentity(m, key)
   if (!identity || identity.userId !== userId) {
-    return keyIsExcluded(m, key) ? ACCESS_DENIED : NOT_FOUND
+    return keyIsExcluded(m, key) ? accessDenied('excluded') : NOT_FOUND
   }
   if (!m.accounts.some(row => row.active && row.key === key && row.bot === bot)) {
     m.accounts.push({ key, bot, userId, active: true, projected: true })

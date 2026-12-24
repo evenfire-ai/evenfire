@@ -109,7 +109,7 @@ export async function readChannelDirectory(
   if (userId === null || userId !== input.admittedUserId) return ACCESS_DENIED
 
   const providerScopeId = input.identity.providerWorkspaceId ?? null
-  const accessible = await adapter.readAccessibleChannel({
+  const access = await adapter.readChannelAccess({
     gateway: deps.gateway,
     userId,
     hostRef: channel.hostRef,
@@ -117,12 +117,12 @@ export async function readChannelDirectory(
     channelNamespace: channel.namespace,
     providerScopeId,
   })
-  if (accessible === null) return ACCESS_DENIED
+  if (!access.allowed) return ACCESS_DENIED
 
   const candidates = await loadChannelDirectoryCandidates(channel.hostRef)
   if (candidates === null) return { ok: false, status: 503, error: 'directory_too_large' }
   const members = selectChannelDirectoryMembers(
-    accessible.spec,
+    access.channel.spec,
     channel.hostRef,
     { medium: adapter.medium, providerScopeId },
     candidates

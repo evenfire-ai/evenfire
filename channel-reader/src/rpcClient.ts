@@ -21,6 +21,7 @@ import type {
   ChannelAttachmentIngestError,
   ChannelAttachmentIngestMetadataV1,
   ChannelAttachmentReceiptV1,
+  ProviderMessageCopy,
   ProviderTargetIdentity,
   UnresolvedNoticeReason,
 } from './types'
@@ -711,8 +712,13 @@ export class RPCClient {
    * Ask mcp-host whether this sender may use the agent here. `noticeReason` says
    * why an 'unresolved' sender was refused. It is absent when mcp-host sends
    * none, as older versions do, or a value this version does not know.
+   * `message` is the copy an operator sees when the sender is refused; `null` sends
+   * none.
    */
-  async authorizeProviderMessage(identity: ProviderIdentity): Promise<{
+  async authorizeProviderMessage(
+    identity: ProviderIdentity,
+    message: ProviderMessageCopy | null
+  ): Promise<{
     authorized: boolean
     reason?: 'unresolved' | 'error'
     noticeReason?: UnresolvedNoticeReason
@@ -726,7 +732,7 @@ export class RPCClient {
           channelId: identity.providerChannelId,
           sender: identity.providerUserId,
         }),
-        body: JSON.stringify({ providerIdentity: identity }),
+        body: JSON.stringify({ providerIdentity: identity, ...(message ? { message } : {}) }),
       })
       if (!response.ok) {
         console.warn(
