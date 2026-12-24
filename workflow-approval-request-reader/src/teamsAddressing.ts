@@ -36,6 +36,7 @@ export type TeamsThreadQuestion = {
 
 export type TeamsMessagePlan = {
   kind: 'message'
+  sender: TeamsSenderIdentity
   naming: TeamsNaming
   /** The text without the bot's own mention; other people's names stay. */
   text: string
@@ -115,6 +116,7 @@ export function planTeamsActivity(payload: unknown): TeamsActivityPlan {
   const textWithoutMentions = teamsTextWithoutMentions(payload)
   return {
     kind: 'message',
+    sender,
     naming,
     text,
     textWithoutMentions,

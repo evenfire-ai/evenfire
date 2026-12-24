@@ -100,7 +100,9 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
   })
 
   function buildReader() {
-    const sendEphemeral = vi.fn(async (_channelId: string, _userId: string, _content: string) => {})
+    const sendEphemeral = vi.fn(
+      async (_channelId: string, _userId: string, _content: string, _threadTs: string | null) => {}
+    )
     const adapter: ChannelAdapter = {
       channelType: 'slack',
       connect: vi.fn(async () => undefined),
@@ -174,7 +176,7 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
       expectOneAuthorizeRequest('evt-error')
       // Not the unresolved-sender notice: the authorization was not decided.
       expect(sendEphemeral.mock.calls).toEqual([
-        ['C_ROUND_TRIP', 'U_ROUND_TRIP', AUTHORIZATION_UNAVAILABLE_NOTICE],
+        ['C_ROUND_TRIP', 'U_ROUND_TRIP', AUTHORIZATION_UNAVAILABLE_NOTICE, null],
       ])
       expect(processedProviderEvents.size).toBe(0)
 

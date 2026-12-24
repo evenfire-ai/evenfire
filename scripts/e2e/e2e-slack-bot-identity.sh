@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Slack bot identity lane: two Slack agent apps in one workspace, both bound to
 # one Host, receive the same channel messages. No replayed message is in a
-# one-to-one DM or is only a mention, and the one thread reply (scenario M2)
-# mentions bot A, so the reader hands a person's message (or edit) to a bot
-# when its text mentions that bot in any position or is a text approval
-# command, and ignores it otherwise. The reader does not read the channels'
-# stored replyOnlyWhenMentioned, which lane-objects.cjs still sets to true.
+# one-to-one DM or is only a mention, so the reader hands a person's message
+# (or edit) to a bot when its text mentions that bot in any position, is a text
+# approval command, or replies in a thread that bot follows alone (scenarios M5
+# and M6: control-api follows a thread whose first post is the bot's), and
+# ignores it otherwise. The reader does not read the channels' stored
+# replyOnlyWhenMentioned, which lane-objects.cjs still sets to true.
 # A fake Slack provider pod replays recorded Events API envelopes to the
 # approval reader's two Slack target routes and the lane checks which bot each
 # message reaches:
@@ -18,20 +19,23 @@
 # The lane sets up no pending approval and asserts nothing about channel-reader's
 # approval-command mention gate: `Provider Event:` is logged before that gate
 # runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
-# Context read (PR11): before channel-reader forwards a mention to mcp-host it
-# reads the channel or thread from Slack, asks mcp-host to classify the
-# senders and looks up the rest with users.info; a failed read is answered in
-# Slack and the message is not forwarded. It then asks Slack for the names of
+# Context read (PR11): before channel-reader forwards a mention, or any reply in
+# a thread, to mcp-host it reads the channel or thread from Slack, asks
+# mcp-host to classify the senders and looks up the rest with users.info; a
+# failed read is answered in Slack and the message is not forwarded. It then asks Slack for the names of
 # the people, apps and channels the model will read (users.info,
 # conversations.info), and forwards names instead of Slack codes. The fake answers those reads from
 # `context` in envelopes.json (the identity scenarios' channel has an empty
 # history, so their mentions forward with an empty context), and the preload
 # also logs a `[lane-witness]` line for each classification call and each
-# forward with mcp-host's HTTP status and the context's shape. Scenarios M1-M4
+# forward with mcp-host's HTTP status and the context's shape. Scenarios M1-M6
 # run in their own channels: M1 a channel of mixed senders (members, guests,
 # Slack Connect, deleted, unknown, bots), M2 a thread, M3 55 unknown senders
 # (at most 50 users.info lookups, newest first), M4 a
-# history read refused with missing_scope (named failure reply, no forward).
+# history read refused with missing_scope (named failure reply, no forward),
+# M5 a reply without a mention in a thread bot A started (forwarded with its
+# thread, marked as not mentioning the app), M6 the same with the read refused
+# (the reply asks for the message again, not for a mention).
 # After the Provider Event wait, the lane waits up to $CONTEXT_WAIT_SECONDS for
 # each context scenario's terminal line (its forwards, or its failure reply)
 # and fails the run (exit 2) when the deadline passes. evaluate.cjs checks the
@@ -104,8 +108,10 @@
 #   2. the channel is restricted to an empty list: refused, and the fake provider
 #      gets the notice to the sender;
 #   3. the channel is open again: admitted;
-#   4. the agent is taken from the person: refused. No second notice: channel-reader
-#      sends one in 24 hours per cause, app, person and conversation.
+#   4. the agent is taken from the person: refused, and the sender gets a second
+#      notice. Every message of the phase mentions the bot, and channel-reader
+#      answers up to five such messages an hour per app, person and conversation,
+#      whatever the cause.
 # The verdict of each message comes from the channel-reader lines after its own
 # `Provider Event:` line. channel-reader reads the channel's context after it let
 # the sender in, so a failed read is reported as such and not as a refusal. The
@@ -1013,8 +1019,8 @@ run_admission() {
     admission_abort "$text: cannot remove $HOST_REF from the member"
     return 2
   fi
-  admission_check 4 refused 1 "$text" || return $?
-  admission_say "ADMISSION PASS: $text: refused, without a second notice"
+  admission_check 4 refused 2 "$text" || return $?
+  admission_say "ADMISSION PASS: $text: refused, with a second notice"
 }
 
 if [ "$lane_rc" -eq 0 ]; then
