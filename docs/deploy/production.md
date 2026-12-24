@@ -4,6 +4,10 @@ This page is for operators who want to run evenfire on a real Kubernetes
 cluster, not on minikube. It lists what the cluster needs, what you must write
 yourself, the install order, and what this repository does not provide.
 
+For an **existing DigitalOcean Kubernetes (DOKS)** cluster, give your coding
+agent the [DOKS agent how-to](digitalocean-doks-agent-guide.md) (skill:
+`.agents/skills/evenfire-digitalocean-doks`).
+
 This repository ships Kubernetes manifests ([`deploy/base`](../../deploy/base)),
 a CRD Helm chart ([`charts/clerum-crds`](../../charts/clerum-crds/README.md)),
 release images on `ghcr.io/evenfire-ai`, and bootstrap scripts. The only
@@ -844,6 +848,7 @@ modified MPL-licensed files. See [LICENSE](../../LICENSE).
 
 ## Related
 
+- [Evenfire on existing DigitalOcean DOKS (agent how-to)](digitalocean-doks-agent-guide.md)
 - [Releases and upgrades](releases-and-upgrades.md)
 - [Configuration reference](../reference/configuration.md)
 - [Minikube setup](minikube.md)

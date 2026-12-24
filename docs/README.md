@@ -95,6 +95,7 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | [Password work ownership recovery](how-to/password-work-ownership-recovery.md)   | Recover the bcrypt work-bounding singleton                       |
 | [MCP secret rollback permits](how-to/control-api-mcp-secret-rollback-permits.md) | Short-lived permits for the legacy MCP secret rollback path      |
 | [GFS large-file downloads](operations/gfs-large-file-host-downloads.md)          | GFS admission limits vs visual model input                       |
+| [Evenfire on existing DigitalOcean DOKS](deploy/digitalocean-doks-agent-guide.md) | Agent how-to: install into a customer's DOKS cluster   |
 
 ## Reference
 
@@ -152,6 +153,7 @@ Contributor-facing. Most assume a local development cluster and the lanes in
 
 | Doc                                                            | Description                                     |
 | -------------------------------------------------------------- | ----------------------------------------------- |
+| [DOKS agent how-to](deploy/digitalocean-doks-agent-guide.md)    | Deploy Evenfire onto an existing DOKS cluster   |
 | [WorkflowRecipe guide](agents/CLERUM_WORKFLOW_RECIPE_GUIDE.md) | Authoring recipes, for agents                   |
 | [Shared frontend rules](agents/frontend-style-rules.md)        | Cross-app rules for the three frontend surfaces |
 | [Control UI rules](agents/control-ui-rules.md)                 | Control UI application-specific guidance        |
@@ -187,6 +189,7 @@ as user docs: [design/](design/README.md).
 | Pick or configure an LLM provider    | [LLM providers overview](llm-providers/README.md)        |
 | Run the full stack locally           | [Minikube](deploy/minikube.md)                           |
 | Ship to a real cluster               | [Production notes](deploy/production.md)                 |
+| Install on existing DigitalOcean DOKS | [DOKS agent how-to](deploy/digitalocean-doks-agent-guide.md) |
 | Upgrade an existing install          | [Releases and upgrades](deploy/releases-and-upgrades.md) |
 | Debug E2E                            | [E2E guide](testing/e2e-guide.md)                        |
 | Feed docs to an LLM                  | [llms.txt](llms.txt)                                     |
