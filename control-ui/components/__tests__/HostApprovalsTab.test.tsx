@@ -89,9 +89,11 @@ const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
 // New copy (#1828 M1, for the owner's sign-off): an agent that stores no
 // ceiling, which mcp-host reads per channel.
 const CEILING_NOT_SET =
-  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
+  "Not set: Manual for email, Allow all for Desktop, Telegram, Slack and Teams up to each channel's cap"
 const CEILING_NOT_SET_NOTE =
-  "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
+  "This agent stores no highest mode, so email sessions run at Manual, Desktop sessions can go up to Allow all, and Telegram, Slack and Teams sessions run at Allow all, up to each channel's cap."
+const DESKTOP_NOT_SET =
+  "Desktop: a new chat starts at Manual, and the person in it can pick Auto or Allow all. At Allow all, gated calls run with no card, including tools set to Required; cron_manage asks whenever Manual would and guardrail 'ask' rules still ask."
 const FIXED_CHANNEL_ALLOW_ALL =
   "Telegram, Slack and Teams: gated calls run with no card, including tools set to Required. There is no approval step, so a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused."
 // Spec §6.10, verbatim.
@@ -1202,13 +1204,15 @@ describe('HostApprovalsTab', () => {
       expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
       expect(rowNotes('Highest mode')).toEqual([
         CEILING_NOT_SET_NOTE,
-        'Desktop and email: Gated tool calls ask, except tools set to Skip (any the cluster default sets to Skip, not shown here), tools that never ask (listed below), and approvals chats already gave.',
+        'Email: Gated tool calls ask, except tools set to Skip (any the cluster default sets to Skip, not shown here), tools that never ask (listed below), and approvals chats already gave.',
+        DESKTOP_NOT_SET,
         FIXED_CHANNEL_ALLOW_ALL,
       ])
-      // Desktop and email run at Manual, so the never-ask list shows; no
-      // session can run in Auto, so the judge row does not.
+      // Email and a new Desktop chat run at Manual, so the never-ask list
+      // shows; a Desktop chat can run in Auto, so the judge row shows too.
       expect(screen.getByText(/^Tools that never ask \(\d+\)$/).closest('details')).not.toBeNull()
-      expect(readRow('Shell judge'), 'no judge row').toBeNull()
+      expect(rowValue('Shell judge')).toBe('Anthropic · default')
+      expect(rowNotes('Shell judge')).toEqual([JUDGE_NOTE])
       tab.unmount()
     })
 
@@ -1220,7 +1224,8 @@ describe('HostApprovalsTab', () => {
       expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
       expect(rowNotes('Highest mode')).toEqual([
         CEILING_NOT_SET_NOTE,
-        'Desktop and email: Gated tool calls ask, except tools set to Skip (http_request), tools that never ask (listed below), and approvals chats already gave.',
+        'Email: Gated tool calls ask, except tools set to Skip (http_request), tools that never ask (listed below), and approvals chats already gave.',
+        DESKTOP_NOT_SET,
         FIXED_CHANNEL_ALLOW_ALL,
       ])
       tab.unmount()

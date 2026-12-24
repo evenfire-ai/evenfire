@@ -201,8 +201,8 @@ function toolRule(
  * - `before` is the stored block the save is built on: `undefined` for an
  *   inheriting Host, which reads as the code defaults.
  * - `after` is the block the save writes.
- * - `ceiling` is the stored ceiling at the write. A per-tool save never
- *   changes it.
+ * - `ceiling` is the ceiling Desktop chats run under at the write: the stored
+ *   one, or allow_all when none is stored. A per-tool save never changes it.
  * - `firstSave` adds the first save's policy rule. The save protocol keeps it
  *   aligned with `before === undefined`: its inheritance check stops a save
  *   whose block appeared or disappeared since the section's base

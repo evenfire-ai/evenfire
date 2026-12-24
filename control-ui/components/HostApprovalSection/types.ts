@@ -31,7 +31,7 @@ export interface HostApprovalSectionProps {
   stored: HostResource | null
   /** Whether that Host has no `spec.approval` of its own: a save is a first save. */
   inherited: boolean
-  /** The stored ceiling, for the loosening dialog's items. */
+  /** The ceiling Desktop chats run under, for the loosening dialog's items. */
   ceiling: ApprovalCeiling
   /**
    * Told the outcome of each save that ends: `saved`, or the outcome that
@@ -143,7 +143,7 @@ export interface ReadRowProps {
 
 export interface EditViewProps {
   draft: ApprovalToolsDraft
-  /** The stored ceiling, for each row's live loosening mark. */
+  /** The ceiling Desktop chats run under, for each row's live loosening mark. */
   ceiling: ApprovalCeiling
   saving: boolean
   onSetRow: ApprovalToolsSection['setRow']

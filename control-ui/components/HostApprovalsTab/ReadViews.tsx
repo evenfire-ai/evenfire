@@ -19,6 +19,7 @@ import {
   CHANNEL_SETTINGS_NOTE,
   CHANNEL_SWITCHES_LABEL,
   CLUSTER_DEFAULT_SKIP_TEXT,
+  DESKTOP_NOT_SET_DESCRIPTION,
   DESKTOP_SWITCH_TEXT,
   EMAIL_APPROVER_NOTE,
   FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION,
@@ -92,8 +93,10 @@ function ceilingOnly(
 /**
  * The Highest mode row's value and notes. With a stored `modeCeiling`, one
  * mode for every session. Without one, mcp-host reads the ceiling per
- * channel: Desktop and email at Manual, described as Manual, and Telegram,
- * Slack and Teams at Allow all, which has no approval step there.
+ * channel: email at Manual, described as Manual, Desktop up to Allow all, and
+ * Telegram, Slack and Teams at Allow all, which has no approval step there.
+ * Manual still applies then: to email, and to a Desktop chat until its person
+ * picks another mode.
  */
 function highestMode(
   approval: EffectiveApproval,
@@ -111,7 +114,8 @@ function highestMode(
     value: CEILING_NOT_SET_TEXT,
     notes: [
       CEILING_NOT_SET_NOTE,
-      `Desktop and email: ${modeDescription('manual', inherited, approval.tools)}`,
+      `Email: ${modeDescription('manual', inherited, approval.tools)}`,
+      DESKTOP_NOT_SET_DESCRIPTION,
       FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION,
     ],
     manualApplies: true,
@@ -167,8 +171,8 @@ function channelSwitchesText(channels: EffectiveApproval['channels']): string {
  * judge in Auto and Allow all, and the channel switches. mcp-host reads the
  * ceiling and the channel switches from the agent's own block only, so an
  * agent with no approval settings of its own, like one that stores no
- * ceiling, runs Desktop and email at Manual and Telegram, Slack and Teams at
- * Allow all. Its heading, the tab's first, takes the focus from code only,
+ * ceiling, runs email at Manual, Desktop up to Allow all and Telegram, Slack
+ * and Teams at Allow all. Its heading, the tab's first, takes the focus from code only,
  * after a Retry that loads, so keyboard users are not dropped to the page body.
  */
 export function ApprovalModesView({ host, headingRef, ceilingBlock }: ApprovalModesViewProps) {
@@ -179,9 +183,9 @@ export function ApprovalModesView({ host, headingRef, ceilingBlock }: ApprovalMo
   // `view`); the tools and the cluster-default wording from the composed Host.
   const ceiling = effectiveApproval(ceilingBlock)
   const mode = highestMode({ ...approval, ...ceilingOnly(ceiling) }, block === undefined)
-  // The judge works in Auto, which a session can reach only under a stored
-  // Auto or Allow all ceiling.
-  const judged = ceiling.modeCeilingSet && ceiling.modeCeiling !== 'manual'
+  // The judge works in Auto, which a Desktop chat can reach under any ceiling
+  // but Manual, an unset one included.
+  const judged = ceiling.modeCeiling !== 'manual'
   return (
     <section aria-labelledby={titleId} className="cu-host-approvals-tab__group">
       <h3 className="cu-host-approvals-tab__title" id={titleId} ref={headingRef} tabIndex={-1}>

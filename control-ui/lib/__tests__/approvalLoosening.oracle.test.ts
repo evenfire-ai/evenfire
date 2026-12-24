@@ -601,10 +601,11 @@ describe('looseningItems against the oracle, single path', () => {
 
 describe('looseningItems under an absent ceiling (#1828 M1)', () => {
   // The modes each channel can run at when the Host stores no ceiling:
-  // Desktop and email read it as manual; Telegram, Slack and Teams request
-  // allow_all and read it as allow_all, and their cap may still keep them at manual.
+  // email reads it as manual; Desktop reads it as allow_all, so a chat runs at
+  // whatever mode it stored; Telegram, Slack and Teams request allow_all and
+  // read it as allow_all, and their cap may still keep them at manual.
   const MODES_UNDER_ABSENT: Record<string, readonly string[]> = {
-    rpc: ['manual'],
+    rpc: ['manual', 'auto', 'allow_all'],
     email: ['manual'],
     telegram: ['manual', 'allow_all'],
     slack: ['manual', 'allow_all'],
@@ -644,7 +645,7 @@ describe('looseningItems under an absent ceiling (#1828 M1)', () => {
   it('the ceiling a save passes for an absent ceiling misses no loosening of any channel', () => {
     // What saveTools passes (step 6): effectiveApproval(freshBlock).modeCeiling.
     const ceiling = effectiveApproval({}).modeCeiling
-    expect(ceiling).toBe('manual')
+    expect(ceiling).toBe('allow_all')
     const missed: string[] = []
     let positives = 0
     for (const tool of ORACLE_TOOLS) {

@@ -37,7 +37,8 @@ describe('AgentStateMachine approval config', () => {
     agent.setApprovalConfig(undefined, undefined, true)
     expect(agent.approvalSnapshot().hostLoaded).toBe(true)
     expect(readModeCeiling(agent.approvalSnapshot(), 'slack')).toBe('allow_all')
-    expect(readModeCeiling(agent.approvalSnapshot(), 'rpc')).toBe('manual')
+    expect(readModeCeiling(agent.approvalSnapshot(), 'rpc')).toBe('allow_all')
+    expect(readModeCeiling(agent.approvalSnapshot(), 'email')).toBe('manual')
 
     // An explicit ceiling on a loaded Host is read as it is.
     const spec = {
@@ -113,45 +114,58 @@ describe('AgentStateMachine Host sweep', () => {
       approvalMode: 'manual',
     })
     slack.auto_shell_grants = { wholeTool: true, commands: new Set(['ls']) }
-    const rpcA = await manager.getOrCreate('U-ceiling:rpc:agent:chat-a', {
+    const rpc = await manager.getOrCreate('U-ceiling:rpc:agent:chat', {
       userId: 'U-ceiling',
       channelType: 'rpc',
       approvalMode: 'allow_all',
     })
-    rpcA.auto_shell_grants = { wholeTool: true, commands: new Set(['pwd']) }
+    rpc.auto_shell_grants = { wholeTool: true, commands: new Set(['id']) }
+    const emailA = await manager.getOrCreate('U-ceiling:email:agent:mail-a', {
+      userId: 'U-ceiling',
+      channelType: 'email',
+      approvalMode: 'allow_all',
+    })
+    emailA.auto_shell_grants = { wholeTool: true, commands: new Set(['pwd']) }
 
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
     try {
-      // Event 1: a present allow_all ceiling. First observation for both.
-      const present = slackPolicy('allow_all')
+      // The email switch is on, so only the ceiling can lower an email session.
+      const channels: ApprovalConfig['channels'] = {
+        slack: { enabled: true, allowModeChange: true },
+        email: { enabled: true, allowModeChange: true },
+      }
+      // Event 1: a present allow_all ceiling. First observation for all three.
+      const present: ApprovalConfig = { ...slackPolicy('allow_all'), channels }
       agent.setApprovalConfig(present, present, true)
       expect(slack.last_effective_approval_mode).toBe('allow_all')
-      expect(rpcA.last_effective_approval_mode).toBe('allow_all')
+      expect(emailA.last_effective_approval_mode).toBe('allow_all')
 
       // Session B is first seen at event 2.
-      const rpcB = await manager.getOrCreate('U-ceiling:rpc:agent:chat-b', {
+      const emailB = await manager.getOrCreate('U-ceiling:email:agent:mail-b', {
         userId: 'U-ceiling',
-        channelType: 'rpc',
+        channelType: 'email',
         approvalMode: 'allow_all',
       })
-      rpcB.auto_shell_grants = { wholeTool: true, commands: new Set(['whoami']) }
-      expect(rpcB.last_effective_approval_mode).toBeUndefined()
+      emailB.auto_shell_grants = { wholeTool: true, commands: new Set(['whoami']) }
+      expect(emailB.last_effective_approval_mode).toBeUndefined()
 
       // Event 2: the ceiling is removed. Each session reads its own channel.
       const absent: ApprovalConfig = {
         defaultPolicy: 'channel_users',
-        channels: { slack: { enabled: true, allowModeChange: true } },
+        channels,
       }
       agent.setApprovalConfig(absent, absent, true)
       expect(slack.last_effective_approval_mode).toBe('allow_all')
       expect(slack.auto_shell_grants.wholeTool).toBe(true)
-      expect(rpcA.last_effective_approval_mode).toBe('manual')
-      expect(rpcA.auto_shell_grants.wholeTool).toBe(false)
-      expect(rpcB.last_effective_approval_mode).toBe('manual')
-      expect(rpcB.auto_shell_grants.wholeTool).toBe(true)
-      expect(rpcB.auto_shell_grants.commands.has('whoami')).toBe(true)
+      expect(rpc.last_effective_approval_mode).toBe('allow_all')
+      expect(rpc.auto_shell_grants.wholeTool).toBe(true)
+      expect(emailA.last_effective_approval_mode).toBe('manual')
+      expect(emailA.auto_shell_grants.wholeTool).toBe(false)
+      expect(emailB.last_effective_approval_mode).toBe('manual')
+      expect(emailB.auto_shell_grants.wholeTool).toBe(true)
+      expect(emailB.auto_shell_grants.commands.has('whoami')).toBe(true)
 
-      // Exactly one L2: session A. Neither Slack nor B (first observation) logs one.
+      // Exactly one L2: session A. Slack, rpc and B (first observation) log none.
       const l2 = info.mock.calls
         .map(
           call =>

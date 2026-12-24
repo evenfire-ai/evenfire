@@ -602,13 +602,14 @@ const CEILING_WARNING_CODES: ReadonlySet<unknown> = new Set([
  * nothing, and `offSwitchNoBlockFallback` is the command that would.
  */
 export const NO_APPROVAL_BLOCK_MESSAGE =
-  'Desktop and email sessions are already Manual. Telegram, Slack and Teams sessions run at Allow all, because this agent has no approval settings of its own. The command below stops them: it adds approval settings whose highest mode is Manual, and those replace the cluster default for this agent.'
+  'Email sessions are already Manual. Desktop chats can go up to Allow all, and Telegram, Slack and Teams sessions run at Allow all, because this agent has no approval settings of its own. The command below stops that: it adds approval settings whose highest mode is Manual, and those replace the cluster default for this agent.'
 
 /**
  * "Manual" is the ceiling of every session channel: a stored `modeCeiling` of
  * `manual` (or a present value that is not a mode). An absent `modeCeiling`
  * is not Manual: mcp-host then runs Telegram, Slack and Teams sessions at
- * allow_all (./approvalEffective `ceilings`).
+ * allow_all and lets Desktop chats go up to it (./approvalEffective
+ * `ceilings`).
  *
  * - `saved`: the ceiling is Manual now, and this run wrote it, or may have.
  *   `stored` is the PUT's answer, or, after a PUT whose answer was lost or a
@@ -804,8 +805,8 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   if (signal.managed && !run.manifestBefore) run.manifestBefore = signal
 
   // Step 3. The switch never creates the block: mcp-host would then use it
-  // instead of the cluster default as a whole. Such an agent runs Desktop and
-  // email at Manual and Telegram, Slack and Teams at allow_all, so the run
+  // instead of the cluster default as a whole. Such an agent runs email at
+  // Manual, and Desktop, Telegram, Slack and Teams up to allow_all, so the run
   // ends with the command that adds the block, and writes nothing. A PUT of
   // an earlier attempt is not still pending: the block this read lacks was
   // there at that PUT's version, so the Host has moved past it.
@@ -853,7 +854,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     // values. Since B0 control-api refuses a modeCeiling an older CRD lacks
     // (step 6's older-CRD 422); an older control-api, or an apiserver that
     // ignores strict field validation, prunes it instead. An absent ceiling
-    // is not Manual for Telegram, Slack and Teams sessions: not stored.
+    // is Manual for email sessions only: not stored.
     if (ceilingIsManual(approvalBlockOf(stored))) {
       const ceilingWarning = ceilingWarningOf(put.value)
       return { kind: 'saved', stored, ...(ceilingWarning ? { ceilingWarning } : {}) }
@@ -901,7 +902,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
  * Whether mcp-host runs every session of this block under a Manual ceiling.
  * It reads the ceiling from the Host's own block only: a stored `manual`, or
  * a present value that is not a mode, is Manual on every channel; an absent
- * ceiling, or no block, is allow_all for Telegram, Slack and Teams.
+ * ceiling, or no block, is allow_all for Desktop, Telegram, Slack and Teams.
  */
 function ceilingIsManual(block: Record<string, unknown> | undefined): boolean {
   const { ceilings } = effectiveApproval(block)

@@ -753,7 +753,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       const fake = createFake(approval)
       const outcome = await setManualNow('foo', { namespace: 'from-the-page' })
 
-      // Desktop and email are Manual, Telegram, Slack and Teams allow_all.
+      // Email is Manual; Desktop, Telegram, Slack and Teams reach allow_all.
       expect(outcome).toEqual({
         kind: 'failed',
         message: NO_APPROVAL_BLOCK_MESSAGE,

@@ -1648,8 +1648,9 @@ are refused, and every other gated call runs.
 A Host whose `modeCeiling` was never set has no ceiling. That includes one
 whose approval settings come only from Control UI's per-tool overrides (it may
 carry `spec.approval.tools`). Each such Host with an active Telegram, Slack or
-Teams channel moves to `allow_all` in those channels. Desktop and email
-sessions do not change: they read an absent ceiling as `manual`.
+Teams channel moves to `allow_all` in those channels. Email sessions do not
+change: they read an absent ceiling as `manual`. Desktop chats have their own
+note: [Highest approval mode in Desktop](#highest-approval-mode-in-desktop).
 
 To keep cards in those three channels:
 
@@ -1665,6 +1666,34 @@ To keep cards in those three channels:
 
 See [Configure approvals](../how-to/configure-approvals.md#ceiling) and the
 [Kill switch](../how-to/configure-approvals.md#kill-switch).
+
+### Highest approval mode in Desktop
+
+After the mcp-host upgrade, a Desktop chat on a Host with no
+`spec.approval.modeCeiling` can go up to `allow_all`. Before, the missing
+ceiling held it at `manual`. The rule covers a Host with no `spec.approval` and
+one whose approval settings carry no ceiling. A Host that stores a ceiling keeps
+it, and email sessions still read a missing ceiling as `manual`.
+
+- **New chats.** They still start at `manual` and ask as before, until the
+  person in the chat picks **Auto-approve** or **Allow all**.
+- **Chats that already stored a higher mode.** A chat that stored `auto` or
+  `allow_all` while the missing ceiling held it at `manual` runs at the stored
+  mode from its next tool call, with no new choice.
+- **What `allow_all` stops asking for.** Gated calls run with no approval card,
+  including shell commands and tools that an admin set to require approval
+  (`spec.approval.tools.<tool>: true`). `cron_manage` and a guardrail `ask`
+  still show their cards.
+
+To keep Desktop at `manual`, set `modeCeiling: manual` on the Host before
+upgrading mcp-host. It lowers Telegram, Slack and Teams sessions too. On a Host
+with no `spec.approval`, that block replaces the cluster default for the Host,
+so copy the policy you want to keep into it (see
+[Ceiling](../how-to/configure-approvals.md#ceiling)).
+
+Upgrade control-ui with mcp-host: an older control-ui shows Desktop at Manual on
+a Host with no ceiling, and does not ask for confirmation when a per-tool save
+loosens what a Desktop chat can run in Auto.
 
 ### Approval writes through control-api
 

@@ -64,11 +64,18 @@ export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
  * approval settings): mcp-host reads it per channel.
  */
 export const CEILING_NOT_SET_TEXT =
-  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
+  "Not set: Manual for email, Allow all for Desktop, Telegram, Slack and Teams up to each channel's cap"
 
 /** The first note under `CEILING_NOT_SET_TEXT`. */
 export const CEILING_NOT_SET_NOTE =
-  "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
+  "This agent stores no highest mode, so email sessions run at Manual, Desktop sessions can go up to Allow all, and Telegram, Slack and Teams sessions run at Allow all, up to each channel's cap."
+
+/**
+ * What an unset ceiling lets run in Desktop. A chat stores Manual until a
+ * person picks another mode in it.
+ */
+export const DESKTOP_NOT_SET_DESCRIPTION =
+  "Desktop: a new chat starts at Manual, and the person in it can pick Auto or Allow all. At Allow all, gated calls run with no card, including tools set to Required; cron_manage asks whenever Manual would and guardrail 'ask' rules still ask."
 
 /**
  * What Allow all lets run in a Telegram, Slack or Teams session, where there

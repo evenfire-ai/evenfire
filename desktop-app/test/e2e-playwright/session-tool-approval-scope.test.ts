@@ -25,7 +25,7 @@
  *   ALL in allow_all, shell_exec runs with no card and cron_manage create still
  *       shows a card.
  * The canonical minikube Host sets no modeCeiling, so a Desktop (rpc) chat reads
- * the manual ceiling; only Telegram, Slack and Teams sessions read allow_all.
+ * the allow_all ceiling, as Telegram, Slack and Teams sessions do.
  * A Desktop chat still starts at its stored mode, manual.
  * Each mode row sets the ceiling on the chatllm Host for itself, waits until
  * mcp-host reports it in a session read, and restores it afterwards. The patch runs under the T2
@@ -400,8 +400,8 @@ function modeCeilingFixture(ceiling: ApprovalMode, extra: Record<string, string>
   }
   const raised = { ...original.approval, modeCeiling: ceiling, ...extra }
   return {
-    /** The ceiling mcp-host reports once `restore` has run: absent reads manual for rpc. */
-    restoredCeiling: 'manual' as ApprovalMode,
+    /** The ceiling mcp-host reports once `restore` has run: absent reads allow_all for rpc. */
+    restoredCeiling: 'allow_all' as ApprovalMode,
     apply: () => {
       patchHost([
         { op: 'test', path: '/metadata/uid', value: original.uid },

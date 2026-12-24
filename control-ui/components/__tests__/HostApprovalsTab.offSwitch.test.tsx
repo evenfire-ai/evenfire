@@ -139,7 +139,7 @@ function fallback(namespace: string, name: string): string {
 // settings of its own, where the switch writes nothing, and the command it
 // shows instead, which adds the block with a merge patch.
 const NO_APPROVAL_BLOCK =
-  'Desktop and email sessions are already Manual. Telegram, Slack and Teams sessions run at Allow all, because this agent has no approval settings of its own. The command below stops them: it adds approval settings whose highest mode is Manual, and those replace the cluster default for this agent.'
+  'Email sessions are already Manual. Desktop chats can go up to Allow all, and Telegram, Slack and Teams sessions run at Allow all, because this agent has no approval settings of its own. The command below stops that: it adds approval settings whose highest mode is Manual, and those replace the cluster default for this agent.'
 function noBlockFallback(namespace: string, name: string): string {
   return `kubectl -n ${namespace} patch host ${name} --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
 }
