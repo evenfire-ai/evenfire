@@ -16,6 +16,7 @@ import {
   materializeHostResource,
 } from '../../test/fixtures/contextResource'
 import { buildSecretSummary } from '../../test/fixtures/secretSummary'
+import { wizardDirectoryFixture } from '../../test/fixtures/wizardDirectory'
 import { HostWizard } from '../HostWizard'
 import { ToastProvider } from '../Toast'
 
@@ -109,8 +110,9 @@ vi.mock('../../lib/api', () => ({
       { id: 'user-b', email: 'bob@example.com', name: 'Bob', displayName: null },
     ],
   }),
+  getAdminTeamMembers: vi.fn().mockResolvedValue({ items: [] }),
   getAdminTeams: vi.fn().mockResolvedValue({
-    items: [{ id: 'team-1', name: 'Engineering', memberCount: 3 }],
+    items: [{ id: 'team-1', name: 'Engineering', memberCount: 0 }],
   }),
   updateAgentUsers: vi.fn().mockResolvedValue({ agentName: '', userIds: [] }),
   updateAgentTeams: vi.fn().mockResolvedValue({ agentName: '', teamIds: [] }),
@@ -191,7 +193,9 @@ beforeEach(() => {
 })
 
 async function renderWizard(props?: {
-  mcpServers?: Array<{ metadata?: { name?: string; namespace?: string } }>
+  mcpServers?: Array<{
+    metadata?: { name?: string; namespace?: string; annotations?: Record<string, string> }
+  }>
   existingSecrets?: Array<{ name?: string; keys?: string[] }>
 }) {
   const onCreated = vi.fn().mockResolvedValue(undefined)
@@ -240,7 +244,9 @@ async function walkToAccessStep(opts?: { agentName?: string }) {
   fireEvent.click(screen.getByRole('option', { name: /secret-a/i }))
   fireEvent.click(screen.getByRole('button', { name: 'Next' }))
 
-  // Now at the "Access" step.
+  // Teams is the initial access tab. Most existing tests select members first.
+  expect(screen.getByRole('tab', { name: /Teams/i })).toHaveAttribute('aria-selected', 'true')
+  fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
 }
 
 function openTeamsAccessTab() {
@@ -305,6 +311,20 @@ afterEach(() => {
   vi.clearAllMocks()
   vi.mocked(api.apiSend).mockReset()
   vi.mocked(api.apiSend).mockResolvedValue({})
+  vi.mocked(api.getAdminUsers)
+    .mockReset()
+    .mockResolvedValue({
+      items: [
+        { id: 'user-a', email: 'alice@example.com', name: 'Alice', displayName: null },
+        { id: 'user-b', email: 'bob@example.com', name: 'Bob', displayName: null },
+      ] as Awaited<ReturnType<typeof api.getAdminUsers>>['items'],
+    })
+  vi.mocked(api.getAdminTeamMembers).mockReset().mockResolvedValue({ items: [] })
+  vi.mocked(api.getAdminTeams)
+    .mockReset()
+    .mockResolvedValue({
+      items: [{ id: 'team-1', name: 'Engineering', memberCount: 0 }],
+    })
 })
 
 describe('HostWizard — credential draft is projected onto the active provider domain', () => {
@@ -462,6 +482,42 @@ describe('HostWizard — connector selection and automatic context creation', ()
     expect(screen.getByRole('checkbox', { name: /mcp-a/i })).toBeChecked()
   })
 
+  it('shows installed connector icons and filters without losing selections', async () => {
+    await renderWizard({
+      mcpServers: [
+        {
+          metadata: {
+            name: 'arxiv',
+            annotations: { 'clerum.io/catalog-id': '@evenfire/mcp-arxiv' },
+          },
+        },
+        { metadata: { name: 'other' } },
+      ],
+    })
+    await walkToAccessStep()
+    continueToConnectorsStep()
+    const group = screen.getByRole('group', { name: 'Available connectors' })
+    const arxiv = screen.getByRole('checkbox', { name: /arxiv/i })
+    expect(arxiv.closest('label')?.querySelector('img')).toHaveAttribute(
+      'src',
+      '/connector-icons/arxiv.svg'
+    )
+    fireEvent.click(arxiv)
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search connectors' }), {
+      target: { value: 'other' },
+    })
+    expect(within(group).queryByRole('checkbox', { name: /arxiv/i })).not.toBeInTheDocument()
+    expect(within(group).getByRole('checkbox', { name: /other/i })).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search connectors' }), {
+      target: { value: 'missing' },
+    })
+    expect(screen.getByText('No connectors match this search.')).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search connectors' }), {
+      target: { value: '' },
+    })
+    expect(screen.getByRole('checkbox', { name: /arxiv/i })).toBeChecked()
+  })
+
   it('writes selected connectors to the generated context before attaching it to the agent', async () => {
     await renderWizard()
     await walkToAccessStep({ agentName: 'connector-agent' })
@@ -613,6 +669,181 @@ describe("HostWizard — 'Access' empty state", () => {
     fireEvent.click(screen.getByLabelText(/engineering/i))
 
     expect(screen.queryByTestId('wizard-empty-access-warning')).not.toBeInTheDocument()
+  })
+})
+
+describe('HostWizard — inherited team access', () => {
+  it('counts each member once, shows all selected teams, and preserves direct grants', async () => {
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({
+      items: [
+        { id: 'team-1', name: 'Engineering', memberCount: 1 },
+        { id: 'team-2', name: 'Product', memberCount: 1 },
+      ],
+    })
+    vi.mocked(api.getAdminTeamMembers).mockResolvedValue({
+      items: [{ ...wizardDirectoryFixture.engineeringMembers[0], id: 'user-a' }],
+    })
+    await renderWizard()
+    await walkToAccessStep()
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs[0]).toHaveTextContent('Teams')
+    expect(tabs[1]).toHaveTextContent('Members')
+    fireEvent.click(screen.getByRole('option', { name: /alice/i }))
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Product' }))
+    expect(screen.getByRole('tab', { name: /Members\s*1/i })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    const alice = screen.getByRole('option', {
+      name: /alice.*Access via Engineering.*Access via Product/i,
+    })
+    expect(alice).toHaveAttribute('aria-selected', 'true')
+    expect(alice).toHaveAttribute('aria-disabled', 'true')
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Product' }))
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    expect(screen.getByRole('option', { name: /alice/i })).toHaveAttribute('aria-selected', 'true')
+  })
+})
+
+describe('HostWizard — overlapping direct and team grants', () => {
+  it('removes a direct grant without removing inherited access or submitting a hidden grant', async () => {
+    vi.mocked(api.getAdminUsers).mockResolvedValueOnce({ items: wizardDirectoryFixture.users })
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.engineeringMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep({ agentName: 'overlap-test' })
+    fireEvent.click(screen.getByRole('option', { name: /alice/i }))
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+
+    expect(screen.getByText('Direct: Alice')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Remove direct access for Alice' }))
+    expect(screen.getByRole('option', { name: /alice.*Access via Engineering/i })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    fireEvent.click(screen.getByRole('option', { name: /bob/i }))
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    expect(screen.getByRole('option', { name: /alice/i })).toHaveAttribute('aria-selected', 'false')
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    continueToConnectorsStep()
+    submitFromConnectorsStep()
+    await waitFor(() =>
+      expect(api.updateAgentTeams).toHaveBeenCalledWith('overlap-test', [
+        wizardDirectoryFixture.teams[0].id,
+      ])
+    )
+    expect(api.updateAgentUsers).toHaveBeenCalledWith('overlap-test', [
+      wizardDirectoryFixture.users[1].id,
+    ])
+  })
+})
+
+describe('HostWizard — members beyond the directory limit', () => {
+  it('shows and searches every selected-team member, deduplicating overlapping teams', async () => {
+    const fillerUsers = Array.from({ length: 98 }, (_, index) => ({
+      ...wizardDirectoryFixture.users[1],
+      id: `00000000-0000-4000-8000-${String(index + 3).padStart(12, '0')}`,
+      email: `user${String(index).padStart(3, '0')}@example.com`,
+      name: `User ${index}`,
+    }))
+    vi.mocked(api.getAdminUsers).mockResolvedValueOnce({
+      items: [...wizardDirectoryFixture.users.slice(0, 2), ...fillerUsers],
+    })
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.engineeringMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep()
+    openTeamsAccessTab()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Product' }))
+    expect(screen.getByRole('tab', { name: /Members\s*2/i })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search members...' }), {
+      target: { value: 'zz-outside@example.com' },
+    })
+    const outsideRow = screen.getByRole('option', { name: /Outside Page.*Engineering.*Product/i })
+    expect(outsideRow).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+  })
+})
+
+describe('HostWizard — incomplete team membership', () => {
+  it('allows deselecting a pending team and blocks forward jumps only while selected', async () => {
+    vi.mocked(api.getAdminTeams).mockResolvedValueOnce({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep()
+    openTeamsAccessTab()
+    const team = screen.getByRole('option', { name: 'Engineering' })
+    const jump = screen.getByRole('button', { name: /Add Connectors/i })
+    expect(jump).toBeEnabled()
+    fireEvent.click(team)
+    expect(jump).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    fireEvent.click(team)
+    expect(jump).toBeEnabled()
+  })
+
+  it('keeps directory choices available, warns when a selected team is incomplete, and recovers on retry', async () => {
+    vi.mocked(api.getAdminUsers).mockResolvedValue({ items: wizardDirectoryFixture.users })
+    vi.mocked(api.getAdminTeams).mockResolvedValue({ items: wizardDirectoryFixture.teams })
+    vi.mocked(api.getAdminTeamMembers)
+      .mockReset()
+      .mockRejectedValueOnce(new Error('membership unavailable'))
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.engineeringMembers })
+      .mockResolvedValueOnce({ items: wizardDirectoryFixture.productMembers })
+    await renderWizard()
+    await walkToAccessStep()
+    expect(screen.getByRole('option', { name: /bob/i })).toBeInTheDocument()
+    expect(screen.getByText(/some team memberships could not be loaded/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: /bob/i }))
+    openTeamsAccessTab()
+    expect(screen.getByRole('option', { name: 'Product' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: 'Engineering' }))
+    const membersTab = screen.getByRole('tab', { name: 'Members, at least 1, count incomplete' })
+    fireEvent.click(membersTab)
+    const unknownAlice = screen.getByRole('option', { name: /alice.*access unknown/i })
+    expect(unknownAlice).toHaveAttribute('aria-disabled', 'true')
+    expect(unknownAlice).not.toHaveAttribute('aria-selected')
+    expect(unknownAlice).not.toHaveAttribute('data-selected', 'true')
+    expect(unknownAlice.parentElement).not.toHaveAttribute('data-selected', 'true')
+    const unknownBob = screen.getByRole('option', { name: /bob.*access unknown/i })
+    expect(unknownBob).toHaveAttribute('aria-disabled', 'true')
+    expect(unknownBob).not.toHaveAttribute('aria-selected')
+    expect(unknownBob).not.toHaveAttribute('data-selected', 'true')
+    expect(unknownBob.parentElement).not.toHaveAttribute('data-selected', 'true')
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled()
+    fireEvent.click(unknownAlice)
+    expect(unknownAlice).not.toHaveAttribute('aria-selected')
+    expect(screen.getByText(/member selection is paused/i)).toBeInTheDocument()
+    expect(api.updateAgentUsers).not.toHaveBeenCalled()
+    expect(api.updateAgentTeams).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/some team memberships could not be loaded/i)
+      ).not.toBeInTheDocument()
+    )
+    expect(screen.getByRole('button', { name: 'Next' })).not.toBeDisabled()
+    expect(screen.getByRole('option', { name: /alice.*Engineering/i })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    expect(screen.getByRole('option', { name: /bob/i })).toHaveAttribute('aria-selected', 'true')
   })
 })
 
@@ -881,38 +1112,13 @@ describe('HostWizard — baseline render', () => {
 })
 
 describe('HostWizard — Agent type (stateless lifecycle)', () => {
-  it('shows the Agent type selector in the create flow', async () => {
+  it('does not show an agent type selector during creation', async () => {
     await renderWizard()
-
-    expect(screen.getByText('Agent type')).toBeInTheDocument()
-    expect(screen.getByRole('radio', { name: /Stateful \(always on\)/i })).toBeInTheDocument()
-    expect(
-      screen.getByRole('radio', { name: /Stateless \(suspends when idle\)/i })
-    ).toBeInTheDocument()
+    expect(screen.queryByText('Agent type')).not.toBeInTheDocument()
   })
 
-  it('omits spec.lifecycle from the created Host when Stateful is kept (absent = disabled)', async () => {
+  it('sends spec.lifecycle.stateless by default', async () => {
     await renderWizard()
-    await walkToAccessStep({ agentName: 'stateful-agent' })
-    continueToConnectorsStep()
-    submitFromConnectorsStep()
-
-    await waitFor(() => {
-      // Create-only contract (R5-C1/R5-B1): POST to the collection, not PUT to a name.
-      expect(api.apiSend).toHaveBeenCalledWith('POST', '/api/v1/admin/hosts', expect.any(Object))
-    })
-    const hostCall = vi
-      .mocked(api.apiSend)
-      .mock.calls.find(call => call[0] === 'POST' && call[1] === '/api/v1/admin/hosts')
-    expect(hostCall).toBeDefined()
-    const payload = hostCall![2] as { spec: Record<string, unknown> }
-    expect('lifecycle' in payload.spec).toBe(false)
-    expect('workflowControl' in payload.spec).toBe(false)
-  })
-
-  it('sends spec.lifecycle.stateless when Stateless is selected', async () => {
-    await renderWizard()
-    fireEvent.click(screen.getByRole('radio', { name: /Stateless \(suspends when idle\)/i }))
     await walkToAccessStep({ agentName: 'stateless-agent' })
     continueToConnectorsStep()
     submitFromConnectorsStep()
@@ -1044,6 +1250,7 @@ describe('HostWizard — create-only seam + compensation (R5-C1/R5-B1, V-1, V-7)
     await renderWizard()
     await walkToAccessStepNewSecret({ agentName: 'grantfail' })
     // Select a user so updateAgentUsers is invoked.
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
     fireEvent.click(screen.getByLabelText(/alice/i))
     continueToConnectorsStep()
     submitFromConnectorsStep()

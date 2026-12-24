@@ -170,9 +170,7 @@ test.describe('Control UI — Hosts', () => {
  * Stateless Agents (Host spec.lifecycle.stateless)
  *
  * Covers the three lifecycle flows added with the Agent type selector:
- *   a) create flow — the "Stateless (suspends when idle)" selector is NOT
- *      offered on create (SHOW_STATELESS_AGENT_SELECTOR=false), so the wizard
- *      lands a stateful Host CR
+ *   a) create flow — new agents are stateless without a type picker
  *   b) edit flow — saving an unrelated field on a stateless host preserves the
  *      flag (the admin facade full-replaces the spec)
  *   c) channel ingress — a CommunicationChannel remains attachable to a
@@ -217,7 +215,7 @@ test.describe('Control UI — Stateless Agents', () => {
     await expect(authedPage.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
   })
 
-  test('create flow: wizard offers no stateless selector and lands a stateful Host CR', async ({
+  test('create flow: wizard offers no stateless selector and lands a stateless Host CR', async ({
     authedPage,
   }) => {
     test.setTimeout(180_000)
@@ -240,9 +238,7 @@ test.describe('Control UI — Stateless Agents', () => {
       ).toBeVisible({ timeout: 10_000 })
       await dismissAdminEmailPromptIfPresent(authedPage)
 
-      // Step 0 — agent name only: the Agent type (stateless) selector is not
-      // offered on create while SHOW_STATELESS_AGENT_SELECTOR is false.
-      await authedPage.getByPlaceholder('agent-name').fill(agentName)
+      await authedPage.locator('#wizard-agent-name').fill(agentName)
       await expect(
         authedPage.getByRole('radio', { name: /Stateless \(suspends when idle\)/ })
       ).toHaveCount(0)
@@ -272,7 +268,7 @@ test.describe('Control UI — Stateless Agents', () => {
         'Host CR created'
       )
       contextName = String(created.spec?.contextRef || '')
-      expect(created.spec?.lifecycle?.stateless).not.toBe(true)
+      expect(created.spec?.lifecycle?.stateless).toBe(true)
     } finally {
       await controlApi.ensureHostDeleted(agentName)
       if (contextName) await controlApi.ensureContextDeleted(contextName)
