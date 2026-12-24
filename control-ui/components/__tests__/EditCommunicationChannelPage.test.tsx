@@ -3735,8 +3735,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
   const EVERYONE = 'Everyone in Evenfire'
   const SELECTED = 'Only selected members and teams'
   const CONFIRM = 'Save and give access'
-  const holdersFailed = (agent: string) =>
-    `Could not load who has the agent ${agent}. Reload the page.`
+  const holdersFailed = (agent: string) => `Could not load who has the agent ${agent}.`
   const INCOMPLETE_SAVE =
     "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
 
@@ -4014,7 +4013,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
     await pressSave()
     expect((await screen.findByRole('alert')).textContent).toBe(text)
     expect(navigation.push).not.toHaveBeenCalled()
-    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByText(/^Communication channel .* updated/)).not.toBeInTheDocument()
 
     server.putFailure = null
     await pressSave()
@@ -4129,7 +4128,7 @@ describe('EditCommunicationChannelPage — who can talk to the agent', () => {
         access: { mode: 'workspace' },
       })
       expect(server.access).toEqual({ mode: 'workspace', users: ['a1'], teams: [] })
-      expect(screen.getByRole('status')).toHaveTextContent('5 members got the agent agent-a.')
+      expect(screen.getByText(/5 members got the agent agent-a\.$/)).toBeInTheDocument()
     })
 
     it('drops the failed load of the holders once the question could read them', async () => {

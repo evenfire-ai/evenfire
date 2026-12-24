@@ -2,6 +2,7 @@
 
 import React, { useEffect, useId, useState } from 'react'
 import { RecordList, RecordListRow } from '@clerum/frontend-components'
+import { RetryBanner } from '@components/PublisherView/RetryBanner'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TabBar } from '@components/TabBar'
 import { Button } from '@components/ui'
@@ -53,6 +54,15 @@ function approvalNotice(host: HostResource, provider: CommunicationChannelProvid
     : APPROVAL_SETTINGS_NOTICE
 }
 
+/** A consequence of the choice, set apart from the lines that only explain it. */
+function AccessWarning({ children }: { children: string }) {
+  return (
+    <p className="cu-banner cu-banner--warning" role="status">
+      {children}
+    </p>
+  )
+}
+
 function OpenChannelNotices({ editor }: OpenChannelNoticesProps) {
   const { access, holders } = editor
   const withoutAgent = holders.status === 'ready' ? holders.membersWithoutAgent : undefined
@@ -60,12 +70,12 @@ function OpenChannelNotices({ editor }: OpenChannelNoticesProps) {
   return (
     <>
       {access.loaded === null ? (
-        <p className="cu-muted">{newChannelEveryoneNotice(access.hostRef)}</p>
+        <AccessWarning>{newChannelEveryoneNotice(access.hostRef)}</AccessWarning>
       ) : opensAgentToEveryone(access) ? null : (
         <>
           <p className="cu-muted">{openChannelNotice(access.hostRef)}</p>
           {withoutAgent ? (
-            <p className="cu-muted">{membersWithoutAgentNotice(withoutAgent, agentHasTeams)}</p>
+            <AccessWarning>{membersWithoutAgentNotice(withoutAgent, agentHasTeams)}</AccessWarning>
           ) : null}
         </>
       )}
@@ -281,6 +291,7 @@ export function CommunicationChannelAccessSelector({
     )
   }
   const creating = access.loaded === null
+  const approval = agentHost ? approvalNotice(agentHost, provider) : null
   return (
     <section className="cu-channel-access">
       {access.listOnly ? null : (
@@ -324,8 +335,11 @@ export function CommunicationChannelAccessSelector({
         </>
       )}
       {holders.status === 'failed' ? (
-        <div className="cu-banner cu-banner--error" role="alert">
-          {holdersUnavailableText(access.hostRef, access.loaded === null)}
+        <div role="alert">
+          <RetryBanner
+            message={holdersUnavailableText(access.hostRef)}
+            onRetry={editor.retryFailedHolders}
+          />
         </div>
       ) : null}
       {access.mode === 'workspace' ? (
@@ -333,7 +347,11 @@ export function CommunicationChannelAccessSelector({
       ) : (
         <AccessList editor={editor} disabled={disabled} />
       )}
-      {agentHost ? <p className="cu-muted">{approvalNotice(agentHost, provider)}</p> : null}
+      {approval === AGGRESSIVE_MODE_NOTICE ? (
+        <AccessWarning>{approval}</AccessWarning>
+      ) : approval ? (
+        <p className="cu-muted">{approval}</p>
+      ) : null}
     </section>
   )
 }

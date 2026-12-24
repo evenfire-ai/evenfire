@@ -174,7 +174,7 @@ describe('CreateCommunicationChannelPage — B6 credential save confirmation / e
     await submitFromProviderStep()
 
     await waitFor(() => {
-      expect(screen.getByRole('status')).toHaveTextContent('Communication channel created.')
+      expect(screen.getByText('Communication channel created.')).toBeInTheDocument()
     })
   })
 
@@ -1356,8 +1356,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
   })
 
   it('says that the holders could not be loaded until a load succeeds', async () => {
-    const failed =
-      'Could not load who has the agent agent-a. Go back one step and return to try again.'
+    const failed = 'Could not load who has the agent agent-a.'
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('500 Internal Server Error'))
     renderPage()
     await openAccessStep()
@@ -1455,9 +1454,9 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     expect(await screen.findByRole('alertdialog')).toHaveAccessibleDescription(/^2 members/)
     fireEvent.click(screen.getByRole('button', { name: CONFIRM }))
     await waitFor(() =>
-      expect(screen.getByRole('status')).toHaveTextContent(
-        'Communication channel created. 7 members got the agent agent-a.'
-      )
+      expect(
+        screen.getByText('Communication channel created. 7 members got the agent agent-a.')
+      ).toBeInTheDocument()
     )
   })
 
