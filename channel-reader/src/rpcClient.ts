@@ -14,6 +14,11 @@ import type {
   SlackContextSendersResult,
 } from './slackContextRead'
 import type { SlackMention } from './slackNames'
+import type {
+  TeamsChannelContextV1,
+  TeamsContextSendersRequest,
+  TeamsContextSendersResult,
+} from './teamsContextTypes'
 import type { TraceContextV1 } from './traceContext'
 import { Message, ProviderIdentity } from './types'
 import type {
@@ -46,9 +51,12 @@ export interface OutgoingMessage {
   replyThreadId?: string | null
   channelAttachmentIds?: string[]
   attachmentIngestErrors?: ChannelAttachmentIngestError[]
-  /** Slack only, when the hand-off read its thread or channel: the read's body (PR11). */
-  channelContext?: SlackChannelContextV1
-  /** Slack only: the sender's label (`Message.senderName`). */
+  /**
+   * Slack and Teams only, when the hand-off read its conversation, and a Teams 1:1
+   * message with quotes: what the model is shown of it.
+   */
+  channelContext?: SlackChannelContextV1 | TeamsChannelContextV1
+  /** The sender's label (`Message.senderName`); on Teams only beside `channelContext`. */
   senderName?: string
   /** Slack only: `content` with its mentions as names, when it differs (`Message.readableContent`). */
   readableContent?: string
@@ -609,6 +617,7 @@ export class RPCClient {
         ? { attachmentIngestErrors: message.attachmentIngestErrors }
         : {}),
       ...(message.channelContext ? { channelContext: message.channelContext } : {}),
+      ...(message.teamsContext ? { channelContext: message.teamsContext } : {}),
       ...(message.senderName ? { senderName: message.senderName } : {}),
       ...(message.readableContent ? { readableContent: message.readableContent } : {}),
       ...(message.mentions && message.mentions.length > 0 ? { mentions: message.mentions } : {}),
@@ -805,6 +814,49 @@ export class RPCClient {
           ok: false,
           reason: 'sender_check_unavailable',
           error: new Error(`HTTP ${response.status}: context-senders refused`),
+        }
+      }
+      return { ok: true, answer: (await response.json()) as unknown }
+    } catch (error) {
+      return { ok: false, reason: 'sender_check_unavailable', error }
+    }
+  }
+
+  /**
+   * Ask mcp-host which people and apps of a Teams context read are included. The
+   * same rules as `contextSenders`; the time limit is what the read has left.
+   */
+  async teamsContextSenders(
+    request: TeamsContextSendersRequest,
+    timeoutMs: number
+  ): Promise<TeamsContextSendersResult> {
+    try {
+      const response = await fetch(
+        `${this.baseUrl}/v1/runtime/provider-messages/teams-context-senders`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: this.runtimeHeaders(),
+          body: JSON.stringify({
+            providerTarget: request.providerTarget,
+            providerWorkspaceId: request.providerWorkspaceId,
+            userIds: request.userIds,
+            applicationIds: request.applicationIds,
+          }),
+        }
+      )
+      if (response.status === 404) {
+        return {
+          ok: false,
+          reason: 'host_upgrading',
+          error: new Error(`HTTP ${response.status}: teams-context-senders route not found`),
+        }
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          reason: 'sender_check_unavailable',
+          error: new Error(`HTTP ${response.status}: teams-context-senders refused`),
         }
       }
       return { ok: true, answer: (await response.json()) as unknown }

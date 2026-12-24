@@ -428,10 +428,10 @@ export function CommunicationChannelProviderSetup({
               answered only if it also mentions this bot, and the thread becomes shared: each reply
               then needs a mention. Typed approval commands need the bot&apos;s name in every
               channel and group chat; the approval buttons do not. A one-to-one chat needs no
-              mention. Quotes and replies without a mention reach the bot only when the Teams app
-              has the permissions <code>ChatMessage.Read.Chat</code> and{' '}
-              <code>ChannelMessage.Read.Group</code>. Add them only after every Evenfire service is
-              upgraded.
+              mention. In a channel the bot answers only when the Teams app has the permission{' '}
+              <code>ChannelMessage.Read.Group</code>, and in a group chat only when it has{' '}
+              <code>ChatMessage.Read.Chat</code>. Without them, quotes and replies without a mention
+              do not reach the bot. Add them only after every Evenfire service is upgraded.
             </p>
             <Field
               description={`Display name for the bot, up to ${TEAMS_APP_NAME_MAX_LENGTH} characters. Spaces and capitals are fine.`}

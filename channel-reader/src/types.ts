@@ -12,6 +12,12 @@ import type {
   SlackNameRequest,
   SlackUserLookupBudget,
 } from './slackNames'
+import type {
+  TeamsChannelContextV1,
+  TeamsConversationReadRequest,
+  TeamsConversationReader,
+  TeamsQuestionQuote,
+} from './teamsContextTypes'
 
 /**
  * Telegram channel configuration.
@@ -353,15 +359,30 @@ export interface Message {
    * channel-reader-local, never sent to mcp-host.
    */
   slackMessageTs?: string
+  /**
+   * Teams channel hand-offs only: the Microsoft 365 group id of the team, for a
+   * read of the channel. channel-reader-local, never sent to mcp-host.
+   */
+  teamsTeamGroupId?: string
+  /**
+   * Teams hand-offs only: the messages this one quotes. channel-reader-local;
+   * mcp-host gets those that are shown in `teamsContext`.
+   */
+  teamsQuotes?: TeamsQuestionQuote[]
   /** The Slack context read's body, sent to mcp-host as `channelContext`. */
   channelContext?: SlackChannelContextV1
+  /** The Teams context read's body, sent to mcp-host as `channelContext` too. */
+  teamsContext?: TeamsChannelContextV1
   /**
-   * Slack only: the sender's label; when it differs from `content`, that text
-   * with its mentions replaced by names; and what each mention shown by name
-   * is, when there is one. Sent to mcp-host beside `sender` and `content`,
-   * which stay as Slack sent them.
+   * The sender's label, sent to mcp-host beside `sender`, which stays as the
+   * platform sent it. On Teams only beside `teamsContext`.
    */
   senderName?: string
+  /**
+   * Slack only: when it differs from `content`, that text with its mentions
+   * replaced by names; and what each mention shown by name is, when there is
+   * one. Sent to mcp-host beside `content`, which stays as Slack sent it.
+   */
   readableContent?: string
   mentions?: SlackMention[]
   /**
@@ -612,6 +633,15 @@ export interface ChannelAdapter {
    * its deadline; an id without an answer has no key.
    */
   lookUpNames?(request: SlackNameRequest, budget: SlackUserLookupBudget): Promise<SlackNameFacts>
+
+  /**
+   * Teams only: starts one read of a conversation, with its time limit and its
+   * place in the turn of that conversation.
+   */
+  beginConversationRead?(request: TeamsConversationReadRequest): TeamsConversationReader
+
+  /** Teams only: the adapter's own app id in lower case, or null without credentials. */
+  ownAppId?(): string | null
 
   /**
    * Whether the adapter can send: a synchronous read of its own connection

@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
 import { logCaughtError } from './safeLog'
+import type { TeamsQuestionQuote } from './teamsContextTypes'
 import type {
   ChannelAttachmentIngestError,
   ProviderAttachmentDescriptorV1,
@@ -73,6 +74,17 @@ export type TeamsMessageHandoff = {
    * it in a group chat. Absent from a reader that predates the field.
    */
   mentionedTargetBot?: boolean
+  /**
+   * The Microsoft 365 group id (GUID) of the channel's team, which a read of the
+   * channel needs. Absent outside a channel, when Teams did not send it, and from
+   * a reader that predates the field.
+   */
+  providerTeamGroupId?: string
+  /**
+   * The messages this one quotes, in order. Absent when it quotes none, and from a
+   * reader that predates the field.
+   */
+  providerQuotes?: TeamsQuestionQuote[]
   providerChannelType?: string | null
   providerEventId: string
   providerMessageId: string

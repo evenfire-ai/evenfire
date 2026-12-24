@@ -1551,6 +1551,49 @@ updated, you can still return channel-reader and mcp-host to the previous
 version: that is the state you started from.
 See [Rolling back](../how-to/connect-teams.md#rolling-back) in Connect Teams.
 
+### Teams conversation context rollout order
+
+This section covers the release that lets the agent read the Teams conversation it
+is asked in. What it reads is in
+[What the agent reads before it answers](../how-to/connect-teams.md#what-the-agent-reads-before-it-answers).
+
+It comes after the release of
+[Teams thread follow-ups](#teams-thread-follow-ups-rollout-order), and the two are
+not deployed together. Finish that one first, with its last step: someone in each
+team and group chat accepts the app permissions `ChannelMessage.Read.Group` and
+`ChatMessage.Read.Chat`. From this release on, a mention in a team or chat that has
+not accepted them gets a text that says the permission is missing, and no answer.
+1:1 chats are not affected. An app that was installed without `webApplicationInfo`
+may not take the update: remove it from the team or chat and upload the new package,
+as step 3 of
+[Let the bot receive messages that do not mention it](../how-to/connect-teams.md#let-the-bot-receive-messages-that-do-not-mention-it)
+says.
+
+Roll the parts in this order, and wait for each step to finish before the next:
+
+1. The control-plane manifests, whose gateway allows one more route, and
+   control-api and mcp-host (`CONTEXT_MAPPER_HOST_IMAGE`, on
+   host-context-controller). Wait until every Host pod runs this release. The
+   previous channel-reader does not use what they add.
+2. workflow-approval-request-reader. It adds the team of a channel message and the
+   quotes of a message to what it sends. The previous channel-reader ignores both.
+3. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`, on
+   host-context-controller).
+
+With channel-reader first, questions fail: an older mcp-host refuses a message that
+carries a Teams conversation, and with an older reader every question in a channel
+is answered with `team_unknown`. The commands in
+[Slack email linking rollout order](#slack-email-linking-rollout-order) check that
+every Host pod and every `channel-reader-<host>` Deployment has rolled.
+
+From step 3 on, channel-reader also calls `graph.microsoft.com`. The NetworkPolicies
+in `deploy/base` allow it; if you run a perimeter firewall, allow it there too.
+
+**Rolling back.** Go in the reverse order: channel-reader, then the reader, then
+mcp-host and control-api. With the previous channel-reader the agent answers again
+with only the message it is asked, also in teams that have not accepted the
+permissions.
+
 ### Email link recheck
 
 This section covers the upgrade to the release that checks an email link again

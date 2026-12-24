@@ -878,6 +878,9 @@ describe('network/gateway intent (manifest-level)', () => {
       'location = /api/v1/workflow-approval-mediums/slack/context-senders'
     )
     expect(workflowGatewayConf).toContain(
+      'location = /api/v1/workflow-approval-mediums/teams/context-senders'
+    )
+    expect(workflowGatewayConf).toContain(
       'location ~ ^/api/v1/workflow-approvals/[^/]+/provider-decision$'
     )
     expect(workflowGatewayConf).toContain('proxy_set_header Idempotency-Key $http_idempotency_key;')

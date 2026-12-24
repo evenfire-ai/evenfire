@@ -7,15 +7,20 @@
  * This module does no I/O of its own: the lookup is passed in by the caller
  * (`SlackAdapter.lookUpNames`).
  */
+import {
+  CONTEXT_MENTIONS_MAX,
+  CONTEXT_NAME_MAX_CODE_POINTS,
+  CONTEXT_TEXT_MAX_CHARS,
+  UniqueLabels,
+  distinctMentions,
+  normalizeContextName,
+} from './contextShared'
 
 /** Longest name or label, in code points. */
-export const SLACK_NAME_MAX_CODE_POINTS = 80
-
-/** The label of a person or app whose name is not known. */
-export const SLACK_UNNAMED_LABEL = 'unnamed account'
+export const SLACK_NAME_MAX_CODE_POINTS = CONTEXT_NAME_MAX_CODE_POINTS
 
 /** Most UTF-16 code units a text may grow to when its mentions are replaced. */
-export const SLACK_READABLE_TEXT_MAX_CHARS = 256_000
+export const SLACK_READABLE_TEXT_MAX_CHARS = CONTEXT_TEXT_MAX_CHARS
 const CUT_MARK = ' [cut]'
 
 /**
@@ -74,7 +79,7 @@ export interface SlackMention {
 }
 
 /** Most entries of one list of mentions; mcp-host refuses a longer one. */
-export const SLACK_MENTIONS_MAX = 50
+export const SLACK_MENTIONS_MAX = CONTEXT_MENTIONS_MAX
 
 /** What a lookup learned, by id. An id with no key is not known. */
 export interface SlackNameFacts {
@@ -97,29 +102,9 @@ export type SlackNameLookup = (
   budget: SlackUserLookupBudget
 ) => Promise<SlackNameFacts>
 
-const LINE_BREAKS_AND_TABS = /[\t\n\v\f\r\u0085\u2028\u2029]/g
-// Control, format, surrogate, line and paragraph separator and invisible
-// characters, and the brackets of Slack's mention tokens and of tags.
-const REMOVED_FROM_NAMES = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}<>]/gu
-
-function firstCodePoints(text: string, count: number): string {
-  // No code point is longer than two units, so the slice bounds the split.
-  return [...text.slice(0, count * 2)].slice(0, count).join('')
-}
-
-/**
- * A name as it may be shown: one line, no invisible character, no `<` or `>`
- * (so it can form neither a mention token nor a closing tag), at most
- * SLACK_NAME_MAX_CODE_POINTS code points. Null when nothing is left.
- */
+/** A name as it may be shown (normalizeContextName), or null when nothing is left. */
 export function normalizeSlackName(raw: string): string | null {
-  const name = raw
-    .replace(LINE_BREAKS_AND_TABS, ' ')
-    .replace(REMOVED_FROM_NAMES, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .normalize('NFC')
-  return firstCodePoints(name, SLACK_NAME_MAX_CODE_POINTS) || null
+  return normalizeContextName(raw)
 }
 
 function recordOf(value: unknown): Record<string, unknown> | null {
@@ -196,10 +181,7 @@ function cutToLimit(text: string): string {
 
 /** The labels of one delivery: each id has one, and no two ids share one. */
 export class SlackDeliveryNames {
-  private readonly labels = new Map<string, string>()
-  private readonly taken = new Set<string>()
-  /** The last number given per name. Labels are never freed, so the next search starts there. */
-  private readonly lastNumber = new Map<string, number>()
+  private readonly labels = new UniqueLabels()
 
   /**
    * `userIds` get their labels in the order given. `readChannelId` is the channel
@@ -220,22 +202,10 @@ export class SlackDeliveryNames {
    * ` (3)`, … when an earlier id of this delivery has it.
    */
   labelOf(userId: string): string {
-    const known = this.labels.get(userId)
-    if (known !== undefined) return known
-    const name =
-      (userId === SLACK_SLACKBOT_USER_ID ? SLACKBOT_NAME : this.facts.users.get(userId)) ??
-      SLACK_UNNAMED_LABEL
-    let number = this.lastNumber.get(name) ?? 0
-    let label: string
-    do {
-      number += 1
-      const suffix = number === 1 ? '' : ` (${number})`
-      label = firstCodePoints(name, SLACK_NAME_MAX_CODE_POINTS - suffix.length) + suffix
-    } while (this.taken.has(label))
-    this.lastNumber.set(name, number)
-    this.taken.add(label)
-    this.labels.set(userId, label)
-    return label
+    return this.labels.labelOf(
+      userId,
+      userId === SLACK_SLACKBOT_USER_ID ? SLACKBOT_NAME : this.facts.users.get(userId)
+    )
   }
 
   private channelText(channelId: string, tokenLabel: string | undefined): string {
@@ -299,17 +269,17 @@ export class SlackDeliveryNames {
    * order they appear, the first SLACK_MENTIONS_MAX.
    */
   mentionsIn(texts: Iterable<string>): SlackMention[] {
-    const found = new Map<string, SlackMention>()
+    return distinctMentions(this.shownMentions(texts))
+  }
+
+  private *shownMentions(
+    texts: Iterable<string>
+  ): Generator<{ text: string; kind: SlackMentionKind | null }> {
     for (const original of texts) {
       for (const [, userId, channelId, tokenLabel] of original.matchAll(MENTION_TOKEN)) {
-        const { text, kind } = this.shown(userId, channelId, tokenLabel)
-        const key = `${kind} ${text}`
-        if (kind && !found.has(key) && found.size < SLACK_MENTIONS_MAX) {
-          found.set(key, { kind, text })
-        }
+        yield this.shown(userId, channelId, tokenLabel)
       }
     }
-    return [...found.values()]
   }
 }
 

@@ -1165,8 +1165,9 @@ export class TaskExecutor {
       )
       // Warm resume: the task still holds the message it received, so the
       // resumed loop projects a freshly rendered block. A cold resume (task
-      // rebuilt from the durable row) has no channelContext and gets only the
-      // text about names and the mentions of the member's own message.
+      // rebuilt from the durable row) has no channelContext: a Slack turn gets
+      // only the text about names and the mentions of the member's own message,
+      // and a Teams turn gets that text when it shows the name of its sender.
       this.assignModelOnlyChannelContext(loopConfig)
       const suspendedCall = {
         id: approval.tool_call_id,
@@ -1733,18 +1734,22 @@ export class TaskExecutor {
   }
 
   /**
-   * Sets `loopConfig.modelOnlyContext` on a Slack turn: the channel context the
-   * task holds in memory, budgeted against the smallest window the task can be
-   * served with, or only the text about names and the mentions of the member's
-   * own message when it carries no channel context (a direct message, a
-   * scheduled turn, a cold resume). Other channels get nothing.
+   * Sets `loopConfig.modelOnlyContext` on a Slack or Teams turn: the channel
+   * context the task holds in memory, budgeted against the smallest window the
+   * task can be served with. Without a channel context (a direct message, a
+   * scheduled turn, a cold resume) a Slack turn gets only the text about names
+   * and the mentions of the member's own message. A Teams turn gets that text
+   * when it shows the name of its sender (a cold resume), else nothing. Other
+   * channels get nothing.
    */
   private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
     const source = this.task.sourceMessage
-    if (source?.channelType !== 'slack') return
+    if (source?.channelType !== 'slack' && source?.channelType !== 'teams') return
     const ownMentions = source.mentions ?? []
     if (!source.channelContext) {
-      loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
+      if (source.channelType === 'slack' || source.senderName !== undefined) {
+        loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
+      }
       return
     }
     loopConfig.modelOnlyContext = renderChannelContextBlock(

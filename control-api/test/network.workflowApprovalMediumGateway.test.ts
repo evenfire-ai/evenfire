@@ -208,6 +208,25 @@ describe('workflow approval medium gateway routes', () => {
     expect(route).not.toContain('proxy_set_header x-service-token $http_x_service_token;')
   })
 
+  it('passes the Teams context sender check on its exact path, for POST only', () => {
+    const gatewayConf = docContaining(
+      yamlDocs(readBaseControlPlaneConfigmaps()),
+      'name: nginx-workflow-approval-gateway'
+    )
+    const path = '/api/v1/workflow-approval-mediums/teams/context-senders'
+    const slackPath = '/api/v1/workflow-approval-mediums/slack/context-senders'
+
+    const route = locationBlock(gatewayConf, `location = ${path} {`)
+    expect(route).toMatch(/limit_except POST \{\s+deny all;\s+\}/)
+    expect(route).toContain('proxy_pass http://control_api_upstream;')
+    expect(route).toContain('proxy_set_header Authorization $http_authorization;')
+    // The same block as Slack's, and no other location that names the path.
+    expect(route.replace(path, slackPath)).toBe(
+      locationBlock(gatewayConf, `location = ${slackPath} {`)
+    )
+    expect(gatewayConf.split(path)).toHaveLength(2)
+  })
+
   it('has an exact gateway location for every literal path the Host sends through WorkflowBrokerClient', () => {
     const gatewayConf = docContaining(
       yamlDocs(readBaseControlPlaneConfigmaps()),
@@ -246,6 +265,7 @@ describe('workflow approval medium gateway routes', () => {
         '/api/v1/workflow-approval-mediums/resolve',
         '/api/v1/workflows/effective-targets/resolve',
         '/api/v1/workflow-approval-mediums/slack/context-senders',
+        '/api/v1/workflow-approval-mediums/teams/context-senders',
         '/api/v1/workflows',
       ])
     )

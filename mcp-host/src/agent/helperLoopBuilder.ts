@@ -135,7 +135,7 @@ export const HELPER_LOOP_CONFIG_DIFFERS: ReadonlySet<keyof LoopConfig> = new Set
   'events',
   'contextManager',
   'onAttachments',
-  // The parent's model-only text (the Slack channel context block or, on a Slack
+  // The parent's model-only text (the Slack or Teams context block or, on a
   // turn without one, the text about names and mentions) belongs to the member's
   // turn; a helper's loop never carries it.
   'modelOnlyContext',
