@@ -31,8 +31,6 @@ import {
   CREATED_BLOCK_TEXT,
   MERGE_PATCH_CAVEAT,
   OLDER_CRD_HINT_TEXT,
-  REMOVE_BLOCK_INTRO,
-  REMOVE_BLOCK_RELOAD_LINE,
   offSwitchContinuationToast,
   offSwitchFailedToast,
 } from '../../components/HostApprovalsTab/constants'
@@ -51,7 +49,6 @@ import {
   APPROVAL_UNCHECKED_SENTENCE,
   IN_FLIGHT_RAISE_MESSAGE,
   __setApprovalClockForTests,
-  emptySettingsMessage,
   isSettingManual,
 } from '../../lib/hostApprovalSave'
 import { subscribeRootToast } from '../../lib/rootToast'
@@ -162,17 +159,6 @@ function noBlockFallback(namespace: string, name: string): string {
   return `kubectl -n ${namespace} patch host ${name} --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
 }
 
-// Spec §6.3 B1 ("Empty settings remain"), verbatim: the command that removes
-// an empty block the switch may have left behind.
-function removeBlockFallback(namespace: string, name: string): string {
-  return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'`
-}
-
-/** `message` ending its own sentence, as the tab shows an error. */
-function sentence(message: string): string {
-  return /[.!?]$/.test(message) ? message : `${message}.`
-}
-
 /**
  * Spec §6.3 B1: the created-block result, the message of step 7 with the
  * created-block text after "Running chats apply it at their next tool call."
@@ -227,6 +213,9 @@ const OLDER_CRD =
   "This cluster's Host schema is older than this Control UI and cannot store: spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs."
 // Spec §6.3 B1: the older-CRD failure adds the hint, in its own sentence.
 const OLDER_CRD_WITH_HINT = `${OLDER_CRD} ${OLDER_CRD_HINT_TEXT}`
+// The whole failure text after a PUT whose answer held an empty approval block.
+const EMPTY_SETTINGS_FAILED =
+  'Manual was not saved. This cluster\'s Host schema is older than this Control UI and did not store the highest mode. The agent may now have empty approval settings of its own, which replace the cluster default. To remove them, see "Set to Manual now" in the approvals how-to, then ask your platform team to apply the current CRDs. Until then, choosing "Nobody (Desktop only)" in Modes and channels puts every chat at Manual.'
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -248,7 +237,7 @@ function tabFake(
 
 /**
  * The fake on the v0.12.1 CRD, which lacks modeCeiling, with strict field
- * validation not applied (spec §6.3 B1, row B16i): the switch's PUT on foo,
+ * validation not applied (spec §6.3 B1): the switch's PUT on foo,
  * which has no approval block, stores `spec.approval: {}`.
  */
 function strictlessTabFake(): FakeControlApi {
@@ -995,29 +984,20 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it('a failed removal of the empty block the switch left shows the empty-settings message, then the removal command between its intro and the reload line', async () => {
-      // The switch's PUT stores {} and the check's removal is answered with
-      // control-api's 403. The merge patch's partner is the test above.
+    it('the empty-settings failure shows its text and the Modes-card hint, and no command', async () => {
+      // The switch's PUT is answered 200 with `spec.approval: {}`. The merge
+      // patch's partner is the test above.
       const fake = strictlessTabFake()
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
-      const removal = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
-      await clickSetToManual()
-      await act(async () => {
-        await removal.arrived
-      })
-      await act(async () => {
-        removal.respondWith(PUT_403.status, PUT_403.body)
-      })
-      await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+      await clickAndSettle()
 
-      const failed = `Manual was not saved. ${sentence(emptySettingsMessage(clientMessage(PUT_403)))}`
-      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200, 403])
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
       expect(offSwitchResult()).toHaveAttribute('role', 'alert')
-      expect(resultParagraphs()).toEqual([failed, REMOVE_BLOCK_INTRO, REMOVE_BLOCK_RELOAD_LINE])
-      expect(fallbackShown()).toBe(removeBlockFallback('mcp-host', 'foo'))
-      expect(text(offSwitchResult())).not.toContain(FALLBACK_INTRO)
-      expect(tab.toasts('error'), 'the root toast').toEqual([failed])
+      expect(resultParagraphs()).toEqual([EMPTY_SETTINGS_FAILED])
+      expect(text(offSwitchResult())).toBe(EMPTY_SETTINGS_FAILED)
+      expect(offSwitchResult()?.querySelector('pre'), 'no command').toBeNull()
+      expect(tab.toasts('error'), 'the root toast').toEqual([EMPTY_SETTINGS_FAILED])
       expect(fake.stored('foo').spec.approval, 'the empty block is still stored').toEqual({})
       expect(setToManualButton(), 'it can be pressed again').toHaveTextContent(SET_MANUAL)
       tab.unmount()
@@ -1761,18 +1741,17 @@ describe('HostApprovalsTab — Set to Manual now', () => {
     })
 
     it.each([
-      ['the removal command keeps its intro and the reload line', 'remove'],
+      ['the empty-settings failure has the hint and no command', 'none'],
       ['the merge patch keeps its caveat', 'merge'],
     ] as const)(
-      'after the tab was left, the root toast shows each command with its own intro and line: %s',
+      'after the tab was left, the root toast shows each failure with what follows it: %s',
       async (_name, command) => {
-        // remove: the switch's PUT stores {} and the check's removal is
-        // answered with control-api's 403. merge: on an agent with no approval
-        // settings, the switch's only PUT is answered with it.
-        const fake = command === 'remove' ? strictlessTabFake() : tabFake(undefined)
+        // On an agent with no approval settings. none: the switch's PUT stores
+        // {} and its answer shows it. merge: control-api's 403 answers it.
+        const fake = command === 'none' ? strictlessTabFake() : tabFake(undefined)
         const tab = renderApprovalsTab({ fake, host: 'foo' })
         await approvalSettingsDriver()
-        const put = fake.hold({ method: 'PUT', path: FOO, nth: command === 'remove' ? 2 : 1 })
+        const put = fake.hold({ method: 'PUT', path: FOO })
         await clickSetToManual()
         await act(async () => {
           await put.arrived
@@ -1785,23 +1764,23 @@ describe('HostApprovalsTab — Set to Manual now', () => {
         try {
           tab.leave()
           await act(async () => {
-            put.respondWith(PUT_403.status, PUT_403.body)
+            if (command === 'none') put.deliverNow()
+            else put.respondWith(PUT_403.status, PUT_403.body)
           })
           await waitFor(() => expect(tab.toasts('error')).toHaveLength(1))
           await settle()
         } finally {
           unsubscribe()
         }
-        const error = clientMessage(PUT_403)
         const failed =
-          command === 'remove'
-            ? `Manual was not saved for agent foo. ${sentence(emptySettingsMessage(error))} ${REMOVE_BLOCK_INTRO} ${removeBlockFallback('mcp-host', 'foo')} ${REMOVE_BLOCK_RELOAD_LINE}`
-            : `Manual was not saved for agent foo. ${sentence(error)} ${FALLBACK_INTRO} ${noBlockFallback('mcp-host', 'foo')} ${MERGE_PATCH_CAVEAT}`
+          command === 'none'
+            ? EMPTY_SETTINGS_FAILED.replace(
+                'Manual was not saved.',
+                'Manual was not saved for agent foo.'
+              )
+            : `Manual was not saved for agent foo. ${clientMessage(PUT_403)}. ${FALLBACK_INTRO} ${noBlockFallback('mcp-host', 'foo')} ${MERGE_PATCH_CAVEAT}`
         expect(tab.toasts('error')).toEqual([failed])
         expect(emitted).toEqual([[failed, { tone: 'error', durationMs: 30_000 }]])
-        if (command === 'remove') {
-          expect(tab.toasts('error').join(' ')).not.toContain(FALLBACK_INTRO)
-        }
         tab.unmount()
       }
     )

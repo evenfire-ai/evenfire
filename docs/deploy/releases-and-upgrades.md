@@ -2062,8 +2062,8 @@ A newer control-ui in front of an older control-api does not get that
 refusal. On a cluster whose Host CRD is also older (it does not declare
 `modeCeiling`), **Set to Manual now** on an agent with no `spec.approval` can
 then leave an empty `spec.approval`, which replaces the cluster default for
-that agent. The button removes such a block again when it can, and otherwise
-shows the command that removes it (see
+that agent. The button then fails and says so; the how-to gives the command
+that removes the block (see
 [Set to Manual now](../how-to/configure-approvals.md#set-to-manual-now)). The
 same holds while control-api is rolled back alone. To roll back, roll
 control-ui back first, or together with control-api.

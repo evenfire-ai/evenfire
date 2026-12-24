@@ -98,8 +98,7 @@ function ManifestWarning({ outcome }: SavedResultProps) {
 /**
  * A failed run's kubectl command, after its own intro and with the line under
  * it (`offSwitchCommandLines`, spec §6.3 B1): the merge patch that adds the
- * block, with its caveat; the command that removes an empty block, with the
- * reload line; or the how-to's JSON patch.
+ * block, with its caveat, or the how-to's JSON patch.
  */
 function FailedCommand({ command }: { command: string }) {
   const { intro, line } = offSwitchCommandLines(command)
@@ -114,11 +113,10 @@ function FailedCommand({ command }: { command: string }) {
 
 /**
  * Step 6: a failed run's last error and its kubectl command, when the outcome
- * has one: the command that removes an empty block when the run may have
- * left one it could not remove, the merge patch that adds the block when the
- * run's last read had none, else the how-to's JSON patch. After the
- * older-CRD failure it has none (`fallback: null`): on that cluster the
- * command stores nothing either, and the message ends with the older-CRD
+ * has one: the merge patch that adds the block when the run's last read had
+ * none, else the how-to's JSON patch. After the older-CRD failure and the
+ * empty-settings failure it has none (`fallback: null`): on that cluster
+ * neither patch stores the ceiling, and the message ends with the older-CRD
  * hint instead, in the same paragraph (`offSwitchFailedText`). An alert,
  * which is announced as it appears.
  */

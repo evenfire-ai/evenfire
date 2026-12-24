@@ -902,26 +902,25 @@ server drops the ceiling instead: an API server that ignores strict field
 validation, or a control-api older than this Control UI (Control UI rolled
 out first, or control-api rolled back alone; see the
 [upgrade note](../deploy/releases-and-upgrades.md#control-ui-approval-settings-rollout-order)).
-On a Host with its own approval settings the page then says "This cluster's
-Host schema is older than this Control UI and did not store: modeCeiling. Ask
-your platform team to apply the current CRDs." with the command. On a Host
-with no `spec.approval` the drop leaves an empty
+On a Host whose approval settings hold more than a highest mode, the page
+then says "This cluster's Host schema is older than this Control UI and did
+not store: modeCeiling. Ask your platform team to apply the current CRDs."
+with the command. On a Host with no `spec.approval` the drop leaves an empty
 block, `spec.approval: {}`, which replaces the cluster default. The button
-then reads the Host again and removes that block with a versioned write, but
-only while the block is still empty and nothing else changed the agent's
-spec since its own write. After a conflict it tries again only while that
-still holds. It then fails with the older-CRD message above. A block that
-holds anything is never removed. If the button cannot remove the empty
-block, the page says:
+does not remove it. When the answer to its write shows an empty block, the
+page shows this message, and no command:
 
 > Manual was not saved. This cluster's Host schema is older than this Control
 > UI and did not store the highest mode. The agent may now have empty
-> approval settings of its own, which replace the cluster default, and
-> Control UI could not remove them: `<error>`
+> approval settings of its own, which replace the cluster default. To remove
+> them, see "Set to Manual now" in the approvals how-to, then ask your
+> platform team to apply the current CRDs. Until then, choosing "Nobody
+> (Desktop only)" in Modes and channels puts every chat at Manual.
 
-It then shows "To remove the empty approval settings and go back to the
-cluster default, run:", this command, and "Reload this page first: if the
-agent shows no approval settings of its own, there is nothing to remove."
+An agent whose own settings held only a highest mode, or nothing, ends the
+same way. To remove the empty block and go back to the cluster default,
+reload the page first: if the agent shows no approval settings of its own,
+there is nothing to remove. Otherwise run:
 
 ```bash
 kubectl -n <namespace> patch host <name> --type=json \
@@ -930,12 +929,12 @@ kubectl -n <namespace> patch host <name> --type=json \
 
 The `test` operation makes kubectl refuse the patch unless the stored block
 is still exactly `{}`, so it does not delete settings another writer has
-stored since. Neither the page nor this command can tell an empty block
-another writer stored at the same moment from the button's own; removing
-that one leaves the agent as it was when you pressed the button. If the page showed the older-CRD message after a request
-that got no answer, reload it: control-api can still apply that request
-later and leave the empty block, and the page then shows the agent with
-approval settings of its own. Upgrade the CRD again, then set the ceiling.
+stored since. It cannot tell an empty block another writer stored from the
+button's own. If the page showed the older-CRD message after a request
+that got no answer, reload it: control-api may have applied that request, or
+can still apply it later, and leave the empty block. The page then shows the
+agent with approval settings of its own. Upgrade the CRD again, then set the
+ceiling.
 
 ### Other things to know
 
@@ -947,8 +946,8 @@ approval settings of its own. Upgrade the CRD again, then set the ceiling.
   `{ modeCeiling: manual }` as the agent's own block, which replaces the
   cluster default. Only when that write fails does it show a command: the
   one that fits its last read (see [Set to Manual now](#set-to-manual-now)),
-  none when an older Host CRD refuses it, and the removal command when empty
-  settings may remain (see the known limit there). The card's first save
+  and none when an older Host CRD refuses the ceiling or drops it (see the
+  known limit there). The card's first save
   asks for a policy (see [Modes and channels](#modes-and-channels)). The
   first per-tool save asks you to pick who can
   run above Manual from a channel ("Everyone" or "Nobody (Desktop

@@ -13,10 +13,7 @@
  * it owns that the admin changed (the highest mode, `defaultPolicy`, and each
  * channel's switch, listed people and `enabled`; and `defaultPolicy` on a
  * first save), the switch `modeCeiling: manual`. Every other value is the fresh read's. Every
- * comparison is on effective values (./approvalEffective). The one write
- * that sends no leaf of its own is the switch's removal of an empty
- * `spec.approval` its own write may have left behind (spec §6.3 B1), which
- * carries the version of a read that showed that block.
+ * comparison is on effective values (./approvalEffective).
  *
  * Requests go through the real `lib/api` client. Each carries its own signal,
  * so no read joins another read in flight, and that signal is aborted on the
@@ -1184,30 +1181,14 @@ const NO_HOST_MESSAGE = 'Control API answered without a Host.'
 export const IN_FLIGHT_RAISE_MESSAGE =
   'Manual may not hold: a save from this page was still in flight. Press again.'
 
-/** The older-CRD 422's path for the switch's one leaf (spec §6.3 B0). */
-const MODE_CEILING_FIELD = 'spec.approval.modeCeiling'
-
 /**
- * Spec §6.3 B1 ("Empty settings remain"): the failure of a run that may have
- * left an empty `spec.approval` it could not remove, after "Manual was not
- * saved.", which the tab adds. `error` is the formatted error of the check's
- * last request, or one of the four fixed texts below.
+ * The failure of a switch whose PUT was answered with an empty `spec.approval`:
+ * the cluster's Host CRD lacks `modeCeiling`, and the value was dropped instead
+ * of refused. An empty block replaces the cluster default for the agent. The
+ * page does not remove it; the approvals how-to gives the command.
  */
-export function emptySettingsMessage(error: string): string {
-  return `This cluster's Host schema is older than this Control UI and did not store the highest mode. The agent may now have empty approval settings of its own, which replace the cluster default, and Control UI could not remove them: ${error}`
-}
-/** `emptySettingsMessage`'s error when a removal got a 2xx and the block is still there. */
-export const EMPTY_BLOCK_STILL_STORED_ERROR =
-  'the removal was answered, but the empty settings are still stored.'
-/** `emptySettingsMessage`'s error when the run's budget ended before the removal. */
-export const EMPTY_BLOCK_NO_TIME_ERROR =
-  'the time for this press ran out before the removal could be sent.'
-/** `emptySettingsMessage`'s error when the generation moved further, or could not be read. */
-export const EMPTY_BLOCK_CHANGED_AGAIN_ERROR =
-  'the agent was changed again before the removal could be sent.'
-/** `emptySettingsMessage`'s error when the check's read carried no `resourceVersion`. */
-export const EMPTY_BLOCK_NO_VERSION_ERROR =
-  'Control API answered without a version, so the removal could not be sent.'
+export const EMPTY_SETTINGS_STORED_MESSAGE =
+  'This cluster\'s Host schema is older than this Control UI and did not store the highest mode. The agent may now have empty approval settings of its own, which replace the cluster default. To remove them, see "Set to Manual now" in the approvals how-to, then ask your platform team to apply the current CRDs.'
 
 /**
  * "Manual" is the ceiling of every session channel: a stored `modeCeiling` of
@@ -1250,23 +1231,19 @@ export const EMPTY_BLOCK_NO_VERSION_ERROR =
  *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, the older-CRD
  *   message (`fieldsUnsupportedMessage`) for control-api's 422
  *   `approval_field_unsupported`, each `field: message` of any other 422,
- *   the step-9 message for a PUT answer that does not hold Manual, or
+ *   the step-9 message for a PUT answer that does not hold Manual,
+ *   `EMPTY_SETTINGS_STORED_MESSAGE` for one whose `spec.approval` is empty,
  *   "Reload the page to save" for a read with no version, or
  *   `IN_FLIGHT_RAISE_MESSAGE` when the budget ended while the run waited for
- *   this page's raising card saves (step 3, D5w). After the empty-block
- *   check (`checkEmptyBlock`, spec §6.3 B1) it is the older-CRD message for
- *   `spec.approval.modeCeiling` when the check removed the empty block the
- *   run left, or found none, or `emptySettingsMessage` when empty settings
- *   may remain. `fallback` is the first of these that applies (spec §6.3 B1):
- *   1. null after the older-CRD failure, even when the run's last read had
- *      no block: on such a cluster the JSON patch stores nothing either, and
- *      the merge patch would store an empty `spec.approval`, which replaces
- *      the cluster default;
- *   2. the command that removes an empty block
- *      (`offSwitchRemoveBlockFallback`) when empty settings may remain;
- *   3. the merge patch that adds the block (`offSwitchNoBlockFallback`) when
+ *   this page's raising card saves (step 3, D5w). `fallback` is the first of
+ *   these that applies (spec §6.3 B1):
+ *   1. null after the older-CRD failure and the empty-settings failure, even
+ *      when the run's last read had no block: on such a cluster the JSON
+ *      patch stores nothing either, and the merge patch would store an empty
+ *      `spec.approval`, which replaces the cluster default;
+ *   2. the merge patch that adds the block (`offSwitchNoBlockFallback`) when
  *      the run's last read had no `spec.approval`;
- *   4. the how-to's JSON patch (`offSwitchFallback`, step 6).
+ *   3. the how-to's JSON patch (`offSwitchFallback`, step 6).
  *   `offSwitchCommandOf` tells the tab which one it is, for its intro and line.
  *   `mayHaveSaved` is true when a PUT of this run may still have stored
  *   Manual: one was sent and its answer was lost, timed out, a 5xx or a 2xx
@@ -1312,22 +1289,6 @@ type OffSwitchRun = {
   lastReadNoBlock: boolean
   /** The run's latest PUT was built on a read with no `spec.approval` (`created`). */
   lastPutNoBlock: boolean
-  /** How many reads of this run answered a Host: each such read's number. */
-  reads: number
-  /**
-   * The read under the run's last PUT that was built on a read with no
-   * `spec.approval` and was answered 2xx or may have landed (no answer, a
-   * timeout, a 5xx): its generation is the empty-block check's base, and
-   * `read` its number. undefined while the run has no such PUT, so a run whose
-   * PUTs were all refused runs no check. What the run's first read showed
-   * does not matter: a run that started on a block another writer then
-   * removed has such a PUT too.
-   */
-  noBlockPutRead?: { generation: number | undefined; read: number }
-  /** The number of the run's latest read that found `spec.approval` empty (`sawPruning`). */
-  lastEmptyRead?: number
-  /** A PUT answer showed that the Host CRD prunes the ceiling: a 2xx without Manual, or the older-CRD 422. */
-  prunedAnswer: boolean
   /** Step 4's budget: no attempt starts after this time on `clock`. */
   deadline: number
 }
@@ -1337,9 +1298,9 @@ type OffSwitchRun = {
  * ceiling to `manual`, on an agent with no `spec.approval` by creating the
  * block `{ modeCeiling: 'manual' }` (spec §6.3 B1), and changes nothing else
  * in `spec`. On a Host CRD that lacks `modeCeiling`, where strict validation
- * is not applied, that write stores an empty block instead; the run removes
- * it again when its own write is the only change of `spec` since
- * (`checkEmptyBlock`, spec §6.3 B1).
+ * is not applied, that write stores an empty block instead: when its answer
+ * shows it, the run fails with `EMPTY_SETTINGS_STORED_MESSAGE` and sends
+ * nothing more.
  *
  * Single-flight per Host in this page (step 1): a call while a switch runs
  * for `host` returns the running promise and sends nothing, and its `options`
@@ -1405,10 +1366,7 @@ function notifySettingManual(): void {
   }
 }
 
-/**
- * Steps 2–6, on the clock and random source of the call, then the empty-block
- * check of spec §6.3 B1 when the run ends without Manual stored.
- */
+/** Steps 2–6, on the clock and random source of the call. */
 async function runOffSwitch(
   host: string,
   callerNamespace: string | undefined
@@ -1421,16 +1379,9 @@ async function runOffSwitch(
     mayHaveWritten: false,
     lastReadNoBlock: false,
     lastPutNoBlock: false,
-    reads: 0,
-    prunedAnswer: false,
     deadline: clock.now() + OFF_SWITCH_BUDGET_MS,
   }
-  const outcome = await offSwitchAttempts(run, random)
-  // Spec §6.3 B1 ("An empty block is removed again", D6c): only a run with a
-  // PUT built on a no-block read that was answered 2xx or may have landed can
-  // have left an empty block behind, whatever its first read showed.
-  if (outcome.kind !== 'failed' || !run.noBlockPutRead) return outcome
-  return checkEmptyBlock(run, random, outcome, run.noBlockPutRead)
+  return offSwitchAttempts(run, random)
 }
 
 /** Steps 2–6: the attempts, each after a backoff, until an outcome or the budget's end. */
@@ -1500,8 +1451,6 @@ async function offSwitchAttempt(
   run.namespace = namespaceOf(fresh) ?? run.namespace
   const block = approvalBlockOf(fresh)
   run.lastReadNoBlock = block === undefined
-  run.reads += 1
-  if (isEmptyBlock(fresh.spec.approval)) run.lastEmptyRead = run.reads
   // Before any write of this attempt: the signal the write itself may remove.
   const signal = manifestSignal(fresh)
   if (signal.managed && !run.manifestBefore) run.manifestBefore = signal
@@ -1537,9 +1486,6 @@ async function offSwitchAttempt(
   if (version === undefined) return offSwitchFailed(run, HOST_RELOAD_TO_SAVE_MESSAGE)
   const spec = isPlainObject(fresh.spec) ? fresh.spec : {}
   run.lastPutNoBlock = block === undefined
-  // The empty-block check's base, should this PUT be answered 2xx or land unanswered.
-  const noBlockRead =
-    block === undefined ? { generation: generationOf(fresh), read: run.reads } : undefined
   const put = await timed(clock, OFF_SWITCH_REQUEST_TIMEOUT_MS, signal =>
     apiSend(
       'PUT',
@@ -1555,7 +1501,6 @@ async function offSwitchAttempt(
   )
 
   if (put.state === 'answered') {
-    if (noBlockRead) run.noBlockPutRead = noBlockRead
     const stored = answeredHost(put.value)
     if (stored === undefined) {
       // A 2xx this run cannot read: the write was accepted, so the next read decides.
@@ -1566,9 +1511,7 @@ async function offSwitchAttempt(
     // values. Since B0 control-api refuses a modeCeiling an older CRD lacks
     // (step 6's older-CRD 422); an older control-api, or an apiserver that
     // ignores strict field validation, prunes it instead. An absent ceiling
-    // is not Manual for Telegram, Slack and Teams sessions: not stored. On
-    // an agent that had no block, the pruned write stored an empty one,
-    // which the empty-block check after the run removes (`checkEmptyBlock`).
+    // is not Manual for Telegram, Slack and Teams sessions: not stored.
     if (ceilingIsManual(approvalBlockOf(stored))) {
       // D11: every approval code of the answer, by code; `stored` is without them.
       const warnings = approvalWarningCodesOf(put.value)
@@ -1580,7 +1523,16 @@ async function offSwitchAttempt(
     // 409. If it left the object as it was, something rewrites the ceiling the
     // switch sends, and it would rewrite an earlier PUT's the same way. So
     // Manual was not saved, even after a PUT whose answer was lost.
-    run.prunedAnswer = true
+    //
+    // An empty block is what the older CRD keeps of one that held only the
+    // ceiling. It replaces the cluster default, so the failure names it. No
+    // command: on that CRD neither patch stores the ceiling.
+    if (isEmptyBlock(stored.spec.approval)) {
+      return offSwitchFailed(run, EMPTY_SETTINGS_STORED_MESSAGE, {
+        mayHaveSaved: false,
+        command: 'none',
+      })
+    }
     return offSwitchFailed(run, notStoredMessage(['modeCeiling']), { mayHaveSaved: false })
   }
 
@@ -1600,7 +1552,6 @@ async function offSwitchAttempt(
     // after a PUT whose answer was lost. It shows no command: on that cluster
     // the command stores nothing either.
     if (fields) {
-      run.prunedAnswer = true
       return offSwitchFailed(run, fieldsUnsupportedMessage(fields), {
         mayHaveSaved: false,
         command: 'none',
@@ -1612,124 +1563,7 @@ async function offSwitchAttempt(
   // Step 4: no answer (the 8 s timer included), or a 5xx, 502 or 504. The
   // write may have landed, so from here this run never says "already".
   run.mayHaveWritten = true
-  if (noBlockRead) run.noBlockPutRead = noBlockRead
   return { kind: 'retry', message, retryAfterMs: 0 }
-}
-
-/**
- * Spec §6.3 B1 ("An empty block is removed again", D6c, row B16i). Strict
- * field validation is control-api's (B0). Without it, a Host CRD that lacks
- * `modeCeiling` prunes the switch's ceiling, and a PUT on an agent with no
- * block stores `spec.approval: {}`, which replaces the cluster default. This
- * runs once, after `failure`, for a run that may have stored such a block.
- *
- * It reads the Host fresh: the PUT's answer is the replace response, and
- * status writes and wake annotations move the `resourceVersion` after it.
- * The block is the run's own, and safe to remove, only when it is `{}` and
- * its generation is exactly one above `base`, the read under the run's last
- * no-block PUT that may have stored: the run's write is then the only change
- * of `spec` since. The removal PUTs that read's spec without `approval`, at
- * that read's version, on the 8 s timer. A 409 reads again, after a backoff:
- * `{}` at the same generation means only status or annotations moved, and the
- * removal is sent again while the budget lasts. A writer that changed `spec`
- * moved the generation, so the removal is never sent over their change.
- *
- * - Removed, or no block found after something showed pruning: the
- *   older-CRD failure, with no command. The agent is as the run found it.
- * - A block that holds anything is never removed: `failure`.
- * - `{}` still stored, a generation that moved further or cannot be read, or
- *   a check that cannot tell after something showed pruning: the
- *   empty-settings failure, with the removal command. Without such evidence
- *   (`sawPruning`) a check that cannot tell, or that finds no block, ends
- *   with `failure`: "Manual may have been saved" after a lost answer.
- */
-async function checkEmptyBlock(
-  run: OffSwitchRun,
-  random: ApprovalRandom,
-  failure: OffSwitchOutcome,
-  base: { generation: number | undefined }
-): Promise<OffSwitchOutcome> {
-  const { clock, host } = run
-  const cannotTell = (error: string) =>
-    sawPruning(run) ? emptySettingsFailed(run, error) : failure
-  for (let retry = 1; ; ) {
-    // Inside the run's budget: no request of the check starts later than 20 s after the press.
-    if (clock.now() > run.deadline) return cannotTell(EMPTY_BLOCK_NO_TIME_ERROR)
-    const read = await timed(clock, OFF_SWITCH_REQUEST_TIMEOUT_MS, signal =>
-      getHost(host, { signal })
-    )
-    if (read.state === 'failed') {
-      return cannotTell(read.timedOut ? REQUEST_TIMED_OUT_MESSAGE : messageOf(read.error))
-    }
-    const fresh = read.value
-    if (!isHostObject(fresh)) return cannotTell(NO_HOST_MESSAGE)
-    run.namespace = namespaceOf(fresh) ?? run.namespace
-    run.reads += 1
-    const approval = fresh.spec.approval
-    if (approval === undefined || approval === null) {
-      return sawPruning(run) ? olderCrdFailed(run) : failure
-    }
-    if (!isEmptyBlock(approval)) return failure
-    run.lastEmptyRead = run.reads
-    const generation = generationOf(fresh)
-    if (
-      base.generation === undefined ||
-      generation === undefined ||
-      generation !== base.generation + 1
-    ) {
-      return emptySettingsFailed(run, EMPTY_BLOCK_CHANGED_AGAIN_ERROR)
-    }
-    const version = versionOf(fresh)
-    if (version === undefined) return emptySettingsFailed(run, EMPTY_BLOCK_NO_VERSION_ERROR)
-    if (clock.now() > run.deadline) return emptySettingsFailed(run, EMPTY_BLOCK_NO_TIME_ERROR)
-    const spec: Record<string, unknown> = { ...fresh.spec }
-    delete spec.approval
-    const removal = await timed(clock, OFF_SWITCH_REQUEST_TIMEOUT_MS, signal =>
-      apiSend(
-        'PUT',
-        `/api/v1/admin/hosts/${encodeURIComponent(host)}`,
-        { metadata: { resourceVersion: version }, spec },
-        {},
-        {},
-        { signal }
-      )
-    )
-    if (removal.state === 'answered') {
-      const stored = answeredHost(removal.value)
-      if (stored === undefined) return emptySettingsFailed(run, NO_HOST_MESSAGE)
-      return stored.spec.approval === undefined || stored.spec.approval === null
-        ? olderCrdFailed(run)
-        : emptySettingsFailed(run, EMPTY_BLOCK_STILL_STORED_ERROR)
-    }
-    const status = removal.timedOut ? undefined : statusOf(removal.error)
-    if (status !== 409) {
-      return emptySettingsFailed(
-        run,
-        removal.timedOut ? REQUEST_TIMED_OUT_MESSAGE : messageOf(removal.error)
-      )
-    }
-    // The Host changed since the check's read: read again, after a backoff
-    // (the backoff is the switch's own, inside the same budget).
-    const now = clock.now()
-    if (now >= run.deadline) return emptySettingsFailed(run, EMPTY_BLOCK_NO_TIME_ERROR)
-    await sleep(clock, Math.min(backoffMs(retry, random), run.deadline - now))
-    retry += 1
-  }
-}
-
-/**
- * Whether something showed that the Host CRD prunes the ceiling (spec §6.3 B1,
- * "Only with evidence of pruning"): a 2xx answer without Manual or the
- * older-CRD 422, whenever they came in the run, or a read that found
- * `spec.approval` empty at or after the base read. An earlier `{}` was
- * someone else's, and says nothing about the run's own write.
- */
-function sawPruning(run: OffSwitchRun): boolean {
-  const base = run.noBlockPutRead
-  return (
-    run.prunedAnswer ||
-    (base !== undefined && run.lastEmptyRead !== undefined && run.lastEmptyRead >= base.read)
-  )
 }
 
 /**
@@ -1748,26 +1582,6 @@ function isSwitchBlock(approval: unknown): boolean {
 /** A raw `spec.approval` that is a block with no key: what a pruned ceiling leaves of the switch's. */
 function isEmptyBlock(approval: unknown): boolean {
   return isPlainObject(approval) && Object.keys(approval).length === 0
-}
-
-/**
- * The older-CRD failure (spec §6.3 B0 and B1): control-api's message for
- * `spec.approval.modeCeiling`, nothing stored, and no command. The tab adds
- * the "Nobody (Desktop only)" hint.
- */
-function olderCrdFailed(run: OffSwitchRun): OffSwitchOutcome {
-  return offSwitchFailed(run, fieldsUnsupportedMessage([MODE_CEILING_FIELD]), {
-    mayHaveSaved: false,
-    command: 'none',
-  })
-}
-
-/** Empty settings remain (spec §6.3 B1): `error` in the message, and the removal command. */
-function emptySettingsFailed(run: OffSwitchRun, error: string): OffSwitchOutcome {
-  return offSwitchFailed(run, emptySettingsMessage(error), {
-    mayHaveSaved: false,
-    command: 'remove_block',
-  })
 }
 
 /**
@@ -1849,9 +1663,8 @@ function fieldErrorsMessage(error: unknown): string | undefined {
  * stored Manual: by default, whether one may have been applied. `command`
  * is the kubectl command the outcome carries as its `fallback` (the order
  * on `OffSwitchOutcome`):
- * - `'none'`: none, after the older-CRD failure (step 6, spec §6.3 B0 and B1);
- * - `'remove_block'`: the command that removes an empty block
- *   (`offSwitchRemoveBlockFallback`), when empty settings may remain;
+ * - `'none'`: none, after the older-CRD failure (step 6, spec §6.3 B0 and B1)
+ *   and the empty-settings failure (step 5);
  * - `'auto'`, the default: the merge patch that adds the block when the run's
  *   last read had no `spec.approval`, else the how-to's JSON patch.
  */
@@ -1861,18 +1674,12 @@ function offSwitchFailed(
   {
     mayHaveSaved = run.mayHaveWritten,
     command = 'auto',
-  }: { mayHaveSaved?: boolean; command?: 'auto' | 'none' | 'remove_block' } = {}
+  }: { mayHaveSaved?: boolean; command?: 'auto' | 'none' } = {}
 ): OffSwitchOutcome {
   const namespace = run.namespace ?? run.callerNamespace
-  const commands = {
-    none: () => null,
-    remove_block: () => offSwitchRemoveBlockFallback(run.host, namespace),
-    auto: () =>
-      run.lastReadNoBlock
-        ? offSwitchNoBlockFallback(run.host, namespace)
-        : offSwitchFallback(run.host, namespace),
-  }
-  return { kind: 'failed', message, fallback: commands[command](), mayHaveSaved }
+  const patch = run.lastReadNoBlock ? offSwitchNoBlockFallback : offSwitchFallback
+  const fallback = command === 'none' ? null : patch(run.host, namespace)
+  return { kind: 'failed', message, fallback, mayHaveSaved }
 }
 
 /**
@@ -1889,10 +1696,9 @@ function kubectlTarget(name: string, namespace: string | undefined): string {
   return `-n ${ns} patch host ${host}`
 }
 
-/** The patches of the three commands, after `kubectl -n <namespace> patch host <name>`. */
+/** The patches of the two commands, after `kubectl -n <namespace> patch host <name>`. */
 const ADD_CEILING_PATCH = `--type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
 const CREATE_BLOCK_PATCH = `--type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
-const REMOVE_BLOCK_PATCH = `--type=json -p '[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'`
 
 /**
  * Step 6: the how-to's command that lowers the ceiling by hand, with the
@@ -1922,30 +1728,15 @@ function offSwitchNoBlockFallback(name: string, namespace: string | undefined): 
 }
 
 /**
- * The fallback of a run that may have left an empty `spec.approval` it could
- * not remove (spec §6.3 B1, "Empty settings remain"), with the same name and
- * namespace checks: it removes the block, so the cluster default applies
- * again. A `test` operation first makes kubectl refuse the patch unless the
- * stored block is still exactly `{}`, so a block another writer has filled
- * since is not deleted. The tab shows it after its own intro, with a line that asks for a
- * reload first: when the agent shows no approval settings of its own, there
- * is nothing to remove.
- */
-function offSwitchRemoveBlockFallback(name: string, namespace: string | undefined): string {
-  return `kubectl ${kubectlTarget(name, namespace)} ${REMOVE_BLOCK_PATCH}`
-}
-
-/**
  * What a failed run's command does, so the tab can show it with its own
- * intro and line (spec §6.3 B1): add the ceiling (`offSwitchFallback`),
- * create the block (`offSwitchNoBlockFallback`) or remove an empty block
- * (`offSwitchRemoveBlockFallback`). `kubectlTarget` keeps the name and
- * namespace to Kubernetes names, so the patch at the end tells them apart.
+ * intro and line (spec §6.3 B1): add the ceiling (`offSwitchFallback`) or
+ * create the block (`offSwitchNoBlockFallback`). `kubectlTarget` keeps the
+ * name and namespace to Kubernetes names, so the patch at the end tells them
+ * apart.
  */
-type OffSwitchCommand = 'add_ceiling' | 'create_block' | 'remove_block'
+type OffSwitchCommand = 'add_ceiling' | 'create_block'
 
 export function offSwitchCommandOf(command: string): OffSwitchCommand {
-  if (command.endsWith(` ${REMOVE_BLOCK_PATCH}`)) return 'remove_block'
   if (command.endsWith(` ${CREATE_BLOCK_PATCH}`)) return 'create_block'
   return 'add_ceiling'
 }

@@ -449,8 +449,8 @@ export const CREATED_BLOCK_TEXT =
 
 /**
  * Spec §6.3 B1: what the switch's older-CRD failure adds after B0's older-CRD
- * message (`fallback: null`), in place of a command. That save sends no field
- * the older CRD lacks.
+ * message, and its empty-settings failure after its own, in place of a command
+ * (`fallback: null`). That save sends no field the older CRD lacks.
  */
 export const OLDER_CRD_HINT_TEXT =
   'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts every chat at Manual.'
@@ -471,8 +471,9 @@ const MANUAL_NOT_SAVED_TEXT = 'Manual was not saved.'
 const MANUAL_MAY_HAVE_SAVED_TEXT = 'Manual may have been saved. Reload to check.'
 
 /**
- * The hint after an older-CRD failure, which is the only failure with no
- * command (`fallback: null`, spec §6.3 B0 and B1).
+ * The hint after a failure with no command (`fallback: null`, spec §6.3 B0 and
+ * B1): the older-CRD failure and the empty-settings failure, both from a
+ * cluster whose Host CRD lacks modeCeiling.
  */
 function olderCrdHint(outcome: FailedOffSwitch): string[] {
   return outcome.fallback === null ? [OLDER_CRD_HINT_TEXT] : []
@@ -489,7 +490,7 @@ function isInFlightRaise(outcome: FailedOffSwitch): boolean {
 
 /**
  * A failed switch with its last error, in the tab that ran it, and the
- * older-CRD hint after that failure. After a wait for a raise of this page
+ * older-CRD hint when it has no command. After a wait for a raise of this page
  * that outlasted the budget, the message alone. It names no agent: only a
  * continuation does.
  */
@@ -511,26 +512,12 @@ export const MERGE_PATCH_CAVEAT =
   'This command needs the current Host CRDs. On older ones it can leave empty approval settings that replace the cluster default.'
 
 /**
- * Spec §6.3 B1 ("Empty settings remain"): what comes before the command that
- * removes an empty block the switch may have left behind.
- */
-export const REMOVE_BLOCK_INTRO =
-  'To remove the empty approval settings and go back to the cluster default, run:'
-
-/** Spec §6.3 B1: the line under the command that removes an empty block. */
-export const REMOVE_BLOCK_RELOAD_LINE =
-  'Reload this page first: if the agent shows no approval settings of its own, there is nothing to remove.'
-
-/**
  * A failed switch's command with the intro before it and the line under it,
  * by what the command does (spec §6.3 B1). The tab and the root toast show
- * each command this way, so "To set Manual by hand, run:" never precedes the
- * command that removes an empty block.
+ * each command this way.
  */
 export function offSwitchCommandLines(command: string): { intro: string; line: string | null } {
   switch (offSwitchCommandOf(command)) {
-    case 'remove_block':
-      return { intro: REMOVE_BLOCK_INTRO, line: REMOVE_BLOCK_RELOAD_LINE }
     case 'create_block':
       return { intro: OFF_SWITCH_FALLBACK_INTRO, line: MERGE_PATCH_CAVEAT }
     case 'add_ceiling':
@@ -757,9 +744,9 @@ export const SWITCH_TOAST_STILL_RUNNING_TEXT = `${STILL_RUNNING_TEXT}: ${SKIP_TO
  * A failure carries the kubectl fallback when it has one, since no tab shows
  * it, with that command's own intro and line (`offSwitchCommandLines`, spec
  * §6.3 B1), and stays longer than other problems
- * (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`). The older-CRD failure has none
- * (`fallback: null`): on that cluster the command stores nothing either. It
- * carries the older-CRD hint instead. The failure after a wait for a raise of
+ * (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`). The older-CRD failure and the
+ * empty-settings failure have none (`fallback: null`): on that cluster neither
+ * patch stores the ceiling. They carry the older-CRD hint instead. The failure after a wait for a raise of
  * this page reads `For agent <host>: <IN_FLIGHT_RAISE_MESSAGE>`, then the
  * command, with no "Manual was not saved." lead (spec §6.3 B1, D5w).
  */
