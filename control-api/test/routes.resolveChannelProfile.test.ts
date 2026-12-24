@@ -73,6 +73,8 @@ type Known = 'account row' | 'linked identity' | 'email'
 type NameRow = { displayName: string | null; name: string | null }
 
 let known: Known
+/** The active exclusions of the member, as rows of the table. */
+let exclusions: Array<{ id: string; kind: string; providerScopeId: string | null }>
 let channelSpec: Record<string, unknown>
 let channelAnnotations: Record<string, string>
 let readName: () => Promise<NameRow[]>
@@ -121,12 +123,19 @@ function answer(sql: string, params: unknown[]): unknown[] {
       },
     ]
   }
-  if (sql.includes('bool_or')) return [{ hasActive: false, hasBlockingEnd: false }]
+  if (sql.includes('"lastHolderExcluded"')) {
+    return [{ hasActive: false, lastHolderExcluded: false, hasBlockingEnd: false }]
+  }
+  if (sql.includes('FROM external_channel_exclusions')) {
+    return params[0] === MEMBER ? exclusions : []
+  }
   if (sql.includes('INSERT INTO external_channel_identities')) {
     known = 'linked identity'
     return []
   }
   if (sql.includes('FROM external_channel_identities')) {
+    // The check, after an email link, for an identity that ended meanwhile.
+    if (sql.includes('id <> ALL')) return []
     return known === 'linked identity' ? [{ userId: MEMBER }] : []
   }
   if (sql.includes('external_channel_unmatched_senders')) return []
@@ -223,6 +232,7 @@ function clusterReadsOf(medium: Medium, how: Known): string[] {
 
 function admitEveryone(): void {
   known = 'account row'
+  exclusions = []
   channelSpec = {
     access: { mode: 'workspace' },
     slackSettings: { workspaceId: WORKSPACE, botHandle: 'scout' },
@@ -523,6 +533,18 @@ describe('refusals of the resolve', () => {
       {
         arrange: () => {
           channelSpec = { ...channelSpec, access: { mode: 'members', users: ['someone'] } }
+        },
+      },
+    ],
+    [
+      'a person excluded from the workspace',
+      403,
+      'communication_channel_access_denied',
+      {
+        arrange: () => {
+          exclusions = [
+            { id: 'exclusion-fixture', kind: 'slack_workspace', providerScopeId: WORKSPACE },
+          ]
         },
       },
     ],
