@@ -1252,7 +1252,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
         screen.getByText(
           /^Creating this channel gives the agent agent-a to every active Evenfire member and to members who join later, except guests who sign in without an invitation\./
         )
-      ).toBeVisible()
+      ).toHaveClass('cu-banner--warning')
 
       vi.mocked(api.getAgentUsers).mockClear()
       fireEvent.click(createButton())
