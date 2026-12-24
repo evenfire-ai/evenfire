@@ -108,17 +108,28 @@ export function accessSubjectsNotFoundText(names: string[]): string {
     names.length === 1
       ? `${names[0]} is no longer active or was deleted.`
       : `${names.join(', ')} are no longer active or were deleted.`
-  return `The channel was not saved: ${gone} Remove them from the list and save again.`
+  return `${gone} Remove them from the list and save again.`
 }
 
 export const CHANNEL_CHANGED_WHILE_SAVING =
   'This channel changed while it was being saved. Save again.'
 
 export const SAVE_MAY_BE_INCOMPLETE =
-  "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+  "Reload the page to see the channel's access and who has the agent before saving again."
 
 export const CREATE_MAY_BE_INCOMPLETE =
-  'The channel may have been created. Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
+  'Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
+
+/** The title of the message of a save that did not end well, by what it left. */
+export const CHANNEL_SAVE_TITLES = {
+  notSaved: 'The channel was not saved',
+  maybeNotSaved: 'The channel may not have been saved',
+  maybeCreated: 'The channel may have been created',
+  someNotSaved: 'Some changes were not saved',
+  someMaybeNotSaved: 'Some changes may not have been saved',
+  accessNotProcessed: 'The access change was not processed',
+  notRefreshed: 'The page could not be refreshed after saving',
+} as const
 
 export const LIST_CHANGE_NOT_PROCESSED =
   'The server saved the channel but did not process the access change. People you added may not have the agent. Reload the page and check.'

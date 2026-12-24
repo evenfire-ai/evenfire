@@ -11112,6 +11112,12 @@ td.cu-registry-description {
   line-height: 1.55;
 }
 
+.cu-warning-card--error {
+  background: rgba(var(--cu-danger-rgb), 0.12);
+  border-color: rgba(var(--cu-danger-rgb), 0.45);
+  color: var(--cu-danger);
+}
+
 .cu-section-editor {
   border: 1px solid var(--cu-border);
   border-radius: var(--cu-radius-sm);

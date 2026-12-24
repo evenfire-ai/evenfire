@@ -2,6 +2,7 @@ import { CHANNEL_CREDENTIAL_FIELDS } from '@components/ChannelCredentialsPanel/c
 import {
   ACCESS_BASE_CHANGED,
   CHANNEL_CHANGED_WHILE_SAVING,
+  type CHANNEL_SAVE_TITLES,
   EVERYONE_CHANGE_NOT_PROCESSED,
   LIST_CHANGE_NOT_PROCESSED,
   accessSubjectsNotFoundText,
@@ -14,6 +15,9 @@ import {
   buildAccessChange,
   opensAgentToEveryone,
 } from './communicationChannelAccess'
+
+/** The message of a save that did not end well: what it left, and what to do. */
+export type ChannelSaveError = { outcome: keyof typeof CHANNEL_SAVE_TITLES; text: string }
 
 type ApiFailure = { status?: unknown; code?: unknown; body?: unknown }
 
@@ -44,6 +48,15 @@ export function channelWriteFailure(error: unknown): 'refused' | 'unknown' {
     return 'refused'
   }
   return 'unknown'
+}
+
+/**
+ * What a save left when a write of it failed. `saved`: another write of the same
+ * save was stored. `unknown`: nothing says whether the failed one was stored.
+ */
+export function failedSaveOutcome(saved: boolean, unknown: boolean): ChannelSaveError['outcome'] {
+  if (saved) return unknown ? 'someMaybeNotSaved' : 'someNotSaved'
+  return unknown ? 'maybeNotSaved' : 'notSaved'
 }
 
 function idsOf(value: unknown): string[] {
@@ -78,7 +91,7 @@ export function channelRefusalText(
   const body = (apiFailure(error).body ?? {}) as Record<string, unknown>
   if (status === 409 && code === 'slack_email_permission_required') {
     return emailLinkingNoticeShown
-      ? '"Everyone in Evenfire" needs email linking, which is off: see the notice above.'
+      ? 'The channel cannot be set to "Everyone in Evenfire" until email linking is on. See the notice above.'
       : `"Everyone in Evenfire" needs a Slack app with the ${SLACK_EMAIL_SCOPE} permission. Add the permission, reinstall the app and save its bot token again. In a workspace your company does not administer, choose "Only selected members and teams".`
   }
   if (status !== 400 || typeof body.error !== 'string') return null
@@ -95,7 +108,8 @@ export function channelRefusalText(
  * `null` when the error's own message is the one to show. `unknownOutcomeText`
  * is the page's next step when nothing says whether the write was stored; the
  * error's own message goes before it. `emailLinkingNoticeShown` is the one of
- * `channelRefusalText`.
+ * `channelRefusalText`. The text does not say whether the channel was saved: the
+ * title does (`ChannelSaveError`).
  */
 export function channelWriteErrorText(
   error: unknown,
@@ -104,7 +118,7 @@ export function channelWriteErrorText(
   emailLinkingNoticeShown: boolean
 ): string | null {
   const refusal = channelRefusalText(error, emailLinkingNoticeShown)
-  if (refusal) return `The channel was not saved. ${refusal}`
+  if (refusal) return refusal
   const { status, code } = apiFailure(error)
   const body = (apiFailure(error).body ?? {}) as Record<string, unknown>
   if (status === 409 && body.reason === 'access_base_changed') return ACCESS_BASE_CHANGED

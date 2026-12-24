@@ -310,12 +310,49 @@ function selectProvider(name: string) {
   fireEvent.click(screen.getByRole('option', { name }))
 }
 
-function saveMessage(): string {
-  const banners = screen
+function saveErrorPart(selector: 'strong' | 'span'): string {
+  const cards = screen
     .queryAllByRole('alert')
     .filter(element => !element.closest('.cu-channel-credentials'))
-  expect(banners.length).toBeLessThanOrEqual(1)
-  return banners[0]?.textContent ?? ''
+  expect(cards.length).toBeLessThanOrEqual(1)
+  return cards[0]?.querySelector(selector)?.textContent ?? ''
+}
+
+/** The text of the save error, under its title. */
+function saveMessage(): string {
+  return saveErrorPart('span')
+}
+
+/** The title says what the writes of this submit left in the two stores. */
+function checkSaveTitle(entries: Entry[]) {
+  const title = saveErrorPart('strong')
+  const writes = entries.filter(entry => entry.kind !== 'read')
+  const landed = writes.filter(entry => entry.landed)
+  const stored = writes.filter(entry => entry.result === 'ok')
+  switch (title) {
+    case 'The channel was not saved':
+      expect(landed).toEqual([])
+      break
+    case 'Some changes were not saved':
+      expect(stored.length).toBeGreaterThan(0)
+      expect(landed).toEqual(stored)
+      break
+    case 'Some changes may not have been saved':
+      expect(stored.length).toBeGreaterThan(0)
+      expect(writes.length).toBeGreaterThan(stored.length)
+      break
+    case 'The channel may not have been saved':
+      expect(stored).toEqual([])
+      expect(writes.length).toBeGreaterThan(0)
+      break
+    case 'The page could not be refreshed after saving':
+      expect(writes).toEqual(stored)
+      expect(entries.some(entry => entry.kind === 'read' && entry.result === 'error')).toBe(true)
+      break
+    default:
+      throw new Error(`unexpected title of a save error: "${title}"`)
+  }
+  count(`title ${title}`)
 }
 
 /** The page's `asSentence`: one final period, never two. */
@@ -325,7 +362,7 @@ function asSentence(text: string) {
 
 /** A 5xx or no answer: the operator reloads, so no "Retry Save" follows it. */
 const INCOMPLETE_SAVE =
-  "The save may not have completed. Reload the page to see the channel's access and who has the agent before saving again."
+  "Reload the page to see the channel's access and who has the agent before saving again."
 const REFRESH_KEYS_ERROR = 'Could not refresh authoritative credential presence after saving.'
 
 type Submitted = NonNullable<Model['atSubmit']>
@@ -584,6 +621,7 @@ async function settle(model: Model, real: Real) {
     count('row success')
   } else {
     expect(message).toBe(expected)
+    checkSaveTitle(entries)
     count('row message')
   }
   navigation.push.mockClear()
@@ -1022,6 +1060,11 @@ it('keeps the save message, the stores and the dirty fields in step with each su
     'credential failure sentence',
     'refused spec without Retry',
     'unknown spec outcome',
+    'title The channel was not saved',
+    'title The channel may not have been saved',
+    'title Some changes were not saved',
+    'title Some changes may not have been saved',
+    'title The page could not be refreshed after saving',
     'failure with failed refresh',
     'second submit resends failed key',
   ]) {

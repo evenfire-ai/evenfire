@@ -25,6 +25,7 @@ import { SlackEmailPermissionNotice } from '@components/SlackEmailPermissionNoti
 import { useSlackEmailPermission } from '@components/SlackEmailPermissionNotice/hooks'
 import { useToast } from '@components/Toast'
 import {
+  CHANNEL_SAVE_TITLES,
   EMAIL_CHANNEL_NEEDS_LIST,
   MEMBER_COUNT_UNAVAILABLE,
   SAVE_AND_GIVE_ACCESS,
@@ -66,10 +67,11 @@ import {
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
+  type ChannelSaveError,
   asSentence,
-  channelRefusalText,
   channelWriteErrorText,
   channelWriteFailure,
+  failedSaveOutcome,
   unprocessedAccessText,
 } from '@lib/communicationChannelSave'
 import {
@@ -204,7 +206,7 @@ export default function EditCommunicationChannelPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState('')
+  const [saveError, setSaveError] = useState<ChannelSaveError | null>(null)
   const [saveRefreshPending, setSaveRefreshPending] = useState(false)
   // The channel's status conditions, kept apart from `item`: the status poll
   // must never rebuild the draft, the step or the provider tab, which `load()`
@@ -468,11 +470,11 @@ export default function EditCommunicationChannelPage() {
     const spec = buildCommunicationChannelSpec(nextDraft, access.loaded)
     const validationError = draftValidationError(nextDraft)
     if (validationError) {
-      setSaveError(validationError)
+      setSaveError({ outcome: 'notSaved', text: validationError })
       return false
     }
     setSaving(true)
-    setSaveError('')
+    setSaveError(null)
     let persisted = false
     try {
       await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
@@ -498,19 +500,22 @@ export default function EditCommunicationChannelPage() {
         setDraft(nextDraft)
         setSavedDraft(nextDraft)
         setSaveRefreshPending(true)
-        setSaveError(
-          'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh before changing the channel again.'
-        )
+        setSaveError({
+          outcome: 'notRefreshed',
+          text: 'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh before changing the channel again.',
+        })
         return true
       }
-      setSaveError(
-        channelWriteErrorText(
-          error,
-          channelAccess.nameOf,
-          SAVE_MAY_BE_INCOMPLETE,
-          emailLinkingNoticeShown
-        ) ?? saveErrorText(error)
-      )
+      setSaveError({
+        outcome: failedSaveOutcome(false, channelWriteFailure(error) === 'unknown'),
+        text:
+          channelWriteErrorText(
+            error,
+            channelAccess.nameOf,
+            SAVE_MAY_BE_INCOMPLETE,
+            emailLinkingNoticeShown
+          ) ?? saveErrorText(error),
+      })
       return false
     } finally {
       setSaving(false)
@@ -534,23 +539,25 @@ export default function EditCommunicationChannelPage() {
     )
     const validationError = draftValidationError(draft)
     if (validationError || plan.invalidLabels.length) {
-      setSaveError(
-        validationError ||
-          `Credential changes are no longer valid for: ${plan.invalidLabels.join(', ')}.`
-      )
+      setSaveError({
+        outcome: 'notSaved',
+        text:
+          validationError ||
+          `Credential changes are no longer valid for: ${plan.invalidLabels.join(', ')}.`,
+      })
       return
     }
     if (!specDirty && plan.operations.length === 0 && !saveRefreshPending) return
     if (accessListIsMissing(access)) {
       // The operator has not seen the list of the selected agent. The access
       // step starts it; the next Save sends it.
-      setSaveError('')
+      setSaveError(null)
       setStep(2)
       return
     }
 
     setSaving(true)
-    setSaveError('')
+    setSaveError(null)
     // Everything below uses the values of this press: the form is disabled
     // until the save ends or the operator cancels.
     if (opensAgentToEveryone(access)) {
@@ -565,7 +572,9 @@ export default function EditCommunicationChannelPage() {
         // The button is disabled until now, so the dialog could not return the
         // focus to it.
         flushSync(() => {
-          if (decision === 'countUnavailable') setSaveError(MEMBER_COUNT_UNAVAILABLE)
+          if (decision === 'countUnavailable') {
+            setSaveError({ outcome: 'notSaved', text: MEMBER_COUNT_UNAVAILABLE })
+          }
           setSaving(false)
         })
         formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus()
@@ -585,7 +594,12 @@ export default function EditCommunicationChannelPage() {
     let knownAccess: StoredChannelAccess | null = null
     let answer: ChannelSaveAnswer | undefined
     let accessWarning = ''
-    const failedCredentials: { label: string; kind: 'replace' | 'clear'; text: string }[] = []
+    const failedCredentials: {
+      label: string
+      kind: 'replace' | 'clear'
+      text: string
+      unknown: boolean
+    }[] = []
     const successful: CredentialKey[] = []
     const replacements = plan.operations.filter(operation => operation.kind === 'replace')
     let clears: CredentialOperation[] = plan.operations.filter(
@@ -606,6 +620,14 @@ export default function EditCommunicationChannelPage() {
         .join(' ')
       if (!failures) return head
       return head ? `${head} ${failures}` : failures
+    }
+
+    /** What this submit left when at least one of its writes failed. */
+    function failedOutcome(): ChannelSaveError['outcome'] {
+      return failedSaveOutcome(
+        credentialsSaved || specOutcome === 'accepted',
+        specOutcome === 'unknown' || failedCredentials.some(failure => failure.unknown)
+      )
     }
 
     async function readStoredChannel() {
@@ -639,6 +661,7 @@ export default function EditCommunicationChannelPage() {
           label: operation.label,
           kind: operation.kind,
           text: saveErrorText(error),
+          unknown: channelWriteFailure(error) === 'unknown',
         })
       }
     }
@@ -665,9 +688,10 @@ export default function EditCommunicationChannelPage() {
           setItem(stored.storedItem)
           setDraft(stored.storedDraft)
           setSavedDraft(stored.storedDraft)
-          setSaveError(
-            `credential changes are no longer valid for: ${storedPlan.invalidLabels.join(', ')}.`
-          )
+          setSaveError({
+            outcome: 'notSaved',
+            text: `Credential changes are no longer valid for: ${storedPlan.invalidLabels.join(', ')}.`,
+          })
           return
         }
       }
@@ -714,34 +738,33 @@ export default function EditCommunicationChannelPage() {
           emailLinkingNoticeShown
         )
         const errorText = nextStepText ?? saveErrorText(specError)
-        // The messages below already say that the settings were not saved.
-        const errorSentence = asSentence(
-          channelRefusalText(specError, emailLinkingNoticeShown) ?? errorText
-        )
+        const errorSentence = asSentence(errorText)
         if (specOutcome === 'refused') {
           // The server answered before it wrote the channel, so this message
           // carries no Retry sentence: a refusal such as the 400 for a missing
           // required credential needs a change to the draft or the credentials
           // first. A 409 `resource_changed` can pass on a resend; the draft
           // stays dirty and Save stays enabled.
-          setSaveError(
-            credentialsSaved
+          setSaveError({
+            outcome: failedOutcome(),
+            text: credentialsSaved
               ? withCredentialFailures(
                   `Credential changes were saved, but channel settings were not: ${errorSentence}`
                 )
               : failedCredentials.length
                 ? withCredentialFailures(`Channel settings were not saved: ${errorSentence}`)
-                : errorText
-          )
+                : errorText,
+          })
         } else {
-          setSaveError(
-            withCredentialFailures(
+          setSaveError({
+            outcome: failedOutcome(),
+            text: withCredentialFailures(
               credentialsSaved
                 ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}${nextStepText ? '' : ' Retry Save to send the channel settings again.'}`
                 : (nextStepText ??
                     `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`)
-            )
-          )
+            ),
+          })
         }
         return
       }
@@ -766,11 +789,12 @@ export default function EditCommunicationChannelPage() {
           setItem(stored.storedItem)
           setDraft(stored.storedDraft)
           setSavedDraft(stored.storedDraft)
-          setSaveError(
-            withCredentialFailures(
+          setSaveError({
+            outcome: failedOutcome(),
+            text: withCredentialFailures(
               `${accessWarning}Channel settings were saved, but credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
-            )
-          )
+            ),
+          })
           return
         }
         clears = clearPlan.operations
@@ -797,16 +821,17 @@ export default function EditCommunicationChannelPage() {
       setSaveRefreshPending(false)
 
       if (failedCredentials.length) {
-        setSaveError(
-          withCredentialFailures(
+        setSaveError({
+          outcome: failedOutcome(),
+          text: withCredentialFailures(
             specOutcome === 'accepted' ? `${accessWarning}Channel settings were saved, but` : ''
-          )
-        )
+          ),
+        })
         return
       }
       setCredentialEditStates({})
       if (accessWarning) {
-        setSaveError(accessWarning.trim())
+        setSaveError({ outcome: 'accessNotProcessed', text: accessWarning.trim() })
         return
       }
       const granted = answer?.grantedEveryone
@@ -823,32 +848,43 @@ export default function EditCommunicationChannelPage() {
       // the error is named in the message.
       if (specOutcome === 'accepted') {
         setSaveRefreshPending(true)
-        setSaveError(
-          withCredentialFailures(
+        setSaveError({
+          outcome: failedCredentials.length
+            ? failedOutcome()
+            : accessWarning
+              ? 'accessNotProcessed'
+              : 'notRefreshed',
+          text: withCredentialFailures(
             `${accessWarning}Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.`
-          )
-        )
+          ),
+        })
       } else if (credentialsSaved) {
         setSaveRefreshPending(true)
-        setSaveError(
-          withCredentialFailures(
+        setSaveError({
+          outcome: failedCredentials.length ? failedOutcome() : 'notRefreshed',
+          text: withCredentialFailures(
             'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
-          )
-        )
+          ),
+        })
       } else if (failedCredentials.length) {
         // Every write of this submit failed, so the read that threw is the
         // final refresh: it is named as such, then what the writes did.
         // `saveRefreshPending` keeps the value an earlier write left.
-        setSaveError(
-          withCredentialFailures(
+        setSaveError({
+          outcome: failedOutcome(),
+          text: withCredentialFailures(
             `The authoritative refresh failed: ${asSentence(saveErrorText(error))}`
-          )
-        )
+          ),
+        })
       } else {
         // Nothing was written by this submit. `saveRefreshPending` keeps the
         // value an earlier write left, so the form stays dirty when a refresh
-        // is still owed.
-        setSaveError(saveErrorText(error))
+        // is still owed. With no change to send, this submit was only that
+        // refresh.
+        setSaveError({
+          outcome: specDirty || plan.operations.length ? 'notSaved' : 'notRefreshed',
+          text: saveErrorText(error),
+        })
       }
     } finally {
       if (knownAccess) setAccess(resetChannelAccess(knownAccess, draft.email.length > 0))
@@ -860,7 +896,7 @@ export default function EditCommunicationChannelPage() {
     if (!draft || saving) return
     if (access.listOnly && access.loaded?.mode === 'workspace') {
       // The deletion keeps the stored access, which the server refuses here.
-      setSaveError(EMAIL_CHANNEL_NEEDS_LIST)
+      setSaveError({ outcome: 'notSaved', text: EMAIL_CHANNEL_NEEDS_LIST })
       setStep(2)
       return
     }
@@ -1035,8 +1071,9 @@ export default function EditCommunicationChannelPage() {
                 ) : null}
 
                 {saveError ? (
-                  <div className="cu-banner cu-banner--error" role="alert">
-                    {saveError}
+                  <div className="cu-warning-card cu-warning-card--error" role="alert">
+                    <strong>{CHANNEL_SAVE_TITLES[saveError.outcome]}</strong>
+                    <span>{saveError.text}</span>
                   </div>
                 ) : null}
 

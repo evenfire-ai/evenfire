@@ -70,7 +70,7 @@ const readings: Record<string, Reading> = {
   },
   slack_email_permission_required: {
     failure: 'refused',
-    text: 'The channel was not saved. "Everyone in Evenfire" needs email linking, which is off: see the notice above.',
+    text: 'The channel cannot be set to "Everyone in Evenfire" until email linking is on. See the notice above.',
   },
   slack_email_permission_check_unavailable: {
     failure: 'refused',
