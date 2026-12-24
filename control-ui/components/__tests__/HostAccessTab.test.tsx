@@ -316,16 +316,46 @@ describe('HostAccessTab — extracted access behavior', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('reports a failed reload of the holders beside the error of the grant', async () => {
-    vi.mocked(api.grantAgentAccess).mockRejectedValue(new TypeError('Failed to fetch'))
+  const OUT_OF_DATE =
+    'The list on this page may be out of date: reload the page to see who has the agent now.'
+
+  it.each([
+    [
+      'without an answer',
+      () => new TypeError('Failed to fetch'),
+      `Giving access may not have completed. ${OUT_OF_DATE}`,
+    ],
+    [
+      'that was refused',
+      () => apiError(503, { error: 'channel_access_propagation_failed', channel: 'support-chat' }),
+      `Nobody was given access: the channel support-chat could not be updated. Try again. ${OUT_OF_DATE}`,
+    ],
+  ])('says that the list may be old after a grant %s', async (_name, error, expected) => {
+    vi.mocked(api.grantAgentAccess).mockRejectedValue(error())
     render(<HostAccessTab hostName="foo" />)
     const dialog = await openMembersDialog()
     fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
     vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
 
-    expect(await within(dialog).findByText(COMPLETION_UNKNOWN)).toBeInTheDocument()
-    expect(screen.getByText('Holders unavailable')).toBeInTheDocument()
+    expect(await within(dialog).findByText(expected)).toBeInTheDocument()
+    expect(api.getAgentUsers).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText('Holders unavailable')).not.toBeInTheDocument()
+  })
+
+  it('says on the page that the list may be old after access was given', async () => {
+    render(<HostAccessTab hostName="foo" />)
+    const dialog = await openMembersDialog()
+    fireEvent.click(within(dialog).getByRole('option', { name: 'Bob, bob@example.com' }))
+    vi.mocked(api.getAgentUsers).mockRejectedValue(new Error('Holders unavailable'))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add member' }))
+
+    expect(
+      await screen.findByText(`Bob can now use this agent. ${OUT_OF_DATE}`)
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByText('Holders unavailable')).not.toBeInTheDocument()
+    expect(screen.queryByText('Bob can now use this agent.')).not.toBeInTheDocument()
   })
 
   it('says what giving access does to channels and names the channels open to everyone', async () => {

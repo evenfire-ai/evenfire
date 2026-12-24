@@ -55,8 +55,29 @@ type OpenChannelsRead =
   | { state: 'loaded'; names: string[] }
   | { state: 'failed'; message: string }
 
-function describeGrantError(error: unknown, subjectName: (id: string) => string): string {
-  const { status, code, body } = error as ApiRequestError
+const HOLDERS_OUT_OF_DATE =
+  'The list on this page may be out of date: reload the page to see who has the agent now.'
+
+/** `reloaded`: the list of who has the agent was read again after the error. */
+function describeGrantError(
+  error: unknown,
+  subjectName: (id: string) => string,
+  reloaded: boolean
+): string {
+  const { status } = error as ApiRequestError
+  // An error without a status is a request that got no answer.
+  if (!channelFailureOfAgentGrant(error) && (status === undefined || status >= 500)) {
+    return reloaded
+      ? 'Giving access may not have completed. The list shows who has the agent now. Try again for anyone missing.'
+      : `Giving access may not have completed. ${HOLDERS_OUT_OF_DATE}`
+  }
+  const refusal = describeGrantRefusal(error, subjectName)
+  return reloaded ? refusal : `${refusal.replace(/\.?$/, '.')} ${HOLDERS_OUT_OF_DATE}`
+}
+
+/** The server answered that nobody was given access. */
+function describeGrantRefusal(error: unknown, subjectName: (id: string) => string): string {
+  const { code, body } = error as ApiRequestError
   const channelFailure = channelFailureOfAgentGrant(error)
   if (channelFailure) {
     return `Nobody was given access: ${channelFailure}. Try again.`
@@ -69,10 +90,6 @@ function describeGrantError(error: unknown, subjectName: (id: string) => string)
         ? 'is no longer active or was deleted'
         : 'are no longer active or were deleted'
     return `Nobody was given access: ${names.join(', ')} ${gone}. Remove them from the selection and try again.`
-  }
-  // An error without a status is a request that got no answer.
-  if (status === undefined || status >= 500) {
-    return 'Giving access may not have completed. The list shows who has the agent now. Try again for anyone missing.'
   }
   return (error as Error).message
 }
@@ -214,19 +231,20 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     return { hosts: Array.isArray(hostsData.items) ? hostsData.items : [] }
   }
 
-  async function reloadHolders() {
+  /** Whether the list on screen is now the one of the server. */
+  async function reloadHolders(): Promise<boolean> {
     try {
       const [agentUsersResult, agentTeamsResult] = await Promise.all([
         getAgentUsers(hostName),
         getAgentTeams(hostName),
       ])
-      if (!mountedRef.current) return
+      if (!mountedRef.current) return true
       setUsersWithAccess(Array.isArray(agentUsersResult.items) ? agentUsersResult.items : [])
       setTeamsWithAccess(Array.isArray(agentTeamsResult.items) ? agentTeamsResult.items : [])
-    } catch (e) {
-      if (!mountedRef.current) return
-      // A toast, because the dialog shows the result of the grant itself.
-      showToast(e instanceof Error ? e.message : 'Failed to load access data', { tone: 'error' })
+      return true
+    } catch {
+      // The caller says so beside the result of the grant.
+      return false
     }
   }
 
@@ -241,18 +259,20 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     } catch (e) {
       // Without an answer the grant may have been written, so the list is read
       // again before the error says what it shows.
-      await reloadHolders()
+      const reloaded = await reloadHolders()
       if (!mountedRef.current) return false
       // At once, so that the dialog is usable when the caller returns the focus.
       flushSync(() => {
-        setError(describeGrantError(e, subjectName))
+        setError(describeGrantError(e, subjectName, reloaded))
         setBusy(false)
       })
       return false
     }
-    await reloadHolders()
+    const reloaded = await reloadHolders()
     if (!mountedRef.current) return false
-    showToast(successMessage, { tone: 'success' })
+    closeAddAccessDialog()
+    if (reloaded) showToast(successMessage, { tone: 'success' })
+    else setError(`${successMessage} ${HOLDERS_OUT_OF_DATE}`)
     setBusy(false)
     return true
   }
@@ -412,8 +432,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
     // dialog, where Escape and Tab no longer reach it.
     submitButton.closest<HTMLElement>('[role="dialog"]')?.focus()
     const granted = showAddUser ? await grantUserAccess() : await grantTeamAccess()
-    if (granted) closeAddAccessDialog()
-    else submitButton.focus()
+    if (!granted) submitButton.focus()
   }
 
   const subTabDescription =
