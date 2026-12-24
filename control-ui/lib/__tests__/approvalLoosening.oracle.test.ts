@@ -20,10 +20,10 @@
  *   - manual allows manual;
  *   - auto allows manual and auto;
  *   - allow_all allows all three.
- *   An absent ceiling is per channel (#1828 M1): manual for rpc and email,
- *   allow_all for Telegram, Slack and Teams, where the channel cap still
- *   allows manual. A save passes the function the ceiling Desktop and email
- *   read, manual; a test below checks that it misses nothing there.
+ *   An absent ceiling is per channel (#1828 M1): allow_all for rpc, Telegram,
+ *   Slack and Teams, where a stored mode or the channel cap still allows a
+ *   lower one, and manual for email. A save passes the function the ceiling
+ *   Desktop reads, allow_all; a test below checks that it misses nothing.
  *   A key whose effectiveMode is "*" applies under each ceiling.
  * - Per-call fields are unioned: effectiveMode (within the ceiling),
  *   channelType, cronFired and judge.
@@ -667,11 +667,11 @@ describe('looseningItems under an absent ceiling (#1828 M1)', () => {
       }
     }
     expect(missed).toEqual([])
-    // Partner: the absent ceiling does loosen, on rpc and email at manual.
+    // Partner: the absent ceiling does loosen, on rpc at manual and auto and on email at manual.
     expect(positives).toBeGreaterThan(0)
   })
 
-  it('why manual suffices: Telegram, Slack and Teams at allow_all ask for nothing', () => {
+  it('Telegram, Slack and Teams at allow_all ask for nothing', () => {
     const asking: string[] = []
     let checked = 0
     for (const tool of ORACLE_TOOLS) {

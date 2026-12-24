@@ -27,10 +27,11 @@
  * The canonical minikube Host sets no modeCeiling, so a Desktop (rpc) chat reads
  * the allow_all ceiling, as Telegram, Slack and Teams sessions do.
  * A Desktop chat still starts at its stored mode, manual.
- * Each mode row sets the ceiling on the chatllm Host for itself, waits until
- * mcp-host reports it in a session read, and restores it afterwards. The patch runs under the T2
- * mutation lease and tests the live `spec.approval`, so it never overwrites a
- * concurrent change. No classifier-APPROVE row. The auto row pins
+ * The ALL row runs on that absent ceiling. The CMD row sets the ceiling to auto
+ * on the chatllm Host for itself, waits until mcp-host reports it in a session
+ * read, and restores it afterwards. The patch runs under the T2 mutation lease
+ * and tests the live `spec.approval`, so it never overwrites a concurrent
+ * change. No classifier-APPROVE row. The auto row pins
  * spec.approval.shellClassifierModel to a model the classifier does not call,
  * so the shell card still appears. With no pin, a Host that has an OpenAI
  * credential judges shell with the Host's shell classifier model.
@@ -387,7 +388,7 @@ function modeCeilingFixture(ceiling: ApprovalMode, extra: Record<string, string>
   const context = process.env.E2E_K8S_CONTEXT
   if (!context || process.env.MINIKUBE_PROFILE !== context) {
     throw new Error(
-      'Raising modeCeiling needs the branch-owned profile lease: set MINIKUBE_PROFILE to the E2E_K8S_CONTEXT value'
+      'Setting modeCeiling needs the branch-owned profile lease: set MINIKUBE_PROFILE to the E2E_K8S_CONTEXT value'
     )
   }
   const original = readHostApproval()
@@ -398,7 +399,7 @@ function modeCeilingFixture(ceiling: ApprovalMode, extra: Record<string, string>
       )}; the canonical overlay sets none, so an interrupted run left it. Remove it before rerunning.`
     )
   }
-  const raised = { ...original.approval, modeCeiling: ceiling, ...extra }
+  const patched = { ...original.approval, modeCeiling: ceiling, ...extra }
   return {
     /** The ceiling mcp-host reports once `restore` has run: absent reads allow_all for rpc. */
     restoredCeiling: 'allow_all' as ApprovalMode,
@@ -413,7 +414,7 @@ function modeCeilingFixture(ceiling: ApprovalMode, extra: Record<string, string>
           value,
         })),
       ])
-      expect(readHostApproval().approval).toEqual(raised)
+      expect(readHostApproval().approval).toEqual(patched)
       test.info().annotations.push({ type: 'mode-ceiling', description: ceiling })
     },
     restore: () => {
@@ -424,7 +425,7 @@ function modeCeilingFixture(ceiling: ApprovalMode, extra: Record<string, string>
       // The JSON tests refuse to overwrite a concurrent change.
       patchHost([
         { op: 'test', path: '/metadata/uid', value: original.uid },
-        { op: 'test', path: '/spec/approval', value: raised },
+        { op: 'test', path: '/spec/approval', value: patched },
         { op: 'remove', path: '/spec/approval/modeCeiling' },
         ...Object.keys(extra).map(key => ({
           op: 'remove',
@@ -437,10 +438,10 @@ function modeCeilingFixture(ceiling: ApprovalMode, extra: Record<string, string>
 }
 
 /**
- * Cleanup for a row that raised the ceiling. Restore always runs; the wait for
+ * Cleanup for a row that set the ceiling. Restore always runs; the wait for
  * mcp-host to report the restored ceiling runs only after a passing body. A
  * restore failure never replaces the row's own failure: it is rethrown with the
- * row's failure as its cause, and the message says the ceiling may still be raised.
+ * row's failure as its cause, and the message says the ceiling may still be set.
  */
 async function restoreModeCeiling(
   page: Page,
@@ -452,7 +453,7 @@ async function restoreModeCeiling(
     if (rowFailure === undefined) await waitForHostModeCeiling(page, fixture.restoredCeiling)
   } catch (restoreError) {
     throw new Error(
-      `modeCeiling restore failed; spec.approval.modeCeiling may still be raised on the chatllm Host: ${String(
+      `modeCeiling restore failed; spec.approval.modeCeiling may still be set on the chatllm Host: ${String(
         restoreError
       )}`,
       { cause: rowFailure ?? restoreError }
@@ -652,7 +653,7 @@ test.describe.serial('per-task tool approval scope', () => {
     const ceiling = modeCeilingFixture('auto', { shellClassifierModel: 'gpt-4.1-mini' })
     let rowFailure: unknown
     try {
-      await test.step('an admin raises the Host ceiling to auto', async () => {
+      await test.step('an admin sets the Host ceiling to auto', async () => {
         ceiling.apply()
       })
 
@@ -738,82 +739,74 @@ test.describe.serial('per-task tool approval scope', () => {
     appPage,
   }, testInfo) => {
     const marker = markerFor(testInfo, 'ALL')
-    const ceiling = modeCeilingFixture('allow_all')
-    let rowFailure: unknown
-    try {
-      await test.step('an admin raises the Host ceiling to allow_all', async () => {
-        ceiling.apply()
-      })
 
-      await test.step('end user opens a fresh chatllm thread and confirms Allow all', async () => {
-        await enterChatllmChat(appPage)
-        await waitForHostModeCeiling(appPage, 'allow_all')
-        await startFreshThread(appPage)
-        await selectChatModel(appPage, CHAT_MODEL)
-        await installCardLedger(appPage)
-        expect(await readCardLedger(appPage)).toEqual([])
+    await test.step('the chatllm Host stores no ceiling', async () => {
+      expect(readHostApproval().approval).not.toHaveProperty('modeCeiling')
+    })
 
-        await humanClick(appPage.getByTestId('approval-mode-picker'))
-        // Offered once the menu's re-read of the Host ceiling shows allow_all.
-        await expect(appPage.getByTestId('approval-mode-option-allow-all')).toBeEnabled({
-          timeout: 30_000,
-        })
-        await humanClick(appPage.getByTestId('approval-mode-option-allow-all'))
-        // Allow all asks before it writes.
-        await expect(appPage.getByRole('dialog', { name: 'Confirm allow all' })).toBeVisible()
-        await humanClick(appPage.getByTestId('approval-mode-confirm-allow-all'))
-        await expect(appPage.getByTestId('approval-mode-label')).toHaveText('Allow all')
-        await expect(appPage.getByTestId('approval-mode-write-error')).toHaveCount(0)
-      })
+    await test.step('end user opens a fresh chatllm thread and confirms Allow all', async () => {
+      await enterChatllmChat(appPage)
+      await waitForHostModeCeiling(appPage, 'allow_all')
+      await startFreshThread(appPage)
+      await selectChatModel(appPage, CHAT_MODEL)
+      await installCardLedger(appPage)
+      expect(await readCardLedger(appPage)).toEqual([])
 
-      await test.step('shell_exec runs with no card', async () => {
-        const prompt = [
-          `Use the native shell_exec tool once to run exactly: ${shellCommand(marker)}`,
-          'Do not use any other tool, then reply with its output verbatim.',
-        ].join(' ')
-        const turn = await runTurn(
-          appPage,
-          testInfo,
-          'ALL-SHELL',
-          prompt,
-          [],
-          [new RegExp(escapeRegExp(marker))]
-        )
-        // Liveness witness for "no card": this task selected shell_exec and the
-        // command completed in this response.
-        expect(turn.selectedTools).toContain('shell_exec')
-        const steps = await completedShellSteps(turn.response)
-        expectShellStep(steps, marker, 'ALL-SHELL')
-        expect(turn.approvalLog).toEqual([])
-        expect(await activeSessionApproval(appPage)).toEqual({
-          approvalMode: 'allow_all',
-          modeCeiling: 'allow_all',
-          effectiveApprovalMode: 'allow_all',
-        })
+      await humanClick(appPage.getByTestId('approval-mode-picker'))
+      // Offered once the menu's re-read of the Host ceiling shows allow_all.
+      await expect(appPage.getByTestId('approval-mode-option-allow-all')).toBeEnabled({
+        timeout: 30_000,
       })
+      await humanClick(appPage.getByTestId('approval-mode-option-allow-all'))
+      // Allow all asks before it writes.
+      await expect(appPage.getByRole('dialog', { name: 'Confirm allow all' })).toBeVisible()
+      await humanClick(appPage.getByTestId('approval-mode-confirm-allow-all'))
+      await expect(appPage.getByTestId('approval-mode-label')).toHaveText('Allow all')
+      await expect(appPage.getByTestId('approval-mode-write-error')).toHaveCount(0)
+    })
 
-      await test.step('cron_manage create still shows a card in allow_all', async () => {
-        const prompt = [
-          `Use the native cron_manage tool exactly once with action "create" to create a job named ${marker.toLowerCase()} that runs every day at 03:00 and replies "noop".`,
-          'Do not use any other tool and wait for me to decide the approval request in this app.',
-          'Then reply with the outcome of the cron_manage call.',
-        ].join(' ')
-        const turn = await runTurn(
-          appPage,
-          testInfo,
-          'ALL-CRON',
-          prompt,
-          [{ label: /^cron_manage requires approval$/, decision: 'deny' }],
-          [/cron_manage.*denied by the user/i]
-        )
-        expect(turn.approvalLog).toEqual(['cron_manage'])
+    await test.step('shell_exec runs with no card', async () => {
+      const prompt = [
+        `Use the native shell_exec tool once to run exactly: ${shellCommand(marker)}`,
+        'Do not use any other tool, then reply with its output verbatim.',
+      ].join(' ')
+      const turn = await runTurn(
+        appPage,
+        testInfo,
+        'ALL-SHELL',
+        prompt,
+        [],
+        [new RegExp(escapeRegExp(marker))]
+      )
+      // Liveness witness for "no card": this task selected shell_exec and the
+      // command completed in this response.
+      expect(turn.selectedTools).toContain('shell_exec')
+      const steps = await completedShellSteps(turn.response)
+      expectShellStep(steps, marker, 'ALL-SHELL')
+      expect(turn.approvalLog).toEqual([])
+      expect(await activeSessionApproval(appPage)).toEqual({
+        approvalMode: 'allow_all',
+        modeCeiling: 'allow_all',
+        effectiveApprovalMode: 'allow_all',
       })
-    } catch (error) {
-      rowFailure = error
-      throw error
-    } finally {
-      await restoreModeCeiling(appPage, ceiling, rowFailure)
-    }
+    })
+
+    await test.step('cron_manage create still shows a card in allow_all', async () => {
+      const prompt = [
+        `Use the native cron_manage tool exactly once with action "create" to create a job named ${marker.toLowerCase()} that runs every day at 03:00 and replies "noop".`,
+        'Do not use any other tool and wait for me to decide the approval request in this app.',
+        'Then reply with the outcome of the cron_manage call.',
+      ].join(' ')
+      const turn = await runTurn(
+        appPage,
+        testInfo,
+        'ALL-CRON',
+        prompt,
+        [{ label: /^cron_manage requires approval$/, decision: 'deny' }],
+        [/cron_manage.*denied by the user/i]
+      )
+      expect(turn.approvalLog).toEqual(['cron_manage'])
+    })
   })
 
   test('an MCP tool approval does not cover a later shell_exec', async ({ appPage }, testInfo) => {
