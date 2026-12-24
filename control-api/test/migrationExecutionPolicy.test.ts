@@ -607,7 +607,8 @@ describe('D34 PR1 migration runner', () => {
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
     // 0153-0154, 0157 to 0170_workflow_approval_medium_directory_user_id,
-    // 0172_external_channel_exclusions and 0173_external_channel_refused_messages); a version with it commits its schema, each validation and its
+    // 0172_external_channel_exclusions and 0173_external_channel_refused_messages);
+    // a version with it commits its schema, each validation and its receipt
     // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1,
     // 0171 1 + 2 + 1.
     const transactions = 32 + 6 + 3 + 3 + 4 + 4

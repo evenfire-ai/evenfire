@@ -2579,7 +2579,6 @@ describe('EditCommunicationChannelPage combined save order', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Saving...' })).toBeNull())
   }
 
-  /** The page's save banner; the credentials panel has its own alert for a failed key read. */
   function changeSetting(value = '@ops_bot_next') {
     selectProvider('Telegram')
     fireEvent.change(screen.getByLabelText(/Telegram bot handle/), { target: { value } })

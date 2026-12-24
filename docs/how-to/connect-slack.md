@@ -611,8 +611,8 @@ Without the scope, the channel keeps the links it has and links nobody new: the
 app does not process a message from a sender who is not linked, and tries to
 tell them, at most once a minute in each conversation, "Messages and button
 clicks sent here are not reaching the assistant right now." The channel's edit
-page shows an error that names the scope. control-api reads the
-scope from `auth.test`, and Slack's `users.info` returns no email without it.
+page shows the notice "Email linking is off", which names the scope. control-api
+reads the scope from `auth.test`, and Slack's `users.info` returns no email without it.
 
 Email linking replaces `verify` for new people. The code link
 ([Confirm your Slack identity](#confirm-your-slack-identity)) remains for a
