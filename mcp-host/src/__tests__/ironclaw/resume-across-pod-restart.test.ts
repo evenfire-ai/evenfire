@@ -46,7 +46,11 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
       completeSingleTurnWithTools: vi.fn(),
       getProviderType: () => 'openai' as const,
     } as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
   })
 
   async function seedRehydratedApproval(opts: {
@@ -221,7 +225,11 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
       completeSingleTurnWithTools: vi.fn(),
       getProviderType: () => 'openai' as const,
     } as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     await seedRehydratedApproval({
       requestId: 'req-bound',
       taskId: 'task-bound',
@@ -278,7 +286,11 @@ describe('IronClaw invariant #3: resume across Pod restart', () => {
         completeSingleTurnWithTools: vi.fn(),
         getProviderType: () => 'openai' as const,
       } as any)
-      agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+      agent.setMcpManager({
+        configuredConnectors: () => [],
+        getAllTools: () => [],
+        callTool: vi.fn(),
+      } as any)
       await seedRehydratedApproval({
         requestId: 'req-expiring',
         taskId: 'task-expiring',

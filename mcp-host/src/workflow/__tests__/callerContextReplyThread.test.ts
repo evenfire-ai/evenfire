@@ -63,7 +63,11 @@ async function callerContext(message: IncomingMessage): Promise<WorkflowCallerCo
     status: 200,
     json: async () => ({ userId: USER_ID }),
   })
-  const context = await resolveProviderWorkflowCallerContext(message, getEnv)
+  const { callerContext: context } = await resolveProviderWorkflowCallerContext(
+    message,
+    { channelProfile: false },
+    getEnv
+  )
   if (!context) throw new Error('caller context was not resolved')
   return context
 }

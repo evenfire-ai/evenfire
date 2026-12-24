@@ -2,7 +2,7 @@
  * The whole path of one Slack mention with names: the body channel-reader
  * records on the wire goes through the real message route and a real turn, and
  * the request the model receives holds names, not Slack codes, and says what
- * each mention is.
+ * each mention is and where the message was sent.
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
@@ -65,15 +65,17 @@ describe('a named Slack delivery, from the wire to the model', () => {
       expect(text).toContain(`[${message.ts}] ${message.author} "${message.authorName}": `)
     }
 
+    expect(text.split('This message was sent in the Slack channel "#deploys".\n')).toHaveLength(2)
     const lines = text.split('\n')
     const list = lines.indexOf(MENTION_KINDS_SENTENCE)
     expect(lines[list - 1]).toBe(MENTIONED_SENTENCE)
-    expect(lines.slice(list + 1, list + 8)).toEqual([
-      '"@Evenfire": you',
+    expect(lines.slice(list + 1, list + 9)).toEqual([
+      '"@Evenfire": this agent',
       '"@Gus": person',
       '"#deploys": channel',
       '"@Bo": person',
       '"#general": channel',
+      '"a private channel": channel',
       '"@ops": user group',
       '"@unnamed account": unknown',
     ])

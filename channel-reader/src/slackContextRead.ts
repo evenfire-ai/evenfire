@@ -149,7 +149,7 @@ export interface SlackChannelContextV1 {
   omittedEarlier: number
   /**
    * What the mentions in the texts of `messages` are: the root's first, then
-   * from the newest message to the oldest. Absent when none is shown by name.
+   * from the newest message to the oldest. Absent when there is none.
    */
   mentions?: SlackMention[]
   /**
@@ -771,7 +771,7 @@ export async function readSlackContext(
         senderId: input.senderId,
         authorIds: shown.map(entry => entry.sender),
         texts: [input.text, ...shown.map(entry => textOf(entry.message))],
-        readChannelId: input.channelId,
+        conversationId: input.channelId,
       },
       lookUpNames,
       budget

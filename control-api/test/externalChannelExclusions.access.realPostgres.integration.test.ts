@@ -4,6 +4,7 @@ import { Pool } from 'pg'
 import { type DbClient, initDb } from '../src/db.js'
 import { resolveExternalChannelSender } from '../src/services/externalChannelIdentityService.js'
 import { externalChannelMediumAdapterFor } from '../src/services/externalChannelMediumAdapters.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { type TeamsGatewayFake, createTeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import {
@@ -184,28 +185,32 @@ describeRealPostgres.each(MEDIUMS)(
     it.each([{ earlierMessages: 0 }, { earlierMessages: 1 }])(
       'an exclusion from one workspace refuses there and nowhere else ($earlierMessages earlier messages)',
       async ({ earlierMessages }) => {
-        const admitted = { ok: true, userId: excluded.userId }
+        const admitted = (place: Place) => admittedSender(excluded.userId, place.channelName)
         for (let sent = 0; sent < earlierMessages; sent += 1) {
-          await expect(message(excluded, first)).resolves.toEqual(admitted)
-          await expect(message(excluded, second)).resolves.toEqual(admitted)
+          await expect(message(excluded, first)).resolves.toEqual(admitted(first))
+          await expect(message(excluded, second)).resolves.toEqual(admitted(second))
         }
 
         await exclude(kind, medium === 'teams' ? first.scopeId.toLowerCase() : first.scopeId)
 
         await expect(message(excluded, first)).resolves.toEqual(DENIED)
-        await expect(message(excluded, second)).resolves.toEqual(admitted)
-        await expect(message(other, first)).resolves.toEqual({ ok: true, userId: other.userId })
+        await expect(message(excluded, second)).resolves.toEqual(admitted(second))
+        await expect(message(other, first)).resolves.toEqual(
+          admittedSender(other.userId, first.channelName)
+        )
       }
     )
 
     it('an exclusion from all channels refuses in every workspace, until it is reverted', async () => {
-      const admitted = { ok: true, userId: excluded.userId }
-      await expect(message(excluded, first)).resolves.toEqual(admitted)
+      const admitted = (place: Place) => admittedSender(excluded.userId, place.channelName)
+      await expect(message(excluded, first)).resolves.toEqual(admitted(first))
 
       await exclude('all_channels', null)
       for (const place of [first, second]) {
         await expect(message(excluded, place)).resolves.toEqual(DENIED)
-        await expect(message(other, place)).resolves.toEqual({ ok: true, userId: other.userId })
+        await expect(message(other, place)).resolves.toEqual(
+          admittedSender(other.userId, place.channelName)
+        )
       }
 
       await pool.query(
@@ -213,18 +218,17 @@ describeRealPostgres.each(MEDIUMS)(
           WHERE user_id = $1`,
         [excluded.userId]
       )
-      await expect(message(excluded, first)).resolves.toEqual(admitted)
-      await expect(message(excluded, second)).resolves.toEqual(admitted)
+      await expect(message(excluded, first)).resolves.toEqual(admitted(first))
+      await expect(message(excluded, second)).resolves.toEqual(admitted(second))
     })
 
     it('an exclusion from the other medium or from Telegram refuses nothing here', async () => {
       const elsewhere = MEDIUMS.find(item => item.medium !== medium)!
       await exclude(elsewhere.kind, elsewhere.first.scopeId)
       await exclude('telegram', null)
-      await expect(message(excluded, first)).resolves.toEqual({
-        ok: true,
-        userId: excluded.userId,
-      })
+      await expect(message(excluded, first)).resolves.toEqual(
+        admittedSender(excluded.userId, first.channelName)
+      )
       // The rows are read: one that covers this place refuses the same message.
       await exclude(kind, medium === 'teams' ? first.scopeId.toLowerCase() : first.scopeId)
       await expect(message(excluded, first)).resolves.toEqual(DENIED)

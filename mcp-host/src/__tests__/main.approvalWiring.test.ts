@@ -1,5 +1,5 @@
 /**
- * Approval wiring in main.ts, driven through main's own handlers: the Host
+ * Approval and agent-name wiring in main.ts, driven through main's own handlers: the Host
  * watch handler, and the RPC server main wires, reached over HTTP. The
  * ConfigStore is a fake that serves whatever failover credential slots it was
  * opened with, so a Host can boot on a fallback whose primary key is missing.
@@ -377,6 +377,38 @@ describe('main hands the dedicated classifier to admission', () => {
       expect(calledModels).toEqual(['gpt-5.5'])
     } finally {
       completeSingleTurn.mockRestore()
+      loaded.main.mainRpcTestSeams.setAgent(null)
+    }
+  }, 20_000)
+})
+
+describe('main hands the Host name to the agent', () => {
+  it('a task reads the name of the Host now served, also after a rename', async () => {
+    fake.primaryKeySlot = 'claude-api-key'
+    const loaded = await loadMain()
+    const { MessageQueue } = await import('../queue')
+    const { TaskLifecycle } = await import('../lifecycle/taskLifecycle')
+    const agent = loaded.main.mainRpcTestSeams.createAgent(new MessageQueue(), new TaskLifecycle())
+    loaded.main.mainRpcTestSeams.setAgent(agent)
+    try {
+      await loaded.main.onHostChange(host({ host: 'Support desk' }))
+      const executor = (
+        agent as unknown as { createTaskExecutor(task: Task): TaskExecutor }
+      ).createTaskExecutor({
+        id: 'task-host-name',
+        source: 'channel',
+        status: 'processing',
+        priority: 'normal',
+        createdAt: new Date(),
+        conversationHistory: [],
+      })
+      const identityText = () =>
+        (executor as unknown as { buildSystemIdentity(): Promise<string> }).buildSystemIdentity()
+
+      expect(await identityText()).toContain('Your name is "Support desk".')
+      await loaded.main.onHostChange(host({ host: 'Night desk' }))
+      expect(await identityText()).toContain('Your name is "Night desk".')
+    } finally {
       loaded.main.mainRpcTestSeams.setAgent(null)
     }
   }, 20_000)

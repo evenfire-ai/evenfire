@@ -85,7 +85,11 @@ describe('Gap 3 — tool:approval_granted via core SimpleEventEmitter', () => {
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start() // Required for getState() to aggregate executor states
   })
 
@@ -177,7 +181,11 @@ describe('Gap 3 — tool:approval_denied via core SimpleEventEmitter', () => {
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start() // Required for getState() to aggregate executor states
   })
 
@@ -227,7 +235,11 @@ describe('Gap 3 — state:changed via core SimpleEventEmitter', () => {
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
   })
 
   it('should emit state:changed through coreEvents when state transitions', async () => {
@@ -293,7 +305,11 @@ describe('Gap 3 — task:completed via core SimpleEventEmitter', () => {
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
   })
 
   it('should emit task:completed through coreEvents on successful task', async () => {
@@ -450,7 +466,11 @@ describe('PR #291 follow-up — approval events reach Node EE subscribers', () =
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start()
   })
 

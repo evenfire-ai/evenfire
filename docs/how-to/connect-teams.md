@@ -406,6 +406,19 @@ error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`
 The full error goes to the logs, not to chat.
 
+### What the agent knows about the channel
+
+On Teams the agent knows the Evenfire name of the person who writes, the name of
+the bot of this channel, and whether everyone in the organization who has this
+agent can use the channel or only selected people and teams. When someone asks,
+it lists the people or the teams that can use the channel. The rules are the same
+as on Slack; see
+[What the agent knows about itself and the channel](connect-slack.md#what-the-agent-knows-about-itself-and-the-channel).
+
+Everyone in the conversation can read the answer, guests included: a reply in a
+channel or a group chat is visible to all its members. Ask in a personal chat to
+keep it private.
+
 ### Who is answered
 
 | Where you write          | The bot answers                                                                        |

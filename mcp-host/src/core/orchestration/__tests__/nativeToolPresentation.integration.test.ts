@@ -23,6 +23,7 @@ import { McpManager } from '../../../mcp/manager'
 import { progressReporterRegistry } from '../../../progress/sseProgressReporter'
 import type { ProgressEvent } from '../../../progress/types'
 import type { Task, TaskResponsePayload } from '../../../queue/types'
+import { identityFileReads } from '../../../workspace/__tests__/identityFileReads'
 import { CALLER_OUTPUTS_DIR } from '../../../workspace/callerOutputs'
 import { ConversationManager } from '../../conversation/conversation'
 import {
@@ -296,7 +297,7 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
   lifecycle.register(task)
   const workspaceService = scenario.promptCache
     ? {
-        readIdentityFiles: vi.fn(async () => ({ identity: '', soul: '', agents: '', user: '' })),
+        readIdentityFiles: vi.fn(async () => identityFileReads()),
         snapshotDailyLogs: vi.fn(async () => 'daily snapshot'),
       }
     : undefined
@@ -308,6 +309,7 @@ async function runScenario(scenario: Scenario, turns: Turn[]) {
     promptCache: scenario.promptCache ? new PromptCache() : undefined,
     modelName: 'gpt-5.6-luna',
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,
@@ -733,6 +735,15 @@ describe('I4 — native direct sends exactly what origin/dev sends', () => {
     }
     return result
   }
+  // The baseline predates the section about the agent itself, which does not
+  // depend on the tool presentation. It must be present exactly once, and every
+  // other byte of the prompt must still match.
+  const withoutAgentFacts = (text: string) => {
+    const sections = text.split('\n\n---\n\n')
+    const others = sections.filter(section => !section.startsWith('## About You\n\n'))
+    expect(others).toHaveLength(sections.length - 1)
+    return others.join('\n\n---\n\n')
+  }
   const savedWorkspacePath = appConfig.nativeTool.workspacePath
   afterEach(() => {
     vi.useRealTimers()
@@ -772,7 +783,9 @@ describe('I4 — native direct sends exactly what origin/dev sends', () => {
       const expected = NATIVE_DIRECT_DEV_BASELINE[key]
       expect(names(tools)).toEqual(expected.toolNames)
       expect(sha256(withoutMachinePaths(JSON.stringify(tools)))).toBe(expected.toolsSha256)
-      expect(sha256(withoutMachinePaths(systemText(messages)))).toBe(expected.systemSha256)
+      expect(sha256(withoutMachinePaths(withoutAgentFacts(systemText(messages))))).toBe(
+        expected.systemSha256
+      )
     }
   )
 })

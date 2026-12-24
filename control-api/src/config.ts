@@ -260,6 +260,8 @@ type Config = {
   approvalRlRequestPerMin: number
   /** Telegram code confirm attempts one sender may make through one Host per limiter window. */
   approvalRlTelegramCodeConfirmSenderPerMin: number
+  /** Channel directory pages one caller may read per limiter window. */
+  approvalRlChannelDirectoryPerMin: number
   adminSubscriptionReadPerMin: number
   adminSubscriptionWritePerMin: number
   subscriptionOAuthCallbackPerMin: number
@@ -1234,6 +1236,10 @@ export const config: Config = {
   approvalRlTelegramCodeConfirmSenderPerMin: positiveIntegerFromEnv(
     'APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN',
     10
+  ),
+  approvalRlChannelDirectoryPerMin: positiveIntegerFromEnv(
+    'APPROVAL_RL_CHANNEL_DIRECTORY_PER_MIN',
+    60
   ),
   approvalRlRefreshPerMin: positiveIntegerFromEnv('APPROVAL_RL_REFRESH_PER_MIN', 100),
   approvalRlExternalPerMin: externalRateLimitConfig.operation,

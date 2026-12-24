@@ -76,7 +76,11 @@ function setupAgent(): { agent: AgentStateMachine; queue: MessageQueue; lifecycl
     getProviderType: () => 'openai' as const,
   }
   agent.setLLMProvider(mockProvider as any)
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as any)
   return { agent, queue, lifecycle }
 }
 

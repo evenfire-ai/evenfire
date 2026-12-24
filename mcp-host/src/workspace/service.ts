@@ -7,6 +7,7 @@
 import { Mutex } from 'async-mutex'
 import * as fs from 'fs/promises'
 import * as path from 'path'
+import { logger } from '../logger'
 import type { PersonalizationConfig } from '../types'
 import {
   GfsDownloadPathError,
@@ -72,6 +73,44 @@ export {
 } from './protectedPaths'
 
 /**
+ * What a read of one identity file found. `empty` is a file with only blank
+ * text, `missing` a file that does not exist, `unreadable` any other failure.
+ */
+export type IdentityFileState = 'content' | 'empty' | 'missing' | 'unreadable'
+
+export interface IdentityFileRead {
+  /** The text of the file; the empty string unless the state is `content`. */
+  content: string
+  state: IdentityFileState
+}
+
+export interface IdentityFilesRead {
+  identity: IdentityFileRead
+  soul: IdentityFileRead
+  agents: IdentityFileRead
+  user: IdentityFileRead
+}
+
+/** The assembled prompt and the identity file reads it was built from. */
+export interface AssembledSystemPrompt {
+  prompt: string
+  identityFiles: IdentityFilesRead
+}
+
+/** The identity sections of the assembled prompt, in order; files without content are left out. */
+export function identityPromptSections(files: IdentityFilesRead): string[] {
+  const sections: Array<[IdentityFileRead, string]> = [
+    [files.agents, '## Agent Instructions'],
+    [files.soul, '## Core Values'],
+    [files.user, '## User Context'],
+    [files.identity, '## Identity'],
+  ]
+  return sections
+    .filter(([file]) => file.state === 'content')
+    .map(([file, header]) => `${header}\n\n${file.content.trim()}`)
+}
+
+/**
  * Agent-facing workspace surface, implemented by both {@link WorkspaceService}
  * (the flat Pod-wide store) and `ScopedWorkspace` (the per-user routing view).
  * Consumers that receive an injected workspace (memory tools, context manager,
@@ -95,9 +134,9 @@ export interface Workspace {
   readTodayLog(): Promise<string>
   appendDailyLog(entry: string): Promise<void>
   readHeartbeatChecklist(): Promise<string | null>
-  readIdentityFiles(): Promise<{ identity: string; soul: string; agents: string; user: string }>
+  readIdentityFiles(): Promise<IdentityFilesRead>
   snapshotDailyLogs(days?: number): Promise<string>
-  assembleSystemPrompt(): Promise<string>
+  assembleSystemPrompt(): Promise<AssembledSystemPrompt>
 }
 
 export class WorkspaceService implements Workspace {
@@ -437,26 +476,42 @@ export class WorkspaceService implements Workspace {
   // ── T2.2 — Tiered system prompt helpers ────────────────────────────────────
 
   /**
-   * Read the four locked identity files as separate strings (instead of the
+   * Read the four locked identity files separately (instead of the
    * pre-concatenated form `assembleSystemPrompt()` returns). T2.2 needs them
    * individually so the `stable` tier can format each section with a header
-   * and skip the empty ones cleanly. Returns the empty string for any file
-   * that does not exist or is unreadable — identical semantics to the legacy
-   * loader.
+   * and skip the empty ones cleanly. Each file comes with the state of its
+   * read, so a file that failed to load is never taken for an empty one.
    */
-  async readIdentityFiles(): Promise<{
-    identity: string
-    soul: string
-    agents: string
-    user: string
-  }> {
+  async readIdentityFiles(): Promise<IdentityFilesRead> {
     const [identity, soul, agents, user] = await Promise.all([
-      this.read('IDENTITY.md').then(c => c ?? ''),
-      this.read('SOUL.md').then(c => c ?? ''),
-      this.read('AGENTS.md').then(c => c ?? ''),
-      this.read('USER.md').then(c => c ?? ''),
+      this.readIdentityFile('IDENTITY.md'),
+      this.readIdentityFile('SOUL.md'),
+      this.readIdentityFile('AGENTS.md'),
+      this.readIdentityFile('USER.md'),
     ])
     return { identity, soul, agents, user }
+  }
+
+  /**
+   * One identity file. A failure does not end the turn: the state carries it
+   * to the prompt, and the log carries the file name and the error code.
+   */
+  private async readIdentityFile(filename: string): Promise<IdentityFileRead> {
+    try {
+      const content = await fs.readFile(await this.resolveAccessiblePath(filename), 'utf-8')
+      return content.trim().length > 0
+        ? { content, state: 'content' }
+        : { content: '', state: 'empty' }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') return { content: '', state: 'missing' }
+      logger.warn(
+        // Only the path checks throw without a system error code.
+        { component: 'Workspace', file: filename, errorCode: code ?? 'PATH_REJECTED' },
+        'Identity file cannot be read'
+      )
+      return { content: '', state: 'unreadable' }
+    }
   }
 
   /**
@@ -486,22 +541,9 @@ export class WorkspaceService implements Workspace {
 
   // ── System prompt assembly ─────────────────────────────────────────────────
 
-  async assembleSystemPrompt(): Promise<string> {
-    const parts: string[] = []
-
-    const identityFiles: [string, string][] = [
-      ['AGENTS.md', '## Agent Instructions'],
-      ['SOUL.md', '## Core Values'],
-      ['USER.md', '## User Context'],
-      ['IDENTITY.md', '## Identity'],
-    ]
-
-    for (const [filePath, header] of identityFiles) {
-      const content = await this.read(filePath)
-      if (content && content.trim().length > 0) {
-        parts.push(`${header}\n\n${content.trim()}`)
-      }
-    }
+  async assembleSystemPrompt(): Promise<AssembledSystemPrompt> {
+    const identityFiles = await this.readIdentityFiles()
+    const parts = identityPromptSections(identityFiles)
 
     // Include last 2 days of daily logs
     const today = todayDate()
@@ -517,7 +559,7 @@ export class WorkspaceService implements Workspace {
       }
     }
 
-    return parts.join('\n\n---\n\n')
+    return { prompt: parts.join('\n\n---\n\n'), identityFiles }
   }
 
   // ── Identity file reconciliation (admin-managed) ───────────────────────────

@@ -232,6 +232,7 @@ describe('readTeamsCommunicationChannelAccess', () => {
 
     await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
       allowed: true,
+      channel: fTeamsChannel(),
     })
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
@@ -254,6 +255,7 @@ describe('readTeamsCommunicationChannelAccess', () => {
 
     await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
       allowed: true,
+      channel,
     })
 
     expect(resourceCount(fixture, TEAMS_CHANNEL)).toBe(1)
@@ -357,6 +359,7 @@ describe('readTeamsCommunicationChannelAccess', () => {
     // channel's Host.
     await expect(readTeamsCommunicationChannelAccess(accessInput(fixture))).resolves.toEqual({
       allowed: true,
+      channel: fTeamsChannel(),
     })
     expect(vi.mocked(getUserAgents)).toHaveBeenCalledTimes(1)
     vi.mocked(getUserAgents).mockClear()

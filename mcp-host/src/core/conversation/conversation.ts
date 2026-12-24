@@ -8,6 +8,7 @@ import { approvalLogId, syncEffectiveMode } from '../approval/grantMemory'
 import { type ShellAction, resolveShellAnswer } from '../approval/shellCard'
 import { ConversationError, ConversationErrorCode } from '../errors'
 import { SESSION_SCOPED_APPROVAL_TOOLS } from '../extensions/approvalController'
+import { CHANNEL_DIRECTORY_TOOL_NAME } from '../tools/channelDirectory'
 import {
   ChatMessage,
   ContextBreakdown,
@@ -878,15 +879,19 @@ export class ConversationManager {
     const messages: ChatMessage[] = []
 
     for (const turn of conversation.turns) {
+      // On both messages of the turn, so that cutting one keeps the other's.
+      const directory = turn.tool_calls.some(call => call.name === CHANNEL_DIRECTORY_TOOL_NAME)
+        ? { directoryTurn: true as const }
+        : {}
       // User message
-      messages.push({ role: 'user', content: turn.user_input })
+      messages.push({ role: 'user', content: turn.user_input, ...directory })
 
-      // Tool calls are tracked for analytics, but the actual
-      // wire-protocol messages are maintained by the loop, not here.
+      // Recorded tool calls do not become messages: the wire-protocol messages
+      // are maintained by the loop, not here.
 
       // Response
       if (turn.response) {
-        messages.push({ role: 'assistant', content: turn.response })
+        messages.push({ role: 'assistant', content: turn.response, ...directory })
       }
     }
 

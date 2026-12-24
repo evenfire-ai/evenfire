@@ -284,6 +284,7 @@ async function shellScenario({
       channels: {},
       ...(shellApprovalDisabled ? { tools: { shell_exec: false } } : {}),
     },
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,

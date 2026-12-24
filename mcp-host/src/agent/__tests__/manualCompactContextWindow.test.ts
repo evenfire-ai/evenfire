@@ -80,7 +80,11 @@ describe('manual /compact context window (#731 R3-4)', () => {
     queue.setLifecycle(lifecycle)
     agent = new AgentStateMachine(queue, lifecycle, { autoStart: false })
     agent.setLLMProvider(stubProvider('openai') as never, 'gpt-4o')
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     agent.start()
     vi.spyOn(LlmPortAdapter.prototype, 'complete').mockResolvedValue({
       content: 'summary of the archived turns',

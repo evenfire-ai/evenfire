@@ -10,6 +10,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { resolveExternalChannelSender } from '../src/services/externalChannelIdentityService.js'
 import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -263,7 +264,7 @@ describeRealPostgres(
         expect(slack.authCalls).toBe(1)
         expect(slack.usersInfoCalls).toBe(1)
         if (row.fullMember) {
-          expect(result).toEqual({ ok: true, userId })
+          expect(result).toEqual(admittedSender(userId, CHANNEL))
         } else {
           expect(result).toEqual(NOT_FOUND)
           expect(await remembered()).toEqual([{ outcome: 'provider_only', matched_user_id: null }])

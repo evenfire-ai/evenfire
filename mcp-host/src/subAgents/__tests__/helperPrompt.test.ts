@@ -1,15 +1,18 @@
 import { describe, expect, it, vi } from 'vitest'
+import { identityFileReads } from '../../workspace/__tests__/identityFileReads'
 import type { Workspace } from '../../workspace/service'
 import { HELPER_PROMPT_STATEMENTS, helperTaskMessages, loadHelperIdentity } from '../helperPrompt'
 
 function fakeWorkspace(files: { agents: string; daily: string }) {
   return {
-    readIdentityFiles: vi.fn().mockResolvedValue({
-      identity: 'IDENTITY-TOKEN',
-      soul: 'SOUL-TOKEN',
-      agents: files.agents,
-      user: 'USER-TOKEN',
-    }),
+    readIdentityFiles: vi.fn().mockResolvedValue(
+      identityFileReads({
+        identity: 'IDENTITY-TOKEN',
+        soul: 'SOUL-TOKEN',
+        agents: files.agents,
+        user: 'USER-TOKEN',
+      })
+    ),
     readTodayLog: vi.fn().mockResolvedValue(files.daily),
     snapshotDailyLogs: vi.fn().mockResolvedValue(files.daily),
     assembleSystemPrompt: vi.fn().mockResolvedValue(`${files.agents}\n${files.daily}`),

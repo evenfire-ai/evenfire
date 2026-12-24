@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { ChannelProfile } from '../core/orchestration/turnContext'
 import { WorkflowBrokerClient } from '../core/tools/workflowBrokerClient'
 import {
   type EnvGetter,
@@ -9,6 +10,18 @@ import { createWorkflowControlTokenProvider } from '../core/tools/workflowTokenP
 import type { TraceContextV1 } from '../core/types'
 import type { IncomingMessage } from '../server'
 import type { ProviderMessageCopy } from '../server/types'
+
+export interface ProviderCallerOptions {
+  /** Asks control-api for the channel profile as well; it answers one for Slack and Teams. */
+  channelProfile: boolean
+}
+
+export interface ProviderCallerResolution {
+  /** `null` when the message names no linked person. */
+  callerContext: WorkflowCallerContext | null
+  /** Present when it was asked for and the answer holds at least one valid field. */
+  channelProfile?: ChannelProfile
+}
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/
 
@@ -76,27 +89,43 @@ function communicationChannelRefOf(message: IncomingMessage): string | undefined
 }
 
 /**
+ * The `channelProfile` of a resolve answer. It only describes the turn, so a
+ * field that is not valid is left out and never fails the sender check.
+ */
+function channelProfileOf(value: unknown): ChannelProfile | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const { personName, appName, audience } = value as Record<string, unknown>
+  const profile: ChannelProfile = {
+    ...(typeof personName === 'string' && personName.trim() ? { personName } : {}),
+    ...(typeof appName === 'string' && appName.trim() ? { appName } : {}),
+    ...(audience === 'organization' || audience === 'selected' ? { audience } : {}),
+  }
+  return Object.keys(profile).length > 0 ? profile : undefined
+}
+
+/**
  * Asks control-api for the Evenfire user behind a channel message. Only the
  * authorization of a message passes `messageCopy`, which goes to control-api for the
  * operator to see if the sender is refused. Every other caller leaves it out.
  */
 export async function resolveProviderWorkflowCallerContext(
   message: IncomingMessage | undefined,
+  options: ProviderCallerOptions,
   getEnv: EnvGetter = defaultEnv,
   traceContext?: TraceContextV1 | null,
   messageCopy?: ProviderMessageCopy
-): Promise<WorkflowCallerContext | null> {
+): Promise<ProviderCallerResolution> {
   if (
     !message ||
     (message.channelType !== 'telegram' &&
       message.channelType !== 'slack' &&
       message.channelType !== 'teams')
   ) {
-    return null
+    return { callerContext: null }
   }
 
   const providerIdentity = providerIdentityPayload(message)
-  if (!providerIdentity) return null
+  if (!providerIdentity) return { callerContext: null }
 
   const client = new WorkflowBrokerClient(getEnv, createWorkflowControlTokenProvider(getEnv))
   const traceBinding =
@@ -113,6 +142,7 @@ export async function resolveProviderWorkflowCallerContext(
       providerIdentity,
       ...(messageCopy ? { message: messageCopy } : {}),
       ...(traceBinding ? { traceBinding } : {}),
+      ...(options.channelProfile ? { includeChannelProfile: true } : {}),
     }),
   })
   const record =
@@ -120,7 +150,7 @@ export async function resolveProviderWorkflowCallerContext(
       ? (result as Record<string, unknown>)
       : {}
   const userId = typeof record.userId === 'string' ? record.userId.trim() : ''
-  if (!userId) return null
+  if (!userId) return { callerContext: null }
 
   // #1640 R1-M3: the reply thread is `replyThreadId` when channel-reader sends
   // the key (`null` = top-level); an older channel-reader sends only `threadId`.
@@ -133,7 +163,7 @@ export async function resolveProviderWorkflowCallerContext(
       ? message.providerIdentity.serviceUrl
       : undefined
 
-  return {
+  const callerContext: WorkflowCallerContext = {
     targetUserId: userId,
     conversationId: conversationIdForMessage(message),
     originChannelType: message.channelType,
@@ -147,4 +177,8 @@ export async function resolveProviderWorkflowCallerContext(
     sourceMessageId: message.messageId,
     sourceMessageContent: message.content,
   }
+  const channelProfile = options.channelProfile
+    ? channelProfileOf(record.channelProfile)
+    : undefined
+  return { callerContext, ...(channelProfile ? { channelProfile } : {}) }
 }

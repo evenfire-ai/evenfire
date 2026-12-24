@@ -54,7 +54,7 @@ describe('handleProviderMessageAuthorization', () => {
   // unlinked: we have no 404/403 substantiating "this account is unlinked", so we
   // must not claim it.
   it('reports a null caller context as authorized:false, reason:error', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
 
     await expect(handleProviderMessageAuthorization({ providerIdentity })).resolves.toEqual({
       authorized: false,
@@ -64,8 +64,10 @@ describe('handleProviderMessageAuthorization', () => {
 
   it('reports a context with no targetUserId as authorized:false, reason:error', async () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-      targetUserId: '',
-    } as never)
+      callerContext: {
+        targetUserId: '',
+      } as never,
+    })
 
     await expect(handleProviderMessageAuthorization({ providerIdentity })).resolves.toEqual({
       authorized: false,

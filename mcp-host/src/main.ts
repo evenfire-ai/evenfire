@@ -42,7 +42,11 @@ import {
   projectModels,
   resolveSessionModel,
 } from './config/modelResolution'
-import { ContextMapperClient, getContextMapperClient } from './contextMapperClient'
+import {
+  ContextMapperClient,
+  type HostInventory,
+  getContextMapperClient,
+} from './contextMapperClient'
 import { applyHostChange } from './core/approval/hostChange'
 import { createHostEventGate } from './core/approval/hostEventGate'
 import {
@@ -1252,10 +1256,10 @@ async function initializeMcpServers(): Promise<void> {
   const isInitializationCurrent = (): boolean =>
     !isShuttingDown && mcpInitializationGeneration === initializationGeneration
 
-  const replaceFleet = async (servers: McpServerInfo[]): Promise<void> => {
+  const replaceFleet = async (inventory: HostInventory): Promise<void> => {
     const previousManager = mcpManager
     await replaceAuthoritativeMcpFleet({
-      servers,
+      servers: inventory.servers,
       previousManager,
       createManager: () =>
         new McpManager(
@@ -1273,6 +1277,7 @@ async function initializeMcpServers(): Promise<void> {
         return ensureAuthenticatedContextMapperClient().getAuthToken(serverName, expectedRevision)
       },
       installFleet: (nextManager, nextServerState) => {
+        nextManager.setContextDescription(inventory.contextDescription)
         mcpManager = nextManager
         lastServerState = nextServerState
         recordMcpAuthoritySuccess()
@@ -1296,7 +1301,7 @@ async function initializeMcpServers(): Promise<void> {
       isCurrent: isInitializationCurrent,
     })
   } else {
-    await replaceFleet([])
+    await replaceFleet({ servers: [] })
   }
 
   // Successful discovery always installs a manager, including an
@@ -1337,8 +1342,8 @@ export async function runContextMapperPoll<M>(deps: {
   getManager: () => M | null
   isShuttingDown: () => boolean
   initialize: () => Promise<void>
-  pollServers: () => Promise<{ servers: McpServerInfo[] }>
-  reconcile: (servers: McpServerInfo[], manager: M) => Promise<void>
+  pollServers: () => Promise<HostInventory>
+  reconcile: (inventory: HostInventory, manager: M) => Promise<void>
   recordSuccess: () => void
   onFailure: (error: unknown) => void
 }): Promise<void> {
@@ -1357,7 +1362,7 @@ export async function runContextMapperPoll<M>(deps: {
       // A delayed fetch may resolve after shutdown or after a manager swap.
       // Never publish that stale snapshot into a closed/retired manager.
       isCurrent: () => !deps.isShuttingDown() && deps.getManager() === manager,
-      reconcile: servers => deps.reconcile(servers, manager),
+      reconcile: inventory => deps.reconcile(inventory, manager),
     })
     if (!deps.isShuttingDown() && deps.getManager() === manager) {
       deps.recordSuccess()
@@ -1367,7 +1372,8 @@ export async function runContextMapperPoll<M>(deps: {
   }
 }
 
-type ContextMapperPollManager = Parameters<typeof reconcileAuthoritativeMcpSnapshot>[0]['manager']
+type ContextMapperPollManager = Parameters<typeof reconcileAuthoritativeMcpSnapshot>[0]['manager'] &
+  Pick<McpManager, 'setContextDescription'>
 
 /**
  * The module state one context-mapper poll reads and writes. This module
@@ -1402,15 +1408,19 @@ export function createContextMapperPoll<M extends ContextMapperPollManager>(
       isShuttingDown: () => state.isShuttingDown(),
       initialize: () => state.initialize(),
       pollServers: () => state.getClient()!.pollServers(),
-      reconcile: (servers, manager) =>
-        reconcileAuthoritativeMcpSnapshot({
-          servers,
+      reconcile: (inventory, manager) => {
+        // Before the first await, while the manager is known to be current: a
+        // slow connector must not delay it or bring it back to a closed fleet.
+        manager.setContextDescription(inventory.contextDescription)
+        return reconcileAuthoritativeMcpSnapshot({
+          servers: inventory.servers,
           manager,
           serverState: state.getServerState(),
           getAuthToken: (serverName, expectedRevision) =>
             state.getClient()!.getAuthToken(serverName, expectedRevision),
           coordinator: state.coordinator,
-        }),
+        })
+      },
       recordSuccess: () => state.recordSuccess(),
       onFailure: error =>
         handleMcpAuthorityPollFailure(
@@ -1435,9 +1445,10 @@ export function createContextMapperPoll<M extends ContextMapperPollManager>(
  * The live module state the context-mapper poll is bound to when this module
  * loads. Documented limit (#1491): these bindings read module-private
  * variables that no test can set, and their types accept null or an empty
- * value, so neither the tests nor the type checker detect a binding to the
- * wrong variable. Only recordSuccess, lastSuccessAt and revoke are checked
- * through this object (main.contextMapperPollAdapter.test.ts, A7).
+ * value, so the type checker does not detect a binding to the wrong variable.
+ * Tests check recordSuccess, lastSuccessAt and revoke through this object
+ * (main.contextMapperPollAdapter.test.ts, A7), and initialize, getClient and
+ * getManager (main.contextDescription.test.ts); the others are not covered.
  */
 export const contextMapperPollState: ContextMapperPollState<McpManager> = {
   getClient: () => contextMapperClient,
@@ -1996,6 +2007,7 @@ function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateM
   // re-wiring.
   created.setTaskModelResolver(resolveTaskModel)
   created.setImageInputResolver(resolveImageInput)
+  created.setAgentNameProvider(() => currentHost?.spec.host)
 
   // R5 — inject the provider-fallback support. Closes over the module globals
   // (currentPolicy/failoverEngine/bootFallbackEntry + configStore) so each task
@@ -2475,8 +2487,9 @@ async function handleIncomingMessage(
     }
     const identity = message.providerIdentity
     try {
-      const callerContext = await resolveProviderWorkflowCallerContext(
+      const { callerContext } = await resolveProviderWorkflowCallerContext(
         message,
+        { channelProfile: false },
         key => process.env[key],
         message.traceContext
       )
@@ -2755,7 +2768,7 @@ async function handleTaskResult(
       }
       const identity = result.providerIdentity
       try {
-        const liveContext = await resolveProviderWorkflowCallerContext(
+        const { callerContext: liveContext } = await resolveProviderWorkflowCallerContext(
           {
             content: '',
             channelType: identity.medium,
@@ -2766,6 +2779,7 @@ async function handleTaskResult(
             hostRef: identity.providerTarget?.hostRef || currentHost?.name || config.hostName,
             providerIdentity: identity,
           },
+          { channelProfile: false },
           key => process.env[key]
         )
         const liveLinkedUserId = liveContext?.targetUserId?.trim() ?? ''
@@ -2996,7 +3010,7 @@ export async function handleProviderMessageAuthorization(
 ): Promise<ProviderMessageAuthorizationResult> {
   const identity = input.providerIdentity
   try {
-    const context = await resolveProviderWorkflowCallerContext(
+    const { callerContext: context } = await resolveProviderWorkflowCallerContext(
       {
         content: '',
         channelType: identity.medium,
@@ -3007,6 +3021,7 @@ export async function handleProviderMessageAuthorization(
         hostRef: identity.providerTarget?.hostRef || '',
         providerIdentity: identity,
       },
+      { channelProfile: false },
       key => process.env[key],
       undefined,
       input.message
@@ -3100,9 +3115,14 @@ async function handleProviderWorkflowResultRequest(
     threadId: input.source.threadId,
     providerIdentity: input.providerIdentity,
   }
-  let context: Awaited<ReturnType<typeof resolveProviderWorkflowCallerContext>>
+  let context: Awaited<ReturnType<typeof resolveProviderWorkflowCallerContext>>['callerContext']
   try {
-    context = await resolveProviderWorkflowCallerContext(message, key => process.env[key])
+    const resolution = await resolveProviderWorkflowCallerContext(
+      message,
+      { channelProfile: false },
+      key => process.env[key]
+    )
+    context = resolution.callerContext
   } catch (error) {
     logResolveFailure(classifyAuthorizationFailureDetailed(error), input.providerIdentity, {
       fields: { err: error },
@@ -3530,8 +3550,15 @@ async function startRPCServer(): Promise<void> {
         }
         return store.insertChannelAttachment(row)
       },
-      resolveCallerContext: msg =>
-        resolveProviderWorkflowCallerContext(msg, key => process.env[key], msg.traceContext),
+      resolveCallerContext: async msg => {
+        const { callerContext } = await resolveProviderWorkflowCallerContext(
+          msg,
+          { channelProfile: false },
+          key => process.env[key],
+          msg.traceContext
+        )
+        return callerContext
+      },
       lifecycleGate: {
         isIntakeFenced: () => statelessHeartbeat?.isIntakeFenced() ?? false,
         noteIntakeActivity: () => {

@@ -6,6 +6,7 @@ import {
   slackChannelMediumAdapter,
   teamsChannelMediumAdapter,
 } from '../src/services/externalChannelMediumAdapters.js'
+import { admittedSender } from './helpers/admittedSender.js'
 
 const lookupSlackSenderEmail = vi.hoisted(() => vi.fn())
 const readSlackCommunicationChannelAccess = vi.hoisted(() => vi.fn())
@@ -280,10 +281,12 @@ describe('adapter members 4, 5 and 6 delegate to the provider functions', () => 
       channelNamespace: 'channels',
       providerScopeId: 'T0FIXTURE1',
     }
-    readSlackCommunicationChannelAccess.mockResolvedValueOnce({ allowed: true })
-    await expect(slackChannelMediumAdapter.readChannelAccess(accessParams)).resolves.toEqual({
+    const admitted = {
       allowed: true,
-    })
+      channel: { metadata: { name: 'slack-fixture', namespace: 'channels' } },
+    }
+    readSlackCommunicationChannelAccess.mockResolvedValueOnce(admitted)
+    await expect(slackChannelMediumAdapter.readChannelAccess(accessParams)).resolves.toBe(admitted)
     expect(readSlackCommunicationChannelAccess).toHaveBeenCalledWith(accessParams)
 
     const ctx = lookupContext()
@@ -532,7 +535,7 @@ describe('open channel sender resolution', () => {
 
   async function expectLinkedSenderEnters(): Promise<void> {
     linked.set(`slack/${WORKSPACE}/U0LINKED`, MEMBER)
-    await expect(resolveSlack('U0LINKED')).resolves.toEqual({ ok: true, userId: MEMBER })
+    await expect(resolveSlack('U0LINKED')).resolves.toEqual(admittedSender(MEMBER, 'slack-fixture'))
     expect(agentReads).toEqual([MEMBER])
     expect(accountRows).toEqual([MEMBER])
   }
@@ -601,7 +604,7 @@ describe('open channel sender resolution', () => {
     expect(accountRows).toEqual([])
 
     linked.set(`slack/${WORKSPACE}/U0GUEST`, MEMBER)
-    await expect(resolveSlack('U0GUEST')).resolves.toEqual({ ok: true, userId: MEMBER })
+    await expect(resolveSlack('U0GUEST')).resolves.toEqual(admittedSender(MEMBER, 'slack-fixture'))
     expect(agentReads).toEqual([MEMBER])
     expect(accountRows).toEqual([MEMBER])
   })
@@ -618,7 +621,7 @@ describe('open channel sender resolution', () => {
     expect(accountRows).toEqual([])
 
     linked.set(`teams/${TENANT}/${OBJECT_ID}`, MEMBER)
-    await expect(resolveTeams()).resolves.toEqual({ ok: true, userId: MEMBER })
+    await expect(resolveTeams()).resolves.toEqual(admittedSender(MEMBER, 'teams-fixture'))
     expect(agentReads).toEqual([MEMBER])
     expect(accountRows).toEqual([MEMBER])
   })

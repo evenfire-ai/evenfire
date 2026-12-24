@@ -223,11 +223,21 @@ export type McpTokenProviderFactory = (
   principal: McpPrincipal
 ) => McpTokenProvider
 
+/** One configured connector, as the agent's prompt shows it. */
+export interface ConfiguredConnector {
+  name: string
+  description?: string
+  /** True when each person uses the connector with their own account. */
+  personal: boolean
+}
+
 export class McpManager {
   // Live connections, keyed by serialized ClientKey.
   private clients: Map<string, McpClient> = new Map()
   // Desired-state projection is per-serverName (identical across partitions).
   private serverInfos: Map<string, McpServerInfo> = new Map()
+  // What the administrator wrote about the agent's Context, from the same inventory answer.
+  private inventoryContextDescription: string | undefined
   // In-flight admissions, keyed by serialized ClientKey.
   private pendingAdmissions: Map<string, PendingAdmission> = new Map()
   // serverName → set of live ClientKeys. Restores serverName-level reasoning
@@ -347,8 +357,8 @@ export class McpManager {
    *     Such a server simply goes un-refreshed this round (status left stale)
    *     rather than being probed with a user's token.
    *
-   * Catalog reads (`getAllTools` / `describeCapabilities`) intentionally KEEP
-   * the per-user fallback: they read `client.availableTools` from cache — no
+   * The catalog read (`getAllTools`) intentionally KEEPS the per-user
+   * fallback: it reads `client.availableTools` from cache — no
    * network, no token spent — so falling back keeps the catalog populated.
    */
   private probeRepresentativeClient(serverName: string): McpClient | undefined {
@@ -1200,6 +1210,7 @@ export class McpManager {
     ]
     const cleanups = serverNames.map(name => this.detachServer(name))
     this.serverInfos.clear()
+    this.inventoryContextDescription = undefined
     this.pendingAdmissions.clear()
     this.byServer.clear()
     this.ensureInFlight.clear()
@@ -1252,43 +1263,6 @@ export class McpManager {
     }
 
     return allTools
-  }
-
-  /**
-   * Build a description of all connected MCP servers and their tools.
-   * Used to give the LLM full context about its available capabilities.
-   * Deduplicated by serverName (representative connection).
-   */
-  describeCapabilities(): string {
-    if (this.byServer.size === 0) {
-      return 'No MCP servers are currently connected. You cannot use any tools.'
-    }
-
-    const sections: string[] = []
-
-    for (const serverName of this.byServer.keys()) {
-      const client = this.representativeClient(serverName)
-      if (!client) continue
-      const info = this.serverInfos.get(serverName)
-      const description = info?.description || 'No description available.'
-      const tools = client.availableTools
-
-      let section = `### ${serverName}\n${description}`
-
-      if (tools.length > 0) {
-        section += `\n\nTools (${tools.length}):`
-        for (const tool of tools) {
-          const toolDesc = tool.description ? ` — ${tool.description}` : ''
-          section += `\n- ${serverName}__${tool.name}${toolDesc}`
-        }
-      } else {
-        section += '\n\nNo tools available from this server.'
-      }
-
-      sections.push(section)
-    }
-
-    return `## Available MCP Servers\n\nYou have access to ${this.byServer.size} MCP server(s) with ${this.getAllTools().length} tool(s) total.\nAlways use the full tool name (serverName__toolName) when calling tools.\n\n${sections.join('\n\n')}`
   }
 
   /**
@@ -1878,6 +1852,31 @@ export class McpManager {
         ...[...this.pendingAdmissions.values()].map(p => p.serverName),
       ]),
     ]
+  }
+
+  /**
+   * The connectors the agent can explain: every inventory entry that passes
+   * the admission gate, connected or not, sorted by name.
+   */
+  configuredConnectors(): ConfiguredConnector[] {
+    return [...this.serverInfos.values()]
+      .filter(info => evaluateAdmissionGate(info).ok)
+      .map(({ name, description, authKind }) => ({
+        name,
+        ...(description === undefined ? {} : { description }),
+        personal: authKind === 'oauth-user',
+      }))
+      .sort((a, b) => (a.name < b.name ? -1 : 1))
+  }
+
+  /** The Context description of the inventory now installed, if it has one. */
+  get contextDescription(): string | undefined {
+    return this.inventoryContextDescription
+  }
+
+  /** Records the description of one inventory answer; `undefined` when that answer has none. */
+  setContextDescription(description: string | undefined): void {
+    this.inventoryContextDescription = description
   }
 
   private discardPendingAdmission(key: string, attempt: symbol, serverName: string): void {

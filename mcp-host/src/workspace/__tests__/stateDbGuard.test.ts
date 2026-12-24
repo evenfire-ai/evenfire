@@ -109,7 +109,7 @@ describe('state-db guard enforcement', () => {
   describe('memory_write tool', () => {
     it('rejects a target resolving to state.db loudly; db untouched', async () => {
       const service = new WorkspaceService(workspace)
-      const tool = new PersistentMemoryWriteTool(service)
+      const tool = new PersistentMemoryWriteTool(service, () => false)
       const out = await tool.execute({ content: 'x', target: 'state.db' })
       expect(out.is_error).toBe(true)
       expect(out.content).toContain('session state database')

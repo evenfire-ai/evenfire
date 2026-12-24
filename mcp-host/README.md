@@ -12,6 +12,8 @@ MCP Host is a Kubernetes-native service that reads Host CRD configuration and pr
 - Connects to MCP servers via host-context-controller service for tool capabilities
 - LLM function calling support (OpenAI tools / Claude tools)
 - Built-in document and chart tools: Markdown, PDF, DOCX, XLSX, PPTX, PNG charts and HTML dashboards (see [Document and chart tools](#document-and-chart-tools))
+- Tells the agent its name, the state of its identity files, its connectors and the description of its Context (see [What the agent knows about itself](#what-the-agent-knows-about-itself))
+- On Slack and Teams, answers who can use the channel (`clerum__channel_directory`)
 - Dev mode for local development without Kubernetes
 
 ## Configuration
@@ -418,6 +420,14 @@ The schema is permissive (`additionalProperties: { type: boolean }`) so adding a
 The `clerum__generate_*` tools write their files to the output folder: `/output` in a workflow run, unless `CLERUM_OUTPUT_DIR` names another, and in chat each caller's own `<workspace>/users/<key>/.clerum-outputs`, which only that caller lists and downloads; `CLERUM_OUTPUT_DIR` is not used in chat. Files written to `<workspace>/outputs` before chat files became per caller stay there, are no longer listed or served, and are counted in a log line at startup. Each generator loads its library on first use.
 
 Charts, PDFs, and the measuring of DOCX tables and slide text read system fonts through `@napi-rs/canvas`, a native module. The images install them: `font-dejavu font-noto font-noto-cjk font-noto-arabic font-noto-hebrew` on Alpine (`Dockerfile`), and `fonts-dejavu-core fonts-noto-core fonts-noto-cjk` on Debian (`Dockerfile.slim`, `Dockerfile.full`, `Dockerfile.desktop`). Without them, the bundled Roboto still draws Latin, Greek and Cyrillic, but CJK, Arabic, Hebrew, arrows and check marks have no glyph to draw. A machine that runs the tests needs the same packages: CI installs the Debian ones for mcp-host, and the font tests fail in CI when they are missing.
+
+### What the agent knows about itself
+
+Every turn carries a section `## About You` in the system prompt, built from live state (`src/core/reasoning/agentFacts.ts`): the name of the Host, which identity files have no content or cannot be read, the description an administrator wrote on the Context, and the configured connectors. A change to any of them reaches the next turn; the connectors and the description arrive with the inventory poll of host-context-controller. Helper sub-agents do not get the section.
+
+On a Slack or Teams turn of a linked sender, the turn context also carries the lines `evenfire_user`, `your_name_here` and `channel_access` that control-api answers with the sender check, and the Host registers `clerum__channel_directory`. The tool lists the people or the teams that can use the channel. The Host supplies the channel and the sender; the model supplies only the list, a search text, a page cursor and whether to include emails.
+
+While a directory lookup is part of the history a turn works with, `memory_write` refuses the shared targets and points to `memory_private`. The mark is stored with the turn and with a pending approval, so it holds after a restart.
 
 ### API Keys Secret
 

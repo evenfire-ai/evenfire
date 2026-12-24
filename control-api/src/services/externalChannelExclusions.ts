@@ -96,6 +96,16 @@ type ExclusionRow =
   | { id: string; kind: 'telegram'; providerScopeId: null }
   | { id: string; kind: WorkspaceScopeKind; providerScopeId: string }
 
+function toActiveExclusion(row: ExclusionRow): ActiveExternalChannelExclusion {
+  return {
+    id: row.id,
+    scope:
+      row.kind === 'all_channels' || row.kind === 'telegram'
+        ? { kind: row.kind }
+        : { kind: row.kind, providerScopeId: row.providerScopeId },
+  }
+}
+
 export async function readActiveExclusions(
   db: DbClient,
   userId: string
@@ -106,13 +116,26 @@ export async function readActiveExclusions(
       WHERE user_id = $1 AND reverted_at IS NULL`,
     [userId]
   )
-  return (result.rows as ExclusionRow[]).map(row => ({
-    id: row.id,
-    scope:
-      row.kind === 'all_channels' || row.kind === 'telegram'
-        ? { kind: row.kind }
-        : { kind: row.kind, providerScopeId: row.providerScopeId },
-  }))
+  return (result.rows as ExclusionRow[]).map(toActiveExclusion)
+}
+
+/** `readActiveExclusions` of many users in one statement. A user with none is not in the map. */
+export async function readActiveExclusionsByUser(
+  db: Pick<DbClient, 'query'>,
+  userIds: readonly string[]
+): Promise<Map<string, ActiveExternalChannelExclusion[]>> {
+  const result = await db.query(
+    `SELECT user_id::text AS "userId", id, scope_kind AS "kind",
+            provider_scope_id AS "providerScopeId"
+       FROM external_channel_exclusions
+      WHERE user_id = ANY($1::uuid[]) AND reverted_at IS NULL`,
+    [userIds]
+  )
+  const byUser = new Map<string, ActiveExternalChannelExclusion[]>()
+  for (const row of result.rows as Array<ExclusionRow & { userId: string }>) {
+    byUser.set(row.userId, [...(byUser.get(row.userId) ?? []), toActiveExclusion(row)])
+  }
+  return byUser
 }
 
 /**

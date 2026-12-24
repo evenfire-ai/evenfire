@@ -51,6 +51,11 @@ import type { SessionSearchService } from '../sessionSearch'
 import type { SpilloverStorage } from '../spillover'
 import { ToolDefinition, ToolOutput } from '../types'
 import { AttachmentReadTool } from './attachmentRead'
+import {
+  CHANNEL_DIRECTORY_TOOL_NAME,
+  ChannelDirectoryTool,
+  type ChannelDirectoryTurn,
+} from './channelDirectory'
 import { CronManageTool } from './cronManage'
 import { DocumentReadTool } from './documentRead'
 import { DEFAULT_DOCUMENT_READ_LIMITS } from './documentRead/types'
@@ -324,7 +329,15 @@ export class NativeToolRegistry implements ToolRegistry {
     // tool is absent from get(), listDefinitions() and the discovery catalog,
     // including tools registered after construction (desktop tools).
     // `knownNativeToolNames` passes none, so it stays unfiltered.
-    toolNameFilter?: (name: string) => boolean
+    toolNameFilter?: (name: string) => boolean,
+    // The sender, the channel and the admitted person of a turn that may look
+    // up the channel directory; absent on every other turn, which then has no
+    // such tool. Trailing optional; only taskExecutor passes it.
+    channelDirectory?: ChannelDirectoryTurn,
+    // Whether the turn may hold an answer of the channel directory, which
+    // memory_write asks before a shared write. Required with a workspace; the
+    // constructor throws without it.
+    sharedMemoryClosed?: () => boolean
   ) {
     this.toolNameFilter = toolNameFilter
     // A Host-owned GFS store establishes a trusted caller binding even when
@@ -385,7 +398,10 @@ export class NativeToolRegistry implements ToolRegistry {
     // Memory tools: persistent (filesystem), requires workspace.
     if (workspace) {
       this.register(new MemorySearchTool(workspace))
-      this.register(new PersistentMemoryWriteTool(workspace))
+      if (!sharedMemoryClosed) {
+        throw new Error('sharedMemoryClosed is required with a workspace')
+      }
+      this.register(new PersistentMemoryWriteTool(workspace, sharedMemoryClosed))
       this.register(new PersistentMemoryReadTool(workspace))
       this.register(new MemoryTreeTool(workspace))
     }
@@ -480,6 +496,8 @@ export class NativeToolRegistry implements ToolRegistry {
         )
       )
     }
+
+    if (channelDirectory) this.register(new ChannelDirectoryTool(channelDirectory))
 
     // #666 / #1640 — `clerum__attachment_read` reads the `kind:'file'`
     // attachments of this turn OR retained in this session's channel attachment
@@ -727,7 +745,9 @@ export class NativeToolRegistry implements ToolRegistry {
  * registry built from `config` alone registers, plus `git_read`, which a task
  * registers only when the probe passed and its roots are equal, plus the GFS
  * uploads whenever the inline write is there, plus `clerum__spawn_agent`, which
- * an interactive channel task registers only with the Host helper switch on.
+ * an interactive channel task registers only with the Host helper switch on,
+ * plus `clerum__channel_directory`, which only a Slack or Teams turn of a
+ * linked sender registers.
  * A task registers the uploads
  * only with the Host's GFS store and the caller's roots and secrets, so on a
  * Host without the store they are named here and never registered: an
@@ -738,5 +758,11 @@ export function knownNativeToolNames(config: NativeToolConfig): Set<string> {
   const uploads = names.includes('clerum__gfs_write')
     ? [GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, GFS_WRITE_FROM_WORKSPACE_TOOL]
     : []
-  return new Set([...names, GIT_READ_TOOL_NAME, SPAWN_AGENT_TOOL_NAME, ...uploads])
+  return new Set([
+    ...names,
+    GIT_READ_TOOL_NAME,
+    SPAWN_AGENT_TOOL_NAME,
+    CHANNEL_DIRECTORY_TOOL_NAME,
+    ...uploads,
+  ])
 }

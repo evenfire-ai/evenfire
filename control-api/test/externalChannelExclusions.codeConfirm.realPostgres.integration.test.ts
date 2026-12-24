@@ -10,6 +10,7 @@ import { excludeMember, revertExclusion } from '../src/services/externalChannelE
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { createMediumLinkSession } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import {
   ACCESS_DENIED,
   type ExclusionDatabase,
@@ -349,10 +350,9 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
       scenario.addChannel('open')
       const removed = await scenario.member()
       const key = scenario.slackKey(removed.account)
-      await expect(scenario.message(removed.account, 'open')).resolves.toEqual({
-        ok: true,
-        userId: removed.userId,
-      })
+      await expect(scenario.message(removed.account, 'open')).resolves.toEqual(
+        admittedSender(removed.userId, 'open')
+      )
       await previousRelease.remove(key)
 
       await expect(scenario.message(removed.account, 'open')).resolves.toEqual(ACCESS_DENIED)
@@ -385,10 +385,9 @@ describeRealPostgres('link codes and exclusions (real PostgreSQL)', () => {
       await previousRelease.link(excluded.userId, key)
 
       await expect(scenario.message(excluded.account, 'open')).resolves.toEqual(ACCESS_DENIED)
-      await expect(scenario.message(other.account, 'open')).resolves.toEqual({
-        ok: true,
-        userId: other.userId,
-      })
+      await expect(scenario.message(other.account, 'open')).resolves.toEqual(
+        admittedSender(other.userId, 'open')
+      )
       const link = { userId: excluded.userId, account: excluded.account, origin: 'code' }
       expect(await scenario.identities()).toContainEqual({ ...link, ended: null })
 

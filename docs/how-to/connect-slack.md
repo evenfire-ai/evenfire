@@ -28,7 +28,7 @@ send to link your account.
    | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)                                                                                                                                                                                                                                                                                                |
    | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)                                                                                                                                                                                                                                                                                            |
    | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)                                                                                                                                                                                                                                                                                                        |
-   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time, and the name of a channel that a message mentions (`conversations.info`)                                                                                                                                                                                                                                           |
+   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time, and the name of the channel a message was sent in or mentions (`conversations.info`)                                                                                                                                                                                                                               |
    | `users:read`                                                       | naming DM conversations at link time, telling full members from guests in the conversation read, giving the agent names instead of Slack IDs, and telling whether a user named in a thread is a bot (`users.info`). Without it, a message that names other users in a thread the bot follows alone is refused unless one of them is already known to be a bot. |
    | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required for email linking; leave it out in a workspace your company does not administer)                                                                                                                                                                                                           |
    | `assistant:write`                                                  | labelling the app as an agent in Slack, and showing a run's progress as Slack's own status in a thread (`assistant.threads.setStatus`)                                                                                                                                                                                                                         |
@@ -870,6 +870,55 @@ the mention (see [Typed approval commands](#typed-approval-commands)). In a 1:1
 DM a typed approval command needs no mention; use the backslash form
 (`\approve`).
 
+### What the agent knows about itself and the channel
+
+On every channel the agent knows its name, which of its identity files have
+content, the connectors configured for it, and the description an administrator
+wrote on its Context. The description that Control UI fills in by itself when an
+agent is created is not passed. When `IDENTITY.md` has no content and someone
+asks who the agent is, it answers from the rest and then says that an
+administrator can complete its identity in Control UI, in the agent's
+**Identity** section. It does not bring this up otherwise. On Slack, Teams and
+Telegram it also knows which connectors run with each person's own account, and
+that people use those from Evenfire Desktop.
+
+On Slack the agent also knows:
+
+- **Who writes.** The Evenfire name of the person: the one in their profile or,
+  without it, the one of their account. An email address is never used as a name.
+- **Its name in Slack.** The name of the app of this channel.
+- **Who can use the channel.** Everyone in the organization who has this agent,
+  or selected people and teams only.
+
+control-api answers these together with the sender check. A value that is missing
+or does not arrive in time is left out, and the message is answered without it.
+
+**Who can use this channel.** When someone asks, the agent lists the people or
+the teams that can use the channel, or looks for one of them by name. The list
+holds only people who have this agent and whom the channel admits, without those
+an administrator
+[excluded](manage-users-and-teams.md#agent-access-through-external-channels) from
+the workspace or from all channels. It gives names and, for each person, up to 5
+of their teams. Emails are given only when someone
+asks for an email. About anyone else the agent says that it has no information in
+this channel, and does not say whether that person exists. The person who asks
+needs an active link and access to the channel at that moment.
+
+**Everyone in the conversation can read the answer.** Slack shows a reply in a
+channel to all its members, guests and people without an Evenfire account
+included. A guest who is not linked cannot ask for the list, but reads it when
+someone else asks there. Ask in a 1:1 DM to keep the answer private.
+
+**Where the answer can be saved.** While a lookup is part of the conversation the
+agent works with, its memory tool (`memory_write`) refuses to save to the memory
+that everyone who talks to the agent shares. It can save to the private memory of
+the person who asks, and says so. Only that tool refuses: a shell command
+(`shell_exec`) can still change the shared memory files. A Slack session runs
+shell commands without asking, unless the Host or the Slack cap lowers its
+approval mode (see [Approval modes](configure-approvals.md#approval-modes)).
+Session search, the daily log and the summaries of the conversation do not
+change.
+
 ### What the app reads before it answers
 
 When a person mentions the app in a channel or a group DM, or replies without a
@@ -924,56 +973,74 @@ message, as context only.
   messages it includes; messages left out are not named. A person or app is
   shown with its Slack display name, else its full name, else as
   `unnamed account`; when two of them share a name in one message, the second is
-  shown with ` (2)`. A private channel other than the one being read is shown as
-  `a private channel` unless Slack sent its name with the mention, and a channel
-  whose name Slack did not give as `a channel`. A user group is not looked up: it
-  is shown with the name Slack sent with the mention, else as `a group`. A
-  channel is looked up only when a mention of it came without a name.
+  shown with ` (2)`. A private channel other than the one the message is in is
+  shown as `a private channel` unless Slack sent its name with the mention, and a
+  channel whose name Slack did not give as `a channel`. A user group is not looked
+  up: it is shown with the name Slack sent with the mention, else as `a group`. A
+  mentioned channel is looked up only when the mention came without a name.
+
+  **Where the message was sent.** `channel-reader` also tells the agent the name of
+  the channel, or that it is a direct message or a group direct message. A direct
+  message is known without a call; for the others the name comes from
+  `conversations.info`. When Slack does not answer, the agent is told nothing
+  about the place.
 
   **What each mention is.** Beside the texts, `channel-reader` tells the agent
-  what each mention shown by name is: a person, a bot, the agent's own app, a
-  channel or a user group. It lists the first 50 of the message and the first 50
+  what each mention is: a person, a bot, the agent's own app, a channel or a user
+  group, also when the channel or group is shown without its name. It lists the first 50 of the message and the first 50
   of a conversation read. Person or bot comes from the same `users.info` answers
   (`is_bot`), and the agent's own app from the `auth.test` call made when the app
   connects, so no extra call is made. An account whose kind Slack did not give
   is marked unknown, never a person. The list does not say whether a bot is another
-  Evenfire app. `<!here>`, `<!channel>` and `<!everyone>` stay as Slack sent them
-  and are not listed. In a channel or a thread, a mention of the app at the start
+  Evenfire app. `<!here>`, `<!channel>` and `<!everyone>` are shown as `@here`,
+  `@channel` and `@everyone` and are not listed. In a channel or a thread, a mention of the app at the start
   of a message is removed from the text the agent gets. When a conversation read
   goes with a message that mentions the app and any mention is listed, the model
   is told that the message mentions it.
 
   The names come from `users.info` and `conversations.info`, with scopes the
   manifest already requests. One message asks for at most 50 people, counted
-  together with the account checks above, and at most 10 channels, and waits at
-  most 3 seconds. A name that does not arrive never fails the message: the agent
-  gets the texts above instead, and `channel-reader` logs one warning
+  together with the account checks above, and at most 10 channels, its own first,
+  and waits at most 3 seconds. A name that does not arrive never fails the message:
+  the agent gets the texts above instead, and `channel-reader` logs one warning
   (`slack_name_lookup_incomplete`) with counts and error codes, without IDs or
-  names. The sender is asked for first, then the authors of the conversation read,
-  then the people mentioned, so in a channel with many authors a person the
-  message mentions can be left as `unnamed account`. A name is kept in memory for
+  names. The sender is asked for first, then the people the message itself
+  mentions, then the authors of the conversation read, then the people only the
+  messages read mention. So when the calls run out, authors and people mentioned
+  by others are the ones left as `unnamed account`. A name is kept in memory for
   up to 24 hours, so a person who changes their name can be shown with the old one
   until then, and a public channel that becomes private can still be shown by
   name.
 
   The 50 people are counted per message. Many messages in the same minute that
   name people not asked for before can use up Slack's rate limit for
-  `users.info`, which the account checks share. A sender those checks get no
-  answer about is left out of the read and counted. A person the read leaves out,
+  `users.info`, which the account checks share. When Slack refuses a `users.info`
+  call and says how long to wait, `channel-reader` asks for no more people's names
+  until then, in any conversation of that app, so the checks have the calls that
+  are left. Meanwhile the agent gets the names already kept and `unnamed account`
+  for the others, and the warning says `usersPaused: true`. The checks do not
+  wait. A sender those checks get no answer about is left out of the read and
+  counted. A person the read leaves out,
   such as a guest, can still be shown by name when the message, or a message the
   read includes, mentions them.
 
   A name is not an identity: anyone can choose any display name. The model is
-  told so on every Slack turn. Access and approvals use the Slack ID, never a
+  told so on every Slack turn, and so is a helper the agent starts from one.
+  Access and approvals use the Slack ID, never a
   name. Workflow checks read the original text, without the names
   `channel-reader` puts in. That text can still hold a name Slack sent in it,
-  such as the author of a forwarded message. What a mention is serves the model
+  such as the author of a forwarded message, which is shown without `<` and `>`
+  so that it cannot be read as a mention. What a mention is serves the model
   only: no check reads it.
+
+  A scheduled task created from Slack tells the agent the name its creator had
+  when it was created. A later change of name is not seen until the task is
+  created again. A task created when Slack gave no name says `unnamed account`.
 
 - **Threads are read only from inside.** A top-level mention does not read the
   replies inside the channel's threads, except those also sent to the channel.
-  The model is told that replies inside threads are not included, and to ask to be
-  mentioned inside the thread when someone asks about one.
+  The model is told so, and to ask to be mentioned inside the thread when someone
+  asks about one.
 - **Who is included.** A message is passed to the model only when its sender is
   one of:
   - a member: a Slack user of this workspace linked to an active Evenfire user

@@ -21,6 +21,11 @@ export type CommunicationChannelAccessResult =
   | { allowed: true }
   | { allowed: false; accessRefusal: CommunicationChannelAccessRefusal | null }
 
+/** The same answer, with the channel that was read when the person may use it. */
+export type CommunicationChannelAccessWithChannel<Channel> =
+  | { allowed: true; channel: Channel }
+  | Extract<CommunicationChannelAccessResult, { allowed: false }>
+
 /**
  * The agents a user holds, directly or through a team, the user's teams, and
  * the active exclusions of the user from the external channels.

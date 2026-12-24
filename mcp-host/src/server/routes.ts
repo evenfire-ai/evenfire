@@ -28,6 +28,7 @@ import { parseChannelAttachmentMetaHeader } from './channelAttachmentIngest'
 import {
   CHANNEL_MENTIONS_MAX,
   CHANNEL_NAME_MAX_CODE_POINTS,
+  isChannelConversation,
   isChannelMentions,
   isChannelName,
   validateChannelContext,
@@ -562,6 +563,10 @@ export async function handleMessageRoute(
         badRequest(res, 'mentions is not allowed on rpc channel')
         return
       }
+      if (message.channelConversation !== undefined) {
+        badRequest(res, 'channelConversation is not allowed on rpc channel')
+        return
+      }
       const caller = getRuntimeCallerContext(req)
       if (caller?.caller === 'rpc-proxy' && caller.userId) {
         const metadata =
@@ -749,6 +754,22 @@ export async function handleMessageRoute(
           badRequest(
             res,
             `mentions must be at most ${CHANNEL_MENTIONS_MAX} mentions of a known kind`
+          )
+          return
+        }
+      }
+      if (message.channelConversation !== undefined) {
+        if (!fromSlackReader) {
+          badRequest(
+            res,
+            'channelConversation is accepted only from channel-reader on a Slack message with providerIdentity'
+          )
+          return
+        }
+        if (!isChannelConversation(message.channelConversation)) {
+          badRequest(
+            res,
+            'channelConversation must be a direct message, a group direct message or a channel with its name'
           )
           return
         }

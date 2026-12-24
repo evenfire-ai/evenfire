@@ -53,6 +53,7 @@ import { authorityBindingFromTrustedEdge } from '../../runtime/actionAuthority'
 import { resolveOfficialVisualDeliveryLimits } from '../../visualInput/deliveryLimits'
 import { VisualInputBudget } from '../../visualInput/policy'
 import { resolveProviderWorkflowCallerContext } from '../../workflow/providerWorkflowCallerContextClient'
+import { identityFileReads } from '../../workspace/__tests__/identityFileReads'
 import { TaskExecutor, type TaskExecutorDeps, executionModeForSource } from '../taskExecutor'
 
 vi.mock('../../config', () => ({
@@ -188,6 +189,7 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     } as any,
     mcpManager: {
       getAllTools: () => [],
+      configuredConnectors: () => [],
       callTool: vi.fn(),
       bootstrapUserCatalog: vi.fn(async () => ({
         candidates: 0,
@@ -209,6 +211,7 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     },
     modelName: 'test-model',
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,
@@ -819,7 +822,7 @@ describe('TaskExecutor', () => {
 
   it('runs normal provider chat when workflow identity is not verified', async () => {
     const restoreEnv = enableWorkflowProcessEnv()
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
     vi.mocked(runToolUseLoop).mockResolvedValueOnce({
       type: 'response',
       content: 'Normal chat response',
@@ -849,7 +852,7 @@ describe('TaskExecutor', () => {
   })
 
   it('fails closed without running tools when an unverified provider asks to list workflows', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
 
     const deps = createDeps()
     const task = createTask('List the workflow recipes I can run.')
@@ -868,7 +871,7 @@ describe('TaskExecutor', () => {
   })
 
   it('treats available-workflows wording as workflow listing for unverified providers', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
 
     const deps = createDeps()
     const task = createTask('what workflows are available?')
@@ -885,7 +888,7 @@ describe('TaskExecutor', () => {
   })
 
   it('allows generic workflow explanation prompts for unverified providers', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
     vi.mocked(runToolUseLoop).mockResolvedValueOnce({
       type: 'response',
       content: 'A workflow is an automated process.',
@@ -921,7 +924,7 @@ describe('TaskExecutor', () => {
   })
 
   it('uses Slack-specific workflow verification copy without adding Slack E2E coverage', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
 
     const deps = createDeps()
     const task = createTask('List workflows')
@@ -938,7 +941,7 @@ describe('TaskExecutor', () => {
   })
 
   it('uses Teams-specific workflow verification copy for unverified Teams conversations', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
 
     const deps = createDeps()
     const task = createTask('List workflows')
@@ -958,15 +961,17 @@ describe('TaskExecutor', () => {
   it('exposes workflow tools for verified Teams provider messages', async () => {
     const restoreEnv = enableWorkflowProcessEnv()
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-      targetUserId: '00000000-0000-4000-8000-000000000001',
-      conversationId: 'teams-thread-1',
-      originChannelType: 'teams',
-      providerUserId: 'teams-user-1',
-      providerWorkspaceId: 'teams-tenant-1',
-      providerChannelId: 'teams-conversation',
-      providerEventId: 'teams:teams-tenant-1:teams-conversation:activity-1',
-      sourceThreadId: 'teams-thread-1',
-      sourceMessageContent: 'Run research-summary-workflow topic "the first pokemon"',
+      callerContext: {
+        targetUserId: '00000000-0000-4000-8000-000000000001',
+        conversationId: 'teams-thread-1',
+        originChannelType: 'teams',
+        providerUserId: 'teams-user-1',
+        providerWorkspaceId: 'teams-tenant-1',
+        providerChannelId: 'teams-conversation',
+        providerEventId: 'teams:teams-tenant-1:teams-conversation:activity-1',
+        sourceThreadId: 'teams-thread-1',
+        sourceMessageContent: 'Run research-summary-workflow topic "the first pokemon"',
+      },
     })
     vi.mocked(runToolUseLoop).mockImplementationOnce(async (loopConfig: any) => {
       loopConfig.events.emit({
@@ -1004,7 +1009,7 @@ describe('TaskExecutor', () => {
   })
 
   it('fails closed for unverified provider workflow trigger requests before the loop', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
 
     const deps = createDeps()
     const task = createTask('Run risk-review with marker alpha')
@@ -1021,7 +1026,7 @@ describe('TaskExecutor', () => {
   })
 
   it('replaces unverified provider workflow trigger claims with verification copy', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
     vi.mocked(runToolUseLoop).mockResolvedValueOnce({
       type: 'response',
       content: 'The workflow risk-review has been triggered and is currently pending.',
@@ -1043,7 +1048,7 @@ describe('TaskExecutor', () => {
   })
 
   it('emits a terminal progress event for provider identity fail-closed responses', async () => {
-    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce(null)
+    vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({ callerContext: null })
 
     const taskLifecycle = new TaskLifecycle()
     const onComplete = vi.fn((task: Task) => {
@@ -1079,10 +1084,12 @@ describe('TaskExecutor', () => {
 
   it('turns provider trigger claims without workflow_trigger into effective-target clarification', async () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-      targetUserId: '00000000-0000-4000-8000-000000000001',
-      conversationId: 'telegram:test-channel:user-1',
-      originChannelType: 'telegram',
-      sourceMessageContent: 'Run risk-review with marker alpha',
+      callerContext: {
+        targetUserId: '00000000-0000-4000-8000-000000000001',
+        conversationId: 'telegram:test-channel:user-1',
+        originChannelType: 'telegram',
+        sourceMessageContent: 'Run risk-review with marker alpha',
+      },
     })
     vi.mocked(requestEffectiveWorkflowList).mockResolvedValueOnce({
       items: [{ name: 'risk-review' }],
@@ -1131,10 +1138,12 @@ describe('TaskExecutor', () => {
 
   it('fails closed for provider trigger requests when the model does not call workflow_trigger', async () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-      targetUserId: '00000000-0000-4000-8000-000000000001',
-      conversationId: 'telegram:test-channel:user-1',
-      originChannelType: 'telegram',
-      sourceMessageContent: 'Run membership-only with marker alpha',
+      callerContext: {
+        targetUserId: '00000000-0000-4000-8000-000000000001',
+        conversationId: 'telegram:test-channel:user-1',
+        originChannelType: 'telegram',
+        sourceMessageContent: 'Run membership-only with marker alpha',
+      },
     })
     vi.mocked(requestEffectiveWorkflowList).mockResolvedValueOnce({
       items: [{ name: 'risk-review' }],
@@ -1175,10 +1184,12 @@ describe('TaskExecutor', () => {
 
   it('does not rewrite provider trigger responses when workflow_trigger ran in the current turn', async () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-      targetUserId: '00000000-0000-4000-8000-000000000001',
-      conversationId: 'telegram:test-channel:user-1',
-      originChannelType: 'telegram',
-      sourceMessageContent: 'Run risk-review',
+      callerContext: {
+        targetUserId: '00000000-0000-4000-8000-000000000001',
+        conversationId: 'telegram:test-channel:user-1',
+        originChannelType: 'telegram',
+        sourceMessageContent: 'Run risk-review',
+      },
     })
     vi.mocked(runToolUseLoop).mockImplementationOnce(async (loopConfig: any) => {
       loopConfig.events.emit({
@@ -1213,10 +1224,12 @@ describe('TaskExecutor', () => {
 
   it('does not rewrite verified provider workflow listing responses as trigger claims', async () => {
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
-      targetUserId: '00000000-0000-4000-8000-000000000001',
-      conversationId: 'telegram:test-channel:user-1',
-      originChannelType: 'telegram',
-      sourceMessageContent: 'List the workflow recipes I can run',
+      callerContext: {
+        targetUserId: '00000000-0000-4000-8000-000000000001',
+        conversationId: 'telegram:test-channel:user-1',
+        originChannelType: 'telegram',
+        sourceMessageContent: 'List the workflow recipes I can run',
+      },
     })
     vi.mocked(runToolUseLoop).mockImplementationOnce(async (loopConfig: any) => {
       loopConfig.events.emit({
@@ -2993,7 +3006,7 @@ describe('TaskExecutor Codex presentation wiring', () => {
       const { executor, deps } = makeExecutor('openai')
       deps.promptCache = new PromptCache()
       deps.workspaceService = {
-        readIdentityFiles: vi.fn(async () => ({ identity: '', soul: '', agents: '', user: '' })),
+        readIdentityFiles: vi.fn(async () => identityFileReads()),
         snapshotDailyLogs: vi.fn(async () => 'daily snapshot'),
       } as any
       executor.conversation.session_key = 'presentation-session'
@@ -3998,7 +4011,10 @@ describe('TaskExecutor hands the system prompt to the loop (R9-14)', () => {
 
   it('T-R9-14f the legacy path builds the prompt over the presented tools, daily logs included', async () => {
     const workspaceService = {
-      assembleSystemPrompt: vi.fn(async () => 'IDENTITY\n\n## Daily Log\nDAILY-LOG-ENTRY'),
+      assembleSystemPrompt: vi.fn(async () => ({
+        prompt: 'IDENTITY\n\n## Daily Log\nDAILY-LOG-ENTRY',
+        identityFiles: identityFileReads({ identity: 'IDENTITY' }),
+      })),
     } as any
     const systemPromptFor = await loopSystemPromptFor(createDeps({ workspaceService }))
 
@@ -4020,12 +4036,7 @@ describe('TaskExecutor hands the system prompt to the loop (R9-14)', () => {
     appConfig.promptCacheEnabled = true
     try {
       const workspaceService = {
-        readIdentityFiles: vi.fn(async () => ({
-          identity: 'IDENTITY-FILE',
-          soul: '',
-          agents: '',
-          user: '',
-        })),
+        readIdentityFiles: vi.fn(async () => identityFileReads({ identity: 'IDENTITY-FILE' })),
         snapshotDailyLogs: vi.fn(async () => 'DAILY-SNAPSHOT-ENTRY'),
       } as any
       const systemPromptFor = await loopSystemPromptFor(

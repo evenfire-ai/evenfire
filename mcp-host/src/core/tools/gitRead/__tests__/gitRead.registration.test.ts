@@ -77,7 +77,20 @@ describe('git_read registration', () => {
         'conv',
         undefined,
         undefined,
-        workspace
+        workspace,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => false
       )
         .listDefinitions()
         .map(d => d.name)

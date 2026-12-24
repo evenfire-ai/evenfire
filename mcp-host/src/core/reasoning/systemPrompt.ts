@@ -35,6 +35,8 @@ export interface SystemPromptParts {
  */
 export interface BuilderInput {
   identityFiles: IdentityFiles
+  /** What the agent is told about itself (`renderAgentFacts`), shown after the identity files. */
+  agentFacts: string
   /**
    * Daily-log snapshot captured at session start. The `WorkspaceService`
    * helper `snapshotDailyLogs(days)` performs the read; mid-session writes to

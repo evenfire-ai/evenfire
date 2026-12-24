@@ -403,6 +403,10 @@ export class AgentStateMachine extends EventEmitter {
   // is OFF; populated from main.ts and forwarded into each TaskExecutor.
   private promptCache: PromptCache | undefined
 
+  // Live name of the Host, for the prompt. Until main.ts wires it there is no
+  // Host to name.
+  private agentNameProvider: () => string | undefined = () => undefined
+
   // T3.1 — Session search backend. Undefined when SQLite store is OFF or the
   // feature flag `CLERUM_SESSION_SEARCH_ENABLED` is false; populated from
   // main.ts and forwarded into each TaskExecutor.
@@ -630,6 +634,11 @@ export class AgentStateMachine extends EventEmitter {
   setPromptCache(cache: PromptCache | undefined): void {
     this.promptCache = cache
     logger.info({ configured: Boolean(cache) }, 'Prompt cache configured')
+  }
+
+  /** The name is read on every turn, so a rename reaches the next one. */
+  setAgentNameProvider(provider: () => string | undefined): void {
+    this.agentNameProvider = provider
   }
 
   /**
@@ -2189,6 +2198,7 @@ export class AgentStateMachine extends EventEmitter {
       contextWindowTokens: effective?.contextWindowTokens,
       approvalConfig: this.approvalConfig,
       approvalConfigProvider: () => this.approvalSnapshot(),
+      agentNameProvider: this.agentNameProvider,
       subAgentsProvider: () => this.subAgentsSnapshot(),
       helperCapacity: this.helperCapacity,
       helperModelGate: this.helperModelGate,

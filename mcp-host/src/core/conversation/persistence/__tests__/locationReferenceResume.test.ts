@@ -140,7 +140,11 @@ describe('folder reference across a cold restart', () => {
         return { content: 'done', tool_calls: null, usage, finish_reason: FinishReason.Stop }
       },
     } as never)
-    agent.setMcpManager({ getAllTools: () => [], callTool: async () => ({}) } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: async () => ({}),
+    } as never)
     agent.setConversationStore(podB.store)
     agent.setColdStartLoader(new SqliteColdStartLoader(podB.store))
     try {
@@ -176,6 +180,7 @@ describe('folder reference across a cold restart', () => {
     const block = buildTurnContextBlock({
       date: new Date('2026-11-21T10:00:00Z'),
       channel: { type: 'rpc', sender: USER },
+      channelProfile: undefined,
       referencedFolders: referencedFoldersForTurnContext(message.locationReferenceResolutions),
     })
     const frozenUser = `${block}${CONTENT}`

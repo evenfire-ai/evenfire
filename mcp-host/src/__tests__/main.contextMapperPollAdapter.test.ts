@@ -13,8 +13,8 @@ import type { McpServerInfo } from '../types'
  * state. main.ts builds its poll with createContextMapperPoll when it loads,
  * so these tests run the adapter production runs, with the state a test can
  * observe. The bindings inside contextMapperPollState read module-private
- * variables no test can set; only the ones A7 checks are covered (documented
- * limit).
+ * variables no test can set; only the ones checked by A7 and by
+ * main.contextDescription.test.ts are covered (documented limit).
  */
 
 function readyServer(name = 'secured-server'): McpServerInfo {
@@ -36,6 +36,7 @@ function fakeManager() {
     getKnownServers: vi.fn(() => [...connected]),
     replaceServer: vi.fn(async () => 'applied' as const),
     recordAdmissionFailure: vi.fn(),
+    setContextDescription: vi.fn(),
     removeServer: vi.fn(async (name: string) => {
       connected.delete(name)
     }),
@@ -143,6 +144,7 @@ describe('createContextMapperPoll (BR-15, #1491): the adapter main.ts polls with
     // Witness: the fetch ran and resolved.
     expect(h.client.pollServers).toHaveBeenCalledTimes(1)
     expect(h.manager.addServer).not.toHaveBeenCalled()
+    expect(h.manager.setContextDescription).not.toHaveBeenCalled()
     expect(h.state.recordSuccess).not.toHaveBeenCalled()
   })
 

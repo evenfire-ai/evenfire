@@ -84,9 +84,13 @@ describe('Host attachment metadata parser provider identity', () => {
       hostRef: 'agents/fixture-host',
       providerIdentity: parsed.metadata.providerIdentity,
     }
-    await expect(resolveProviderWorkflowCallerContext(message, getEnv)).resolves.toMatchObject({
-      targetUserId: '00000000-0000-4000-8000-000000000001',
-      serviceUrl: SERVICE_URL,
+    await expect(
+      resolveProviderWorkflowCallerContext(message, { channelProfile: false }, getEnv)
+    ).resolves.toMatchObject({
+      callerContext: {
+        targetUserId: '00000000-0000-4000-8000-000000000001',
+        serviceUrl: SERVICE_URL,
+      },
     })
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     expect(JSON.parse(String(init.body))).toMatchObject({

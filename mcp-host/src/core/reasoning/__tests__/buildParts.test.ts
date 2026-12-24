@@ -19,6 +19,7 @@ function makeInput(overrides: Partial<BuilderInput> = {}): BuilderInput {
       agents: 'AGENTS body',
       user: 'USER body',
     },
+    agentFacts: '## About You\n\nFACTS body',
     dailyLogSnapshot: '## Today\n\nentry',
     model: 'claude-sonnet-4-6',
     provider: 'claude',
@@ -37,7 +38,7 @@ function tool(name: string): ToolDefinition {
 }
 
 describe('DefaultPromptBuilder.buildParts (T2.2)', () => {
-  it('assembles stable with identity → daily → runtime; context with capabilities → memory', () => {
+  it('assembles stable with identity → agent facts → daily → runtime; context with capabilities → memory', () => {
     const parts = new DefaultPromptBuilder({ nativeToolPresentation: 'direct' }).buildParts(
       makeInput()
     )
@@ -52,7 +53,9 @@ describe('DefaultPromptBuilder.buildParts (T2.2)', () => {
     expect(sSoul).toBeGreaterThan(sIdent)
     expect(sAgents).toBeGreaterThan(sSoul)
     expect(sUser).toBeGreaterThan(sAgents)
-    expect(sDaily).toBeGreaterThan(sUser)
+    const sFacts = parts.stable.indexOf('## About You\n\nFACTS body')
+    expect(sFacts).toBeGreaterThan(sUser)
+    expect(sDaily).toBeGreaterThan(sFacts)
     expect(sRuntime).toBeGreaterThan(sDaily)
     expect(parts.stable).toContain('model: claude-sonnet-4-6')
     expect(parts.stable).toContain('provider: claude')

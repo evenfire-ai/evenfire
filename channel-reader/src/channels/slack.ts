@@ -432,7 +432,9 @@ async function askChannelName(client: WebClient, channelId: string): Promise<Sla
   try {
     channel = (await client.conversations.info({ channel: channelId })).channel
   } catch (error) {
-    if (slackErrorCode(error) === 'channel_not_found') return { name: null, isPrivate: true }
+    if (slackErrorCode(error) === 'channel_not_found') {
+      return { name: null, isPrivate: true, isGroupDirect: false }
+    }
     throw error
   }
   if (!channel || typeof channel !== 'object' || Array.isArray(channel)) {
@@ -449,6 +451,7 @@ async function askChannelName(client: WebClient, channelId: string): Promise<Sla
   return {
     name: typeof record.name === 'string' ? normalizeSlackName(record.name) : null,
     isPrivate: !isPublic,
+    isGroupDirect: record.is_mpim === true,
   }
 }
 
@@ -487,13 +490,21 @@ export class SlackAdapter implements ChannelAdapter {
   > = new Map()
   /**
    * Names of people and channels by id, `null` = Slack gave none; per connection.
-   * `isPrivate` has a meaning for channels only, and `kind` for accounts only:
+   * `isPrivate` and `isGroupDirect` have a meaning for channels only, and `kind` for accounts only:
    * `null` = Slack did not say it.
    */
   private names: Map<
     string,
     SlackChannelNameFact & { kind: SlackUserKind | null; expiresAt: number }
   > = new Map()
+  /**
+   * No `users.info` call for a name starts before this time (ms, 0 = no pause):
+   * Slack refused a `users.info` call, for a name or for an account check of a
+   * context read, and said how long to wait. Slack counts both against one limit,
+   * and a sender whose check gets no answer is left out of the read, so names
+   * wait and checks do not.
+   */
+  private userNamesPausedUntil = 0
   private channelIdByNameCache: Map<string, string> = new Map()
 
   private resetConnectionState(): void {
@@ -507,7 +518,7 @@ export class SlackAdapter implements ChannelAdapter {
     this.selfUserId = null
     this.userCache.clear()
     this.contextUserAccounts.clear()
-    this.names.clear()
+    this.clearNames()
     this.channelIdByNameCache.clear()
   }
 
@@ -522,6 +533,24 @@ export class SlackAdapter implements ChannelAdapter {
       account,
       expiresAt: Date.now() + SLACK_CONTEXT_USER_ACCOUNT_TTL_MS,
     })
+  }
+
+  private clearNames(): void {
+    this.names.clear()
+    this.userNamesPausedUntil = 0
+  }
+
+  /**
+   * After a `users.info` call Slack refused for its rate limit, stop asking for
+   * names for the time Slack gave. The longest wait stands: calls in flight can
+   * be refused with different ones. The caller checks that the client of the
+   * call is still the current one.
+   */
+  private pauseUserNames(error: unknown): void {
+    if (slackContextReadFailureReason(error) !== 'rate_limited') return
+    const { retryAfter } = error as { retryAfter?: unknown }
+    if (typeof retryAfter !== 'number' || !Number.isFinite(retryAfter) || retryAfter <= 0) return
+    this.userNamesPausedUntil = Math.max(this.userNamesPausedUntil, Date.now() + retryAfter * 1000)
   }
 
   private keptName(id: string): (SlackChannelNameFact & { kind: SlackUserKind | null }) | null {
@@ -595,7 +624,7 @@ export class SlackAdapter implements ChannelAdapter {
       this.statusClient = null
       this.readClient = null
       this.nameClient = null
-      this.names.clear()
+      this.clearNames()
       this.botToken = null
       this.teamId = null
     }
@@ -809,18 +838,23 @@ export class SlackAdapter implements ChannelAdapter {
         // Slack's verdict on the user, not a failed call: the sender is excluded.
         this.assertReadClientCurrent(client)
         this.cacheContextUserAccount(userId, null)
-        this.keepName(userId, { name: null, isPrivate: false }, null)
+        this.keepName(userId, { name: null, isPrivate: false, isGroupDirect: false }, null)
         return { answered: true, account: null }
       }
       if (!isUsersInfoUnanswered(error)) throw error
       // No answer on this read: not kept, and never reported for a dropped connection.
       this.assertReadClientCurrent(client)
+      this.pauseUserNames(error)
       return { answered: false, error }
     }
     this.assertReadClientCurrent(client)
     const account = slackContextUserAccount(user)
     this.cacheContextUserAccount(userId, account)
-    this.keepName(userId, { name: slackPersonName(user), isPrivate: false }, slackUserKind(user))
+    this.keepName(
+      userId,
+      { name: slackPersonName(user), isPrivate: false, isGroupDirect: false },
+      slackUserKind(user)
+    )
     return { answered: true, account }
   }
 
@@ -832,14 +866,16 @@ export class SlackAdapter implements ChannelAdapter {
    * the budget lasts and at most SLACK_CHANNEL_LOOKUP_MAX_PER_DELIVERY
    * `conversations.info`, at most SLACK_CONTEXT_USER_LOOKUP_CONCURRENCY calls in
    * flight per method. A failure that is not Slack's answer about the id stops
-   * new calls of its method.
+   * new calls of its method. While pauseUserNames holds, no person is asked for
+   * and the budget is left as it is, for the account checks.
    *
    * SLACK_NAME_LOOKUP_DEADLINE_MS after the start it returns what it has and
    * starts no more calls. A call still in flight may end later: its answer is
    * kept for the next delivery, never added to the facts already returned.
    * Every answer is used and kept only while the client that made the call is
    * the current one. A lookup that leaves an id without an answer logs one warn
-   * line, `slack_name_lookup_incomplete`, with counts and error codes only.
+   * line, `slack_name_lookup_incomplete`, with counts and error codes only;
+   * `usersPaused` says that the pause kept a person from being asked for.
    */
   async lookUpNames(
     request: SlackNameRequest,
@@ -863,8 +899,10 @@ export class SlackAdapter implements ChannelAdapter {
     }
     for (const channelId of new Set(request.channelIds)) {
       const kept = client && this.keptName(channelId)
-      if (kept) channels.set(channelId, { name: kept.name, isPrivate: kept.isPrivate })
-      else uncachedChannels.push(channelId)
+      if (kept) {
+        const { name, isPrivate, isGroupDirect } = kept
+        channels.set(channelId, { name, isPrivate, isGroupDirect })
+      } else uncachedChannels.push(channelId)
     }
 
     const counts = { asked: 0, answered: 0 }
@@ -874,19 +912,29 @@ export class SlackAdapter implements ChannelAdapter {
     let channelsStopped = false
     const mayCall = (): boolean => !closed && client !== null && this.nameClient === client
 
+    let usersPaused = false
     const askUsers = async (): Promise<void> => {
       while (mayCall() && !budget.stopped && budget.remaining > 0 && uncachedUsers.length > 0) {
+        if (Date.now() < this.userNamesPausedUntil) {
+          usersPaused = true
+          return
+        }
         const userId = uncachedUsers.shift()!
         budget.remaining -= 1
         counts.asked += 1
         try {
           const fact = await askPersonName(client!, userId)
           if (this.nameClient !== client) continue
-          this.keepName(userId, { name: fact.name, isPrivate: false }, fact.kind)
+          this.keepName(
+            userId,
+            { name: fact.name, isPrivate: false, isGroupDirect: false },
+            fact.kind
+          )
           if (closed) continue
           counts.answered += 1
           learn(userId, fact)
         } catch (error) {
+          if (this.nameClient === client) this.pauseUserNames(error)
           budget.stopped = true
           errorCodes.add(caughtErrorSummary(error).code)
         }
@@ -943,6 +991,7 @@ export class SlackAdapter implements ChannelAdapter {
           unanswered,
           notAsked,
           deadline,
+          usersPaused,
           errorCodes: [...errorCodes].sort().join(','),
         })
       )

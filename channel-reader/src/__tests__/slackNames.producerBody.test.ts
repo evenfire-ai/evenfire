@@ -105,15 +105,17 @@ it('a thread read carries every author by name', async () => {
 
   expect(contextSenders).toHaveBeenCalledTimes(1)
   // Account checks on the read client; names on their own, and only for the ids
-  // the account checks did not answer. The excluded message is not scanned.
+  // the account checks did not answer: the sender, the message's own mentions,
+  // the authors, then the mentions of the texts read. The excluded message is
+  // not scanned.
   expect(slackWorkspace.asked('users.info', READ_CLIENT).sort()).toEqual(
     [FULL_MEMBER_ID, NON_MEMBER_ID].sort()
   )
   expect(slackWorkspace.asked('users.info', NAME_CLIENT)).toEqual([
     MEMBER_IDS[2],
+    THIS_BOT_ID,
     MEMBER_IDS[0],
     MEMBER_IDS[1],
-    THIS_BOT_ID,
     GONE_ID,
   ])
   expect(slackWorkspace.asked('conversations.info')).toEqual([CHANNEL_ID, PUBLIC_ID, PRIVATE_ID])
@@ -121,15 +123,22 @@ it('a thread read carries every author by name', async () => {
   expect(fetchMock).toHaveBeenCalledTimes(1)
   const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
   expect(url).toBe('http://mcp-host.test/v1/runtime/messages')
-  const { sender, senderName, content, readableContent, mentions, channelContext } = JSON.parse(
-    String(init.body)
-  ) as Record<string, unknown>
+  const {
+    channelConversation,
+    sender,
+    senderName,
+    content,
+    readableContent,
+    mentions,
+    channelContext,
+  } = JSON.parse(String(init.body)) as Record<string, unknown>
   expect({
     sender,
     senderName,
     content,
     readableContent,
     mentions,
+    channelConversation,
     channelContext,
   }).toStrictEqual(RECORDED_NAMED_DELIVERY)
   const shown = JSON.stringify([

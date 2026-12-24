@@ -102,6 +102,7 @@ import {
 } from '../core/orchestration/toolUseLoopMessages'
 import { turnStopResult } from '../core/orchestration/toolUseLoopRuntime'
 import {
+  type ChannelProfile,
   type PreparedGfsFile,
   type TurnContextFolderTools,
   attachedFilesForTurnContext,
@@ -109,6 +110,11 @@ import {
   buildTurnContextBlock,
 } from '../core/orchestration/turnContext'
 import { DefaultReasoningFactory } from '../core/reasoning'
+import {
+  type AgentFactParts,
+  renderAgentFactParts,
+  renderAgentFacts,
+} from '../core/reasoning/agentFacts'
 import {
   CAPABILITY_CONTRACT_TEXT,
   DESKTOP_ENVIRONMENT_HINT,
@@ -126,6 +132,10 @@ import type { SessionSearchService } from '../core/sessionSearch'
 import { FsSpilloverResolver, SpilloverStorage } from '../core/spillover'
 import { createTokenCounter } from '../core/tokenizer'
 import type { TokenCounter } from '../core/tokenizer/tokenCounter'
+import {
+  CHANNEL_DIRECTORY_TOOL_NAME,
+  type ChannelDirectoryTurn,
+} from '../core/tools/channelDirectory'
 import { registerDesktopTools } from '../core/tools/desktopTools'
 import { NativeToolRegistry } from '../core/tools/nativeToolRegistry'
 import { WorkflowBrokerClient } from '../core/tools/workflowBrokerClient'
@@ -210,17 +220,29 @@ import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
 import {
   type ChannelIdentityScopedRecord,
+  allowlistProviderIdentity,
   classifyAuthorizationFailureDetailed,
   communicationChannelRefForIdentity,
   isExternalChannelType,
   logResolveFailure,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
-import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
+import {
+  type ProviderCallerOptions,
+  type ProviderCallerResolution,
+  resolveProviderWorkflowCallerContext,
+} from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
-import { namesText, renderChannelContextBlock } from './channelContext'
+import {
+  NAMES_SENTENCE,
+  SCHEDULED_SENTENCE,
+  conversationSentence,
+  namesText,
+  renderChannelContextBlock,
+} from './channelContext'
 import type { CronScheduler } from './cronScheduler'
+import { DirectoryMemory } from './directoryMemory'
 import {
   referencedFilesForTurnContext,
   referencedFoldersForTurnContext,
@@ -370,7 +392,10 @@ export interface TaskExecutorDeps {
   gfsCallerWorkspacePath?: string
   /** Issue #1640 (X3/X10) — Host-owned PVC store for retained channel attachments. */
   channelAttachmentStore?: ChannelAttachmentStore
-  /** Optional injectable live channel caller context resolver (defaults to `resolveProviderWorkflowCallerContext`). */
+  /**
+   * Optional live channel caller context resolver. It replaces
+   * `resolveProviderWorkflowCallerContext` and answers no channel profile.
+   */
   resolveChannelCallerContext?: (
     message: IncomingMessage,
     traceContext?: TraceContextV1 | null
@@ -390,6 +415,8 @@ export interface TaskExecutorDeps {
    * ceiling and the channel cap (switch and approver policy) through this.
    */
   approvalConfigProvider: () => ApprovalConfigSnapshot
+  /** Live name of the Host, for the prompt. Undefined while there is no Host. */
+  agentNameProvider: () => string | undefined
   /** Live helper sub-agents switch. A getter, so a Host edit reaches running executors. Absent means disabled. */
   subAgentsProvider?: () => SubAgentsConfig
   /** Host-wide running-helper counter, shared by every executor of this process. */
@@ -533,6 +560,8 @@ export class TaskExecutor {
    * resume that continues the same turn.
    */
   private readonly attachmentReadLedger = new AttachmentReadLedger()
+  /** Whether this turn may hold an answer of the channel directory. */
+  private readonly directoryMemory = new DirectoryMemory()
   /**
    * P2 token budgets (§5.2) — snapshot of the conversation's lifetime token
    * counters captured at task start, used as the per-task brake baseline.
@@ -543,6 +572,8 @@ export class TaskExecutor {
   private workflowCallerContextOverride: WorkflowCallerContext | null | undefined
   private workflowAccessDeniedResponse: string | null = null
   private workflowAccessDeniedReason: ProviderWorkflowAccessDenialReason | null = null
+  /** What the pre-session check learned about the channel; a cold resume has none. */
+  private channelProfile: ChannelProfile | undefined
   private resolvedLinkedUserId: string | undefined
   private hydratedChannelAttachments: HydratedChannelAttachment[] = []
   private identityAbortReason: 'identity_revoked' | 'identity_changed' | null = null
@@ -1038,6 +1069,7 @@ export class TaskExecutor {
       // Restore before legacy renewal or missing-context recovery can re-pause
       // this turn. Those branches must not stamp a fresh attachment budget.
       if (savedApproval) this.restoreAttachmentReadLedger(savedApproval)
+      if (savedApproval) this.directoryMemory.restore(savedApproval)
       mergeCollectedAttachments(this.completedAttachments, savedApproval?.attachments ?? [])
       collectToolAttachments(savedApproval?.completed_results ?? [], this.completedAttachments)
       this.executionBudget.start(this.abortController)
@@ -1638,6 +1670,7 @@ export class TaskExecutor {
         },
       }
     )
+    this.directoryMemory.startFrom(messages)
     // History rehydration + pre-prune compaction are part of the session-load
     // cost the user pays before the first model byte.
     this.turnTiming?.addSessionLoadMs(Date.now() - historyStart)
@@ -1737,37 +1770,48 @@ export class TaskExecutor {
    * task holds in memory, budgeted against the smallest window the task can be
    * served with, or only the text about names and the mentions of the member's
    * own message when it carries no channel context (a direct message, a
-   * scheduled turn, a cold resume). Other channels get nothing.
+   * scheduled turn, a cold resume). Where the message was sent stands first, when
+   * channel-reader said it; on a scheduled turn that shows a name, whose name it
+   * is. Other channels get nothing.
    */
   private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
     const source = this.task.sourceMessage
     if (source?.channelType !== 'slack') return
     const ownMentions = source.mentions ?? []
-    if (!source.channelContext) {
-      loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
-      return
-    }
-    loopConfig.modelOnlyContext = renderChannelContextBlock(
-      source.channelContext,
-      attachmentContextWindow(
-        this.contextMaxTokens(),
-        this.deps.llmProvider.getProviderType(),
-        this.deps.failover?.policy.fallbacks ?? [],
-        this.deps.failover?.contextWindowForPair,
-        appConfig.contextMaxTokens
-      ),
-      ownMentions
-    )
+    const text = source.channelContext
+      ? renderChannelContextBlock(
+          source.channelContext,
+          attachmentContextWindow(
+            this.contextMaxTokens(),
+            this.deps.llmProvider.getProviderType(),
+            this.deps.failover?.policy.fallbacks ?? [],
+            this.deps.failover?.contextWindowForPair,
+            appConfig.contextMaxTokens
+          ),
+          ownMentions
+        )
+      : namesText(ownMentions, [], false)
+    const scheduledByName = this.task.source === 'cron' && source.senderName !== undefined
+    loopConfig.modelOnlyContext = [
+      ...(source.channelConversation ? [conversationSentence(source.channelConversation)] : []),
+      ...(scheduledByName ? [SCHEDULED_SENTENCE] : []),
+      text,
+    ].join('\n')
   }
 
   /**
-   * The sender as the model reads it. A name is chosen by the person, so it is
-   * shown as one quoted literal. A scheduled turn created from Slack has no
-   * `providerIdentity`: nobody sent it, and its `sender` is only a Slack id.
+   * The sender as the model reads it: the name in the chat, else the Evenfire
+   * name, else the id. A name is chosen by the person, so it is shown as one
+   * quoted literal. A scheduled turn created from Slack has no
+   * `providerIdentity`: nobody sent it. It shows the name of who created the
+   * job, or nothing when the job has none, because its `sender` is only a
+   * Slack id.
    */
   private modelSender(): string | null {
     const source = this.task.sourceMessage
     if (source?.senderName !== undefined) return quotePromptValue(source.senderName)
+    const personName = this.channelProfile?.personName
+    if (personName !== undefined) return quotePromptValue(personName)
     if (source?.channelType === 'slack' && !source.providerIdentity) return null
     return source?.sender ?? null
   }
@@ -1799,6 +1843,7 @@ export class TaskExecutor {
           type: this.task.sourceMessage?.channelType ?? 'internal',
           sender: this.modelSender(),
         },
+        channelProfile: this.channelProfile,
         cron: this.task.cronJobId
           ? {
               jobId: this.task.cronJobId,
@@ -1939,6 +1984,7 @@ export class TaskExecutor {
           ...this.executionBudget.pause(),
           attachmentReadLedger,
         }
+        this.directoryMemory.stamp(result.approval)
         // #666 R4-M2 / #1640 X11 — persist the sanitized source message
         // (including linkedUserId, allowlisted providerIdentity, and
         // channelAttachmentIds) so warm/cold resume can verify live identity
@@ -2082,14 +2128,11 @@ export class TaskExecutor {
       return { kind: 'proceed' }
     }
 
-    const resolveCaller =
-      this.deps.resolveChannelCallerContext ??
-      ((message: IncomingMessage, traceContext?: TraceContextV1 | null) =>
-        resolveProviderWorkflowCallerContext(message, key => process.env[key], traceContext))
-
-    let context: WorkflowCallerContext | null
+    let resolution: ProviderCallerResolution
     try {
-      context = await resolveCaller(msg, this.task.traceContext)
+      resolution = await this.resolveChannelCaller(msg, {
+        channelProfile: msg.channelType === 'slack' || msg.channelType === 'teams',
+      })
     } catch (error) {
       const detailed = classifyAuthorizationFailureDetailed(error)
       if (detailed === 'account_unresolved' || detailed === 'channel_access_denied') {
@@ -2104,6 +2147,7 @@ export class TaskExecutor {
       return { kind: 'transient_error' }
     }
 
+    const context = resolution.callerContext
     const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
     if (!liveLinkedUserId) {
       this.setProviderWorkflowAccessDenied(msg, 'unverified_provider_identity')
@@ -2145,6 +2189,7 @@ export class TaskExecutor {
     // linked-id change neither rotates the session nor moves the workspace.
     // The verified id scopes linked data (attachments, search).
     this.resolvedLinkedUserId = liveLinkedUserId
+    this.channelProfile = resolution.channelProfile
     return { kind: 'proceed' }
   }
 
@@ -2512,8 +2557,14 @@ export class TaskExecutor {
       coreEvents: this.deps.coreEvents,
       createToolRegistry: opts => this.createToolRegistry(opts),
       createLlmPort: opts => this.createHelperLlmPort(opts, modelGate, shared.oauthBroker),
-      createReasoning: (llmPort, identity, discoverableNatives, breakdownConversation) => {
+      createReasoning: (llmPort, helperIdentity, discoverableNatives, breakdownConversation) => {
         const metadata = this.reasoningMetadata()
+        // A helper's prompt can show the sender's name, and its loop has no
+        // model-only text to say what a name is.
+        const identity =
+          this.task.sourceMessage?.channelType === 'slack'
+            ? `${helperIdentity}\n\n${NAMES_SENTENCE}`
+            : helperIdentity
         const reasoning = this.createReasoningFactory(
           llmPort,
           llmPort.getTokenCounter?.() ?? this.createHelperTokenCounter(),
@@ -3030,7 +3081,7 @@ export class TaskExecutor {
   /**
    * T2.2 — get-or-build the tiered `SystemPromptParts` for this session.
    * Returns `undefined` when the cache flag is OFF or when no `PromptCache`
-   * / `WorkspaceService` is wired (legacy path stays bit-identical). When
+   * / `WorkspaceService` is wired (`buildSystemIdentity` runs then). When
    * present the parts are looked up by sessionKey; a miss reads the four
    * identity files + a fresh `snapshotDailyLogs(2)` (frozen for the life of
    * this session) and runs the parts through `DefaultPromptBuilder.buildParts`.
@@ -3064,6 +3115,10 @@ export class TaskExecutor {
       // Spawn comes and goes with the Host helper switch between turns.
       tools.some(t => t.name === SPAWN_AGENT_TOOL_NAME),
     ])
+    // Taken before the first await: the key stored with the parts is the key of
+    // the text in them, even when the Host changes during the build.
+    const agentFactParts = this.agentFactParts()
+    const agentFactsKey = JSON.stringify(agentFactParts)
     // R2 — the system prompt embeds the model name, so a cache entry built for a
     // different (e.g. just-swapped) model is a miss: rebuild, but keep the frozen
     // dailyLogSnapshot so the daily-freeze invariant holds.
@@ -3071,7 +3126,8 @@ export class TaskExecutor {
       cached?.parts &&
       cached.model === this.deps.modelName &&
       cached.provider === provider &&
-      cached.toolGuidanceKey === toolGuidanceKey
+      cached.toolGuidanceKey === toolGuidanceKey &&
+      cached.agentFactsKey === agentFactsKey
     )
       return cached.parts
 
@@ -3112,7 +3168,13 @@ export class TaskExecutor {
     }
 
     const parts = builder.buildParts({
-      identityFiles,
+      identityFiles: {
+        identity: identityFiles.identity.content,
+        soul: identityFiles.soul.content,
+        agents: identityFiles.agents.content,
+        user: identityFiles.user.content,
+      },
+      agentFacts: renderAgentFacts(agentFactParts, identityFiles),
       dailyLogSnapshot,
       model: this.deps.modelName,
       provider: this.deps.llmProvider.getProviderType(),
@@ -3130,12 +3192,17 @@ export class TaskExecutor {
     if (this.identityAbortReason !== null) {
       return parts
     }
+    // Not stored, so the next turn reads the files again.
+    if (Object.values(identityFiles).some(file => file.state === 'unreadable')) {
+      return parts
+    }
     this.deps.promptCache.set(sessionKey, {
       parts,
       dailyLogSnapshot,
       model: this.deps.modelName,
       provider,
       toolGuidanceKey,
+      agentFactsKey,
     })
     // P1-005: persist the stable_hash for auditability and so post-eviction
     // rebuilds in the same session can verify identity-files didn't drift.
@@ -3155,11 +3222,20 @@ export class TaskExecutor {
       `You are an AI assistant powered by the ${this.deps.modelName} model (provider: ${providerType}). ` +
       'Use the available tools when needed to help the user.'
 
-    if (this.deps.workspaceService) {
-      const workspaceIdentity = await this.deps.workspaceService.assembleSystemPrompt()
-      return workspaceIdentity ? `${workspaceIdentity}\n\n---\n\n${modelLine}` : modelLine
-    }
-    return modelLine
+    const agentFactParts = this.agentFactParts()
+    const workspace = await this.deps.workspaceService?.assembleSystemPrompt()
+    const agentFacts = renderAgentFacts(agentFactParts, workspace?.identityFiles)
+    return [workspace?.prompt, agentFacts, modelLine].filter(Boolean).join('\n\n---\n\n')
+  }
+
+  /** What this turn tells the agent about itself, read from the live Host and connectors. */
+  private agentFactParts(): AgentFactParts {
+    return renderAgentFactParts({
+      agentName: this.deps.agentNameProvider(),
+      contextDescription: this.deps.mcpManager?.contextDescription,
+      connectors: this.deps.mcpManager?.configuredConnectors() ?? [],
+      externalChannel: isExternalChannelType(this.task.sourceMessage?.channelType),
+    })
   }
 
   /**
@@ -3548,7 +3624,9 @@ export class TaskExecutor {
       this.deps.llmProvider.getProviderType(),
       gfsWorkspace ? { ...gfsWorkspace, deliveryAvailable: gfsDeliveryEligible } : undefined,
       generatedOutputsRoot(this.task.sourceMessage, this.deps.gfsCallerWorkspacePath),
-      opts?.toolNameFilter
+      opts?.toolNameFilter,
+      this.channelDirectoryTurn(workflowCallerContext),
+      () => this.directoryMemory.isSharedMemoryClosed()
     )
     await registerDesktopTools(nativeRegistry)
     if (opts) {
@@ -3722,6 +3800,52 @@ export class TaskExecutor {
     }
   }
 
+  /** Asks who sent a channel message. An injected resolver answers no channel profile. */
+  private async resolveChannelCaller(
+    message: IncomingMessage,
+    options: ProviderCallerOptions
+  ): Promise<ProviderCallerResolution> {
+    const { traceContext } = this.task
+    const injected = this.deps.resolveChannelCallerContext
+    if (injected) return { callerContext: await injected(message, traceContext) }
+    return resolveProviderWorkflowCallerContext(
+      message,
+      options,
+      key => process.env[key],
+      traceContext
+    )
+  }
+
+  /**
+   * What the directory tool sends for this turn, or undefined when the turn has
+   * no directory: only a Slack or Teams message of a sender that control-api
+   * resolved to a person has one. The person is the one the turn was admitted
+   * for, not the one the sender resolves to now, so control-api refuses a turn
+   * that resumes after the sender was linked to somebody else. The identity is
+   * the form kept on an approval, so a resume sends the same one.
+   */
+  private channelDirectoryTurn(
+    callerContext: WorkflowCallerContext | null | undefined
+  ): ChannelDirectoryTurn | undefined {
+    const message = this.task.sourceMessage
+    if (message?.channelType !== 'slack' && message?.channelType !== 'teams') return undefined
+    const providerIdentity = allowlistProviderIdentity(message.providerIdentity)
+    if (!callerContext || !this.resolvedLinkedUserId || !providerIdentity) return undefined
+    return {
+      providerIdentity,
+      admittedUserId: this.resolvedLinkedUserId,
+      onLookup: () => {
+        this.directoryMemory.markLookup()
+        // The stored mark closes shared memory for the turns that read this one
+        // back. It holds no text: neither the search nor the answer.
+        this.deps.conversationManager.recordToolCall(this.conversation!, {
+          name: CHANNEL_DIRECTORY_TOOL_NAME,
+          parameters: {},
+        })
+      },
+    }
+  }
+
   private async prepareChannelWorkflowCallerContext(): Promise<
     WorkflowCallerContext | null | undefined
   > {
@@ -3749,12 +3873,10 @@ export class TaskExecutor {
       return null
     }
 
-    const resolveCaller =
-      this.deps.resolveChannelCallerContext ??
-      ((m: IncomingMessage, traceContext?: TraceContextV1 | null) =>
-        resolveProviderWorkflowCallerContext(m, key => process.env[key], traceContext))
     try {
-      const context = await resolveCaller(message, this.task.traceContext)
+      const { callerContext: context } = await this.resolveChannelCaller(message, {
+        channelProfile: false,
+      })
       if (context) {
         this.workflowAccessDeniedResponse = null
         this.workflowAccessDeniedReason = null

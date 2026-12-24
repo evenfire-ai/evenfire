@@ -180,6 +180,7 @@ async function runTaskWith(
       ? { contextWindowTokens: options.contextWindowTokens }
       : {}),
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,

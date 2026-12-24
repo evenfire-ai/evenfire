@@ -74,6 +74,7 @@ import {
 import {
   type SlackDeliveryNames,
   type SlackNameLookup,
+  isSlackDirectMessageChannel,
   nameSlackDelivery,
   newSlackUserLookupBudget,
 } from './slackNames'
@@ -439,16 +440,6 @@ const MESSAGE_COPY_MAX_TEXT_LENGTH = 300
 const SHELL_CARD_ONCE_NOTICE = '/approve allows this command once.'
 const APPROVAL_COMMAND_MENTION_NOTICE =
   'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
-/**
- * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
- * approval reader tells DMs apart the same way (`slackCanUseEvent` in
- * `workflow-approval-request-reader/src/server.ts`). A 1:1 DM holds one of our
- * bots only, so a bare approval command there cannot be acted on by another bot
- * and needs no mention.
- */
-function isSlackDirectMessageChannel(channelId: string): boolean {
-  return channelId.startsWith('D')
-}
 /**
  * A Teams channel, group chat or meeting chat, which several people and bots can
  * read. Only a hand-off that says `personal` is a 1:1 chat; a missing type is not.
@@ -3332,27 +3323,29 @@ export class ChannelReader {
         }
 
         // Every other Slack message is named here, right before the forward.
-        // mcp-host takes the names and what each mention is only beside a provider
-        // identity, which every hand-off carries; only a hand-built message can
-        // lack it.
+        // mcp-host takes the names, what each mention is and where the message was
+        // sent only beside a provider identity, which every hand-off carries; only
+        // a hand-built message can lack it.
         if (msg.channelType === 'slack' && msg.providerIdentity) {
           slackNames ??= await nameSlackDelivery(
             {
               senderId: msg.sender,
               authorIds: [],
               texts: [runtimeMsg.content],
-              readChannelId: null,
+              conversationId: msg.channelId,
             },
             lookUpSlackNames,
             newSlackUserLookupBudget()
           )
           const readableContent = slackNames.replaceMentions(runtimeMsg.content)
           const mentions = slackNames.mentionsIn([runtimeMsg.content])
+          const channelConversation = slackNames.conversation()
           runtimeMsg = {
             ...runtimeMsg,
             senderName: slackNames.labelOf(msg.sender),
             ...(readableContent !== runtimeMsg.content ? { readableContent } : {}),
             ...(mentions.length > 0 ? { mentions } : {}),
+            ...(channelConversation ? { channelConversation } : {}),
           }
         }
 

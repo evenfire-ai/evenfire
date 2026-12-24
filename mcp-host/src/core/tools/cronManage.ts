@@ -190,6 +190,9 @@ export class CronManageTool implements Tool {
           channelType: this.sourceMessage.channelType,
           channelId: this.sourceMessage.channelId,
           sender: this.sourceMessage.sender,
+          ...(this.sourceMessage.senderName === undefined
+            ? {}
+            : { senderName: this.sourceMessage.senderName }),
           ...(providerTarget ? { providerTarget } : {}),
           ...(typeof serviceUrl === 'string' && serviceUrl.trim() ? { serviceUrl } : {}),
         }
@@ -204,13 +207,15 @@ export class CronManageTool implements Tool {
   /**
    * The tool output shows the origin without the Teams address and without the
    * Slack ids of the sender and the channel, which the model would repeat to
-   * people. The stored job keeps them for ownership and delivery.
+   * people. The stored job keeps them for ownership and delivery. The creator's
+   * name stays out too: here it would stand as a value without the text that
+   * says a name is only what its owner chose.
    */
   private jobOutput(job: CronJob): CronJobOutput {
     if (!job.origin) return job
     const { serviceUrl: _serviceUrl, ...origin } = job.origin
     if (origin.channelType !== 'slack') return { ...job, origin }
-    const { sender: _sender, channelId: _channelId, ...slackOrigin } = origin
+    const { sender: _sender, senderName: _name, channelId: _channelId, ...slackOrigin } = origin
     return { ...job, origin: slackOrigin }
   }
 

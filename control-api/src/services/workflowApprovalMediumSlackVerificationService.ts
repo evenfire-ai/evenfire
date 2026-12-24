@@ -4,7 +4,7 @@ import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
 import {
-  type CommunicationChannelAccessResult,
+  type CommunicationChannelAccessWithChannel,
   checkCommunicationChannelAccess,
   loadCommunicationChannelAccessSubject,
   readCommunicationChannelAccessResult,
@@ -139,7 +139,7 @@ export function hasSlackProviderEnabled(channel: CommunicationChannelResource): 
   )
 }
 
-function botHandleForChannel(channel: CommunicationChannelResource): string | null {
+export function botHandleForChannel(channel: CommunicationChannelResource): string | null {
   const raw = optionalString(
     slackSettings(channel).botHandle ?? channel.metadata?.annotations?.['clerum.io/slack-bot-label']
   )
@@ -354,6 +354,13 @@ export async function resolveSlackProviderEventTarget(params: {
   return { ...target, providerWorkspaceId }
 }
 
+/**
+ * Reads the Slack channel once and says whether the person may talk to its
+ * agent. A yes carries the channel. A missing channel (Kubernetes 404), one
+ * without a Slack projection and one of another Host are refused with a null
+ * `accessRefusal`; a refusal of `checkCommunicationChannelAccess` is kept; every
+ * other read error propagates.
+ */
 export async function readSlackCommunicationChannelAccess(params: {
   gateway: K8sGateway
   userId: string
@@ -361,7 +368,7 @@ export async function readSlackCommunicationChannelAccess(params: {
   channelName: string
   channelNamespace: string
   providerScopeId: string | null
-}): Promise<CommunicationChannelAccessResult> {
+}): Promise<CommunicationChannelAccessWithChannel<CommunicationChannelResource>> {
   const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
     gateway: params.gateway,
     channelName: params.channelName,
@@ -372,10 +379,11 @@ export async function readSlackCommunicationChannelAccess(params: {
   if (!target || target.agentName !== params.hostRef) {
     return { allowed: false, accessRefusal: null }
   }
-  return readCommunicationChannelAccessResult(channel.spec, params.userId, {
+  const access = await readCommunicationChannelAccessResult(channel.spec, params.userId, {
     medium: 'slack',
     providerScopeId: params.providerScopeId,
   })
+  return access.allowed ? { allowed: true, channel } : access
 }
 
 export async function resolveSlackCommunicationChannelTarget(params: {

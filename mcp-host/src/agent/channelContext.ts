@@ -8,6 +8,7 @@ import {
 import type {
   ChannelContext,
   ChannelContextMessage,
+  ChannelConversation,
   ChannelMention,
   ChannelMentionKind,
 } from '../server/types'
@@ -36,12 +37,13 @@ export const MENTIONED_SENTENCE =
 
 /** Stands before the lines that say what each mention is. */
 export const MENTION_KINDS_SENTENCE =
-  'What each mention is, as Slack reports it, one per line. "you" is your own account. Use this list to tell who is being asked and who or what the message is about. Do not assume that a mention marked unknown, or not listed here, is a person.'
+  'What each mention is, as Slack reports it, one per line. "this agent" is your own account. Use this list to tell who is being asked and who or what the message is about. Do not assume that a mention marked unknown, or not listed here, is a person.'
 
 const MENTION_KIND_WORDS: Record<ChannelMentionKind, string> = {
   person: 'person',
   bot: 'bot',
-  self: 'you',
+  // Not "you": the model then took the person who asks "who am I?" for the agent.
+  self: 'this agent',
   channel: 'channel',
   user_group: 'user group',
   unknown: 'unknown',
@@ -72,8 +74,27 @@ export function namesText(
   ].join('\n')
 }
 
+/** Says where a Slack message was sent; stands before the rest of its model-only text. */
+export function conversationSentence(conversation: ChannelConversation): string {
+  switch (conversation.kind) {
+    case 'direct':
+      return 'This message was sent in a direct message with you, not in a channel.'
+    case 'group_direct':
+      return 'This message was sent in a group direct message, not in a channel.'
+    case 'channel':
+      return `This message was sent in the Slack channel ${quotePromptValue(`#${conversation.name}`)}.`
+  }
+}
+
+/**
+ * Goes with a scheduled turn that shows a name. Without it the model answers
+ * that it does not know who created the task.
+ */
+export const SCHEDULED_SENTENCE =
+  'A scheduled task started this turn, not a message. The sender of this turn is the person who created the task.'
+
 export const THREADS_SENTENCE =
-  'Replies inside threads are not included here. If someone asks about a thread, say that you do not see its replies from this message and ask to be mentioned inside that thread.'
+  'You do not see the replies inside the threads of this channel, except those also sent to the channel. When someone asks about a thread, always do both: say that you may not see all its replies from this message, and ask to be mentioned inside that thread.'
 
 export const COUNTING_SENTENCE =
   'Lines that start with a parenthesis are notes for you: do not quote them or their numbers. If the gap matters to your answer, say in plain words that part of the conversation may not be visible to you.'

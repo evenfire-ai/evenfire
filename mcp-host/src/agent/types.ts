@@ -90,8 +90,8 @@ export interface AgentConfig {
   approvalTimeout: number
 
   /**
-   * Optional live external-channel caller-context resolver injected via DI
-   * (defaults to `resolveProviderWorkflowCallerContext`).
+   * Optional live external-channel caller-context resolver injected via DI. It
+   * replaces `resolveProviderWorkflowCallerContext` and answers no channel profile.
    */
   channelCallerContextResolver?: (
     message: IncomingMessage,
@@ -161,6 +161,11 @@ export interface CronJob {
     channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
     channelId: string
     sender: string
+    /**
+     * The name the creator had on a Slack turn, so the job's turns can say who
+     * asked for it. It is the name of that moment: nothing looks it up again.
+     */
+    senderName?: string
     /**
      * The creating task's provider target, so the job's turns derive the
      * session channel id of their origin's CommunicationChannel.

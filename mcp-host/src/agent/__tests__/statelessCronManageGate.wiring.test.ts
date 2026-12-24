@@ -142,7 +142,11 @@ describe('taskExecutor wiring — cron×stateless cronManageGateOnly (FIX 1)', (
       completeSingleTurnWithTools: vi.fn(),
       getProviderType: () => 'openai' as const,
     } as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start()
     pendingCronResults = new Map()
     sessionProcessor = new SessionProcessor({

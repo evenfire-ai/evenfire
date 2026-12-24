@@ -17,8 +17,8 @@ export async function loadHelperIdentity(workspace: Workspace | undefined): Prom
   const parts: string[] = []
   if (workspace) {
     const files = await workspace.readIdentityFiles()
-    for (const text of [files.identity, files.soul, files.agents, files.user]) {
-      if (text && text.trim().length > 0) parts.push(text.trim())
+    for (const { content } of [files.identity, files.soul, files.agents, files.user]) {
+      if (content.trim().length > 0) parts.push(content.trim())
     }
   }
   parts.push(HELPER_PROMPT_STATEMENTS.join('\n'))

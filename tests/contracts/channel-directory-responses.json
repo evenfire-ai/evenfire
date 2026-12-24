@@ -1,0 +1,453 @@
+{
+  "description": "Answers of the control-api channel directory route (POST /workflow-approval-mediums/channel-directory) for one request each, recorded from the live route by control-api/test/channelDirectory.realPostgres.integration.test.ts, which fails when the route answers differently. cases is sorted by case; each entry is { case, status, body }, with status the HTTP status and body the JSON body. Two values are replaced: nextCursor, an opaque string that depends on the request, is \"synthetic-opaque-cursor\", and the wait of the 429 answer is 30 seconds. name is null for a person or team without a name that can be shown. moreTeams is true only when teams was cut to five. nextCursor is absent on the last page. Every malformed body answers invalid_directory_query, a cursor of another request included.",
+  "cases": [
+    {
+      "case": "body that is not valid",
+      "status": 400,
+      "body": {
+        "error": "invalid_directory_query"
+      }
+    },
+    {
+      "case": "limit cannot be counted",
+      "status": 503,
+      "body": {
+        "error": "rate_limit_unavailable",
+        "retryAfterSeconds": 2
+      }
+    },
+    {
+      "case": "limit reached",
+      "status": 429,
+      "body": {
+        "error": "Too Many Requests",
+        "code": "rate_limited",
+        "message": "This request limit has been reached. Try again in 30 seconds.",
+        "retryAfterSeconds": 30
+      }
+    },
+    {
+      "case": "no access to the channel",
+      "status": 403,
+      "body": {
+        "error": "communication_channel_access_denied"
+      }
+    },
+    {
+      "case": "no token",
+      "status": 401,
+      "body": {
+        "error": "Unauthorized"
+      }
+    },
+    {
+      "case": "people with emails and a next page",
+      "status": 200,
+      "body": {
+        "list": "people",
+        "people": [
+          {
+            "name": "Asker",
+            "teams": [],
+            "moreTeams": false,
+            "email": "asker@example.test"
+          },
+          {
+            "name": "Person 001",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-1@example.test"
+          },
+          {
+            "name": "Person 002",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-2@example.test"
+          },
+          {
+            "name": "Person 003",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-3@example.test"
+          },
+          {
+            "name": "Person 004",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-4@example.test"
+          },
+          {
+            "name": "Person 005",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-5@example.test"
+          },
+          {
+            "name": "Person 006",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-6@example.test"
+          },
+          {
+            "name": "Person 007",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-7@example.test"
+          },
+          {
+            "name": "Person 008",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-8@example.test"
+          },
+          {
+            "name": "Person 009",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-9@example.test"
+          },
+          {
+            "name": "Person 010",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-10@example.test"
+          },
+          {
+            "name": "Person 011",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-11@example.test"
+          },
+          {
+            "name": "Person 012",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-12@example.test"
+          },
+          {
+            "name": "Person 013",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-13@example.test"
+          },
+          {
+            "name": "Person 014",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-14@example.test"
+          },
+          {
+            "name": "Person 015",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-15@example.test"
+          },
+          {
+            "name": "Person 016",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-16@example.test"
+          },
+          {
+            "name": "Person 017",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-17@example.test"
+          },
+          {
+            "name": "Person 018",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-18@example.test"
+          },
+          {
+            "name": "Person 019",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-19@example.test"
+          },
+          {
+            "name": "Person 020",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-20@example.test"
+          },
+          {
+            "name": "Person 021",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-21@example.test"
+          },
+          {
+            "name": "Person 022",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-22@example.test"
+          },
+          {
+            "name": "Person 023",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-23@example.test"
+          },
+          {
+            "name": "Person 024",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-24@example.test"
+          },
+          {
+            "name": "Person 025",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-25@example.test"
+          },
+          {
+            "name": "Person 026",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-26@example.test"
+          },
+          {
+            "name": "Person 027",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-27@example.test"
+          },
+          {
+            "name": "Person 028",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-28@example.test"
+          },
+          {
+            "name": "Person 029",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-29@example.test"
+          },
+          {
+            "name": "Person 030",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-30@example.test"
+          },
+          {
+            "name": "Person 031",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-31@example.test"
+          },
+          {
+            "name": "Person 032",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-32@example.test"
+          },
+          {
+            "name": "Person 033",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-33@example.test"
+          },
+          {
+            "name": "Person 034",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-34@example.test"
+          },
+          {
+            "name": "Person 035",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-35@example.test"
+          },
+          {
+            "name": "Person 036",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-36@example.test"
+          },
+          {
+            "name": "Person 037",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-37@example.test"
+          },
+          {
+            "name": "Person 038",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-38@example.test"
+          },
+          {
+            "name": "Person 039",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-39@example.test"
+          },
+          {
+            "name": "Person 040",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-40@example.test"
+          },
+          {
+            "name": "Person 041",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-41@example.test"
+          },
+          {
+            "name": "Person 042",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-42@example.test"
+          },
+          {
+            "name": "Person 043",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-43@example.test"
+          },
+          {
+            "name": "Person 044",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-44@example.test"
+          },
+          {
+            "name": "Person 045",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-45@example.test"
+          },
+          {
+            "name": "Person 046",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-46@example.test"
+          },
+          {
+            "name": "Person 047",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-47@example.test"
+          },
+          {
+            "name": "Person 048",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-48@example.test"
+          },
+          {
+            "name": "Person 049",
+            "teams": [],
+            "moreTeams": false,
+            "email": "person-49@example.test"
+          }
+        ],
+        "nextCursor": "synthetic-opaque-cursor"
+      }
+    },
+    {
+      "case": "people without emails",
+      "status": 200,
+      "body": {
+        "list": "people",
+        "people": [
+          {
+            "name": "Asker",
+            "teams": [],
+            "moreTeams": false
+          },
+          {
+            "name": "Many Teams",
+            "teams": [
+              "Five",
+              "Four",
+              "One",
+              "Six",
+              "Three"
+            ],
+            "moreTeams": true
+          },
+          {
+            "name": "Yan Account",
+            "teams": [],
+            "moreTeams": false
+          },
+          {
+            "name": "Zoe Display",
+            "teams": [],
+            "moreTeams": false
+          },
+          {
+            "name": null,
+            "teams": [],
+            "moreTeams": false
+          },
+          {
+            "name": null,
+            "teams": [
+              null
+            ],
+            "moreTeams": false
+          }
+        ]
+      }
+    },
+    {
+      "case": "search that finds nobody",
+      "status": 200,
+      "body": {
+        "list": "people",
+        "people": []
+      }
+    },
+    {
+      "case": "teams",
+      "status": 200,
+      "body": {
+        "list": "teams",
+        "teams": [
+          {
+            "name": "Five"
+          },
+          {
+            "name": "Four"
+          },
+          {
+            "name": "One"
+          },
+          {
+            "name": "Six"
+          },
+          {
+            "name": "Three"
+          },
+          {
+            "name": "Two"
+          },
+          {
+            "name": null
+          }
+        ]
+      }
+    },
+    {
+      "case": "token without the scope",
+      "status": 403,
+      "body": {
+        "error": "insufficient_scope"
+      }
+    },
+    {
+      "case": "too many people",
+      "status": 503,
+      "body": {
+        "error": "directory_too_large"
+      }
+    }
+  ]
+}

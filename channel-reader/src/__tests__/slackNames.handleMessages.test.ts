@@ -6,9 +6,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { namesReader } from './fixtures/slackNamesReader'
 import {
+  CHANNEL_ID,
   NAME_CLIENT,
   READ_CLIENT,
   channel,
+  platformError,
   slackWorkspace,
   user,
 } from './fixtures/slackNamesWorkspace'
@@ -65,6 +67,26 @@ describe('the names of a forwarded Slack message', () => {
     }
   )
 
+  it.each(['here', 'channel', 'everyone'])(
+    '<!%s> is shown as people see it and is no one on the list',
+    async code => {
+      const { deliver } = await namesReader()
+
+      const alone = (await deliver({ ...DIRECT_MESSAGE, content: `<!${code}> hello` }))!
+      expect(alone.content).toBe(`<!${code}> hello`)
+      expect(alone.readableContent).toBe(`@${code} hello`)
+      expect(alone).not.toHaveProperty('mentions')
+
+      const beside = (await deliver({
+        ...DIRECT_MESSAGE,
+        content: `<!${code}> ask <@U0PERSON002>`,
+      }))!
+      expect(beside.readableContent).toBe(`@${code} ask @Bo`)
+      expect(beside.mentions).toEqual([{ kind: 'person', text: '@Bo' }])
+      expect(slackWorkspace.asked('users.info')).toEqual([SENDER_ID, 'U0PERSON002'])
+    }
+  )
+
   it('a text without mentions is sent once', async () => {
     const { deliver } = await namesReader()
     const message = (await deliver({ ...DIRECT_MESSAGE, content: 'hello, U0PERSON002' }))!
@@ -80,12 +102,59 @@ describe('the names of a forwarded Slack message', () => {
     const message = (await deliver({
       mentionedTargetBot: false,
       threadTs: null,
-      content: 'see <#C0FIXTURE>',
+      content: 'see <#C0PRIVATE01> from <#C0FIXTURE>',
     }))!
     expect(message.senderName).toBe('Ana López')
-    expect(message.readableContent).toBe('see a private channel')
-    expect(message).not.toHaveProperty('mentions')
+    expect(message.readableContent).toBe('see a private channel from #board-only')
+    expect(message.mentions).toEqual([
+      { kind: 'channel', text: 'a private channel' },
+      { kind: 'channel', text: '#board-only' },
+    ])
     expect(message).not.toHaveProperty('channelContext')
+  })
+
+  const conversation = (flags: Record<string, unknown>) => async (id: string) => {
+    const answer = channel(id, 'room')
+    return { ...answer, channel: { ...answer.channel, ...flags } }
+  }
+  it.each([
+    ['a public channel', conversation({}), { kind: 'channel', name: 'room' }],
+    ['a private channel', conversation({ is_private: true }), { kind: 'channel', name: 'room' }],
+    [
+      'a group direct message, without the name Slack gives it',
+      conversation({ name: 'mpdm-ana--bo--evenfire-1', is_private: true, is_mpim: true }),
+      { kind: 'group_direct' },
+    ],
+  ])('says that a message was sent in %s', async (_name, channelsInfo, expected) => {
+    slackWorkspace.channelsInfo = channelsInfo
+    const { deliver } = await namesReader()
+    for (const mentionedTargetBot of [false, true]) {
+      const message = (await deliver({ mentionedTargetBot, content: 'hello' }))!
+      expect(message.channelConversation).toEqual(expected)
+      expect(JSON.stringify(message.channelConversation)).not.toContain('mpdm')
+    }
+    expect(slackWorkspace.asked('conversations.info')).toEqual([CHANNEL_ID])
+  })
+
+  it.each([
+    ['has no name', conversation({ name: undefined })],
+    ['is not found', () => Promise.reject(platformError('channel_not_found'))],
+    ['is not answered about', () => Promise.reject(platformError('missing_scope'))],
+  ])('says nothing about a channel that %s', async (_name, channelsInfo) => {
+    slackWorkspace.channelsInfo = channelsInfo
+    const { deliver } = await namesReader()
+    const message = (await deliver({ mentionedTargetBot: false, content: 'hello' }))!
+    expect(message.senderName).toBe('Ana López')
+    expect(message).not.toHaveProperty('channelConversation')
+    expect(slackWorkspace.asked('conversations.info')).toEqual([CHANNEL_ID])
+  })
+
+  it('a 1:1 direct message is known without a call', async () => {
+    const { deliver } = await namesReader()
+    const message = (await deliver({ ...DIRECT_MESSAGE, content: 'hello' }))!
+    expect(message.channelConversation).toEqual({ kind: 'direct' })
+    expect(slackWorkspace.asked('users.info')).toEqual([SENDER_ID])
+    expect(slackWorkspace.asked('conversations.info')).toEqual([])
   })
 
   it('60 mentions make 50 users.info calls, the sender first', async () => {

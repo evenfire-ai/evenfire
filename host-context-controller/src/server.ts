@@ -30,6 +30,7 @@ const readinessLog = hccLogger.child({ module: 'readiness' })
 const MCP_SELECTOR_RE = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/
 const MCP_REQUEST_BODY_LIMIT = 1024
 const mcpApiLog = hccLogger.child({ module: 'mcp-host-api' })
+const serverLog = hccLogger.child({ module: 'http-server' })
 type McpHostApiAction = 'inventory' | 'credential'
 
 type RateLimitEntry = { windowStartMs: number; count: number }
@@ -449,9 +450,9 @@ export class ContextMapperServer {
     if (!principal || !this.mcpAuthorization) return
     if (!this.enforceMcpRateLimit(principal, 'inventory', res)) return
     try {
-      const servers = await this.mcpAuthorization.listServers(principal)
+      const inventory = await this.mcpAuthorization.readInventory(principal)
       mcpHostApiRequestsTotal.inc({ action: 'inventory', outcome: 'success', reason: 'ok' }, 1)
-      this.sendProtectedJson(res, 200, { servers, timestamp: new Date().toISOString() })
+      this.sendProtectedJson(res, 200, { ...inventory, timestamp: new Date().toISOString() })
     } catch (error) {
       this.sendMcpAuthorizationError(res, error, 'inventory')
     }
@@ -593,7 +594,7 @@ export class ContextMapperServer {
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => {
         this.handleRequest(req, res).catch(err => {
-          console.error('[Server] Request handler failed:', err)
+          serverLog.error('request handler failed', { err })
           if (!res.headersSent) {
             this.sendJson(res, 500, {
               error: 'Internal Server Error',
@@ -606,22 +607,23 @@ export class ContextMapperServer {
       })
 
       this.server.on('error', err => {
-        console.error('[Server] Error:', err)
+        serverLog.error('HTTP server error', { err })
         reject(err)
       })
 
       this.server.listen(this.port, () => {
-        console.log(`[Server] Context Mapper listening on port ${this.port}`)
-        console.log(`[Server] Endpoints:`)
-        console.log(`[Server]   GET / - API information`)
-        console.log(`[Server]   GET /health - Health check`)
-        console.log(`[Server]   GET /ready - Readiness check`)
-        console.log(`[Server]   GET /api/v1/mcpservers - List all McpServers`)
-        console.log(`[Server]   GET /api/v2/hosts/self/mcpservers - Host-scoped MCP inventory`)
-        console.log(
-          `[Server]   POST /api/v2/hosts/self/mcpservers/credential - Host-scoped MCP credential`
-        )
-        console.log(`[Server]   GET /api/v1/desktop/:hostRef - Desktop status`)
+        serverLog.info('Context Mapper listening', {
+          port: this.port,
+          endpoints: [
+            'GET / - API information',
+            'GET /health - Health check',
+            'GET /ready - Readiness check',
+            'GET /api/v1/mcpservers - List all McpServers',
+            'GET /api/v2/hosts/self/mcpservers - Host-scoped MCP inventory',
+            'POST /api/v2/hosts/self/mcpservers/credential - Host-scoped MCP credential',
+            'GET /api/v1/desktop/:hostRef - Desktop status',
+          ],
+        })
         resolve()
       })
     })
@@ -670,7 +672,7 @@ export class ContextMapperServer {
     res: http.ServerResponse,
     url: URL
   ): Promise<void> {
-    console.log(`[Server] GET /api/v1/mcpservers`)
+    serverLog.info('GET /api/v1/mcpservers')
 
     const servers = this.provider.getAllServerInfos().map(server => ({
       name: server.name,
@@ -737,7 +739,7 @@ export class ContextMapperServer {
     return new Promise(resolve => {
       if (activeServer) {
         activeServer.close(() => {
-          console.log('[Server] Context Mapper stopped')
+          serverLog.info('Context Mapper stopped')
           resolve()
         })
       } else {

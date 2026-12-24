@@ -57,6 +57,13 @@ export const GFS_DOWNLOAD_REGISTERED_WHEN =
 export const GFS_UPLOAD_REGISTERED_WHEN =
   'By default it never asks, and it is registered only where the Host has a GFS download store and the agent holds gfs.write.'
 
+/**
+ * Derived from `channelType` and `workflowTools` only: the sender resolves to a
+ * person through the workflow gateway, so a Host without it has no directory.
+ */
+export const CHANNEL_DIRECTORY_REGISTERED_WHEN =
+  'By default it never asks, and it is registered only in Slack and Teams tasks of a sender who is linked to a person.'
+
 export const APPROVAL_TOOL_CATALOG: ReadonlyArray<ApprovalToolCatalogEntry> = [
   { name: 'browser_click', asks: 'never' },
   { name: 'browser_get_content', asks: 'never' },
@@ -65,6 +72,11 @@ export const APPROVAL_TOOL_CATALOG: ReadonlyArray<ApprovalToolCatalogEntry> = [
   { name: 'browser_screenshot', asks: 'never' },
   { name: 'browser_type', asks: 'never' },
   { name: 'clerum__attachment_read', asks: 'never' },
+  {
+    name: 'clerum__channel_directory',
+    asks: 'never',
+    registeredWhen: CHANNEL_DIRECTORY_REGISTERED_WHEN,
+  },
   { name: 'clerum__context_files_list', asks: 'never' },
   { name: 'clerum__context_files_read', asks: 'never' },
   { name: 'clerum__document_read', asks: 'never' },

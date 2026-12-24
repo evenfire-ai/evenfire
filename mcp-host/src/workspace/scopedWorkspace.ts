@@ -26,8 +26,8 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import type { IncomingMessage } from '../server/types'
-import type { Workspace } from './service'
-import { WorkspaceService } from './service'
+import type { AssembledSystemPrompt, Workspace } from './service'
+import { WorkspaceService, identityPromptSections } from './service'
 import type { SearchResult, WorkspaceEntry } from './types'
 import { deriveUserKeyFromSessionKey, deriveUserKeyFromSource } from './userKey'
 
@@ -175,20 +175,9 @@ export class ScopedWorkspace implements Workspace {
    * daily logs. Mirrors `WorkspaceService.assembleSystemPrompt` but reads each
    * section from the correct backing instance.
    */
-  async assembleSystemPrompt(): Promise<string> {
-    const parts: string[] = []
-    const identityFiles: [string, string][] = [
-      ['AGENTS.md', '## Agent Instructions'],
-      ['SOUL.md', '## Core Values'],
-      ['USER.md', '## User Context'],
-      ['IDENTITY.md', '## Identity'],
-    ]
-    for (const [filePath, header] of identityFiles) {
-      const content = await this.collective.read(filePath)
-      if (content && content.trim().length > 0) {
-        parts.push(`${header}\n\n${content.trim()}`)
-      }
-    }
+  async assembleSystemPrompt(): Promise<AssembledSystemPrompt> {
+    const identityFiles = await this.collective.readIdentityFiles()
+    const parts = identityPromptSections(identityFiles)
     const today = new Date().toISOString().slice(0, 10)
     const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10)
     for (const [date, label] of [
@@ -200,7 +189,7 @@ export class ScopedWorkspace implements Workspace {
         parts.push(`## ${label}\n\n${content.trim()}`)
       }
     }
-    return parts.join('\n\n---\n\n')
+    return { prompt: parts.join('\n\n---\n\n'), identityFiles }
   }
 
   // ── Listing / search (user tree ∪ collective whitelist) ─────────────────────

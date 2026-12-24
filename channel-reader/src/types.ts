@@ -7,6 +7,7 @@ import type {
   SlackContextUserAccount,
 } from './slackContextRead'
 import type {
+  SlackConversation,
   SlackMention,
   SlackNameFacts,
   SlackNameRequest,
@@ -367,13 +368,18 @@ export interface Message {
   channelContext?: SlackChannelContextV1
   /**
    * Slack only: the sender's label; when it differs from `content`, that text
-   * with its mentions replaced by names; and what each mention shown by name
-   * is, when there is one. Sent to mcp-host beside `sender` and `content`,
+   * with its mentions replaced by names; and what each replaced mention is,
+   * when there is one. Sent to mcp-host beside `sender` and `content`,
    * which stay as Slack sent them.
    */
   senderName?: string
   readableContent?: string
   mentions?: SlackMention[]
+  /**
+   * Slack only: the conversation the message was sent in, sent to mcp-host.
+   * Absent when Slack did not say it.
+   */
+  channelConversation?: SlackConversation
   /**
    * Telegram only: the forum topic the message was sent in, which is its
    * `message_thread_id` when `is_topic_message` is true. Absent for every

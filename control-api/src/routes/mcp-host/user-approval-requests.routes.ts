@@ -8,6 +8,8 @@ import {
   createRateLimitEnforcer,
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
+import { readChannelDirectory } from '../../services/channelDirectory.js'
+import { parseChannelDirectoryQuery } from '../../services/channelDirectoryPage.js'
 import type { CommunicationChannelAccessRefusal } from '../../services/communicationChannelAccess.js'
 import {
   createCommunicationChannelOwnerCache,
@@ -17,7 +19,12 @@ import {
 } from '../../services/communicationChannelReader.js'
 import { isExcludedTelegramAccount } from '../../services/externalChannelExclusions.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
-import { externalChannelMediumAdapterFor } from '../../services/externalChannelMediumAdapters.js'
+import {
+  type ChannelResource,
+  type ExternalChannelMedium,
+  externalChannelMediumAdapterFor,
+} from '../../services/externalChannelMediumAdapters.js'
+import { buildExternalChannelProfile } from '../../services/externalChannelProfile.js'
 import {
   parseRefusedMessageCopy,
   recordRefusedMessage,
@@ -29,6 +36,7 @@ import {
   normalizeNotificationDeliveryMedium,
   resolvePendingWorkflowApprovalDelivery,
 } from '../../services/notificationDeliveryQueueService.js'
+import { extractK8sStatus } from '../../services/resourceServiceHelpers.js'
 import { classifySlackContextSenders } from '../../services/slackContextSenders.js'
 import type { DirectRunAttributionBindingService } from '../../services/tracing/directRunAttributionBindingService.js'
 import {
@@ -583,6 +591,16 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceCodeConfirmHost = (req: Request, res: Response, callerKey: string) =>
     enforceCodeConfirmHostRateLimit(req, res, `code-confirm-host:${callerKey}`)
+  // The channel directory has its own bucket, so an agent that keeps asking for
+  // pages cannot stop the sender checks and notifications of its Host. A page
+  // holds personal data, so a request that cannot be counted is refused.
+  const enforceChannelDirectoryRateLimit = createRateLimitEnforcer({
+    bucketType: 'mcp_host_workflow_approval_channel_directory',
+    maxPerMinute: config.approvalRlChannelDirectoryPerMin,
+    onBackendUnavailable: 'closed',
+  })
+  const enforceChannelDirectory = (req: Request, res: Response, callerKey: string) =>
+    enforceChannelDirectoryRateLimit(req, res, `channel-directory:${callerKey}`)
   // Link-session code confirm attempts, counted per sender in a channel through
   // one caller in PostgreSQL only: a request that cannot be counted is refused.
   const enforceLinkSessionConfirmAttempts = createRateLimitEnforcer({
@@ -1076,6 +1094,8 @@ export function createUserApprovalRequestsRoutes(
           // resolveExternalChannelSender. Telegram keeps the account lookup here.
           const adapter = externalChannelMediumAdapterFor(medium)
           let resolvedUserId: string
+          // What the profile describes, for a medium with an adapter.
+          let external: { medium: ExternalChannelMedium; channel: ChannelResource } | null = null
           if (adapter) {
             const resolved = await resolveExternalChannelSender(
               {
@@ -1100,6 +1120,7 @@ export function createUserApprovalRequestsRoutes(
               )
             }
             resolvedUserId = resolved.userId
+            external = { medium: adapter.medium, channel: resolved.channel }
           } else {
             // Resolve the account by provider identity first. The current channel,
             // bot binding, and user access are enforced below against providerTarget;
@@ -1180,6 +1201,13 @@ export function createUserApprovalRequestsRoutes(
             return res.status(403).json({ error: 'trace_binding_host_mismatch' })
           }
 
+          if (external && isPlainObject(req.body) && req.body.includeChannelProfile === true) {
+            const channelProfile = await buildExternalChannelProfile({
+              ...external,
+              userId: resolvedUserId,
+            })
+            return res.status(200).json({ userId: resolvedUserId, channelProfile })
+          }
           return res.status(200).json({ userId: resolvedUserId })
         } catch (err) {
           next(err)
@@ -1226,6 +1254,75 @@ export function createUserApprovalRequestsRoutes(
           return res.status(200).json(result.answer)
         } catch (err) {
           next(err)
+        }
+      })()
+    }
+  )
+
+  // Who can use a Slack or Teams channel, for a person who can use it now. It
+  // only reads: no link is rechecked or written and no provider is called.
+  // After the body, every refusal has one status and body, so the answer does
+  // not say whether the Host, the channel, the link or the access failed.
+  router.post(
+    '/workflow-approval-mediums/channel-directory',
+    mcpHostHttpMetrics('mcp_host_workflow_approval_medium_channel_directory'),
+    (req, res, next) => {
+      void (async () => {
+        try {
+          const caller = requireMcpHostControlWorkflowCaller(req, res)
+          if (!caller) return
+          if (!requireMcpHostControlScope(caller, res, 'workflow:approval:resolve')) return
+          const callerKey = getMcpHostCallerKey(caller.claims)
+          if (!(await enforceChannelDirectory(req, res, callerKey))) return
+
+          const body = requestBodyRecord(req.body)
+          const parsedIdentity = parseProviderIdentityFromBody(body)
+          const admittedUserId = nullableString(body.admittedUserId)?.toLowerCase() ?? ''
+          if (!parsedIdentity.ok || !UUID_RE.test(admittedUserId)) {
+            return res.status(400).json({ error: 'invalid_directory_query' })
+          }
+          const { identity } = parsedIdentity
+          const channel = {
+            hostRef: identity.providerTarget?.hostRef ?? '',
+            namespace: identity.providerTarget?.communicationChannelNamespace ?? '',
+            name: identity.providerTarget?.communicationChannelName ?? '',
+          }
+          const communicationChannelRef = `${channel.namespace}/${channel.name}`
+          const query = parseChannelDirectoryQuery(body, communicationChannelRef)
+          if (!query) return res.status(400).json({ error: 'invalid_directory_query' })
+
+          const adapter = externalChannelMediumAdapterFor(identity.medium)
+          if (
+            !adapter ||
+            !channel.hostRef ||
+            !caller.claims.hostRefs.includes(channel.hostRef) ||
+            !(await hostOwnsCommunicationChannel({
+              gateway,
+              hostRef: channel.hostRef,
+              communicationChannelRef,
+            }))
+          ) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+
+          const result = await readChannelDirectory(
+            { adapter, identity, admittedUserId, channel, query },
+            { gateway }
+          )
+          if (!result.ok) return res.status(result.status).json({ error: result.error })
+          return res.status(200).json(result.answer)
+        } catch (err) {
+          // Every refusal is answered above, so a 4xx on an error is one the
+          // cluster gave to this service. The error handler would forward it,
+          // and a 403 would read as a refusal of the person who asked.
+          const clusterStatus = extractK8sStatus(err)
+          next(
+            clusterStatus !== null && clusterStatus >= 400 && clusterStatus < 500
+              ? new Error(`channel directory cluster read failed with status ${clusterStatus}`, {
+                  cause: err,
+                })
+              : err
+          )
         }
       })()
     }
