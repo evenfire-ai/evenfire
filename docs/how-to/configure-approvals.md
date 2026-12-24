@@ -763,15 +763,15 @@ that per-tool overrides the cluster default set no longer apply. Copy a
 stricter `CLERUM_APPROVAL_CONFIG` into the Host first (see
 [Other things to know](#other-things-to-know)).
 
-**Known limit: a raise from Manual elsewhere.** **Set to Manual now** waits
-for a save of this card in the same browser tab that raises something (see
-[Set to Manual now](#set-to-manual-now)). It does not wait for one in another
-browser tab or by another admin, or for one whose request this browser gave
-up on. If that card was opened while the highest mode was Manual, and the
-button then finds Manual and writes nothing, that save can still raise the
-highest mode afterwards: nothing changed on the agent in between, so it is
-accepted. Its dialog listed the raise from Manual, and the audit line records
-it. Press the button again after such a save.
+**Known limit: a raise from Manual elsewhere.** **Set to Manual now** stops a
+save of this card that the same page sent, even one that got no answer (see
+[Set to Manual now](#set-to-manual-now)). It does not know of one sent from
+another browser tab, by another admin, or by this page before a reload. If
+that card was opened while the highest mode was Manual, and the button then
+finds Manual and writes nothing, that save can still raise the highest mode
+afterwards: nothing changed on the agent in between, so it is accepted. Its
+dialog listed the raise from Manual, and the audit line records it. Press the
+button again after such a save.
 
 ### Set to Manual now
 
@@ -782,13 +782,13 @@ agent's settings. It reads the Host, and if the stored ceiling is already
 nothing. A block with no `modeCeiling` is not Manual: its Telegram, Slack and
 Teams sessions run at Allow all, so the button writes `manual` there too.
 
-If a save of the **Modes and channels** card on the same page raises a
-setting and its write is still on its way when the button reads Manual, the
-button does not report "It was already Manual". It waits for that save and
-reads again, and writes `manual` over a raise that landed. If its 20 seconds
-end first, the page says "Manual may not hold: a save from this page was
-still in flight. Press again." A save from another browser tab or another
-admin is not waited for (see the known limit in
+If a save of the **Modes and channels** card on the same page raised a
+setting, and the Host has not changed since that save read it, the button
+does not report "It was already Manual". It writes `manual` at the version it
+read, so a write of that save that is still on its way, or that got no
+answer, is refused. The page then reads "Manual is saved." If that save lands
+first, the button reads again and writes `manual` over it. A save from
+another browser tab or another admin is not covered (see the known limit in
 [Modes and channels](#modes-and-channels)).
 
 When the button saves Manual, or finds it, while the card on the same page is
@@ -797,8 +797,8 @@ the card says "Highest mode was set to Manual just now." (or "Highest mode is
 Manual."). The rest of your draft stays. A card save that raises something
 and has not sent its write yet stops: '"Set to Manual now" ran during this
 save, so nothing was saved. Check the result above, then save again.' The
-draft is kept. One whose write is already on its way is waited
-for, as above.
+draft is kept. One whose write is already on its way is refused by the
+button's own write, or overwritten by it, as above.
 
 On a Host with no `spec.approval`, Telegram, Slack and Teams sessions run at
 Allow all, so the button writes there too: it creates the approval block

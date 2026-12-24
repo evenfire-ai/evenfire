@@ -26,15 +26,11 @@ import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import { HostApprovalsTab } from '../../components/HostApprovalsTab'
-import { OffSwitch } from '../../components/HostApprovalsTab/OffSwitch'
 import {
   CREATED_BLOCK_TEXT,
   MERGE_PATCH_CAVEAT,
   OLDER_CRD_HINT_TEXT,
-  offSwitchContinuationToast,
-  offSwitchFailedToast,
 } from '../../components/HostApprovalsTab/constants'
-import type { FailedOffSwitch } from '../../components/HostApprovalsTab/types'
 import { ToastProvider } from '../../components/Toast'
 import {
   REQUEST_TIMED_OUT_MESSAGE,
@@ -42,14 +38,17 @@ import {
   getHost,
   setControlUIReadPrincipal,
 } from '../../lib/api'
+import { approvalBlockOf, cardSettingsOf } from '../../lib/approvalEffective'
+import { cardLooseningLines } from '../../lib/approvalLoosening'
 import { neverAskTools } from '../../lib/approvalToolCatalog'
 import { subscribeHostChanged } from '../../lib/hostApprovalDisplay'
 import {
   APPROVAL_LOWERED_SENTENCE,
   APPROVAL_UNCHECKED_SENTENCE,
-  IN_FLIGHT_RAISE_MESSAGE,
   __setApprovalClockForTests,
+  buildSettingsBlock,
   isSettingManual,
+  saveSettings,
 } from '../../lib/hostApprovalSave'
 import { subscribeRootToast } from '../../lib/rootToast'
 import {
@@ -352,6 +351,35 @@ async function runSwitchBackoffs(): Promise<void> {
       if (isSettingManual('foo') && timers.length === 1) clock.advance(timers[0].remaining)
     })
   }
+}
+
+/**
+ * A card save of this page that raises foo's highest mode to Auto, whose PUT
+ * control-api never takes or answers: its 10 s timer ends it.
+ */
+async function sendUnansweredRaise(fake: FakeControlApi): Promise<void> {
+  const stored = fake.stored('foo')
+  const block = approvalBlockOf(stored)
+  const base = { block, blockExists: true, generation: stored.metadata.generation }
+  const { channels } = cardSettingsOf(block)
+  const draft = { highestMode: 'auto', policy: 'channel_users', channels } as const
+  const put = fake.hold({ method: 'PUT', path: FOO })
+  await act(async () => {
+    const saving = saveSettings({
+      host: 'foo',
+      base,
+      draft,
+      confirmedLines: cardLooseningLines({
+        before: block,
+        after: buildSettingsBlock(block, base, draft),
+      }),
+      switchMark: { runningAtSave: false, startedAtSave: 0 },
+    })
+    await put.arrived
+    put.hang()
+    clock.advance(10_000)
+    expect(await saving).toMatchObject({ kind: 'maybe' })
+  })
 }
 
 let clock: VirtualClock
@@ -1003,34 +1031,40 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it('the in-flight failure (B1g, D5w): its message is the whole failure text, with the command; its toasts drop the lead and keep the command', () => {
-      // The outcome a run gets when its budget ends while it waits for a raise
-      // of this page (lib test "wait timeout"). The card that sends such a
-      // raise lands in a later task, so the tab is shown that outcome.
-      const failed: FailedOffSwitch = {
-        kind: 'failed',
-        message: IN_FLIGHT_RAISE_MESSAGE,
-        fallback: fallback('mcp-host', 'foo'),
-        mayHaveSaved: false,
-      }
-      const view = render(<OffSwitch host="foo" result={failed} onSetManual={() => {}} />)
+    it.each([
+      ['every PUT unanswered', 'hang', mayHaveSavedText(REQUEST_TIMED_OUT_MESSAGE)],
+      ['a 403', 'refuse', failedText(clientMessage(PUT_403))],
+    ] as const)(
+      'Manual read at the version of a raise of this page that got no answer, and a write that fails (%s): a failure, never "already"',
+      async (_name, end, expected) => {
+        const fake = tabFake({ modeCeiling: 'manual' })
+        const tab = renderApprovalsTab({ fake, host: 'foo' })
+        await approvalSettingsDriver()
+        await sendUnansweredRaise(fake)
+        for (let nth = 1; nth <= 6; nth += 1) {
+          const put = fake.hold({ method: 'PUT', path: FOO, nth })
+          void put.arrived.then(() => {
+            if (end === 'hang') put.hang()
+            else put.respondWith(PUT_403.status, PUT_403.body)
+          })
+        }
+        await clickSetToManual()
+        for (let timer = 0; end === 'hang' && timer < 12 && isSettingManual('foo'); timer += 1) {
+          await runNextSwitchTimer(fake)
+        }
+        await waitFor(() => expect(offSwitchResult()).not.toBeNull())
 
-      expect(offSwitchResult()).toHaveAttribute('role', 'alert')
-      expect(resultParagraphs()).toEqual([IN_FLIGHT_RAISE_MESSAGE, FALLBACK_INTRO])
-      expect(fallbackShown()).toBe(fallback('mcp-host', 'foo'))
-      expect(text(offSwitchResult())).not.toContain('Manual was not saved')
-      // In the tab that ran it, the failure's toast is the same text.
-      expect(offSwitchFailedToast(failed)).toEqual({
-        message: IN_FLIGHT_RAISE_MESSAGE,
-        options: { tone: 'error', durationMs: 8_000 },
-      })
-      // After the tab was left: the agent, the message and the command.
-      expect(offSwitchContinuationToast('foo', failed, null)).toEqual({
-        message: `For agent foo: ${IN_FLIGHT_RAISE_MESSAGE} ${FALLBACK_INTRO} ${fallback('mcp-host', 'foo')}`,
-        options: { tone: 'error', durationMs: 30_000 },
-      })
-      view.unmount()
-    })
+        expect(resultParagraphs()).toEqual([expected, FALLBACK_INTRO])
+        expect(fallbackShown()).toBe(fallback('mcp-host', 'foo'))
+        expect(tab.toasts('error'), 'the root toast').toEqual([expected])
+        const [raise, ...puts] = writes(fake)
+        expect(puts.length, "the switch's PUTs").toBeGreaterThan(0)
+        expect(puts.map(entry => [entry.versionSent, sentApproval(entry)])).toEqual(
+          puts.map(() => [raise.versionSent, { modeCeiling: 'manual' }])
+        )
+        tab.unmount()
+      }
+    )
 
     it("the fallback names the namespace the tab loaded when the switch's read failed", async () => {
       const host = seedHost('foo', { approval: { modeCeiling: 'auto' } })

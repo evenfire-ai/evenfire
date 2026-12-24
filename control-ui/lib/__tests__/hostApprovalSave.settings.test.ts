@@ -16,8 +16,6 @@
  * confirmed, unless the test says otherwise.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import {
   type VirtualClock,
@@ -52,22 +50,11 @@ import {
   buildSettingsBlock,
   draftSettings,
   isSettingManual,
-  raisingSavesInFlight,
   saveSettings,
   saveTools,
   setManualNow,
   switchRunsStarted,
-  waitForRaisingSaves,
 } from '../hostApprovalSave'
-
-// clerumErrorHandler's production 500, which it answers for any unexpected
-// error (control-api/test/fixtures/wire, recorded on a /detail read).
-const CONTROL_API_500 = JSON.parse(
-  readFileSync(
-    resolve(__dirname, '../../../control-api/test/fixtures/wire/host-detail-500.wire.json'),
-    'utf8'
-  )
-) as { status: number; body: unknown }
 
 // Spec §6.4 steps 8 and 13, which the card's steps 8 and 13 reuse, verbatim.
 const GAVE_UP = 'The agent kept changing while saving. Try again.'
@@ -575,130 +562,6 @@ describe('Modes and channels save (spec §6.9)', () => {
       expect(await run, 'the run read Manual').toMatchObject({ kind: 'already' })
     })
 
-    it('in-flight count (§6.3 B1): a raise counts from its PUT until the answer; waits time out at their deadline on the clock, or settle at 0', async () => {
-      const fake = createSectionFake({ modeCeiling: 'manual' })
-      const base = baseOf(fake)
-      // Off 0, so a deadline on the clock differs from a delay.
-      clock.advance(1_000)
-      const put = fake.hold({ method: 'PUT', path: FOO_PATH })
-      const saving = saveSettings(
-        cardSave(
-          base,
-          draftFrom(base, d => {
-            d.highestMode = 'auto'
-          })
-        )
-      )
-      await put.arrived
-      expect(raisingSavesInFlight('foo'), 'while the PUT is held').toBe(1)
-      expect(raisingSavesInFlight('bar'), 'another agent').toBe(0)
-      const atDeadline = track(waitForRaisingSaves('foo', clock, clock.now()))
-      await flush()
-      expect(atDeadline.settled, 'a wait at its deadline ends at once').toBe(true)
-      expect(await atDeadline.promise).toBe('timeout')
-      const timingOut = track(waitForRaisingSaves('foo', clock, 3_000))
-      clock.advance(1_999)
-      await flush()
-      expect(timingOut.settled, 'before its deadline').toBe(false)
-      clock.advance(1)
-      expect(await timingOut.promise).toBe('timeout')
-      const waiting = track(waitForRaisingSaves('foo', clock, clock.now() + 20_000))
-      await flush()
-      expect(waiting.settled, 'while the PUT is held').toBe(false)
-      put.deliverNow()
-      const outcome = await saving
-
-      expect(outcome).toMatchObject({ kind: 'saved', via: 'response' })
-      expect(raisingSavesInFlight('foo'), 'after the answer').toBe(0)
-      expect(await waiting.promise).toBe('settled')
-      expect(clock.pending(), "timers left: the wait's own was cleared").toBe(0)
-      expect(await waitForRaisingSaves('foo', clock, clock.now()), 'none in flight').toBe('settled')
-    })
-
-    it('in-flight count: after a PUT with no answer, the raise counts until its step-13 re-read settles, and a wait then settles', async () => {
-      const fake = createSectionFake({ modeCeiling: 'manual' })
-      const base = baseOf(fake)
-      const put = fake.hold({ method: 'PUT', path: FOO_PATH })
-      const reread = fake.hold({ method: 'GET', path: FOO_PATH, nth: 2 })
-      const saving = saveSettings(
-        cardSave(
-          base,
-          draftFrom(base, d => {
-            d.highestMode = 'auto'
-          })
-        )
-      )
-      await put.arrived
-      const waiting = track(waitForRaisingSaves('foo', clock, clock.now() + 20_000))
-      // control-api never applies it, and no answer comes: the 10 s timer ends it.
-      put.hang()
-      clock.advance(10_000)
-      await reread.arrived
-      expect(raisingSavesInFlight('foo'), 'while the re-read is held').toBe(1)
-      await flush()
-      expect(waiting.settled, 'while the re-read is held').toBe(false)
-      reread.deliverNow()
-      const outcome = await saving
-
-      expect(outcome).toEqual({ kind: 'maybe', message: MAYBE })
-      expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[false, false]])
-      expect(raisingSavesInFlight('foo'), 'after the re-read').toBe(0)
-      expect(await waiting.promise).toBe('settled')
-    })
-
-    it("in-flight count: after control-api's 500 on the PUT, the raise counts until its step-13 re-read settles (Task 10 review)", async () => {
-      // Step 13 treats a 5xx like no answer: the write may have landed, so
-      // the switch must still wait for the save through its re-read.
-      const fake = createSectionFake({ modeCeiling: 'manual' })
-      const base = baseOf(fake)
-      const put = fake.hold({ method: 'PUT', path: FOO_PATH })
-      const reread = fake.hold({ method: 'GET', path: FOO_PATH, nth: 2 })
-      const saving = saveSettings(
-        cardSave(
-          base,
-          draftFrom(base, d => {
-            d.highestMode = 'auto'
-          })
-        )
-      )
-      await put.arrived
-      const waiting = track(waitForRaisingSaves('foo', clock, clock.now() + 20_000))
-      put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body)
-      await reread.arrived
-      expect(writes(fake).map(entry => [entry.delivered, entry.response?.status])).toEqual([
-        [true, 500],
-      ])
-      expect(raisingSavesInFlight('foo'), 'while the re-read is held').toBe(1)
-      await flush()
-      expect(waiting.settled, 'while the re-read is held').toBe(false)
-      reread.deliverNow()
-      const outcome = await saving
-
-      expect(outcome).toEqual({ kind: 'maybe', message: MAYBE })
-      expect(raisingSavesInFlight('foo'), 'after the re-read').toBe(0)
-      expect(await waiting.promise).toBe('settled')
-    })
-
-    it('in-flight count partner: a save that raises nothing never counts', async () => {
-      const fake = createSectionFake({ modeCeiling: 'auto' })
-      const base = baseOf(fake)
-      const put = fake.hold({ method: 'PUT', path: FOO_PATH })
-      const saving = saveSettings(
-        cardSave(
-          base,
-          draftFrom(base, d => {
-            d.highestMode = 'manual'
-          })
-        )
-      )
-      await put.arrived
-      expect(raisingSavesInFlight('foo'), 'while its PUT is held').toBe(0)
-      put.deliverNow()
-
-      expect(await saving).toMatchObject({ kind: 'saved', via: 'response' })
-      expect(raisingSavesInFlight('foo')).toBe(0)
-    })
-
     it.each([['the fresh read'], ['the base']])(
       'generation missing: a raise with no metadata.generation on %s ends with the reload message and no PUT; with both, equal, it lands',
       async side => {
@@ -752,7 +615,7 @@ describe('Modes and channels save (spec §6.9)', () => {
       expect(writes(fake), 'PUTs').toEqual([])
     })
 
-    it('switchRunsStarted counts runs, not joined calls, and the test reset clears both counts', async () => {
+    it('switchRunsStarted counts runs, not joined calls', async () => {
       const fake = createSectionFake({ modeCeiling: 'manual' })
       const switchRead = fake.hold({ method: 'GET', path: FOO_PATH })
       const first = setManualNow('foo')
@@ -764,41 +627,41 @@ describe('Modes and channels save (spec §6.9)', () => {
       expect(await first).toMatchObject({ kind: 'already' })
       expect(await setManualNow('foo')).toMatchObject({ kind: 'already' })
       expect(switchRunsStarted('foo'), 'a second run, after the first ended').toBe(2)
+    })
 
-      // A raise in flight when the reset comes. Its Save came after both runs.
+    it('the test reset clears the run count and the raise memory; a save that ends after it throws nothing', async () => {
+      const fake = createSectionFake({ modeCeiling: 'manual' })
+      expect(await setManualNow('foo')).toMatchObject({ kind: 'already' })
+      expect(switchRunsStarted('foo')).toBe(1)
+      // A raise in flight when the reset comes. Its Save came after the run.
       const base = baseOf(fake)
       const draft = draftFrom(base, d => {
         d.highestMode = 'auto'
       })
-      const orphanPut = fake.hold({ method: 'PUT', path: FOO_PATH })
-      const orphan = saveSettings(
-        cardSave(base, draft, { switchMark: { runningAtSave: false, startedAtSave: 2 } })
+      const put = fake.hold({ method: 'PUT', path: FOO_PATH })
+      const saving = saveSettings(
+        cardSave(base, draft, { switchMark: { runningAtSave: false, startedAtSave: 1 } })
       )
-      await orphanPut.arrived
-      expect(raisingSavesInFlight('foo')).toBe(1)
+      await put.arrived
       __resetHostApprovalSaveForTests()
       __setApprovalClockForTests(clock, seededRandom(9))
 
       expect(switchRunsStarted('foo'), 'switch runs after the reset').toBe(0)
-      expect(raisingSavesInFlight('foo'), 'raises in flight after the reset').toBe(0)
+      // The Host is still at the version of the raise, which nothing remembers.
+      expect(await setManualNow('foo')).toMatchObject({ kind: 'already' })
+      expect(reads(fake).at(-1)?.response?.body).toMatchObject({
+        metadata: { resourceVersion: writes(fake)[0].versionSent },
+      })
+      expect(writes(fake), 'the raise only').toHaveLength(1)
 
-      // A save that started before the reset and settles after it does not
-      // touch the count of a save that started after it.
-      const nextPut = fake.hold({ method: 'PUT', path: FOO_PATH })
-      const next = saveSettings(cardSave(base, draft))
-      await nextPut.arrived
-      expect(raisingSavesInFlight('foo'), 'the save after the reset').toBe(1)
-      orphanPut.deliverNow()
-      expect(await orphan).toMatchObject({ kind: 'saved', via: 'response' })
-      expect(raisingSavesInFlight('foo'), 'after the older save settled').toBe(1)
-      nextPut.deliverNow()
-      expect(await next, 'its PUT met the older save, then the base check').toEqual({
+      put.deliverNow()
+      expect(await saving).toEqual({
         kind: 'saved',
         stored: fake.stored('foo'),
-        via: 'reread',
+        via: 'response',
         warnings: [],
       })
-      expect(raisingSavesInFlight('foo')).toBe(0)
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'auto' })
     })
   })
 

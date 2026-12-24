@@ -25,11 +25,12 @@
  * their callers own single-flight, the draft, the dialogs and every message
  * on screen. The switch is single-flight per Host for the whole page, so it
  * keeps the running switches here (step 1); its caller owns the report (step
- * 7). Two page-wide counts per Host keep a card raise and the switch of the
+ * 7). Two page-wide records per Host keep a card raise and the switch of the
  * same browser tab from racing (spec §6.3 B1): the switch runs started, which
- * the card save checks before each PUT (its step 7), and the card saves that
- * raise and have a PUT in flight, which the switch reads as each of its reads
- * is sent, and waits on when that read finds Manual (its step 3).
+ * the card save checks before each PUT (its step 7), and the versions under
+ * the PUTs of card saves that raise. When the switch reads Manual at one of
+ * those versions it writes Manual at that version, so such a PUT can no longer
+ * be stored (its step 3).
  */
 import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import { type HostResource, REQUEST_TIMED_OUT_MESSAGE, apiSend, getHost } from './api'
@@ -81,13 +82,13 @@ const settingManualListeners = new Set<() => void>()
 /** The switch runs started for each Host in this page (`switchRunsStarted`). */
 const switchRunCounts = new Map<string, number>()
 /**
- * The card saves of each Host that raise something and have a PUT in flight
- * (`raisingSavesInFlight`), one token each rather than a number: a save that
- * settles after a test reset then removes nothing a later save counted.
+ * For each Host, the versions under the PUTs that card saves of this page have
+ * sent to raise something. A version stays for the life of the page, whatever
+ * the PUT's answer: one that got no answer can still be stored while the Host
+ * is at its version. All of them are kept, since a PUT sent later can carry an
+ * older version than one sent before it.
  */
-const raisingSaves = new Map<string, Set<symbol>>()
-/** Told once when a Host's raising saves drop to none (`waitForRaisingSaves`). */
-const raisingSavesSettledListeners = new Map<string, Set<() => void>>()
+const raisePutVersions = new Map<string, Set<string>>()
 
 /** The clock and random source the approval protocols run on. */
 export function getApprovalClock(): { clock: ApprovalClock; random: ApprovalRandom } {
@@ -102,12 +103,10 @@ export function __setApprovalClockForTests(clock: ApprovalClock, random: Approva
 
 /**
  * Test-only: restores the real clock and random source, and forgets every
- * running switch, every `subscribeSettingManual` listener, both per-Host
- * counts (the switch runs started and the raising card saves in flight) and
- * every `waitForRaisingSaves` waiting on the second. A run or save already
+ * running switch, every `subscribeSettingManual` listener, the count of switch
+ * runs started and the versions under raising card PUTs. A run or save already
  * started still ends, on the clock it started with, but no longer holds its
- * Host's slot or count, or notifies anyone; a wait already started ends only
- * at its deadline.
+ * Host's slot or notifies anyone.
  */
 export function __resetHostApprovalSaveForTests(): void {
   approvalClock = realApprovalClock
@@ -115,8 +114,7 @@ export function __resetHostApprovalSaveForTests(): void {
   runningSwitches.clear()
   settingManualListeners.clear()
   switchRunCounts.clear()
-  raisingSaves.clear()
-  raisingSavesSettledListeners.clear()
+  raisePutVersions.clear()
 }
 
 /** How long each request of a per-tool save may take before its timer aborts it. */
@@ -1001,66 +999,18 @@ export function switchRunsStarted(host: string): number {
   return switchRunCounts.get(host) ?? 0
 }
 
-/**
- * The card saves of agent `host` in this page that raise something and have
- * a PUT in flight (spec §6.3 B1, "A raise of this tab already sent"): each
- * counts from just before its PUT is sent until that PUT's answer settles,
- * or, when step 13 decides instead (no answer, a 5xx, or a 2xx with no
- * Host), until its re-read settles. A save that raises nothing never counts.
- */
-export function raisingSavesInFlight(host: string): number {
-  return raisingSaves.get(host)?.size ?? 0
+/** Step 7: keeps `version`, the one a card save that raises is about to send its PUT at. */
+function keepRaisePutVersion(host: string, version: string): void {
+  const versions = raisePutVersions.get(host) ?? new Set<string>()
+  raisePutVersions.set(host, versions.add(version))
 }
 
 /**
- * Resolves 'settled' once agent `host` has no raising card save in flight
- * (at once when it has none), or 'timeout' when `clock` reaches `deadlineMs`,
- * a time on that clock, not a delay (at once when it is already there).
+ * Whether a card save of this page sent `host` a raising PUT at `version`. An
+ * undefined version, which no PUT is ever sent at, never matches.
  */
-export function waitForRaisingSaves(
-  host: string,
-  clock: ApprovalClock,
-  deadlineMs: number
-): Promise<'settled' | 'timeout'> {
-  if (raisingSavesInFlight(host) === 0) return Promise.resolve('settled')
-  if (clock.now() >= deadlineMs) return Promise.resolve('timeout')
-  return new Promise(resolve => {
-    const listeners = raisingSavesSettledListeners.get(host) ?? new Set<() => void>()
-    raisingSavesSettledListeners.set(host, listeners)
-    let timer: unknown
-    const settled = () => {
-      clock.clearTimeout(timer)
-      resolve('settled')
-    }
-    timer = clock.setTimeout(() => {
-      listeners.delete(settled)
-      resolve('timeout')
-    }, deadlineMs - clock.now())
-    listeners.add(settled)
-  })
-}
-
-/**
- * Step 7: counts a card save that raises as in flight for `host`, and returns
- * the function that ends that count. The last save of a Host to end settles
- * every `waitForRaisingSaves` waiting on it.
- */
-function countRaisingSave(host: string): () => void {
-  const saves = raisingSaves.get(host) ?? new Set<symbol>()
-  raisingSaves.set(host, saves)
-  const token = Symbol(host)
-  saves.add(token)
-  return () => {
-    // After a test reset, this save's set is no longer the Host's: the reset
-    // already dropped its count.
-    if (raisingSaves.get(host) !== saves) return
-    saves.delete(token)
-    if (saves.size > 0) return
-    raisingSaves.delete(host)
-    const listeners = raisingSavesSettledListeners.get(host)
-    raisingSavesSettledListeners.delete(host)
-    for (const listener of listeners ?? []) listener()
-  }
+function raisePutSentAt(host: string, version: string | undefined): boolean {
+  return version !== undefined && raisePutVersions.get(host)?.has(version) === true
 }
 
 /**
@@ -1135,15 +1085,11 @@ export async function saveSettings(input: SettingsSaveInput): Promise<SettingsSa
     const version = versionOf(fresh)
     if (version === undefined) return { kind: 'error', message: HOST_RELOAD_TO_SAVE_MESSAGE }
     // Step 7, the switch check, right before each PUT of a save that raises.
-    // Nothing awaits between the check, the count and the request leaving.
+    // Nothing awaits between the check, keeping the version and the request
+    // leaving, so a switch run either stops this PUT or knows its version.
     if (raises && switchRanSinceSave(input)) return { kind: 'switch_ran' }
-    const endCount = raises ? countRaisingSave(input.host) : undefined
-    let outcome: SettingsSaveOutcome | 'retry'
-    try {
-      outcome = await putSettings(clock, input, fresh, version, nextBlock)
-    } finally {
-      endCount?.()
-    }
+    if (raises) keepRaisePutVersion(input.host, version)
+    const outcome = await putSettings(clock, input, fresh, version, nextBlock)
     if (outcome !== 'retry') return outcome
   }
   return { kind: 'gave_up', message: GAVE_UP_MESSAGE }
@@ -1171,15 +1117,6 @@ const KUBERNETES_NAME =
   /^(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/
 /** The last error of an attempt whose read, or whose PUT's 2xx answer, held no Host. */
 const NO_HOST_MESSAGE = 'Control API answered without a Host.'
-
-/**
- * Spec §6.3 B1 ("A raise of this tab already sent", row B1g): the failure of
- * a run whose read found Manual while a card save of this page that raises
- * had a PUT in flight, and whose 20 s budget ended before that save settled.
- * The run wrote nothing, and the raise may still land.
- */
-export const IN_FLIGHT_RAISE_MESSAGE =
-  'Manual may not hold: a save from this page was still in flight. Press again.'
 
 /**
  * The failure of a switch whose PUT was answered with an empty `spec.approval`:
@@ -1224,19 +1161,18 @@ export const EMPTY_SETTINGS_STORED_MESSAGE =
  *   another writer stored exactly `{ modeCeiling: 'manual' }` after the lost
  *   answer, it is still true. That is harmless: the block is the one this run
  *   writes, so the card's base takes nothing another writer changed.
- * - `already`: the run's read found the ceiling Manual, and no attempt of
- *   this run may have written. `stored` is that read.
+ * - `already`: the run's read found the ceiling Manual, no attempt of this
+ *   run may have written, and no card save of this page sent a raising PUT at
+ *   that read's version (step 3). `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
  *   is the last error: the client's formatted error of the last request,
  *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, the older-CRD
  *   message (`fieldsUnsupportedMessage`) for control-api's 422
  *   `approval_field_unsupported`, each `field: message` of any other 422,
  *   the step-9 message for a PUT answer that does not hold Manual,
- *   `EMPTY_SETTINGS_STORED_MESSAGE` for one whose `spec.approval` is empty,
- *   "Reload the page to save" for a read with no version, or
- *   `IN_FLIGHT_RAISE_MESSAGE` when the budget ended while the run waited for
- *   this page's raising card saves (step 3, D5w). `fallback` is the first of
- *   these that applies (spec §6.3 B1):
+ *   `EMPTY_SETTINGS_STORED_MESSAGE` for one whose `spec.approval` is empty, or
+ *   "Reload the page to save" for a read with no version. `fallback` is the
+ *   first of these that applies (spec §6.3 B1):
  *   1. null after the older-CRD failure and the empty-settings failure, even
  *      when the run's last read had no block: on such a cluster the JSON
  *      patch stores nothing either, and the merge patch would store an empty
@@ -1267,12 +1203,6 @@ export type OffSwitchOutcome =
 
 /** An attempt the run makes again (step 4), after `retryAfterMs` and a backoff. */
 type OffSwitchRetry = { kind: 'retry'; message: string; retryAfterMs: number }
-
-/**
- * Step 3, D5w: this page's raising card saves settled inside the budget while
- * the run waited, so it reads again at once, with no backoff.
- */
-type OffSwitchReread = { kind: 'reread' }
 
 type OffSwitchRun = {
   host: string
@@ -1392,9 +1322,6 @@ async function offSwitchAttempts(
   const { clock, deadline } = run
   for (let retry = 1; ; ) {
     const result = await offSwitchAttempt(run)
-    // Step 3, D5w: the wait for this page's raising saves ended inside the
-    // budget. The next read starts now; it is no retry, so no backoff.
-    if (result.kind === 'reread') continue
     if (result.kind === 'saved' && run.manifestBefore) {
       return { ...result, manifestBefore: run.manifestBefore }
     }
@@ -1413,18 +1340,9 @@ async function offSwitchAttempts(
   }
 }
 
-/** One attempt (steps 2–5): a fresh read, and a PUT unless it is already Manual. */
-async function offSwitchAttempt(
-  run: OffSwitchRun
-): Promise<OffSwitchOutcome | OffSwitchRetry | OffSwitchReread> {
+/** One attempt (steps 2–5): a fresh read, and a PUT unless step 3 ends the run. */
+async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | OffSwitchRetry> {
   const { clock, host } = run
-  // Step 3, D5w: this page's raising card saves in flight as the read is
-  // sent, not as its answer arrives. control-api can serve this read before
-  // it applies a raise PUT whose answer then reaches the browser first: by
-  // the time this read's answer arrives the count is back to 0, though the
-  // raise landed after what the read shows (B1 Ruling 11). Nothing awaits
-  // between this count and the read leaving.
-  const raisingAtRead = raisingSavesInFlight(host)
   // Step 2: a read of its own; the signal keeps it out of the in-flight GET join.
   const read = await timed(clock, OFF_SWITCH_REQUEST_TIMEOUT_MS, signal =>
     getHost(host, { signal })
@@ -1462,27 +1380,27 @@ async function offSwitchAttempt(
   // uses instead of the cluster default as a whole; the outcome's `created`
   // lets the tab say so. Only a run that sent nothing that may have landed
   // says "already".
-  if (ceilingIsManual(block)) {
-    // A PUT of this run that may have landed fences every raise PUT read
-    // before it: the Host changed since this run's first read, which was not
-    // Manual, so such a raise meets a 409 and its retry stops at the card's
-    // switch check. No wait is needed here.
+  //
+  // A read of Manual ends the run, except at a version this page sent a raising
+  // card PUT at. While the Host is at that version, that PUT can still be
+  // stored, even one whose answer never came. So the run goes on to step 4 and
+  // writes Manual at that version: an accepted PUT moves the version even when
+  // it changes nothing in `spec`, and the raise then meets a 409. This holds
+  // too after a PUT of this run that may have landed: a read still at that
+  // version shows that it has not. At any other version the raise can no
+  // longer be stored.
+  const version = versionOf(fresh)
+  if (ceilingIsManual(block) && !raisePutSentAt(host, version)) {
     if (run.mayHaveWritten) {
       // `created` after a lost answer: only a block that is exactly the one
       // the no-block PUT writes can be this run's own.
       const created = run.lastPutNoBlock && isSwitchBlock(fresh.spec.approval)
       return { kind: 'saved', stored: fresh, warnings: [], created }
     }
-    // D5w (spec §6.3 B1, row B1g): never "already" while a raise of this
-    // page was in flight when the read was sent, or is now. That raise can
-    // land after this read. Wait for it inside the budget, then read again:
-    // a raise that landed is not Manual, and the next attempt writes Manual.
-    if (raisingAtRead > 0 || raisingSavesInFlight(host) > 0) return waitForRaises(run)
     return { kind: 'already', stored: fresh }
   }
 
   // Step 4: the fresh spec with `modeCeiling: manual`, never without this read's version.
-  const version = versionOf(fresh)
   if (version === undefined) return offSwitchFailed(run, HOST_RELOAD_TO_SAVE_MESSAGE)
   const spec = isPlainObject(fresh.spec) ? fresh.spec : {}
   run.lastPutNoBlock = block === undefined
@@ -1582,23 +1500,6 @@ function isSwitchBlock(approval: unknown): boolean {
 /** A raw `spec.approval` that is a block with no key: what a pruned ceiling leaves of the switch's. */
 function isEmptyBlock(approval: unknown): boolean {
   return isPlainObject(approval) && Object.keys(approval).length === 0
-}
-
-/**
- * Step 3, D5w: waits for this page's raising card saves of the run's Host to
- * settle, until the run's deadline. Settled inside the budget, the run reads
- * again. Otherwise it fails with `IN_FLIGHT_RAISE_MESSAGE`: it wrote nothing
- * (a run whose PUT may have landed never waits), so `mayHaveSaved` is false,
- * and its last read showed a block, so the fallback is the JSON patch.
- */
-async function waitForRaises(run: OffSwitchRun): Promise<OffSwitchOutcome | OffSwitchReread> {
-  const waited = await waitForRaisingSaves(run.host, run.clock, run.deadline)
-  // The wait's own timer can fire late (a throttled background tab), after a
-  // raise that settled past the deadline: no read starts after it either.
-  if (waited === 'timeout' || run.clock.now() > run.deadline) {
-    return offSwitchFailed(run, IN_FLIGHT_RAISE_MESSAGE)
-  }
-  return { kind: 'reread' }
 }
 
 /**

@@ -15,7 +15,6 @@ import type {
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   type CardPolicyChoice,
-  IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
   RAISE_GUARD_TOAST,
   SWITCH_RAN_TOAST,
@@ -480,22 +479,11 @@ function olderCrdHint(outcome: FailedOffSwitch): string[] {
 }
 
 /**
- * A run that waited for a raise of this page until its budget ended (spec
- * §6.3 B1, D5w). Its message is the whole failure text: "Manual was not
- * saved." would contradict the ceiling its read found Manual.
- */
-function isInFlightRaise(outcome: FailedOffSwitch): boolean {
-  return outcome.message === IN_FLIGHT_RAISE_MESSAGE
-}
-
-/**
  * A failed switch with its last error, in the tab that ran it, and the
- * older-CRD hint when it has no command. After a wait for a raise of this page
- * that outlasted the budget, the message alone. It names no agent: only a
+ * older-CRD hint when it has no command. It names no agent: only a
  * continuation does.
  */
 export function offSwitchFailedText(outcome: FailedOffSwitch): string {
-  if (isInFlightRaise(outcome)) return outcome.message
   const lead = outcome.mayHaveSaved ? MANUAL_MAY_HAVE_SAVED_TEXT : MANUAL_NOT_SAVED_TEXT
   return [lead, asSentence(outcome.message), ...olderCrdHint(outcome)].join(' ')
 }
@@ -746,9 +734,7 @@ export const SWITCH_TOAST_STILL_RUNNING_TEXT = `${STILL_RUNNING_TEXT}: ${SKIP_TO
  * §6.3 B1), and stays longer than other problems
  * (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`). The older-CRD failure and the
  * empty-settings failure have none (`fallback: null`): on that cluster neither
- * patch stores the ceiling. They carry the older-CRD hint instead. The failure after a wait for a raise of
- * this page reads `For agent <host>: <IN_FLIGHT_RAISE_MESSAGE>`, then the
- * command, with no "Manual was not saved." lead (spec §6.3 B1, D5w).
+ * patch stores the ceiling. They carry the older-CRD hint instead.
  */
 export function offSwitchContinuationToast(
   host: string,
@@ -784,9 +770,6 @@ export function offSwitchContinuationToast(
         tone: 'error',
         durationMs: SWITCH_FAILURE_CONTINUATION_DURATION_MS,
       } as const
-      if (isInFlightRaise(outcome)) {
-        return { message: [`For agent ${host}:`, outcome.message, ...command].join(' '), options }
-      }
       const lead = outcome.mayHaveSaved
         ? `Manual may have been saved for agent ${host}. Reload to check.`
         : `Manual was not saved for agent ${host}.`
