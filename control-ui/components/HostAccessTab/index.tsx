@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { useRouter } from 'next/navigation'
-import { DataTable, DialogShell, TableViewport } from '@clerum/frontend-components'
+import { DataTable, DialogShell, TableStateRow, TableViewport } from '@clerum/frontend-components'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { RowActionsMenu } from '@components/RowActionsMenu'
 import { SelectionDropdown } from '@components/SelectionDropdown'
@@ -114,6 +114,9 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
   const [showAddUser, setShowAddUser] = useState(false)
   const [showAddTeam, setShowAddTeam] = useState(false)
   const [initialLoading, setInitialLoading] = useState(true)
+  // Why the lists could not be read. The table then shows this and Retry: an
+  // empty list would say that nobody has access.
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   // Stays until the list is read or another grant starts: the list on screen is
@@ -181,10 +184,11 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
       setAllTeams(Array.isArray(teamsResult.items) ? teamsResult.items : [])
       setUsersWithAccess(Array.isArray(agentUsersResult.items) ? agentUsersResult.items : [])
       setTeamsWithAccess(Array.isArray(agentTeamsResult.items) ? agentTeamsResult.items : [])
+      setLoadError(null)
     } catch (e) {
       if (!mountedRef.current || requestId !== loadRequestId.current) return
       const message = e instanceof Error ? e.message : 'Failed to load access data'
-      setError(message)
+      setLoadError(message)
       showToast(message, { tone: 'error' })
     } finally {
       if (mountedRef.current && requestId === loadRequestId.current) {
@@ -194,6 +198,9 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
   }, [hostName, loadOpenChannels, showToast])
 
   useEffect(() => {
+    // `loadAccess` keeps the error until a read ends, so Retry keeps the focus.
+    // The error of another agent must not stay.
+    setLoadError(null)
     void loadAccess()
     return () => {
       loadRequestId.current += 1
@@ -481,13 +488,13 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
         type="button"
         className="cu-btn cu-btn--primary cu-btn--sm"
         onClick={openAddAccessDialog}
-        disabled={busy || initialLoading}
+        disabled={busy || initialLoading || loadError !== null}
       >
         {subTab === 'members' ? 'Add member' : 'Add team'}
       </button>
     )
     return () => onActionsChange(null)
-  }, [busy, initialLoading, onActionsChange, subTab])
+  }, [busy, initialLoading, loadError, onActionsChange, subTab])
 
   const addAccessDialogOpen = showAddUser || showAddTeam
   // In the dialog while it is open, so that there is one button to reload.
@@ -533,7 +540,7 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
               type="button"
               className="cu-btn cu-btn--primary cu-btn--sm"
               onClick={openAddAccessDialog}
-              disabled={busy || initialLoading}
+              disabled={busy || initialLoading || loadError !== null}
             >
               {subTab === 'members' ? 'Add member' : 'Add team'}
             </button>
@@ -560,7 +567,24 @@ export function HostAccessTab({ hostName, onActionsChange }: HostAccessTabProps)
               </tr>
             </thead>
             <tbody>
-              {initialLoading ? (
+              {loadError !== null ? (
+                <TableStateRow
+                  colSpan={2}
+                  kind="error"
+                  message={`Who has access could not be loaded: ${loadError}`}
+                  action={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-disabled={initialLoading || undefined}
+                      onClick={initialLoading ? undefined : () => void loadAccess()}
+                    >
+                      {initialLoading ? 'Loading...' : 'Retry'}
+                    </Button>
+                  }
+                />
+              ) : initialLoading ? (
                 [1, 2, 3].map(i => (
                   <tr key={i}>
                     <td>

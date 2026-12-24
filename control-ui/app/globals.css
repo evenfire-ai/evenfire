@@ -5611,6 +5611,7 @@ td.cu-registry-description {
 
 /* Retry while a load runs: disabled with aria-disabled, so it keeps the focus. */
 .cu-host-approvals-tab__error .cu-btn[aria-disabled='true'],
+.cu-access-section .cu-btn[aria-disabled='true'],
 .cu-refusals-days-table .cu-btn[aria-disabled='true'],
 .cu-warning-card .cu-btn[aria-disabled='true'] {
   opacity: 0.45;
