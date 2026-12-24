@@ -1,3 +1,5 @@
+import { SLACK_EMAIL_SCOPE } from './slackEmailPermission'
+
 /**
  * Labels of the refusal reasons, in the order of their columns. A reason
  * without a label is shown as its code, after these.
@@ -8,7 +10,7 @@ export const REFUSAL_REASON_LABELS: ReadonlyMap<string, string> = new Map([
   ['channel_missing', "Not in the channel's list"],
   ['communication_channel_access_denied', 'No access'],
   ['email_lookup_failed', 'Email lookup failed'],
-  ['lookup_permission_missing', 'Email linking is off'],
+  ['lookup_permission_missing', `Missing ${SLACK_EMAIL_SCOPE}`],
   ['communication_channel_not_allowed', 'Conversation not in the channel'],
   ['communication_channel_binding_mismatch', 'Bot handle does not match'],
 ])

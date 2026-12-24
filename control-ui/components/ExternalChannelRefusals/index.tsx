@@ -6,15 +6,19 @@ import { useRouter } from 'next/navigation'
 import { DataTable, TableStateRow, TableViewport } from '@clerum/frontend-components'
 import { DetailPageShell } from '@components/DetailPageShell'
 import { IconBroadcast } from '@components/Sidebar/icons'
+import { SlackEmailPermissionNotice } from '@components/SlackEmailPermissionNotice'
+import { useSlackEmailPermission } from '@components/SlackEmailPermissionNotice/hooks'
 import { TableHeaderRow } from '@components/TableHeaderRow'
 import type { TableHeaderColumn } from '@components/TableHeaderRow/types'
 import { TablePanelHeader } from '@components/TablePanelHeader'
+import { Button } from '@components/ui'
 import {
   REFUSALS_BY_DAY_SUBTITLE,
   REFUSAL_REASON_LABELS,
   REFUSED_MESSAGES_SUBTITLE,
 } from '@constants/externalChannelRefusals'
 import { CONTROL_ROUTES } from '@constants/routes'
+import { isSilentApiError } from '@lib/api'
 import { communicationChannelProviderLabel } from '@lib/communicationChannelProviders'
 import {
   type ExternalChannelRefusalDay,
@@ -77,6 +81,7 @@ function formatRefusedAt(refusedAt: string): string {
 export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPageProps) {
   const router = useRouter()
   const [read, setRead] = useState<ExternalChannelRefusalsRead | null>(null)
+  const [attempt, setAttempt] = useState(0)
 
   // The rows of one channel must never appear under another. The cleanup drops
   // an answer or an error that arrives after the name changed, and `current`
@@ -88,14 +93,20 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
         if (!dropped) setRead({ name, answer })
       },
       (reason: unknown) => {
-        if (dropped) return
+        // A silent error is an expired session: the app is already redirecting.
+        if (dropped || isSilentApiError(reason)) return
         setRead({ name, error: reason instanceof Error ? reason.message : String(reason) })
       }
     )
     return () => {
       dropped = true
     }
-  }, [name])
+  }, [name, attempt])
+
+  function retry() {
+    setRead(null)
+    setAttempt(value => value + 1)
+  }
 
   const current = read?.name === name ? read : null
   const answer = current && 'answer' in current ? current.answer : null
@@ -103,6 +114,11 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
 
   const rows = useMemo(() => (answer ? dayRows(answer) : []), [answer])
   const reasons = useMemo(() => (answer ? reasonsPresent(answer.days) : []), [answer])
+  // The counts cover 30 days, so the reason stays after the permission was
+  // added: the notice says what the app holds now.
+  const slackEmailPermission = useSlackEmailPermission(
+    reasons.includes('lookup_permission_missing') ? name : null
+  )
   const messages = answer ? answer.messages : []
   const mediums = [...new Set([...rows, ...messages].map(({ medium }) => medium))]
   const severalProviders = mediums.length > 1
@@ -132,16 +148,29 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
     { key: 'message', label: 'Message' },
   ]
 
-  /** The full-width row of a table that has no rows to show. */
-  function stateRow(colSpan: number, loadingMessage: string) {
-    if (error !== null) return <TableStateRow colSpan={colSpan} message="Not loaded." />
+  /**
+   * The full-width row of a table that has no rows to show. One read fills both
+   * tables, so the first one carries its error and the Retry button.
+   */
+  function stateRow(colSpan: number, loadingMessage: string, carriesError: boolean) {
+    if (error !== null) {
+      return carriesError ? (
+        <TableStateRow
+          colSpan={colSpan}
+          kind="error"
+          message={`Refused messages could not be loaded: ${error}`}
+          action={
+            <Button type="button" variant="ghost" size="sm" onClick={retry}>
+              Retry
+            </Button>
+          }
+        />
+      ) : (
+        <TableStateRow colSpan={colSpan} message="Not loaded." />
+      )
+    }
     if (!answer) return <TableStateRow colSpan={colSpan} kind="loading" message={loadingMessage} />
-    return (
-      <TableStateRow
-        colSpan={colSpan}
-        message="No refused messages are stored for the last 30 days."
-      />
-    )
+    return <TableStateRow colSpan={colSpan} />
   }
 
   return (
@@ -151,10 +180,10 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
       icon={<IconBroadcast />}
       backLabel="Back to channels"
       onBack={() => router.push(CONTROL_ROUTES.externalChannels.root)}
-      error={error === null ? undefined : `Refused messages could not be loaded: ${error}`}
       contentMode="plain"
       contentClassName="cu-detail-content-stack--panel-continuation"
     >
+      <SlackEmailPermissionNotice {...slackEmailPermission} />
       <section className="cu-card">
         <TablePanelHeader title="Refused messages by day" subtitle={REFUSALS_BY_DAY_SUBTITLE} />
         <TableViewport className="cu-table-wrap">
@@ -167,7 +196,7 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
             </thead>
             <tbody>
               {rows.length === 0
-                ? stateRow(dayColumns.length, 'Loading refused messages by day…')
+                ? stateRow(dayColumns.length, 'Loading refused messages by day…', true)
                 : rows.map(row => (
                     <tr key={row.key}>
                       <td className="cu-refusals-days-table__day">
@@ -206,7 +235,7 @@ export function ExternalChannelRefusalsPage({ name }: ExternalChannelRefusalsPag
             </thead>
             <tbody>
               {messages.length === 0
-                ? stateRow(messageColumns.length, 'Loading refused messages…')
+                ? stateRow(messageColumns.length, 'Loading refused messages…', false)
                 : messages.map((message, index) => (
                     // The answer carries no message id, and its list is replaced as a whole.
                     <tr key={index}>

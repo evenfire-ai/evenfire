@@ -30,7 +30,7 @@ vi.mock('../../lib/api', async () => {
   return { ...actual, apiGet: vi.fn() }
 })
 
-const EMPTY_TEXT = 'No refused messages are stored for the last 30 days.'
+const EMPTY_TEXT = 'No data'
 const LIMIT_TEXT = 'The limit of 1,000 messages was reached. Later ones are not listed.'
 
 function message(
@@ -69,8 +69,12 @@ function deferred<T>() {
   return { promise, ...settle }
 }
 
-async function renderAnswer(answer: ExternalChannelRefusals) {
-  vi.mocked(api.apiGet).mockResolvedValue(answer)
+const PERMISSION_PATH = '/api/v1/admin/communication-channels/support-bot/slack-email-permission'
+
+async function renderAnswer(answer: ExternalChannelRefusals, permission = 'granted') {
+  vi.mocked(api.apiGet).mockImplementation(async path =>
+    path === PERMISSION_PATH ? { state: permission } : answer
+  )
   const view = render(<CommunicationChannelRefusalsPage />)
   await act(async () => {})
   return view
@@ -182,7 +186,7 @@ describe('ExternalChannelRefusalsPage', () => {
       'Agent not assigned',
       "Not in the channel's list",
       'No access',
-      'Email linking is off',
+      'Missing users:read.email',
       'Conversation not in the channel',
       'Bot handle does not match',
       'a_reason_added_later',
@@ -190,6 +194,41 @@ describe('ExternalChannelRefusalsPage', () => {
     ]
     expect(headers(daysTable())).toEqual(['Day', ...labels, 'Total'])
     expect(cellTexts(messagesTable()).map(cells => cells[4])).toEqual(labels)
+  })
+
+  it.each([
+    ['missing', 'Email linking is off'],
+    ['unknown', 'Email linking could not be checked'],
+    // The counts cover 30 days, so the reason outlives the fix.
+    ['granted', null],
+  ])('says what the Slack app holds now when the permission is %s', async (permission, title) => {
+    await renderAnswer(
+      refusals({
+        days: [
+          { day: '2026-12-23', medium: 'slack', reason: 'lookup_permission_missing', count: 1 },
+        ],
+        messages: [message({ reason: 'lookup_permission_missing' })],
+      }),
+      permission
+    )
+
+    expect(
+      vi.mocked(api.apiGet).mock.calls.filter(([path]) => path === PERMISSION_PATH)
+    ).toHaveLength(1)
+    expect(screen.queryAllByText(/^Email linking/).map(text => text.textContent)).toEqual(
+      title ? [title] : []
+    )
+    expect(headers(daysTable())).toContain('Missing users:read.email')
+  })
+
+  it('does not read the Slack permission when no message was refused for it', async () => {
+    await renderAnswer(refusals(), 'missing')
+
+    expect(screen.getByText('Hello?')).toBeInTheDocument()
+    expect(vi.mocked(api.apiGet).mock.calls.map(([path]) => path)).toEqual([
+      '/api/v1/admin/communication-channels/support-bot/refused-messages',
+    ])
+    expect(screen.queryByText(/^Email linking/)).not.toBeInTheDocument()
   })
 
   it('shows the time in UTC, the account, the user, the conversation and the text', async () => {
@@ -301,19 +340,49 @@ describe('ExternalChannelRefusalsPage', () => {
 
   it.each([
     ['a missing channel, or a control-api without the endpoint', '404 Not Found'],
-    ['an ended session', 'Session expired'],
     ['a failed read', '502 Bad Gateway'],
   ])('shows the error of %s, never an empty list', async (_case, text) => {
     vi.mocked(api.apiGet).mockRejectedValue(new Error(text))
     render(<CommunicationChannelRefusalsPage />)
     await act(async () => {})
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
+    // One read fills both tables, so its error is shown once.
+    expect(within(daysTable()).getByRole('alert')).toHaveTextContent(
       `Refused messages could not be loaded: ${text}`
     )
-    expect(screen.getAllByText('Not loaded.')).toHaveLength(2)
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(within(messagesTable()).getByText('Not loaded.')).toBeInTheDocument()
     expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument()
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('reads again on Retry, and shows the rows', async () => {
+    vi.mocked(api.apiGet).mockRejectedValueOnce(new Error('502 Bad Gateway'))
+    render(<CommunicationChannelRefusalsPage />)
+    await act(async () => {})
+    const second = deferred<unknown>()
+    vi.mocked(api.apiGet).mockReturnValue(second.promise)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+    expect(screen.getAllByRole('status')).toHaveLength(2)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await act(async () => second.resolve(refusals()))
+    expect(api.apiGet).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('Hello?')).toBeInTheDocument()
+  })
+
+  it('shows no error when the session expired: the app is already redirecting', async () => {
+    vi.mocked(api.apiGet).mockRejectedValue(
+      Object.assign(new Error('Session expired'), { silent: true })
+    )
+    render(<CommunicationChannelRefusalsPage />)
+    await act(async () => {})
+
+    // Witness: the read was made and refused.
+    expect(api.apiGet).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(/Session expired/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   describe('when the operator opens another channel', () => {
