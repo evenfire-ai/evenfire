@@ -7,20 +7,24 @@
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { ModesCardDialog } from '../../components/HostApprovalsTab/ModesCardDialog'
-import { addedPeopleText } from '../../components/HostApprovalsTab/constants'
+import {
+  CARD_LOOSENING_DESCRIPTION,
+  addedPeopleText,
+} from '../../components/HostApprovalsTab/constants'
 import { cardLooseningLines } from '../../lib/approvalLoosening'
+import { RAISE_GUARD_LINE } from '../../lib/hostApprovalSave'
 
 type Block = Record<string, unknown>
 
 /** Shows the dialog of a save from `before` to `after`, and returns the lines it confirms. */
-function showDialog(before: Block, after: Block) {
+function showDialog(before: Block, after: Block, guard = false) {
   const lines = cardLooseningLines({ before, after })
   render(
     <ModesCardDialog
       after={after}
       before={before}
       firstSave={false}
-      guard={false}
+      guard={guard}
       lines={lines}
       onCancel={vi.fn()}
       onConfirm={vi.fn()}
@@ -36,6 +40,28 @@ function addedText(channel: string): string | null {
 }
 
 describe('ModesCardDialog', () => {
+  describe("the dialog's accessible description", () => {
+    it('has the raise guard line after the raise guard stopped a save', () => {
+      showDialog({ modeCeiling: 'manual' }, { modeCeiling: 'auto' }, true)
+
+      const dialog = screen.getByRole('alertdialog')
+      expect(dialog).toHaveAccessibleDescription(
+        expect.stringContaining(CARD_LOOSENING_DESCRIPTION)
+      )
+      expect(dialog).toHaveAccessibleDescription(expect.stringContaining(RAISE_GUARD_LINE))
+    })
+
+    it('has only the question on any other save', () => {
+      showDialog({ modeCeiling: 'manual' }, { modeCeiling: 'auto' })
+
+      const dialog = screen.getByRole('alertdialog')
+      expect(dialog).toHaveAccessibleDescription(
+        expect.stringContaining(CARD_LOOSENING_DESCRIPTION)
+      )
+      expect(dialog).not.toHaveAccessibleDescription(expect.stringContaining(RAISE_GUARD_LINE))
+    })
+  })
+
   describe('"Added:" names the people the save adds', () => {
     it('leaves out a person listed before whose own line rises', () => {
       const listed = (approvers: string[], modeCeiling: string): Block => ({

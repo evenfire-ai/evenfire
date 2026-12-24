@@ -134,7 +134,9 @@ function notesOf(
  * confirms, from the card's base to the block Save builds, and nothing is
  * sent until the admin confirms. A first save always shows it; with no line,
  * it has no table and says the agent gets its own settings. After the raise
- * guard stopped a save (§6.9 step 6), the guard's line comes above the table.
+ * guard stopped a save (§6.9 step 6), the guard's line follows the
+ * description, above the table, and is part of the dialog's accessible
+ * description.
  */
 export function ModesCardDialog({
   lines,
@@ -152,7 +154,12 @@ export function ModesCardDialog({
     <ConfirmationDialog
       cancelLabel={LOOSENING_CANCEL_LABEL}
       confirmLabel={LOOSENING_CONFIRM_LABEL}
-      description={description}
+      description={
+        <>
+          {description}
+          {guard ? <p className="cu-host-approvals-tab__dialog-guard">{RAISE_GUARD_LINE}</p> : null}
+        </>
+      }
       icon={<IconAlertTriangle />}
       open
       title={LOOSENING_DIALOG_TITLE}
@@ -161,7 +168,6 @@ export function ModesCardDialog({
       onConfirm={onConfirm}
     >
       <div className="cu-host-approvals-tab__dialog">
-        {guard ? <p className="cu-host-approvals-tab__dialog-guard">{RAISE_GUARD_LINE}</p> : null}
         {rows.length > 0 ? (
           <TableViewport embedded>
             <DataTable className="cu-host-approvals-tab__dialog-table" variant="embedded">
