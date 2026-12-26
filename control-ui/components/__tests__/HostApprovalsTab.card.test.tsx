@@ -43,6 +43,7 @@ import { ModesCard } from '../../components/HostApprovalsTab/ModesCard'
 import {
   AFTER_SAVE_COLUMN_LABEL,
   ALLOW_ALL_DESCRIPTION,
+  ALREADY_MANUAL_TEXT,
   AUTO_DESCRIPTION,
   BLOCKED_ROW_TEXT,
   CANCEL_LABEL,
@@ -77,6 +78,7 @@ import {
   LISTED_PEOPLE_HINTS,
   LISTED_PEOPLE_LABEL,
   LOWERED_TO_MANUAL_SENTENCE,
+  MANUAL_SAVED_TEXT,
   MAY_RUN_ABOVE_MANUAL_LABEL,
   MODES_CARD_TITLE,
   MODES_SAVED_TOAST,
@@ -3305,6 +3307,68 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(editNotices()).toEqual([])
         expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft stays Auto').toEqual(['Auto'])
         expect(writes(fake)).toHaveLength(1)
+        tab.unmount()
+      })
+
+      it('a raise in flight when the switch runs: the switch writes at once and the save stops', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        await clickSave()
+        const cardPut = fake.hold({ method: 'PUT', path: FOO })
+        await confirmDialog()
+        await act(async () => {
+          await cardPut.arrived
+        })
+
+        // No timer fires from the press until the switch's PUT has left: its
+        // read finds Manual, and it waits for nothing.
+        const switchPut = fake.hold({ method: 'PUT', path: FOO })
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+          await clickSetToManual()
+          await act(async () => {
+            for (let turn = 0; turn < 20; turn += 1) await new Promise(done => setImmediate(done))
+          })
+        } finally {
+          vi.useRealTimers()
+        }
+        expect(
+          reads(fake).map(entry => entry.delivered),
+          "the save's read and the switch's"
+        ).toEqual([true, true])
+        expect(
+          writes(fake).map(entry => [entry.applied, sent(entry)]),
+          "the raise, still in flight, and the switch's PUT"
+        ).toEqual([
+          [false, { modeCeiling: 'auto' }],
+          [false, { modeCeiling: 'manual' }],
+        ])
+        expect(writes(fake)[1].versionSent, 'both at one version').toBe(writes(fake)[0].versionSent)
+
+        await act(async () => {
+          switchPut.deliverNow()
+        })
+        await switchEnded()
+        const result = offSwitchResult()?.textContent ?? ''
+        expect(result).toContain(MANUAL_SAVED_TEXT)
+        expect(result).not.toContain(ALREADY_MANUAL_TEXT)
+
+        // The raise meets the version the switch moved, and the save reads again.
+        await act(async () => {
+          cardPut.deliverNow()
+        })
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+        expect(
+          writes(fake).map(entry => [entry.response?.status, sent(entry)]),
+          'one card PUT, refused'
+        ).toEqual([
+          [409, { modeCeiling: 'auto' }],
+          [200, { modeCeiling: 'manual' }],
+        ])
+        expect(reads(fake), "the save's second read follows the 409").toHaveLength(3)
+        expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
         tab.unmount()
       })
 
